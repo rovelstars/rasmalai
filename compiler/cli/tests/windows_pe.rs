@@ -257,6 +257,12 @@ mainCRTStartup:
     );
 
     let (root, main) = project("build");
+    let locked = run(&root, &cache, &["lock", "--target", TRIPLE]);
+    assert!(
+        locked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&locked.stderr)
+    );
     let build = run(
         &root,
         &cache,

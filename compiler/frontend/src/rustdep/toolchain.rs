@@ -12,9 +12,14 @@ pub struct ToolchainInfo {
 }
 
 pub fn find_tool(name: &str) -> Result<PathBuf, String> {
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
+        let candidate = dir.join(&file);
         if candidate.is_file() {
             return Ok(candidate);
         }

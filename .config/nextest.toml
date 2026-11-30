@@ -55,6 +55,13 @@ fail-fast = false
 slow-timeout = { period = "15m", terminate-after = 1 }
 retries = 0
 
+# Rust-bridge tests each start their own Cargo build and contend on the
+# shared bridge target lock. Running them in parallel caused a 900s timeout
+# and follow-on failures in CI, so they share one serial test group.
+[[profile.ci.overrides]]
+filter = 'binary(app_abi_version_collision) | binary(app_text_backend) | binary(app_media_rust_backend) | binary(cpu_rust_backend) | binary(app_winit_host) | binary(app_native_rust_interop) | binary(rust_dep_link) | binary(rust_dep_callbacks) | binary(rust_dep_async_promise) | binary(rust_async_native_trace) | binary(rust_dep_parley_builder) | binary(rust_dep_parley_grapheme) | binary(rust_dep_parley_lines) | binary(rust_dep_parley_style) | binary(rust_dep_style_ranges) | binary(rust_dep_gui_layout)'
+test-group = "serial"
+
 [profile.hmr]
 fail-fast = false
 slow-timeout = { period = "15m", terminate-after = 1 }
