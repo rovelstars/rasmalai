@@ -3097,7 +3097,7 @@ export default {
                 features: ["default"]
             }
         ],
-        cargoLockDigest: "sha256:e9673db6b50e8869ea993f43c47da0ee923266349e570fdf3f71e588e6f1fc79",
+        cargoLockDigest: "sha256:e84854bbc2d81b82318e1b4acd86105c621c6058be317e911c199830e04d41e3",
         rustcVersion: "1.100.1",
         llvmVersion: "23.1",
         bridgeAbi: 5,

@@ -13,6 +13,12 @@ pub const BRIDGE_ABI_VERSION: u32 = 5;
 pub const RUST_GRAPH_VERSION: u32 = 1;
 pub const BRIDGE_CRATE_NAME: &str = "rnx_rust_bridge";
 
+fn canonical_lock_digest(key: &str, lock_bytes: &[u8]) -> String {
+    let key_name = bridge::bridge_package_name(key);
+    let lock_text = String::from_utf8_lossy(lock_bytes).replace(&key_name, "rnx_bridge");
+    format!("sha256:{}", Sha256::hexdigest(lock_text.as_bytes()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustGraphRequest {
     pub name: String,
@@ -235,7 +241,7 @@ pub fn resolve_rust_graph_with_requests(
     Ok(Some(RustGraph {
         version: RUST_GRAPH_VERSION,
         packages,
-        cargo_lock_digest: format!("sha256:{}", Sha256::hexdigest(&lock_bytes)),
+        cargo_lock_digest: canonical_lock_digest(&key, &lock_bytes),
         rustc_version: toolchain.rustc.clone(),
         llvm_version: toolchain.llvm.clone(),
         bridge_abi: BRIDGE_ABI_VERSION,
@@ -471,4 +477,19 @@ pub fn parse_rust_graph(value: &ConfigValue) -> Result<RustGraph, String> {
         artifact_digest,
         surface_digests,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_lock_digest;
+
+    #[test]
+    fn lock_digest_ignores_the_bridge_cache_key() {
+        let lock = b"[[package]]\nname = \"rnx_bridge_aaaaaaaaaaaaaaaa\"\n";
+        let other = b"[[package]]\nname = \"rnx_bridge_bbbbbbbbbbbbbbbb\"\n";
+        assert_eq!(
+            canonical_lock_digest("aaaaaaaaaaaaaaaa", lock),
+            canonical_lock_digest("bbbbbbbbbbbbbbbb", other)
+        );
+    }
 }
