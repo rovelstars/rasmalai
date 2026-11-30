@@ -309,8 +309,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo '{"visibility":"public"}' | gh api -X PATCH \
-            /orgs/rovelstars/packages/container/rnx-bridge --input - >/dev/null
+          for _ in 1 2 3; do
+            if echo '{"visibility":"public"}' | gh api -X PATCH \
+              /orgs/rovelstars/packages/container/rnx-bridge --input - >/dev/null; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::warning ::could not set bridge image visibility via API; verify the package manually"
 
       - name: Upload bridge index
         uses: actions/upload-artifact@v6
