@@ -93,6 +93,65 @@ pub struct BridgeArtifact {
     pub native_lib_paths: Vec<PathBuf>,
 }
 
+fn windows_host_import(source: &Path, target_dir: &Path) -> Result<PathBuf, String> {
+    let text = std::fs::read_to_string(source.join("src/lib.rs"))
+        .map_err(|e| format!("cannot read bridge source: {e}"))?;
+    let mut symbols = Vec::new();
+    let mut in_extern = false;
+    for line in text.lines() {
+        if line.contains("extern \"C\" {") {
+            in_extern = true;
+            continue;
+        }
+        if in_extern && line.trim_start().starts_with('}') {
+            in_extern = false;
+            continue;
+        }
+        if !in_extern {
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let name = trimmed
+            .strip_prefix("fn ")
+            .or_else(|| trimmed.strip_prefix("pub fn "))
+            .and_then(|rest| rest.split('(').next())
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        if let Some(name) = name {
+            symbols.push(name.to_string());
+        }
+    }
+    symbols.sort();
+    symbols.dedup();
+    if symbols.is_empty() {
+        return Err("no host symbols in generated bridge source".to_string());
+    }
+    let def = source.join("rnx_host.def");
+    let exports = symbols
+        .iter()
+        .map(|name| format!("    {name}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&def, format!("LIBRARY rnx.exe\nEXPORTS\n{exports}\n"))
+        .map_err(|e| format!("cannot write host import definition: {e}"))?;
+    let lib = target_dir.join("rnx_host_import.lib");
+    let mut last = String::new();
+    for tool in ["dlltool", "x86_64-w64-mingw32-dlltool"] {
+        match Command::new(tool)
+            .args(["-d"])
+            .arg(&def)
+            .args(["-D", "rnx.exe", "-l"])
+            .arg(&lib)
+            .output()
+        {
+            Ok(out) if out.status.success() => return Ok(lib),
+            Ok(out) => last = String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!("no usable dlltool: {last}"))
+}
+
 pub fn build_bridge(
     root: &Path,
     key: &str,
@@ -200,6 +259,15 @@ pub fn build_bridge(
         // The bridge defers host runtime symbols such as rnx_panic to the
         // loading executable. Mach-O ld requires that intent to be explicit.
         rustflags.push_str("-Clink-arg=-Wl,-undefined,dynamic_lookup");
+    }
+    if inputs.host.contains("windows") {
+        let import = windows_host_import(&files.dir, &target_dir).map_err(|e| {
+            Diagnostic::new(Code::E108, format!("cannot stage Windows host import: {e}"))
+        })?;
+        if !rustflags.is_empty() {
+            rustflags.push(' ');
+        }
+        rustflags.push_str(&format!("-Clink-arg={}", import.display()));
     }
     if !rustflags.is_empty() {
         command.env("RUSTFLAGS", rustflags);
