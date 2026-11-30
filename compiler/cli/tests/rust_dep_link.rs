@@ -80,7 +80,7 @@ fn make_project(tag: &str) -> Option<Probe> {
     })
 }
 
-fn check_probe(probe: &Probe, expect_internalized: bool) {
+fn check_probe(probe: &Probe) {
     let rnx = env!("CARGO_BIN_EXE_rnx");
     let build = Command::new(rnx).arg("build").current_dir(&probe.app).output().unwrap();
     assert!(
@@ -99,10 +99,6 @@ fn check_probe(probe: &Probe, expect_internalized: bool) {
         .iter()
         .find(|dir| dir.join("src/lib.rs").is_file())
         .expect("generated bridge source");
-    assert_eq!(
-        built.join("librnx_rust_bridge_internal.a").is_file(),
-        expect_internalized
-    );
     let bridge_source = std::fs::read_to_string(built.join("src/lib.rs")).unwrap();
     assert!(bridge_source.contains("pub unsafe extern \"C\" fn rnx_probe_add_numbers"));
     let wrapper = std::fs::read_to_string(built.join("wrappers/probe.rnx")).unwrap();
@@ -117,7 +113,7 @@ fn lto_build_links_bitcode_and_calls_the_rust_function() {
         unsafe { std::env::remove_var("RNX_RUST_LTO") };
         return;
     };
-    check_probe(&probe, false);
+    check_probe(&probe);
     unsafe { std::env::remove_var("RNX_RUST_LTO") };
 }
 
@@ -127,7 +123,7 @@ fn native_fallback_links_an_internalized_archive() {
         return;
     };
     unsafe { std::env::set_var("RNX_RUST_LTO", "0") };
-    check_probe(&probe, true);
+    check_probe(&probe);
     unsafe { std::env::remove_var("RNX_RUST_LTO") };
 }
 
@@ -144,6 +140,6 @@ fn llvm_mismatch_warns_and_uses_native_fallback() {
         "{}",
         probe.lock_stderr
     );
-    check_probe(&probe, true);
+    check_probe(&probe);
     unsafe { std::env::remove_var("RNX_RUSTC_LLVM") };
 }

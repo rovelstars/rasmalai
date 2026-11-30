@@ -1,4 +1,66 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn collect_host_exports(root: &Path, out: &mut BTreeSet<String>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_host_exports(&path, out);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut no_mangle = false;
+        for line in text.lines() {
+            if line.contains("#[no_mangle]") || line.contains("#[unsafe(no_mangle)]") {
+                no_mangle = true;
+                continue;
+            }
+            if no_mangle && line.contains("extern \"C\" fn ") {
+                if let Some(name) = line.split("fn ").nth(1).and_then(|rest| rest.split('(').next()) {
+                    let name = name.trim();
+                    let valid = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    if valid {
+                        out.insert(name.to_string());
+                    }
+                }
+            }
+            no_mangle = false;
+        }
+    }
+}
+
+fn windows_host_exports() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let mut symbols = BTreeSet::new();
+    collect_host_exports(Path::new("../runtime/src"), &mut symbols);
+    if symbols.is_empty() {
+        panic!("no host exports found in compiler/runtime/src");
+    }
+    let exports = symbols
+        .iter()
+        .map(|name| format!("    {name}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let def = out.join("rnx-host.def");
+    std::fs::write(&def, format!("LIBRARY rnx.exe\nEXPORTS\n{exports}\n"))
+        .expect("cannot write host export definition");
+    let arg = def.to_string_lossy().replace('\\', "/");
+    println!("cargo:rerun-if-changed=../runtime/src");
+    println!("cargo:rustc-link-arg=-Wl,{arg}");
+}
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -20,6 +82,7 @@ fn format_unix_utc(secs: u64) -> String {
 }
 
 fn main() {
+    windows_host_exports();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=RNX_INSTALLATION_MANAGED");
     println!("cargo:rerun-if-env-changed=RNX_INSTALLATION_NO_TIMESTAMP");
