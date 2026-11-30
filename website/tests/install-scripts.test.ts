@@ -20,6 +20,14 @@ describe('install scripts', () => {
 		assert.match(sh, /releases\/download\/\$VERSION/);
 	});
 
+	it('served install.sh selects musl release targets on musl hosts', () => {
+		const sh = readFileSync(join(ROOT, 'static', 'install.sh'), 'utf8');
+		assert.match(sh, /detect_libc\(\)/);
+		assert.match(sh, /ldd --version 2>&1 \| grep -qi musl/);
+		assert.match(sh, /x86_64-linux-musl/);
+		assert.match(sh, /aarch64-linux-musl/);
+	});
+
 	for (const [file, seed] of [
 		['install.sh', '"$BIN" download'],
 		['install.ps1', '& $Bin download']

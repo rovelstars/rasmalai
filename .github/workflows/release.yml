@@ -59,6 +59,71 @@ jobs:
             exit 1
           fi
 
+  build-musl:
+    name: ${{ matrix.leg }}
+    needs: check-tag
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: x86_64-linux-musl
+            runner: ubuntu-24.04
+            target: x86_64-linux-musl
+          - leg: aarch64-linux-musl
+            runner: ubuntu-24.04-arm
+            target: aarch64-linux-musl
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+
+      # Alpine's LLVM 23 and Rust are musl-native, so the shipped binary and
+      # its shared libraries work on musl hosts without a compatibility layer.
+      - name: Build and package in Alpine
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            -e TARGET="$TARGET" \
+            -e LLVM_SYS_231_PREFIX=/usr/lib/llvm23 \
+            -e RNX_VENDOR_DIR=/work/compiler/stdlib/src \
+            -e RNX_RELEASE_BUILD=1 \
+            -e CARGO_PROFILE_RELEASE_LTO=fat \
+            docker.io/library/alpine:edge sh -euxc '
+              apk add --no-cache build-base rust cargo git \
+                llvm23-dev llvm23-static llvm23-libs clang23-dev \
+                zlib-dev zstd-dev libxml2-dev libffi-dev pkgconf tar
+              cargo build --release -p cli
+              ./target/release/rnx --version
+              printf "println!(\"release-ok\");\n" > /tmp/smoke.rnx
+              ./target/release/rnx run /tmp/smoke.rnx
+              stage="rnx-$TARGET"
+              mkdir -p "$stage/bin" "$stage/lib"
+              cp target/release/rnx "$stage/bin/rnx.bin"
+              for lib in libffi.so.8 libz.so.1 libzstd.so.1 libstdc++.so.6 libgcc_s.so.1; do
+                cp "$(find /lib /usr/lib -name "$lib" -print -quit)" "$stage/lib/"
+              done
+              cat > "$stage/bin/rnx" <<WRAPPER
+              #!/bin/sh
+              here="\$(cd "\$(dirname "\$0")" && pwd)"
+              export LD_LIBRARY_PATH="\$here/../lib:\${LD_LIBRARY_PATH:-}"
+              exec "\$here/rnx.bin" "\$@"
+              WRAPPER
+              chmod +x "$stage/bin/rnx"
+              tar czf "$stage.tar.gz" "$stage"
+            '
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: rnx-${{ matrix.target }}
+          path: rnx-${{ matrix.target }}.tar.gz
+
   build:
     name: ${{ matrix.leg }}
     needs: check-tag
@@ -230,8 +295,8 @@ jobs:
 
   publish:
     name: publish release
-    if: ${{ needs.build.result == 'success' }}
-    needs: build
+    if: ${{ needs.build.result == 'success' && needs.build-musl.result == 'success' }}
+    needs: [build, build-musl]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

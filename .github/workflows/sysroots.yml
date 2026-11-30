@@ -14,7 +14,7 @@ name: Target sysroots
 #   Tier 1  blocking      native tools, native tests, in-house linker only
 #   Tier 2  blocking      AArch64 under qemu-user, Windows GNU, macOS
 #   Tier 3  allow-failure UEFI under OVMF, WASI under Node/Deno
-#   musl    allow-failure hand-staged pack; see the musl row below
+#   musl    blocking     hand-staged pack with its own unwind library
 
 on:
   push:
@@ -148,7 +148,7 @@ jobs:
             packages: ""
           - leg: musl
             tier: 2
-            allow_failure: true
+            allow_failure: false
             rust_targets: x86_64-unknown-linux-musl
             packages: musl-tools musl-dev
     steps:
@@ -225,12 +225,11 @@ jobs:
         if: matrix.leg == 'musl'
         run: cargo build --release -p cli
 
-      - name: Stage, install, build, and run the musl pack
-        # Experimental: the pack is staged by hand from musl-tools and
-        # compiler-rt because the published x86_64-unknown-linux-musl pack
-        # build does not exist yet. This proves install, cross build, and
-        # native execution of the static binary; publishing the pack is the
-        # remaining step.
+      - name: Build, install, and run the musl pack
+        # Use rnx's own pack builder so musl gets the same self-contained
+        # unwind library the published pack from sysroot-packs.yml carries.
+        # Hand-staging the pack skipped that library and left _Unwind_Resume
+        # unresolved in Rust's std.
         if: matrix.leg == 'musl'
         env:
           RNX_CACHE_HOME: ${{ runner.temp }}/rnx-cache-musl
@@ -248,63 +247,23 @@ jobs:
             --config 'profile.release.panic="abort"'
           [ -f "$archive" ] || { echo "no runtime archive at $archive"; exit 1; }
 
-          find_one() {
-            find "$1" -name "$2" -print -quit
-          }
-          musl_root=/usr/lib/x86_64-linux-musl
-          for name in crt1.o crti.o crtn.o libc.a; do
-            [ -f "$musl_root/$name" ] || { echo "musl-dev does not ship $musl_root/$name"; exit 1; }
-          done
-          crtbegin="$(find_one /usr/lib/gcc/x86_64-linux-gnu crtbeginT.o)"
-          crtend="$(find_one /usr/lib/gcc/x86_64-linux-gnu crtend.o)"
-          builtins="$(find_one /usr/lib/llvm-23 libclang_rt.builtins-x86_64.a)"
-          [ -n "$crtbegin" ] || { echo "no crtbeginT.o in /usr/lib/gcc"; exit 1; }
-          [ -n "$crtend" ] || { echo "no crtend.o in /usr/lib/gcc"; exit 1; }
-          [ -n "$builtins" ] || { echo "no compiler-rt builtins in /usr/lib/llvm-23"; exit 1; }
+          rust_sysroot="$(rustc --print sysroot)/lib/rustlib/$triple/lib/self-contained"
+          builtins="$(find /usr/lib/llvm-23 /usr/lib/clang -name 'libclang_rt.builtins-x86_64.a' -print -quit)"
+          [ -d "$rust_sysroot" ] || { echo "no Rust self-contained musl sysroot"; exit 1; }
+          [ -f "$rust_sysroot/libc.a" ] || { echo "no musl libc.a in the Rust sysroot"; exit 1; }
+          [ -f "$rust_sysroot/libunwind.a" ] || { echo "no musl libunwind.a in the Rust sysroot"; exit 1; }
+          [ -n "$builtins" ] || { echo "no compiler-rt x86_64 builtins"; exit 1; }
 
           pack="$RUNNER_TEMP/musl-pack"
-          lib="$pack/lib/rustlib/$triple/lib"
           rm -rf "$pack"
-          mkdir -p "$lib" "$RNX_CACHE_HOME"
-          cp "$archive" "$lib/libruntime_native.a"
-          cp "$musl_root/crt1.o" "$musl_root/crti.o" "$musl_root/crtn.o" "$musl_root/libc.a" "$lib/"
-          cp "$crtbegin" "$lib/crtbeginT.o"
-          cp "$crtend" "$lib/crtend.o"
-          cp "$builtins" "$lib/libclang_rt.builtins-x86_64.a"
-          runtime_sha="sha256:$(sha256sum "$lib/libruntime_native.a" | cut -d' ' -f1)"
-
-          cat > "$pack/sysroot.json" <<EOF
-          {
-            "version": 2,
-            "target": "$triple",
-            "arch": "x86_64",
-            "os": "linux",
-            "env": "musl",
-            "object": "elf",
-            "libc": "musl",
-            "pointer_width": 64,
-            "endian": "little",
-            "tier": 2,
-            "capabilities": ["alloc", "console", "clock", "fs", "log", "net", "process", "random", "threads"],
-            "cpu": {"model": "x86-64", "features": ""},
-            "loader": "/lib/ld-musl-x86_64.so.1",
-            "kernel_min": "3.7",
-            "glibc_baseline": null,
-            "prelude": "@std/prelude",
-            "link": {
-              "search": ["lib/rustlib/$triple/lib"],
-              "crt": {"static": ["crt1.o", "crti.o", "crtbeginT.o"]},
-              "crt_end": {"static": ["crtend.o", "crtn.o"]},
-              "libs": {"c": "libc.a", "m": "libc.a", "pthread": null, "dl": null, "rt": null, "gcc_s": null},
-              "builtins": "libclang_rt.builtins-x86_64.a",
-              "runtime": "libruntime_native.a"
-            },
-            "runtime": {"abi": 1, "file": "libruntime_native.a", "sha256": "$runtime_sha"},
-            "integrity": {"algorithm": "sha256", "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"}
-          }
-          EOF
-          cargo run -q -p sysroot --example pack_seal -- --dir "$pack"
-          ./target/release/rnx sysroot add --local "$pack" "$triple"
+          ./target/release/rnx sysroot build "$triple" \
+            --from /usr/lib/x86_64-linux-musl \
+            --from "$rust_sysroot" \
+            --runtime "$archive" \
+            --builtins "$builtins" \
+            --out "$pack" \
+            --force
+          ./target/release/rnx sysroot add --local "$pack"
           ./target/release/rnx sysroot verify "$triple"
 
           project="$RUNNER_TEMP/musl-project"

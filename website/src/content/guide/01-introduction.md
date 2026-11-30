@@ -22,7 +22,7 @@ The toolchain is one binary plus a standard library cache that the installer see
 curl -fsSL https://rasmalai.rovelstars.com/install.sh | sh
 ```
 
-The script detects your OS and CPU and places `rnx` in `~/.local/bin` (`%LOCALAPPDATA%\rnx\bin` on Windows, where you would run `irm https://rasmalai.rovelstars.com/install.ps1 | iex` in PowerShell instead). Now make sure it actually works:
+The script detects your OS, CPU, and libc and places `rnx` in `~/.local/bin` (`%LOCALAPPDATA%\rnx\bin` on Windows, where you would run `irm https://rasmalai.rovelstars.com/install.ps1 | iex` in PowerShell instead). On Linux, glibc hosts get the standard build and musl hosts such as Alpine get a musl-linked build with its shared libraries bundled. Now make sure it actually works:
 
 ```sh
 rnx --version

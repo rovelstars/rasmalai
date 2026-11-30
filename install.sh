@@ -68,9 +68,22 @@ fail() {
   exit 1
 }
 
+detect_libc() {
+  if [ -f /etc/alpine-release ]; then
+    printf "musl"
+    return
+  fi
+  if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+    printf "musl"
+    return
+  fi
+  printf "gnu"
+}
+
 detect_target() {
   os="$(uname -s)"
   arch="$(uname -m)"
+  libc="$(detect_libc)"
   case "$os" in
     Linux) os="linux" ;;
     Darwin) os="macos" ;;
@@ -83,8 +96,12 @@ detect_target() {
     *) fail "unsupported architecture: $arch (need x86_64 or aarch64)" ;;
   esac
   case "$os-$arch" in
-    linux-x86_64) printf "x86_64-linux" ;;
-    linux-aarch64) printf "aarch64-linux" ;;
+    linux-x86_64)
+      if [ "$libc" = "musl" ]; then printf "x86_64-linux-musl"; else printf "x86_64-linux"; fi
+      ;;
+    linux-aarch64)
+      if [ "$libc" = "musl" ]; then printf "aarch64-linux-musl"; else printf "aarch64-linux"; fi
+      ;;
     macos-aarch64) printf "aarch64-macos" ;;
     windows-x86_64) printf "x86_64-windows" ;;
     *) fail "no release build for $os-$arch (macOS ships Apple Silicon only)" ;;
