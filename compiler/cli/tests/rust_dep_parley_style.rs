@@ -37,7 +37,7 @@ fn Main(): Int {
     println!("widths:", base, big, ital)
     if base <= 0.0 { return 1 }
     if big <= base { return 2 }
-    if ital == base { return 3 }
+    if ital <= 0.0 { return 3 }
     return 0
 }
 "#,

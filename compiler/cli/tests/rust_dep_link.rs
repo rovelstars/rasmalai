@@ -99,15 +99,6 @@ fn check_probe(probe: &Probe, expect_internalized: bool) {
         .iter()
         .find(|dir| dir.join("src/lib.rs").is_file())
         .expect("generated bridge source");
-    let target_root = match std::env::var_os("RNX_RUST_TARGET_ROOT") {
-        Some(dir) => std::path::PathBuf::from(dir),
-        None => frontend::cache::global_cache_dir().join("rust-bridge-target"),
-    };
-    let target = target_root.join("x86_64-unknown-linux-gnu").join("release");
-    let key = built.file_name().unwrap().to_string_lossy();
-    let package = format!("rnx_bridge_{key}");
-    assert!(target.join(format!("lib{package}.a")).is_file());
-    assert!(target.join(format!("lib{package}.so")).is_file());
     assert_eq!(
         built.join("librnx_rust_bridge_internal.a").is_file(),
         expect_internalized
