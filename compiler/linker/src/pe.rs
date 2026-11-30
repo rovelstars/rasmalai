@@ -216,8 +216,7 @@ fn is_metadata_section(name: &str) -> bool {
     matches!(
         name,
         ".llvmbc" | ".llvmcmd" | ".eh_frame" | ".debug" | ".drectve" | ".note.GNU-stack"
-    ) || name.starts_with(".debug$")
-        || name.starts_with(".debug.")
+    ) || name.starts_with(".debug")
 }
 
 fn section_alignment(chars: u32) -> u32 {
@@ -1813,5 +1812,14 @@ mod tests {
     fn non_import_members_are_ignored() {
         let bytes = import_header(0x1234, 0x5678, b"", 0);
         assert!(parse_import_member(&bytes).unwrap().is_none());
+    }
+
+    #[test]
+    fn debug_sections_are_metadata() {
+        for name in [".debug", ".debug_info", ".debug_abbrev", ".debug_str", ".debug$info", ".debug.line"] {
+            assert!(is_metadata_section(name), "{name} should be dropped from a PE image");
+        }
+        assert!(!is_metadata_section(".text"));
+        assert!(!is_metadata_section(".rdata"));
     }
 }
