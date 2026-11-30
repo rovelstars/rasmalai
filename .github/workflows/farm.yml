@@ -214,10 +214,7 @@ jobs:
 
       - name: Install LLVM 23 on macOS
         if: ${{ matrix.os == 'macos' }}
-        run: |
-          brew install llvm@23
-          echo "LLVM_SYS_231_PREFIX=$(brew --prefix llvm@23)" >> "$GITHUB_ENV"
-          echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
+        run: bash .github/scripts/install-llvm23-macos.sh
 
       - name: Install MSYS2 and LLVM 23 on Windows
         if: ${{ matrix.os == 'windows' }}
@@ -245,7 +242,9 @@ jobs:
       - name: Build rnx on Windows
         if: ${{ matrix.os == 'windows' }}
         shell: msys2 {0}
-        run: cargo build --release -p cli
+        run: |
+          export PATH="$(cygpath -u "$CARGO_HOME/bin"):$PATH"
+          cargo build --release -p cli
 
       - name: Stage the bridge
         if: ${{ matrix.os != 'windows' }}
@@ -254,7 +253,9 @@ jobs:
       - name: Stage the bridge on Windows
         if: ${{ matrix.os == 'windows' }}
         shell: msys2 {0}
-        run: bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}"
+        run: |
+          export PATH="$(cygpath -u "$CARGO_HOME/bin"):$PATH"
+          bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}"
 
       - name: Upload bridge leg
         uses: actions/upload-artifact@v6

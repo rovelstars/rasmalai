@@ -11,10 +11,12 @@ pub const NATIVE_LIB_NAME: &str = "rnx_rust_bridge";
 // bridge build can replace librnx_rust_bridge.a before this process copies it
 // into its own key directory, and cache eviction must not touch a tree in use,
 // so hold a lock across rustdoc, pruning, build and staging.
+#[cfg(unix)]
 struct TargetLock {
     fd: i32,
 }
 
+#[cfg(unix)]
 impl TargetLock {
     fn acquire(dir: &Path) -> Result<Self, Diagnostic> {
         let fd = open_lock_file(dir)?;
@@ -35,6 +37,7 @@ impl TargetLock {
     }
 }
 
+#[cfg(unix)]
 fn open_lock_file(dir: &Path) -> Result<i32, Diagnostic> {
     use std::os::unix::ffi::OsStrExt;
     let path = dir.join(".bridge-build.lock");
@@ -47,6 +50,20 @@ fn open_lock_file(dir: &Path) -> Result<i32, Diagnostic> {
     Ok(fd)
 }
 
+#[cfg(not(unix))]
+struct TargetLock;
+
+#[cfg(not(unix))]
+impl TargetLock {
+    fn acquire(_dir: &Path) -> Result<Self, Diagnostic> {
+        Ok(Self)
+    }
+
+    fn try_acquire(_dir: &Path) -> Option<Self> {
+        None
+    }
+}
+
 pub fn prune_bridge_cache(root: &Path, protected: Option<&str>, keep_bytes: Option<u64>) -> u64 {
     let target = bridge::bridge_target_root(root);
     let Some(_lock) = TargetLock::try_acquire(&target) else {
@@ -56,6 +73,7 @@ pub fn prune_bridge_cache(root: &Path, protected: Option<&str>, keep_bytes: Opti
     bridge::prune_cache_at(root, &target, protected, cap)
 }
 
+#[cfg(unix)]
 impl Drop for TargetLock {
     fn drop(&mut self) {
         unsafe {

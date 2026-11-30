@@ -318,6 +318,9 @@ pub fn bridge_manifest(inputs: &BridgeInputs, key: &str) -> String {
         LtoMode::Thin => out.push_str("lto = \"thin\"\n"),
         LtoMode::Fat => out.push_str("lto = \"fat\"\n"),
     }
+    // A cache can live inside another Cargo workspace. Keep the generated
+    // project standalone so Cargo never claims it as an undeclared member.
+    out.push_str("\n[workspace]\n");
     out
 }
 

@@ -4412,9 +4412,11 @@ pub fn lower_module_with_promise(
         for (param, trait_name) in &item.trait_bounds {
             let in_signature = sig.params.iter().any(|(_, ty)| contains_param_value(ty, param))
                 || sig.result.as_ref().is_some_and(|ty| contains_param_value(ty, param));
-            let monomorphized = item.type_params.iter().any(|ty| ty == param)
-                && monomorphs.iter().any(|types| types.len() == item.type_params.len());
-            if !in_signature || monomorphized {
+            // A monomorph tuple of the same arity is not a binding for a
+            // foreign-trait parameter. An unrelated rnx call can infer a
+            // one-element tuple globally; treating that as a binding used to
+            // skip the adapter and leave the parameter unbound.
+            if !in_signature {
                 continue;
             }
             let Some(def) = traits.iter().find(|def| def.name == *trait_name) else { continue };
@@ -6714,6 +6716,43 @@ mod tests {
         let drive = lowered.fns.iter().find(|f| f.rnx_name == "drive").unwrap();
         assert!(drive.wrapper_body.contains("handler: HandlerImpl"), "{}", drive.wrapper_body);
         assert!(drive.bridge_code.contains("crate::probe::drive"), "{}", drive.bridge_code);
+    }
+
+    #[test]
+    fn unrelated_monomorph_does_not_hide_a_foreign_trait_adapter() {
+        let def = TraitDef {
+            name: "Handler".to_string(),
+            path: vec!["probe".to_string(), "Handler".to_string()],
+            rust_path: "crate::probe::Handler".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: vec![TraitMethodDef {
+                name: "on_tick".to_string(),
+                sig: FnSig {
+                    params: vec![("self".to_string(), named("Self")), ("count".to_string(), RnxTy::I32)],
+                    result: None,
+                },
+                doc: String::new(),
+                callback_params: BTreeMap::new(),
+            }],
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let mut caller = item(
+            "drive",
+            vec![("handler".to_string(), RnxTy::Ref { mutable: true, inner: Box::new(named("H")) })],
+            None,
+        );
+        caller.is_generic = true;
+        caller.type_params = vec!["H".to_string()];
+        caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
+        let monomorphs = vec![vec!["i32".to_string()]];
+        let lowered = lower_module("probe", &[caller], &[def], &monomorphs);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        assert!(lowered.opaques.contains_key("HandlerImpl"));
+        let drive = lowered.fns.iter().find(|f| f.rnx_name == "drive").unwrap();
+        assert!(drive.wrapper_body.contains("handler: HandlerImpl"), "{}", drive.wrapper_body);
     }
 
     #[test]

@@ -6,18 +6,18 @@ export default {
             name: "@std/app",
             version: "0.3.2",
             source: "path:app",
-            checksum: "8346977eaec6ee434616fe3453e11f9b1d19062a56fae34dc5a46b2ab7a9b8ef",
+            checksum: "8fe57db64e3f9dc14c2572d59761682713e4b6c7f200fb2f3c37c1dfa72652cd",
             license: "unknown",
             link: "static",
-            dependencies: ["cpu_cabi", "host_cabi", "media_cabi", "parley_cabi"],
+            dependencies: ["asound", "avcodec", "avformat", "avutil", "fontconfig", "swresample", "swscale"],
             tier: "hazard",
-            capabilities: ["env:read:RNX_DEV", "env:read:RNX_DEV_SHOT", "env:read:RNX_INSPECT", "env:read:RNX_SURFACE_SOCKET", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "net:http:*", "term:write", "unsafe:ffi", "unsafe:raw_memory"]
+            capabilities: ["env:read:RNX_DEV_SHOT", "env:read:RNX_INSPECT", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "net:http:*", "term:write", "unsafe:ffi", "unsafe:raw_memory"]
         },
         {
             name: "@std/async",
             version: "0.3.2",
             source: "path:async",
-            checksum: "93fc3322808c39cd771201b9aa208d3c1e94a6156173faca5d163727fd4ba087",
+            checksum: "765d7e51390e11c16432e782ac8544605a1bd9bc5473924acfa43b466b518a44",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -138,7 +138,7 @@ export default {
             name: "@std/net",
             version: "0.3.2",
             source: "path:net",
-            checksum: "b3e522fe65bc71c8f9c6cde02f946974ff46eb6e01f8abf16ef2f2b484bee8ab",
+            checksum: "54c3585e42cca720221c0c271e4941160e01d89061f57e25946823057a81ab80",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -204,7 +204,7 @@ export default {
             name: "@std/sync",
             version: "0.3.2",
             source: "path:sync",
-            checksum: "a5ba6128afd0bc1aeb1e124b59cca69e75d45ae9674593bfa15eccbe7089fffa",
+            checksum: "2de9cadd5660d71d73832ac2deca3ef53a87de99a20c5e8d1a96ed780c97617a",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -248,7 +248,7 @@ export default {
             name: "@std/web",
             version: "0.3.2",
             source: "path:web",
-            checksum: "2fbc07d154c2f2dedc805d918a9a9acb6f4228fb211fea683af37fa3f7b84094",
+            checksum: "a2f94328e59eb28342ace74ecaef4b0565ef7c5cf63e658c2f55b6e170d171a0",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -256,9 +256,9 @@ export default {
             capabilities: []
         },
         {
-            name: "cpu_cabi",
-            version: "",
-            source: "native:cpu_cabi#libcpu_cabi.so",
+            name: "asound",
+            version: "2",
+            source: "native:asound+system",
             checksum: "",
             license: "unknown",
             link: "dynamic",
@@ -267,9 +267,9 @@ export default {
             capabilities: []
         },
         {
-            name: "host_cabi",
-            version: "",
-            source: "native:host_cabi#libhost_cabi.so",
+            name: "avcodec",
+            version: "63",
+            source: "native:avcodec+system",
             checksum: "",
             license: "unknown",
             link: "dynamic",
@@ -278,9 +278,9 @@ export default {
             capabilities: []
         },
         {
-            name: "media_cabi",
-            version: "",
-            source: "native:media_cabi#libmedia_cabi.so",
+            name: "avformat",
+            version: "63",
+            source: "native:avformat+system",
             checksum: "",
             license: "unknown",
             link: "dynamic",
@@ -289,9 +289,42 @@ export default {
             capabilities: []
         },
         {
-            name: "parley_cabi",
-            version: "",
-            source: "native:parley_cabi#libparley_cabi.so",
+            name: "avutil",
+            version: "61",
+            source: "native:avutil+system",
+            checksum: "",
+            license: "unknown",
+            link: "dynamic",
+            dependencies: [],
+            tier: "system",
+            capabilities: []
+        },
+        {
+            name: "fontconfig",
+            version: "2.18.4",
+            source: "native:fontconfig+system",
+            checksum: "",
+            license: "unknown",
+            link: "dynamic",
+            dependencies: [],
+            tier: "system",
+            capabilities: []
+        },
+        {
+            name: "swresample",
+            version: "7",
+            source: "native:swresample+system",
+            checksum: "",
+            license: "unknown",
+            link: "dynamic",
+            dependencies: [],
+            tier: "system",
+            capabilities: []
+        },
+        {
+            name: "swscale",
+            version: "10",
+            source: "native:swscale+system",
             checksum: "",
             license: "unknown",
             link: "dynamic",
@@ -300,5 +333,2781 @@ export default {
             capabilities: []
         }
     ],
+    rust: {
+        version: 1,
+        packages: [
+            {
+                name: "accesskit",
+                version: "0.25.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "accesskit_atspi_common",
+                version: "0.21.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "accesskit_consumer",
+                version: "0.39.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "accesskit_ios",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "accesskit_macos",
+                version: "0.27.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "accesskit_unix",
+                version: "0.24.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["async-io"]
+            },
+            {
+                name: "accesskit_windows",
+                version: "0.35.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "accesskit_winit",
+                version: "0.34.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["accesskit_unix", "async-io", "default", "rwh_06"]
+            },
+            {
+                name: "adler2",
+                version: "2.0.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "ahash",
+                version: "0.8.15",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "getrandom", "no-rng", "runtime-rng", "std"]
+            },
+            {
+                name: "aho-corasick",
+                version: "1.1.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "allocator-api2",
+                version: "0.2.22",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc"]
+            },
+            {
+                name: "alsa",
+                version: "0.11.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "alsa-sys",
+                version: "0.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "android-activity",
+                version: "0.6.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "android-properties",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "android_system_properties",
+                version: "0.1.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "arrayref",
+                version: "0.3.9",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "arrayvec",
+                version: "0.7.9",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "as-raw-xcb-connection",
+                version: "1.0.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default"]
+            },
+            {
+                name: "ash",
+                version: "0.38.0+1.3.281",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["debug", "default", "libloading", "loaded", "std"]
+            },
+            {
+                name: "async-broadcast",
+                version: "0.7.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "async-channel",
+                version: "2.5.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "async-executor",
+                version: "1.14.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "async-io",
+                version: "2.6.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "async-lock",
+                version: "3.5.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "async-process",
+                version: "2.5.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "async-recursion",
+                version: "1.2.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "async-signal",
+                version: "0.2.14",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "async-task",
+                version: "4.7.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "async-trait",
+                version: "0.1.92",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "atomic-waker",
+                version: "1.1.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "atspi",
+                version: "0.29.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["proxies"]
+            },
+            {
+                name: "atspi-common",
+                version: "0.13.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "wrappers", "zbus"]
+            },
+            {
+                name: "atspi-proxies",
+                version: "0.13.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "wrappers"]
+            },
+            {
+                name: "autocfg",
+                version: "1.5.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "bindgen",
+                version: "0.65.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "log", "logging", "runtime", "which", "which-rustfmt"]
+            },
+            {
+                name: "bindgen",
+                version: "0.73.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["runtime"]
+            },
+            {
+                name: "bit-set",
+                version: "0.10.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "bit-vec",
+                version: "0.9.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "bitflags",
+                version: "1.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "bitflags",
+                version: "2.13.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "block2",
+                version: "0.5.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "block2",
+                version: "0.6.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "blocking",
+                version: "1.7.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "bumpalo",
+                version: "3.20.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "bytemuck",
+                version: "1.25.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["aarch64_simd", "align_offset", "bytemuck_derive", "derive", "extern_crate_alloc", "min_const_generics"]
+            },
+            {
+                name: "bytemuck_derive",
+                version: "1.12.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "byteorder-lite",
+                version: "0.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "bytes",
+                version: "1.12.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "calloop",
+                version: "0.13.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "calloop-wayland-source",
+                version: "0.3.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "cc",
+                version: "1.12.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["parallel"]
+            },
+            {
+                name: "cexpr",
+                version: "0.6.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "cfg-if",
+                version: "1.0.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "cfg_aliases",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "chacha20",
+                version: "0.10.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["rng"]
+            },
+            {
+                name: "clang-sys",
+                version: "1.9.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["clang_10_0", "clang_11_0", "clang_3_5", "clang_3_6", "clang_3_7", "clang_3_8", "clang_3_9", "clang_4_0", "clang_5_0", "clang_6_0", "clang_7_0", "clang_8_0", "clang_9_0", "libloading", "runtime"]
+            },
+            {
+                name: "codespan-reporting",
+                version: "0.13.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "color",
+                version: "0.3.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["bytemuck", "std"]
+            },
+            {
+                name: "combine",
+                version: "4.6.9",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "bytes", "default", "std"]
+            },
+            {
+                name: "concurrent-queue",
+                version: "2.5.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "core-foundation",
+                version: "0.9.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "link"]
+            },
+            {
+                name: "core-foundation-sys",
+                version: "0.8.7",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["link"]
+            },
+            {
+                name: "core-graphics",
+                version: "0.23.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "link"]
+            },
+            {
+                name: "core-graphics-types",
+                version: "0.1.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["link"]
+            },
+            {
+                name: "core_detect",
+                version: "1.0.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "coreaudio-rs",
+                version: "0.14.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["audio_toolbox", "core_audio"]
+            },
+            {
+                name: "cpal",
+                version: "0.18.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "cpu-cabi",
+                version: "0.1.0",
+                source: "path:wrappers/cpu",
+                features: []
+            },
+            {
+                name: "cpufeatures",
+                version: "0.3.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "crc32fast",
+                version: "1.5.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "crossbeam-utils",
+                version: "0.8.23",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "crunchy",
+                version: "0.2.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "limit_128"]
+            },
+            {
+                name: "cursor-icon",
+                version: "1.2.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "dasp_sample",
+                version: "0.11.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "data-url",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "dispatch",
+                version: "0.2.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "dispatch2",
+                version: "0.3.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "block2", "default", "libc", "objc2", "std"]
+            },
+            {
+                name: "displaydoc",
+                version: "0.2.7",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "dlib",
+                version: "0.5.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "document-features",
+                version: "0.2.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "downcast-rs",
+                version: "1.2.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "dpi",
+                version: "0.1.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "dunce",
+                version: "1.0.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "either",
+                version: "1.19.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "encoding_rs",
+                version: "0.8.44",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default"]
+            },
+            {
+                name: "endi",
+                version: "1.1.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "enumflags2",
+                version: "0.7.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["serde"]
+            },
+            {
+                name: "enumflags2_derive",
+                version: "0.7.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "equivalent",
+                version: "1.0.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "errno",
+                version: "0.3.15",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "euclid",
+                version: "0.22.14",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "event-listener",
+                version: "5.4.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "parking", "std"]
+            },
+            {
+                name: "event-listener-strategy",
+                version: "0.5.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "extended",
+                version: "0.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "fastrand",
+                version: "2.5.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "fdeflate",
+                version: "0.3.7",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "fearless_simd",
+                version: "1.3.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "fearless_simd_macros",
+                version: "0.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "ffmpeg-next",
+                version: "9.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["codec", "format", "software-resampling", "software-scaling"]
+            },
+            {
+                name: "ffmpeg-sys-next",
+                version: "9.1.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["avcodec", "avformat", "swresample", "swscale"]
+            },
+            {
+                name: "find-msvc-tools",
+                version: "0.1.16",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "flate2",
+                version: "1.1.11",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["any_impl", "default", "miniz_oxide", "runtime_detection", "rust_backend"]
+            },
+            {
+                name: "float-cmp",
+                version: "0.9.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "flume",
+                version: "0.11.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["async", "default", "eventual-fairness", "futures-core", "futures-sink", "nanorand", "select"]
+            },
+            {
+                name: "foldhash",
+                version: "0.2.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "font-types",
+                version: "0.12.7",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["bytemuck", "std"]
+            },
+            {
+                name: "fontique",
+                version: "0.12.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std", "system"]
+            },
+            {
+                name: "foreign-types",
+                version: "0.5.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "foreign-types-macros",
+                version: "0.2.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "foreign-types-shared",
+                version: "0.3.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "futures-core",
+                version: "0.3.34",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "futures-intrusive",
+                version: "0.5.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "parking_lot", "std"]
+            },
+            {
+                name: "futures-io",
+                version: "0.3.34",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "futures-lite",
+                version: "2.6.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "fastrand", "futures-io", "parking", "race", "std"]
+            },
+            {
+                name: "futures-macro",
+                version: "0.3.34",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "futures-sink",
+                version: "0.3.34",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "futures-task",
+                version: "0.3.34",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "futures-util",
+                version: "0.3.34",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "async-await", "async-await-macro", "default", "futures-macro", "slab", "std"]
+            },
+            {
+                name: "gethostname",
+                version: "1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "getrandom",
+                version: "0.2.17",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["js", "js-sys", "rdrand", "wasm-bindgen"]
+            },
+            {
+                name: "getrandom",
+                version: "0.4.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std", "sys_rng", "wasm_js"]
+            },
+            {
+                name: "glifo",
+                version: "0.5.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["png", "std"]
+            },
+            {
+                name: "glob",
+                version: "0.3.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "gpu-allocator",
+                version: "0.28.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["hashbrown", "vulkan"]
+            },
+            {
+                name: "guillotiere",
+                version: "0.7.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std", "svg_fmt"]
+            },
+            {
+                name: "half",
+                version: "2.7.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["num-traits"]
+            },
+            {
+                name: "harfrust",
+                version: "0.12.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "hashbrown",
+                version: "0.16.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["allocator-api2", "default", "default-hasher", "equivalent", "inline-more", "raw-entry"]
+            },
+            {
+                name: "hashbrown",
+                version: "0.17.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default-hasher", "inline-more", "raw-entry"]
+            },
+            {
+                name: "hermit-abi",
+                version: "0.5.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "hex",
+                version: "0.4.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "home",
+                version: "0.5.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "host-rust",
+                version: "0.1.0",
+                source: "path:wrappers/host_rust",
+                features: []
+            },
+            {
+                name: "icu_collections",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "icu_locale_core",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "zerovec"]
+            },
+            {
+                name: "icu_locale_fallback",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["compiled_data"]
+            },
+            {
+                name: "icu_locale_fallback_data",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "icu_normalizer",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["compiled_data"]
+            },
+            {
+                name: "icu_normalizer_data",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "icu_properties",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["compiled_data"]
+            },
+            {
+                name: "icu_properties_data",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "icu_provider",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "baked"]
+            },
+            {
+                name: "icu_segmenter",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["compiled_data"]
+            },
+            {
+                name: "icu_segmenter_data",
+                version: "2.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "image",
+                version: "0.25.10",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "image-webp",
+                version: "0.2.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "imagesize",
+                version: "0.15.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["aesprite", "astc", "atc", "bmp", "dds", "default", "eac", "etc2", "exr", "farbfeld", "gif", "hdr", "heif", "ico", "ilbm", "jpeg", "jxl", "ktx2", "mod", "png", "pnm", "psd", "pvrtc", "qoi", "tga", "tiff", "vtf", "webp"]
+            },
+            {
+                name: "indexmap",
+                version: "2.14.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "jni",
+                version: "0.22.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "jni-macros",
+                version: "0.22.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "jni-sys",
+                version: "0.3.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "jni-sys",
+                version: "0.4.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "jni-sys-macros",
+                version: "0.4.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "jobserver",
+                version: "0.1.35",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "js-sys",
+                version: "0.3.107",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std", "unsafe-eval"]
+            },
+            {
+                name: "kurbo",
+                version: "0.13.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "lazy_static",
+                version: "1.5.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "lazycell",
+                version: "1.3.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "libc",
+                version: "0.2.191",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "extra_traits", "std"]
+            },
+            {
+                name: "libloading",
+                version: "0.8.9",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "libm",
+                version: "0.2.16",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["arch", "default"]
+            },
+            {
+                name: "libredox",
+                version: "0.1.25",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["base", "bitflags", "call", "default", "libc", "numa", "plain", "protocol", "redox_syscall", "std"]
+            },
+            {
+                name: "linebender_resource_handle",
+                version: "0.1.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "linux-raw-sys",
+                version: "0.12.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"]
+            },
+            {
+                name: "linux-raw-sys",
+                version: "0.4.15",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["elf", "errno", "general", "ioctl", "no_std", "prctl", "system"]
+            },
+            {
+                name: "litemap",
+                version: "0.8.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc"]
+            },
+            {
+                name: "litrs",
+                version: "1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "lock_api",
+                version: "0.4.14",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["atomic_usize", "default"]
+            },
+            {
+                name: "log",
+                version: "0.4.35",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "mach2",
+                version: "0.6.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "media-rust",
+                version: "0.1.0",
+                source: "path:wrappers/media_rust",
+                features: []
+            },
+            {
+                name: "memchr",
+                version: "2.8.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "memmap2",
+                version: "0.9.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "memoffset",
+                version: "0.9.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "minimal-lexical",
+                version: "0.2.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "miniz_oxide",
+                version: "0.8.9",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "simd", "simd-adler32", "with-alloc"]
+            },
+            {
+                name: "miniz_oxide",
+                version: "0.9.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "simd", "simd-adler32", "with-alloc"]
+            },
+            {
+                name: "moxcms",
+                version: "0.8.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["avx", "avx_luts", "avx_shaper_fixed_point_paths", "avx_shaper_paths", "default", "lut", "neon", "neon_luts", "neon_shaper_fixed_point_paths", "neon_shaper_paths", "sse", "sse_luts", "sse_shaper_fixed_point_paths", "sse_shaper_paths"]
+            },
+            {
+                name: "mozjpeg",
+                version: "0.10.13",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "mozjpeg-sys",
+                version: "2.2.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "nasm_simd", "parallel", "unwinding", "with_simd"]
+            },
+            {
+                name: "multiversion_no_op",
+                version: "1.0.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "naga",
+                version: "30.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "spv-out", "wgsl-in"]
+            },
+            {
+                name: "naga-types",
+                version: "30.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "nanorand",
+                version: "0.7.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "chacha", "default", "getrandom", "pcg64", "std", "tls", "wyrand"]
+            },
+            {
+                name: "nasm-rs",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["jobserver", "parallel"]
+            },
+            {
+                name: "ndk",
+                version: "0.9.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["api-level-23", "api-level-24", "api-level-25", "api-level-26", "audio", "rwh_06"]
+            },
+            {
+                name: "ndk-context",
+                version: "0.1.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "ndk-sys",
+                version: "0.6.0+11769913",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["audio"]
+            },
+            {
+                name: "nokhwa",
+                version: "0.10.11",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["camera-sync-impl", "decoding", "input-v4l", "nokhwa-bindings-linux", "output-threaded", "parking_lot"]
+            },
+            {
+                name: "nokhwa-bindings-linux",
+                version: "0.1.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "nokhwa-core",
+                version: "0.1.9",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "mjpeg", "mozjpeg"]
+            },
+            {
+                name: "nom",
+                version: "7.1.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "num-bigint",
+                version: "0.4.8",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "num-derive",
+                version: "0.4.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "num-integer",
+                version: "0.1.47",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["i128", "std"]
+            },
+            {
+                name: "num-rational",
+                version: "0.4.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "num-bigint", "std"]
+            },
+            {
+                name: "num-traits",
+                version: "0.2.19",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "i128", "libm", "std"]
+            },
+            {
+                name: "num_cpus",
+                version: "1.17.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "num_enum",
+                version: "0.7.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "num_enum_derive",
+                version: "0.7.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["proc-macro-crate", "std"]
+            },
+            {
+                name: "objc-sys",
+                version: "0.3.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "objc2",
+                version: "0.5.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "relax-sign-encoding", "std"]
+            },
+            {
+                name: "objc2",
+                version: "0.6.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "relax-sign-encoding", "std"]
+            },
+            {
+                name: "objc2-app-kit",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["NSAccessibility", "NSAccessibilityConstants", "NSAccessibilityElement", "NSAccessibilityProtocols", "NSAppearance", "NSApplication", "NSBitmapImageRep", "NSButton", "NSColor", "NSControl", "NSCursor", "NSDragging", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSOpenGLView", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen", "NSText", "NSTextInputClient", "NSTextInputContext", "NSView", "NSWindow", "NSWindowScripting", "NSWindowTabGroup", "alloc", "bitflags", "default", "std"]
+            },
+            {
+                name: "objc2-app-kit",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["NSAlert", "NSApplication", "NSButton", "NSControl", "NSOpenPanel", "NSPanel", "NSPopUpButton", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSTextField", "NSView", "NSWindow", "alloc", "bitflags", "block2", "objc2-uniform-type-identifiers", "std"]
+            },
+            {
+                name: "objc2-audio-toolbox",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["AUComponent", "AudioCodec", "AudioComponent", "AudioFormat", "AudioOutputUnit", "AudioServices", "AudioSession", "AudioUnitProperties", "alloc", "bitflags", "libc", "objc2-core-audio", "objc2-core-audio-types", "objc2-core-foundation", "std"]
+            },
+            {
+                name: "objc2-avf-audio",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["AVAudioSession", "AVAudioSessionTypes", "alloc", "bitflags", "std"]
+            },
+            {
+                name: "objc2-cloud-kit",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["CKShareMetadata", "alloc", "bitflags", "std"]
+            },
+            {
+                name: "objc2-contacts",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "objc2-core-audio",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["AudioHardware", "AudioHardwareDeprecated", "alloc", "objc2", "objc2-core-audio-types", "objc2-foundation", "std"]
+            },
+            {
+                name: "objc2-core-audio-types",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["CoreAudioBaseTypes", "alloc", "bitflags", "objc2", "std"]
+            },
+            {
+                name: "objc2-core-data",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "bitflags", "std"]
+            },
+            {
+                name: "objc2-core-foundation",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["CFArray", "CFAttributedString", "CFAvailability", "CFBag", "CFBase", "CFBinaryHeap", "CFBitVector", "CFBundle", "CFByteOrder", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDateFormatter", "CFDictionary", "CFError", "CFFileDescriptor", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFNotificationCenter", "CFNumber", "CFNumberFormatter", "CFPlugIn", "CFPlugInCOM", "CFPreferences", "CFPropertyList", "CFRunLoop", "CFSet", "CFSocket", "CFStream", "CFString", "CFStringEncodingExt", "CFStringTokenizer", "CFTimeZone", "CFTree", "CFURL", "CFURLAccess", "CFURLEnumerator", "CFUUID", "CFUserNotification", "CFUtilities", "CFXMLNode", "CFXMLParser", "alloc", "bitflags", "block2", "default", "dispatch2", "libc", "objc2", "std"]
+            },
+            {
+                name: "objc2-core-image",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["CIColor", "CIContext", "CIImage", "alloc", "std"]
+            },
+            {
+                name: "objc2-core-location",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "objc2-core-text",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["CTFont", "CTFontCollection", "CTFontDescriptor", "bitflags"]
+            },
+            {
+                name: "objc2-encode",
+                version: "4.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "objc2-foundation",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["NSArray", "NSAttributedString", "NSBundle", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSDistributedNotificationCenter", "NSEnumerator", "NSError", "NSException", "NSExtensionContext", "NSExtensionRequestHandling", "NSFileWrapper", "NSFormatter", "NSGeometry", "NSItemProvider", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSOperation", "NSPathUtilities", "NSProcessInfo", "NSRange", "NSRunLoop", "NSScriptCommand", "NSScriptStandardSuiteCommands", "NSSet", "NSString", "NSThread", "NSURL", "NSUUID", "NSUndoManager", "NSUserActivity", "NSValue", "NSZone", "alloc", "bitflags", "block2", "default", "dispatch", "std"]
+            },
+            {
+                name: "objc2-foundation",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["FoundationErrors", "FoundationLegacySwiftCompatibility", "NSAffineTransform", "NSAppleEventDescriptor", "NSAppleEventManager", "NSAppleScript", "NSArchiver", "NSArray", "NSAttributedString", "NSAutoreleasePool", "NSBackgroundActivityScheduler", "NSBundle", "NSByteCountFormatter", "NSByteOrder", "NSCache", "NSCalendar", "NSCalendarDate", "NSCharacterSet", "NSClassDescription", "NSCoder", "NSComparisonPredicate", "NSCompoundPredicate", "NSConnection", "NSData", "NSDate", "NSDateComponentsFormatter", "NSDateFormatter", "NSDateInterval", "NSDateIntervalFormatter", "NSDebug", "NSDecimal", "NSDecimalNumber", "NSDictionary", "NSDistantObject", "NSDistributedLock", "NSDistributedNotificationCenter", "NSEnergyFormatter", "NSEnumerator", "NSError", "NSException", "NSExpression", "NSExtensionContext", "NSExtensionItem", "NSExtensionRequestHandling", "NSFileCoordinator", "NSFileHandle", "NSFileManager", "NSFilePresenter", "NSFileVersion", "NSFileWrapper", "NSFormatter", "NSGarbageCollector", "NSGeometry", "NSHFSFileTypes", "NSHTTPCookie", "NSHTTPCookieStorage", "NSHashTable", "NSHost", "NSISO8601DateFormatter", "NSIndexPath", "NSIndexSet", "NSInflectionRule", "NSInvocation", "NSItemProvider", "NSJSONSerialization", "NSKeyValueCoding", "NSKeyValueObserving", "NSKeyValueSharedObservers", "NSKeyedArchiver", "NSLengthFormatter", "NSLinguisticTagger", "NSListFormatter", "NSLocale", "NSLocalizedNumberFormatRule", "NSLock", "NSMapTable", "NSMassFormatter", "NSMeasurement", "NSMeasurementFormatter", "NSMetadata", "NSMetadataAttributes", "NSMethodSignature", "NSMorphology", "NSNetServices", "NSNotification", "NSNotificationQueue", "NSNull", "NSNumberFormatter", "NSObjCRuntime", "NSObject", "NSObjectScripting", "NSOperation", "NSOrderedCollectionChange", "NSOrderedCollectionDifference", "NSOrderedSet", "NSOrthography", "NSPathUtilities", "NSPersonNameComponents", "NSPersonNameComponentsFormatter", "NSPointerArray", "NSPointerFunctions", "NSPort", "NSPortCoder", "NSPortMessage", "NSPortNameServer", "NSPredicate", "NSProcessInfo", "NSProgress", "NSPropertyList", "NSProtocolChecker", "NSProxy", "NSRange", "NSRegularExpression", "NSRelativeDateTimeFormatter", "NSRunLoop", "NSScanner", "NSScriptClassDescription", "NSScriptCoercionHandler", "NSScriptCommand", "NSScriptCommandDescription", "NSScriptExecutionContext", "NSScriptKeyValueCoding", "NSScriptObjectSpecifiers", "NSScriptStandardSuiteCommands", "NSScriptSuiteRegistry", "NSScriptWhoseTests", "NSSet", "NSSortDescriptor", "NSSpellServer", "NSStream", "NSString", "NSTask", "NSTermOfAddress", "NSTextCheckingResult", "NSThread", "NSTimeZone", "NSTimer", "NSURL", "NSURLAuthenticationChallenge", "NSURLCache", "NSURLConnection", "NSURLCredential", "NSURLCredentialStorage", "NSURLDownload", "NSURLError", "NSURLHandle", "NSURLProtectionSpace", "NSURLProtocol", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSUbiquitousKeyValueStore", "NSUndoManager", "NSUnit", "NSUserActivity", "NSUserDefaults", "NSUserNotification", "NSUserScriptTask", "NSValue", "NSValueTransformer", "NSXMLDTD", "NSXMLDTDNode", "NSXMLDocument", "NSXMLElement", "NSXMLNode", "NSXMLNodeOptions", "NSXMLParser", "NSXPCConnection", "NSZone", "alloc", "bitflags", "block2", "default", "libc", "objc2-core-foundation", "std"]
+            },
+            {
+                name: "objc2-link-presentation",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "objc2-metal",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["MTLCommandQueue", "MTLDevice", "MTLResource", "MTLTexture", "alloc", "bitflags", "std"]
+            },
+            {
+                name: "objc2-metal",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["MTLAllocation", "MTLDevice", "MTLDrawable", "MTLGPUAddress", "MTLLibrary", "MTLPixelFormat", "MTLResidencySet", "MTLResource", "MTLTexture", "bitflags"]
+            },
+            {
+                name: "objc2-quartz-core",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["CADisplayLink", "CALayer", "CATransform3D", "alloc", "bitflags", "std"]
+            },
+            {
+                name: "objc2-quartz-core",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["CALayer", "CAMetalLayer", "bitflags", "objc2-core-foundation", "objc2-metal"]
+            },
+            {
+                name: "objc2-symbols",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "objc2-ui-kit",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["UIAccessibility", "UIAccessibilityConstants", "UIAccessibilityContainer", "UIAccessibilityElement", "UIAccessibilityIdentification", "UIApplication", "UIDevice", "UIEvent", "UIGeometry", "UIGestureRecognizer", "UIOrientation", "UIPanGestureRecognizer", "UIPinchGestureRecognizer", "UIResponder", "UIRotationGestureRecognizer", "UIScreen", "UIScreenMode", "UITapGestureRecognizer", "UITextInput", "UITextInputTraits", "UITouch", "UITraitCollection", "UIView", "UIViewController", "UIWindow", "alloc", "bitflags", "default", "std"]
+            },
+            {
+                name: "objc2-uniform-type-identifiers",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "objc2-uniform-type-identifiers",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["UTType", "alloc", "std"]
+            },
+            {
+                name: "objc2-user-notifications",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "bitflags", "std"]
+            },
+            {
+                name: "once_cell",
+                version: "1.21.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "race", "std"]
+            },
+            {
+                name: "orbclient",
+                version: "0.3.55",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "ordered-float",
+                version: "5.5.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "ordered-stream",
+                version: "0.2.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "parking",
+                version: "2.2.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "parking_lot",
+                version: "0.12.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "parking_lot_core",
+                version: "0.9.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "parlance",
+                version: "0.1.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "parley",
+                version: "0.12.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std", "system"]
+            },
+            {
+                name: "parley_data",
+                version: "0.12.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["baked"]
+            },
+            {
+                name: "parley_emoji",
+                version: "0.12.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "parley_engine",
+                version: "0.12.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "paste",
+                version: "1.0.15",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "peeking_take_while",
+                version: "0.1.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "peniko",
+                version: "0.6.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["bytemuck", "default", "std"]
+            },
+            {
+                name: "percent-encoding",
+                version: "2.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "phf",
+                version: "0.14.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "macros", "phf_macros", "std"]
+            },
+            {
+                name: "phf_generator",
+                version: "0.14.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "phf_macros",
+                version: "0.14.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "phf_shared",
+                version: "0.14.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "pico-args",
+                version: "0.5.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "eq-separator"]
+            },
+            {
+                name: "pin-project",
+                version: "1.2.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "pin-project-internal",
+                version: "1.2.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "pin-project-lite",
+                version: "0.2.18",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "piper",
+                version: "0.2.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "futures-io", "std"]
+            },
+            {
+                name: "pkg-config",
+                version: "0.3.34",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "plain",
+                version: "0.2.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "png",
+                version: "0.18.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "polling",
+                version: "3.11.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "pollster",
+                version: "0.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "pollster",
+                version: "1.0.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "polycool",
+                version: "0.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "portable-atomic",
+                version: "1.15.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "fallback", "require-cas"]
+            },
+            {
+                name: "portable-atomic-util",
+                version: "0.2.8",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default"]
+            },
+            {
+                name: "potential_utf",
+                version: "0.1.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "writeable", "zerovec"]
+            },
+            {
+                name: "presser",
+                version: "0.3.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "prettyplease",
+                version: "0.2.37",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "proc-macro-crate",
+                version: "3.5.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "proc-macro2",
+                version: "1.0.107",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "proc-macro"]
+            },
+            {
+                name: "profiling",
+                version: "1.0.18",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "pxfm",
+                version: "0.1.30",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "quick-error",
+                version: "2.0.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "quick-xml",
+                version: "0.41.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "quote",
+                version: "1.0.47",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "proc-macro"]
+            },
+            {
+                name: "r-efi",
+                version: "6.0.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "rand",
+                version: "0.10.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std", "std_rng", "sys_rng", "thread_rng"]
+            },
+            {
+                name: "rand_core",
+                version: "0.10.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "rand_distr",
+                version: "0.6.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "raw-window-handle",
+                version: "0.6.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "std"]
+            },
+            {
+                name: "raw-window-metal",
+                version: "1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "read-fonts",
+                version: "0.41.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["experimental_font_api", "std"]
+            },
+            {
+                name: "read-fonts",
+                version: "0.46.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "redox_syscall",
+                version: "0.4.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "redox_syscall",
+                version: "0.5.18",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "userspace"]
+            },
+            {
+                name: "redox_syscall",
+                version: "0.9.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "userspace"]
+            },
+            {
+                name: "regex",
+                version: "1.13.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"]
+            },
+            {
+                name: "regex-automata",
+                version: "0.4.19",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "meta", "nfa-pikevm", "nfa-thompson", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"]
+            },
+            {
+                name: "regex-syntax",
+                version: "0.8.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"]
+            },
+            {
+                name: "renderdoc-sys",
+                version: "1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "resvg",
+                version: "0.49.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "rfd",
+                version: "0.18.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["pollster", "xdg-portal"]
+            },
+            {
+                name: "rgb",
+                version: "0.8.53",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["argb", "as-bytes", "bytemuck", "default", "grb"]
+            },
+            {
+                name: "rodio",
+                version: "0.23.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "dither", "flac", "mp3", "mp4", "noise", "playback", "rand", "rand_distr", "recording", "symphonia", "symphonia-aac", "symphonia-flac", "symphonia-isomp4", "symphonia-mp3", "symphonia-ogg", "symphonia-pcm", "symphonia-vorbis", "symphonia-wav", "vorbis", "wav"]
+            },
+            {
+                name: "roxmltree",
+                version: "0.21.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "positions", "std"]
+            },
+            {
+                name: "rtrb",
+                version: "0.3.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "rustc-hash",
+                version: "1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "rustc-hash",
+                version: "2.1.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "rustc_version",
+                version: "0.4.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "rustix",
+                version: "0.38.44",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "event", "fs", "libc-extra-traits", "pipe", "process", "shm", "std", "system", "thread", "use-libc-auxv"]
+            },
+            {
+                name: "rustix",
+                version: "1.1.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "event", "fs", "net", "pipe", "process", "shm", "std", "system", "time"]
+            },
+            {
+                name: "rustversion",
+                version: "1.0.23",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "same-file",
+                version: "1.0.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "scene",
+                version: "0.1.0",
+                source: "path",
+                features: []
+            },
+            {
+                name: "scoped-tls",
+                version: "1.0.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "scopeguard",
+                version: "1.2.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "semver",
+                version: "1.0.28",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "serde",
+                version: "1.0.229",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "derive", "serde_derive", "std"]
+            },
+            {
+                name: "serde_core",
+                version: "1.0.229",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "result", "std"]
+            },
+            {
+                name: "serde_derive",
+                version: "1.0.229",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "serde_repr",
+                version: "0.1.21",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "shlex",
+                version: "1.3.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "shlex",
+                version: "2.0.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "signal-hook-registry",
+                version: "1.4.8",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "simd-adler32",
+                version: "0.3.10",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["const-generics", "default", "std"]
+            },
+            {
+                name: "simd_cesu8",
+                version: "1.2.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "simdutf8",
+                version: "0.1.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["aarch64_neon", "public_imp", "std"]
+            },
+            {
+                name: "simplecss",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "siphasher",
+                version: "1.0.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "skrifa",
+                version: "0.44.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["autohint_shaping", "std"]
+            },
+            {
+                name: "skrifa",
+                version: "0.49.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["autohint_shaping", "std"]
+            },
+            {
+                name: "slab",
+                version: "0.4.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "smallvec",
+                version: "1.16.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["const_generics", "const_new", "union"]
+            },
+            {
+                name: "smithay-client-toolkit",
+                version: "0.19.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["calloop", "calloop-wayland-source"]
+            },
+            {
+                name: "smol_str",
+                version: "0.2.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "spin",
+                version: "0.9.9",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["barrier", "default", "lazy", "lock_api", "lock_api_crate", "mutex", "once", "rwlock", "spin_mutex"]
+            },
+            {
+                name: "spirv",
+                version: "0.4.0+sdk-1.4.341.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "stable_deref_trait",
+                version: "1.2.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc"]
+            },
+            {
+                name: "static_assertions",
+                version: "1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "strict-num",
+                version: "0.1.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["approx-eq", "default", "float-cmp"]
+            },
+            {
+                name: "svg_fmt",
+                version: "0.4.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "svgtypes",
+                version: "0.16.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "symphonia",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["aac", "flac", "isomp4", "mp3", "ogg", "pcm", "symphonia-bundle-flac", "symphonia-bundle-mp3", "symphonia-codec-aac", "symphonia-codec-pcm", "symphonia-codec-vorbis", "symphonia-format-isomp4", "symphonia-format-ogg", "symphonia-format-riff", "vorbis", "wav"]
+            },
+            {
+                name: "symphonia-bundle-flac",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "symphonia-bundle-mp3",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["mp3"]
+            },
+            {
+                name: "symphonia-codec-aac",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "symphonia-codec-pcm",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "symphonia-codec-vorbis",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "symphonia-core",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "symphonia-format-isomp4",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "symphonia-format-ogg",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "symphonia-format-riff",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["wav"]
+            },
+            {
+                name: "symphonia-metadata",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "symphonia-utils-xiph",
+                version: "0.5.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "syn",
+                version: "2.0.119",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["clone-impls", "default", "derive", "extra-traits", "full", "parsing", "printing", "proc-macro", "visit-mut"]
+            },
+            {
+                name: "syn",
+                version: "3.0.10",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["clone-impls", "default", "derive", "extra-traits", "fold", "full", "parsing", "printing", "proc-macro", "visit", "visit-mut"]
+            },
+            {
+                name: "synstructure",
+                version: "0.14.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "proc-macro"]
+            },
+            {
+                name: "tempfile",
+                version: "3.27.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "getrandom"]
+            },
+            {
+                name: "thiserror",
+                version: "1.0.69",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "thiserror",
+                version: "2.0.21",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "thiserror-impl",
+                version: "1.0.69",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "thiserror-impl",
+                version: "2.0.21",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "tiny-skia",
+                version: "0.12.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "png-format", "simd", "std"]
+            },
+            {
+                name: "tiny-skia-path",
+                version: "0.12.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "tinystr",
+                version: "0.8.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "zerovec"]
+            },
+            {
+                name: "tokio",
+                version: "1.54.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["rt", "time"]
+            },
+            {
+                name: "toml_datetime",
+                version: "1.1.3+spec-1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "toml_edit",
+                version: "0.25.21+spec-1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["parse"]
+            },
+            {
+                name: "toml_parser",
+                version: "1.1.7+spec-1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "std"]
+            },
+            {
+                name: "tracing",
+                version: "0.1.44",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["attributes", "default", "std", "tracing-attributes"]
+            },
+            {
+                name: "tracing-attributes",
+                version: "0.1.31",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "tracing-core",
+                version: "0.1.36",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["once_cell", "std"]
+            },
+            {
+                name: "uds_windows",
+                version: "1.2.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "unicode-ident",
+                version: "1.0.27",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "unicode-segmentation",
+                version: "1.13.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "unicode-width",
+                version: "0.2.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["cjk", "default"]
+            },
+            {
+                name: "usvg",
+                version: "0.49.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "utf8_iter",
+                version: "1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "utf_types",
+                version: "1.0.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "uuid",
+                version: "1.29.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "serde", "std"]
+            },
+            {
+                name: "v4l",
+                version: "0.14.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "v4l2", "v4l2-sys"]
+            },
+            {
+                name: "v4l2-sys-mit",
+                version: "0.3.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "vcpkg",
+                version: "0.2.15",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "vello",
+                version: "0.11.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["wgpu"]
+            },
+            {
+                name: "vello_common",
+                version: "0.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["png", "std"]
+            },
+            {
+                name: "vello_cpu",
+                version: "0.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "png", "std", "text", "u8_pipeline"]
+            },
+            {
+                name: "vello_encoding",
+                version: "0.11.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "vello_shaders",
+                version: "0.11.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["cpu", "default", "wgsl"]
+            },
+            {
+                name: "version_check",
+                version: "0.9.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "walkdir",
+                version: "2.5.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wasi",
+                version: "0.11.1+wasi-snapshot-preview1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wasm-bindgen",
+                version: "0.2.130",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "wasm-bindgen-futures",
+                version: "0.4.80",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "wasm-bindgen-macro",
+                version: "0.2.130",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wasm-bindgen-macro-support",
+                version: "0.2.130",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wasm-bindgen-shared",
+                version: "0.2.130",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wayland-backend",
+                version: "0.3.17",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["client_system", "dlopen"]
+            },
+            {
+                name: "wayland-client",
+                version: "0.31.15",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wayland-csd-frame",
+                version: "0.3.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wayland-cursor",
+                version: "0.31.14",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wayland-protocols",
+                version: "0.32.13",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["client", "staging", "unstable", "wayland-client"]
+            },
+            {
+                name: "wayland-protocols-plasma",
+                version: "0.3.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["client", "wayland-client"]
+            },
+            {
+                name: "wayland-protocols-wlr",
+                version: "0.3.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["client", "wayland-client"]
+            },
+            {
+                name: "wayland-scanner",
+                version: "0.31.11",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wayland-sys",
+                version: "0.31.11",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["client", "dlopen", "once_cell"]
+            },
+            {
+                name: "web-sys",
+                version: "0.3.107",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["AbortController", "AbortSignal", "AudioBuffer", "AudioBufferSourceNode", "AudioContext", "AudioContextOptions", "AudioContextState", "AudioDestinationNode", "AudioNode", "AudioScheduledSourceNode", "BaseAudioContext", "Blob", "BlobPropertyBag", "CssStyleDeclaration", "Document", "DomException", "DomRect", "DomRectReadOnly", "Element", "Event", "EventTarget", "File", "FileList", "FileReader", "FocusEvent", "HtmlAnchorElement", "HtmlButtonElement", "HtmlCanvasElement", "HtmlElement", "HtmlImageElement", "HtmlInputElement", "HtmlMediaElement", "HtmlVideoElement", "ImageBitmap", "ImageBitmapOptions", "ImageBitmapRenderingContext", "ImageData", "IntersectionObserver", "IntersectionObserverEntry", "KeyboardEvent", "MediaQueryList", "MessageChannel", "MessagePort", "MouseEvent", "Navigator", "Node", "OffscreenCanvas", "OrientationLockType", "OrientationType", "PageTransitionEvent", "PermissionState", "PermissionStatus", "Permissions", "PointerEvent", "PremultiplyAlpha", "ResizeObserver", "ResizeObserverBoxOptions", "ResizeObserverEntry", "ResizeObserverOptions", "ResizeObserverSize", "Screen", "ScreenOrientation", "UiEvent", "Url", "UserActivation", "VideoFrame", "VisibilityState", "WheelEvent", "Window", "Worker", "console", "default", "std"]
+            },
+            {
+                name: "web-time",
+                version: "1.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wgpu",
+                version: "30.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std", "vulkan", "wgsl"]
+            },
+            {
+                name: "wgpu-core",
+                version: "30.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "portable-atomic", "renderdoc", "std", "vulkan", "wgpu-core-deps-windows-linux-android", "wgsl"]
+            },
+            {
+                name: "wgpu-core-deps-windows-linux-android",
+                version: "30.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["renderdoc", "vulkan"]
+            },
+            {
+                name: "wgpu-hal",
+                version: "30.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["portable-atomic", "renderdoc", "vulkan"]
+            },
+            {
+                name: "wgpu-naga-bridge",
+                version: "30.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "wgpu-types",
+                version: "30.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "which",
+                version: "4.4.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "winapi-util",
+                version: "0.1.11",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows",
+                version: "0.62.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["Win32", "Win32_Devices", "Win32_Devices_Display", "Win32_Devices_Properties", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_Security", "Win32_System", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI", "Win32_UI_Accessibility", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "default", "std"]
+            },
+            {
+                name: "windows-collections",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "windows-core",
+                version: "0.62.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "windows-future",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "windows-implement",
+                version: "0.60.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows-interface",
+                version: "0.59.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows-link",
+                version: "0.2.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows-numerics",
+                version: "0.3.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "windows-result",
+                version: "0.4.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "windows-strings",
+                version: "0.5.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "windows-sys",
+                version: "0.52.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["Win32", "Win32_Devices", "Win32_Devices_HumanInterfaceDevice", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media", "Win32_Security", "Win32_System", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Input_Touch", "Win32_UI_Shell", "Win32_UI_TextServices", "Win32_UI_WindowsAndMessaging", "default"]
+            },
+            {
+                name: "windows-sys",
+                version: "0.59.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["Win32", "Win32_Foundation", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_Networking", "Win32_Networking_WinSock", "Win32_System", "Win32_System_Threading", "default"]
+            },
+            {
+                name: "windows-sys",
+                version: "0.61.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["Wdk", "Wdk_Foundation", "Wdk_Storage", "Wdk_Storage_FileSystem", "Win32", "Win32_Foundation", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "default"]
+            },
+            {
+                name: "windows-targets",
+                version: "0.52.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows-threading",
+                version: "0.2.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows_aarch64_gnullvm",
+                version: "0.52.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows_aarch64_msvc",
+                version: "0.52.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows_i686_gnu",
+                version: "0.52.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows_i686_gnullvm",
+                version: "0.52.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows_i686_msvc",
+                version: "0.52.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows_x86_64_gnu",
+                version: "0.52.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows_x86_64_gnullvm",
+                version: "0.52.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows_x86_64_msvc",
+                version: "0.52.6",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "winit",
+                version: "0.30.13",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["ahash", "bytemuck", "memmap2", "percent-encoding", "rwh_06", "sctk", "wayland", "wayland-backend", "wayland-client", "wayland-dlopen", "wayland-protocols", "wayland-protocols-plasma", "x11", "x11-dl", "x11rb"]
+            },
+            {
+                name: "winnow",
+                version: "1.0.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "ascii", "binary", "default", "parser", "std"]
+            },
+            {
+                name: "writeable",
+                version: "0.6.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc"]
+            },
+            {
+                name: "x11-dl",
+                version: "2.21.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "x11rb",
+                version: "0.13.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["allow-unsafe-code", "as-raw-xcb-connection", "dl-libxcb", "libc", "libloading", "once_cell", "randr", "render", "resource_manager", "shape", "xfixes", "xinput", "xkb"]
+            },
+            {
+                name: "x11rb-protocol",
+                version: "0.13.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["randr", "render", "resource_manager", "shape", "std", "xfixes", "xinput", "xkb"]
+            },
+            {
+                name: "xcursor",
+                version: "0.3.11",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "xkbcommon-dl",
+                version: "0.4.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["x11"]
+            },
+            {
+                name: "xkeysym",
+                version: "0.2.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "yeslogic-fontconfig-sys",
+                version: "6.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "yoke",
+                version: "0.8.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "default", "derive", "zerofrom"]
+            },
+            {
+                name: "yoke-derive",
+                version: "0.8.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "zbus",
+                version: "5.19.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["async-executor", "async-fs", "async-io", "async-lock", "async-process", "async-task", "blocking"]
+            },
+            {
+                name: "zbus-lockstep",
+                version: "0.5.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "zbus-lockstep-macros",
+                version: "0.5.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "zbus_macros",
+                version: "5.19.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "zbus_names",
+                version: "4.3.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "zbus_xml",
+                version: "5.2.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "zcheapstr",
+                version: "1.4.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "serde"]
+            },
+            {
+                name: "zerocopy",
+                version: "0.8.66",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["derive", "simd", "zerocopy-derive"]
+            },
+            {
+                name: "zerocopy-derive",
+                version: "0.8.66",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "zerofrom",
+                version: "0.1.8",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "derive"]
+            },
+            {
+                name: "zerofrom-derive",
+                version: "0.1.8",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "zerotrie",
+                version: "0.2.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "yoke", "zerofrom"]
+            },
+            {
+                name: "zerovec",
+                version: "0.11.9",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["alloc", "derive", "yoke"]
+            },
+            {
+                name: "zerovec-derive",
+                version: "0.11.7",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "zlib-rs",
+                version: "0.6.9",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["rust-allocator", "std"]
+            },
+            {
+                name: "zune-core",
+                version: "0.5.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
+            },
+            {
+                name: "zune-jpeg",
+                version: "0.5.15",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "neon", "std", "x86"]
+            },
+            {
+                name: "zvariant",
+                version: "5.15.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "enumflags2"]
+            },
+            {
+                name: "zvariant_derive",
+                version: "5.15.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            },
+            {
+                name: "zvariant_utils",
+                version: "4.2.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default"]
+            }
+        ],
+        cargoLockDigest: "sha256:ee328233303ca720e84051ce97bcc5cb9898e7450e5190fc88a4ec73dbdd686d",
+        rustcVersion: "1.100.1",
+        llvmVersion: "23.1",
+        bridgeAbi: 5,
+        surfaceDigests: {
+            "cpu": "849270eb21fbc8ec90cb51579133315bdd6a3e7d7f4d21b02db9b8dd4b53402f",
+            "host_rust": "849270eb21fbc8ec90cb51579133315bdd6a3e7d7f4d21b02db9b8dd4b53402f",
+            "media": "849270eb21fbc8ec90cb51579133315bdd6a3e7d7f4d21b02db9b8dd4b53402f",
+            "parley": "849270eb21fbc8ec90cb51579133315bdd6a3e7d7f4d21b02db9b8dd4b53402f",
+            "vello_cpu": "849270eb21fbc8ec90cb51579133315bdd6a3e7d7f4d21b02db9b8dd4b53402f",
+        },
+    },
     sysroots: {}
 }

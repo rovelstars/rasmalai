@@ -26,7 +26,7 @@ export default {
 }
 CONFIG
 cat > "$fixture/src/main.rnx" <<'SOURCE'
-export extern fn main(): Int { return 0; }
+fn Main(): Int { return 0; }
 SOURCE
 
 (

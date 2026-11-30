@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const BRIDGE_ABI_VERSION: u32 = 4;
+pub const BRIDGE_ABI_VERSION: u32 = 5;
 pub const RUST_GRAPH_VERSION: u32 = 1;
 pub const BRIDGE_CRATE_NAME: &str = "rnx_rust_bridge";
 

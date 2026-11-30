@@ -438,7 +438,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-15
             arch: arm64
             triple: aarch64-apple-darwin
           # macos-13 was retired; macos-15-intel is the current x86_64 image.
@@ -451,11 +451,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install LLVM 23
-        run: |
-          brew install llvm@23
-          prefix="$(brew --prefix llvm@23)"
-          echo "LLVM_SYS_231_PREFIX=$prefix" >> "$GITHUB_ENV"
-          echo "$prefix/bin" >> "$GITHUB_PATH"
+        run: bash .github/scripts/install-llvm23-macos.sh
 
       - uses: dtolnay/rust-toolchain@stable
 

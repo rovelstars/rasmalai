@@ -41,9 +41,26 @@ elif [ -f /usr/share/vulkan/icd.d/lvp_icd.json ]; then
 fi
 
 backend=${RNX_BACKEND:-cranelift}
-(cd "$app/tests" && "$rnx" run --backend "$backend")
+# Run from a copy outside the stdlib workspace. Inside the workspace `rnx
+# build` reads the workspace lock, which has no entry for the test app, and a
+# Rust bridge needs a real build to publish its foreign symbols. Keep the
+# relative font path used by the tests by linking the website at the same
+# depth as the checkout.
+smoke_root="$RUNNER_TEMP/rnx-app-smoke"
+work="$smoke_root/a/b/c/d/app/tests"
+rm -rf "$smoke_root"
+mkdir -p "$work/src"
+cp "$app/tests/Project.config" "$work/Project.config"
+cp -R "$app/tests/src/." "$work/src/"
+cp -R "$app/tests/goldens" "$work/goldens"
+ln -s "$repo/website" "$smoke_root/a/website"
 
-out=$(cd "$app/tests" && "$rnx" run --backend llvm)
+(cd "$work" && "$rnx" --no-color lock)
+(cd "$work" && "$rnx" --no-color build)
+
+(cd "$work" && "$rnx" run --backend "$backend")
+
+out=$(cd "$work" && "$rnx" run --backend llvm)
 echo "$out" | grep -q "app tests: ok" || {
     echo "app tests failed under the LLVM backend" >&2
     echo "$out" >&2

@@ -21,6 +21,9 @@ exclude = [
     "compiler/runtime/wasi",
 ]
 
+[profile.release]
+lto = "thin"
+
 [workspace.package]
 edition = "2024"
 rust-version = "1.99.0"

@@ -81,7 +81,9 @@ Build from source (needs Rust stable and LLVM 23):
 cargo build --release
 ```
 
-The binary lands at `./target/release/rnx`.
+The binary lands at `./target/release/rnx`. Local release builds use ThinLTO so
+test suites and iteration stay fast. Public release jobs in `release.yml` set
+`CARGO_PROFILE_RELEASE_LTO=fat` for the shipped binaries.
 
 Building from a checkout uses `compiler/stdlib/src` as the standard library source.
 The repository-root `.cargo/config.toml` sets `RNX_VENDOR_DIR` to that directory as
