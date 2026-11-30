@@ -6,6 +6,8 @@ mod scratch;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const SYMBOL: &str = "rnx_probe_add_numbers";
+
 fn run(command: &str, args: &[&str], dir: &Path) -> Option<String> {
     let output = Command::new(command).args(args).current_dir(dir).output().ok()?;
     if !output.status.success() {
@@ -97,10 +99,15 @@ fn check_probe(probe: &Probe) {
     let entries: Vec<_> = std::fs::read_dir(&bridge).unwrap().map(|e| e.unwrap().path()).collect();
     let built = entries
         .iter()
-        .find(|dir| dir.join("src/lib.rs").is_file())
-        .expect("generated bridge source");
+        .filter(|dir| dir.join("src/lib.rs").is_file())
+        .find(|dir| {
+            std::fs::read_to_string(dir.join("src/lib.rs"))
+                .unwrap_or_default()
+                .contains(SYMBOL)
+        })
+        .expect("generated bridge source with the exported symbol");
     let bridge_source = std::fs::read_to_string(built.join("src/lib.rs")).unwrap();
-    assert!(bridge_source.contains("pub unsafe extern \"C\" fn rnx_probe_add_numbers"));
+    assert!(bridge_source.contains(&format!("pub unsafe extern \"C\" fn {SYMBOL}")));
     let wrapper = std::fs::read_to_string(built.join("wrappers/probe.rnx")).unwrap();
     assert!(wrapper.contains("as rustAddNumbers"));
     assert!(wrapper.contains("export fn addNumbers(a: Int, b: Int): Int {"));
