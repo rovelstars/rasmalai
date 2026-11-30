@@ -55,7 +55,7 @@ fn windows_host_exports() {
         .join("\n");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let def = out.join("rnx-host.def");
-    std::fs::write(&def, format!("LIBRARY rnx.exe\nEXPORTS\n{exports}\n"))
+    std::fs::write(&def, format!("EXPORTS\n{exports}\n"))
         .expect("cannot write host export definition");
     let arg = def.to_string_lossy().replace('\\', "/");
     println!("cargo:rerun-if-changed=../runtime/src");
