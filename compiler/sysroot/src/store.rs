@@ -9,6 +9,23 @@ pub const CURRENT_FILE: &str = "current";
 pub const TMP_DIR: &str = "tmp";
 const STALE_TMP: Duration = Duration::from_secs(24 * 60 * 60);
 
+// Windows rejects `:` in directory names. Unix keeps the historical layout.
+fn digest_dir_name(digest: &str) -> String {
+    if cfg!(windows) {
+        digest.replacen(':', "-", 1)
+    } else {
+        digest.to_string()
+    }
+}
+
+fn digest_from_dir_name(name: &str) -> String {
+    if cfg!(windows) {
+        name.replacen('-', ":", 1)
+    } else {
+        name.to_string()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installed {
     pub triple: String,
@@ -142,7 +159,7 @@ impl Store {
             ));
         }
         let triple = pack.target.triple.clone();
-        let final_dir = self.root.join(&triple).join(&digest);
+        let final_dir = self.root.join(&triple).join(digest_dir_name(&digest));
         if final_dir.is_dir() && verified(&final_dir, &digest) {
             self.write_current(&triple, &digest)?;
             return Ok(installed(&triple, &digest, true, final_dir));
@@ -227,12 +244,15 @@ impl Store {
             };
             let mut digests: Vec<String> = entries
                 .flatten()
-                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
-                .filter(|name| is_digest(name))
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_str().map(str::to_string)?;
+                    let digest = digest_from_dir_name(&name);
+                    is_digest(&digest).then_some(digest)
+                })
                 .collect();
             digests.sort();
             for digest in digests {
-                let path = triple_dir.join(&digest);
+                let path = triple_dir.join(digest_dir_name(&digest));
                 if !path.is_dir() {
                     continue;
                 }
@@ -247,7 +267,7 @@ impl Store {
     pub fn current(&self, triple: &str) -> Option<Installed> {
         let dir = self.triple_dir(triple)?;
         let digest = read_current(&dir)?;
-        let path = dir.join(&digest);
+        let path = dir.join(digest_dir_name(&digest));
         path.is_dir()
             .then(|| installed(triple, &digest, true, path))
     }
@@ -257,7 +277,7 @@ impl Store {
     }
 
     pub fn path_for(&self, triple: &str, digest: &str) -> Option<PathBuf> {
-        let path = self.triple_dir(triple)?.join(digest);
+        let path = self.triple_dir(triple)?.join(digest_dir_name(digest));
         path.is_dir().then_some(path)
     }
 
@@ -361,20 +381,21 @@ impl Store {
                 .flatten()
                 .filter_map(|entry| {
                     let name = entry.file_name().to_str().map(str::to_string)?;
-                    if !is_digest(&name) || !entry.path().is_dir() {
+                    let digest = digest_from_dir_name(&name);
+                    if !is_digest(&digest) || !entry.path().is_dir() {
                         return None;
                     }
                     let modified = entry
                         .metadata()
                         .and_then(|meta| meta.modified())
                         .unwrap_or(SystemTime::UNIX_EPOCH);
-                    Some((name, modified))
+                    Some((digest, modified))
                 })
                 .collect();
             digests.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
             let mut retained: BTreeSet<String> = BTreeSet::new();
             if let Some(current) = &current
-                && digests.iter().any(|(name, _)| name == current)
+                && digests.iter().any(|(digest, _)| digest == current)
             {
                 retained.insert(current.clone());
             }
@@ -386,7 +407,7 @@ impl Store {
                     retained.insert(digest.clone());
                     continue;
                 }
-                let path = triple_dir.join(digest);
+                let path = triple_dir.join(digest_dir_name(digest));
                 std::fs::remove_dir_all(&path).map_err(|e| {
                     PackError::new(
                         &self.root,
@@ -714,5 +735,14 @@ mod tests {
             let err = store.remove(triple).unwrap_err();
             assert_eq!(err.code(), diagnostics::Code::E124);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_digest_directory_name_is_filesystem_safe() {
+        let digest = "sha256:0123456789abcdef";
+        let dir = digest_dir_name(digest);
+        assert!(!dir.contains(':'), "{dir}");
+        assert_eq!(digest_from_dir_name(&dir), digest);
     }
 }

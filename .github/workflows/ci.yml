@@ -62,7 +62,9 @@ jobs:
           chmod +x llvm.sh
           sudo ./llvm.sh 23
           sudo apt-get install -y llvm-23-dev libpolly-23-dev gdb binutils lld-23 \
-            pkg-config libfontconfig1-dev libfreetype-dev fonts-dejavu-core
+            pkg-config libfontconfig1-dev libfreetype-dev fonts-dejavu-core \
+            libasound2-dev libavcodec-dev libavformat-dev libavutil-dev \
+            libswresample-dev libswscale-dev libv4l-dev
           echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - name: Install Rust

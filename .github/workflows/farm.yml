@@ -254,7 +254,7 @@ jobs:
           LLVM_SYS_231_PREFIX: /ucrt64
           RUSTFLAGS: -l ffi
         run: |
-          export PATH="$(cygpath -u "$CARGO_HOME/bin"):$PATH"
+          export PATH="$(dirname "$CARGO_EXE"):$PATH"
           "$CARGO_EXE" build --release --target x86_64-pc-windows-gnu -p cli
 
       - name: Stage the bridge
@@ -270,7 +270,7 @@ jobs:
         if: ${{ matrix.os == 'windows' }}
         shell: msys2 {0}
         run: |
-          export PATH="$(cygpath -u "$CARGO_HOME/bin"):$PATH"
+          export PATH="$(dirname "$CARGO_EXE"):$PATH"
           bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}" target/x86_64-pc-windows-gnu/release/rnx.exe
 
       - name: Upload bridge leg
