@@ -42,4 +42,5 @@ if [ "$installed" != 23 ]; then
 	exit 1
 fi
 echo "LLVM_SYS_231_PREFIX=$prefix" >> "$GITHUB_ENV"
+echo "LIBRARY_PATH=/opt/local/lib${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
 echo "$prefix/bin" >> "$GITHUB_PATH"

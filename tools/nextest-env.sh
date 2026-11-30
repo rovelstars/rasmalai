@@ -20,10 +20,10 @@ fi
 
 printf 'CARGO_BUILD_JOBS=%s\n' "$jobs" >> "$NEXTEST_ENV"
 
-# Validation builds are not shipping artifacts. Thin LTO is enough to catch
-# bridge/link problems and is markedly faster than fat LTO, so make it the
-# default for test runs. An explicit RNX_RUST_LTO_MODE in the caller wins,
-# which keeps the fat-LTO validation path available.
+# Bridge LTO stays thin in validation: it catches LTO link problems without
+# paying the fat-LTO cost. An explicit RNX_RUST_LTO_MODE in the caller wins.
+# Cargo LTO is separate and must be set by the caller; NEXTEST_ENV is applied
+# to test processes after Cargo has already built them.
 if [ -z "${RNX_RUST_LTO_MODE:-}" ]; then
     printf 'RNX_RUST_LTO_MODE=thin\n' >> "$NEXTEST_ENV"
 fi

@@ -30,6 +30,8 @@ jobs:
     name: ${{ matrix.total == 1 && 'nextest --workspace' || format('nextest --workspace ({0}/{1})', matrix.shard, matrix.total) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    env:
+      CARGO_PROFILE_RELEASE_LTO: off
     strategy:
       fail-fast: false
       matrix:
@@ -207,6 +209,8 @@ jobs:
     name: dev hot-reload tests
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      CARGO_PROFILE_RELEASE_LTO: off
     steps:
       - uses: actions/checkout@v5
 
@@ -255,6 +259,8 @@ jobs:
     name: app smoke tests
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      CARGO_PROFILE_RELEASE_LTO: off
     steps:
       - uses: actions/checkout@v5
 
@@ -296,7 +302,7 @@ jobs:
         run: sh compiler/stdlib/src/app/tools/ci-app-smoke.sh
 
       - name: MCP UI script test
-        run: cargo test --release -p cli --test mcp_ui
+        run: cargo test --release -p cli --features smoke-tests --test mcp_ui
 
   website:
     name: website checks and build

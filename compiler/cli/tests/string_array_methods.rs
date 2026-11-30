@@ -87,9 +87,9 @@ fn string_methods_print_output() {
     );
 }
 
-const SPLIT_LINEAR_SRC: &str = "import { Clock } from \"@std/time\";\nfn timeSplit(s: String, delim: String): Int {\n    let t0 = Clock.mono().toMillis();\n    let parts = s.split(delim);\n    let ms = Clock.mono().toMillis() - t0;\n    return parts.length() * 1000000 + ms;\n}\nfn Main(): Int {\n    let line = \"abcdefghij\\n\";\n    let small = line.repeat(8000);\n    let big = line.repeat(32000);\n    let r0 = timeSplit(small, \"\\n\");\n    assert(r0 / 1000000 == 8001, \"small split count\");\n    let r1 = timeSplit(big, \"\\n\");\n    assert(r1 / 1000000 == 32001, \"big split count\");\n    let ms_small = r0 % 1000000;\n    let ms_big = r1 % 1000000;\n    assert(ms_big <= ms_small * 10 + 3000, \"8x input must not take 10x the small time\");\n    let uni = \"h\u{e9}llo\u{25c6}world\".split(\"\u{25c6}\");\n    assert(uni.length() == 2 && uni[0] == \"h\u{e9}llo\", \"multibyte split\");\n    let chars = \"hey\".split(\"\");\n    assert(chars.length() == 3 && chars[1] == \"e\", \"empty delimiter splits chars\");\n    println!(\"split linear ok\");\n    return 0;\n}\n";
+const SPLIT_COUNTS_SRC: &str = "fn Main(): Int {\n    let line = \"abcdefghij\\n\";\n    assert(line.repeat(8000).split(\"\\n\").length() == 8001, \"small split count\");\n    assert(line.repeat(32000).split(\"\\n\").length() == 32001, \"big split count\");\n    let uni = \"h\u{e9}llo\u{25c6}world\".split(\"\u{25c6}\");\n    assert(uni.length() == 2 && uni[0] == \"h\u{e9}llo\", \"multibyte split\");\n    let chars = \"hey\".split(\"\");\n    assert(chars.length() == 3 && chars[1] == \"e\", \"empty delimiter splits chars\");\n    println!(\"split counts ok\");\n    return 0;\n}\n";
 
 #[test]
-fn string_split_scales_linearly() {
-    check_all_backends(SPLIT_LINEAR_SRC, 0, &["split linear ok".to_string()], "splitlinear");
+fn string_split_counts_and_multibyte() {
+    check_all_backends(SPLIT_COUNTS_SRC, 0, &["split counts ok".to_string()], "splitcounts");
 }

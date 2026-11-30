@@ -201,15 +201,7 @@ jobs:
         if: matrix.leg == 'uefi'
         run: |
           set -euo pipefail
-          firmware=""
-          for candidate in \
-            /usr/share/edk2/x64/OVMF.4m.fd \
-            /usr/share/OVMF/x64/OVMF.4m.fd \
-            /usr/share/edk2/ovmf/OVMF_CODE.fd \
-            /usr/share/OVMF/OVMF_CODE.fd \
-            /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
-            if [ -f "$candidate" ]; then firmware="$candidate"; break; fi
-          done
+          firmware="$(find /usr/share/edk2 /usr/share/OVMF -type f -name 'OVMF_CODE*.fd' -print -quit 2>/dev/null || true)"
           [ -n "$firmware" ] || { echo "no OVMF firmware at any path the boot test probes"; exit 1; }
           cargo test -p cli --test uefi_boot -- --nocapture | tee uefi.log
           if grep -qF "skipping \`uefi_pack_builds_and_boots_under_ovmf\`" uefi.log; then

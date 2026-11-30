@@ -41,11 +41,12 @@ default-filter = "not (binary(rust_dev_hmr) | binary(app_dev_hmr_ui))"
 # clamped to 1-8 (7 on the 28-core bench). Measured suite time was 421s with
 # this cap versus 513s uncapped. Nextest itself still runs at num-cpus.
 # RNX_TEST_CARGO_JOBS overrides the computed value.
-# Test runs default to ThinLTO because validation builds are not shipping
-# artifacts; an explicit RNX_RUST_LTO_MODE in the caller wins, so a fat-LTO
-# validation pass is still available. Consumer `rnx build` defaults to fat LTO
-# for the final release artifact, and dev builds have no LTO. Both LTO modes
-# pass the full suite after the global allocator was removed from bridges.
+# Bridge LTO in validation stays thin; an explicit RNX_RUST_LTO_MODE wins.
+# Cargo LTO for test binaries is separate and is set by the caller because
+# NEXTEST_ENV only reaches test processes, not the Cargo build. CI sets
+# CARGO_PROFILE_RELEASE_LTO=off: a clean build measured 48s versus 732s with
+# ThinLTO. Consumer `rnx build` defaults to fat LTO for the final release
+# artifact, and dev builds have no LTO.
 fail-fast = false
 # Safety net so one hung test cannot wedge the whole CI job (which itself
 # caps at 360 minutes). Marked slow at 15 minutes, terminated one period

@@ -16,7 +16,19 @@ fn tool(name: &str) -> Option<PathBuf> {
         return None;
     }
     let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    if path.is_empty() {
+        return None;
+    }
+    if cfg!(windows) {
+        let win = Command::new("cygpath").arg("-w").arg(&path).output().ok()?;
+        if win.status.success() {
+            let converted = String::from_utf8_lossy(&win.stdout).trim().to_string();
+            if !converted.is_empty() {
+                return Some(PathBuf::from(converted));
+            }
+        }
+    }
+    Some(PathBuf::from(path))
 }
 
 fn assemble(dir: &Path, name: &str, src: &str) -> PathBuf {

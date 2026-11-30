@@ -204,6 +204,12 @@ fn build_and_inspect(tag: &str, triple: &str, arm: bool) {
         fixture.digest
     );
     let (root, main) = project(tag);
+    let locked = run(&root, &cache, &["lock", "--target", triple]);
+    assert!(
+        locked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&locked.stderr)
+    );
     let emit = run(
         &root,
         &cache,

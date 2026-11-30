@@ -209,22 +209,22 @@ pub fn dns_lookup_error(_slot: i64) -> String {
     "DNS resolution is unsupported in WebAssembly".to_string()
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __rnx_reactor_bind_handshake(_handle: i64, _task: i64) -> i64 {
-    -1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __rnx_reactor_bind_tls_recv(_handle: i64, _max: i64, _task: i64) -> i64 {
-    -1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn __rnx_reactor_bind_tls_send(_handle: i64, _byte: i64, _task: i64) -> i64 {
-    -1
-}
-
 pub mod tls {
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_reactor_bind_handshake(_handle: i64, _task: i64) -> i64 {
+        -1
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_reactor_bind_tls_recv(_handle: i64, _max: i64, _task: i64) -> i64 {
+        -1
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_reactor_bind_tls_send(_handle: i64, _byte: i64, _task: i64) -> i64 {
+        -1
+    }
+
     pub fn tls_connect_start(_tcp_handle: i64, _domain: &str) -> i64 {
         -1
     }

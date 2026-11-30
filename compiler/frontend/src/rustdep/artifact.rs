@@ -189,8 +189,20 @@ pub fn build_bridge(
     if release {
         command.arg("--release");
     }
+    let mut rustflags = String::new();
     if inputs.lto != LtoMode::Off {
-        command.env("RUSTFLAGS", "-Clinker-plugin-lto");
+        rustflags.push_str("-Clinker-plugin-lto");
+    }
+    if inputs.host.contains("apple-darwin") {
+        if !rustflags.is_empty() {
+            rustflags.push(' ');
+        }
+        // The bridge defers host runtime symbols such as rnx_panic to the
+        // loading executable. Mach-O ld requires that intent to be explicit.
+        rustflags.push_str("-Clink-arg=-Wl,-undefined,dynamic_lookup");
+    }
+    if !rustflags.is_empty() {
+        command.env("RUSTFLAGS", rustflags);
     }
     let output = command
         .output()

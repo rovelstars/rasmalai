@@ -91,7 +91,7 @@ unsafe extern "C" fn guard_handler(sig: libc::c_int, info: *mut libc::siginfo_t,
     }
 }
 
-#[cfg(all(unix, target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn fault_rsp_in_bounds(uc: *mut libc::ucontext_t, low: usize, high: usize) -> bool {
     if uc.is_null() {
         return true;
@@ -100,7 +100,20 @@ fn fault_rsp_in_bounds(uc: *mut libc::ucontext_t, low: usize, high: usize) -> bo
     rsp >= low.saturating_sub(GUARD_ZONE_BYTES) && rsp <= high
 }
 
-#[cfg(all(unix, not(target_arch = "x86_64")))]
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn fault_rsp_in_bounds(uc: *mut libc::ucontext_t, low: usize, high: usize) -> bool {
+    if uc.is_null() {
+        return true;
+    }
+    let mcontext = unsafe { (*uc).uc_mcontext };
+    if mcontext.is_null() {
+        return true;
+    }
+    let rsp = unsafe { (*mcontext).__ss.__rsp } as usize;
+    rsp >= low.saturating_sub(GUARD_ZONE_BYTES) && rsp <= high
+}
+
+#[cfg(all(unix, not(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))))]
 fn fault_rsp_in_bounds(_uc: *mut libc::ucontext_t, _low: usize, _high: usize) -> bool {
     true
 }

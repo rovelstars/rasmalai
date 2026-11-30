@@ -209,7 +209,7 @@ jobs:
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           sudo ./llvm.sh 23
-          sudo apt-get install -y llvm-23-dev libpolly-23-dev
+          sudo apt-get install -y llvm-23-dev libpolly-23-dev gcc-aarch64-linux-gnu
           echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - name: Install LLVM 23 on macOS
@@ -235,6 +235,14 @@ jobs:
         with:
           targets: ${{ matrix.triple }}
 
+      - name: Bridge cargo into msys2 PATH
+        if: ${{ matrix.os == 'windows' }}
+        shell: pwsh
+        run: |
+          $cargo = (Get-Command cargo.exe).Path
+          $msysCargo = '/' + $cargo.Substring(0, 1).ToLower() + ($cargo.Substring(2) -replace '\\', '/')
+          "CARGO_EXE=$msysCargo" >> $env:GITHUB_ENV
+
       - name: Build rnx
         if: ${{ matrix.os != 'windows' }}
         run: cargo build --release -p cli
@@ -242,20 +250,28 @@ jobs:
       - name: Build rnx on Windows
         if: ${{ matrix.os == 'windows' }}
         shell: msys2 {0}
+        env:
+          LLVM_SYS_231_PREFIX: /ucrt64
+          RUSTFLAGS: -l ffi
         run: |
           export PATH="$(cygpath -u "$CARGO_HOME/bin"):$PATH"
-          cargo build --release -p cli
+          "$CARGO_EXE" build --release --target x86_64-pc-windows-gnu -p cli
 
       - name: Stage the bridge
         if: ${{ matrix.os != 'windows' }}
-        run: bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}"
+        run: |
+          if [ "${{ matrix.triple }}" = "aarch64-unknown-linux-gnu" ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+            export RUSTFLAGS="-C link-arg=-fuse-ld=bfd"
+          fi
+          bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}"
 
       - name: Stage the bridge on Windows
         if: ${{ matrix.os == 'windows' }}
         shell: msys2 {0}
         run: |
           export PATH="$(cygpath -u "$CARGO_HOME/bin"):$PATH"
-          bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}"
+          bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}" target/x86_64-pc-windows-gnu/release/rnx.exe
 
       - name: Upload bridge leg
         uses: actions/upload-artifact@v6
@@ -264,10 +280,20 @@ jobs:
           path: farm-stage/
 
   bridge-assemble:
-    name: assemble rust bridge index
+    name: assemble and publish rust bridge index
     needs: bridge-build
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      index_digest: ${{ steps.publish.outputs.digest }}
+    env:
+      RNX_RUST_BRIDGE_OCI: ghcr.io/rovelstars/rnx-bridge
+      RNX_OCI_PUSH_URL: https://ghcr.io
+      RNX_OCI_PUSH_USERNAME: ${{ github.actor }}
+      RNX_OCI_PUSH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
 
@@ -285,6 +311,32 @@ jobs:
 
       - name: Verify the index with rnx
         run: cargo build --release -p cli && ./target/release/rnx --no-color bridge verify bridge-index
+
+      - name: Stage bridge layers for publication
+        run: |
+          set -euo pipefail
+          while IFS= read -r triple; do
+            [ -n "$triple" ] || continue
+            src="farm-stage/$triple/rust-bridge"
+            test -d "$src"
+            dst=".rnx-cache/publish-bridge/$triple/rust-bridge"
+            mkdir -p "$dst"
+            cp "$src"/* "$dst"/
+          done < .github/scripts/bridge-targets.txt
+
+      - name: Publish rust bridge OCI index
+        id: publish
+        run: |
+          set -euo pipefail
+          digest="$(./target/release/rnx --no-color bridge publish)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Make the bridge image public
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo '{"visibility":"public"}' | gh api -X PATCH \
+            /orgs/rovelstars/packages/container/rnx-bridge --input - >/dev/null
 
       - name: Upload bridge index
         uses: actions/upload-artifact@v6

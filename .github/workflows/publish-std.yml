@@ -19,11 +19,6 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-      packages: write
-    env:
-      RNX_OCI_PUSH_URL: https://ghcr.io
-      RNX_OCI_PUSH_USERNAME: ${{ github.actor }}
-      RNX_OCI_PUSH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -66,15 +61,6 @@ jobs:
           SITE_URL: ${{ vars.SITE_URL }}
           PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN }}
         run: node scripts/publish-std.mjs
-
-      - name: Make app artifact image public
-        if: steps.publish.outcome == 'failure'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo '{"visibility":"public"}' | gh api -X PATCH \
-            /orgs/rovelstars/packages/container/rnx-stdlib-app --input - >/dev/null \
-            || echo "warning: could not set rnx-stdlib-app public"
 
       - name: Retry @std packages
         id: retry
