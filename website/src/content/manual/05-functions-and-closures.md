@@ -269,7 +269,7 @@ test fn addsUp() {
 | Item | Signature | Meaning |
 |---|---|---|
 | `async fn` | `async fn name(params): T { ... }` | returns `Promise<T>`; body runs cooperatively |
-| `await` | `await expr: Promise<T>: T` | parks at 0% CPU until settled, resumes with the value; rejection propagates |
+| `await` | `await expr: Promise<T>: T` | registers a scheduler continuation, resumes with the value when the promise settles; rejection propagates |
 | `.wait()` | `promise.wait(): Result<T, String>` | blocking bridge for synchronous callers |
 | `Promise.resolve(v)` | `Promise.resolve<T>(v: T): Promise<T>` | already-settled promise |
 

@@ -48,9 +48,9 @@ rnx run
 You will see:
 
 ```text
-Initialized project `hello` in .../hello
-  manifest: Project.config
-  entries.main: src/main.rnx
+Initialized project `hello` in .../hello.
+  manifest  Project.config
+  entry     src/main.rnx
 Next: cd hello && rnx run
 ```
 

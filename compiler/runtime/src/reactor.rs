@@ -21,11 +21,29 @@ pub(crate) struct SlotState {
 pub(crate) struct OpSlot {
     state: Mutex<SlotState>,
     cond: Condvar,
+    task: AtomicI64,
 }
 
 impl OpSlot {
     pub(crate) fn new() -> OpSlot {
-        OpSlot { state: Mutex::new(SlotState { done: false, result: -1 }), cond: Condvar::new() }
+        OpSlot {
+            state: Mutex::new(SlotState { done: false, result: -1 }),
+            cond: Condvar::new(),
+            task: AtomicI64::new(0),
+        }
+    }
+
+    pub fn bind_task(&self, task: i64) {
+        let mut s = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let prev = self.task.swap(task, Ordering::SeqCst);
+        if prev <= 0 && s.done {
+            let result = s.result;
+            drop(s);
+            signal_task(task, result);
+        }
     }
 
     pub(crate) fn complete(&self, result: i64) {
@@ -38,7 +56,12 @@ impl OpSlot {
         }
         s.done = true;
         s.result = result;
+        let task = self.task.load(Ordering::SeqCst);
+        drop(s);
         self.cond.notify_all();
+        if task > 0 {
+            signal_task(task, result);
+        }
     }
 
     pub(crate) fn park_timeout(&self, _op: Op, _handle: i64, timeout: Duration) -> i64 {
@@ -470,6 +493,24 @@ fn set_last_error(inner: &std::sync::Arc<Inner>, msg: String) {
     }
 }
 
+fn signal_task(task: i64, result: i64) {
+    let value = unsafe { super::rnx_any_box(super::TAG_INT, result as u64) };
+    unsafe { super::__rnx_sched_signal(task, value, 0) };
+}
+
+pub(crate) fn submit_op_bound(r: &Reactor, req: Request, task: i64) -> i64 {
+    req.slot.bind_task(task);
+    {
+        let mut queue = match r.inner.queue.lock() {
+            Ok(g) => g,
+            Err(_) => return -1,
+        };
+        queue.push(req);
+    }
+    let _ = r.waker.wake();
+    0
+}
+
 pub(crate) fn resolve_host(host: &str) -> Result<std::net::IpAddr, String> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(ip);
@@ -825,6 +866,89 @@ pub fn net_listener_accept_start(handle: i64) -> i64 {
 
 pub fn net_listener_accept_wait(slot_id: i64) -> i64 {
     parked_wait(&reactor().inner, slot_id, Op::Accept)
+}
+
+pub fn bind_slot_task(slot_id: i64, task: i64) -> i64 {
+    let r = reactor();
+    match r.inner.parked_slots.lock() {
+        Ok(slots) => match slots.get(&slot_id.abs()) {
+            Some((_, slot)) => {
+                slot.bind_task(task);
+                0
+            }
+            None => -1,
+        },
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_connect(handle: i64, task: i64) -> i64 {
+    submit_op_bound(
+        &reactor(),
+        Request { handle, op: Op::Connect, max: 0, byte: 0, slot: std::sync::Arc::new(OpSlot::new()) },
+        task,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_recv(handle: i64, max: i64, task: i64) -> i64 {
+    submit_op_bound(
+        &reactor(),
+        Request { handle, op: Op::Read, max, byte: 0, slot: std::sync::Arc::new(OpSlot::new()) },
+        task,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_send(handle: i64, byte: i64, task: i64) -> i64 {
+    submit_op_bound(
+        &reactor(),
+        Request { handle, op: Op::Write, max: 0, byte, slot: std::sync::Arc::new(OpSlot::new()) },
+        task,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_accept(handle: i64, task: i64) -> i64 {
+    let r = reactor();
+    match r.inner.listeners.lock() {
+        Ok(listeners) => match listeners.get(&handle) {
+            Some(entry) if !entry.closed => {}
+            _ => return -1,
+        },
+        Err(_) => return -1,
+    }
+    let slot = std::sync::Arc::new(OpSlot::new());
+    slot.bind_task(task);
+    match try_accept(&r.inner, handle) {
+        Some(stream_handle) => slot.complete(stream_handle),
+        None => {
+            let mut queue = match r.inner.queue.lock() {
+                Ok(g) => g,
+                Err(_) => return -1,
+            };
+            queue.push(Request { handle, op: Op::Accept, max: 0, byte: 0, slot });
+        }
+    }
+    let _ = r.waker.wake();
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_dns(slot_id: i64, task: i64) -> i64 {
+    let r = reactor();
+    let slot = match r.inner.dns.lock() {
+        Ok(dns) => dns.get(&slot_id).map(|e| e.slot.clone()),
+        Err(_) => None,
+    };
+    match slot {
+        Some(s) => {
+            s.bind_task(task);
+            0
+        }
+        None => -1,
+    }
 }
 
 pub(crate) fn parked_wait(inner: &std::sync::Arc<Inner>, slot_id: i64, op: Op) -> i64 {

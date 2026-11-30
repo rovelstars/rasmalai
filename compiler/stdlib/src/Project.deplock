@@ -1,0 +1,304 @@
+// Project.deplock - GENERATED AUTOMATICALLY BY RNX LOCK - DO NOT EDIT
+export default {
+    version: 3,
+    packages: [
+        {
+            name: "@std/app",
+            version: "0.3.2",
+            source: "path:app",
+            checksum: "8346977eaec6ee434616fe3453e11f9b1d19062a56fae34dc5a46b2ab7a9b8ef",
+            license: "unknown",
+            link: "static",
+            dependencies: ["cpu_cabi", "host_cabi", "media_cabi", "parley_cabi"],
+            tier: "hazard",
+            capabilities: ["env:read:RNX_DEV", "env:read:RNX_DEV_SHOT", "env:read:RNX_INSPECT", "env:read:RNX_SURFACE_SOCKET", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "net:http:*", "term:write", "unsafe:ffi", "unsafe:raw_memory"]
+        },
+        {
+            name: "@std/async",
+            version: "0.3.2",
+            source: "path:async",
+            checksum: "93fc3322808c39cd771201b9aa208d3c1e94a6156173faca5d163727fd4ba087",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/bytes",
+            version: "0.3.2",
+            source: "path:bytes",
+            checksum: "ea1bd5b9a471223aff8173bf1d6b2f2756f1973a3f21f660796300f64da85998",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/collections",
+            version: "0.3.2",
+            source: "path:collections",
+            checksum: "e66645a30f6986ae5f2ad4974c3049d70e0b4c098ca1c0456fba4eb7d026cff6",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/config",
+            version: "0.3.2",
+            source: "path:config",
+            checksum: "2030a50a6291d8ca976279cfcc4416128eb8b214616d2498f4d89702f37ad935",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/env",
+            version: "0.3.2",
+            source: "path:env",
+            checksum: "0caaa84817734365735e6639291eca181aa25c2cb1b53b923a60e4979f1d58b2",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "ambient",
+            capabilities: ["env:read:*"]
+        },
+        {
+            name: "@std/foundation",
+            version: "0.3.2",
+            source: "path:foundation",
+            checksum: "8a3e8cc7a2eb6a3d0a7c320b0f4a952bb7dfef205409d612798c358025c443ff",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/fs",
+            version: "0.3.2",
+            source: "path:fs",
+            checksum: "e99964d6907b0e6af9d4c9639c8b45ebd23130ae115f54fdc701d0ca03738e6e",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "hazard",
+            capabilities: ["fs:delegated", "fs:read:*", "fs:write:*", "term:read", "term:write", "unsafe:raw_memory"]
+        },
+        {
+            name: "@std/io",
+            version: "0.3.2",
+            source: "path:io",
+            checksum: "8b90080f303aea55fa2e8c807e3cc040d7cb3cb9d8034a0faddb76aac66e5a99",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "hazard",
+            capabilities: ["env:read:COLORTERM", "env:read:NO_COLOR", "env:read:TERM", "term:raw", "term:read", "term:write"]
+        },
+        {
+            name: "@std/json",
+            version: "0.3.2",
+            source: "path:json",
+            checksum: "f4833136e320ef474bd5d058e2615b0de1354d3516abeb6695fe9612a4b40548",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/log",
+            version: "0.3.2",
+            source: "path:log",
+            checksum: "e2acddd155036e175cdb51ed2ad6794715986595eb0c2cf8945474b1516a9903",
+            license: "unknown",
+            link: "static",
+            dependencies: ["@std/env 0.3.2", "@std/io 0.3.2"],
+            tier: "hazard",
+            capabilities: ["env:read:*", "env:read:COLORTERM", "env:read:NO_COLOR", "env:read:RNX_LOG", "env:read:TERM", "term:raw", "term:read", "term:write"]
+        },
+        {
+            name: "@std/math",
+            version: "0.3.2",
+            source: "path:math",
+            checksum: "cd707131c1a0b67e634de21076f783683a6bfecf251e64300571ff95ffb9e839",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/net",
+            version: "0.3.2",
+            source: "path:net",
+            checksum: "b3e522fe65bc71c8f9c6cde02f946974ff46eb6e01f8abf16ef2f2b484bee8ab",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/os",
+            version: "0.3.2",
+            source: "path:os",
+            checksum: "53c5f0b31d63d80c7dec393b49ea10e994d1f5d5ca4dbf496fc3e3f705034209",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/prelude",
+            version: "0.3.2",
+            source: "path:prelude",
+            checksum: "2e9614cf75cecf6c6b7f558388ac3a4ffa139bc1d732f10340858c5fb6ca6dba",
+            license: "unknown",
+            link: "static",
+            dependencies: ["@std/async 0.3.2", "@std/env 0.3.2", "@std/foundation 0.3.2", "@std/io 0.3.2", "@std/log 0.3.2", "@std/time 0.3.2"],
+            tier: "hazard",
+            capabilities: ["env:read:*", "env:read:COLORTERM", "env:read:NO_COLOR", "env:read:RNX_LOG", "env:read:TERM", "term:raw", "term:read", "term:write"]
+        },
+        {
+            name: "@std/process",
+            version: "0.3.2",
+            source: "path:process",
+            checksum: "10679844ca0ae543a53087be051e80f4315b7e40ce0a5f0d93af90395d2427a9",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "hazard",
+            capabilities: ["env:read:*", "sys:exec:*"]
+        },
+        {
+            name: "@std/random",
+            version: "0.3.2",
+            source: "path:random",
+            checksum: "1252903b06236f2bb022a18f8e2363134feffe49c81da87dafd1166e65b87ec6",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/simd",
+            version: "0.3.2",
+            source: "path:simd",
+            checksum: "ffc956ca95f854b641209b2151b4e56a6587bd61c4acd68178d78d8a201dfc54",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/sync",
+            version: "0.3.2",
+            source: "path:sync",
+            checksum: "a5ba6128afd0bc1aeb1e124b59cca69e75d45ae9674593bfa15eccbe7089fffa",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/testing",
+            version: "0.3.2",
+            source: "path:testing",
+            checksum: "1db55c5fdba84a0da8443b6530bff618c4554fee91e1ccf21e4e4d44294e14bc",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/time",
+            version: "0.3.2",
+            source: "path:time",
+            checksum: "b7404d26c6f11a3ce44b50fa2f29a19f3ae83c544276fb2158c55a8f07ee9039",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/ui",
+            version: "0.3.2",
+            source: "path:ui",
+            checksum: "14b9903f6a617d94795f249a6fb199011788c6ff2fb0937a99399a6d8a98cd9b",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "@std/web",
+            version: "0.3.2",
+            source: "path:web",
+            checksum: "2fbc07d154c2f2dedc805d918a9a9acb6f4228fb211fea683af37fa3f7b84094",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
+            tier: "pure",
+            capabilities: []
+        },
+        {
+            name: "cpu_cabi",
+            version: "",
+            source: "native:cpu_cabi#libcpu_cabi.so",
+            checksum: "",
+            license: "unknown",
+            link: "dynamic",
+            dependencies: [],
+            tier: "system",
+            capabilities: []
+        },
+        {
+            name: "host_cabi",
+            version: "",
+            source: "native:host_cabi#libhost_cabi.so",
+            checksum: "",
+            license: "unknown",
+            link: "dynamic",
+            dependencies: [],
+            tier: "system",
+            capabilities: []
+        },
+        {
+            name: "media_cabi",
+            version: "",
+            source: "native:media_cabi#libmedia_cabi.so",
+            checksum: "",
+            license: "unknown",
+            link: "dynamic",
+            dependencies: [],
+            tier: "system",
+            capabilities: []
+        },
+        {
+            name: "parley_cabi",
+            version: "",
+            source: "native:parley_cabi#libparley_cabi.so",
+            checksum: "",
+            license: "unknown",
+            link: "dynamic",
+            dependencies: [],
+            tier: "system",
+            capabilities: []
+        }
+    ],
+    sysroots: {}
+}

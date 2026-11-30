@@ -234,6 +234,10 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_int_to_str as *const () as usize,
             ),
             (
+                "rnx_uint_to_str",
+                runtime::native::rnx_uint_to_str as *const () as usize,
+            ),
+            (
                 "rnx_bool_to_str",
                 runtime::native::rnx_bool_to_str as *const () as usize,
             ),
@@ -1218,8 +1222,16 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_error_set as *const () as usize,
             ),
             (
+                "rnx_async_reject",
+                runtime::native::rnx_async_reject as *const () as usize,
+            ),
+            (
                 "rnx_error_take",
                 runtime::native::rnx_error_take as *const () as usize,
+            ),
+            (
+                "rnx_error_take_last",
+                runtime::native::rnx_error_take_last as *const () as usize,
             ),
             (
                 "rnx_error_class",
@@ -1242,8 +1254,16 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_error_set as *const () as usize,
             ),
             (
+                "rnx_async_reject",
+                runtime::native::rnx_async_reject as *const () as usize,
+            ),
+            (
                 "rnx_error_take",
                 runtime::native::rnx_error_take as *const () as usize,
+            ),
+            (
+                "rnx_error_take_last",
+                runtime::native::rnx_error_take_last as *const () as usize,
             ),
             (
                 "rnx_error_class",
@@ -1362,6 +1382,106 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_condvar_notify_all as *const () as usize,
             ),
             (
+                "__rnx_sched_register",
+                runtime::native::__rnx_sched_register as *const () as usize,
+            ),
+            (
+                "__rnx_sched_register3",
+                runtime::native::__rnx_sched_register3 as *const () as usize,
+            ),
+            (
+                "__rnx_sched_signal",
+                runtime::native::__rnx_sched_signal as *const () as usize,
+            ),
+            (
+                "__rnx_sched_signal_error",
+                runtime::native::__rnx_sched_signal_error as *const () as usize,
+            ),
+            (
+                "rnx_error_message",
+                runtime::native::rnx_error_message as *const () as usize,
+            ),
+            (
+                "rnx_error_location",
+                runtime::native::rnx_error_location as *const () as usize,
+            ),
+            (
+                "rnx_error_backtrace",
+                runtime::native::rnx_error_backtrace as *const () as usize,
+            ),
+            (
+                "rnx_error_kind",
+                runtime::native::rnx_error_kind as *const () as usize,
+            ),
+            (
+                "rnx_error_origin",
+                runtime::native::rnx_error_origin as *const () as usize,
+            ),
+            (
+                "rnx_error_frame_count",
+                runtime::native::rnx_error_frame_count as *const () as usize,
+            ),
+            (
+                "rnx_error_record_release",
+                runtime::native::rnx_error_record_release as *const () as usize,
+            ),
+            (
+                "__rnx_sched_after",
+                runtime::native::__rnx_sched_after as *const () as usize,
+            ),
+            (
+                "__rnx_sched_drain",
+                runtime::native::__rnx_sched_drain as *const () as usize,
+            ),
+            (
+                "__rnx_sched_cancel",
+                runtime::native::__rnx_sched_cancel as *const () as usize,
+            ),
+            (
+                "__rnx_future_start",
+                runtime::native::__rnx_future_start as *const () as usize,
+            ),
+            (
+                "__rnx_future_poll",
+                runtime::native::__rnx_future_poll as *const () as usize,
+            ),
+            (
+                "__rnx_future_cancel",
+                runtime::native::__rnx_future_cancel as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_bind_connect",
+                runtime::native::reactor::__rnx_reactor_bind_connect as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_bind_recv",
+                runtime::native::reactor::__rnx_reactor_bind_recv as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_bind_send",
+                runtime::native::reactor::__rnx_reactor_bind_send as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_bind_accept",
+                runtime::native::reactor::__rnx_reactor_bind_accept as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_bind_dns",
+                runtime::native::reactor::__rnx_reactor_bind_dns as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_bind_handshake",
+                runtime::native::reactor::tls::__rnx_reactor_bind_handshake as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_bind_tls_recv",
+                runtime::native::reactor::tls::__rnx_reactor_bind_tls_recv as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_bind_tls_send",
+                runtime::native::reactor::tls::__rnx_reactor_bind_tls_send as *const () as usize,
+            ),
+            (
                 "rnx_barrier_wait",
                 runtime::native::rnx_barrier_wait as *const () as usize,
             ),
@@ -1466,7 +1586,11 @@ impl<'ctx> Jit<'ctx> {
             })?;
             engine.add_global_mapping(&fv, addr);
         }
+        let used_foreign = lir::instr::used_native_symbols_pairs(lir);
         for f in &lir.foreign {
+            if !used_foreign.contains(&(f.lib.clone(), f.symbol.clone())) {
+                continue;
+            }
             let fv: FunctionValue<'ctx> = module.get_function(&f.symbol).ok_or_else(|| {
                 Diagnostic::new(
                     Code::E108,
@@ -2550,7 +2674,7 @@ fn validate_c_export(f: &Function, short: &str) -> Result<(), Diagnostic> {
     for (i, p) in f.params.iter().enumerate() {
         let ok = matches!(
             p,
-            LirType::I64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Str
+            LirType::I64 | LirType::U64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Str
         ) || matches!(p, LirType::Pointer(inner) if matches!(inner.as_ref(), LirType::I8));
         if !ok {
             return Err(Diagnostic::new(
@@ -2561,7 +2685,7 @@ fn validate_c_export(f: &Function, short: &str) -> Result<(), Diagnostic> {
     }
     if !matches!(
         f.ret,
-        LirType::I64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Void
+        LirType::I64 | LirType::U64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Void
     ) {
         return Err(Diagnostic::new(
             Code::E108,
@@ -2601,7 +2725,7 @@ fn emit_c_wrapper<'ctx>(
     let mut cparams: Vec<BasicMetadataTypeEnum> = Vec::with_capacity(params.len());
     for p in params {
         cparams.push(match p {
-            LirType::I64 | LirType::I8 => i64t.into(),
+            LirType::I64 | LirType::U64 | LirType::I8 => i64t.into(),
             LirType::F64(_) => f64t.into(),
             LirType::Bool => i8t.into(),
             LirType::Str => ptr_t.into(),
@@ -2615,7 +2739,7 @@ fn emit_c_wrapper<'ctx>(
         });
     }
     let cty = match ret {
-        LirType::I64 | LirType::I8 => i64t.fn_type(&cparams, false),
+        LirType::I64 | LirType::U64 | LirType::I8 => i64t.fn_type(&cparams, false),
         LirType::F64(_) => f64t.fn_type(&cparams, false),
         LirType::Bool => i8t.fn_type(&cparams, false),
         LirType::Void => void_t.fn_type(&cparams, false),
@@ -2652,7 +2776,7 @@ fn emit_c_wrapper<'ctx>(
             Diagnostic::new(Code::E108, format!("pub fn `{short}` missing param {i}"))
         })?;
         match p {
-            LirType::I64 | LirType::I8 => args.push(pv.into()),
+            LirType::I64 | LirType::U64 | LirType::I8 => args.push(pv.into()),
             LirType::F64(_) => {
                 let b = builder
                     .build_bit_cast(pv.into_float_value(), i64t, "b")
@@ -2764,7 +2888,7 @@ fn emit_c_wrapper<'ctx>(
             .map_err(err)?;
     }
     match ret {
-        LirType::I64 | LirType::I8 => {
+        LirType::I64 | LirType::U64 | LirType::I8 => {
             let v = match site.try_as_basic_value() {
                 ValueKind::Basic(v) => v.into_int_value(),
                 ValueKind::Instruction(_) => {
@@ -3579,6 +3703,7 @@ fn llvm_array_capturable(inner: &LirType) -> bool {
     matches!(
         inner,
         LirType::I64
+            | LirType::U64
             | LirType::Bool
             | LirType::F64(_)
             | LirType::Null
@@ -3687,7 +3812,7 @@ fn array_inline_elem(cx: &FnCx, arr: Local, elem_size: usize) -> Option<ArrElem>
     }
     match cx.ftypes.get(arr as usize) {
         Some(LirType::Array(inner)) => match **inner {
-            LirType::I64 | LirType::I8 => Some(ArrElem::I64),
+            LirType::I64 | LirType::U64 | LirType::I8 => Some(ArrElem::I64),
             LirType::F64(_) => Some(ArrElem::F64),
             _ => None,
         },
@@ -4287,6 +4412,7 @@ fn array_release_old(cx: &FnCx, lir: &Module, arr: Local, old: IntValue) -> Resu
 fn print_tag(ty: &LirType) -> u64 {
     match ty {
         LirType::I64 | LirType::I8 => runtime::native::TAG_INT as u64,
+        LirType::U64 => runtime::native::TAG_UINT as u64,
         LirType::Bool => runtime::native::TAG_BOOL as u64,
         LirType::F64(_) => runtime::native::TAG_FLOAT as u64,
         LirType::Str => runtime::native::TAG_STR as u64,

@@ -35,6 +35,7 @@ pub(super) struct FnCx<'ctx> {
     pub(super) print_val: FunctionValue<'ctx>,
     pub(super) print_str: FunctionValue<'ctx>,
     pub(super) int_to_str: FunctionValue<'ctx>,
+    pub(super) uint_to_str: FunctionValue<'ctx>,
     pub(super) float_to_str: FunctionValue<'ctx>,
     pub(super) bool_to_str: FunctionValue<'ctx>,
     pub(super) any_to_str: FunctionValue<'ctx>,

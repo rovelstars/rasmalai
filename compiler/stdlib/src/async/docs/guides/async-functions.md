@@ -45,7 +45,7 @@ The program prints `42`. A top-level `return <Int>` sets the process exit code, 
 
 ## When to use wait
 
-`wait()` is the bridge from synchronous code. It blocks the calling OS thread and returns `Result<T, String>`. Inside an `async fn`, use `await` instead. Calling `wait()` there is a compile error, because parking an event-loop task would deadlock.
+`wait()` is the bridge from synchronous code. It blocks the calling OS thread and returns `Result<T, String>`. It has no deadline, so a promise that never settles keeps it parked. Race work against `Promise.timeout(ms)` when you want a cutoff, and call `cancel(reason)` on a promise to reject it early. Cancelling a promise returned by a Rust `async fn` also releases the native future behind it. Dropping a pending promise releases that future through `deinit`. Inside an `async fn`, use `await` instead. Calling `wait()` there is a compile error, because parking an event-loop task would deadlock.
 
 `await` outside an `async fn` is `E109`, except at the top level of the entry file. Direct `.poll()` calls are `E111`; the polling model is retired.
 

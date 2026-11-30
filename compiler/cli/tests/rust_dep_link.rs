@@ -97,16 +97,17 @@ fn check_probe(probe: &Probe, expect_internalized: bool) {
     let entries: Vec<_> = std::fs::read_dir(&bridge).unwrap().map(|e| e.unwrap().path()).collect();
     let built = entries
         .iter()
-        .find(|dir| {
-            dir.join("target")
-                .join("x86_64-unknown-linux-gnu")
-                .join("release")
-                .join("librnx_rust_bridge.a")
-                .is_file()
-        })
-        .expect("release staticlib artifact");
-    let target = built.join("target").join("x86_64-unknown-linux-gnu").join("release");
-    assert!(target.join("librnx_rust_bridge.so").is_file());
+        .find(|dir| dir.join("src/lib.rs").is_file())
+        .expect("generated bridge source");
+    let target_root = match std::env::var_os("RNX_RUST_TARGET_ROOT") {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => frontend::cache::global_cache_dir().join("rust-bridge-target"),
+    };
+    let target = target_root.join("x86_64-unknown-linux-gnu").join("release");
+    let key = built.file_name().unwrap().to_string_lossy();
+    let package = format!("rnx_bridge_{key}");
+    assert!(target.join(format!("lib{package}.a")).is_file());
+    assert!(target.join(format!("lib{package}.so")).is_file());
     assert_eq!(
         built.join("librnx_rust_bridge_internal.a").is_file(),
         expect_internalized
@@ -120,10 +121,13 @@ fn check_probe(probe: &Probe, expect_internalized: bool) {
 
 #[test]
 fn lto_build_links_bitcode_and_calls_the_rust_function() {
+    unsafe { std::env::set_var("RNX_RUST_LTO", "1") };
     let Some(probe) = make_project("rust-dep-lto") else {
+        unsafe { std::env::remove_var("RNX_RUST_LTO") };
         return;
     };
     check_probe(&probe, false);
+    unsafe { std::env::remove_var("RNX_RUST_LTO") };
 }
 
 #[test]
@@ -138,14 +142,14 @@ fn native_fallback_links_an_internalized_archive() {
 
 #[test]
 fn llvm_mismatch_warns_and_uses_native_fallback() {
-    unsafe { std::env::set_var("RNX_RUSTC_LLVM", "23.1") };
+    unsafe { std::env::set_var("RNX_RUSTC_LLVM", "22.1") };
     let probe = make_project("rust-dep-mismatch");
     let Some(probe) = probe else {
         unsafe { std::env::remove_var("RNX_RUSTC_LLVM") };
         return;
     };
     assert!(
-        probe.lock_stderr.contains("rustc reports LLVM 23.1 but rnx uses LLVM 22.1"),
+        probe.lock_stderr.contains("rustc reports LLVM 22.1 but rnx uses LLVM 23.1"),
         "{}",
         probe.lock_stderr
     );

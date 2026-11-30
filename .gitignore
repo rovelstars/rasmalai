@@ -18,6 +18,7 @@ core*
 compiler/runtime/bundle/Cargo.lock
 compiler/runtime/uefi/Cargo.lock
 benches/data/benchmarks.json
+benches/harness/measure
 website/src/lib/benchmarks/pareto.json
 website/static/data/
 

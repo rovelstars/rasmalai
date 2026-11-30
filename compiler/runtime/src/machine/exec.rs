@@ -14,6 +14,7 @@ impl<'a> Machine<'a> {
             Instr::Const { dst, lit , ..} => {
                 fr.locals[*dst as usize] = match lit {
                     Lit::Int(i) => Value::Int(*i),
+                    Lit::UInt(i) => Value::UInt(*i),
                     Lit::Float(f, k) => Value::Float(*f, *k),
                     Lit::Bool(b) => Value::Bool(*b),
                     Lit::Str(s) => Value::Str(s.clone()),
@@ -83,10 +84,10 @@ impl<'a> Machine<'a> {
                     },
                 };
             }
-            Instr::Arith { op, dst, lhs, rhs, .. } => {
+            Instr::Arith { op, kind, dst, lhs, rhs, .. } => {
                 let a = fr.locals[*lhs as usize].clone();
                 let b = fr.locals[*rhs as usize].clone();
-                fr.locals[*dst as usize] = arith(*op, &a, &b)?;
+                fr.locals[*dst as usize] = arith(*op, *kind, &a, &b)?;
             }
             Instr::Fma { dst, a, b, c, .. } => {
                 let (x, xk) = num(&fr.locals[*a as usize])?;
@@ -97,10 +98,10 @@ impl<'a> Machine<'a> {
                 let r = x.mul_add(y, z);
                 fr.locals[*dst as usize] = Value::Float(r, k);
             }
-            Instr::Cmp { op, dst, lhs, rhs, .. } => {
+            Instr::Cmp { op, kind, dst, lhs, rhs, .. } => {
                 let a = fr.locals[*lhs as usize].clone();
                 let b = fr.locals[*rhs as usize].clone();
-                fr.locals[*dst as usize] = Value::Bool(cmp(*op, &a, &b)?);
+                fr.locals[*dst as usize] = Value::Bool(cmp(*op, *kind, &a, &b)?);
             }
             Instr::Not { dst, src , ..} => {
                 let v = fr.locals[*src as usize].clone();
@@ -108,7 +109,8 @@ impl<'a> Machine<'a> {
             }
             Instr::Neg { dst, src, .. } => {
                 fr.locals[*dst as usize] = match &fr.locals[*src as usize] {
-                    Value::Int(i) => Value::Int(-i),
+                    Value::Int(i) => Value::Int(i.wrapping_neg()),
+                    Value::UInt(i) => Value::UInt(i.wrapping_neg()),
                     Value::Float(f, k) => Value::Float(-f, *k),
                     v => {
                         return Err(ExecError::Fatal(format!("neg of {}", v.display())));
@@ -330,6 +332,7 @@ impl<'a> Machine<'a> {
                     };
                 } else {
                     let (slot, epoch) = self.arena.alloc(*class, vec![Value::Null; n]);
+                    self.stack_slots.insert(slot);
                     fr.locals[*dst as usize] = Value::Obj { slot, epoch };
                     self.own(fr, *dst);
                 }
@@ -716,11 +719,13 @@ impl<'a> Machine<'a> {
                 }
                 let v = fr.locals[*src as usize].clone();
                 fr.locals[*dst as usize] = v;
-                fr.owned.remove(src);
-                fr.ever_owned.remove(src);
-                match self.local_ty(fr, *dst) {
-                    LirType::Obj(_) | LirType::Array(_) | LirType::Enum(_) => self.own(fr, *dst),
-                    _ => {}
+                if (*dst as usize) >= fr.nborrowed {
+                    fr.owned.remove(src);
+                    fr.ever_owned.remove(src);
+                    match self.local_ty(fr, *dst) {
+                        LirType::Obj(_) | LirType::Array(_) | LirType::Enum(_) => self.own(fr, *dst),
+                        _ => {}
+                    }
                 }
             }
             Instr::ThreadJoin { dst, handle , ..} => {
@@ -1092,6 +1097,13 @@ impl<'a> Machine<'a> {
                 let _ = class;
                 e
             }),
+            CallTarget::Builtin(name) if name == "__rnx_debug_live_count" && argv.is_empty() => {
+                // StackAlloc keeps arena storage but is not a native heap allocation,
+                // so it must not appear in the count the JITs read from rnx_alloc.
+                let live = self.arena.live_count().saturating_sub(self.stack_slots.len())
+                    + self.arrays.live_count();
+                Ok(vec![Value::Int(live as i64)])
+            }
             CallTarget::Builtin(name) => Ok(vec![self.builtin(name, argv, span)?]),
             CallTarget::Dyn { obj, method } => {
                 let base = fr.locals[*obj as usize].clone();

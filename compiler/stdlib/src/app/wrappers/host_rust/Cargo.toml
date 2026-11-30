@@ -1,0 +1,21 @@
+[package]
+name = "host-rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "host_rust"
+crate-type = ["rlib"]
+
+[dependencies]
+winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "rwh_06"] }
+accesskit = "0.25"
+accesskit_winit = "0.34"
+raw-window-handle = "0.6"
+wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }
+vello = { version = "0.11", default-features = false, features = ["wgpu"] }
+pollster = "0.4"
+scene = { path = "../scene" }
+libc = "0.2"
+
+[workspace]

@@ -52,7 +52,7 @@ pub enum IsDecision {
 
 fn prim_tag_of(ty: &LirType) -> Option<i64> {
     match ty {
-        LirType::I64 => Some(0),
+        LirType::I64 | LirType::U64 => Some(0),
         LirType::Bool => Some(1),
         LirType::F64(_) => Some(2),
         LirType::Str => Some(3),
@@ -190,6 +190,7 @@ pub enum FloatKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LirType {
     I64,
+    U64,
     I8,
     F64(FloatKind),
     Bool,
@@ -214,6 +215,7 @@ pub enum LirType {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Lit {
     Int(i64),
+    UInt(u64),
     Float(f64, FloatKind),
     Bool(bool),
     Str(String),
@@ -248,6 +250,7 @@ pub enum CmpOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumKind {
     Int,
+    UInt,
     Float(FloatKind),
 }
 
@@ -824,6 +827,7 @@ pub struct NamespaceDesc {
 pub struct Module {
     pub classes: Vec<ClassDesc>,
     pub class_index: BTreeMap<String, usize>,
+    pub specializations: BTreeMap<(String, String), String>,
     pub interfaces: Vec<InterfaceDesc>,
     pub interface_index: BTreeMap<String, usize>,
     pub enums: Vec<EnumDesc>,
@@ -854,6 +858,32 @@ impl Module {
     }
 }
 
+/// Native (lib, symbol) pairs this module actually calls. JIT compilation
+/// uses this to resolve only foreign declarations that have a real call site.
+pub fn used_native_symbols_pairs(module: &Module) -> std::collections::BTreeSet<(String, String)> {
+    let mut out = std::collections::BTreeSet::new();
+    for function in &module.functions {
+        for block in &function.blocks {
+            for instr in &block.instrs {
+                if let Instr::Call { target: CallTarget::Foreign { lib, symbol }, .. } = instr {
+                    out.insert((lib.clone(), symbol.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Native symbols this module actually calls, limited to one foreign library.
+/// Used to generate only the C exports the compiled program references.
+pub fn used_native_symbols(module: &Module, lib: &str) -> std::collections::BTreeSet<String> {
+    used_native_symbols_pairs(module)
+        .into_iter()
+        .filter(|(target_lib, _)| target_lib == lib)
+        .map(|(_, symbol)| symbol)
+        .collect()
+}
+
 pub fn native_libs(module: &Module) -> Vec<String> {
     let mut libs: Vec<String> = module.foreign.iter().map(|f| f.lib.clone()).collect();
     libs.sort();
@@ -870,7 +900,7 @@ pub fn clean_native_lib(lib: &str) -> String {
 
 pub fn is_c_abi(ty: &LirType) -> bool {
     match ty {
-        LirType::I64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Pointer(_) => true,
+        LirType::I64 | LirType::U64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Pointer(_) | LirType::Any => true,
         _ => false,
     }
 }
@@ -888,6 +918,7 @@ pub fn elem_size(ty: &LirType) -> usize {
 pub fn pretty_kind(ty: &LirType) -> std::borrow::Cow<'static, str> {
     match ty {
         LirType::I64 | LirType::I8 => std::borrow::Cow::Borrowed("int"),
+        LirType::U64 => std::borrow::Cow::Borrowed("uint"),
         LirType::Bool => std::borrow::Cow::Borrowed("bool"),
         LirType::F64(_) => std::borrow::Cow::Borrowed("float"),
         LirType::Str => std::borrow::Cow::Borrowed("str"),
@@ -905,6 +936,7 @@ pub fn pretty_kind(ty: &LirType) -> std::borrow::Cow<'static, str> {
 pub fn pretty_kind_code(ty: &LirType) -> (u64, u64) {
     match ty {
         LirType::I64 | LirType::I8 => (1, 0),
+        LirType::U64 => (10, 0),
         LirType::Bool => (2, 0),
         LirType::F64(_) => (3, 0),
         LirType::Str => (4, 0),
@@ -1016,6 +1048,7 @@ pub fn pretty_namespace_desc(ns: &NamespaceDesc) -> String {
             NsKind::Enum => "enum".to_string(),
             NsKind::Const(lit) => match lit {
                 Lit::Int(v) => format!("int={v}"),
+                Lit::UInt(v) => format!("uint={v}"),
                 Lit::Bool(v) => format!("bool={v}"),
                 Lit::Float(v, _) => format!("float={}", v.to_bits()),
                 Lit::Str(v) => format!("str={}", ns_escape(v)),
@@ -1046,6 +1079,7 @@ pub fn parse_namespace_desc(text: &str) -> Option<(String, Vec<(String, NsKind)>
             "enum" => NsKind::Enum,
             "null" => NsKind::Const(Lit::Null),
             k if k.starts_with("int=") => k[4..].parse::<i64>().ok().map(Lit::Int).map(NsKind::Const)?,
+            k if k.starts_with("uint=") => k[5..].parse::<u64>().ok().map(Lit::UInt).map(NsKind::Const)?,
             k if k.starts_with("bool=") => k[5..].parse::<bool>().ok().map(Lit::Bool).map(NsKind::Const)?,
             k if k.starts_with("float=") => k[6..].parse::<u64>().ok().map(|b| Lit::Float(f64::from_bits(b), FloatKind::Strict)).map(NsKind::Const)?,
             k if k.starts_with("str=") => NsKind::Const(Lit::Str(ns_unescape(&k[4..]))),
@@ -1059,6 +1093,7 @@ pub fn parse_namespace_desc(text: &str) -> Option<(String, Vec<(String, NsKind)>
 pub fn type_key(ty: &LirType) -> String {
     match ty {
         LirType::I64 => "i64".to_string(),
+        LirType::U64 => "u64".to_string(),
         LirType::I8 => "i8".to_string(),
         LirType::F64(k) => format!("f64:{k:?}"),
         LirType::Bool => "bool".to_string(),

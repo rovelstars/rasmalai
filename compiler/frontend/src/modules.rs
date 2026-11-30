@@ -2349,9 +2349,28 @@ fn resolve_source(from: &Path, _base: &Path, source: &str) -> Result<PathBuf, Di
     resolve_import(from, source).map(|(target, _)| target)
 }
 
+fn virtual_package_ctx(file: &Path) -> Result<Option<(PathBuf, ProjectConfig)>, Diagnostic> {
+    let rest = file.to_string_lossy();
+    let rest = rest.strip_prefix(STD_SCOPE).unwrap_or(&rest);
+    let Some(top) = rest.split('/').next().filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    let pkg = format!("@std/{top}");
+    let Some(anchor) = std::env::current_dir()
+        .ok()
+        .map(|cwd| crate::fetch::cache_anchor(&cwd))
+    else {
+        return Ok(None);
+    };
+    let Some(dir) = crate::fetch::local_override_dir(&pkg, &anchor) else {
+        return Ok(None);
+    };
+    Ok(ProjectConfig::load_from_dir(&dir)?.map(|cfg| (dir, cfg)))
+}
+
 fn package_ctx_of(file: &Path) -> Result<Option<(PathBuf, ProjectConfig)>, Diagnostic> {
     if is_virtual(file) {
-        return Ok(None);
+        return virtual_package_ctx(file);
     }
     let dir = file.parent().unwrap_or(Path::new("."));
     match project::find_project_root(dir) {
@@ -2835,8 +2854,25 @@ pub fn clear_std_overlays() {
         .clear();
 }
 
+fn virtual_source_path(file: &Path) -> Option<PathBuf> {
+    let text = file.to_string_lossy();
+    let rest = text.strip_prefix(STD_SCOPE)?;
+    let (top, sub) = match rest.split_once('/') {
+        Some((top, sub)) => (top, Some(sub)),
+        None => (rest, None),
+    };
+    let pkg = format!("@std/{top}");
+    let (dir, cfg) = virtual_package_ctx(file).ok().flatten()?;
+    resolve_subpath_target(&dir, sub, &cfg, &pkg, &text).ok()
+}
+
 fn resolve_relative(from: &Path, source: &str) -> Result<(PathBuf, Option<PathBuf>), Diagnostic> {
-    let base = from.parent().unwrap_or(Path::new(".")).join(source);
+    let origin = if is_virtual(from) {
+        virtual_source_path(from).unwrap_or_else(|| from.to_path_buf())
+    } else {
+        from.to_path_buf()
+    };
+    let base = origin.parent().unwrap_or(Path::new(".")).join(source);
     let mut probed: Vec<PathBuf> = Vec::new();
     if base.extension().is_some() {
         probed.push(base.clone());
@@ -3028,8 +3064,13 @@ fn resolve_dep_source(
             ),
         )),
         crate::project::DependencySpec::Rust { .. } => {
+            let consumer_root = std::env::current_dir()
+                .ok()
+                .and_then(|cwd| project::find_project_root(&cwd));
             let path = crate::rustdep::rustdoc::wrapper_path(&scope_root, requested)
                 .or_else(|| crate::rustdep::rustdoc::wrapper_path(&proj_root, requested))
+                .or_else(|| consumer_root.as_ref()
+                    .and_then(|root| crate::rustdep::rustdoc::wrapper_path(root, requested)))
                 .ok_or_else(|| {
                     Diagnostic::new(
                         Code::E108,
@@ -3046,6 +3087,7 @@ fn resolve_dep_source(
                 engine: String::new(),
                 targets: Vec::new(),
                 capabilities: Vec::new(),
+                profiles: Default::default(),
                 entries: Entries { main: file, ..Default::default() },
                 registry: None,
                 registries: BTreeMap::new(),
@@ -3053,6 +3095,7 @@ fn resolve_dep_source(
                 permissions: None,
                 keywords: Vec::new(),
                 artifacts: None,
+                rust_bridge_artifacts: None,
                 license: None,
                 native_pins: BTreeMap::new(),
                 patch: None,
@@ -5656,7 +5699,7 @@ mod tests {
             host: "x86_64-unknown-linux-gnu".to_string(),
             debug: false,
             runtime_hash: "rt".to_string(),
-            llvm_version: "llvm22".to_string(),
+            llvm_version: "llvm23".to_string(),
         };
         let other_toolchain = crate::depcache::dep_toolchain_hash(Some(&prof));
         assert_ne!(other_toolchain, crate::depcache::dep_toolchain_hash(None));

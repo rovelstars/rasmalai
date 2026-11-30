@@ -2,3 +2,5 @@
 name = "stdlib"
 version = "0.3.2"
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true

@@ -8,6 +8,11 @@ export interface BenchmarkResult {
 	build: string;
 	run: string;
 	artifact: boolean;
+	user_ms?: number;
+	sys_ms?: number;
+	min_ms?: number;
+	max_ms?: number;
+	runs?: number;
 }
 
 export interface BenchmarkSnapshot {

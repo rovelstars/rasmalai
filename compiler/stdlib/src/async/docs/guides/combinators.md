@@ -45,7 +45,14 @@ let ps: Array<Promise<Int>> = [Promise.resolve(1), Promise.resolve(2)];
 println!(Promise.race<Int>(ps).wait().unwrap());
 ```
 
-The program prints `1`. An empty array never settles, so `wait()` on the result returns `Err` after its five-second timeout.
+The program prints `1`. An empty array never settles, so `wait()` on its result blocks forever. To bound a race, add a `Promise.timeout` as one of the inputs:
+
+```rnx
+let ps: Array<Promise<Int>> = [slowWork(), Promise.timeout<Int>(5000)];
+let r: Result<Int, String> = Promise.race<Int>(ps).wait();
+```
+
+The race rejects with the timeout reason when `slowWork()` takes longer than five seconds.
 
 ## Take the first payload
 

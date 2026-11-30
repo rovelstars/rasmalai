@@ -41,6 +41,20 @@ describe('buildSymbolIndex', () => {
 		const index = buildSymbolIndex([mod('x')], (m, a) => `#pkg-${a}`);
 		assert.equal(index.get('Map'), '#pkg-class-Map');
 	});
+
+	it('links built-in types to the language reference', () => {
+		const index = buildSymbolIndex([mod('x')]);
+		assert.equal(
+			index.get('Bool'),
+			'/manual/01a-prelude-and-intrinsics#foundation-types'
+		);
+		assert.ok(linkifyTypeText('Bool', index).includes('<a href="/manual/01a-prelude-and-intrinsics#foundation-types"'));
+	});
+
+	it('does not let built-ins shadow a real API symbol', () => {
+		const index = buildSymbolIndex([mod('collections')]);
+		assert.equal(index.get('Map'), '/docs/@std/collections/api#class-Map');
+	});
 });
 
 describe('linkifyProseHtml', () => {
@@ -84,11 +98,15 @@ describe('linkifyProseHtml', () => {
 			linkifyTypeText('Map<K, V>', index),
 			'<a href="/docs/@std/collections/api#class-Map" class="doc-symlink">Map</a>&lt;K, V&gt;'
 		);
+		const builtin = '/manual/01a-prelude-and-intrinsics#foundation-types';
 		assert.equal(
 			linkifyTypeText('Array<String>', index),
-			'Array&lt;String&gt;'
+			`<a href="${builtin}" class="doc-symlink">Array</a>&lt;<a href="${builtin}" class="doc-symlink">String</a>&gt;`
 		);
-		assert.equal(linkifyTypeText('Int', index), 'Int');
+		assert.equal(
+			linkifyTypeText('Int', index),
+			`<a href="${builtin}" class="doc-symlink">Int</a>`
+		);
 		assert.equal(linkifyTypeText('HttpStatus', index).includes('>HttpStatus</a>'), true);
 	});
 

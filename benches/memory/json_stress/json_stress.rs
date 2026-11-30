@@ -1,4 +1,4 @@
-// json_stress: ~1.5 MB document of 20000 flat objects,
+// json_stress: ~1.4 MB document of 20000 flat objects,
 // 5 rounds of parse + compact reserialize, checksum = byte sum of output.
 enum Val {
     Int(i64),
@@ -176,18 +176,20 @@ fn ser(o: &mut String, v: &Val) {
 }
 
 fn main() {
-    let piece = "{\"id\": 7, \"name\": \"name-7\", \"tags\": [\"a\", \"b\", \"c\"], \"score\": 1.5, \"ok\": true}";
+    let piece = "{\"id\":7,\"name\":\"name-7\",\"ok\":true,\"score\":1.5,\"tags\":[\"a\",\"b\",\"c\"]}";
     let chunk: String = (0..500).map(|_| piece).collect::<Vec<_>>().join(",");
     let doc = format!("[{}]", (0..40).map(|_| chunk.as_str()).collect::<Vec<_>>().join(","));
     println!("RESULT doclen {}", doc.len());
 
     let mut charsum: i64 = 0;
+    let mut o = String::new();
     for _ in 0..5 {
         let mut ps = Parser { b: doc.as_bytes(), pos: 0 };
         let v = ps.parse_val();
-        let mut o = String::new();
+        o.clear();
         ser(&mut o, &v);
         charsum += o.bytes().map(|b| b as i64).sum::<i64>();
     }
     println!("RESULT checksum {}", charsum);
+    println!("RESULT out {}", o);
 }

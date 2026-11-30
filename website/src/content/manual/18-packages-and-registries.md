@@ -418,6 +418,12 @@ Aliases may chain, for example `a -> b -> c`, up to 16 links. A cycle or an over
 
 A lock entry whose `alias` and `source` disagree is rejected at verify time.
 
+## Profile overrides are root-only
+
+The `profiles` block is read from the root project manifest only. The invocation root is the project root, or the resolved context root when `--context` is used. A dependency manifest never contributes profile settings.
+
+Profiles change build knobs, not package identity. They never change dependency resolution, registry choice, or `Project.deplock`, so switching between `dev` and `release` cannot change which versions are locked. `profiles` is part of the canonical `Project.config` bytes and feeds the published manifest digest. See [Profiles](/manual/16-project-and-toolchain#profiles) for the keys and precedence. The `diagnostics` block follows the same rule and changes trace rendering only.
+
 ## Local source overrides
 
 A `.vendor/<pkg>/` directory containing a `Project.config` wins over the registry cache for a registry (`version`) dependency, with no flag and no manifest change, under the same rule that already applies to git dependencies. `RNX_VENDOR_DIR` names one extra lookup directory with the same layout (`<dir>/<pkg>/Project.config`); it is checked before the project `.vendor/` directory. The first hit takes the source, and resolution performs zero network requests for that package. `rnx init` gitignores `.vendor/` alongside `.rnx-cache/`.

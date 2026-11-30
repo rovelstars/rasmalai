@@ -28,7 +28,7 @@ Inside-out, the box states:
 3. The location: file, line, and column, with a source excerpt and a `▲` pointer under the exact column.
 4. The note: the fix, what to type next.
 
-Warnings print in yellow without failing the build. Fatals (`fatal: ...`) report runtime stops, traps and failed assertions, in the same box shape with the function and span where execution stopped. Uncaught throws print as `Uncaught exception: <value>` on stderr with a `Stack trace:` section naming the stop site instead of a box. Errors stop the pipeline; when several appear, the first is fixed first, since later errors are frequently downstream echoes.
+Warnings print in yellow without failing the build. Fatals (`fatal: ...`) report runtime stops, traps and failed assertions, in the same box shape with the function and span where execution stopped. Uncaught throws print as `Uncaught exception: <value>` on stderr instead of a box. Both can carry a bounded error trace; see [Error traces](#error-traces). Errors stop the pipeline; when several appear, the first is fixed first, since later errors are frequently downstream echoes.
 
 `rnx explain` expands any code into full text plus fix:
 
@@ -37,9 +37,70 @@ rnx explain E303
 ```
 
 ```text
-E303: undefined variable
+E303  undefined variable
+
 fix: declare the variable with `let` or check the spelling
 ```
+
+## Error traces
+
+A trace lists rnx program frames innermost first, then native Rust bridge frames tagged `[native]`. Compiler-internal frames are not shown. If rnx itself is later written in rnx, showing compiler frames is a separate decision.
+
+`diagnostics.backtrace` in a profile accepts four modes. `max_frames` defaults to 8 and `max_frames_full` to 64.
+
+| Mode | Output |
+| --- | --- |
+| `off` | Byte-identical to output without traces. |
+| `auto` | rnx frames only, bounded by `max_frames`, under `stack trace (rnx, innermost first)`. |
+| `on` | rnx frames plus native frames when the backend captured them. |
+| `full` | Uses `max_frames_full`, includes native frames, and reports omitted frames. |
+
+The order is `--backtrace` > `RNX_BACKTRACE` > `profiles.<mode>` > `profiles.default` > built-in `auto`. `RUST_BACKTRACE` remains Rust's own mechanism and does not affect rnx traces. See [Profiles](/manual/16-project-and-toolchain#profiles) for the config block.
+
+The interpreter captures the real call chain. Cranelift and LLVM JIT produce one span-derived rnx frame plus a bounded native backtrace. AOT prints the uncaught message plus native frames from the runtime table but has no rnx source frames in v1. wasm and UEFI keep their stubs and degrade gracefully. A missing name prints `<unknown>`, a missing source prints `<unknown source>`, and neither changes the exit code.
+
+Native frames are painted orange through `AuraTheme`; rnx frames are plain or cyan. `NO_COLOR`, `--no-color`, `TERM=dumb`, `CLICOLOR=0`, and pipes keep the output plain. No new color variables are added.
+
+A panic in an async Rust call reaches the uncaught trace through an error record and an integer handle carried by the scheduler. `Promise.rejectForeign` keeps the string reason and `Promise.wait() -> Result<T, String>` unchanged, so a caught rejection shows the string and no native frames. Sync Rust panics keep the abort path unless the bridge was built with the internal `native_trace` flag, which is not a `Project.config` key in v1.
+
+For example, `probe` is a Rust dependency whose `boom` panics:
+
+```rnx
+import { boom } from "probe"
+
+fn leaf(): Int {
+    return boom()
+}
+
+fn Main(): Int {
+    return leaf()
+}
+```
+
+Before, a sync Rust panic aborts with the Rust hook text and no rnx trace:
+
+```text
+rnx panic: panicked at crate/src/lib.rs:2:5:
+boom from Rust
+note: run with `RUST_BACKTRACE=1` for a backtrace
+```
+
+After, with `native_trace` on and `--backtrace=on`, the same failure shows both segments:
+
+```text
+┌─ fatal: boom from Rust
+│  src/main.rnx:4:12
+│
+├─ stack trace (rnx, innermost first):
+│  #0  leaf  src/main.rnx:4:12
+│  #1  Main  src/main.rnx:8:12
+├─ native frames:
+│  #2  [native]  probe::boom  crate/src/lib.rs:2:5
+│  #3  [native]  core::panicking::panic_fmt  library/core/src/panicking.rs:75:14
+└─ 2 rnx frames, 2 native frames shown
+```
+
+`auto` would print only the rnx segment. `full` uses the larger frame limit and adds an omitted-frames tail when it truncates. With `NO_COLOR` or a pipe, the same lines print without escape sequences.
 
 ## Lexical codes (E005)
 
@@ -202,7 +263,7 @@ Adding the initializer is the fix.
 const limit: Int = 10;
 ```
 
-## Type and ownership codes (E302-E305)
+## Type and ownership codes (E302-E306)
 
 | Code | Severity | Cause | Resolution |
 |---|---|---|---|
@@ -210,6 +271,7 @@ const limit: Int = 10;
 | `E303` | error | reference to a value name with no visible declaration; applies to lowercase-led names only (`PascalCase` names are type references that single-file checks leave alone) | declare with `let` or correct the spelling |
 | `E304` | error | `return` value does not match the declared return type, with `expected`/`got` labels | align the returned value with the signature |
 | `E305` | error | implicit `Float`/`FastFloat` mix in one expression | convert explicitly with `.asFast()`/`.asStrict()` |
+| `E306` | error | integer literal out of range for its unsigned type, or implicit `Int`/`UInt` mix | use a literal in range, convert with `UInt(x)`/`Int(x)`, or cast explicitly with `as` |
 
 ```rnx
 let strict: Float = 0.5;
@@ -253,7 +315,7 @@ Capability and permission failures. The full model (capability grammar, `[permis
 
 ## Native, task, and pipeline errors (E108)
 
-Native sources, author tasks, and the publish pipeline reuse `E108`; the message always names the cause. No new codes were added for this surface.
+Native sources, author tasks, profile settings, and the publish pipeline reuse `E108`; the message always names the cause. No new codes were added for this surface.
 
 | Message (abridged) | Cause | Resolution |
 |---|---|---|
@@ -271,6 +333,9 @@ Native sources, author tasks, and the publish pipeline reuse `E108`; the message
 | `` --artifact asserts X, the pipeline pushed Y`` | hand-copied digest disagrees with the fresh push | drop the flag and let the pipeline capture the digest |
 | `` pipeline: staged file `...` must live at `.rnx-cache/publish/<target>/<role>/<title>``` | a staged file is outside the layout | move it under the target/role/title path |
 | `` artifact push failed ...`` | the OCI endpoint rejected a blob, manifest, or index PUT | check `RNX_OCI_PUSH_URL`, the token, and the repo name |
+| `` unknown profile `prod` in `profiles` `` | profile name outside the accepted set | use `default`, `dev`, `debug`, `release`, `bench`, `test`, `run`, `check`, or `repl` |
+| `` profiles.dev: unknown key `ltoz` `` | misspelled or unsupported profile key | use `lto`, `opt_level`, `debug`, `jobs`, `memory_cap`, `native_prefer`, or `diagnostics` |
+| `` profiles.release.lto: expected 'off', 'thin', or 'fat' `` | wrong value type or value | use one of the accepted values in the message |
 
 ## Containment warnings (W202)
 

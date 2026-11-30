@@ -1,7 +1,14 @@
+pub mod abi;
 pub mod artifact;
 pub mod bridge;
+pub mod bridge_targets;
+pub mod build_layout;
 pub mod docs;
+pub mod oci_bridge;
 pub mod graph;
+pub mod infer;
 pub mod rustdoc;
+pub mod surface;
 pub mod toolchain;
+pub mod usage;
 pub mod wrapper;

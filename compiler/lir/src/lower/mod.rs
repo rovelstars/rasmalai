@@ -160,6 +160,7 @@ struct GenericSig {
 #[derive(Clone, Copy, PartialEq)]
 enum Simple {
     Int,
+    UInt,
     Strict,
     Fast,
     Other,
@@ -315,6 +316,16 @@ fn switch_ty_name(ty: &LirType) -> String {
     }
 }
 
+pub(super) fn unsigned_width(t: &A::Type) -> Option<u32> {
+    match t.path.first().map(|s| s.rsplit('.').next().unwrap_or(s))? {
+        "UInt8" => Some(8),
+        "UInt16" => Some(16),
+        "UInt32" => Some(32),
+        "UInt" | "UInt64" => Some(64),
+        _ => None,
+    }
+}
+
 fn map_ty(t: &A::Type) -> LirType {
     if t.fn_sig.is_some() {
         return LirType::Closure;
@@ -339,8 +350,8 @@ fn map_ty(t: &A::Type) -> LirType {
     }
     let base = match t.path.first().map(|s| s.as_str()).map(|h| h.rsplit('.').next().unwrap_or(h)) {
         Some("Int") | Some("Int64") | Some("Int32") | Some("Int16") | Some("Int8")
-        | Some("UInt") | Some("UInt64") | Some("UInt32") | Some("UInt16") | Some("UInt8")
         | Some("Short") => LirType::I64,
+        Some("UInt") | Some("UInt64") | Some("UInt32") | Some("UInt16") | Some("UInt8") => LirType::U64,
         Some("Byte") => LirType::I8,
         Some("Float") | Some("Float32") => LirType::F64(FloatKind::Strict),
         Some("FastFloat") | Some("FastFloat32") => LirType::F64(FloatKind::Fast),
@@ -492,6 +503,7 @@ fn intrin_sig(n: &str) -> Option<(usize, LirType, Simple)> {
 fn simple_of(ty: &LirType) -> Simple {
     match ty {
         LirType::I64 | LirType::I8 => Simple::Int,
+        LirType::U64 => Simple::UInt,
         LirType::F64(FloatKind::Strict) => Simple::Strict,
         LirType::F64(FloatKind::Fast) => Simple::Fast,
         _ => Simple::Other,
@@ -629,6 +641,7 @@ struct Builder<'a> {
     nub: BTreeSet<Local>,
     precise: BTreeMap<Local, LirType>,
     local_targs: BTreeMap<Local, Vec<LirType>>,
+    expected_specialization: Option<(String, Vec<String>)>,
     var_targs: BTreeMap<String, Vec<LirType>>,
     targ_log: Vec<(String, Option<Vec<LirType>>)>,
     scope_marks: Vec<usize>,
@@ -946,6 +959,7 @@ impl Lower {
             let lit = self.const_lit(&value)?;
             let lt = match &lit {
                 Lit::Int(_) => LirType::I64,
+                Lit::UInt(_) => LirType::U64,
                 Lit::Float(_, _) => LirType::F64(FloatKind::Strict),
                 Lit::Bool(_) => LirType::Bool,
                 Lit::Str(_) => LirType::Str,
@@ -962,6 +976,8 @@ impl Lower {
                 let ok = matches!(
                     (want.rsplit('.').next().unwrap_or(want), &lit),
                     ("Int", Lit::Int(_))
+                        | ("UInt64", Lit::UInt(_))
+                        | ("UInt", Lit::UInt(_))
                         | ("Float", Lit::Float(_, _))
                         | ("Bool", Lit::Bool(_))
                         | ("String", Lit::Str(_))
@@ -981,6 +997,7 @@ impl Lower {
                     lt.clone(),
                     match lt {
                         LirType::I64 => Simple::Int,
+                        LirType::U64 => Simple::UInt,
                         LirType::F64(_) => Simple::Strict,
                         _ => Simple::Other,
                     },
@@ -992,7 +1009,10 @@ impl Lower {
 
     fn const_lit(&self, e: &A::Spanned<A::Expr>) -> Result<Lit, Diagnostic> {
         match &e.node {
-            A::Expr::Int(n) => Ok(Lit::Int(*n)),
+            A::Expr::Int(n) if *n > i64::MAX as i128 && *n <= u64::MAX as i128 => Ok(Lit::UInt(*n as u64)),
+            A::Expr::Int(n) => i64::try_from(*n)
+                .map(Lit::Int)
+                .map_err(|_| Lower::derr(Code::E306, "integer literal exceeds the 64-bit range", e.span)),
             A::Expr::Float(x) => Ok(Lit::Float(*x, FloatKind::Strict)),
             A::Expr::Bool(b) => Ok(Lit::Bool(*b)),
             A::Expr::Interp(parts) => {
@@ -1116,6 +1136,26 @@ impl Lower {
     }
 }
 impl Lower {
+    fn record_specialization(&mut self, name: &str, attrs: &[A::Attr]) {
+        for attr in attrs {
+            if attr.name != "RustSpecialization" || attr.args.len() != 2 {
+                continue;
+            }
+            let (A::Expr::Ident(facade), A::Expr::Ident(nominal)) =
+                (&attr.args[0].node, &attr.args[1].node)
+            else {
+                continue;
+            };
+            let key = frontend::rustdep::docs::canonical_specialization_name(nominal);
+            let Some(base) = name.strip_suffix(&key) else {
+                continue;
+            };
+            if base.rsplit('.').next() == Some(facade.as_str()) {
+                self.out.specializations.insert((base.to_string(), key), name.to_string());
+            }
+        }
+    }
+
     fn classes(&mut self, m: &A::Module) -> Result<(), Diagnostic> {
         for decl in &m.decls {
             if let A::Decl::Enum { name, type_params, members, .. } = &decl.node {
@@ -1129,8 +1169,12 @@ impl Lower {
                     name,
                     type_params,
                     members,
+                    attrs,
                     ..
-                } => self.class_desc(name, type_params, members, false)?,
+                } => {
+                    self.record_specialization(name, attrs);
+                    self.class_desc(name, type_params, members, false)?
+                }
                 A::Decl::Struct { name, type_params, members, .. } => {
                     self.class_desc(name, type_params, members, true)?
                 }

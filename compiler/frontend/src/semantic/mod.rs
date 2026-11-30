@@ -313,9 +313,10 @@ fn check_returns_for_fn(
     ret: &Option<Type>,
     body: &FnBody,
     allow_this: bool,
+    is_async: bool,
     sig_span: Span,
 ) {
-    checker.walk_fn_body(params, ret, body, allow_this, sig_span);
+    checker.walk_fn_body(params, ret, body, allow_this, is_async, sig_span);
 }
 
 fn collect_let_names(module: &Module) -> BTreeSet<String> {
@@ -791,7 +792,7 @@ fn run_scope_check_with<'m>(
         let file = decl_file(files, decl.span);
         match &decl.node {
             Decl::Fn(f) => {
-                check_returns_for_fn(&mut checker, &f.params, &f.ret, &f.body, false, decl.span);
+                check_returns_for_fn(&mut checker, &f.params, &f.ret, &f.body, false, f.is_async, decl.span);
             }
             Decl::Class { members, .. } | Decl::Struct { members, .. } => {
                 let ctors = members
@@ -813,7 +814,7 @@ fn run_scope_check_with<'m>(
                 for m in members {
                     match &m.node {
                         ClassMember::Method(f) => {
-                            check_returns_for_fn(&mut checker, &f.params, &f.ret, &f.body, true, m.span);
+                            check_returns_for_fn(&mut checker, &f.params, &f.ret, &f.body, true, f.is_async, m.span);
                         }
                         ClassMember::Field(fd) => {
                             if let Some(t) = &fd.ty {
@@ -824,7 +825,7 @@ fn run_scope_check_with<'m>(
                             }
                         }
                         ClassMember::Init { params, body } => {
-                            checker.walk_fn_body(params, &None, &FnBody::Block(body.clone()), true, m.span);
+                            checker.walk_fn_body(params, &None, &FnBody::Block(body.clone()), true, false, m.span);
                         }
                         ClassMember::Deinit(b) => {
                             checker.scopes.push(BTreeMap::new());
@@ -835,7 +836,7 @@ fn run_scope_check_with<'m>(
                             checker.scopes.pop();
                         }
                         ClassMember::OnReload { params, body } => {
-                            checker.walk_fn_body(params, &None, &FnBody::Block(body.clone()), true, m.span);
+                            checker.walk_fn_body(params, &None, &FnBody::Block(body.clone()), true, false, m.span);
                         }
                     }
                 }
@@ -1119,4 +1120,36 @@ fn check_scopes(
             .cmp(b.code.as_str())
             .then(a.message.cmp(&b.message))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_fn_wrapped_return_accepts_inner_value() {
+        let module = crate::parser::Parser::parse_module(
+            "async fn Twice(x: Int): Promise<Int> { return x * 2; }",
+        )
+        .unwrap();
+        assert!(check(&module).iter().all(|d| d.code != Code::E304));
+    }
+
+    #[test]
+    fn async_fn_bare_return_accepts_inner_value() {
+        let module = crate::parser::Parser::parse_module(
+            "async fn Twice(x: Int): Int { return x * 2; }",
+        )
+        .unwrap();
+        assert!(check(&module).iter().all(|d| d.code != Code::E304));
+    }
+
+    #[test]
+    fn plain_fn_wrapped_return_rejects_inner_value() {
+        let module = crate::parser::Parser::parse_module(
+            "fn Twice(x: Int): Promise<Int> { return x * 2; }",
+        )
+        .unwrap();
+        assert!(check(&module).iter().any(|d| d.code == Code::E304));
+    }
 }

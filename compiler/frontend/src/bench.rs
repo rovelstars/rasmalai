@@ -9,7 +9,7 @@ fn ident(name: &str) -> A::Spanned<A::Expr> {
 }
 
 fn intlit(n: i64) -> A::Spanned<A::Expr> {
-    sp(A::Expr::Int(n), Z)
+    sp(A::Expr::Int(n as i128), Z)
 }
 
 fn floatlit(n: f64) -> A::Spanned<A::Expr> {

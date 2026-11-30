@@ -29,11 +29,7 @@ fn Main(): Int {
 const CONFIG: &str = r#"export default {
     project: { name: "mcp-ui", version: "0.1.0" },
     entries: { main: "main.rnx" },
-    dependencies: {
-        cpu_cabi: { native: "cpu_cabi", system: true, version: ">=0.1.0" },
-        host_cabi: { native: "host_cabi", system: true, version: ">=0.1.0" },
-        parley_cabi: { native: "parley_cabi", system: true, version: ">=0.1.0" },
-    },
+    dependencies: {},
 }
 "#;
 
@@ -49,51 +45,43 @@ fn repo() -> PathBuf {
         .expect("repo root")
 }
 
-fn wrapper_has_symbol(lib: &str, symbol: &str) -> bool {
-    let path = repo().join(".rnx-cache/wrappers").join(lib);
-    if !path.exists() {
-        return false;
-    }
-    let Ok(out) = Command::new("nm")
-        .args(["-D", path.to_string_lossy().as_ref()])
-        .output()
-    else {
-        return false;
-    };
-    out.status.success()
-        && String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .any(|line| line.split_whitespace().last() == Some(symbol))
-}
+
 
 #[test]
 fn ui_script_runs_headless_through_run() {
-    let wrappers = repo().join(".rnx-cache/wrappers");
-    if ["libcpu_cabi.so", "libhost_cabi.so", "libparley_cabi.so"]
-        .iter()
-        .any(|lib| !wrappers.join(lib).exists())
-        || !wrapper_has_symbol("libparley_cabi.so", "parley_layout")
-    {
-        eprintln!("skipping: native wrappers are not built for this compiler");
-        return;
-    }
     let dir = crate::scratch::dir("mcp-ui");
     std::fs::write(dir.join("main.rnx"), APP).unwrap();
     std::fs::write(dir.join("Project.config"), CONFIG).unwrap();
     let wrappers = repo().join(".rnx-cache/wrappers");
-    let out = Command::new(rnx())
-        .args(["run", "main.rnx"])
+    let lock = Command::new(rnx())
+        .arg("lock")
         .current_dir(&dir)
         .env("NO_COLOR", "1")
+        .env("RNX_VENDOR_DIR", repo().join("compiler/stdlib/src"))
+        .env("PKG_CONFIG_PATH", &wrappers)
+        .output()
+        .expect("lock rnx");
+    assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
+    let build = Command::new(rnx())
+        .arg("build")
+        .current_dir(&dir)
+        .env("NO_COLOR", "1")
+        .env("RNX_VENDOR_DIR", repo().join("compiler/stdlib/src"))
+        .env("PKG_CONFIG_PATH", &wrappers)
+        .env("LD_LIBRARY_PATH", &wrappers)
+        .env("LIBRARY_PATH", &wrappers)
+        .output()
+        .expect("build rnx");
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let out = Command::new(dir.join(".rnx-cache/build/release/mcp-ui"))
+        .current_dir(&dir)
         .env(
             "RNX_UI_SCRIPT",
             "press:button:Add;wait:2;assert:button:Add",
         )
-        .env("RNX_VENDOR_DIR", repo().join("compiler/stdlib/src"))
-        .env("PKG_CONFIG_PATH", &wrappers)
         .env("LD_LIBRARY_PATH", &wrappers)
         .output()
-        .expect("run rnx");
+        .expect("run mcp-ui");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}{stdout}");

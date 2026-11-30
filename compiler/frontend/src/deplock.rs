@@ -363,8 +363,28 @@ fn collect_graph(
     Ok(nodes.into_values().collect())
 }
 
-fn resolve_rust_graph(root: &Path, configs: &[&ProjectConfig]) -> Result<Option<RustGraph>, Diagnostic> {
-    if !configs.iter().any(|config| !graph::requests_from_config(config).is_empty()) {
+pub fn resolve_rust_graph_for_configs(root: &Path, configs: &[(&Path, &ProjectConfig)]) -> Result<Option<RustGraph>, Diagnostic> {
+    resolve_rust_graph(root, configs)
+}
+
+pub fn grant_imported_rust_capabilities(lock: &mut ProjectDepLock, package: &str) {
+    let Some(entry) = lock.packages.iter_mut().find(|entry| entry.name == package) else {
+        return;
+    };
+    for cap in ["unsafe:ffi", "unsafe:raw_memory"] {
+        if !entry.capabilities.iter().any(|name| name == cap) {
+            entry.capabilities.push(cap.to_string());
+        }
+    }
+    entry.capabilities.sort();
+    let caps: BTreeSet<_> = entry.capabilities.iter()
+        .filter_map(|name| crate::security::parse_cap(name).ok())
+        .collect();
+    entry.tier = crate::security::tier_of_caps(&caps).to_string();
+}
+
+fn resolve_rust_graph(root: &Path, configs: &[(&Path, &ProjectConfig)]) -> Result<Option<RustGraph>, Diagnostic> {
+    if !configs.iter().any(|(dir, config)| !graph::requests_from_config(config, dir).is_empty()) {
         return Ok(None);
     }
     let toolchain = crate::rustdep::toolchain::detect_toolchain()
@@ -663,7 +683,7 @@ impl ProjectDepLock {
     ) -> Result<ProjectDepLock, Diagnostic> {
         let have = existing_have(root);
         let mut lock = nodes_to_lock(collect_graph(root, config, &have, prefer, overrides, &BTreeMap::new())?)?;
-        lock.rust = resolve_rust_graph(root, &[config])?;
+        lock.rust = resolve_rust_graph(root, &[(root, config)])?;
         Ok(lock)
     }
 
@@ -690,7 +710,7 @@ impl ProjectDepLock {
     ) -> Result<ProjectDepLock, Diagnostic> {
         let have = existing_have(ws_root);
         let mut lock = nodes_to_lock(collect_workspace_graph(ws_root, members, &have, prefer, overrides, &BTreeMap::new())?)?;
-        let configs: Vec<&ProjectConfig> = members.values().map(|(_, config)| config).collect();
+        let configs: Vec<(&Path, &ProjectConfig)> = members.values().map(|(dir, config)| (dir.as_path(), config)).collect();
         lock.rust = resolve_rust_graph(ws_root, &configs)?;
         Ok(lock)
     }
@@ -985,7 +1005,7 @@ pub fn verify_lock_with(
 ) -> Result<(), Diagnostic> {
     let have = lock_have(Some(lock));
     check_nodes(collect_graph(root, config, &have, prefer, &BTreeMap::new(), &registry_pins(lock))?, lock)?;
-    graph::verify_rust_graph(config, lock.rust.as_ref())?;
+    graph::verify_rust_graph(config, root, lock.rust.as_ref())?;
     verify_sysroots(lock)
 }
 
@@ -1005,8 +1025,8 @@ pub fn verify_workspace_lock_with(
 ) -> Result<(), Diagnostic> {
     let have = lock_have(Some(lock));
     check_nodes(collect_workspace_graph(ws_root, members, &have, prefer, &BTreeMap::new(), &registry_pins(lock))?, lock)?;
-    for (_, config) in members.values() {
-        graph::verify_rust_graph(config, lock.rust.as_ref())?;
+    for (dir, config) in members.values() {
+        graph::verify_rust_graph(config, dir, lock.rust.as_ref())?;
     }
     verify_sysroots(lock)
 }

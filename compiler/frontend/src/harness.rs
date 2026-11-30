@@ -125,7 +125,7 @@ fn strlit(text: &str) -> A::Spanned<A::Expr> {
 }
 
 fn intlit(n: i64) -> A::Spanned<A::Expr> {
-    sp(A::Expr::Int(n), Z)
+    sp(A::Expr::Int(n as i128), Z)
 }
 
 fn call(name: &str, args: Vec<A::Spanned<A::Expr>>) -> A::Spanned<A::Expr> {

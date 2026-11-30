@@ -17,6 +17,12 @@ export function defaultStdHref(moduleName: string, anchor: string): string {
 	return `/docs/@std/${moduleName}/api#${anchor}`;
 }
 
+const BUILTIN_TYPES = [
+	'Int', 'Float', 'FastFloat', 'Bool', 'String', 'Char', 'Array', 'Map', 'Set',
+	'Date', 'Error', 'Any', 'Void', 'Null', 'GenRef', 'Result', 'Iterator'
+];
+const BUILTIN_HREF = '/manual/01a-prelude-and-intrinsics#foundation-types';
+
 export function buildSymbolIndex(
 	modules: DocModule[],
 	hrefFor: (moduleName: string, anchor: string) => string = defaultStdHref
@@ -31,6 +37,9 @@ export function buildSymbolIndex(
 		for (const e of m.enums ?? []) add('enum', e.name);
 		for (const f of m.functions ?? []) add('fn', f.name);
 		for (const c of m.constants ?? []) add('const', c.name);
+	}
+	for (const name of BUILTIN_TYPES) {
+		if (!index.has(name)) index.set(name, BUILTIN_HREF);
 	}
 	return index;
 }

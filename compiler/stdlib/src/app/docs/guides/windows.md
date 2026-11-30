@@ -105,14 +105,6 @@ fn Main(): Int {
 per-window title, size, and visibility readers. Focus routing is a single id, so
 input goes to one window.
 
-## Surface socket
-
-`App.setSurfaceSocket(path)`, or the `RNX_SURFACE_SOCKET` environment variable,
-sends frames to a Unix socket instead of the Wayland window. Each presented frame
-carries the display list, the frame packet, the damage rectangles, and the window
-id, then waits for the ack. This is the surface path used by a runixOS host and by
-the socket tests. `App.showFor(2)` still works with a socket set.
-
 ## Keep going
 
 Read [Frames and damage](frames-and-damage) next to see what a frame contains

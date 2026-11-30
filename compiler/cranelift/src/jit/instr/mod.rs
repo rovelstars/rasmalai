@@ -24,6 +24,7 @@ pub(super) struct FnLower<'a, M> {
     pub(super) print_val: FuncId,
     pub(super) print_str: FuncId,
     pub(super) int_to_str: FuncId,
+    pub(super) uint_to_str: FuncId,
     pub(super) float_to_str: FuncId,
     pub(super) bool_to_str: FuncId,
     pub(super) any_to_str: FuncId,
@@ -546,6 +547,7 @@ impl<M: Module> FnLower<'_, M> {
     pub(super) fn print_tag(ty: &LirType) -> i64 {
         match ty {
             LirType::I64 => runtime::native::TAG_INT as i64,
+            LirType::U64 => runtime::native::TAG_UINT as i64,
             LirType::Bool => runtime::native::TAG_BOOL as i64,
             LirType::F64(_) => runtime::native::TAG_FLOAT as i64,
             LirType::Str => runtime::native::TAG_STR as i64,

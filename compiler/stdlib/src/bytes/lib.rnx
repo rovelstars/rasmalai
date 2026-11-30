@@ -956,6 +956,315 @@ class ByteBuffer {
     }
 }
 
+/**
+* A packed view that can hand its buffer handle to a native call.
+* Rust wrappers for slices and vectors accept one of these instead of a
+* pointer, a length, and a capacity.
+*/
+export interface NumericBuffer {
+    fn handle(): Int;
+}
+
+/**
+* One byte per element over a `ByteBuffer`.
+*
+* The view keeps the wrapped buffer alive until the view is dropped. `get(index)` reads the byte at `index`, and
+* `set(index, value)` stores the low 8 bits there. Index `i` maps to byte
+* offset `i`; a negative index or one past `length() - 1` stops the program
+* with `byte buffer out of bounds`.
+*
+* @example
+* import { ByteBuffer, UInt8View } from "@std/bytes";
+*
+* let buffer = ByteBuffer.fromArray([1, 2, 3]);
+* let view = UInt8View.wrap(buffer);
+* println!(view.length(), view.get(1));
+*/
+export class UInt8View with NumericBuffer {
+    /** Native handle borrowed from the wrapped buffer. */
+    let h: Int;
+    /** Byte length captured when the view was built. */
+    let byteLen: Int;
+    /** Wrapped buffer, kept alive for as long as this view exists. */
+    let owner: Any;
+
+    init(handle: Int, byteLen: Int, owner: Any) {
+        this.h = handle;
+        this.byteLen = byteLen;
+        this.owner = owner;
+    }
+
+    /** Borrow a buffer as one-byte elements. */
+    static wrap(buffer: ByteBuffer): UInt8View {
+        return new UInt8View(buffer.handle, buffer.length(), buffer as Any);
+    }
+
+    /** Wrap a native buffer handle, for use by generated Rust wrappers. */
+    static fromHandle(handle: Int): UInt8View {
+        return new UInt8View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
+    }
+
+    fn handle(): Int {
+        return this.h;
+    }
+
+    /** Number of elements, which is the byte length for this view. */
+    fn length(): Int {
+        return this.byteLen;
+    }
+
+    /** Byte length of the backing buffer. */
+    fn byteLength(): Int {
+        return this.byteLen;
+    }
+
+    fn get(index: Int): Int {
+        return __rnx_bytes_read_u8(this.h, index);
+    }
+
+    fn set(index: Int, value: Int): Void {
+        __rnx_bytes_write_u8(this.h, index, value);
+    }
+}
+
+/**
+* Two bytes per element over a `ByteBuffer`, in little-endian order.
+*
+* The view keeps the wrapped buffer alive until the view is dropped. Index `i` maps to byte offset `i * 2`. Reads zero-extend,
+* so a stored 0xFFFF comes back as 65535. An index outside `0..length()`
+* stops the program with `byte buffer out of bounds`.
+*/
+export class UInt16View with NumericBuffer {
+    let h: Int;
+    let byteLen: Int;
+    let owner: Any;
+
+    init(handle: Int, byteLen: Int, owner: Any) {
+        this.h = handle;
+        this.byteLen = byteLen;
+        this.owner = owner;
+    }
+
+    static wrap(buffer: ByteBuffer): UInt16View {
+        return new UInt16View(buffer.handle, buffer.length(), buffer as Any);
+    }
+
+    static fromHandle(handle: Int): UInt16View {
+        return new UInt16View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
+    }
+
+    fn handle(): Int {
+        return this.h;
+    }
+
+    fn length(): Int {
+        return this.byteLen / 2;
+    }
+
+    fn byteLength(): Int {
+        return this.byteLen;
+    }
+
+    fn get(index: Int): Int {
+        return __rnx_bytes_read_u16le(this.h, index * 2);
+    }
+
+    fn set(index: Int, value: Int): Void {
+        __rnx_bytes_write_u16le(this.h, index * 2, value);
+    }
+}
+
+/**
+* Four bytes per element over a `ByteBuffer`, in little-endian order.
+*
+* The view keeps the wrapped buffer alive until the view is dropped. Index `i` maps to byte offset `i * 4`.
+* Reads zero-extend, so 0xFFFFFFFF comes back as 4294967295. An index outside
+* `0..length()` stops the program with `byte buffer out of bounds`.
+*/
+export class UInt32View with NumericBuffer {
+    let h: Int;
+    let byteLen: Int;
+    let owner: Any;
+
+    init(handle: Int, byteLen: Int, owner: Any) {
+        this.h = handle;
+        this.byteLen = byteLen;
+        this.owner = owner;
+    }
+
+    static wrap(buffer: ByteBuffer): UInt32View {
+        return new UInt32View(buffer.handle, buffer.length(), buffer as Any);
+    }
+
+    static fromHandle(handle: Int): UInt32View {
+        return new UInt32View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
+    }
+
+    fn handle(): Int {
+        return this.h;
+    }
+
+    fn length(): Int {
+        return this.byteLen / 4;
+    }
+
+    fn byteLength(): Int {
+        return this.byteLen;
+    }
+
+    fn get(index: Int): Int {
+        return __rnx_bytes_read_u32le(this.h, index * 4);
+    }
+
+    fn set(index: Int, value: Int): Void {
+        __rnx_bytes_write_u32le(this.h, index * 4, value);
+    }
+}
+
+/**
+* Eight bytes per element over a `ByteBuffer`, in little-endian order.
+*
+* The view keeps the wrapped buffer alive until the view is dropped. Index `i` maps to byte offset `i * 8`.
+* The bits come back as `Int`, so a value above the signed maximum reads back
+* as a negative number. Use `as UInt` when you need unsigned printing. An
+* index outside `0..length()` stops the program with `byte buffer out of
+* bounds`.
+*/
+export class UInt64View with NumericBuffer {
+    let h: Int;
+    let byteLen: Int;
+    let owner: Any;
+
+    init(handle: Int, byteLen: Int, owner: Any) {
+        this.h = handle;
+        this.byteLen = byteLen;
+        this.owner = owner;
+    }
+
+    static wrap(buffer: ByteBuffer): UInt64View {
+        return new UInt64View(buffer.handle, buffer.length(), buffer as Any);
+    }
+
+    static fromHandle(handle: Int): UInt64View {
+        return new UInt64View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
+    }
+
+    fn handle(): Int {
+        return this.h;
+    }
+
+    fn length(): Int {
+        return this.byteLen / 8;
+    }
+
+    fn byteLength(): Int {
+        return this.byteLen;
+    }
+
+    fn get(index: Int): Int {
+        return __rnx_bytes_read_i64le(this.h, index * 8);
+    }
+
+    fn set(index: Int, value: Int): Void {
+        __rnx_bytes_write_u64le(this.h, index * 8, value);
+    }
+}
+
+/**
+* Four bytes per element over a `ByteBuffer`, in little-endian order.
+*
+* The view keeps the wrapped buffer alive until the view is dropped. Index `i` maps to byte offset `i * 4`.
+* A stored `Float` is narrowed to 32 bits, and a read widens it back, so 0.1
+* comes back with about seven decimal digits. An index outside `0..length()`
+* stops the program with `byte buffer out of bounds`.
+*/
+export class Float32View with NumericBuffer {
+    let h: Int;
+    let byteLen: Int;
+    let owner: Any;
+
+    init(handle: Int, byteLen: Int, owner: Any) {
+        this.h = handle;
+        this.byteLen = byteLen;
+        this.owner = owner;
+    }
+
+    static wrap(buffer: ByteBuffer): Float32View {
+        return new Float32View(buffer.handle, buffer.length(), buffer as Any);
+    }
+
+    static fromHandle(handle: Int): Float32View {
+        return new Float32View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
+    }
+
+    fn handle(): Int {
+        return this.h;
+    }
+
+    fn length(): Int {
+        return this.byteLen / 4;
+    }
+
+    fn byteLength(): Int {
+        return this.byteLen;
+    }
+
+    fn get(index: Int): Float {
+        return __rnx_bytes_read_f32le(this.h, index * 4);
+    }
+
+    fn set(index: Int, value: Float): Void {
+        __rnx_bytes_write_f32le(this.h, index * 4, value);
+    }
+}
+
+/**
+* Eight bytes per element over a `ByteBuffer`, in little-endian order.
+*
+* The view keeps the wrapped buffer alive until the view is dropped. Index `i` maps to byte offset `i * 8`.
+* A round trip through the view is exact. An index outside `0..length()`
+* stops the program with `byte buffer out of bounds`.
+*/
+export class Float64View with NumericBuffer {
+    let h: Int;
+    let byteLen: Int;
+    let owner: Any;
+
+    init(handle: Int, byteLen: Int, owner: Any) {
+        this.h = handle;
+        this.byteLen = byteLen;
+        this.owner = owner;
+    }
+
+    static wrap(buffer: ByteBuffer): Float64View {
+        return new Float64View(buffer.handle, buffer.length(), buffer as Any);
+    }
+
+    static fromHandle(handle: Int): Float64View {
+        return new Float64View(handle, __rnx_bytes_len(handle), new ByteBuffer(handle) as Any);
+    }
+
+    fn handle(): Int {
+        return this.h;
+    }
+
+    fn length(): Int {
+        return this.byteLen / 8;
+    }
+
+    fn byteLength(): Int {
+        return this.byteLen;
+    }
+
+    fn get(index: Int): Float {
+        return __rnx_bytes_read_f64le(this.h, index * 8);
+    }
+
+    fn set(index: Int, value: Float): Void {
+        __rnx_bytes_write_f64le(this.h, index * 8, value);
+    }
+}
+
 private fn utf8Len(str: String): Int {
     let n = 0;
     let i = 0;

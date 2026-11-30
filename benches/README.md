@@ -8,8 +8,8 @@ One runner lives in this directory:
   through the C helper (`harness/measure.c` via `measure.sh`), a single
   code path for all languages.
 
-Each workload prints `RESULT <key> <values>` lines; runners check
-checksums across configurations and report wall time with peak RSS.
+Each workload prints `RESULT <key> <values>` lines; the runner checks every
+value on every execution and reports wall time, CPU time and peak RSS.
 
 ## One point per (language, mode)
 
@@ -24,16 +24,23 @@ artifact, not the `rnx dev` hot-reload session:
 | rnx | `rnx build --debug` (LLVM AOT: unoptimized object, debug info) | `rnx build` (LLVM `-O3` AOT, static runtime) |
 | c | `clang -O0` | `clang -O3 -march=native` |
 | rust | `rustc` (unoptimized) | `rustc -C opt-level=3 -C codegen-units=1` |
-| dart | `dart compile kernel` (JIT snapshot) | `dart compile exe` (AOT native) |
+| dart | `dart compile kernel` (portable Kernel AST; VM JIT paid in the run) | `dart compile exe` (AOT native) |
 | go | - | `go build` only: Go always compiles optimized |
 | node | - | interpreted, no build step; the timed step is a parse check |
 | java | - | `javac`, which has no `-O` flag; HotSpot tiers its own JIT |
 
 The three single-mode languages are not padded with synthetic flags. Each
-row records its own `build_ms` (median of 3 builds after 1 warm-up), so
-the chart's y axis is per-point: a dev dot sits low and slow, its release
-sibling sits high and fast, and that gap is the language's own dev/rel
-tradeoff.
+row records its own `build_ms` (median of 3 cold builds after one untimed
+warm-up), so the chart's y axis is per-point: a dev dot sits low and slow,
+its release sibling sits high and fast, and that gap is the language's own
+dev/rel tradeoff.
+
+The warm-up only primes the OS page cache. Before each timed build the runner
+deletes the output artifact and gives rnx a fresh `.rnx-cache` next to the
+source and Go a fresh `GOCACHE`. Without that step rnx and Go reported a
+cache lookup as a build while C, Rust, Java and Dart recompiled every time.
+`--no-rebuild` reuses artifacts already in the workdirs and skips build
+timing; it fails if an artifact is missing.
 
 `build_ms` is 0 with `artifact: false` only when a toolchain genuinely has
 nothing to time; both the runner and the website benchmark ingest API
@@ -44,8 +51,8 @@ reject a zero build time on a row that claims to produce an artifact.
 ```
 benches/
   harness/
-    runner.py    # builds, measures (median of 5 + 1 warm-up), validates, emits JSON
-    measure.sh   # standalone wall-time + peak-RSS wrapper for one command
+    runner.py    # cold builds, interleaved runs, validation, JSON output
+    measure.sh   # standalone wall-time + CPU-time + peak-RSS wrapper for one command
   data/
     benchmarks.json  # generated, gitignored: {system, versions, benchmarks[]}
                      # (monthly CI POSTs it to /api/benchmarks, stored in Turso)
@@ -58,10 +65,10 @@ benches/
 Each benchmark directory holds one idiomatic implementation per
 language (`main.rnx`, `*.c`, `*.rs`, `*.go`, `*.js`, `*.java`, `*.dart`).
 Fixed sizes: fib(35), mandelbrot 400x400 @ 1000 iterations, nbody 5
-bodies / 100k steps (Benchmarks-Game units, energy printed, 1e-6
-relative tolerance), spectral N=300 x 10 iterations (1e-6 tolerance),
+bodies / 100k steps (Benchmarks-Game units, energy printed, 1e-12
+relative tolerance), spectral N=300 x 10 iterations (1e-12 tolerance),
 matmul 256x256 integers, binary trees depth 16 in struct-of-arrays
-form, json 20000 flat objects (~1.5 MB) x 5 parse+serialize rounds.
+form, json 20000 flat objects (~1.4 MB) x 5 parse+serialize rounds.
 
 `python3 benches/harness/runner.py --dry-run` prints the plan
 (toolchain detection, source matrix) without building. Full run:
@@ -71,28 +78,27 @@ python3 benches/harness/runner.py [--benches fib,matmul] [--langs rnx,c]
                                   [--runs 5] [--out benches/data/benchmarks.json]
 ```
 
+Configurations take turns on each run index, so a change in machine load
+is spread across all of them. Each row reports median wall time, median user
+and system CPU time, min and max wall time, and the number of timed runs.
+Expected checksums are computed independently from the workload definitions;
+every `RESULT` line from every execution is checked against them and against
+the first configuration that produced each key. Floats use a 1e-12 tolerance.
+
 Per language: release build + run (`rnx build`, `clang -O3
 -march=native`, `rustc -C opt-level=3 -C codegen-units=1`, `go build`,
-`node`, `javac` + `java`, `dart compile exe`). C float benches
-(mandelbrot, nbody, spectral) add `-ffp-contract=off` so every language
-evaluates strict IEEE-754: without it clang fuses `a*b+c` into FMA under
-`-march=native` while rnx `Float`, rustc, Go, HotSpot, V8 and Dart all
-evaluate strictly. One deliberate exception: the rnx mandelbrot
-  source computes the orbit loop in `FastFloat` with LIR-synthesized
-  single-rounding FMA (spec 04_NUMERICS section 3), so its integer
-  checksum (27482298) differs from the strict double-rounding
-  checksum every other language prints (27482318) - 20 pixels out of
-  160k orbit on a different side of an escape boundary. The harness
-  tracks both references (`rnx_variant` in `benchmarks.json`); all rnx
-  backends agree on the FMA value bit-for-bit, all other languages
-  agree on the strict value. Pixel coordinates stay strict `Float` in
-  the rnx source so only the loop rounding differs. `build_ms` is benchmark source to runnable
-artifact (`rnx build --debug`: unoptimized LLVM object with debug info, `-O0` /
-unoptimized compiles, `javac`); Dart's dev step is a JIT snapshot
-(`dart compile kernel`) rather than a dev binary, and Node has no compile
-step at all, so it runs the `node --check` parse check - each result row
-records its own `build` string, and the chart methodology blurb says which
-cells are which.
+`node`, `javac` + `java`, `dart compile exe`). All three float benches
+(mandelbrot, nbody, spectral) use strict IEEE-754 in every language: the
+rnx sources use `Float`, C adds `-ffp-contract=off` so `-march=native`
+does not fuse `a*b+c` into FMA, and rustc, Go, HotSpot, V8 and Dart already
+evaluate strictly. No implementation gets an implicit FMA or relaxed
+reassociation. `build_ms` is benchmark source to runnable artifact
+(`rnx build --debug`: unoptimized LLVM object with debug info, `-O0` /
+unoptimized compiles, `javac`); Dart's dev step compiles a portable Kernel
+AST with `dart compile kernel` and pays VM JIT compilation inside each
+timed run, and Node has no compile step at all, so it runs the
+`node --check` parse check. Each result row records its own `build` string,
+and the chart methodology blurb says which cells are which.
 The `rnx` compiler binary prefers `target/release/rnx` when
 present (recorded in `rnx_compiler`); the runtime archive rnx links is
 built at `-O3` (`compiler/runtime/build.rs`), program body at
@@ -104,8 +110,9 @@ descriptors with the exact commands, surfaced on the website tooltip
 and methodology list. Languages whose toolchain is missing are skipped
 with a reason; Go/Java sources are provided for machines that have them.
 Timing uses the compiled `harness/measure` helper (fork/exec plus
-`wait4` from a ~16 KB parent, JSON on stdout); `measure.sh` builds it
-on demand with `${CC:-cc}` and has no other code path, so the child's
+`wait4` from a ~16 KB parent, JSON on stdout). The binary is generated
+and gitignored: `measure.sh` rebuilds it from `measure.c` with `${CC:-cc}`
+when missing or stale, and has no other code path, so the child's
 `ru_maxrss` is the benchmark binary itself.
 
 Comparability notes:
@@ -116,18 +123,9 @@ Comparability notes:
   timed work after startup.
 - mandelbrot, nbody and spectral C are built with `-ffp-contract=off`:
   `-march=native` otherwise fuses FMA, changing results versus strict
-  IEEE evaluation in every other language. (nbody/spectral checksums
-  use a 1e-6 relative tolerance, which would hide the mode difference;
-  the flag - not the tolerance - is what keeps the comparison honest.)
-  One deliberate exception: the rnx nbody source uses `FastFloat`
-  (spec 04_NUMERICS lists leapfrog integration under FastFloat use).
-  Dropping per-op NaN canonicalization is what lets the rnx inner loop
-  match C (16.3 ms down to ~7 ms); the integrated energy agrees with
-  the strict spelling to ~1e-15 relative on every backend, inside the
-  harness tolerance, so the row stays validated rather than
-  specially-cased. Same for the rnx spectral source: `FastFloat`
-  accumulation with LIR-synthesized FMA, bit-identical to its strict
-  spelling on every backend, inside tolerance everywhere else.
+  IEEE evaluation in every other language. The rnx sources use `Float`
+  for the same reason. nbody/spectral checksums use a 1e-12 tolerance,
+  tight enough to catch a numeric-contract change rather than hide it.
 - spectral `aElem` does integer division in every language (the
   dividend is always even, so exact); the JS spelling says so
   explicitly with `| 0`.
@@ -136,24 +134,26 @@ Comparability notes:
   each language's default (C seeds 1024 and doubles, the rest use
   growable vectors/lists). Java uses unboxed `long[]` tables like the
   integer arrays everywhere else, not boxed `ArrayList<Long>`.
-- json implementations differ in parser tier, honestly: rnx (streaming
-  tape with interning), Go (`encoding/json` into typed structs), Node
-  (V8), and Dart (`dart:convert`) use tuned paths, while C/Rust/Java
-  hand-roll DOM parsers (realloc-per-item, duplicated key strings, no
-  interning). Go decodes into typed `[]Obj` (no maps, fixed field
-  order) where everyone else builds generic objects/maps. Same bytes
-  in, same checksums out; the rows rank whole-stack JSON cost, not
-  just language speed.
-- The json fixture is ASCII-only (`id`, `name-7`, `a/b/c`, `1.5`,
-  `true`). C/Rust/Java copy strings raw without escape handling,
-  which is correct for this fixture only, not for general JSON.
-- rnx `stringify` sorts keys; the rest preserve insertion order. The
-  checksum is a byte sum, so it is order-insensitive by construction;
-  byte-for-byte equality across languages is NOT asserted.
-- rnx json renders the full output with one `JSON.stringifyInto` call
-  into a reused buffer (same bytes as a one-shot `stringify`, same
-  shape as the other languages' serializers) and folds the checksum
-  over it, so no second string copy is ever live.
+- json_stress compares parser and serializer implementations, not raw
+  language speed. The design differs on each row:
+
+  | row | parser and serializer design |
+  | --- | --- |
+  | rnx | streaming tape with interned strings; one `JSON.stringifyInto` into a reused buffer |
+  | c | hand-rolled generic DOM, per-value allocation; fresh compact serializer |
+  | rust | hand-rolled generic DOM, owned values; fresh compact serializer |
+  | java | hand-rolled generic DOM, per-value allocation; fresh compact serializer |
+  | go | `encoding/json` into typed `[]Obj`; fresh `json.Marshal` output |
+  | node | V8 `JSON.parse`/`JSON.stringify`; fresh string each round |
+  | dart | `dart:convert`; fresh string each round |
+
+  Read the gaps as design differences, not as a pure language comparison.
+- All rows read the same ASCII-only fixture with sorted key order
+  (`id`, `name-7`, `ok`, `score`, `tags`, `1.5`, `true`), so every
+  serializer emits the same compact bytes. Each program prints
+  `RESULT out` with the serialized document; the harness compares it
+  byte for byte across every execution and against an independently
+  generated document, in addition to `doclen` and the byte-sum `checksum`.
 - rnx `Array` has no pre-sized allocation API, so nbody/spectral/matmul
   build working arrays with `push` (growth cost inside the timed
   region) where C uses BSS and Rust/Go/Java/Dart pre-size. Same

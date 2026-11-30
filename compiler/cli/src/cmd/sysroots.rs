@@ -180,6 +180,7 @@ fn run_publish(
         upstream: format!("{}@{upstream_digest}", pack.manifest.libc),
         source: Some(SYSROOT_SOURCE.to_string()),
         bytes,
+        ..Default::default()
     };
     let assembly = match frontend::oci::assemble_index(&[input]) {
         Ok(assembly) => assembly,

@@ -1,7 +1,7 @@
 # LLVM
 
 AOT backend for `rnx build`. Lowers verified LIR to native executables
-through LLVM 22 (`inkwell` 0.10), reusing the same `rnx_*` runtime symbols
+through LLVM 23 (`inkwell` 0.11), reusing the same `rnx_*` runtime symbols
 as the interpreter and JIT.
 
 ## Files

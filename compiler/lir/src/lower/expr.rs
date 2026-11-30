@@ -120,8 +120,9 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 }
-                let (obj, s) = self.lower_new(target, args, span)?;
-                if !type_args.is_empty() {
+                let specialized = self.specialized_new_target(target, type_args, args);
+                let (obj, s) = self.lower_new(&specialized, args, span)?;
+                if specialized == *target && !type_args.is_empty() {
                     let targs: Vec<LirType> = type_args.iter().map(|t| self.resolve_here(t)).collect();
                     if !targs.iter().any(|t| {
                         matches!(t, LirType::Obj(n)
@@ -158,6 +159,150 @@ impl<'a> Builder<'a> {
                 self.closure_throws.insert(out.0, *throws);
                 Ok(out)
             }
+        }
+    }
+
+    fn type_hint(&self, e: &A::Expr) -> Option<LirType> {
+        match e {
+            A::Expr::Int(v) => Some(if *v > i64::MAX as i128 { LirType::U64 } else { LirType::I64 }),
+            A::Expr::Float(_) => Some(LirType::F64(FloatKind::Strict)),
+            A::Expr::Bool(_) => Some(LirType::Bool),
+            A::Expr::Interp(_) => Some(LirType::Str),
+            A::Expr::Ident(n) => self
+                .lookup(n)
+                .map(|(_, _, ty)| ty)
+                .filter(|ty| !matches!(ty, LirType::Any)),
+            A::Expr::Cast { ty, .. } => Some(self.resolve_here(ty)),
+            A::Expr::New { target, .. } => self
+                .module
+                .class_index
+                .get(target)
+                .map(|ci| LirType::Obj(self.module.classes[*ci].name.clone())),
+            _ => None,
+        }
+    }
+
+    fn infer_new_targs(
+        &self,
+        ci: usize,
+        type_args: &[A::Type],
+        args: &[A::CallArg],
+    ) -> Option<Vec<LirType>> {
+        let tparams = &self.module.classes[ci].type_params;
+        if tparams.is_empty() {
+            return None;
+        }
+        if !type_args.is_empty() {
+            if type_args.len() != tparams.len() {
+                return None;
+            }
+            return Some(type_args.iter().map(|t| self.resolve_here(t)).collect());
+        }
+        let cname = &self.module.classes[ci].name;
+        let params = self.param_tys.get(&format!("{cname}.init"))?;
+        let mut found: Vec<Option<LirType>> = vec![None; tparams.len()];
+        for (index, arg) in args.iter().enumerate() {
+            let Some((_, declared)) = params.get(index) else {
+                continue;
+            };
+            if declared.path.len() != 1
+                || !declared.args.is_empty()
+                || !declared.tuple.is_empty()
+                || declared.fn_sig.is_some()
+            {
+                continue;
+            }
+            let Some(position) = tparams.iter().position(|p| p == &declared.path[0]) else {
+                continue;
+            };
+            let Some(hint) = self.type_hint(&arg.value.node) else {
+                continue;
+            };
+            match &found[position] {
+                None => found[position] = Some(hint),
+                Some(existing) if *existing == hint => {}
+                _ => return None,
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    pub(super) fn nominal_targs(&self, targs: &[A::Type]) -> Option<Vec<String>> {
+        if targs.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(targs.len());
+        for t in targs {
+            if t.fn_sig.is_some() || !t.tuple.is_empty() || !t.args.is_empty() || t.path.is_empty() {
+                return None;
+            }
+            let name = t.path.last().map(String::as_str).unwrap_or("");
+            out.push(frontend::rustdep::docs::canonical_specialization_name(name));
+        }
+        Some(out)
+    }
+
+    fn nominal_of_lir(ty: &LirType) -> Option<String> {
+        match ty {
+            LirType::I64 => Some("Int64".to_string()),
+            LirType::U64 => Some("UInt64".to_string()),
+            LirType::I8 => Some("Int8".to_string()),
+            LirType::F64(_) => Some("Float".to_string()),
+            LirType::Bool => Some("Bool".to_string()),
+            LirType::Str => Some("String".to_string()),
+            _ => None,
+        }
+    }
+
+    fn nominal_new_targs(
+        &self,
+        target: &str,
+        ci: usize,
+        type_args: &[A::Type],
+        args: &[A::CallArg],
+    ) -> Option<Vec<String>> {
+        if let Some(names) = self.nominal_targs(type_args) {
+            return Some(names);
+        }
+        if let Some((class, names)) = &self.expected_specialization
+            && class == target
+        {
+            return Some(names.clone());
+        }
+        let targs = self.infer_new_targs(ci, type_args, args)?;
+        targs.iter().map(Self::nominal_of_lir).collect()
+    }
+
+    pub(super) fn specialized_class_for_type(&self, t: &A::Type) -> Option<String> {
+        let LirType::Obj(class) = self.resolve_here(t) else {
+            return None;
+        };
+        let key = self.nominal_targs(&t.args)?.join("");
+        self.module.specializations.get(&(class, key)).cloned()
+    }
+
+    fn specialized_new_target(
+        &self,
+        target: &str,
+        type_args: &[A::Type],
+        args: &[A::CallArg],
+    ) -> String {
+        let Some(ci) = self.module.class_index.get(target).copied() else {
+            return target.to_string();
+        };
+        if self.module.classes[ci].type_params.is_empty() {
+            return target.to_string();
+        }
+        let Some(names) = self.nominal_new_targs(target, ci, type_args, args) else {
+            return target.to_string();
+        };
+        let key = names.join("");
+        match self.module.specializations.get(&(target.to_string(), key)) {
+            Some(name) => match self.module.class_index.get(name).copied() {
+                Some(index) if self.module.classes[index].type_params.is_empty() => name.clone(),
+                _ => target.to_string(),
+            },
+            None => target.to_string(),
         }
     }
 
@@ -230,13 +375,18 @@ impl<'a> Builder<'a> {
 
     }
 
-    pub(super) fn lower_expr_int(&mut self, v: &i64, span: Span) -> Result<(Local, Simple), Diagnostic> {
+    pub(super) fn lower_expr_int(&mut self, v: &i128, span: Span) -> Result<(Local, Simple), Diagnostic> {
 
+        if *v < i64::MIN as i128 || *v > u64::MAX as i128 {
+            return self.fail(self.err(Code::E306, "integer literal exceeds the 64-bit range", span));
+        }
+        if *v > i64::MAX as i128 {
+            let dst = self.local(LirType::U64);
+            self.emit(Instr::Const { span, dst, lit: Lit::UInt(*v as u64) });
+            return Ok((dst, Simple::UInt));
+        }
         let dst = self.local(LirType::I64);
-        self.emit(Instr::Const { span, 
-            dst,
-            lit: Lit::Int(*v),
-        });
+        self.emit(Instr::Const { span, dst, lit: Lit::Int(*v as i64) });
         Ok((dst, Simple::Int))
 
     }
@@ -511,6 +661,7 @@ impl<'a> Builder<'a> {
             A::UnOp::Neg => {
                 let kind = match s {
                     Simple::Int => NumKind::Int,
+                    Simple::UInt => NumKind::UInt,
                     Simple::Strict => NumKind::Float(FloatKind::Strict),
                     Simple::Fast => NumKind::Float(FloatKind::Fast),
                     Simple::Other => NumKind::Int,
@@ -520,20 +671,22 @@ impl<'a> Builder<'a> {
             A::UnOp::Not => self.emit(Instr::Not { span,  dst, src: v }),
             A::UnOp::BitNot => {
                 let vty = self.func.locals[v as usize].clone();
-                if vty != LirType::I64 {
+                if vty != LirType::I64 && vty != LirType::U64 {
                     return self.fail(self.err(
                         Code::E108,
                         "bitwise `~` needs an `Int` operand",
                         span,
                     ));
                 }
-                let one = self.const_int(-1, span);
+                let unsigned = vty == LirType::U64;
+                let mask = self.local(vty.clone());
+                self.emit(Instr::Const { span, dst: mask, lit: if unsigned { Lit::UInt(u64::MAX) } else { Lit::Int(-1) } });
                 self.emit(Instr::Arith { span,
                     op: ArithOp::BitXor,
-                    kind: NumKind::Int,
+                    kind: if unsigned { NumKind::UInt } else { NumKind::Int },
                     dst,
                     lhs: v,
-                    rhs: one,
+                    rhs: mask,
                 });
             }
             A::UnOp::AddrOf => {
@@ -1095,6 +1248,7 @@ impl<'a> Builder<'a> {
         }
         let scalar_name = |t: &LirType| match t {
             LirType::I64 => Some("Int"),
+            LirType::U64 => Some("UInt"),
             LirType::I8 => Some("Byte"),
             LirType::F64(_) => Some("Float"),
             LirType::Bool => Some("Bool"),
@@ -1102,7 +1256,7 @@ impl<'a> Builder<'a> {
         };
         let same_scalar = matches!(
             (&st, &target),
-            (LirType::I64 | LirType::I8, LirType::I64 | LirType::I8)
+            (LirType::I64 | LirType::U64 | LirType::I8, LirType::I64 | LirType::U64 | LirType::I8)
                 | (LirType::F64(_), LirType::F64(_))
                 | (LirType::Bool, LirType::Bool)
         );
@@ -1121,6 +1275,15 @@ impl<'a> Builder<'a> {
         self.check_array_view(&st, &target, fresh, expr.span, "cast value")?;
         let dst = self.local(target.clone());
         self.emit_cast(dst, v, span);
+        if let Some(width) = unsigned_width(ty) {
+            if width < 64 {
+                let mask = self.local(LirType::U64);
+                self.emit(Instr::Const { span, dst: mask, lit: Lit::UInt((1u64 << width) - 1) });
+                let masked = self.local(LirType::U64);
+                self.emit(Instr::Arith { span, op: ArithOp::BitAnd, kind: NumKind::UInt, dst: masked, lhs: dst, rhs: mask });
+                return Ok((masked, Simple::UInt));
+            }
+        }
         Ok((dst, simple_of(&target)))
 
     }
@@ -1343,6 +1506,14 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn compound_kind(&mut self, lt: &LirType, rt: &LirType, span: Span) -> Result<NumKind, Diagnostic> {
+        let unsigned = |t: &LirType| *t == LirType::U64;
+        let other_num = |t: &LirType| matches!(t, LirType::I64 | LirType::I8 | LirType::F64(_));
+        if (unsigned(lt) && other_num(rt)) || (unsigned(rt) && other_num(lt)) {
+            return self.fail(self.err(Code::E306, "implicit signed/unsigned or Float/UInt mix in compound assignment", span));
+        }
+        if unsigned(lt) || unsigned(rt) {
+            return Ok(NumKind::UInt);
+        }
         let lk = match lt {
             LirType::F64(k) => Some(*k),
             _ => None,
@@ -1364,7 +1535,7 @@ impl<'a> Builder<'a> {
     pub(super) fn incdec_step(&mut self, cur: Local, want: &LirType, delta: i64, span: Span) -> Result<(Local, Simple), Diagnostic> {
         let cty = self.func.locals.get(cur as usize).cloned().unwrap_or(LirType::Any);
         let eff = match want {
-            LirType::F64(_) | LirType::I64 | LirType::I8 | LirType::Pointer(_) => want.clone(),
+            LirType::F64(_) | LirType::I64 | LirType::U64 | LirType::I8 | LirType::Pointer(_) => want.clone(),
             _ => cty.clone(),
         };
         let arith = if delta >= 0 { ArithOp::Add } else { ArithOp::Sub };
@@ -1400,7 +1571,15 @@ impl<'a> Builder<'a> {
                 self.emit(Instr::Arith { span, op: arith, kind: NumKind::Int, dst, lhs: curi, rhs: one });
                 Ok((dst, Simple::Int))
             }
-            _ => self.fail(self.err(Code::E108, "increment/decrement needs an `Int`, `Float`, or `Pointer` operand", span)),
+            LirType::U64 => {
+                let curu = self.unbox_operand(cur, span);
+                let one = self.local(LirType::U64);
+                self.emit(Instr::Const { span, dst: one, lit: Lit::UInt(1) });
+                let dst = self.local(LirType::U64);
+                self.emit(Instr::Arith { span, op: arith, kind: NumKind::UInt, dst, lhs: curu, rhs: one });
+                Ok((dst, Simple::UInt))
+            }
+            _ => self.fail(self.err(Code::E108, "increment/decrement needs an `Int`, `UInt`, `Float`, or `Pointer` operand", span)),
         }
     }
 
@@ -1502,6 +1681,21 @@ impl<'a> Builder<'a> {
         }
     }
 
+    pub(super) fn coerce_literal_uint(&mut self, v: Local, e: &A::Spanned<A::Expr>, span: Span) -> Result<Local, Diagnostic> {
+        if self.func.locals.get(v as usize) == Some(&LirType::U64) {
+            return Ok(v);
+        }
+        let A::Expr::Int(n) = &e.node else {
+            return Ok(v);
+        };
+        if *n < 0 || *n > u64::MAX as i128 {
+            return self.fail(self.err(Code::E306, "integer literal out of range for `UInt`", span));
+        }
+        let dst = self.local(LirType::U64);
+        self.emit(Instr::Const { span, dst, lit: Lit::UInt(*n as u64) });
+        Ok(dst)
+    }
+
     pub(super) fn lower_binary(
         &mut self,
         op: A::BinOp,
@@ -1518,8 +1712,23 @@ impl<'a> Builder<'a> {
         ) {
             return self.lower_binary_bitwise(op, lhs, rhs, span);
         }
-        let (l, ls) = self.lower_expr(&lhs.node, Self::eff_span(lhs.span, span))?;
-        let (r, rs) = self.lower_expr(&rhs.node, Self::eff_span(rhs.span, span))?;
+        let (mut l, mut ls) = self.lower_expr(&lhs.node, Self::eff_span(lhs.span, span))?;
+        let (mut r, mut rs) = self.lower_expr(&rhs.node, Self::eff_span(rhs.span, span))?;
+        let (l_was_uint, r_was_uint) = (ls == Simple::UInt, rs == Simple::UInt);
+        if r_was_uint {
+            let before = l;
+            l = self.coerce_literal_uint(l, lhs, span)?;
+            if l != before && self.func.locals.get(l as usize) == Some(&LirType::U64) {
+                ls = Simple::UInt;
+            }
+        }
+        if l_was_uint {
+            let before = r;
+            r = self.coerce_literal_uint(r, rhs, span)?;
+            if r != before && self.func.locals.get(r as usize) == Some(&LirType::U64) {
+                rs = Simple::UInt;
+            }
+        }
         self.deny_tuple(l, "in a binary operation", span)?;
         self.deny_tuple(r, "in a binary operation", span)?;
         let lty = self.func.locals[l as usize].clone();
@@ -1566,7 +1775,26 @@ impl<'a> Builder<'a> {
                 return self.lower_op_hook(l, name, sym, vec![rhs.clone()], vec![r], span);
             }
         }
-        let kind = if ls == Simple::Fast || rs == Simple::Fast {
+        if matches!((ls, rs), (Simple::UInt, Simple::Int) | (Simple::Int, Simple::UInt)) {
+            return self.fail(self.err(
+                Code::E306,
+                "implicit Int/UInt mix; convert explicitly with `UInt(x)` or `Int(x)`",
+                span,
+            ));
+        }
+        if matches!((ls, rs),
+            (Simple::UInt, Simple::Strict | Simple::Fast)
+            | (Simple::Strict | Simple::Fast, Simple::UInt)
+        ) {
+            return self.fail(self.err(
+                Code::E306,
+                "implicit UInt/Float mix; convert explicitly with `Float(x)` or `UInt(x)`",
+                span,
+            ));
+        }
+        let kind = if ls == Simple::UInt || rs == Simple::UInt {
+            NumKind::UInt
+        } else if ls == Simple::Fast || rs == Simple::Fast {
             NumKind::Float(FloatKind::Fast)
         } else if ls == Simple::Strict || rs == Simple::Strict {
             NumKind::Float(FloatKind::Strict)
@@ -1603,6 +1831,7 @@ impl<'a> Builder<'a> {
         }
         let out_ty = match kind {
             NumKind::Int => LirType::I64,
+            NumKind::UInt => LirType::U64,
             NumKind::Float(k) => LirType::F64(k),
         };
         let dst = self.local(out_ty);
@@ -1619,6 +1848,7 @@ impl<'a> Builder<'a> {
         self.emit(Instr::Arith { span,  op, kind, dst, lhs: l, rhs: r });
         let s = match kind {
             NumKind::Int => Simple::Int,
+            NumKind::UInt => Simple::UInt,
             NumKind::Float(FloatKind::Strict) => Simple::Strict,
             NumKind::Float(FloatKind::Fast) => Simple::Fast,
         };
@@ -1873,36 +2103,51 @@ impl<'a> Builder<'a> {
 
     pub(super) fn lower_binary_bitwise(&mut self, op: A::BinOp, lhs: &A::Spanned<A::Expr>, rhs: &A::Spanned<A::Expr>, span: Span) -> Result<(Local, Simple), Diagnostic> {
 
-    let (l, _) = self.lower_expr(&lhs.node, Self::eff_span(lhs.span, span))?;
-    let (r, _) = self.lower_expr(&rhs.node, Self::eff_span(rhs.span, span))?;
+    let (mut l, _) = self.lower_expr(&lhs.node, Self::eff_span(lhs.span, span))?;
+    let (mut r, _) = self.lower_expr(&rhs.node, Self::eff_span(rhs.span, span))?;
+    let initial_rty = self.func.locals[r as usize].clone();
+    let initial_lty = self.func.locals[l as usize].clone();
+    if initial_rty == LirType::U64 {
+        l = self.coerce_literal_uint(l, lhs, span)?;
+    }
+    if initial_lty == LirType::U64 {
+        r = self.coerce_literal_uint(r, rhs, span)?;
+    }
     self.deny_tuple(l, "in a bitwise operation", span)?;
     self.deny_tuple(r, "in a bitwise operation", span)?;
     let lty = self.func.locals[l as usize].clone();
     let rty = self.func.locals[r as usize].clone();
-    if lty != LirType::I64 || rty != LirType::I64 {
+    let signed = |t: &LirType| matches!(t, LirType::I64 | LirType::I8);
+    if !signed(&lty) && lty != LirType::U64 || !signed(&rty) && rty != LirType::U64 {
         return self.fail(self.err(
             Code::E108,
             "bitwise operations need `Int` operands",
             span,
         ));
     }
+    if (lty == LirType::U64 && signed(&rty)) || (rty == LirType::U64 && signed(&lty)) {
+        return self.fail(self.err(Code::E306, "implicit Int/UInt mix in bitwise operation", span));
+    }
+    let unsigned = lty == LirType::U64 || rty == LirType::U64;
     let arith = match op {
         A::BinOp::BitAnd => ArithOp::BitAnd,
         A::BinOp::BitOr => ArithOp::BitOr,
         A::BinOp::BitXor => ArithOp::BitXor,
         A::BinOp::Shl => ArithOp::Shl,
+        A::BinOp::Shr if unsigned => ArithOp::Zshr,
         A::BinOp::Shr => ArithOp::Shr,
         _ => ArithOp::Zshr,
     };
-    let dst = self.local(LirType::I64);
+    let kind = if unsigned { NumKind::UInt } else { NumKind::Int };
+    let dst = self.local(if unsigned { LirType::U64 } else { LirType::I64 });
     self.emit(Instr::Arith { span,
         op: arith,
-        kind: NumKind::Int,
+        kind,
         dst,
         lhs: l,
         rhs: r,
     });
-    return Ok((dst, Simple::Int));
+    return Ok((dst, if unsigned { Simple::UInt } else { Simple::Int }));
 
     }
 

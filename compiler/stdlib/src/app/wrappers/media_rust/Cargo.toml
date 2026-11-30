@@ -1,0 +1,16 @@
+[package]
+name = "media-rust"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "media_rust"
+crate-type = ["rlib"]
+
+[dependencies]
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+rodio = "0.23"
+nokhwa = { version = "0.10", default-features = false, features = ["decoding", "input-v4l", "output-threaded"] }
+ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
+
+[workspace]

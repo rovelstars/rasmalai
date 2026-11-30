@@ -102,6 +102,35 @@ fn scientific_exponent_lexes_as_float() {
 }
 
 #[test]
+fn integer_literals_cover_the_full_u64_range() {
+    let toks = lex("18446744073709551615").expect("u64 max must lex");
+    assert!(
+        matches!(toks[0].kind, TokenKind::Int(18446744073709551615)),
+        "{:?}",
+        toks[0].kind
+    );
+    let toks = lex("0xFFFFFFFFFFFFFFFF").expect("hex u64 max must lex");
+    assert!(
+        matches!(toks[0].kind, TokenKind::Int(18446744073709551615)),
+        "{:?}",
+        toks[0].kind
+    );
+    let toks = lex("0b1111111111111111111111111111111111111111111111111111111111111111")
+        .expect("binary u64 max must lex");
+    assert!(
+        matches!(toks[0].kind, TokenKind::Int(18446744073709551615)),
+        "{:?}",
+        toks[0].kind
+    );
+}
+
+#[test]
+fn integer_literals_beyond_u64_are_rejected() {
+    let d = lex("18446744073709551616").expect_err("must reject overflow");
+    assert_eq!(d.code.as_str(), "E306");
+}
+
+#[test]
 fn bare_e_without_digits_stays_int_then_ident() {
     let toks = lex("1e").unwrap();
     assert!(matches!(toks[0].kind, TokenKind::Int(1)), "{:?}", toks[0].kind);

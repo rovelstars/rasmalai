@@ -904,11 +904,14 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_int_to_str" || n == "__rnx_float_to_str" || n == "__rnx_bool_to_str"
+                if n == "__rnx_int_to_str" || n == "__rnx_uint_to_str"
+                    || n == "__rnx_float_to_str" || n == "__rnx_bool_to_str"
                 {
                     let v = load(cx, args[0])?;
                     let callee = if n == "__rnx_int_to_str" {
                         cx.int_to_str
+                    } else if n == "__rnx_uint_to_str" {
+                        cx.uint_to_str
                     } else if n == "__rnx_float_to_str" {
                         cx.float_to_str
                     } else {
@@ -2896,6 +2899,28 @@ pub(super) fn lower_calls(
                                 Code::E108,
                                 "llvm subset: lock call returned void",
                             ));
+                        }
+                    }
+                    return Ok(());
+                }
+                if n.starts_with("__rnx_sched_")
+                    || n.starts_with("__rnx_reactor_bind_")
+                    || n.starts_with("__rnx_future_")
+                    || n.starts_with("__rnx_error_record_")
+                    || n == "__rnx_async_reject"
+                    || n == "__rnx_error_take_last"
+                {
+                    let callee = *cx.funcs.get(n.as_str()).ok_or_else(|| {
+                        Diagnostic::new(Code::E108, format!("llvm subset: missing {n}"))
+                    })?;
+                    let argv: Vec<_> = args
+                        .iter()
+                        .map(|a| load(cx, *a).map(|v| v.into()))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let site = cx.builder.build_call(callee, &argv, "").map_err(err)?;
+                    if let ValueKind::Basic(v) = site.try_as_basic_value() {
+                        if let Some(d) = dst {
+                            store(cx, *d, v)?;
                         }
                     }
                     return Ok(());

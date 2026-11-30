@@ -35,9 +35,19 @@ println!("tried", attempt, "times");
 
 **Common mistake:** reassigning a `const`, or assigning a different type to a `let`. Bindings keep the type they are born with: `let a = 2; a = "hello";` does not compile. When you see a type error on assignment, check the first line, not the failing one.
 
-## One integer type: Int
+## Integers: Int and UInt
 
-`Int` is always a signed 64-bit whole number on every platform. There is no platform-dependent `int`, no `long` that changes size between operating systems, and no `u8`/`i32` family to juggle for everyday counting. The range is roughly ±9.2e18. If you outgrow that, you will know.
+`Int` is always a signed 64-bit whole number on every platform. There is no platform-dependent `int` and no `long` that changes size between operating systems. The range is roughly ±9.2e18.
+
+`UInt` holds unsigned 64-bit values from 0 to 18446744073709551615. `UInt32`, `UInt16`, and `UInt8` name narrower ranges and still store 64-bit values. A literal can initialize any of them as long as it fits:
+
+```rnx
+let max: UInt = 18446744073709551615
+let small: UInt8 = 255
+println!(max, small);
+```
+
+Signed and unsigned values do not mix on their own. A plain literal adopts the other operand's type, so `max / 2` works, but `signedValue + unsignedValue` is `E306`. Use `UInt(x)` or `Int(x)` to convert. An `as` cast truncates to the target width.
 
 Arithmetic wraps on overflow with two's-complement semantics. Division or remainder by zero is a runtime fatal. You get an abort, never undefined behavior or a quietly wrong answer:
 

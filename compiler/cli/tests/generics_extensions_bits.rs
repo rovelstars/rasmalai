@@ -187,6 +187,31 @@ fn generic_inference() {
 }
 
 #[test]
+fn generic_class_specialization_runs_on_all_backends() {
+    check_stdout_everywhere(
+        "class Box<T> {\n\
+         let v: T\n\
+         init(v: T) { this.v = v }\n\
+         fn get(): T { return this.v }\n\
+         }\n\
+         #[RustSpecialization(Box, Int64)]\n\
+         class BoxInt64 {\n\
+         let v: Int\n\
+         init(v: Int) { this.v = v }\n\
+         fn get(): Int { return this.v }\n\
+         }\n\
+         fn Main(): Int {\n\
+         let b = new Box(42)\n\
+         println!(b.get() == 42)\n\
+         println!(b.get() + 1)\n\
+         return 0\n\
+         }\n",
+        "true\n43\n",
+        "class_specialization",
+    );
+}
+
+#[test]
 fn task_program_assert_style() {
     check_stdout_everywhere(
         "fn wrap<T>(val: T): (T, Bool) {\n\

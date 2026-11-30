@@ -233,6 +233,190 @@ fn wait_blocks_until_settlement() {
     );
 }
 
+#[test]
+fn wait_survives_past_former_five_second_cap() {
+    let (module, _dir) = resolve_src(
+        "import { Clock } from \"@std/time\";\n\
+         fn settler(wr: PromiseWithResolvers<Int>): Int {\n\
+         let t0 = Clock.mono().toMillis();\n\
+         while Clock.mono().toMillis() - t0 < 5200 {\n\
+         }\n\
+         wr.resolve(77);\n\
+         return 0;\n\
+         }\n\
+         fn Main(): Int {\n\
+         let wr = Promise.withResolvers<Int>();\n\
+         let h = Thread.spawn((): Int => settler(wr));\n\
+         let r: Result<Int, String> = wr.promise.wait();\n\
+         h.join();\n\
+         println!(r.unwrap());\n\
+         return 0;\n\
+         }\n",
+        "longwait",
+    );
+    let leaked: &'static lir::instr::Module = Box::leak(Box::new(module));
+    let mut machine = runtime::machine::Machine::new(leaked);
+    let r = machine.call("Main", vec![]).unwrap_or_else(|e| panic!("interpreter longwait: {e:?}"));
+    match r {
+        runtime::value::Value::Int(v) if v == 0 => {}
+        other => panic!("interpreter longwait: {other:?}"),
+    }
+    assert_eq!(machine.output.concat(), "77\n");
+}
+
+#[test]
+fn timeout_via_race_rejects_with_reason() {
+    check_all_backends(
+        "fn Main(): Int {\n\
+         let wr = Promise.withResolvers<Int>();\n\
+         let ps: Array<Promise<Int>> = [wr.promise, Promise.timeout<Int>(250)];\n\
+         let r: Result<Int, String> = Promise.race<Int>(ps).wait();\n\
+         switch r {\n\
+         case .Ok(v): println!(\"unexpected\", v); pass;\n\
+         case .Err(e): println!(e); pass;\n\
+         }\n\
+         return 0;\n\
+         }\n",
+        0,
+        &["Promise timed out after 250ms".to_string()],
+        "timeout",
+    );
+}
+
+#[test]
+fn timeout_nonpositive_rejects_immediately() {
+    check_all_backends(
+        "fn Main(): Int {\n\
+         let a: Result<Int, String> = Promise.timeout<Int>(0).wait();\n\
+         switch a {\n\
+         case .Ok(v): println!(\"bad\"); pass;\n\
+         case .Err(e): println!(e); pass;\n\
+         }\n\
+         let b: Result<Int, String> = Promise.timeout<Int>(-5).wait();\n\
+         switch b {\n\
+         case .Ok(v): println!(\"bad\"); pass;\n\
+         case .Err(e): println!(e); pass;\n\
+         }\n\
+         return 0;\n\
+         }\n",
+        0,
+        &[
+            "Promise timeout requires a positive duration in milliseconds (got 0)".to_string(),
+            "Promise timeout requires a positive duration in milliseconds (got -5)".to_string(),
+        ],
+        "timeout-zero",
+    );
+}
+
+#[test]
+fn settled_reports_state_after_each_settlement_path() {
+    check_all_backends(
+        "fn Main(): Int {\n\
+         let wr = Promise.withResolvers<Int>();\n\
+         println!(wr.promise.settled());\n\
+         wr.resolve(7);\n\
+         println!(wr.promise.settled());\n\
+         let bad = Promise.reject<Int>(\"x\");\n\
+         println!(bad.settled());\n\
+         let gone = Promise.withResolvers<Int>();\n\
+         gone.promise.cancel(\"stop\");\n\
+         println!(gone.promise.settled());\n\
+         return 0;\n\
+         }\n",
+        0,
+        &[
+            "false".to_string(),
+            "true".to_string(),
+            "true".to_string(),
+            "true".to_string(),
+        ],
+        "settled",
+    );
+}
+
+#[test]
+fn cancel_rejects_pending_and_is_noop_after_settlement() {
+    check_all_backends(
+        "fn Main(): Int {\n\
+         let wr = Promise.withResolvers<Int>();\n\
+         wr.promise.cancel(\"stopped\");\n\
+         wr.resolve(5);\n\
+         let a: Result<Int, String> = wr.promise.wait();\n\
+         switch a {\n\
+         case .Ok(v): println!(v); pass;\n\
+         case .Err(e): println!(e); pass;\n\
+         }\n\
+         let done = Promise.resolve(7);\n\
+         done.cancel(\"late\");\n\
+         println!(done.wait().unwrapOr(-1));\n\
+         return 0;\n\
+         }\n",
+        0,
+        &["stopped".to_string(), "7".to_string()],
+        "cancel",
+    );
+}
+
+#[test]
+fn bind_future_cancel_rejects_with_reason() {
+    check_all_backends(
+        "fn Main(): Int {\n\
+         let wr = Promise.withResolvers<Int>();\n\
+         wr.promise.bindFuture(987654321);\n\
+         wr.promise.cancel(\"future stopped\");\n\
+         wr.resolve(5);\n\
+         let r: Result<Int, String> = wr.promise.wait();\n\
+         switch r {\n\
+         case .Ok(v): println!(\"unexpected\", v); pass;\n\
+         case .Err(e): println!(e); pass;\n\
+         }\n\
+         return 0;\n\
+         }\n",
+        0,
+        &["future stopped".to_string()],
+        "bindcancel",
+    );
+}
+
+#[test]
+fn bind_future_fulfill_clears_without_cancel() {
+    check_all_backends(
+        "fn Main(): Int {\n\
+         let wr = Promise.withResolvers<Int>();\n\
+         wr.promise.bindFuture(987654322);\n\
+         wr.resolve(9);\n\
+         wr.promise.cancel(\"too late\");\n\
+         println!(wr.promise.wait().unwrapOr(-1));\n\
+         return 0;\n\
+         }\n",
+        0,
+        &["9".to_string()],
+        "bindfulfill",
+    );
+}
+
+#[test]
+fn deinit_releases_bound_future_safely() {
+    check_all_backends(
+        "fn makeBound(): Int {\n\
+         let wr = Promise.withResolvers<Int>();\n\
+         wr.promise.bindFuture(987654323);\n\
+         return 0;\n\
+         }\n\
+         fn Main(): Int {\n\
+         println!(makeBound());\n\
+         let wr = Promise.withResolvers<Int>();\n\
+         wr.promise.bindFuture(987654324);\n\
+         wr.promise.cancel(\"done\");\n\
+         println!(wr.promise.wait().unwrapOr(-1));\n\
+         return 0;\n\
+         }\n",
+        0,
+        &["0".to_string(), "-1".to_string()],
+        "binddeinit",
+    );
+}
+
 fn check_src_fails(src: &str, tag: &str) -> String {
     let dir = crate::scratch::dir(&format!("promise-{tag}"));
     std::fs::create_dir_all(dir.join("src")).unwrap();

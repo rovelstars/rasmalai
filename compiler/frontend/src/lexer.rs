@@ -473,9 +473,13 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     if raw.is_empty() {
                         return Err(Diagnostic::new(Code::E108, "bad hex literal").with_span(span(s, i)));
                     }
-                    let v = u64::from_str_radix(&raw, 16).map_err(|_| {
+                    let v = u128::from_str_radix(&raw, 16).map_err(|_| {
                         Diagnostic::new(Code::E108, "bad hex literal").with_span(span(s, i))
-                    })? as i64;
+                    })?;
+                    if v > u64::MAX as u128 {
+                        return Err(Diagnostic::new(Code::E306, "hex literal exceeds 64 bits").with_span(span(s, i)));
+                    }
+                    let v = v as i128;
                     push(&mut toks, TokenKind::Int(v), s, i);
                     continue;
                 }
@@ -491,9 +495,13 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     if raw.is_empty() {
                         return Err(Diagnostic::new(Code::E108, "bad binary literal").with_span(span(s, i)));
                     }
-                    let v = u64::from_str_radix(&raw, 2).map_err(|_| {
+                    let v = u128::from_str_radix(&raw, 2).map_err(|_| {
                         Diagnostic::new(Code::E108, "bad binary literal").with_span(span(s, i))
-                    })? as i64;
+                    })?;
+                    if v > u64::MAX as u128 {
+                        return Err(Diagnostic::new(Code::E306, "binary literal exceeds 64 bits").with_span(span(s, i)));
+                    }
+                    let v = v as i128;
                     push(&mut toks, TokenKind::Int(v), s, i);
                     continue;
                 }
@@ -535,9 +543,12 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     push(&mut toks, TokenKind::Float(v), s, i);
                 } else {
                     let raw: String = src[s..i].bytes().filter(|&b| b != b'_').map(|b| b as char).collect();
-                    let v: i64 = raw.parse().map_err(|_| {
+                    let v: i128 = raw.parse().map_err(|_| {
                         Diagnostic::new(Code::E108, "bad int literal").with_span(span(s, i))
                     })?;
+                    if v > u64::MAX as i128 {
+                        return Err(Diagnostic::new(Code::E306, "integer literal exceeds 64 bits").with_span(span(s, i)));
+                    }
                     push(&mut toks, TokenKind::Int(v), s, i);
                 }
             }

@@ -35,6 +35,12 @@ fn pending_overrides() -> &'static std::sync::Mutex<BTreeMap<String, (String, Pa
     PENDING.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
+fn used_overrides() -> &'static std::sync::Mutex<BTreeMap<String, PathBuf>> {
+    static USED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, PathBuf>>> =
+        std::sync::OnceLock::new();
+    USED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
 fn warned_roots() -> &'static std::sync::Mutex<BTreeSet<PathBuf>> {
     static WARNED: std::sync::OnceLock<std::sync::Mutex<BTreeSet<PathBuf>>> =
         std::sync::OnceLock::new();
@@ -68,6 +74,19 @@ pub(crate) fn note_local_override(full: &str, version: &str, dir: &Path) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(full.to_string(), (version.to_string(), dir.to_path_buf()));
+    used_overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(full.to_string(), dir.to_path_buf());
+}
+
+pub fn used_local_override_dirs() -> Vec<(String, PathBuf)> {
+    used_overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(pkg, dir)| (pkg.clone(), dir.clone()))
+        .collect()
 }
 
 pub fn warn_local_overrides() {

@@ -613,7 +613,7 @@ mod tests {
             host: "x".to_string(),
             debug: false,
             runtime_hash: "rt".to_string(),
-            llvm_version: "llvm22".to_string(),
+            llvm_version: "llvm23".to_string(),
         };
         assert_ne!(dep_toolchain_hash(Some(&prof)), none);
     }

@@ -80,6 +80,7 @@ pub const TAG_BOOL: u32 = 1;
 pub const TAG_FLOAT: u32 = 2;
 pub const TAG_STR: u32 = 3;
 pub const TAG_PTR: u32 = 4;
+pub const TAG_UINT: u32 = 10;
 
 pub(crate) const HEADER_LEN: usize = 16;
 pub(crate) const MIN_ALIGN: usize = 8;

@@ -19,18 +19,22 @@ end. Raw pointers and C-ABI calls live in `unsafe {}` only.
 
 ## Builds: two engines
 
-Dev loop runs on the Cranelift JIT: `rnx run` executes with no AOT
-step, a cold `rnx build` dev profile lands in
-35-60 ms on the current baseline (`benches/data/benchmarks.json`,
-2026-09-29), a hot-reload swap turns around in about 7 ms, and `rnx
-check` answers with no codegen at all. Release
-runs LLVM `-O3` over per-function sections, then links with section garbage
-collection into a stripped ~356 KB binary. Both modes are measured on the
-proving-ground chart, as `rnx run` and `rnx build sim.rnx`:
+The dev loop runs on the Cranelift JIT: `rnx run` executes with no AOT
+step, and `rnx check` answers with no codegen at all. For a native artifact
+there are two build modes, and both are charted on the homepage. The `dev`
+mode is `rnx build --debug`, which emits an unoptimized object with native
+debug info. The `rel` mode is `rnx build`, which runs LLVM `-O3` over
+per-function sections and links with section garbage collection. The chart
+reads `/api/benchmarks` at runtime. The monthly
+`.github/workflows/benchmarks.yml` job measures the suite on the first of the
+month (cron `0 0 1 * *`) and also accepts `workflow_dispatch`; it posts the
+snapshot to that API. `benches/data/benchmarks.json` is the harness scratch
+file, and git ignores it by design.
 
 ```sh
-rnx run sim.rnx      # Cranelift JIT, no artifact
-rnx build sim.rnx    # LLVM -O3 AOT binary
+rnx run sim.rnx            # Cranelift JIT, no artifact
+rnx build --debug sim.rnx  # unoptimized AOT build, charted as dev
+rnx build sim.rnx          # optimized AOT build, charted as release
 ```
 
 ## SIMD: lanes, not intrinsics

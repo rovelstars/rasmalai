@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-index_dir="${1:?usage: farm-verify.sh <index-dir> <stage-dir>}"
-stage="${2:?usage: farm-verify.sh <index-dir> <stage-dir>}"
-python3 - "$index_dir" "$stage" <<'EOF'
+index_dir="${1:?usage: farm-verify.sh <index-dir> <stage-dir> [--bridge]}"
+stage="${2:?usage: farm-verify.sh <index-dir> <stage-dir> [--bridge]}"
+bridge_mode="${3:-}"
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+python3 - "$index_dir" "$stage" "$bridge_mode" "$script_dir" <<'EOF'
 import hashlib
 import json
 import os
 import sys
 
-index_dir, stage = sys.argv[1], sys.argv[2]
+index_dir, stage, bridge_mode, script_dir = sys.argv[1:5]
 
 ASCII = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 
@@ -36,6 +38,13 @@ def valid_target(value):
 
 def canonical_arch(arch):
     return {"x86_64": "amd64", "aarch64": "arm64"}.get(arch, arch)
+
+
+def role_allowed(kind, role):
+    return ((kind == "binary" and role in ("runtime", "wasm", "rust-bridge"))
+            or (kind == "bindings" and role == "bindgen")
+            or (kind == "media" and role == "media")
+            or (kind == "sysroot" and role == "sysroot"))
 
 
 with open(os.path.join(index_dir, "index.json"), "rb") as fh:
@@ -76,6 +85,11 @@ for item in manifests:
                 "run.rasmalai.upstream", "org.opencontainers.image.title"):
         if not ann.get(key):
             fail("descriptor %s misses %s" % (digest, key))
+    if ann["run.rasmalai.kind"] not in ("binary", "bindings", "media", "sysroot"):
+        fail("descriptor %s has bad kind %s" % (digest, ann["run.rasmalai.kind"]))
+    if not role_allowed(ann["run.rasmalai.kind"], ann["run.rasmalai.role"]):
+        fail("descriptor %s: role %s not admitted by kind %s"
+             % (digest, ann["run.rasmalai.role"], ann["run.rasmalai.kind"]))
     target = ann["run.rasmalai.target"]
     if not valid_target(target):
         fail("descriptor %s has bad target %s" % (digest, target))
@@ -83,10 +97,14 @@ for item in manifests:
     if not sep or not valid_name(name) or not is_digest(udigest):
         fail("descriptor %s has bad upstream" % digest)
     plat = item.get("platform")
-    if (not isinstance(plat, dict)
+    if ann["run.rasmalai.role"] == "rust-bridge" and (
+        not isinstance(plat, dict) or not plat.get("os") or not plat.get("architecture")):
+        fail("rust-bridge descriptor %s must carry a platform" % digest)
+    if plat is not None and (not isinstance(plat, dict)
             or not plat.get("os") or not plat.get("architecture")):
         fail("descriptor %s has a bad platform" % digest)
-    targets.append((target, plat["os"], plat["architecture"]))
+    platform = (plat["os"], plat["architecture"]) if isinstance(plat, dict) else (None, None)
+    targets.append((target, platform[0], platform[1], ann["run.rasmalai.role"]))
     man_path = os.path.join(index_dir, "manifests", digest[7:] + ".json")
     if not os.path.isfile(man_path):
         fail("manifest file missing for %s" % digest)
@@ -116,12 +134,52 @@ for item in manifests:
         if ldigest not in staged:
             fail("layer %s of %s matches no staged blob" % (ldigest, digest))
 
-for host_arch, want_arch in (("x86_64", "amd64"), ("aarch64", "arm64")):
-    matched = [t for (t, o, a) in targets
-               if o == "linux" and canonical_arch(host_arch) == a
-               and canonical_arch(t.split("-")[0]) == want_arch]
-    if len(matched) != 1:
-        fail("host linux/%s matches %d descriptors, want 1" % (host_arch, len(matched)))
-print("farm-verify: index %s ok (%d descriptors, linux/amd64 + linux/arm64 select)"
-      % (asserted, len(manifests)))
+if bridge_mode == "--bridge":
+    with open(os.path.join(script_dir, "bridge-targets.txt")) as fh:
+        required = [line.strip() for line in fh if line.strip()]
+    bridge_seen = set()
+    graph_digest = None
+    upstream = None
+    generator = None
+    for item in manifests:
+        ann = item.get("annotations", {})
+        if ann.get("run.rasmalai.role") != "rust-bridge":
+            continue
+        target = ann["run.rasmalai.target"]
+        title = ann["org.opencontainers.image.title"]
+        if ann.get("run.rasmalai.kind") != "binary" or not item.get("platform"):
+            fail("bridge descriptor %s/%s needs kind binary and a platform" % (target, title))
+        key = (target, title)
+        if key in bridge_seen:
+            fail("duplicate bridge leg %s/%s" % key)
+        bridge_seen.add(key)
+        gd = ann.get("run.rasmalai.bridge-metadata")
+        if not is_digest(gd or ""):
+            fail("bridge descriptor %s/%s has a bad bridge-metadata annotation" % (target, title))
+        if graph_digest is None:
+            graph_digest = gd
+            upstream = ann["run.rasmalai.upstream"]
+            generator = ann["run.rasmalai.generator"]
+        elif gd != graph_digest:
+            fail("bridge legs mix graph digests (%s and %s)" % (gd, graph_digest))
+        elif (ann["run.rasmalai.upstream"] != upstream
+              or ann["run.rasmalai.generator"] != generator):
+            fail("bridge legs %s/%s mix upstream or generator" % (target, title))
+    for target in required:
+        for title in ("librnx_rust_bridge.a", "librnx_rust_bridge.so",
+                      "wrappers.tar.gz", "bridge.json"):
+            if (target, title) not in bridge_seen:
+                fail("missing bridge leg %s/%s" % (target, title))
+
+runtime_legs = [t for t in targets if t[3] == "runtime"]
+if runtime_legs:
+    for host_arch, want_arch in (("x86_64", "amd64"), ("aarch64", "arm64")):
+        matched = [t for (t, o, a, role) in runtime_legs
+                   if o == "linux" and canonical_arch(host_arch) == a
+                   and canonical_arch(t.split("-")[0]) == want_arch]
+        if len(matched) != 1:
+            fail("host linux/%s matches %d runtime descriptors, want 1"
+                 % (host_arch, len(matched)))
+print("farm-verify: index %s ok (%d descriptors%s)"
+      % (asserted, len(manifests), ", full rust bridge matrix" if bridge_mode == "--bridge" else ""))
 EOF

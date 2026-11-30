@@ -10,6 +10,7 @@ fn fresh_builtin(name: &str) -> bool {
             | "__rnx_string_concat"
             | "__rnx_any_to_str"
             | "__rnx_int_to_str"
+            | "__rnx_uint_to_str"
             | "__rnx_float_to_str"
             | "__rnx_bool_to_str"
             | "__rnx_any_unbox_heap"

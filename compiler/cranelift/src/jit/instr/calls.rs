@@ -57,6 +57,14 @@ impl<M: Module> FnLower<'_, M> {
                         self.set(b, *dst, r);
                         self.own(*dst);
                     }
+                    Some(LirType::U64) => {
+                        let callee = self.module.declare_func_in_func(self.uint_to_str, &mut b.func);
+                        let v = self.val(b, *src);
+                        let inst = b.ins().call(callee, &[v]);
+                        let r = b.inst_results(inst)[0];
+                        self.set(b, *dst, r);
+                        self.own(*dst);
+                    }
                     Some(LirType::I64) | Some(LirType::I8) => {
                         let callee = self.module.declare_func_in_func(self.int_to_str, &mut b.func);
                         let v = self.val(b, *src);
@@ -340,6 +348,7 @@ impl<M: Module> FnLower<'_, M> {
                             || n == "__rnx_string_concat"
                             || n == "__rnx_string_split"
                             || n == "__rnx_int_to_str"
+                            || n == "__rnx_uint_to_str"
                             || n == "__rnx_float_to_str"
                             || n == "__rnx_bool_to_str"
                             || n == "__rnx_string_char_code_at"
@@ -355,6 +364,7 @@ impl<M: Module> FnLower<'_, M> {
                             "__rnx_string_split" => self.string_split,
                             "__rnx_string_from_char_code" => self.string_from_char_code,
                             "__rnx_int_to_str" => self.int_to_str,
+                            "__rnx_uint_to_str" => self.uint_to_str,
                             "__rnx_float_to_str" => self.float_to_str,
                             "__rnx_bool_to_str" => self.bool_to_str,
                             _ => self.string_char_code_at,
@@ -380,6 +390,7 @@ impl<M: Module> FnLower<'_, M> {
                                 | "__rnx_string_split"
                                 | "__rnx_string_from_char_code"
                                 | "__rnx_int_to_str"
+                                | "__rnx_uint_to_str"
                                 | "__rnx_float_to_str"
                                 | "__rnx_bool_to_str"
                         );
@@ -537,6 +548,36 @@ impl<M: Module> FnLower<'_, M> {
                         let callee = self.module.declare_func_in_func(self.note_type, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n)
+                        if n == "__rnx_async_reject" || n == "__rnx_error_take_last" =>
+                    {
+                        let fid = *self
+                            .ids
+                            .get(n.as_str())
+                            .ok_or("unknown async reject builtin")?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let result = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, result);
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if n.starts_with("__rnx_error_record_") => {
+                        let fid = *self
+                            .ids
+                            .get(n.as_str())
+                            .ok_or("unknown error record builtin")?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let result = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, result);
+                        }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
@@ -1154,6 +1195,48 @@ impl<M: Module> FnLower<'_, M> {
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if n.starts_with("__rnx_sched_") => {
+                        let fid = *self
+                            .ids
+                            .get(n.as_str())
+                            .ok_or("unknown scheduler builtin")?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let result = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, result);
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if n.starts_with("__rnx_future_") => {
+                        let fid = *self
+                            .ids
+                            .get(n.as_str())
+                            .ok_or("unknown future builtin")?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let result = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, result);
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if n.starts_with("__rnx_reactor_bind_") => {
+                        let fid = *self
+                            .ids
+                            .get(n.as_str())
+                            .ok_or("unknown reactor bind builtin")?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let result = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, result);
+                        }
                         return Ok(());
                     }
                     CallTarget::Builtin(n) if n == "__rnx_barrier_wait" => {

@@ -95,16 +95,16 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
 
-      - name: Install LLVM 22
+      - name: Install LLVM 23
         if: ${{ matrix.leg == 'x86_64-linux' || matrix.leg == 'aarch64-linux' }}
         run: |
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22
-          sudo apt-get install -y llvm-22-dev libpolly-22-dev
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23-dev libpolly-23-dev
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
-      - name: Install msys2 with LLVM 22
+      - name: Install msys2 with LLVM 23
         if: ${{ matrix.leg == 'x86_64-windows' }}
         uses: msys2/setup-msys2@v2
         with:
@@ -124,13 +124,13 @@ jobs:
         shell: msys2 {0}
         run: |
           llvm-config --version
-          test "$(llvm-config --version | cut -d. -f1,2)" = "22.1"
+          test "$(llvm-config --version | cut -d. -f1,2)" = "23.1"
 
-      - name: Install LLVM 22
+      - name: Install LLVM 23
         if: ${{ matrix.leg == 'aarch64-macos' }}
         run: |
-          brew install llvm@22
-          echo "LLVM_SYS_221_PREFIX=$(brew --prefix llvm@22)" >> "$GITHUB_ENV"
+          brew install llvm@23
+          echo "LLVM_SYS_231_PREFIX=$(brew --prefix llvm@23)" >> "$GITHUB_ENV"
 
       - name: Install Rust
         if: ${{ matrix.leg != 'x86_64-windows' }}
@@ -154,7 +154,7 @@ jobs:
         if: ${{ matrix.leg == 'x86_64-windows' }}
         shell: msys2 {0}
         env:
-          LLVM_SYS_221_PREFIX: /ucrt64
+          LLVM_SYS_231_PREFIX: /ucrt64
           RUSTFLAGS: -l ffi
         run: '"$CARGO_EXE" build --release --target x86_64-pc-windows-gnu -p cli'
 
@@ -284,22 +284,13 @@ jobs:
           sudo apt-get clean
           df -h /
 
-      - name: Install LLVM 22
+      - name: Install LLVM 23
         run: |
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22
-          sudo apt-get install -y llvm-22-dev libpolly-22-dev binutils
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
-
-      - name: Install wrapper dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            mesa-vulkan-drivers libvulkan1 libgl1-mesa-dri libwayland-dev libxkbcommon-dev \
-            libfontconfig1-dev libfreetype-dev fonts-dejavu-core libasound2-dev \
-            libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev \
-            libv4l-dev ffmpeg
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23-dev libpolly-23-dev binutils
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -308,27 +299,8 @@ jobs:
           shared-key: release-x86_64-linux
           save-if: false
 
-      - name: Cache wrapper build tree
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.rnx-cache/wrapper-target
-          key: wrapper-target-${{ runner.os }}-${{ hashFiles('compiler/stdlib/src/app/wrappers/*/Cargo.lock') }}
-
       - name: Build rnx
         run: cargo build --release -p cli
-
-      - name: Build app wrappers
-        run: |
-          set -euo pipefail
-          export WRAPPER_PREFIX="$RUNNER_TEMP/wrappers"
-          sh compiler/stdlib/src/app/tools/build-wrappers.sh
-          dest=compiler/stdlib/src/app/.rnx-cache/publish/x86_64-unknown-linux-gnu/runtime
-          mkdir -p "$dest"
-          for lib in cpu host parley media; do
-            strip --strip-unneeded "$WRAPPER_PREFIX/lib${lib}_cabi.so"
-            cp "$WRAPPER_PREFIX/lib${lib}_cabi.so" "$dest/"
-          done
-          ls -l "$dest"
 
       - uses: actions/setup-node@v5
         with:

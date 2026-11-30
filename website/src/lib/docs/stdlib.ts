@@ -352,8 +352,8 @@ export const STD_MODULES: StdModuleMeta[] = [
 		tagline: 'Native window, frame clock, input, renderer, and app runtime for @std/ui views.',
 		primaryExport: 'App',
 		whenToUse:
-			'Reach for @std/app when a @std/ui view needs a window: App.launchView mounts the view, owns the frame clock and renderer, and routes pointer, keyboard, scroll, and accessibility events through the same handlers the headless driver uses.',
-		capabilities: ['App.launchView and show', 'Frame clock and damage', 'Pointer and keyboard input', 'Headless Driver and MCP projection']
+			'Reach for @std/app when a @std/ui view needs a window: App.launchView mounts the view, owns the frame clock and renderer, and routes pointer, keyboard, scroll, and accessibility events through the same handlers the headless driver uses. Text shaping uses generated parley wrappers, so measureText, styled text, rich spans, and grapheme helpers no longer call parley_cabi.',
+		capabilities: ['App.launchView and show', 'Frame clock and damage', 'Pointer and keyboard input', 'Headless Driver and MCP projection', 'Generated parley text layout']
 	}
 ];
 

@@ -70,7 +70,7 @@ subcommand. See `requirements/26_I18N.md` for the contract.
 
 `entries.cabi` names the file whose `export fn` declarations form the C surface for `rnx build --lib`. Plain `fn` declarations and non-function declarations are package-visible and need no C signature; `export fn` is the C-ABI surface and is validated as such. `rnx check` reads the cabi file as a second root even when nothing imports it. Without a cabi entry, `rnx build --lib` uses `entries.lib`, then `entries.main`, and validates every export reachable from that entry, which is the behavior projects had before the cabi entry existed. See [Hardware and FFI](/manual/13-hardware-and-ffi) for the signature rules.
 
-Manifests evaluate in a sandbox: top-level `const`, object and array spreads (`...deps`), ternaries, `switch` over the ambient `target` object (`target.os`, `target.arch`, `target.env`), and member access. Functions, loops, imports, and I/O are rejected with `E108`. The exact allowed-versus-forbidden list lives in [Packages and Registries](/manual/18-packages-and-registries). Programs that need to read or write the same sandboxed format at runtime use [`@std/config`](/docs/@std/config/overview); it parses and renders the subset without a filesystem dependency. A conditional native dependency looks like this:
+Manifests evaluate in a sandbox: top-level `const`, object and array spreads (`...deps`), ternaries, `switch` over the ambient `target` object (`target.os`, `target.arch`, `target.env`), and member access. Functions, loops, imports, and I/O are rejected with `E108`, including inside `profiles`. The exact allowed-versus-forbidden list lives in [Packages and Registries](/manual/18-packages-and-registries). Programs that need to read or write the same sandboxed format at runtime use [`@std/config`](/docs/@std/config/overview); it parses and renders the subset without a filesystem dependency. A conditional native dependency looks like this:
 
 ```rnx
 const libs = {
@@ -88,6 +88,69 @@ export default {
     }
 }
 ```
+
+### Profiles
+
+The top-level `profiles` key holds build settings for one invocation. It is not called `env`, because `env` already means the target ABI environment (`target.env`) and the process environment. A manifest without `profiles` behaves as `default: {}`, so existing projects keep their current settings.
+
+The accepted names are `default`, `dev`, `debug`, `release`, `bench`, `test`, `run`, `check`, and `repl`. `dev` is the `rnx dev` watcher. `debug` is `rnx build --debug`, which writes to `build/debug`. A mode profile overrides `default` field by field; there is no inheritance between named profiles.
+
+These keys are accepted:
+
+| Key | Values |
+| --- | --- |
+| `lto` | `off`, `thin`, `fat` |
+| `opt_level` | `0` or `1` |
+| `debug` | `true` or `false` |
+| `jobs` | positive integer |
+| `memory_cap` | non-negative integer byte count |
+| `native_prefer` | `none`, `system`, `bundled`; `auto` is an alias for `none` |
+| `diagnostics` | object with `backtrace` (`off`, `auto`, `on`, `full`), `max_frames`, and `max_frames_full` |
+
+`diagnostics.backtrace` accepts `off`, `auto`, `on`, and `full`, with `max_frames` (default 8) and `max_frames_full` (default 64). It controls what an error trace prints; [Diagnostics Directory](/manual/17-diagnostics-directory) lists each mode.
+
+Precedence, highest wins:
+
+```
+explicit CLI flag > process environment > profiles.<mode> > profiles.default > built-in
+```
+
+The environment variables in that order are `RNX_RUST_LTO`, `RNX_RUST_LTO_MODE`, `RNX_JOBS`, `RNX_MEMORY_CAP`, `RNX_PREFER_NATIVE`, and `RNX_BACKTRACE`. `RUST_BACKTRACE` stays Rust's own mechanism and does not control rnx traces. `RNX_DEV` is set by `rnx dev` and is not an override.
+
+For backtraces the order is `--backtrace` > `RNX_BACKTRACE` > `profiles.<mode>` > `profiles.default` > built-in `auto`.
+
+For example, this manifest builds the Rust bridge with thin LTO everywhere except in the watcher. Before, the settings came from environment variables at invocation time:
+
+```rnx
+export default {
+    project: { name: "colony", version: "0.4.0" },
+    entries: { main: "src/main.rnx" },
+    dependencies: { serde: { rust: "1" } }
+}
+```
+
+```sh
+RNX_RUST_LTO_MODE=thin rnx build
+RNX_RUST_LTO=0 rnx dev
+```
+
+After, the same behavior lives in the manifest:
+
+```rnx
+export default {
+    project: { name: "colony", version: "0.4.0" },
+    entries: { main: "src/main.rnx" },
+    dependencies: { serde: { rust: "1" } },
+    profiles: {
+        default: { lto: "thin" },
+        dev: { lto: "off" }
+    }
+}
+```
+
+`lto` selects the Rust bridge LTO mode only. It never enables LLVM ThinLTO for rnx codegen. The release, target, and toolchain gates still apply, so a config value cannot force bridge LTO where it was refused before. An unknown profile name, an unknown key, or a wrong value type fails with `E108` and the message lists the accepted values. The check is strict because a typo would otherwise change the binary and its cache key silently.
+
+Resolved values feed the build stamp, toolchain parts, the link plan's toolchain string, and the bridge cache key, so a config change cannot serve a stale bridge. Only the root project manifest contributes profiles; dependency manifests are ignored, and profiles never change dependency resolution or `Project.deplock`. `rnx dev` does not watch `Project.config`, so restart it after editing the manifest.
 
 ### Target constraints
 
@@ -107,7 +170,7 @@ Selection follows four rules:
 
 - With `--target`, the triple must appear in `project.targets` when the list is not empty. A triple outside the list fails as `E108` and names both the request and the allowed list.
 - Without `--target`, a single listed triple becomes the default.
-- Without `--target`, more than one listed triple fails as `E108` and asks for `--target`.
+- Without `--target`, more than one listed triple fails as `E108`. `rnx check` has no `--target` flag, so narrow `project.targets` to one entry (or leave it empty to use the host) before checking. `rnx build --target <triple>` selects one for a build, and `rnx lock --target <triple>` records an installed pack for that triple.
 - An absent or empty list selects the host target.
 
 The list is a compatibility guard, not the code generator. The built-in descriptor table still decides the object format, libc, loader, CPU baseline, and capabilities. Run `rnx target list` to see the triples, tiers, object formats, capabilities, and pack status; add `--json` for machine-readable output or `--tier 1` to filter. The descriptors are `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-uefi`, and `wasm32-unknown-wasi`.
@@ -178,7 +241,7 @@ An alias points one package name at another package: `{ alias: "@uefi/prelude" }
 
 ## Rust dependencies
 
-A `rust:` entry names a Rust crate built locally with the installed `cargo` and `rustc`. Cargo resolves versions, features, git sources, build scripts, and the minimum supported Rust version. rnx generates a bridge project under `.rnx-cache/rust-bridge/<key>/` and asks Cargo for its graph. Nothing is published and no wrapper checkout is committed.
+A `rust:` entry names a Rust crate. Cargo resolves versions, features, git sources, build scripts, and the minimum supported Rust version when rnx builds a bridge locally. rnx generates a bridge project under `.rnx-cache/rust-bridge/<key>/` and asks Cargo for its graph. The resolved graph is committed in `Project.deplock`; no wrapper source is committed. A digest-pinned prebuilt bridge can replace the local Cargo build, as described below.
 
 ```rnx
 export default {
@@ -191,15 +254,189 @@ export default {
 }
 ```
 
-A string `rust` value is a crates.io version. The table form accepts `version`, `git` with optional `rev`, and `registry`. `registry` names a Cargo registry already configured in `~/.cargo/config.toml`. `package` gives the Cargo crate name when it differs from the rnx name. `features` adds Cargo features, and `default_features: false` turns off crate defaults. A git entry has no `version`, and `link: "dynamic"` is rejected because Rust source entries link statically. `monomorphs` lists concrete Rust type tuples for generic functions. `scale` with `["f64"]` becomes `scaleF64` on the rnx side and `rnx_<package>_scaleF64` in the bridge. Trait bounds are resolved by Rust.
+A string `rust` value is a crates.io version. The table form accepts `version`, `git` with optional `rev`, `registry`, and `path`. `registry` names a Cargo registry already configured in `~/.cargo/config.toml`. A `path` points at a directory inside the package that declares the dependency; it must be relative and must not contain `..`, and it cannot combine with `version`, `git`, or `registry`. Imported packages resolve their own paths against their own root, not against the consumer. `package` gives the Cargo crate name when it differs from the rnx name. `features` adds Cargo features, and `default_features: false` turns off crate defaults. A git or path entry has no `version`, and `link: "dynamic"` is rejected because Rust source entries link statically. Concrete Rust type tuples are inferred from rustdoc JSON: default type parameters and trait bounds whose implementor is named in the crate. A project cannot declare them by hand; an old `monomorphs` field is rejected with an error. `scale` with `["f64"]` becomes `scaleF64` on the rnx side and `rnx_<package>_scaleF64` in the bridge. Trait bounds are resolved by Rust.
 
-`rnx lock` writes the resolved Cargo graph into the `rust` section of `Project.deplock`: package names, versions, sources, checksums, features, the `Cargo.lock` digest, the rustc version, and the LLVM version. A declaration change without a new lock fails verification with `E108`.
+`rnx lock` writes the resolved Cargo graph into the `rust` section of `Project.deplock`: package names, versions, sources, checksums, features, the `Cargo.lock` digest, the rustc version, and the LLVM version. A path dependency records its relative path as the source, for example `source: "path:wrappers/cpu"`. A declaration change without a new lock fails verification with `E108`. The generated bridge manifest contains the resolved absolute directory, but no absolute machine path is written to a tracked file.
 
 Cross-language inlining requires the same LLVM version on both sides. rnx compares `rustc -vV` with its own LLVM when locking. A mismatch prints a warning and selects a native-archive bridge, where calls stay out of line. `RNX_STRICT_RUST_LLVM=1` turns that warning into an error. rnx's runtime remains written in Rust for now, and two Rust runtimes in the final image are accepted; the runtime rewrite is future work.
 
-`rnx build` compiles the bridge with Cargo into a staticlib and cdylib and generates C ABI exports from rustdoc JSON for public functions. On release x86_64-Linux-glibc builds where rustc's LLVM matches rnx's LLVM, rnx emits its own code as bitcode, builds the bridge with `-Clinker-plugin-lto`, and links both with rust-lld using LLVM LTO. Otherwise rnx links a native archive through its in-house linker; Rust symbols other than the generated exports are internalized so the bridge's std does not collide with rnx's runtime. `RNX_RUST_LTO=0` forces the native path. The bridge forwards allocations to `rnx_alloc` and panics to `rnx_panic`.
+`rnx build` compiles the bridge with Cargo into a staticlib and cdylib and generates C ABI exports from rustdoc JSON for public functions. On release x86_64-Linux-glibc builds where rustc's LLVM matches rnx's LLVM, rnx emits its own code as bitcode, builds the bridge with `-Clinker-plugin-lto`, and links both with rust-lld using LLVM LTO. Otherwise rnx links a native archive through its in-house linker; Rust symbols other than the generated exports are internalized so the bridge's std does not collide with rnx's runtime. `RNX_RUST_LTO=0` forces the native path. `RNX_RUST_LTO_MODE=thin` selects ThinLTO instead of the default fat LTO. Both variables sit below explicit flags in the precedence under [Profiles](#profiles), where the same choice is available as `profiles.<mode>.lto`. The bridge uses Rust's own allocator, so the two Rust runtimes do not share allocator ownership and ThinLTO is safe. The bridge forwards panics to `rnx_panic`.
 
-rustdoc JSON supplies the public surface and inline doc comments. Function and method names convert to camelCase, types to PascalCase, and monomorphizations get deterministic suffixes. Generated wrapper files are staged under `.rnx-cache/rust-bridge/wrappers/`. An import of a `rust:` dependency name resolves to its generated wrapper, so `import { addNumbers } from "probe"` calls the Rust function directly. The wrapper uses native FFI and raw memory, so the project must approve `unsafe:ffi` and `unsafe:raw_memory`; `rnx lock` records both capabilities for a package with Rust dependencies.
+### Prebuilt Rust bridges
+
+A bridge can be delivered as a digest-pinned OCI artifact. Declare the bare repository ref in `Project.config`:
+
+```rnx
+export default {
+    project: { name: "app", version: "0.1.0" },
+    rustBridgeArtifacts: "ghcr.io/org/rust-bridge",
+    dependencies: { itoa: { rust: "1" } }
+}
+```
+
+After publishing, run `rnx bridge pin <digest>` to write the index digest into `rust.artifactDigest` in `Project.deplock`. On the next build rnx checks the local cache first, then fetches the index by that digest, selects the layer set by full target triple, and verifies every manifest and blob hash. A matching artifact supplies the static archive, the dev shared library, and the generated wrappers. No local `cargo` or `rustc` is needed. If the recorded rustc version, LLVM version, request set, lock digest, or surface digests differ, rnx prints a notice and builds the bridge locally instead. The CLI and JIT paths do not need a system LLVM install; released binaries bundle it.
+
+Bridge indexes carry one manifest per target and four layers per target: `librnx_rust_bridge.a`, `librnx_rust_bridge.so`, `wrappers.tar.gz`, and `bridge.json`. The annotations are `kind=binary`, `role=rust-bridge`, the full target triple, a generator string, an upstream request/lock digest, and a target-independent graph digest used to reject mixed builds.
+
+Publishers stage and publish with these commands:
+
+```sh
+rnx bridge stage --target x86_64-unknown-linux-gnu
+rnx bridge publish --repo ghcr.io/org/rust-bridge
+rnx bridge pin <digest printed by publish>
+rnx bridge verify ./bridge-index
+```
+
+`rnx bridge stage` builds the canonical release bridge and stages the four layers. `rnx bridge publish` requires one complete layer set for each of the five v1 targets; `--allow-partial` is for local testing only. It accepts `--push-url`, `--token`, and `--username`, or the matching `RNX_OCI_PUSH_*` environment variables. `--dry-run` writes the assembled index under `.rnx-cache/publish-bridge/index/` instead of pushing. `rnx bridge verify <dir>` needs `index.json` and `digest.txt` in that directory and checks the index offline; `--target` checks one target. The CI farm builds and verifies every target; it does not publish a durable index yet.
+
+rustdoc JSON supplies the public surface and inline doc comments. Function and method names convert to camelCase, types to PascalCase, and monomorphizations get deterministic suffixes on bridge symbols and free functions. The monomorph set is inferred from rustdoc JSON before wrappers are generated, so no manual declaration is needed. `rnx build` then emits C exports only for the native symbols the compiled program calls, which keeps the generated bridge shim small. All bridge builds share one global Cargo target directory, so upstream crates compile once per machine and only the shim changes when a program uses a different set of Rust calls. Generic opaque classes are different: when more than one monomorph is available, rnx generates one generic class and the call site picks the monomorph from the argument types. Generated wrapper files are content-addressed in the global cache: generic surfaces under `~/.cache/rnx/bridge-surfaces/<digest>/` and per-build namespaces under `~/.cache/rnx/bridge-builds/<digest>/`. The project cache holds a `wrapper-layout` marker at `.rnx-cache/rust-bridge/<key>/wrapper-layout` that records which build digest that key uses; `Project.deplock` records the surface digests. An import of a `rust:` dependency name resolves to its generated wrapper, so `import { addNumbers } from "probe"` calls the Rust function directly. The wrapper uses native FFI and raw memory, so the project must approve `unsafe:ffi` and `unsafe:raw_memory`; `rnx lock` records both capabilities for a package with Rust dependencies.
+
+Public Rust records and fieldless enums become rnx types in the generated wrapper. A struct with all public fields becomes an rnx `struct` with the same fields and types, and a call passes those fields as separate values. This snippet assumes a `shapes` crate declared as a `rust:` dependency in `Project.config`, with its wrapper generated by `rnx lock`:
+
+```rnx
+import { area, Size } from "shapes"
+
+let size = Size(2.0, 3.0)
+println!(area(size))
+```
+
+A fieldless enum becomes an rnx `enum`, so `Axis.X` and `Axis.Y` are passed to and returned from Rust directly. Generated declarations live in the wrapper file for their Rust module. Functions that take or return these types are plain rnx functions with an `export` list, since the generated types are not C-ABI scalars.
+
+A struct whose fields are not all public has no value shape on the rnx side. Instead the generator emits a class that holds one `Int` handle to a Rust value on the heap. A function that returns such a type becomes a factory returning an instance of that class. Inherent methods become methods on the class, and the first argument of each generated C call is the handle from `this.handle`. The class has a `deinit` that calls a generated destroy export, which drops the heap value through `Box::from_raw`. Treat the handle as owned by the rnx object: do not copy it into another wrapper, and do not keep it after the object is released. A Rust `Drop` implementation runs when the wrapper is released.
+
+Inherent impls whose generic parameters are lifetimes and type parameters also produce classes. Lifetimes disappear from the rnx name and become `'static` in the generated Rust type path. When the monomorph set has one matching tuple, the generator emits one concrete class with no suffix. When it has more than one, it emits one generic class named after the Rust type. When inference supplies both `i32` and `f64`, a type `Threshold<'a, T>` becomes `Threshold<T>`. It also emits one specialized concrete class for each monomorph whose type positions map to distinct declared rnx type names. Those classes append the declared name to the facade, for example `ThresholdInt32` and `ThresholdFloat`, and carry an internal `RustSpecialization` tag. The compiler selects only tagged classes, so a hand-written class cannot be mistaken for a generated specialization. Methods that need a type parameter with no matching monomorph go to `<module>.unsupported.md` with the name of the type parameter instead of producing a wrapper that cannot compile. Trait methods are read from rustdoc JSON when the trait is defined in the same crate, the impl names a concrete self type with no type parameters, and that type has a generated class. The `Default` trait is the one external trait read here: its `default` method becomes `default_()` on the class when the impl has no lifetimes. The bridge calls trait methods through the concrete impl path, for example `<crate::probe::Counter as probe::Describe>::describe`. Blanket impls, external traits, and trait methods whose self type has no generated class stay out of the wrapper rather than adding broken calls.
+
+The compiler binds the type parameter from the declared rnx type name, not from the lowered scalar slot. It reads explicit type arguments first, then the type on an annotated local, then constructor argument types. `new Threshold<Int32>(5)` selects the i32 class, `new Threshold<Int64>(7)` and `new Threshold(7)` select the i64 class, and a plain integer literal means `Int`, which is `Int64`. All integer names share the `I64` or `U64` slot, so the concrete class still uses the shared signature and casts at the bridge call. The specialized constructor calls one bridge symbol, and its methods have concrete signatures, so results can be used directly. This snippet assumes `probe` is a `rust:` dependency whose wrapper `rnx lock` has generated:
+
+```rnx
+import { Threshold } from "probe/Threshold"
+
+let value = new Threshold(5)
+if value.get() != 5 { return 1 }
+```
+
+Code without a known binding uses the generic class. Its constructor uses `is` checks on the arguments to set a tag, and each method dispatches on that tag to the right bridge symbol. A method result returned through a type parameter is erased to `Any` there, so bind it to an explicit type before arithmetic or comparison. This snippet continues from the previous one with `Threshold` in scope:
+
+```rnx
+let value = new Threshold(5)
+let base: Int = value.get()
+if base != 5 { return 1 }
+```
+
+An annotated local keeps the binding. `let t: Threshold<Int> = new Threshold(5)` uses the specialized class for the construction and for later method calls. A generated function whose Rust return type has a known monomorph also returns the specialized class, so `let t = makeThreshold(5)` has concrete method signatures without an annotation. The erased facade stays for values whose binding is not known at compile time. It still keeps `wrap(handle, tag)`, and its `is` checks cannot tell `i32` from `i64` because both are `Int` slots. Give an explicit type argument or call a generated monomorphized function when that distinction matters.
+
+Several limits remain. Monomorphs with the same declared rnx type name, such as `i64` and `isize`, are written to `<module>.unsupported.md`, reported with `W110`, and keep only the erased facade. `W109` covers allowed cycles that are never cleared. Type parameters that do not map to a supported rnx scalar are recorded there as well. The erased facade decides which arguments are type parameters from the rustdoc type data, so a plain `Int` parameter is no longer mistaken for an `Int` type parameter just because both lower to the same slot. Selection applies to generated interop classes and to bridge functions with a known Rust monomorph. Generic classes and generic method bodies written in rnx source keep their erased bodies; full monomorphization of rnx source is out of scope for this generator.
+
+An enum whose variants carry fields becomes an rnx enum with the same payload types. The C ABI uses a tag plus one slot per payload position. Results do the same with the two variants `Ok` and `Err`, and map to rnx `Result<T, E>`. Payloads that are scalars, numeric buffer views, opaque handles, or strings keep their shape through the call. A nested `Result` payload is flattened into consecutive slots: the inner tag comes first, followed by the inner payload slots. The bridge writes both levels into the same `ByteBuffer` that carries the outer result, and the wrapper reads the inner tag before it builds the inner value. A tagged parameter can only carry payloads that fit one slot, so a nested `Result` on the way into Rust is written to `<module>.unsupported.md` with the same dedicated bridge warning. A struct whose public fields are scalars, numeric views, opaque handles, fieldless and payload enums, or nested value structs becomes an rnx `struct` with those fields. An enum field uses its tag and payload slots, a nested value struct uses its own fields and slots, and generic struct fields are substituted with the type arguments seen at the call site. Other field types, such as `Option<T>`, are reported as unsupported with the field name and its type. Generated wrapper files declare the types and native aliases they use, so a wrapper that refers to an opaque class from another Rust module stays self-contained and does not need an import that would create a package cycle.
+
+`String` arguments cross as UTF-8 bytes. The wrapper builds a `ByteBuffer` from the rnx string and passes its data address and byte length to the bridge, which builds a Rust `&str` from those bytes. A `String` return is copied into a fresh byte buffer; the wrapper wraps that handle in a `ByteBuffer` and reads it back as a string. Both sides copy, since neither owns the other's string layout. No new runtime builtin is needed for this path.
+
+An `async fn` is imported as an rnx function returning `Promise<T>`, so callers use `await importedFn(...)`. The generated bridge boxes the Rust future and registers a poll task with the rnx scheduler. The runtime wakes that task through a `Waker`, so a pending future parks instead of spinning and needs no thread per call. A rejection or panic becomes a rejected promise, and `Promise.cancel(reason)` drops the future. Setting `"async": "block"` on the dependency keeps the older blocking shim for programs that still need it. See [Concurrency](/manual/14-concurrency-and-threads) for rnx's own async model.
+
+A Rust panic in an async call is captured into an 80-byte error record with the message, location, and backtrace, plus an integer handle. The handle travels through the scheduler into `Promise.rejectForeign`. The rejection reason stays a `String`, `Promise.wait()` still returns `Result<T, String>`, and first settlement still wins. A caught rejection keeps the original string and shows no native frames. An unhandled rejected await reaches the uncaught trace, where native frames are tagged `[native]`. AOT prints the uncaught message plus native frames from the runtime table.
+
+Sync calls keep the current abort path. The internal `native_trace` bridge flag defaults to off and is not a `Project.config` key in v1. With it on, generated exports catch unwind, ingest the same record, and the wrapper calls `__rnx_error_take_last()` after the native call to attach native frames. The C header and `rnx_last_error()` are unchanged. With it off, abort behavior and cache keys stay as they are today.
+
+Rust slices and vectors cross as packed views from `@std/bytes` instead of pointer and length slots. A `&[T]` argument borrows the view's buffer. A `Vec<T>` argument is copied into an owned Rust vector, and a `Vec<T>` result is copied into a new rnx byte buffer; both copies are required because the two sides own memory with different element layouts. See [Packed Buffers](/manual/23-packed-buffers) for the view API and its bounds rule.
+
+Several standard Rust types have declared value shapes. `std::time::Instant`, `std::time::Duration`, `std::time::SystemTime`, and `std::ptr::NonNull<c_void>` cross as opaque handles, so rnx never assumes their platform layout. Every `NonZero` integer width crosses as `Int` through a scalar conversion; a zero slot maps to the type's minimum rather than causing a panic. `Wrapping<T>` crosses as `Int` too. Tuples cross as consecutive `Int` slots, which covers a `Vec<(A, B)>` field when each element fits one slot. `&str` crosses as a string and `Option<&str>` crosses as `String?` with a tag slot. A nullable tuple still has no rnx syntax and stays unsupported.
+
+`PathBuf`, `Path`, `OsString`, and `OsStr` cross as `String`. The Rust side builds the value with `PathBuf::from`, `Path::new`, `OsString::from`, or `OsStr::new`, and reads results with `to_string_lossy`. UTF-8 paths round trip exactly; a non-UTF-8 OS string is replaced with U+FFFD on the way out, so that round trip is lossy. `Cow<str>` crosses as `String` through `Cow::Owned` and `into_owned()`. Other `Cow` payloads stay unsupported.
+
+`std::ops::Range<T>` crosses as a generated value struct with `start` and `end` fields, and `std::ops::RangeInclusive<T>` crosses as a value struct built with `RangeInclusive::new(start, end)`. These shapes work inside `Option` and `Result` payloads, so `Option<Duration>` crosses as `Duration?`. A struct or enum with any field that does not lower is still reported in `<module>.unsupported.md` with the field or variant named in the reason. Nothing is silently replaced with a different value.
+
+This was a type-shape pass only. At that point `@std/app` still drove its own loop and `host_cabi` was unchanged. The final winit boundary is described below. `Cow<[T]>`, `Option<Vec<PathBuf>>`, and platform handle structs such as `WindowHandle` remain unsupported.
+
+The bridge ABI version is recorded in the lock file. Changing it invalidates cached bridges on the next `rnx lock`, which matters when the generated C layout changes.
+
+Rust functions that take callbacks are generated too. A Rust parameter of type `impl Fn(i32) -> i32`, `impl FnMut(i32)`, a generic `F: FnMut(i32) -> i32`, or `extern "C" fn(i32) -> i32` becomes an rnx function parameter such as `cb: fn(Int): Int`. With `probe` declared as a `rust:` dependency and its wrapper generated, pass an rnx closure directly:
+
+```rnx
+import { apply, forEach } from "probe"
+
+let result = apply(21, (x: Int): Int => x * 2)
+```
+
+The closure box address crosses as one integer slot. The bridge keeps a reference to the closure for the length of the Rust call and releases it once when the call returns. For a C function pointer parameter it emits a small trampoline that reads the address from a thread local slot, and it restores the previous slot value after the call.
+
+Callback arguments and results use the same payload rules as ordinary parameters. Numeric scalars, booleans, characters, float bits, strings, typed buffer views, opaque handles, value structs, and enums or `Result` values with lowerable payloads all cross. A string keeps the rnx string object path. A typed view crosses as a byte buffer handle, an opaque handle as the address of the Rust value, and a struct or tagged value as a buffer with one `Int` slot per field or payload position. A tagged value has a leading tag slot.
+
+When a callback returns a struct, view, or tagged value, the bridge allocates the slot buffer and passes its handle as a final `Int` argument. Write into it with a non-owning view: `new UInt64View(outSlots, byteLength, null)`. The bridge reads the slots and frees the buffer when the call returns. Buffers the bridge builds for aggregate arguments are also freed after the call, so do not wrap those handles in an owning `ByteBuffer`. The bridge builds temporary rnx strings for string arguments and releases strings returned by a closure after copying them into Rust.
+
+A closure that has to live across several foreign calls uses a different owner. The generator can emit a Rust struct that implements a foreign trait and stores one persistent callback per method. The rnx class constructor takes those callbacks and its `deinit` drops the struct. The owner retains each closure box once and releases it once. This comes from the trait definition in rustdoc JSON, not from a special case for a particular crate. A trait type parameter takes its concrete binding from the trait default or from the type arguments on the call-site bound. `Handler<T = ()>` used through `drive<H: Handler<i32>>` produces `HandlerImplI32` with an `impl Handler<i32>`; used with no bound arguments it produces `HandlerImpl` with an `impl Handler<()>`. Supertraits, a method whose signature does not lower, and type parameters with no binding go to `<module>.unsupported.md` with the reason.
+
+A tagged enum with a type parameter crosses after the generator substitutes the type argument into its variant fields. An opaque payload writes a raw handle into one slot, and a value struct payload writes one slot per lowerable field. The generated rnx declaration keeps the type parameter. One variant with a payload that does not lower still makes the whole item unsupported.
+
+`FnOnce` bounds cross with a one-shot owner. The bridge retains one reference on entry, passes a Rust closure that Rust may call at most once, and releases the reference when the foreign call returns. The rnx box has one owner on each side, so the closure is consumed exactly once per call. A callback that Rust stores past the call needs the persistent owner instead.
+
+Callbacks are limited to seven arguments, plus the out slot when the result needs one. A tuple payload crosses as one `Int` slot per element, and `Option<&str>` crosses as `String?`. Enum variants whose payload does not lower and callable bounds combined with anything other than `Send` or `Sync` are reported with a precise reason. `Send` and `Sync` bounds are ignored for codegen; other combined bounds stay unsupported. Unsafe, async, variadic, or Rust ABI function pointers are reported too. Generic callable bounds need no monomorph declaration. Reuse one closure across calls instead of creating a new one in a loop: rnx releases only the last closure when a loop local holding a callback is reassigned.
+
+Real GUI crates work through this path today. The `@std/app-native` package imports taffy 0.15 and parley 0.12 with `rust:` dependencies and calls generated constructors and methods on `ClusterPath` and `CollapsibleMarginSet`. No hand-written C ABI wrapper is involved. Its end-to-end test runs on the LLVM release path. Import these wrappers from the nested module path, for example `parley/layout/ClusterPath`, because root wrapper files still declare every type in a crate and can collide with builtin names.
+
+A probe with taffy 0.15, parley 0.12, pollster 0.4, wgpu 30, and vello 0.11 records 192 unsupported taffy items, 144 parley items, 179 wgpu items, and 57 vello items; pollster has no unsupported entries. Taffy's Rust defaults supply the `["String"]` tuple and parley's supply `["i32"]`, which is enough to reach those counts. The taffy count rose because items that use an enum with an unlowerable variant are now reported instead of emitted with a lossy fallback. The current generator emits one generic class per Rust type, so a call writes `new LayoutContext(...)` and never names a suffixed class. When the binding is known, the compiler selects a specialized concrete class and the result has concrete method signatures. The bridge symbols still carry the suffix.
+
+Text shaping is now reachable from generated wrappers. `FontContext.new`, `LayoutContext.rangedBuilder`, `RangedBuilder.build`, `Layout.breakAllLines`, `Layout.breakLines`, `BreakLines.breakNext`, `BreakLines.breakNextWithLength`, `Layout.width`, `Layout.height`, and `Layout.len` are generated from rustdoc JSON. `breakNextWithLength` returns `Int?`, so a missing break is `null` on the rnx side. `BreakLines.breakNext` returns a `YieldData?` with `LineBreak`, `MaxHeightExceeded`, and `InlineBoxBreak` variants; the `LineBreakData.metrics` field lowered after nested value struct fields gained a rule, so no variant is dropped. A program creates a font context and a layout context, asks the context for a ranged builder, builds a layout from a string, breaks the lines, then reads the width and line count. The generator reads `impl AsRef<str>` as a string parameter, resolves the `TaffyResult<T>` style type aliases, and finds opaque classes such as `Layout<i32>` even when a single monomorph drops the suffix from the class name. A `String` that an opaque result keeps is copied into an owned Rust string, and a method that consumes `self` by value clears the rnx handle after the call so the object's `deinit` does not drop the value twice. Keep the layout context and font context locals alive until after the builder call, because rnx releases a local at its last syntactic use and does not track Rust borrows. The parley program needs fontconfig as a system dependency: `fontique` uses it to find fonts, and without it the shaped width is zero. The release LTO link now accepts declared native libraries, so `fontconfig: { native: "fontconfig", system: true }` reaches the linker.
+
+Tree layout is reachable too. `TaffyTree.new`, `newLeaf`, `addChild`, `computeLayout`, `layout`, and `totalNodeCount` are generated, together with `Style.default_`, `NodeId`, `Layout`, `TaffyError`, and a `SizeAvailableSpace` value struct with `AvailableSpace` fields. A program creates two leaves with default styles, attaches one to the other, passes a definite available space to `computeLayout`, then reads `contentBoxWidth` from the computed layout. The `Default` trait is read for opaque classes so `Style.default_()` exists. A `()` result payload crosses as one zero-valued slot, an enum used as a payload carries its own tag, and a borrowed `&Layout` result is copied into a fresh owned handle. The copy rule is explicit: rustdoc must show a `Copy` or `Clone` impl for the borrowed type, and the bridge copies the value into a new `Box` so the tree that owns the original keeps its own value. A borrowed aggregate with neither impl is reported in `<module>.unsupported.md` instead of being copied by guessing. Impl bounds are checked against rustdoc's trait impls before a static method is emitted, so invalid calls such as `Point::<String>::zero()` become entries in `<module>.unsupported.md`. Named-field enum variants use named Rust patterns in the bridge.
+
+A generated wrapper that takes or returns an opaque class from another generated module now declares that class in its own file and imports every native alias it needs. No cross-module import is required, so no package cycle appears. The end-to-end test in `compiler/cli/tests/rust_dep_cross_module.rs` covers a function in one module returning a class from another and calls a method on it. The synthetic generic crate in `compiler/cli/tests/rust_dep_generic_impl.rs` covers construction, explicit `<Int32>` and `<Int64>` arguments, an annotated local, bridge-returned specialized values, method calls, and numeric results. Import the facade and the generated functions from the same wrapper file; importing two generated files from one package declares the same native aliases twice.
+
+An `Option<T>` result uses the same tag and payload buffer as an enum. The bridge writes one tag and the payload slots, and the wrapper returns `null` for `None` or the decoded value for `Some`. Payloads that lower include scalars, strings, numeric views, opaque handles, value structs whose fields lower, enums, and nested results. A tuple result from a free function uses the payload buffer, with one slot per element, and returns an rnx tuple such as `(Token, String)`. A tuple result on a generated method declares a named `pub struct` in the module wrapper, with fields named `field0`, `field1`, and so on, and returns that struct value instead of an rnx tuple, because rnx rejects tuple signatures on methods. The bridge still writes each element into the `out_slots` buffer. `TreeBuilder::build` is now generated and returns `BuildResult { field0: Layout, field1: String }`. Tagged parameters carry string, value struct, and nested `Result` payloads through the same `out_slots` buffer, so a function can take `Result<String, Int>`. Method-level type parameters are instantiated from the inferred monomorph set together with impl type parameters: a method with an impl parameter and a method parameter gets both types inferred, and the bridge places them in the impl turbofish and the method turbofish. Recursive payload shapes stop after eight levels and are reported as unsupported rather than recursing forever.
+
+The text backend replacement is done, but some generated items stay unsupported. `TaffyTree::compute_layout_with_measure` keeps `NodeContext` on the impl and `MeasureFunction` on the method, so both types are inferred from rustdoc JSON and the bridge places them in the impl and method turbofish. That inference is a Rust-side bridge detail, separate from the rnx-source `#[Monomorph(...)]` attribute, which declares concrete types for a generic function written in rnx. An enum variant whose payload cannot lower makes the whole function or method unsupported: the item goes to `<module>.unsupported.md` with the variant named in the reason, and no wrapper is generated for it. There is no silent fallback to the first variant. A borrowed opaque type with stripped fields and no `Copy` or `Clone` now crosses as a borrowed handle: Rust passes the address for the call and rnx sees an `Int`, with no copy of the layout. A borrowed value struct with neither impl still stays unsupported, because copying a value whose type does not promise `Copy` or `Clone` could duplicate an owner. Keep the layout context and font context locals alive until after the builder is consumed: rnx releases a local at its last syntactic use, does not track Rust borrows, and so cannot prove that a context outlives a builder that holds a reference to it. A compiler-side keep-alive is out of scope here because it would need borrow information the LIR does not carry. Generic method bodies written in rnx source keep their erased bodies; this generator does not monomorphize rnx code. Those items do not appear in the `@std/app` API.
+
+The `@std/app` text backend now uses generated wrappers for parley 0.12 instead of `parley_cabi`. All seven native text calls have a generated path, and the public declarations are unchanged. The exact rustdoc names and the remaining blockers outside the text backend are listed in `requirements/unsupported.md`. One call has an exact equivalent: `LayoutContext.rangedBuilder` takes a scale, and `scale = size / 16` gives the same width as `StyleProperty::FontSize(size)` at scale 1 because 16 is the default font size in parley 0.12. Call `Layout.breakAllLines(null)` before reading `Layout.width()`, or the width reads zero.
+
+Rustdoc JSON gives `push_default` an `impl Into<StyleProperty<'a, B>>` parameter. The concrete type inside `Into` is `StyleProperty<'a, B>`, so the generator substitutes `B` from the inferred parley monomorph and emits `pushDefault(property: StyleProperty): Void`. `StyleSet.insert` is generated the same way. For `impl RangeBounds<usize>` the generator uses the concrete binding in rustdoc JSON to `std::ops::Range<usize>`, so `RangedBuilder.push` and `StyleRunBuilder.push_style_run` become `push(property: StyleProperty, range: RangeUsize)` and `pushStyleRun(styleIndex: Int, range: RangeUsize)`. The `RangeUsize` value has `start` and `end` fields. A `RangeBounds` bound without a `usize` argument still gets the precise `no concrete type binding` diagnostic.
+
+Font family and style values come from rustdoc JSON plus declared conversions. The generated `StyleProperty` carries `FontSize`, `FontStyle`, `LineHeight`, `WordSpacing`, `LetterSpacing`, `FontWeight(Int)`, `FontFamily(String)`, `Underline(Int)`, and `Strikethrough(Int)`. The bridge turns a weight into `FontWeight::new(value)` and a family string into `FontFamily::Source(Cow::Owned(value))`. Underline and strikethrough use integer 1 and 0 because rnx cannot pass an inline `if` expression as a generated argument. The release end-to-end test `compiler/cli/tests/rust_dep_style_ranges.rs` pushes a weight and a family onto a subrange and checks that the measured width changes. `compiler/cli/tests/rust_dep_parley_style.rs` covers the default style variants.
+
+Per-line records are now generated. `Line.metrics()` reads `&LineMetrics`: rustdoc shows `Copy` and `Clone` on `LineMetrics`, so the bridge copies the twelve `f32` fields into an owned buffer and the wrapper rebuilds a `LineMetrics` value. `Line.textRange()` returns `Range<usize>`, lowered from a generated value shape with `start` and `end` fields. Iterator returns are generated from the `Item = T` association on the `Iterator`, `ExactSizeIterator`, or `DoubleEndedIterator` bound in rustdoc JSON. The bridge collects each item's bits into an owned byte buffer and the wrapper builds an rnx array from it. `Layout.lines()` returns `Array<Line>` and `Line.runs()` returns `Array<Run>`, both arrays of owned handles. `Line.items()` returns `Array<Int>` of raw handles, because `PositionedLayoutItem` carries an enum payload whose `PositionedInlineBox` field has an `Option<f32>` field that does not lower. Each item handle is owned by the rnx object that wraps it, and a `Line` handle borrows its layout, so keep the layout alive while using its lines. `Line.len` still counts items, not characters.
+
+The grapheme helpers are bridge functions, not parley calls. Parley 0.12 has no grapheme API, so the generated bridge adds `graphemeNext(text, at)` and `graphemePrev(text, at)` using `unicode_segmentation::UnicodeSegmentation::grapheme_indices(true)`, the same call the hand-written `parley_cabi` wrapper uses. The dependency is added to the generated bridge manifest only for a `rust:` entry named `parley`. It is justified by behavior parity with that wrapper and by the crate's small size and active maintenance; no other bridge gains it. The end-to-end test checks a combining mark, an emoji, and plain text against the wrapper's published results.
+
+The remaining blockers stay specific. `StyleProperty::FontFamily` crosses as a CSS family string. `familyName(id)` maps ids 1 through 11 to the same generic family names the hand-written `parley_cabi` wrapper maps to `GenericFamily`, and every other id to `sans-serif`. The generated path passes each name through `StyleProperty.FontFamily` and parley resolves it to that generic family, so both paths select the same family and neither reads a named face registered through `FontRegistry`. `FontFamily::List` needs a string-list value shape. `TextStyle` still does not lower because `FontWidth` has a stripped tuple field. PlainEditor driver methods report `impl bounds not satisfied by monomorph i32`. `StyleSet::inner` and `StyleSet::remove` need a `Discriminant` value shape. These items affect the editor API and advanced style introspection, not the `@std/app` text calls.
+
+`fontconfig` stays as a `native:` system dependency because parley's font context enumerates system fonts. `host_cabi` is no longer linked by `@std/app`; see the winit boundary below. The generated parley bridge covers the text backend, so `parley_cabi` is gone from `@std/app`. The `wrappers/parley` crate stays in the tree as a reference and for its own unit tests, but the app does not import it.
+
+The CPU renderer now uses generated wrappers too. `@std/app` declares `vello_cpu` 0.4 from crates.io and a package-relative `rust:` path to `wrappers/cpu`, which is a normal Cargo library as well as a C ABI wrapper. `cpu_cabi` is no longer a `native:` dependency of the app. The five calls behind `Surface.drawCpu`, `pendingImages`, `waitImages`, `abiVersion`, and `registerFont` go through the bridge with typed buffers and strings, and the serialized display-list format from `@std/ui` is unchanged. The Rustdoc surface used for the port includes `RenderContext`, `PixmapMut`, `Resources`, `PaintType`, and the re-exported `peniko` and `kurbo` types. One API change mattered: `fill_blurred_rounded_rect` in 0.4 takes three arguments instead of four. The golden frame at `compiler/stdlib/src/app/tests/goldens/frame-160x120.rgba` was captured from the old renderer and the release LLVM test checks that the new path produces the same 76,800 bytes. Mutable byte slices now cross as `UInt8View` and write into the caller's buffer. The remaining native system dependencies after the media port are listed in the media section below. The `wrappers/cpu` crate keeps its C ABI exports for its own tests and the CI probe.
+
+The media surface also runs through a `rust:` dependency. `@std/app` declares
+`media: { rust: { path: "wrappers/media_rust" }, package: "media-rust" }` and
+no longer declares `media_cabi` as a native dependency. `AudioPlayer`,
+`CameraStream`, `VideoPlayer`, and `FilePicker` keep their public methods.
+The picker uses rfd 0.18, audio uses rodio 0.23 with its cpal 0.18 output and
+symphonia 0.5 decoding, camera capture uses nokhwa 0.10, and video decoding
+uses ffmpeg-next 9. Rodio already depends on cpal and symphonia, so the bridge
+declares only rodio. `Option<PathBuf>` and `Result` now have value shapes, but
+`impl FnMut` and slices of `impl ToString` still do not, and the dialog, decoder
+threads, capture queue, and demuxer need state that generated calls do not
+model. The local crate therefore owns that state and exposes flat functions
+with scalar, string, and typed buffer arguments. The
+`wrappers/media` crate stays as a C ABI reference; the app does not link it.
+
+The bridge needs native libraries that those crates link to. `@std/app`
+declares `asound` for cpal and `avcodec`, `avformat`, `avutil`, `swscale`, and
+`swresample` for ffmpeg-next as `system: true` native dependencies, so the
+release LTO link finds them. rfd is built with `xdg-portal` only, which keeps
+Wayland client symbols out of the link. `fontconfig` is the other native system dependency. Headless runs still use `RNX_PICK_FILE`,
+`RNX_HEADLESS`, `RNX_AUDIO`, `RNX_CAMERA`, and `RNX_TEST_VIDEO`. The release
+end-to-end test `compiler/cli/tests/app_media_rust_backend.rs` checks picker
+filtering, audio state transitions, camera frames, and video open and seek.
+
+winit 0.30 owns the OS event loop. rustdoc JSON was inspected for winit 0.30.13, accesskit 0.25.2, accesskit_winit 0.34.2, raw-window-handle 0.6.2, wgpu 30, and vello 0.11. Exposing winit's own `ApplicationHandler` trait and `WindowEvent` values to rnx is not the chosen boundary: several variants carry payloads with no lowerable shape. The package-relative crate `wrappers/host_rust` implements `ApplicationHandler` in Rust and exposes a flat API to rnx through the generated bridge.
+
+`@std/app` declares `host_rust: { rust: { path: "wrappers/host_rust" }, package: "host-rust" }` and imports `hostOpen`, `hostPresent`, `hostRun`, and the other host calls from `"host_rust"`. Arguments are integer handles, scalars, strings, and packed `UInt8View` and `UInt32View` buffers. The crate owns a local trait `HostHandler` whose methods `onFrame`, `onEvent`, and `onClose` forward to persistent rnx callbacks. The bridge generates a `HostHandlerImpl` class that holds those callbacks; `hostRun(handle, handler)` passes it into winit's `run_app`. Events are translated in Rust into the existing event integers that `App.runHost` already understood, so the public API and the headless driver are unchanged. winit drives redraw requests, and rnx decides when to call `hostRequestFrame` and `hostPresent`.
+
+Each new dependency has a distinct job. winit supplies the loop, windows, input, IME, and redraw requests. accesskit builds the tree that `Driver` reads. accesskit_winit attaches that tree to the winit window and translates input events. raw-window-handle carries the raw display and window handles into wgpu surface creation. wgpu and vello render the display list exactly as the previous host did. The crate reuses the local `scene` module and keeps font registration in the same place.
+
+Clipboard is kept in-process because winit 0.30 exposes no clipboard API and no clipboard crate resolves offline in this workspace. `App.copy` and `App.paste` keep their signatures and work within one app; cross-application clipboard transfer is a documented residual risk. Pointer capture and `ImeDelete` also have no winit equivalent, so they return a negative status or emit no event, respectively. Those calls are documented in `requirements/unsupported.md`.
+
+The headless `RNX_UI_SCRIPT` path does not enter the winit loop. GUI windows, present, and real input dispatch need a display server and are tested only when `WAYLAND_DISPLAY` or `DISPLAY` is set. The exact rustdoc forms and the earlier blockers are in `requirements/30_RUST_INTEROP.md` and `requirements/unsupported.md`.
+
+`@std/app` at `compiler/stdlib/src/app` uses generated wrappers for every text call. `measureText`, styled measurement and rows, rich spans, and grapheme helpers run through the bridge. Its package entry is `lib.rnx`, so `import { ... } from "@std/app"` resolves to the public API; `src/main.rnx` is the release demo entry. The release end-to-end test `compiler/cli/tests/app_text_backend.rs` checks the generated calls, exercises a non-default weight, and asserts a headless frame and a `Driver` lookup.
+
+`Layout.breakAllLines` now declares `Float?` and the bridge converts the slot to `f32`, so callers pass a `Float` directly. A consumer importing `@std/app` from `RNX_VENDOR_DIR` resolves its `rust:` dependency: the build discovers rust dependencies, native libraries, and capability grants from the imported local package, and `rnx lock` records them in the consumer's lock file. The internal `runtime "dev"` import is restored, because the compiler resolves the package as the virtual `@std/app` module. A copy of the package outside the standard library cannot import that symbol, so keep dev builds pointed at the toolchain package.
 
 | Requirement | Matches | Skips |
 |---|---|---|
@@ -287,6 +524,8 @@ Every package carries a statically deduced capability surface: what files, socke
 
 Each capability sits in one of four tiers: `pure` (no external reach), `delegated` (acts only on caller-provided values), `ambient` (reaches named external resources), `hazard` (spawns processes, touches raw memory, or calls foreign code). Static attribution covers file, process, environment, `fetch`/`WebSocket`, and `unsafe` sinks; raw TCP/TLS/DNS dial sites (`TcpStream.connect`, `TcpListener.bind`, `Dns.lookup`) are not yet attributed to a capability. `rnx audit` prints the tier badge, the capability list, and the call trace behind each entry, plus lockfile drift when the scan disagrees with `Project.deplock`:
 
+With a dependency checked out at `../dep` holding its own `Project.config`, these commands audit that directory and emit the report in different shapes:
+
 ```sh
 rnx audit --path ../dep        # audit another directory (defaults to current)
 rnx audit --json               # full report as JSON for CI
@@ -319,16 +558,6 @@ For repeated local runs, build `rnx` with `cargo build --release -p cli` and use
 single-threaded front end: a stdlib test suite that takes about six seconds with
 the release binary can take over two minutes in debug. The staging and CI
 scripts pick the release binary automatically when it exists.
-
-`App.setSurfaceSocket(path)` or `RNX_SURFACE_SOCKET` makes `App.show` send frames
-to a surface socket instead of the Wayland window. `App.runHost` commits the
-display list, frame packet, damage, and window id, then waits for the ack.
-
-The surface socket seam is also part of `host_cabi`: `host_surface_socket_open`,
-`host_surface_socket_commit`, `host_surface_socket_id`, and `host_surface_socket_close` speak a
-small Unix-socket protocol carrying the display list, optional frame packet,
-damage rectangles, and window id. The compositor itself is a separate project;
-`App.show` still uses the Wayland window.
 
 `entries.lib` is the legacy alias: it keeps the graph-wide surface and warns
 `W205` for every emitted symbol. With neither `cabi` nor `lib`, `rnx build
@@ -411,6 +640,7 @@ println!(quote(2.0));
 | `rnx fmt` | format `.rnx` sources | `[paths...]`, `--check`, `--diff` |
 | `rnx add` | add a registry (`<name>[@range]`) or local path dependency with capability approval | `<package>[@range]`, `--path <dir>`, `--accept-caps <list>`, `--accept-all-caps` |
 | `rnx publish` | publish the current project to the registry (pushes the OCI image when `RNX_OCI_PUSH_URL` is set) | `--registry <url>`, `--token <token>`, `--artifact <digest>` |
+| `rnx unpublish` | remove a version published in the last 72 hours | `<name@version>`, `--registry <url>`, `--token <token>` |
 | `rnx lsp` | Language Server Protocol over stdio | none |
 | `rnx mcp` | Model Context Protocol server over stdio | none |
 | `rnx explain` | diagnostic text plus fix | `<code>` |
@@ -421,6 +651,7 @@ println!(quote(2.0));
 | `rnx pack` | deterministic ustar plus SHA-256 | `-p`, `--out-dir`, `--gzip/-z` |
 | `rnx unpack` | verify and extract archive | `--out-dir <dir>` |
 | `rnx target list` | show built-in target triples, tiers, object formats, capabilities, and pack status | `--json`, `--tier <1\|2\|3>` |
+| `rnx cpu-tier` | print the CPU tier (0-3) this machine reports for release dispatch | none |
 | `rnx sysroot build` | seal a target pack from a source sysroot and a runtime archive | `<triple>`, `--from <dir>`, `--runtime <archive>`, `--out <dir>`, `--builtins <archive>`, `--force` |
 | `rnx sysroot publish` | push a sealed pack to an OCI registry | `[<dir>]`, `--repo <bare>`, `--tag <tag>`, `--version <version>`, `--push-url <url>` |
 | `rnx sysroot add` | install a target pack from OCI or from a local directory | `<triple>[@<version>]`, `--local <dir>`, `--digest <sha256>` |
@@ -428,11 +659,18 @@ println!(quote(2.0));
 | `rnx sysroot remove/prune` | remove one triple's packs or every non-current digest | `<triple>`, `--keep <n>` |
 | `rnx init` | scaffold a new project | `[name]` |
 | `rnx setup` | configure editor LSP and highlighting | `<vscode\|zed\|helix\|neovim>` |
-| `rnx lock/fetch/vendor` | lockfiles, git-dependency cache, dep precompilation, and local source staging | `[packages]`, `--dir <path>` |
+| `rnx lock` | resolve dependencies and write `Project.deplock` | `--target <triple>`, `-p <package>` |
+| `rnx fetch` | fetch dependencies into the cache and precompile dep products | `-p <package>` |
+| `rnx vendor` | copy local package sources into `.vendor/` (downloads from the registry when missing) | `[packages...]`, `--dir <path>` |
 | `rnx install` | resolve, download, and precompile every dependency (lock then fetch) | `-p <package>` |
+| `rnx update` | re-resolve registry ranges and rewrite `Project.deplock` with new digests | `[packages...]`, `--major`, `-p <package>` |
 | `rnx x` | download and run a CLI tool from a package | `<package>[@version]`, `[bin]`, `--yes`, `-- <args>` |
 | `rnx download` | seed the registry cache with libraries (`@std/*` when no names are given) | `[packages]`, `--local`, `--registry <url>` |
 | `rnx doctor` | check the stdlib cache pin and contents, plus dep product status | `--repair-std`, `--registry <url>` |
+| `rnx cache` | report global and project cache usage, or prune least-recently-used entries | `status`, `prune` (with `--max-bytes <bytes>`) |
+| `rnx clean` | remove project build outputs and the project cache | `-p <package>` |
+
+A project with `rust:` dependencies must run `rnx lock` before `rnx build`. `build` does not resolve those dependencies on its own and fails with `E108` until the generated wrappers exist. `rnx install` runs `lock` and then `fetch`.
 
 Global flags: `--no-color` strips ANSI escapes, `-v` enables pipeline logging, `-q` suppresses banners, `--offline` disables automatic target pack fetch, and `--sysroot <dir>` selects a custom root. `--prefer-system` resolves every native dependency from the host library and `--prefer-bundled` from bundled OCI blobs; the two conflict, and per-dependency `native` pins override either.
 
@@ -448,7 +686,7 @@ Build products key on what the selected stdlib tree contains. With no pin file, 
 
 `rnx x <package> [bin] [-- args]` resolves and downloads a package, picks a bin from `entries.bins` (or `entries.main` when no bin is declared), prints the package's declared capabilities, asks once, and runs the entry in your current directory. `--yes` approves in CI. It does not add the package to your project or write a lock.
 
-`rnx fetch` downloads every dependency of the current scope and then precompiles the scope: it loads each member's entry module so the dependency resolver records its products. Each product is mirrored from the project cache into the global store at `products/<registry-host>/<package>/<version>/<toolchain>/` (git dependencies under `products/git/<name>/<rev>/<toolchain>/`), next to a `manifest` file holding the content hash, dep set, and toolchain. A product is reused only when the exact pinned version, the toolchain hash, and the content digest all match; floating ranges never populate, and a missing or corrupt entry falls back to the normal path. `rnx build` also keeps whole-program codegen units in a content-keyed global `objects/` pool, so rebuilding the same program with an empty project cache skips LLVM emission. `rnx doctor` lists each pinned dependency as `cached` or `absent` (floating ranges are reported as unpinned), and `rnx cache status` reports the content-addressed store usage alongside the other pools, and `rnx cache prune` reclaims the pools plus deletes the old `registry/` tree left by previous versions wholesale (everything in it re-derives via `rnx download`); the store itself is retained.
+`rnx fetch` downloads every dependency of the current scope and then precompiles the scope: it loads each member's entry module so the dependency resolver records its products. Each product is mirrored from the project cache into the global store at `products/<registry-host>/<package>/<version>/<toolchain>/` (git dependencies under `products/git/<name>/<rev>/<toolchain>/`), next to a `manifest` file holding the content hash, dep set, and toolchain. A product is reused only when the exact pinned version, the toolchain hash, and the content digest all match; floating ranges never populate, and a missing or corrupt entry falls back to the normal path. `rnx build` also keeps whole-program codegen units in a content-keyed global `objects/` pool, so rebuilding the same program with an empty project cache skips LLVM emission. `rnx doctor` lists each pinned dependency as `cached` or `absent` (floating ranges are reported as unpinned), and `rnx cache status` reports the content-addressed store usage alongside the other pools, including the `surfaces` and `builds` rows for generated Rust bridge wrappers. `rnx cache prune` reclaims the pools plus deletes the old `registry/` tree left by previous versions wholesale (everything in it re-derives via `rnx download`); the store itself is retained.
 
 `rnx fmt` rewrites sources with the canonical style (4-space indents, Egyptian braces, single spaces around binary operators, at most one blank line, no trailing whitespace); comments and string contents are never altered and formatting is idempotent. `rnx lint` checks `L001` (unused variable), `L002` (unused parameter), `L003` (unreachable code), `L004` (missing doc comment), and `L005` (empty block).
 
@@ -580,7 +818,7 @@ Commands fall into two groups. Sessions (`rnx dev`, `rnx run`, `rnx test`, `rnx 
 
 Compiler-internal flags stay available for debugging the toolchain but are hidden from `--help`: `--opt-level <0|1>`, `--backend <interpreter|cranelift|llvm>`, `--time-passes`, `--trace <path>`, `--perf-map`, and `--expand-macros`.
 
-Exit code is `0` on success, `1` on compile errors, thrown errors, or fatals. An uncaught throw prints as `Uncaught exception: <value>` on stderr, followed by a `Stack trace:` listing when the stop site is known; `println!()` output goes to stdout on both the JIT and AOT paths through the shared `rnx_print_*` runtime symbols. `rnx run` prints only program output; the `Main` return value is not echoed. Performance warnings (`P201`, `P202`, `P203`) print to stderr after a successful build; performance notes (`P101`/`P102`) print only with `--show-perf-notes` (or `RNX_SHOW_PERF_NOTES=1`). `--deny-perf-lints` exits `1` when a denied warning is present without changing the built binary, and unknown codes exit `2`. `rnx build --fix` attempts the proven automatic rewrite for fixable `P201` ZeroInit cases (preview diff, `.bak` backup, re-parse plus rebuild plus output comparison, byte-for-byte rollback on any failure); anything else is refused with `no autofix available`.
+Exit code is `0` on success, `1` on compile errors, thrown errors, or fatals. An uncaught throw prints as `Uncaught exception: <value>` on stderr, followed by a bounded error trace controlled by `--backtrace`, `RNX_BACKTRACE`, or `diagnostics.backtrace`; `println!()` output goes to stdout on both the JIT and AOT paths through the shared `rnx_print_*` runtime symbols. See [Diagnostics Directory](/manual/17-diagnostics-directory) for the trace modes and frame format. `rnx run` prints only program output; the `Main` return value is not echoed. Performance warnings (`P201`, `P202`, `P203`) print to stderr after a successful build; performance notes (`P101`/`P102`) print only with `--show-perf-notes` (or `RNX_SHOW_PERF_NOTES=1`). `--deny-perf-lints` exits `1` when a denied warning is present without changing the built binary, and unknown codes exit `2`. `rnx build --fix` attempts the proven automatic rewrite for fixable `P201` ZeroInit cases (preview diff, `.bak` backup, re-parse plus rebuild plus output comparison, byte-for-byte rollback on any failure); anything else is refused with `no autofix available`.
 
 ## Editors and language servers
 
@@ -679,7 +917,7 @@ rnx sysroot build x86_64-unknown-linux-musl \
   --from /usr/lib/x86_64-linux-musl \
   --from /usr/lib/gcc/x86_64-linux-gnu/13 \
   --runtime compiler/runtime/bundle/target/x86_64-unknown-linux-musl/release/libruntime_native.a \
-  --builtins /usr/lib/llvm-22/lib/clang/22/lib/linux/libclang_rt.builtins-x86_64.a \
+  --builtins /usr/lib/llvm-23/lib/clang/23/lib/linux/libclang_rt.builtins-x86_64.a \
   --out /tmp/musl-pack
 rnx sysroot add --local /tmp/musl-pack
 rnx sysroot verify x86_64-unknown-linux-musl
@@ -908,6 +1146,9 @@ listed at the end and are not part of the public contract.
 | `RNX_TARGET_ENV` | host ABI | Target environment (`gnu`, `msvc`, and so on) used when computing the host triple. |
 | `RNX_JOBS` | available parallelism | Parallel worker count. |
 | `RNX_MEMORY_CAP` | min(50% RAM, 8 GB) | Build memory cap. Accepts bytes or `KB`/`MB`/`GB` suffixes. |
+| `RNX_RUST_LTO` | unset | `0` forces the native bridge archive. |
+| `RNX_RUST_LTO_MODE` | fat | `thin` selects ThinLTO for the Rust bridge. |
+| `RNX_BACKTRACE` | auto | Backtrace mode for rnx traces: `off`, `auto`, `on`, or `full`. `RUST_BACKTRACE` is Rust's own variable and does not affect this. |
 | `RNX_SHOW_PERF_NOTES` | off | `1` shows P101/P102 performance notes. |
 | `RNX_NO_PROGRESS` | unset | Any non-empty value disables live progress blocks; results stay line based. |
 | `RNX_DENY_PERF_LINTS` | unset | Comma list of P-codes to promote to errors. `--deny-perf-lints` wins. |
@@ -927,7 +1168,6 @@ token. `RNX_TOKEN` is the convention, not a reserved name.
 | `RNX_TRACE` | off | Host trace lines for present damage and timing, input, scroll, accessibility, clipboard, and gamepads. |
 | `RNX_INSPECT` | off | `1` enables the inspector overlay. |
 | `RNX_UI_SCRIPT` | unset | Semicolon-separated headless UI script. Steps include `press`, `focus`, `set`, `scroll`, `drag`, `wait`, `shot`, and `assert`. |
-| `RNX_SURFACE_SOCKET` | unset | Send frames to a surface socket instead of opening a Wayland window. `runixOS` provides the other end. |
 | `RNX_HEADLESS` | unset | Keep the media picker from opening the XDG portal. |
 | `RNX_PICK_FILE` | unset | Picker result used in headless runs. |
 | `RNX_CAMERA` | real device | `stub` generates moving frames without V4L2. |

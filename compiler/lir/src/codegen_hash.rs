@@ -37,6 +37,7 @@ impl H {
     fn ty(&mut self, t: &LirType) {
         match t {
             LirType::I64 => self.u8(1),
+            LirType::U64 => self.u8(21),
             LirType::I8 => self.u8(2),
             LirType::F64(k) => {
                 self.u8(3);
@@ -113,6 +114,10 @@ impl H {
                 self.u8(4);
                 self.str(s);
             }
+            Lit::UInt(v) => {
+                self.u8(6);
+                self.u64(*v);
+            }
             Lit::Null => self.u8(5),
         }
     }
@@ -148,6 +153,7 @@ impl H {
     fn num_kind(&mut self, k: &NumKind) {
         match k {
             NumKind::Int => self.u8(0),
+            NumKind::UInt => self.u8(2),
             NumKind::Float(f) => {
                 self.u8(1);
                 self.float_kind(f);

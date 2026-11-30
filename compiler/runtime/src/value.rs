@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Int(i64),
+    UInt(u64),
     Float(f64, FloatKind),
     Bool(bool),
     Str(String),
@@ -42,6 +43,7 @@ impl Value {
     pub fn type_tag(&self, module: &lir::instr::Module) -> String {
         match self {
             Value::Int(_) => "Int".to_string(),
+            Value::UInt(_) => "UInt".to_string(),
             Value::Float(_, _) => "Float".to_string(),
             Value::Bool(_) => "Bool".to_string(),
             Value::Str(_) => "String".to_string(),
@@ -67,6 +69,7 @@ impl Value {
             Value::Bool(b) => *b,
             Value::Null => false,
             Value::Int(i) => *i != 0,
+            Value::UInt(i) => *i != 0,
             _ => true,
         }
     }
@@ -74,6 +77,7 @@ impl Value {
     pub fn pretty(&self, ctx: &PrettyCtx, depth: usize, stack: &mut Vec<PrettyId>, out: &mut String) {
         match self {
             Value::Int(i) => ctx.num(&i.to_string(), out),
+            Value::UInt(i) => ctx.num(&i.to_string(), out),
             Value::Float(f, _) => ctx.num(&fmt_float_val(*f), out),
             Value::Bool(b) => ctx.boolean(&b.to_string(), out),
             Value::Str(s) => ctx.str_tok(s, out),
@@ -281,6 +285,7 @@ impl Value {
                 lir::instr::NsKind::Const(lit) => {
                     let v = match lit {
                         lir::instr::Lit::Int(n) => Value::Int(*n),
+                        lir::instr::Lit::UInt(n) => Value::UInt(*n),
                         lir::instr::Lit::Float(x, k) => Value::Float(*x, *k),
                         lir::instr::Lit::Bool(b) => Value::Bool(*b),
                         lir::instr::Lit::Str(s) => Value::Str(s.clone()),
@@ -358,6 +363,7 @@ impl Value {
     pub fn display(&self) -> String {
         match self {
             Value::Int(i) => i.to_string(),
+            Value::UInt(i) => i.to_string(),
             Value::Float(f, _) => {
                 if f.fract() == 0.0 && f.is_finite() {
                     format!("{f:.1}")
@@ -422,6 +428,10 @@ fn value_digest(v: &Value, depth: usize) -> u64 {
         Value::Int(i) => {
             h = mix(h, 1);
             h = mix(h, *i as u64);
+        }
+        Value::UInt(i) => {
+            h = mix(h, 10);
+            h = mix(h, *i);
         }
         Value::Float(f, _) => {
             h = mix(h, 3);

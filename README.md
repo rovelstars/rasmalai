@@ -75,7 +75,7 @@ curl -fsSL https://rasmalai.rovelstars.com/install.sh | sh -s -- --prefix /usr/l
 & ([scriptblock]::Create((iwr https://rasmalai.rovelstars.com/install.ps1).Content)) -Version v0.1.0
 ```
 
-Build from source (needs Rust stable and LLVM 22):
+Build from source (needs Rust stable and LLVM 23):
 
 ```bash
 cargo build --release

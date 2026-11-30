@@ -80,7 +80,7 @@ fn lock_resolves_a_local_rust_crate_into_the_rust_graph() {
     assert!(text.contains("rust: {"), "{text}");
     assert!(text.contains("name: \"probe_dep\""), "{text}");
     assert!(text.contains("cargoLockDigest: \"sha256:"), "{text}");
-    assert!(text.contains("bridgeAbi: 1"), "{text}");
+    assert!(text.contains("bridgeAbi: 4"), "{text}");
 
     let bridge = app.join(".rnx-cache/rust-bridge");
     let manifests: Vec<std::path::PathBuf> = std::fs::read_dir(&bridge)
@@ -94,7 +94,7 @@ fn lock_resolves_a_local_rust_crate_into_the_rust_graph() {
     let source = std::fs::read_to_string(manifests[0].parent().unwrap().join("src/lib.rs")).unwrap();
     assert!(source.contains("pub mod probe {"), "{source}");
     assert!(source.contains("pub use ::probe_dep::*;"), "{source}");
-    assert!(source.contains("#[global_allocator]"), "{source}");
+    assert!(!source.contains("#[global_allocator]"), "{source}");
 
     let check = std::process::Command::new(rnx)
         .arg("check")
@@ -108,7 +108,7 @@ fn lock_resolves_a_local_rust_crate_into_the_rust_graph() {
     );
 
     unsafe {
-        std::env::set_var("RNX_RUSTC_LLVM", "23.1");
+        std::env::set_var("RNX_RUSTC_LLVM", "22.1");
         std::env::set_var("RNX_STRICT_RUST_LLVM", "1");
     }
     let strict = std::process::Command::new(rnx)
@@ -123,7 +123,7 @@ fn lock_resolves_a_local_rust_crate_into_the_rust_graph() {
     assert!(!strict.status.success());
     let strict_text = String::from_utf8_lossy(&strict.stderr);
     assert!(
-        strict_text.contains("rustc reports LLVM 23.1 but rnx uses LLVM 22.1"),
+        strict_text.contains("rustc reports LLVM 22.1 but rnx uses LLVM 23.1"),
         "{strict_text}"
     );
 }

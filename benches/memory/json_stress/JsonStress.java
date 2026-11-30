@@ -1,4 +1,4 @@
-// json_stress: ~1.5 MB document of 20000 flat objects,
+// json_stress: ~1.4 MB document of 20000 flat objects,
 // 5 rounds of parse + compact reserialize, checksum = byte sum of output.
 import java.util.ArrayList;
 import java.util.List;
@@ -139,7 +139,7 @@ public class JsonStress {
     }
 
     public static void main(String[] args) {
-        String piece = "{\"id\": 7, \"name\": \"name-7\", \"tags\": [\"a\", \"b\", \"c\"], \"score\": 1.5, \"ok\": true}";
+        String piece = "{\"id\":7,\"name\":\"name-7\",\"ok\":true,\"score\":1.5,\"tags\":[\"a\",\"b\",\"c\"]}";
         StringBuilder cb = new StringBuilder();
         for (int i = 0; i < 500; i++) cb.append(i > 0 ? "," : "").append(piece);
         StringBuilder db = new StringBuilder("[");
@@ -152,12 +152,14 @@ public class JsonStress {
         System.out.println("RESULT doclen " + doc.length());
 
         long charsum = 0;
+        StringBuilder o = new StringBuilder();
         for (int r = 0; r < 5; r++) {
             Jval v = new Parser(doc).parseVal();
-            StringBuilder o = new StringBuilder();
+            o.setLength(0);
             v.ser(o);
             for (int i = 0; i < o.length(); i++) charsum += o.charAt(i);
         }
         System.out.println("RESULT checksum " + charsum);
+        System.out.println("RESULT out " + o);
     }
 }

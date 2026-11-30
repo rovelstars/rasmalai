@@ -129,7 +129,13 @@ pub fn eval_expr(ctx: &mut ConfigContext, e: &A::Spanned<A::Expr>) -> Result<Con
     let span = e.span;
     match &e.node {
         A::Expr::Bool(b) => Ok(ConfigValue::Bool(*b)),
-        A::Expr::Int(n) => Ok(ConfigValue::Int(*n)),
+        A::Expr::Int(n) => {
+            let v = i64::try_from(*n).map_err(|_| {
+                Diagnostic::new(Code::E306, "integer literal does not fit in a signed 64-bit config value")
+                    .with_span(span)
+            })?;
+            Ok(ConfigValue::Int(v))
+        }
         A::Expr::Interp(parts) => {
             if parts.is_empty() {
                 return Ok(ConfigValue::String(String::new()));

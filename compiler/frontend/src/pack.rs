@@ -861,6 +861,7 @@ mod tests {
             engine: String::new(),
             targets: Vec::new(),
             capabilities: Vec::new(),
+            profiles: Default::default(),
             entries: crate::project::Entries {
                 main: "src/lib.rnx".to_string(),
                 lib: None,
@@ -874,6 +875,7 @@ mod tests {
             permissions: None,
             keywords: Vec::new(),
             artifacts: None,
+            rust_bridge_artifacts: None,
             license: None,
             native_pins: Default::default(),
             patch: None,

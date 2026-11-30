@@ -13,6 +13,11 @@
 		build: string;
 		run: string;
 		artifact: boolean;
+		user_ms?: number;
+		sys_ms?: number;
+		min_ms?: number;
+		max_ms?: number;
+		runs?: number;
 	}
 	interface Bench {
 		name: string;
@@ -586,6 +591,12 @@
 						<p class="speed-tip-fig">
 							{tipResult.runtime_ms.toFixed(1)} ms - {speedup(tipResult)}
 						</p>
+						{#if tipResult.min_ms !== undefined && tipResult.max_ms !== undefined && tipResult.runs !== undefined}
+							<p>{tipResult.min_ms.toFixed(1)}-{tipResult.max_ms.toFixed(1)} ms over {tipResult.runs} runs</p>
+						{/if}
+						{#if tipResult.user_ms !== undefined && tipResult.sys_ms !== undefined}
+							<p>{tipResult.user_ms.toFixed(1)} ms user, {tipResult.sys_ms.toFixed(1)} ms sys</p>
+						{/if}
 						<p>{tipResult.peak_rss_mb.toFixed(1)} MB peak RAM</p>
 						<p>
 							{tipResult.build_ms.toFixed(1)} ms {tipResult.artifact

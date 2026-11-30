@@ -4,7 +4,7 @@
 	import { cachedRnxSpans, highlightRnxSpans } from '$lib/aura/rnx-treesitter';
 	import { rnxSpansToHtml, type AuraSpan } from '$lib/aura/rnx-captures';
 	import { engine } from '$lib/playground/engine.svelte';
-	import { encodeSnippet } from '$lib/playground/share';
+	import { encodeSnippet, runnableSnippet } from '$lib/playground/share';
 
 	export interface CodeTab {
 		label: string;
@@ -131,7 +131,8 @@
 						: `Downloading compiler engine... ${Math.round(f * 100)}%`;
 			});
 			progress = 'Checking...';
-			const diag = await engine.check(shown).catch(() => '');
+			const source = runnableSnippet(shown);
+			const diag = await engine.check(source).catch(() => '');
 			if (diag) {
 				stdout = [];
 				retval = '';
@@ -141,7 +142,7 @@
 				return;
 			}
 			progress = 'Running...';
-			const res = await engine.run(shown);
+			const res = await engine.run(source);
 			duration = res.duration;
 			stdout = [];
 			retval = '';

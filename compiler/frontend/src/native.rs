@@ -207,6 +207,15 @@ pub fn resolve_native_links(
     prefer: NativePrefer,
     wanted: &[String],
 ) -> Result<Vec<NativeLink>, Diagnostic> {
+    resolve_native_links_with(scope_root, prefer, wanted, &[])
+}
+
+pub fn resolve_native_links_with(
+    scope_root: &std::path::Path,
+    prefer: NativePrefer,
+    wanted: &[String],
+    extra_roots: &[(std::path::PathBuf, crate::project::ProjectConfig)],
+) -> Result<Vec<NativeLink>, Diagnostic> {
     let manifest = crate::project::load_manifest(scope_root)?;
     let Some(manifest) = manifest else {
         return Ok(wanted
@@ -250,6 +259,7 @@ pub fn resolve_native_links(
     let mut decls: std::collections::BTreeMap<String, NativeDecl> = std::collections::BTreeMap::new();
     let mut seen: std::collections::BTreeSet<std::path::PathBuf> = std::collections::BTreeSet::new();
     let mut stack = roots;
+    stack.extend(extra_roots.iter().cloned());
     stack.reverse();
     while let Some((pkg_dir, cfg)) = stack.pop() {
         let Ok(canonical) = std::fs::canonicalize(&pkg_dir) else {

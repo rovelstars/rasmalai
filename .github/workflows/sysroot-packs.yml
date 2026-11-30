@@ -66,13 +66,13 @@ jobs:
           sudo apt-get clean
           df -h /
 
-      - name: Install LLVM 22 and musl
+      - name: Install LLVM 23 and musl
         run: |
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22
-          sudo apt-get install -y llvm-22 llvm-22-dev libpolly-22-dev libclang-rt-22-dev musl-tools musl-dev
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23 llvm-23-dev libpolly-23-dev libclang-rt-23-dev musl-tools musl-dev
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -104,7 +104,7 @@ jobs:
           archive=compiler/runtime/bundle/target/$triple/release/libruntime_native.a
           [ -f "$archive" ] || { echo "no runtime archive at $archive"; exit 1; }
           rust_sysroot="$(rustc --print sysroot)/lib/rustlib/$triple/lib/self-contained"
-          builtins="$(find /usr/lib/llvm-22 /usr/lib/clang -name 'libclang_rt.builtins-x86_64.a' -print -quit)"
+          builtins="$(find /usr/lib/llvm-23 /usr/lib/clang -name 'libclang_rt.builtins-x86_64.a' -print -quit)"
           [ -d "$rust_sysroot" ] || { echo "no Rust self-contained musl sysroot"; exit 1; }
           [ -f "$rust_sysroot/libc.a" ] || { echo "no musl libc.a in the Rust sysroot"; exit 1; }
           [ -n "$builtins" ] || { echo "no compiler-rt x86_64 builtins"; exit 1; }
@@ -163,13 +163,13 @@ jobs:
           sudo apt-get clean
           df -h /
 
-      - name: Install LLVM 22, QEMU, and OVMF
+      - name: Install LLVM 23, QEMU, and OVMF
         run: |
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22
-          sudo apt-get install -y llvm-22 llvm-22-dev libpolly-22-dev qemu-system-x86 ovmf
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23 llvm-23-dev libpolly-23-dev qemu-system-x86 ovmf
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -308,13 +308,13 @@ jobs:
           sudo apt-get clean
           df -h /
 
-      - name: Install LLVM 22
+      - name: Install LLVM 23
         run: |
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22
-          sudo apt-get install -y llvm-22 llvm-22-dev libpolly-22-dev
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23 llvm-23-dev libpolly-23-dev
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -403,13 +403,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install LLVM 22
+      - name: Install LLVM 23
         run: |
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22
-          sudo apt-get install -y llvm-22 llvm-22-dev libpolly-22-dev
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23 llvm-23-dev libpolly-23-dev
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
 

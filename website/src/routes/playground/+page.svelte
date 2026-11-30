@@ -6,7 +6,7 @@
 	import PlaygroundShell from '$lib/components/PlaygroundShell.svelte';
 	import PlaygroundTerminal, { type TermStatus } from '$lib/components/PlaygroundTerminal.svelte';
 	import { engine } from '$lib/playground/engine.svelte';
-	import { encodeSnippet, decodeSnippet } from '$lib/playground/share';
+	import { encodeSnippet, decodeSnippet, runnableSnippet } from '$lib/playground/share';
 	import { PRESETS } from '$lib/playground/presets';
 	import { parseRunOutput } from '$lib/playground/shell';
 	import {
@@ -263,10 +263,11 @@
 		const incoming = fromLink ?? fromHash;
 		void (async () => {
 			if (incoming !== null && incoming.length > 0) {
-				const p = createSingleFileProject('Shared snippet', incoming);
+				const source = runnableSnippet(incoming);
+				const p = createSingleFileProject('Shared snippet', source);
 				projects = [p];
 				activeId = p.id;
-				code = incoming;
+				code = source;
 				notice = 'Snippet loaded from shared link as a single-file project.';
 			} else {
 				const saved = await loadIdeState().catch(() => null);

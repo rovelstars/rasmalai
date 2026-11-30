@@ -61,7 +61,7 @@ pub(super) fn lower_arith(
             }
             store(cx, *dst, v.into())?;
         }
-        Instr::VecExtract { dst, vec, lane, .. } => {
+        Instr::VecExtract { dst, vec, lane, span, .. } => {
             let v = load_vec(cx, *vec)?;
             let l = load(cx, *lane)?;
             let i64t = cx.context.i64_type();
@@ -83,10 +83,29 @@ pub(super) fn lower_arith(
             let msg = str_addr(cx, "vector lane out of range")?;
             let ptr_t = cx.context.ptr_type(inkwell::AddressSpace::default());
             let p = cx.builder.build_int_to_ptr(msg, ptr_t, "").map_err(err)?;
+            let s = i64t.const_int(span.start as u64, false);
+            let e = i64t.const_int(span.end as u64, false);
             cx.builder
-                .build_call(cx.panic_str, &[p.into()], "")
+                .build_call(cx.fatal_span, &[p.into(), s.into(), e.into()], "")
                 .map_err(err)?;
-            cx.builder.build_unreachable().map_err(err)?;
+            let zero = i64t.const_zero();
+            if cx.ret_slots <= 1 {
+                cx.builder.build_return(Some(&zero)).map_err(err)?;
+            } else {
+                let fields: Vec<inkwell::types::BasicTypeEnum> = (0..cx.ret_slots)
+                    .map(|_| cx.context.i64_type().into())
+                    .collect();
+                let st = cx.context.struct_type(&fields, false);
+                let mut agg = st.get_undef();
+                for i in 0..cx.ret_slots {
+                    agg = cx
+                        .builder
+                        .build_insert_value(agg, zero, i as u32, "errz")
+                        .map_err(err)?
+                        .into_struct_value();
+                }
+                cx.builder.build_return(Some(&agg)).map_err(err)?;
+            }
             cx.builder.position_at_end(cont_bb);
             let i32t = cx.context.i32_type();
             let idx = cx.builder.build_int_truncate(l, i32t, "t").map_err(err)?;
@@ -303,6 +322,26 @@ pub(super) fn lower_arith(
                     cx.builder.build_return(Some(&agg)).map_err(err)?;
                 }
                 cx.builder.position_at_end(cont_bb);
+                if matches!(kind, NumKind::UInt) {
+                    let v = match op {
+                        ArithOp::Div => cx
+                            .builder
+                            .build_int_unsigned_div(a, b, "div")
+                            .map_err(err)?,
+                        ArithOp::Mod => cx
+                            .builder
+                            .build_int_unsigned_rem(a, b, "rem")
+                            .map_err(err)?,
+                        _ => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: unsupported unsigned arithmetic",
+                            ));
+                        }
+                    };
+                    store(cx, *dst, v.into())?;
+                    return Ok(());
+                }
                 let neg1 = i64t.const_int(-1i64 as u64, false);
                 let is_neg1 = cx
                     .builder
@@ -381,6 +420,8 @@ pub(super) fn lower_arith(
                 ArithOp::Add => cx.builder.build_int_add(a, b, "add"),
                 ArithOp::Sub => cx.builder.build_int_sub(a, b, "sub"),
                 ArithOp::Mul => cx.builder.build_int_mul(a, b, "mul"),
+                ArithOp::Div if matches!(kind, NumKind::UInt) => cx.builder.build_int_unsigned_div(a, b, "div"),
+                ArithOp::Mod if matches!(kind, NumKind::UInt) => cx.builder.build_int_unsigned_rem(a, b, "rem"),
                 ArithOp::Div => cx.builder.build_int_signed_div(a, b, "div"),
                 ArithOp::Mod => cx.builder.build_int_signed_rem(a, b, "rem"),
                 ArithOp::BitAnd => cx.builder.build_and(a, b, "and"),
@@ -464,13 +505,17 @@ pub(super) fn lower_arith(
             use inkwell::IntPredicate::*;
             let a = load(cx, *lhs)?;
             let b = load(cx, *rhs)?;
-            let pred = match op {
-                CmpOp::Eq => EQ,
-                CmpOp::NotEq => NE,
-                CmpOp::Lt => SLT,
-                CmpOp::LtEq => SLE,
-                CmpOp::Gt => SGT,
-                CmpOp::GtEq => SGE,
+            let pred = match (op, matches!(kind, NumKind::UInt)) {
+                (CmpOp::Eq, _) => EQ,
+                (CmpOp::NotEq, _) => NE,
+                (CmpOp::Lt, false) => SLT,
+                (CmpOp::LtEq, false) => SLE,
+                (CmpOp::Gt, false) => SGT,
+                (CmpOp::GtEq, false) => SGE,
+                (CmpOp::Lt, true) => ULT,
+                (CmpOp::LtEq, true) => ULE,
+                (CmpOp::Gt, true) => UGT,
+                (CmpOp::GtEq, true) => UGE,
             };
             let c = cx
                 .builder

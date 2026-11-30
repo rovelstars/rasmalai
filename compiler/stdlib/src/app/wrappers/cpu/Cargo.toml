@@ -5,10 +5,10 @@ edition = "2021"
 
 [lib]
 name = "cpu_cabi"
-crate-type = ["staticlib", "cdylib"]
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-vello_cpu = "0.3"
+vello_cpu = "0.4"
 scene = { path = "../scene" }
 
 [workspace]

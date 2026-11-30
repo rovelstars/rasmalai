@@ -54,13 +54,13 @@ jobs:
           sudo apt-get clean
           df -h /
 
-      - name: Install LLVM 22
+      - name: Install LLVM 23
         run: |
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22
-          sudo apt-get install -y llvm-22-dev libpolly-22-dev gdb binutils lld-22
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23-dev libpolly-23-dev gdb binutils lld-23
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -98,7 +98,7 @@ jobs:
       - name: Prepare linker
         run: |
           command -v ld >/dev/null || { echo "no ld on PATH"; exit 1; }
-          command -v ld.lld >/dev/null || ln -sf /usr/lib/llvm-22/bin/ld.lld /usr/local/bin/ld.lld
+          command -v ld.lld >/dev/null || ln -sf /usr/lib/llvm-23/bin/ld.lld /usr/local/bin/ld.lld
 
       - name: Prepare offline probe
         if: matrix.shard == 1
@@ -202,8 +202,56 @@ jobs:
             exit 1
           }
 
-  wrappers:
-    name: native wrappers
+  hmr:
+    name: dev hot-reload tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Reclaim runner disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get clean
+          df -h /
+
+      - name: Install app test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers libvulkan1 libgl1-mesa-dri libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev fonts-dejavu-core \
+            libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libv4l-dev ffmpeg
+
+      - name: Install LLVM 23
+        run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23-dev libpolly-23-dev
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.149
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: hmr
+          cache-all-crates: true
+
+      - name: Run dev hot-reload tests
+        env:
+          RNX_VENDOR_DIR: ${{ github.workspace }}/compiler/stdlib/src
+        run: |
+          cargo nextest run --profile hmr --cargo-profile release --no-fail-fast \
+            -p cli --test rust_dev_hmr --test app_dev_hmr_ui
+
+  app-smoke:
+    name: app smoke tests
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -225,32 +273,26 @@ jobs:
             mesa-vulkan-drivers libvulkan1 libgl1-mesa-dri libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev fonts-dejavu-core \
             libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev libv4l-dev ffmpeg
 
-      - name: Install LLVM 22
+      - name: Install LLVM 23
         run: |
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22
-          sudo apt-get install -y llvm-22-dev libpolly-22-dev
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23-dev libpolly-23-dev
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: wrappers
+          key: app-smoke
           cache-all-crates: true
-
-      - name: Cache wrapper build tree
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.rnx-cache/wrapper-target
-          key: wrapper-target-${{ runner.os }}-${{ hashFiles('compiler/stdlib/src/app/wrappers/*/Cargo.lock') }}
 
       - name: Build the compiler
         run: cargo build --release -p cli
 
-      - name: Build wrappers and run the probes
-        run: sh compiler/stdlib/src/app/tools/ci-wrappers.sh
+      - name: Run app smoke tests on both backends
+        run: sh compiler/stdlib/src/app/tools/ci-app-smoke.sh
 
       - name: MCP UI script test
         run: cargo test --release -p cli --test mcp_ui

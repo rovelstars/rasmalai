@@ -1,6 +1,6 @@
 ---
 title: "Coming from TypeScript: From V8 JIT to Bare Metal"
-description: "Familiar module ergonomics compiling to a 356 KB native binary."
+description: "Familiar module ergonomics compiling to a native binary."
 sourceLang: "typescript"
 ---
 
@@ -11,7 +11,7 @@ enums with payloads, generics that erase at runtime, `async`/`await` over
 `Promise<T>`, and `"${}"` string interpolation all work the way TypeScript
 taught you. What changes is the substrate: `number` splits into
 hardware-sized `Int`/`Float`, and V8 plus `node_modules` collapses into a
-~356 KB native binary. This page maps each TypeScript habit to its
+single native binary. This page maps each TypeScript habit to its
 equivalent, flagging where the type system is stricter.
 
 ## Modules you already recognize
@@ -84,7 +84,7 @@ There are no bundler split-chunks, no runtime flags, and no container layer for 
 `scp` thinking:
 
 ```sh
-rnx build app.rnx   # stripped ~356 KB binary, zero dependencies
+rnx build app.rnx   # optimized native binary, no runtime or node_modules
 ```
 
 Keep the modules and the iteration speed. Lose the runtime.

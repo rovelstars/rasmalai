@@ -23,6 +23,33 @@ impl Drop for WalkDepth {
     }
 }
 
+fn canonical_unsigned(name: &str) -> &str {
+    match crate::prelude::short_name(name) {
+        "UInt64" => "UInt",
+        "Byte" => "UInt8",
+        other => other,
+    }
+}
+
+fn unsigned_width(name: &str) -> Option<u32> {
+    match crate::prelude::short_name(name) {
+        "Byte" | "UInt8" => Some(8),
+        "UInt16" => Some(16),
+        "UInt32" => Some(32),
+        "UInt" | "UInt64" => Some(64),
+        _ => None,
+    }
+}
+
+fn body_return_type(ret: &Option<Type>, is_async: bool) -> Option<String> {
+    let ty = ret.as_ref().and_then(ty_name)?;
+    if is_async {
+        Some(promise_inner(&ty).unwrap_or(ty))
+    } else {
+        Some(ty)
+    }
+}
+
 fn enter_walk() -> Option<WalkDepth> {
     WALK_DEPTH.with(|d| {
         let depth = d.get();
@@ -604,7 +631,7 @@ impl<'a> ScopeCheck<'a> {
         // stack just because the type of its tail cannot be known.
         let _depth = enter_walk()?;
         match e {
-            Expr::Int(_) => Some("Int".to_string()),
+            Expr::Int(v) => Some(if *v > i64::MAX as i128 { "UInt" } else { "Int" }.to_string()),
             Expr::Float(_) => Some("Float".to_string()),
             Expr::Bool(_) => Some("Bool".to_string()),
             Expr::Interp(_) => Some("String".to_string()),
@@ -723,6 +750,12 @@ impl<'a> ScopeCheck<'a> {
         if target == val {
             return true;
         }
+        if unsigned_width(&target).is_some()
+            && unsigned_width(&val).is_some()
+            && canonical_unsigned(&target) == canonical_unsigned(&val)
+        {
+            return true;
+        }
         if target == "Float" && val == "Int" {
             return true;
         }
@@ -738,6 +771,25 @@ impl<'a> ScopeCheck<'a> {
                 .variants
                 .get(&val_short)
                 .is_some_and(|e| e == &target_short)
+    }
+
+    fn check_unsigned_literal(&mut self, target_ty: &str, value: &Spanned<Expr>) -> bool {
+        let Some(width) = unsigned_width(target_ty) else {
+            return false;
+        };
+        let Expr::Int(v) = &value.node else {
+            return false;
+        };
+        let max = if width == 64 { u64::MAX as i128 } else { (1i128 << width) - 1 };
+        if *v < 0 || *v > max {
+            let shown = crate::prelude::short_name(target_ty);
+            self.diags.push(
+                Diagnostic::new(Code::E306, format!("integer literal out of range for `{shown}`"))
+                    .with_span(self.span(value.span))
+                    .with_hint(format!("the range is 0..{max}")),
+            );
+        }
+        true
     }
 
     fn err_assign_mismatch(&mut self, name: &str, target_ty: &str, val_ty: &str, span: Span) {
@@ -764,6 +816,9 @@ impl<'a> ScopeCheck<'a> {
             None => return,
         };
         if got == exp {
+            return;
+        }
+        if self.check_unsigned_literal(&exp, value) {
             return;
         }
         if exp == "Float" && got == "Int" {
@@ -1191,7 +1246,7 @@ impl<'a> ScopeCheck<'a> {
                     self.walk_expr(a);
                 }
             }
-            Expr::Closure { decay, params, ret, body, .. } => {
+            Expr::Closure { decay, is_async, params, ret, body, .. } => {
                 let outer_this = self.allow_this;
                 let outer_exp = self.expected.clone();
                 let outer_hint = self.enum_hint.clone();
@@ -1207,7 +1262,7 @@ impl<'a> ScopeCheck<'a> {
                 if let Some(t) = ret.as_ref() {
                     self.deny_removed_ty(t, e.span);
                 }
-                self.expected = ret.as_ref().and_then(ty_name);
+                self.expected = body_return_type(ret, *is_async);
                 self.scopes.push(BTreeMap::new());
                 for p in params {
                     self.declare(p.name.clone(), p.ty.as_ref().and_then(ty_name), true);
@@ -1345,7 +1400,7 @@ impl<'a> ScopeCheck<'a> {
         self.scopes.pop();
     }
 
-    pub(super) fn walk_fn_body(&mut self, params: &[Param], ret: &Option<Type>, body: &FnBody, allow_this: bool, sig_span: Span) {
+    pub(super) fn walk_fn_body(&mut self, params: &[Param], ret: &Option<Type>, body: &FnBody, allow_this: bool, is_async: bool, sig_span: Span) {
         let outer = self.allow_this;
         let outer_exp = self.expected.clone();
         self.allow_this = allow_this;
@@ -1359,7 +1414,7 @@ impl<'a> ScopeCheck<'a> {
             self.note_ty(t);
             self.deny_removed_ty(t, sig_span);
         }
-        self.expected = ret.as_ref().and_then(ty_name);
+        self.expected = body_return_type(ret, is_async);
         self.scopes.push(BTreeMap::new());
         for p in params {
             self.declare(p.name.clone(), p.ty.as_ref().and_then(ty_name), true);
@@ -1400,12 +1455,14 @@ impl<'a> ScopeCheck<'a> {
                 self.walk_expr(value);
                 self.enum_hint = outer_hint;
                 let inferred = ty.as_ref().and_then(ty_name).or_else(|| self.infer(&value.node));
-                if let (Some(t), Some(v)) = (
-                    ty.as_ref().and_then(ty_name),
-                    self.infer(&value.node),
-                ) {
-                    if !self.assignable(&t, &v) {
-                        self.err_assign_mismatch(name, &t, &v, value.span);
+                if let Some(t) = ty.as_ref().and_then(ty_name) {
+                    let literal_ok = self.check_unsigned_literal(&t, value);
+                    if !literal_ok {
+                        if let Some(v) = self.infer(&value.node) {
+                            if !self.assignable(&t, &v) {
+                                self.err_assign_mismatch(name, &t, &v, value.span);
+                            }
+                        }
                     }
                 }
                 self.declare(name.clone(), inferred, *mutable);
@@ -1453,6 +1510,7 @@ impl<'a> ScopeCheck<'a> {
                         let target_ty = self.lookup(n).flatten();
                         let val_ty = self.infer(&value.node);
                         match (target_ty, val_ty) {
+                            (Some(t), Some(_)) if self.check_unsigned_literal(&t, value) => {}
                             (Some(t), Some(v)) => {
                                 if !self.assignable(&t, &v) {
                                     self.err_assign_mismatch(n, &t, &v, value.span);

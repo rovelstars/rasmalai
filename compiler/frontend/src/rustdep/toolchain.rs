@@ -138,29 +138,29 @@ mod tests {
 
     #[test]
     fn normalizes_llvm_versions() {
-        assert_eq!(normalize_llvm_version("22.1.8"), "22.1");
-        assert_eq!(normalize_llvm_version("llvm22"), "22");
-        assert_eq!(normalize_llvm_version("23.1"), "23.1");
+        assert_eq!(normalize_llvm_version("23.1.5"), "23.1");
+        assert_eq!(normalize_llvm_version("llvm23"), "23");
+        assert_eq!(normalize_llvm_version("231"), "23.1");
     }
 
     #[test]
     fn compatible_ignores_patch_version() {
-        assert!(llvm_compatible("22.1.8", "22.1"));
-        assert!(!llvm_compatible("23.1", "22.1"));
+        assert!(llvm_compatible("23.1.5", "23.1"));
+        assert!(!llvm_compatible("22.1", "23.1"));
     }
 
     #[test]
     fn fallback_warning_matches_contract() {
         assert_eq!(
-            llvm_fallback_warning("23.1.0", "22.1"),
-            "warning: rustc reports LLVM 23.1 but rnx uses LLVM 22.1.\n  Falling back to a native staticlib/cdylib bridge.\n  Cross-language inlining is disabled.\n  Install a Rust toolchain with LLVM 22.x to enable bitcode import."
+            llvm_fallback_warning("22.1.0", "23.1"),
+            "warning: rustc reports LLVM 22.1 but rnx uses LLVM 23.1.\n  Falling back to a native staticlib/cdylib bridge.\n  Cross-language inlining is disabled.\n  Install a Rust toolchain with LLVM 23.x to enable bitcode import."
         );
     }
 
     #[test]
     fn msrv_gate() {
-        assert!(check_msrv(Some("1.80.0"), "1.98.1").is_ok());
-        assert!(check_msrv(Some("1.98.2"), "1.98.1").is_err());
+        assert!(check_msrv(Some("1.80.0"), "1.100.1").is_ok());
+        assert!(check_msrv(Some("1.100.2"), "1.100.1").is_err());
         assert!(check_msrv(None, "not-a-version").is_ok());
     }
 

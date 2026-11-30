@@ -18,37 +18,36 @@
 //!
 //! Video and camera frames are RGBA with a 24-byte header, so the existing
 //! `Image` view and both renderers accept them without a PNG round trip.
-import { ByteBuffer } from "@std/bytes"
+import { ByteBuffer, UInt8View } from "@std/bytes"
 import {
-    fn media_abi_version(): Int as mediaAbiVersion,
-    fn media_handle_address(h: Pointer<Byte>): Int as mediaHandleAddress,
-    fn media_audio_open(path: Pointer<Byte>, len: Int): Pointer<Byte> as mediaAudioOpen,
-    fn media_audio_close(h: Pointer<Byte>) as mediaAudioClose,
-    fn media_audio_play(h: Pointer<Byte>): Int as mediaAudioPlay,
-    fn media_audio_pause(h: Pointer<Byte>): Int as mediaAudioPause,
-    fn media_audio_stop(h: Pointer<Byte>): Int as mediaAudioStop,
-    fn media_audio_seek(h: Pointer<Byte>, ms: Int): Int as mediaAudioSeek,
-    fn media_audio_position(h: Pointer<Byte>): Int as mediaAudioPosition,
-    fn media_audio_duration(h: Pointer<Byte>): Int as mediaAudioDuration,
-    fn media_audio_channels(h: Pointer<Byte>): Int as mediaAudioChannels,
-    fn media_audio_rate(h: Pointer<Byte>): Int as mediaAudioRate,
-    fn media_audio_volume(h: Pointer<Byte>, percent: Int): Int as mediaAudioVolume,
-    fn media_audio_state(h: Pointer<Byte>): Int as mediaAudioState,
-    fn media_audio_pending(h: Pointer<Byte>): Int as mediaAudioPending,
-    fn media_video_open(path: Pointer<Byte>, len: Int): Pointer<Byte> as mediaVideoOpen,
-    fn media_video_close(h: Pointer<Byte>) as mediaVideoClose,
-    fn media_video_info(h: Pointer<Byte>, lane: Int): Int as mediaVideoInfo,
-    fn media_video_next(h: Pointer<Byte>, out: Pointer<Byte>, cap: Int): Int as mediaVideoNext,
-    fn media_video_seek(h: Pointer<Byte>, ms: Int): Int as mediaVideoSeek,
-    fn media_video_pending(h: Pointer<Byte>): Int as mediaVideoPending,
-    fn media_camera_open(device: Pointer<Byte>, len: Int, w: Int, h: Int): Pointer<Byte> as mediaCameraOpen,
-    fn media_camera_close(h: Pointer<Byte>) as mediaCameraClose,
-    fn media_camera_info(h: Pointer<Byte>, lane: Int): Int as mediaCameraInfo,
-    fn media_camera_next(h: Pointer<Byte>, out: Pointer<Byte>, cap: Int): Int as mediaCameraNext,
-    fn media_camera_pending(h: Pointer<Byte>): Int as mediaCameraPending,
-    fn media_pick_file(title: Pointer<Byte>, len: Int, filters: Pointer<Byte>, filtersLen: Int, out: Pointer<Byte>, cap: Int): Int as mediaPickFile,
-    fn media_pick_files(title: Pointer<Byte>, len: Int, filters: Pointer<Byte>, filtersLen: Int, out: Pointer<Byte>, cap: Int): Int as mediaPickFiles,
-} from native "media_cabi"
+    abiVersion as mediaAbiVersion,
+    audioOpen as mediaAudioOpen,
+    audioClose as mediaAudioClose,
+    audioPlay as mediaAudioPlay,
+    audioPause as mediaAudioPause,
+    audioStop as mediaAudioStop,
+    audioSeek as mediaAudioSeek,
+    audioPosition as mediaAudioPosition,
+    audioDuration as mediaAudioDuration,
+    audioChannels as mediaAudioChannels,
+    audioRate as mediaAudioRate,
+    audioVolume as mediaAudioVolume,
+    audioState as mediaAudioState,
+    audioPending as mediaAudioPending,
+    videoOpen as mediaVideoOpen,
+    videoClose as mediaVideoClose,
+    videoInfo as mediaVideoInfo,
+    videoNext as mediaVideoNext,
+    videoSeek as mediaVideoSeek,
+    videoPending as mediaVideoPending,
+    cameraOpen as mediaCameraOpen,
+    cameraClose as mediaCameraClose,
+    cameraInfo as mediaCameraInfo,
+    cameraNext as mediaCameraNext,
+    cameraPending as mediaCameraPending,
+    pickFile as mediaPickFile,
+    pickFiles as mediaPickFiles
+} from "media"
 
 const FRAME_HEADER: Int = 24
 
@@ -61,11 +60,7 @@ pub enum AudioState {
 }
 
 pub fn abiVersion(): Int {
-    let v = 0
-    unsafe {
-        v = mediaAbiVersion()
-    }
-    return v
+    return mediaAbiVersion()
 }
 
 fn stateOf(v: Int): AudioState {
@@ -99,66 +94,36 @@ pub class AudioPlayer {
         if path == "" {
             return null
         }
-        let bytes = ByteBuffer.fromString(path)
-        let addr = 0
-        unsafe {
-            let h = mediaAudioOpen(Pointer.fromAddress<Byte>(bytes.address()), bytes.length())
-            addr = mediaHandleAddress(h)
-        }
+        let addr = mediaAudioOpen(path)
         if addr == 0 {
             return null
         }
-        let duration = 0
-        let channels = 0
-        let rate = 0
-        unsafe {
-            duration = mediaAudioDuration(Pointer.fromAddress<Byte>(addr))
-            channels = mediaAudioChannels(Pointer.fromAddress<Byte>(addr))
-            rate = mediaAudioRate(Pointer.fromAddress<Byte>(addr))
-        }
+        let duration = mediaAudioDuration(addr)
+        let channels = mediaAudioChannels(addr)
+        let rate = mediaAudioRate(addr)
         return new AudioPlayer(addr, duration, channels, rate)
     }
 
     pub fn play(): Bool {
-        let rc = 0
-        unsafe {
-            rc = mediaAudioPlay(Pointer.fromAddress<Byte>(this.addr))
-        }
-        return rc == 0
+        return mediaAudioPlay(this.addr) == 0
     }
 
     pub fn pause(): Bool {
-        let rc = 0
-        unsafe {
-            rc = mediaAudioPause(Pointer.fromAddress<Byte>(this.addr))
-        }
-        return rc == 0
+        return mediaAudioPause(this.addr) == 0
     }
 
     pub fn stop(): Bool {
-        let rc = 0
-        unsafe {
-            rc = mediaAudioStop(Pointer.fromAddress<Byte>(this.addr))
-        }
-        return rc == 0
+        return mediaAudioStop(this.addr) == 0
     }
 
     /** Seek in milliseconds. Returns the clamped position, or -1. */
     pub fn seek(ms: Int): Int {
-        let rc = 0
-        unsafe {
-            rc = mediaAudioSeek(Pointer.fromAddress<Byte>(this.addr), ms)
-        }
-        return rc
+        return mediaAudioSeek(this.addr, ms)
     }
 
     /** Playback position in milliseconds. */
     pub fn position(): Int {
-        let v = 0
-        unsafe {
-            v = mediaAudioPosition(Pointer.fromAddress<Byte>(this.addr))
-        }
-        return v
+        return mediaAudioPosition(this.addr)
     }
 
     pub fn duration(): Int {
@@ -175,11 +140,7 @@ pub class AudioPlayer {
 
     /** Volume in percent, clamped to 0..=200 by the decoder. */
     pub fn volume(percent: Int): Bool {
-        let rc = 0
-        unsafe {
-            rc = mediaAudioVolume(Pointer.fromAddress<Byte>(this.addr), percent)
-        }
-        return rc == 0
+        return mediaAudioVolume(this.addr, percent) == 0
     }
 
     pub fn state(): AudioState {
@@ -188,27 +149,17 @@ pub class AudioPlayer {
 
     /** Raw state code: 0 stopped, 1 playing, 2 paused, 3 ended, negative error. */
     pub fn stateId(): Int {
-        let v = 0
-        unsafe {
-            v = mediaAudioState(Pointer.fromAddress<Byte>(this.addr))
-        }
-        return v
+        return mediaAudioState(this.addr)
     }
 
     /** Samples waiting in the bounded queue. */
     pub fn pending(): Int {
-        let v = 0
-        unsafe {
-            v = mediaAudioPending(Pointer.fromAddress<Byte>(this.addr))
-        }
-        return v
+        return mediaAudioPending(this.addr)
     }
 
     pub fn close() {
         if this.addr != 0 {
-            unsafe {
-                mediaAudioClose(Pointer.fromAddress<Byte>(this.addr))
-            }
+            mediaAudioClose(this.addr)
             this.addr = 0
         }
     }
@@ -219,19 +170,11 @@ pub class AudioPlayer {
 }
 
 fn videoInfo(addr: Int, lane: Int): Int {
-    let v = 0
-    unsafe {
-        v = mediaVideoInfo(Pointer.fromAddress<Byte>(addr), lane)
-    }
-    return v
+    return mediaVideoInfo(addr, lane)
 }
 
 fn cameraInfo(addr: Int, lane: Int): Int {
-    let v = 0
-    unsafe {
-        v = mediaCameraInfo(Pointer.fromAddress<Byte>(addr), lane)
-    }
-    return v
+    return mediaCameraInfo(addr, lane)
 }
 
 /** A decoded video stream. Frames are RGBA and fit the `Image` view directly. */
@@ -258,21 +201,14 @@ pub class VideoPlayer {
         if path == "" {
             return null
         }
-        let bytes = ByteBuffer.fromString(path)
-        let addr = 0
-        unsafe {
-            let h = mediaVideoOpen(Pointer.fromAddress<Byte>(bytes.address()), bytes.length())
-            addr = mediaHandleAddress(h)
-        }
+        let addr = mediaVideoOpen(path)
         if addr == 0 {
             return null
         }
         let w = videoInfo(addr, 0)
         let h = videoInfo(addr, 1)
         if w <= 0 || h <= 0 {
-            unsafe {
-                mediaVideoClose(Pointer.fromAddress<Byte>(addr))
-            }
+            mediaVideoClose(addr)
             return null
         }
         let duration = videoInfo(addr, 2)
@@ -304,13 +240,7 @@ pub class VideoPlayer {
 
     /** Pop the next decoded frame, or null when none is ready yet. */
     pub fn next(): ByteBuffer? {
-        let rc = 0
-        unsafe {
-            rc = mediaVideoNext(
-                Pointer.fromAddress<Byte>(this.addr),
-                Pointer.fromAddress<Byte>(this.frame.address()),
-                this.frame.length(),)
-        }
+        let rc = mediaVideoNext(this.addr, UInt8View.wrap(this.frame))
         if rc <= 0 {
             return null
         }
@@ -318,26 +248,16 @@ pub class VideoPlayer {
     }
 
     pub fn seek(ms: Int): Bool {
-        let rc = 0
-        unsafe {
-            rc = mediaVideoSeek(Pointer.fromAddress<Byte>(this.addr), ms)
-        }
-        return rc == 0
+        return mediaVideoSeek(this.addr, ms) == 0
     }
 
     pub fn pending(): Int {
-        let v = 0
-        unsafe {
-            v = mediaVideoPending(Pointer.fromAddress<Byte>(this.addr))
-        }
-        return v
+        return mediaVideoPending(this.addr)
     }
 
     pub fn close() {
         if this.addr != 0 {
-            unsafe {
-                mediaVideoClose(Pointer.fromAddress<Byte>(this.addr))
-            }
+            mediaVideoClose(this.addr)
             this.addr = 0
         }
     }
@@ -367,25 +287,14 @@ pub class CameraStream {
     }
 
     static fn open(device: String, width: Int, height: Int): CameraStream? {
-        let bytes = ByteBuffer.fromString(device)
-        let addr = 0
-        unsafe {
-            let h = mediaCameraOpen(
-                Pointer.fromAddress<Byte>(bytes.address()),
-                bytes.length(),
-                width,
-                height,)
-            addr = mediaHandleAddress(h)
-        }
+        let addr = mediaCameraOpen(device, width, height)
         if addr == 0 {
             return null
         }
         let w = cameraInfo(addr, 0)
         let h = cameraInfo(addr, 1)
         if w <= 0 || h <= 0 {
-            unsafe {
-                mediaCameraClose(Pointer.fromAddress<Byte>(addr))
-            }
+            mediaCameraClose(addr)
             return null
         }
         let fps = cameraInfo(addr, 2)
@@ -415,13 +324,7 @@ pub class CameraStream {
     }
 
     pub fn next(): ByteBuffer? {
-        let rc = 0
-        unsafe {
-            rc = mediaCameraNext(
-                Pointer.fromAddress<Byte>(this.addr),
-                Pointer.fromAddress<Byte>(this.frame.address()),
-                this.frame.length(),)
-        }
+        let rc = mediaCameraNext(this.addr, UInt8View.wrap(this.frame))
         if rc <= 0 {
             return null
         }
@@ -429,18 +332,12 @@ pub class CameraStream {
     }
 
     pub fn pending(): Int {
-        let v = 0
-        unsafe {
-            v = mediaCameraPending(Pointer.fromAddress<Byte>(this.addr))
-        }
-        return v
+        return mediaCameraPending(this.addr)
     }
 
     pub fn close() {
         if this.addr != 0 {
-            unsafe {
-                mediaCameraClose(Pointer.fromAddress<Byte>(this.addr))
-            }
+            mediaCameraClose(this.addr)
             this.addr = 0
         }
     }
@@ -470,19 +367,8 @@ pub class FilePicker {
     }
 
     static fn pickFile(title: String, filters: String = ""): String? {
-        let t = ByteBuffer.fromString(title)
-        let f = ByteBuffer.fromString(filters)
         let out: ByteBuffer = ByteBuffer.allocate(8192)
-        let rc = 0
-        unsafe {
-            rc = mediaPickFile(
-                Pointer.fromAddress<Byte>(t.address()),
-                t.length(),
-                Pointer.fromAddress<Byte>(f.address()),
-                f.length(),
-                Pointer.fromAddress<Byte>(out.address()),
-                out.length(),)
-        }
+        let rc = mediaPickFile(title, filters, UInt8View.wrap(out))
         if rc <= 0 {
             return null
         }
@@ -494,19 +380,8 @@ pub class FilePicker {
     }
 
     static fn pickFiles(title: String, filters: String = ""): Array<String> {
-        let t = ByteBuffer.fromString(title)
-        let f = ByteBuffer.fromString(filters)
         let out: ByteBuffer = ByteBuffer.allocate(65536)
-        let rc = 0
-        unsafe {
-            rc = mediaPickFiles(
-                Pointer.fromAddress<Byte>(t.address()),
-                t.length(),
-                Pointer.fromAddress<Byte>(f.address()),
-                f.length(),
-                Pointer.fromAddress<Byte>(out.address()),
-                out.length(),)
-        }
+        let rc = mediaPickFiles(title, filters, UInt8View.wrap(out))
         let paths: Array<String> = []
         if rc <= 0 {
             return paths

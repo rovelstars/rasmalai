@@ -144,7 +144,7 @@ mod tests {
             stdlib: "registry cache",
             stdlib_path: None,
             target: "x86_64-unknown-linux-gnu",
-            llvm: "llvm22",
+            llvm: "llvm23",
         }
     }
 
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(lines[5], "  binary  /home/dev/.cargo/bin/rnx");
         assert_eq!(lines[6], "  stdlib  registry cache");
         assert_eq!(lines[7], "  target  x86_64-unknown-linux-gnu");
-        assert_eq!(lines[8], "  llvm    llvm22");
+        assert_eq!(lines[8], "  llvm    llvm23");
         assert_eq!(format!("rnx {text}").lines().next().unwrap(), "rnx 0.2.0");
     }
 
@@ -227,7 +227,7 @@ mod tests {
         assert_eq!(lines[6], "  stdlib  source checkout");
         assert_eq!(lines[7], "          /repo/compiler/stdlib/src");
         assert_eq!(lines[8], "  target  x86_64-unknown-linux-gnu");
-        assert_eq!(lines[9], "  llvm    llvm22");
+        assert_eq!(lines[9], "  llvm    llvm23");
     }
 
     #[test]

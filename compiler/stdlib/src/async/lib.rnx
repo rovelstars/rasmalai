@@ -4,14 +4,33 @@
 //! settles once: fulfillment carries a payload, rejection carries a string.
 //! Combinators such as `all` and `allSettled` build a new promise and leave
 //! the inputs untouched.
+//! `wait()` parks until settlement with no deadline of its own. Deadlines are
+//! explicit: race work against `Promise.timeout` when you want a cutoff, and
+//! use `cancel` to reject a pending promise early.
+
+/** Report an unhandled rejection to the runtime so it reaches the error trace. */
+export fn reportUnhandled(reason: String, error: Int): Int {
+    return __rnx_async_reject(reason, error);
+}
+
 import {
     fn __rnx_any_unbox_heap(value: Any): Any,
+    fn __rnx_async_reject(reason: String, error: Int): Int,
 } from runtime "core";
 import {
     fn __rnx_condvar_notify_all(id: Int): Void,
     fn __rnx_condvar_wait_timeout(cond: Int, mutex: Int, millis: Int): Bool,
+    fn __rnx_error_record_release(handle: Int): Int,
+    fn __rnx_future_cancel(id: Int): Int,
+    fn __rnx_future_poll(id: Int): Int,
+    fn __rnx_future_start(pollTask: Int, doneTask: Int, ptr: Int, pollFn: Int, dropFn: Int): Int,
     fn __rnx_mutex_lock(id: Int): Void,
     fn __rnx_mutex_unlock(id: Int): Void,
+    fn __rnx_sched_after(task: Int, ms: Int, value: Any, err: Int): Int,
+    fn __rnx_sched_drain(max: Int): Int,
+    fn __rnx_sched_register(closure: Any): Int,
+    fn __rnx_sched_signal(task: Int, value: Any, err: Int): Int,
+    fn __rnx_sched_signal_error(task: Int, value: Any, err: Int, error: Int): Int,
     fn __rnx_sync_atomic_fetch_add(id: Int, d: Int): Int,
     fn __rnx_sync_atomic_set(id: Int, value: Int): Void,
 } from runtime "sync";
@@ -96,12 +115,14 @@ pub class PromiseWithResolvers<T> {
 /**
  * One-shot eventual value: `Pending` (0), `Fulfilled` (1), `Rejected` (2).
  * Combinators attach continuations; `wait()` parks the OS thread until
- * settlement. The first settlement wins and later calls are ignored. A
- * rejection carries a `String` reason.
+ * settlement and has no deadline of its own. The first settlement wins and
+ * later calls are ignored. A rejection carries a `String` reason.
  *
  * Every combinator hands back a new promise and leaves this one as it is,
  * so a chain of them settles independently at each link. Handlers added
- * after settlement run at once on the calling thread.
+ * after settlement run at once on the calling thread. Use `cancel` to reject
+ * a pending promise, and race against `Promise.timeout` for a deadline. A
+ * promise bound to a native future releases it through `cancel` or `deinit`.
  * @example
  * let ok: Result<Int, String> = Promise.resolve(41).wait();
  * println!(ok.unwrap());
@@ -122,8 +143,14 @@ pub class Promise<T> {
     let _handlers: Array<fn(T): Void>;
     /** Rejection continuations queued while pending. */
     let _rejectHandlers: Array<fn(String): Void>;
+    /** Scheduler task ids for handlers registered while pending. */
+    let _tasks: Array<Int>;
+    /** Native future id bound while pending, 0 once settled. */
+    let _futureTask: Int;
     /** Registry id of the mutex and condvar guarding this promise. */
     let _syncId: Int;
+    /** Handle of the ingested native error record, 0 when there is none. */
+    let _errorHandle: Int;
 
     /**
     * Build a promise in a given state. Callers pass the raw state and
@@ -140,7 +167,26 @@ pub class Promise<T> {
         this._reason = reason;
         this._handlers = [];
         this._rejectHandlers = [];
+        this._tasks = [];
+        this._futureTask = 0;
         this._syncId = syncId;
+        this._errorHandle = 0;
+    }
+
+    /**
+    * Release a bound native future when the last reference to a pending
+    * promise goes away. Settlement clears the id first, so a future that
+    * already produced its outcome is never cancelled twice. The id is an
+    * integer only and adds no object edge to the promise.
+    */
+    deinit {
+        if this._futureTask > 0 {
+            __rnx_future_cancel(this._futureTask);
+        }
+        if this._state == 0 && this._errorHandle > 0 {
+            __rnx_error_record_release(this._errorHandle);
+            this._errorHandle = 0;
+        }
     }
 
     /**
@@ -196,6 +242,37 @@ pub class Promise<T> {
     }
 
     /**
+     * A pending promise that rejects after `ms` milliseconds. Race it against
+     * work to put an explicit deadline on that work. The deadline lives in the
+     * scheduler's timer queue, so no thread sleeps for the duration. A
+     * non-positive `ms` rejects at once.
+     * @param ms deadline in milliseconds.
+     * @returns a promise that rejects with a timeout reason.
+     * @example
+     *  let work: Promise<Int> = Promise.resolve(1);
+     *  let ps: Array<Promise<Int>> = [work, Promise.timeout<Int>(5000)];
+     *  println!(Promise.race<Int>(ps).wait().unwrap());
+     */
+    static timeout<T>(ms: Int): Promise<T> {
+        let p: Promise<T> = new Promise<T>(0, null, "", Promise.freshId());
+        if ms <= 0 {
+            p.rejectWith("Promise timeout requires a positive duration in milliseconds (got " + ms + ")");
+            return p;
+        }
+        let reason = "Promise timed out after " + ms + "ms";
+        let expire = (payload: Any, flag: Int): Void => {
+            p.rejectWith(payload);
+        };
+        let task = __rnx_sched_register(expire);
+        if task <= 0 {
+            p.rejectWith("Promise timeout could not register a scheduler task");
+            return p;
+        }
+        __rnx_sched_after(task, ms, reason, 1);
+        return p;
+    }
+
+    /**
     * Park until `p` settles. This is the bridge `await` lowers to, so
     * user code should reach for `await` or `wait()` instead.
     * @param p promise to wait on.
@@ -210,8 +287,10 @@ pub class Promise<T> {
 
     /**
     * Settle as fulfilled with `val`. Ignored unless the promise is
-    * still pending, so the first settlement wins. Queued handlers run
-    * after the guard is released, never while holding it.
+    * still pending, so the first settlement wins. Both handler arrays and
+    * the scheduler task array are cleared, so neither can keep a frame
+    * alive after settlement. Registered handlers are posted to the
+    * scheduler after the guard is released, never while holding it.
     * @param val payload for the fulfillment.
     * @example
     * let wr = Promise.withResolvers<Int>();
@@ -221,26 +300,34 @@ pub class Promise<T> {
     fn fulfill(val: T): Void {
         __rnx_mutex_lock(this._syncId);
         let st = this._state;
-        let run: Array<fn(T): Void> = [];
+        let tasks: Array<Int> = [];
         if st == 0 {
             this._value = val;
             this._state = 1;
-            run = this._handlers;
+            tasks = this._tasks;
             this._handlers = [];
+            this._rejectHandlers = [];
+            this._tasks = [];
+            this._futureTask = 0;
+            let handle = this._errorHandle;
+            this._errorHandle = 0;
+            if handle > 0 {
+                __rnx_error_record_release(handle);
+            }
             __rnx_condvar_notify_all(this._syncId);
         }
         __rnx_mutex_unlock(this._syncId);
-        if st == 0 {
-            for h in run {
-                h(val);
-            }
+        for task in tasks {
+            __rnx_sched_signal(task, val, 0);
         }
     }
 
     /**
     * Settle as rejected with `reason`. Ignored unless the promise is
-    * still pending, so the first settlement wins. Queued handlers run
-    * after the guard is released, never while holding it.
+    * still pending, so the first settlement wins. Both handler arrays and
+    * the scheduler task array are cleared, so neither can keep a frame
+    * alive after settlement. Registered handlers are posted to the
+    * scheduler after the guard is released, never while holding it.
     * @param reason message for the rejection.
     * @example
     * let wr = Promise.withResolvers<Int>();
@@ -250,27 +337,113 @@ pub class Promise<T> {
     fn rejectWith(reason: String): Void {
         __rnx_mutex_lock(this._syncId);
         let st = this._state;
-        let run: Array<fn(String): Void> = [];
+        let tasks: Array<Int> = [];
         if st == 0 {
             this._reason = reason;
             this._state = 2;
-            run = this._rejectHandlers;
+            tasks = this._tasks;
             this._rejectHandlers = [];
+            this._handlers = [];
+            this._tasks = [];
+            this._futureTask = 0;
+            let handle = this._errorHandle;
+            this._errorHandle = 0;
+            if handle > 0 {
+                __rnx_error_record_release(handle);
+            }
             __rnx_condvar_notify_all(this._syncId);
         }
         __rnx_mutex_unlock(this._syncId);
-        if st == 0 {
-            for h in run {
-                h(reason);
-            }
+        for task in tasks {
+            __rnx_sched_signal(task, reason, 1);
         }
     }
 
     /**
-    * Register both continuations. A pending promise queues one pair per
-    * call; a settled promise runs the matching continuation at once on
-    * the calling thread and queues nothing. Only one of the two ever
-    * runs for a given promise.
+     * Settle as rejected with both the string reason and a native error
+     * handle. The reason keeps the `Promise.wait()` contract; the handle
+     * stays on this promise and is read by the trace renderer. A late
+     * settlement releases its handle and changes nothing.
+     * @param reason message for the rejection.
+     * @param error positive handle from `rnx_error_ingest`, 0 for none.
+     */
+    fn rejectForeign(reason: String, error: Int): Void {
+        __rnx_mutex_lock(this._syncId);
+        let st = this._state;
+        let tasks: Array<Int> = [];
+        if st == 0 {
+            this._reason = reason;
+            this._state = 2;
+            this._errorHandle = error;
+            tasks = this._tasks;
+            this._rejectHandlers = [];
+            this._handlers = [];
+            this._tasks = [];
+            this._futureTask = 0;
+            __rnx_condvar_notify_all(this._syncId);
+        } else if error > 0 {
+            __rnx_error_record_release(error);
+        }
+        __rnx_mutex_unlock(this._syncId);
+        for task in tasks {
+            if error > 0 {
+                __rnx_sched_signal_error(task, reason, 1, error);
+            } else {
+                __rnx_sched_signal(task, reason, 1);
+            }
+        }
+    }
+
+    /** Native error handle carried by this promise, 0 when absent. */
+    fn foreignHandle(): Int {
+        return this._errorHandle;
+    }
+
+    /**
+    * Bind a native future id to this promise. The id is stored only while
+    * the promise is pending. Settlement clears it without calling
+    * `__rnx_future_cancel`: a future that delivers the outcome has already
+    * been removed by the runtime. Only `cancel` and `deinit` cancel a bound
+    * future, so no cancel is issued on the settlement path.
+    * @param id positive future id returned by `__rnx_future_start`.
+    * @example
+    * let wr = Promise.withResolvers<Int>();
+    * wr.promise.bindFuture(987654321);
+    */
+    fn bindFuture(id: Int): Void {
+        __rnx_mutex_lock(this._syncId);
+        if this._state == 0 {
+            this._futureTask = id;
+        }
+        __rnx_mutex_unlock(this._syncId);
+    }
+
+    /**
+     * Reject this promise with `reason` while it is still pending. A bound
+     * native future is cancelled first, and an id the runtime does not know
+     * is ignored. Once the promise has settled this is a no-op, so the first
+     * settlement still wins and no hooks run.
+     * @param reason message carried by the rejection.
+     * @example
+     * let wr = Promise.withResolvers<Int>();
+     * wr.promise.cancel("stopped");
+     * println!(wr.promise.wait().unwrapOr(0));
+     */
+    fn cancel(reason: String): Void {
+        let id = this._futureTask;
+        if id > 0 {
+            __rnx_future_cancel(id);
+        }
+        this.rejectWith(reason);
+    }
+
+    /**
+    * Register both continuations. A pending promise registers one
+    * scheduler task per call and stores its id; settlement posts the
+    * payload and an outcome flag to that task. A settled promise runs the
+    * matching continuation at once on the calling thread and registers
+    * nothing, so synchronous chains settle without a drain. Only one of
+    * the two ever runs for a given promise.
     * @param onF called with the payload on fulfillment.
     * @param onR called with the message on rejection.
     * @example
@@ -282,17 +455,42 @@ pub class Promise<T> {
         __rnx_mutex_lock(this._syncId);
         let st = this._state;
         let v = this._value;
+        let reason = this._reason;
         if st == 0 {
-            this._handlers.push(onF);
-            this._rejectHandlers.push(onR);
+            let dispatch = (payload: Any, flag: Int): Void => {
+                if flag == 0 {
+                    onF(payload)
+                } else {
+                    onR(payload)
+                }
+            };
+            let task = __rnx_sched_register(dispatch);
+            if task > 0 {
+                this._tasks.push(task);
+            }
         }
         __rnx_mutex_unlock(this._syncId);
         if st == 1 {
             onF(v);
         }
         if st == 2 {
-            onR(this._reason);
+            onR(reason);
         }
+    }
+
+    /**
+    * True once the promise has settled, either fulfilled or rejected.
+    * A pending promise returns false. This only reads the state and never
+    * blocks; use `wait()` when you need the payload or reason.
+    * @returns true when the promise is no longer pending.
+    * @example
+    * let wr = Promise.withResolvers<Int>();
+    * println!(wr.promise.settled());
+    * wr.resolve(7);
+    * println!(wr.promise.settled());
+     */
+    fn settled(): Bool {
+        return this._state != 0;
     }
 
     /**
@@ -370,35 +568,41 @@ pub class Promise<T> {
     }
 
     /**
-    * Park the calling OS thread until the promise settles, without
-    * spinning: it sleeps on a condvar in 1s slices and gives up after
-    * 5s. Fine in a plain function or a `Thread.spawn` body; inside an
-    * `async fn` it is a compile error, because parking an event-loop
-    * task deadlocks.
-    * @returns `Ok(val)` on fulfillment and `Err(reason)` on rejection,
-    * and `Err` with a timeout message when nothing settles in 5s.
+    * Park the calling OS thread until the promise settles. There is no
+    * deadline: a promise that never settles keeps this call parked. While
+    * parked it pumps ready scheduler callbacks so timers and reactor
+    * completions can settle the promise. It sleeps on a condition variable
+    * between pumps, so it does not spin. Fine in a plain function or a
+    * `Thread.spawn` body; inside an `async fn` it is a compile error,
+    * because parking an event-loop task deadlocks.
+    * @returns `Ok(val)` on fulfillment and `Err(reason)` on rejection.
     *  @example
     *  let r: Result<Int, String> = Promise.resolve(41).wait();
     *  println!(r.unwrap());
      */
     fn wait(): Result<T, String> {
-        __rnx_mutex_lock(this._syncId);
-        let waited = 0;
-        while this._state == 0 {
-            __rnx_condvar_wait_timeout(this._syncId, this._syncId, 1000);
-            waited = waited + 1000;
-            if waited >= 5000 {
+        let done = false;
+        let out: Result<T, String> = Result.Err("");
+        while !done {
+            __rnx_sched_drain(64);
+            __rnx_mutex_lock(this._syncId);
+            let st = this._state;
+            if st != 0 {
+                let v = this._value;
+                let reason = this._reason;
                 __rnx_mutex_unlock(this._syncId);
-                return Result.Err("promise wait timed out after 5s (sync " + this._syncId + "): no settlement signal");
+                if st == 1 {
+                    out = Result.Ok(v);
+                } else {
+                    out = Result.Err(reason);
+                }
+                done = true;
+            } else {
+                __rnx_condvar_wait_timeout(this._syncId, this._syncId, 1);
+                __rnx_mutex_unlock(this._syncId);
             }
         }
-        let st = this._state;
-        let v = this._value;
-        __rnx_mutex_unlock(this._syncId);
-        if st == 1 {
-            return Result.Ok(v);
-        }
-        return Result.Err(this._reason);
+        return out;
     }
 
     /**
@@ -516,7 +720,8 @@ pub class Promise<T> {
     * rejection alike; the first settlement copies across and later ones
     * are ignored. The losing inputs keep running, so avoid handing
     * `race` work that must not continue. An empty array never settles,
-    * and `wait()` on the result gives back `Err` after its 5s timeout.
+    * so `wait()` on its result blocks forever. Add a deadline by racing
+    * against `Promise.timeout` instead.
     * @param promises promises to race.
     * @returns a promise carrying the first settlement.
     * @example

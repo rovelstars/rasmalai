@@ -491,7 +491,7 @@ fn build_program_cached(
     Ok((built.module, lowered, built.files, expanded))
 }
 
-type FileStamp = (PathBuf, Option<(u128, u64)>);
+type FileStamp = (PathBuf, Option<(u128, u64, u64)>);
 
 fn snapshot(files: &[PathBuf]) -> Vec<FileStamp> {
     let mut out: Vec<FileStamp> = files
@@ -504,7 +504,13 @@ fn snapshot(files: &[PathBuf]) -> Vec<FileStamp> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()?
                     .as_nanos();
-                Some((ticks, meta.len()))
+                let bytes = std::fs::read(path).ok()?;
+                let mut hash = 0xcbf29ce484222325u64;
+                for byte in bytes {
+                    hash ^= byte as u64;
+                    hash = hash.wrapping_mul(0x100000001b3u64);
+                }
+                Some((ticks, meta.len(), hash))
             });
             (path.clone(), stamp)
         })
@@ -688,6 +694,75 @@ fn compile_loop(
     }
 }
 
+struct DevBridgeBuild {
+    root: PathBuf,
+    key: String,
+    inputs: frontend::rustdep::bridge::BridgeInputs,
+    toolchain: frontend::rustdep::toolchain::ToolchainInfo,
+}
+
+fn dev_bridge_build(entry_file: &Path) -> Result<Option<DevBridgeBuild>, Diagnostic> {
+    use frontend::config::resolve::SettingSource;
+    use frontend::rustdep::bridge::{bridge_cache_key, BridgeInputs, BridgeProfile, LtoMode};
+    use frontend::rustdep::graph::{requests_from_config, requests_from_configs};
+    use frontend::rustdep::toolchain::detect_toolchain;
+
+    let anchor = entry_file.parent().unwrap_or_else(|| Path::new("."));
+    let Some(root) = frontend::project::find_workspace_root(anchor) else {
+        return Ok(None);
+    };
+    let manifest = frontend::project::load_manifest(&root).ok().flatten();
+    let mut configs: Vec<(PathBuf, frontend::project::ProjectConfig)> = match &manifest {
+        Some(m) => match &m.workspace {
+            Some(ws) => frontend::project::resolve_workspace_members(&root, ws)
+                .ok()
+                .map(|members| members.values().map(|(dir, cfg)| (dir.clone(), cfg.clone())).collect())
+                .unwrap_or_default(),
+            None => m.project.clone().into_iter().map(|cfg| (root.clone(), cfg)).collect(),
+        },
+        None => Vec::new(),
+    };
+    configs.extend(crate::imported_rust_configs(&[entry_file.to_path_buf()], 1));
+    if !configs.iter().any(|(dir, cfg)| !requests_from_config(cfg, dir).is_empty()) {
+        return Ok(None);
+    }
+    let toolchain = detect_toolchain()
+        .map_err(|e| Diagnostic::new(diagnostics::Code::E108, e))?;
+    let entries: Vec<(&Path, &frontend::project::ProjectConfig)> =
+        configs.iter().map(|(dir, cfg)| (dir.as_path(), cfg)).collect();
+    let inputs = BridgeInputs {
+        requests: requests_from_configs(&entries),
+        rustc_version: toolchain.rustc.clone(),
+        llvm_version: toolchain.llvm.clone(),
+        host: toolchain.host.clone(),
+        profile: BridgeProfile::Dev,
+        lto: if frontend::config::resolve::current().source("lto") == SettingSource::BuiltIn {
+            LtoMode::Off
+        } else {
+            frontend::config::resolve::current().lto()
+        },
+        // JIT compiles every wrapper body in the module graph, so the dev
+        // bridge exports the full wrapper surface, like `rnx build --debug`.
+        used_symbols: Vec::new(),
+        native_trace: false,
+    };
+    let key = bridge_cache_key(&inputs);
+    Ok(Some(DevBridgeBuild { root, key, inputs, toolchain }))
+}
+
+fn ensure_dev_bridge(entry_file: &Path) -> Result<(), Diagnostic> {
+    let Some(build) = dev_bridge_build(entry_file)? else {
+        return Ok(());
+    };
+    let staged = frontend::rustdep::bridge::bridge_dir(&build.root, &build.key)
+        .join(format!("lib{}.so", frontend::rustdep::artifact::NATIVE_LIB_NAME));
+    if staged.is_file() {
+        return Ok(());
+    }
+    frontend::rustdep::artifact::build_bridge(&build.root, &build.key, &build.inputs, &build.toolchain)?;
+    Ok(())
+}
+
 impl DevRunner {
     pub fn new(
         entry_file: &Path,
@@ -704,6 +779,7 @@ impl DevRunner {
         let mut scope = ScopeCache::new();
         let (module, lowered, files, expanded) =
             build_program_cached(entry_file, entry, &mut taint, &mut scope)?;
+        ensure_dev_bridge(entry_file).map_err(|e| vec![e])?;
         let native_libs = lir::instr::native_libs(&lowered);
         crate::set_native_search_paths(
             &entry_file.to_string_lossy(),

@@ -2,13 +2,14 @@ use crate::checksum::Sha256;
 use crate::config::ConfigValue;
 use crate::deplock::rnx_string;
 use crate::project::{DependencySpec, ProjectConfig, RustSource};
-use crate::rustdep::bridge::{self, BridgeInputs, BridgeProfile};
+use crate::rustdep::bridge::{self, BridgeInputs, BridgeProfile, LtoMode};
 use crate::rustdep::toolchain::{self, ToolchainInfo};
 use diagnostics::{Code, Diagnostic};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const BRIDGE_ABI_VERSION: u32 = 1;
+pub const BRIDGE_ABI_VERSION: u32 = 4;
 pub const RUST_GRAPH_VERSION: u32 = 1;
 pub const BRIDGE_CRATE_NAME: &str = "rnx_rust_bridge";
 
@@ -16,11 +17,12 @@ pub const BRIDGE_CRATE_NAME: &str = "rnx_rust_bridge";
 pub struct RustGraphRequest {
     pub name: String,
     pub cargo_name: String,
+    pub root: PathBuf,
     pub source: RustSource,
     pub version: Option<String>,
     pub features: Vec<String>,
     pub default_features: bool,
-    pub monomorphs: Vec<Vec<String>>,
+    pub async_promise: bool,
 }
 
 impl RustGraphRequest {
@@ -31,9 +33,7 @@ impl RustGraphRequest {
         }
         s.push_str(&format!(":{}", self.features.join(",")));
         s.push_str(if self.default_features { ":default" } else { ":no-default" });
-        for types in &self.monomorphs {
-            s.push_str(&format!(":{}", types.join(",")));
-        }
+        s.push_str(if self.async_promise { ":promise" } else { ":block" });
         s
     }
 }
@@ -56,6 +56,7 @@ pub struct RustGraph {
     pub llvm_version: String,
     pub bridge_abi: u32,
     pub artifact_digest: Option<String>,
+    pub surface_digests: BTreeMap<String, String>,
 }
 
 impl Default for RustGraph {
@@ -68,34 +69,37 @@ impl Default for RustGraph {
             llvm_version: String::new(),
             bridge_abi: BRIDGE_ABI_VERSION,
             artifact_digest: None,
+            surface_digests: BTreeMap::new(),
         }
     }
 }
 
-pub fn requests_from_configs(configs: &[&ProjectConfig]) -> Vec<RustGraphRequest> {
+pub fn requests_from_configs(configs: &[(&Path, &ProjectConfig)]) -> Vec<RustGraphRequest> {
     let mut out: Vec<RustGraphRequest> = configs
         .iter()
-        .flat_map(|config| requests_from_config(config))
+        .flat_map(|(root, config)| requests_from_config(config, root))
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    out.dedup();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    out.retain(|request| seen.insert(format!("{}:{}", request.name, request.descriptor())));
     out
 }
 
-pub fn requests_from_config(config: &ProjectConfig) -> Vec<RustGraphRequest> {
+pub fn requests_from_config(config: &ProjectConfig, root: &Path) -> Vec<RustGraphRequest> {
     let mut out: Vec<RustGraphRequest> = config
         .dependencies
         .iter()
         .filter_map(|(name, spec)| match spec {
-            DependencySpec::Rust { package, source, version, features, default_features, monomorphs, .. } => {
+            DependencySpec::Rust { package, source, version, features, default_features, async_promise, .. } => {
                 Some(RustGraphRequest {
                     name: name.clone(),
                     cargo_name: package.clone().unwrap_or_else(|| name.clone()),
+                    root: root.to_path_buf(),
                     source: source.clone(),
                     version: version.clone(),
                     features: features.clone(),
                     default_features: *default_features,
-                    monomorphs: monomorphs.clone(),
+                    async_promise: *async_promise,
                 })
             }
             _ => None,
@@ -112,8 +116,9 @@ fn cargo_args(requests: &[RustGraphRequest], toolchain: &ToolchainInfo) -> Bridg
         llvm_version: toolchain.llvm.clone(),
         host: toolchain.host.clone(),
         profile: BridgeProfile::Dev,
-        allocator_forwarding: true,
-        lto: false,
+        lto: LtoMode::Off,
+        used_symbols: Vec::new(),
+        native_trace: false,
     }
 }
 
@@ -122,7 +127,7 @@ pub fn resolve_rust_graph(
     config: &ProjectConfig,
     toolchain: &ToolchainInfo,
 ) -> Result<Option<RustGraph>, Diagnostic> {
-    resolve_rust_graph_with_requests(root, requests_from_config(config), toolchain)
+    resolve_rust_graph_with_requests(root, requests_from_config(config, root), toolchain)
 }
 
 pub fn resolve_rust_graph_with_requests(
@@ -179,7 +184,7 @@ pub fn resolve_rust_graph_with_requests(
     if let Some(items) = meta.get("packages").and_then(|v| v.as_array()) {
         for item in items {
             let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if name == BRIDGE_CRATE_NAME {
+            if name.starts_with("rnx_bridge_") {
                 continue;
             }
             let version = item.get("version").and_then(|v| v.as_str()).unwrap_or("");
@@ -194,7 +199,12 @@ pub fn resolve_rust_graph_with_requests(
                     msrv = Some(rust_version.to_string());
                 }
             }
-            let source = item.get("source").and_then(|v| v.as_str()).unwrap_or("path").to_string();
+            let mut source = item.get("source").and_then(|v| v.as_str()).unwrap_or("path").to_string();
+            if let Some(request) = requests.iter().find(|request| request.cargo_name == name) {
+                if let RustSource::Path { path } = &request.source {
+                    source = format!("path:{}", path.display());
+                }
+            }
             let checksum = item.get("checksum").and_then(|v| v.as_str()).map(str::to_string);
             let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let features = features_by_id.get(id).cloned().unwrap_or_default();
@@ -209,12 +219,14 @@ pub fn resolve_rust_graph_with_requests(
     }
     toolchain::check_msrv(msrv.as_deref(), &toolchain.rustc)
         .map_err(|e| Diagnostic::new(Code::E108, e))?;
-    let doc_items = crate::rustdep::rustdoc::generate_rustdoc_json(root, &key, &inputs, toolchain)?;
-    let monomorphs: std::collections::BTreeMap<String, Vec<Vec<String>>> = requests
-        .iter()
-        .map(|request| (request.name.clone(), request.monomorphs.clone()))
-        .collect();
-    crate::rustdep::rustdoc::generate_wrappers(root, &key, &doc_items, &monomorphs)?;
+    let (doc_items, doc_traits, defaults) = crate::rustdep::rustdoc::generate_rustdoc_json(root, &key, &inputs, toolchain)?;
+    let monomorphs = crate::rustdep::infer::infer_monomorphs(&defaults, &doc_items);
+    let monomorphs = crate::rustdep::infer::infer_from_rnx_sources(root, &doc_items, monomorphs);
+    if let Some(diagnostic) = crate::rustdep::infer::check_call_site_bindings(root, &doc_items).into_iter().next() {
+        return Err(diagnostic);
+    }
+    let surface_digests = crate::rustdep::surface::generate_surfaces(&key, &doc_items, &doc_traits)?;
+    crate::rustdep::build_layout::ensure_layout(root, &key, &surface_digests, &monomorphs, &inputs, &doc_items, &doc_traits)?;
     packages.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
     let lock_path = files.dir.join("Cargo.lock");
     let lock_bytes = std::fs::read(&lock_path).map_err(|e| {
@@ -228,11 +240,12 @@ pub fn resolve_rust_graph_with_requests(
         llvm_version: toolchain.llvm.clone(),
         bridge_abi: BRIDGE_ABI_VERSION,
         artifact_digest: None,
+        surface_digests,
     }))
 }
 
-pub fn verify_rust_graph(config: &ProjectConfig, lock: Option<&RustGraph>) -> Result<(), Diagnostic> {
-    let requests = requests_from_config(config);
+pub fn verify_rust_graph(config: &ProjectConfig, root: &Path, lock: Option<&RustGraph>) -> Result<(), Diagnostic> {
+    let requests = requests_from_config(config, root);
     if requests.is_empty() {
         return Ok(());
     }
@@ -246,6 +259,16 @@ pub fn verify_rust_graph(config: &ProjectConfig, lock: Option<&RustGraph>) -> Re
         return Err(Diagnostic::new(
             Code::E108,
             format!("unsupported Rust graph version {} / ABI {}, run 'rnx lock'", graph.version, graph.bridge_abi),
+        ));
+    }
+    if let Some(digest) = graph.artifact_digest.as_deref()
+        && !crate::oci::is_artifact_digest(digest)
+    {
+        return Err(Diagnostic::new(
+            Code::E108,
+            format!(
+                "rust.artifactDigest in Project.deplock must be `sha256:<64 hex>`, got `{digest}`"
+            ),
         ));
     }
     let mut by_name: std::collections::BTreeMap<&str, &RustPackage> = std::collections::BTreeMap::new();
@@ -266,6 +289,15 @@ pub fn verify_rust_graph(config: &ProjectConfig, lock: Option<&RustGraph>) -> Re
                 Code::E108,
                 format!("rust dependency `{}` version changed (Project.deplock has {}, project requests {want}), run 'rnx lock'", request.name, package.version),
             ));
+        }
+        if let RustSource::Path { path } = &request.source {
+            let want = format!("path:{}", path.display());
+            if package.source != want {
+                return Err(Diagnostic::new(
+                    Code::E108,
+                    format!("rust dependency `{}` path changed (Project.deplock has {}, project requests {want}), run 'rnx lock'", request.name, package.source),
+                ));
+            }
         }
         for feature in &request.features {
             if !package.features.iter().any(|f| f == feature) {
@@ -336,6 +368,13 @@ pub fn rust_graph_to_rnx(graph: &RustGraph) -> String {
     out.push_str(&format!("        bridgeAbi: {},\n", graph.bridge_abi));
     if let Some(digest) = &graph.artifact_digest {
         out.push_str(&format!("        artifactDigest: {},\n", rnx_string(digest)));
+    }
+    if !graph.surface_digests.is_empty() {
+        out.push_str("        surfaceDigests: {\n");
+        for (module, digest) in &graph.surface_digests {
+            out.push_str(&format!("            {}: {},\n", rnx_string(module), rnx_string(digest)));
+        }
+        out.push_str("        },\n");
     }
     out.push_str("    },\n");
     out
@@ -409,6 +448,19 @@ pub fn parse_rust_graph(value: &ConfigValue) -> Result<RustGraph, String> {
         Some(_) => return Err("rust graph field `artifactDigest` must be a string".to_string()),
         None => None,
     };
+    let mut surface_digests = BTreeMap::new();
+    match value.get("surfaceDigests") {
+        Some(ConfigValue::Object(entries)) => {
+            for (module, digest) in entries {
+                let ConfigValue::String(digest) = digest else {
+                    return Err("surface digest must be a string".to_string());
+                };
+                surface_digests.insert(module.clone(), digest.clone());
+            }
+        }
+        Some(_) => return Err("rust graph field `surfaceDigests` must be an object".to_string()),
+        None => {}
+    }
     Ok(RustGraph {
         version,
         packages,
@@ -417,5 +469,6 @@ pub fn parse_rust_graph(value: &ConfigValue) -> Result<RustGraph, String> {
         llvm_version: get_str("llvmVersion")?,
         bridge_abi,
         artifact_digest,
+        surface_digests,
     })
 }

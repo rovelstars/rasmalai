@@ -61,6 +61,14 @@ pub(super) fn run_cache(action: cli::args::CacheAction) {
                     std::process::exit(1);
                 }
             }
+            let freed_bridge = frontend::rustdep::artifact::prune_bridge_cache(&root, None, Some(cap));
+            if freed_bridge > 0 {
+                println!("Pruned {} from the Rust bridge cache.", size(&theme, freed_bridge));
+            }
+            let freed_wrappers = frontend::rustdep::rustdoc::prune_wrappers_cache(cap);
+            if freed_wrappers > 0 {
+                println!("Pruned {} from the generated wrapper store.", size(&theme, freed_wrappers));
+            }
         }
         cli::args::CacheAction::Status => {
             let global = cache::global_cache_dir();
@@ -91,6 +99,34 @@ pub(super) fn run_cache(action: cli::args::CacheAction) {
             );
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let root = frontend::project::find_project_root(&cwd).unwrap_or(cwd);
+            let bridge = frontend::rustdep::bridge::bridge_target_root(&root);
+            row(
+                &theme,
+                "bridge",
+                &size(&theme, cache::dir_usage_bytes(&bridge)),
+                &bridge.display().to_string(),
+            );
+            let wrappers = frontend::rustdep::rustdoc::wrappers_root();
+            row(
+                &theme,
+                "wrappers",
+                &size(&theme, cache::dir_usage_bytes(&wrappers)),
+                &wrappers.display().to_string(),
+            );
+            let surfaces = frontend::rustdep::surface::surfaces_root();
+            row(
+                &theme,
+                "surfaces",
+                &size(&theme, cache::dir_usage_bytes(&surfaces)),
+                &surfaces.display().to_string(),
+            );
+            let builds = frontend::rustdep::build_layout::builds_root();
+            row(
+                &theme,
+                "builds",
+                &size(&theme, cache::dir_usage_bytes(&builds)),
+                &builds.display().to_string(),
+            );
             let project = cache::project_cache_dir(&root);
             row(
                 &theme,

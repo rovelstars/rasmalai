@@ -64,6 +64,7 @@ struct RtIds {
     print_val: FuncId,
     print_str: FuncId,
     int_to_str: FuncId,
+    uint_to_str: FuncId,
     float_to_str: FuncId,
     bool_to_str: FuncId,
     any_to_str: FuncId,
@@ -493,18 +494,19 @@ impl Jit {
     }
 
     pub fn perf_entries(&self) -> Vec<(String, usize, usize)> {
-        let mut out = Vec::with_capacity(self.funcs.len());
-        for (name, id) in &self.funcs {
+        // `funcs` includes declared runtime imports with no compiled address.
+        let mut out = Vec::with_capacity(self.sizes.len());
+        for (name, size) in &self.sizes {
             let addr = if self.hot {
                 self.slots
                     .get(name)
                     .and_then(|s| self.table.as_ref().map(|t| t[*s as usize].load(Ordering::Acquire) as usize))
                     .unwrap_or(0)
             } else {
-                self.module.get_finalized_function(*id) as usize
+                let id = self.funcs[name];
+                self.module.get_finalized_function(id) as usize
             };
-            let size = self.sizes.get(name).copied().unwrap_or(0);
-            out.push((name.clone(), addr, size));
+            out.push((name.clone(), addr, *size));
         }
         out
     }
@@ -529,6 +531,12 @@ impl Jit {
         let id = self.funcs.get(name).copied().ok_or_else(|| {
             Diagnostic::new(Code::E108, format!("unknown function `{name}`"))
         })?;
+        if self.sigs.get(&id).is_some_and(|sig| sig.returns.len() != 1) {
+            return Err(Diagnostic::new(
+                Code::E108,
+                format!("jit entry `{name}` must return exactly one value"),
+            ));
+        }
         let ptr = if self.hot {
             let slot = self.slots.get(name).copied().ok_or_else(|| {
                 Diagnostic::new(Code::E108, format!("unknown function `{name}`"))
@@ -686,6 +694,10 @@ pub fn native_flags() -> settings::Flags {
 pub(super) const SHARED_FLAGS: &[(&str, &str)] = &[
     ("opt_level", "speed"),
     ("enable_nan_canonicalization", "false"),
+    // Generated wrappers can return tuples wider than the available return
+    // registers. Let Cranelift pass those through an implicit struct-return
+    // pointer instead of rejecting the function.
+    ("enable_multi_ret_implicit_sret", "true"),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -844,5 +856,23 @@ mod prebuilt_tests {
         let release = runtime::lir_pipeline::release_passes();
         assert!(dev.iter().all(|p| release.contains(p)));
         assert!(dev.len() < release.len());
+    }
+}
+
+#[cfg(test)]
+mod perf_map_tests {
+    use super::*;
+
+    #[test]
+    fn perf_entries_only_list_compiled_functions() {
+        let src = "fn Fib(n: Int): Int { if n < 2 { return n; } return Fib(n - 1) + Fib(n - 2); } fn Main(): Int { return Fib(10); }";
+        let mut module = frontend::modules::ModuleGraph::from_source(src).unwrap();
+        assert!(frontend::desugar::desugar(&mut module).is_empty());
+        let lir = lir::lower::lower(&module).unwrap();
+        let names: BTreeSet<String> = lir.functions.iter().map(|f| f.name.clone()).collect();
+        let jit = Jit::compile(&lir).unwrap();
+        let entries = jit.perf_entries();
+        assert!(entries.iter().any(|(name, _, _)| name == "Main"));
+        assert!(entries.iter().all(|(name, addr, _)| names.contains(name) && *addr != 0), "{entries:?}");
     }
 }

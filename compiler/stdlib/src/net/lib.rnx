@@ -68,6 +68,14 @@ import {
     fn __rnx_net_recv_or_wait(handle: Int, max: Int): Int,
     fn __rnx_net_send_or_wait(handle: Int, byte: Int): Int,
     fn __rnx_net_take_error(handle: Int): Int,
+    fn __rnx_reactor_bind_accept(handle: Int, task: Int): Int,
+    fn __rnx_reactor_bind_connect(handle: Int, task: Int): Int,
+    fn __rnx_reactor_bind_dns(slot: Int, task: Int): Int,
+    fn __rnx_reactor_bind_handshake(handle: Int, task: Int): Int,
+    fn __rnx_reactor_bind_recv(handle: Int, max: Int, task: Int): Int,
+    fn __rnx_reactor_bind_send(handle: Int, byte: Int, task: Int): Int,
+    fn __rnx_reactor_bind_tls_recv(handle: Int, max: Int, task: Int): Int,
+    fn __rnx_reactor_bind_tls_send(handle: Int, byte: Int, task: Int): Int,
     fn __rnx_tls_close(handle: Int): Int,
     fn __rnx_tls_connect_start(tcp: Int, domain: String): Int,
     fn __rnx_tls_error_text(handle: Int): String,
@@ -77,6 +85,14 @@ import {
     fn __rnx_tls_recv_or_wait(handle: Int, max: Int): Int,
     fn __rnx_tls_send_or_wait(handle: Int, byte: Int): Int,
 } from runtime "net";
+import {
+    fn __rnx_any_unbox(v: Any): Any,
+} from runtime "core";
+import {
+    fn __rnx_sched_cancel(id: Int): Int,
+    fn __rnx_sched_register(closure: Any): Int,
+    fn __rnx_sched_signal(task: Int, value: Any, err: Int): Int,
+} from runtime "sync";
 
 /**
 * A connected TCP socket. Both peers look the same: the client gets one
@@ -145,17 +161,33 @@ class TcpStream {
         if h < 0 {
             return Promise.reject<TcpStream>("connect failed: " + __rnx_net_error_text(-1));
         }
-        if __rnx_net_connect_wait(h) != 0 {
-            let msg = __rnx_net_error_text(h);
+        let wr = Promise.withResolvers<TcpStream>();
+        let done = (result: Any, flag: Int): Void => {
+            let n = __rnx_any_unbox(result);
+            if flag != 0 || n != 0 {
+                let msg = __rnx_net_error_text(h);
+                __rnx_net_close(h);
+                wr.reject("connect failed: " + msg);
+                return;
+            }
+            if __rnx_net_take_error(h) != 0 {
+                let msg = __rnx_net_error_text(h);
+                __rnx_net_close(h);
+                wr.reject("connect refused: " + msg);
+                return;
+            }
+            wr.resolve(new TcpStream(h));
+        };
+        let task = __rnx_sched_register(done);
+        if task <= 0 {
             __rnx_net_close(h);
-            return Promise.reject<TcpStream>("connect failed: " + msg);
+            return Promise.reject<TcpStream>("connect failed: could not register completion");
         }
-        if __rnx_net_take_error(h) != 0 {
-            let msg = __rnx_net_error_text(h);
-            __rnx_net_close(h);
-            return Promise.reject<TcpStream>("connect refused: " + msg);
+        if __rnx_reactor_bind_connect(h, task) < 0 {
+            __rnx_sched_cancel(task);
+            return Promise.reject<TcpStream>("connect failed: " + __rnx_net_error_text(h));
         }
-        return Promise.resolve(new TcpStream(h));
+        return wr.promise;
     }
 
     /**
@@ -183,17 +215,30 @@ class TcpStream {
     */
     fn read(max_bytes: Int): Promise<Array<Int>> {
         let h = this.handle;
-        let n = __rnx_net_recv_or_wait(h, max_bytes);
-        if n < 0 {
+        let wr = Promise.withResolvers<Array<Int>>();
+        let done = (result: Any, flag: Int): Void => {
+            let n = __rnx_any_unbox(result);
+            if flag != 0 || n < 0 {
+                wr.reject("recv failed: " + __rnx_net_error_text(h));
+                return;
+            }
+            let out: Array<Int> = [];
+            let i = 0;
+            while i < n {
+                out.push(__rnx_net_recv_get(h, i));
+                i = i + 1;
+            }
+            wr.resolve(out);
+        };
+        let task = __rnx_sched_register(done);
+        if task <= 0 {
+            return Promise.reject<Array<Int>>("recv failed: could not register completion");
+        }
+        if __rnx_reactor_bind_recv(h, max_bytes, task) < 0 {
+            __rnx_sched_cancel(task);
             return Promise.reject<Array<Int>>("recv failed: " + __rnx_net_error_text(h));
         }
-        let out: Array<Int> = [];
-        let i = 0;
-        while i < n {
-            out.push(__rnx_net_recv_get(h, i));
-            i = i + 1;
-        }
-        return Promise.resolve(out);
+        return wr.promise;
     }
 
     /**
@@ -219,16 +264,26 @@ class TcpStream {
     */
     fn write(bytes: Array<Int>): Promise<Int> {
         let h = this.handle;
-        let total = 0;
-        let n = bytes.length();
-        while total < n {
-            let r = __rnx_net_send_or_wait(h, bytes[total]);
-            if r < 0 {
-                return Promise.reject<Int>("send failed: " + __rnx_net_error_text(h));
+        let wr = Promise.withResolvers<Int>();
+        let done = (unused: Any, flag: Int): Void => {
+            let total = 0;
+            let n = bytes.length();
+            while total < n {
+                let r = __rnx_net_send_or_wait(h, bytes[total]);
+                if r < 0 {
+                    wr.reject("send failed: " + __rnx_net_error_text(h));
+                    return;
+                }
+                total = total + 1;
             }
-            total = total + 1;
+            wr.resolve(total);
+        };
+        let task = __rnx_sched_register(done);
+        if task <= 0 {
+            return Promise.reject<Int>("send failed: could not register completion");
         }
-        return Promise.resolve(total);
+        __rnx_sched_signal(task, 0, 0);
+        return wr.promise;
     }
 
     /**
@@ -361,18 +416,24 @@ class TcpListener {
     */
     fn accept(): Promise<TcpStream> {
         let h = this.handle;
-        let r = __rnx_net_listener_accept_start(h);
-        if r == 0 - 1 {
+        let wr = Promise.withResolvers<TcpStream>();
+        let done = (result: Any, flag: Int): Void => {
+            let n = __rnx_any_unbox(result);
+            if flag != 0 || n < 0 {
+                wr.reject("accept failed: " + __rnx_net_error_text(h));
+                return;
+            }
+            wr.resolve(new TcpStream(n));
+        };
+        let task = __rnx_sched_register(done);
+        if task <= 0 {
+            return Promise.reject<TcpStream>("accept failed: could not register completion");
+        }
+        if __rnx_reactor_bind_accept(h, task) < 0 {
+            __rnx_sched_cancel(task);
             return Promise.reject<TcpStream>("accept failed: " + __rnx_net_error_text(h));
         }
-        if r < 0 {
-            let sh = __rnx_net_listener_accept_wait(0 - r);
-            if sh < 0 {
-                return Promise.reject<TcpStream>("accept failed: " + __rnx_net_error_text(h));
-            }
-            return Promise.resolve(new TcpStream(sh));
-        }
-        return Promise.resolve(new TcpStream(r));
+        return wr.promise;
     }
 
     /**
@@ -486,21 +547,29 @@ class TlsStream {
         if t < 0 {
             return Promise.reject<TlsStream>("tls init failed: " + __rnx_tls_error_text(-1));
         }
-        let r = __rnx_tls_handshake_start(t);
-        if r == 0 - 1 {
+        let wr = Promise.withResolvers<TlsStream>();
+        let done = (result: Any, flag: Int): Void => {
+            let n = __rnx_any_unbox(result);
+            if flag != 0 || n != 0 {
+                let msg = __rnx_tls_error_text(t);
+                __rnx_tls_close(t);
+                wr.reject("tls handshake failed: " + msg);
+                return;
+            }
+            wr.resolve(new TlsStream(t));
+        };
+        let task = __rnx_sched_register(done);
+        if task <= 0 {
+            __rnx_tls_close(t);
+            return Promise.reject<TlsStream>("tls handshake failed: could not register completion");
+        }
+        if __rnx_reactor_bind_handshake(t, task) < 0 {
+            __rnx_sched_cancel(task);
             let msg = __rnx_tls_error_text(t);
             __rnx_tls_close(t);
             return Promise.reject<TlsStream>("tls handshake failed: " + msg);
         }
-        if r < 0 {
-            let w = __rnx_tls_handshake_wait(0 - r);
-            if w != 0 {
-                let msg = __rnx_tls_error_text(t);
-                __rnx_tls_close(t);
-                return Promise.reject<TlsStream>("tls handshake failed: " + msg);
-            }
-        }
-        return Promise.resolve(new TlsStream(t));
+        return wr.promise;
     }
 
     /**
@@ -527,17 +596,30 @@ class TlsStream {
     */
     fn read(max_bytes: Int): Promise<Array<Int>> {
         let h = this.handle;
-        let n = __rnx_tls_recv_or_wait(h, max_bytes);
-        if n < 0 {
+        let wr = Promise.withResolvers<Array<Int>>();
+        let done = (result: Any, flag: Int): Void => {
+            let n = __rnx_any_unbox(result);
+            if flag != 0 || n < 0 {
+                wr.reject("tls recv failed: " + __rnx_tls_error_text(h));
+                return;
+            }
+            let out: Array<Int> = [];
+            let i = 0;
+            while i < n {
+                out.push(__rnx_tls_recv_get(h, i));
+                i = i + 1;
+            }
+            wr.resolve(out);
+        };
+        let task = __rnx_sched_register(done);
+        if task <= 0 {
+            return Promise.reject<Array<Int>>("tls recv failed: could not register completion");
+        }
+        if __rnx_reactor_bind_tls_recv(h, max_bytes, task) < 0 {
+            __rnx_sched_cancel(task);
             return Promise.reject<Array<Int>>("tls recv failed: " + __rnx_tls_error_text(h));
         }
-        let out: Array<Int> = [];
-        let i = 0;
-        while i < n {
-            out.push(__rnx_tls_recv_get(h, i));
-            i = i + 1;
-        }
-        return Promise.resolve(out);
+        return wr.promise;
     }
 
     /**
@@ -562,16 +644,26 @@ class TlsStream {
     */
     fn write(bytes: Array<Int>): Promise<Int> {
         let h = this.handle;
-        let total = 0;
-        let n = bytes.length();
-        while total < n {
-            let r = __rnx_tls_send_or_wait(h, bytes[total]);
-            if r < 0 {
-                return Promise.reject<Int>("tls send failed: " + __rnx_tls_error_text(h));
+        let wr = Promise.withResolvers<Int>();
+        let done = (unused: Any, flag: Int): Void => {
+            let total = 0;
+            let n = bytes.length();
+            while total < n {
+                let r = __rnx_tls_send_or_wait(h, bytes[total]);
+                if r < 0 {
+                    wr.reject("tls send failed: " + __rnx_tls_error_text(h));
+                    return;
+                }
+                total = total + 1;
             }
-            total = total + 1;
+            wr.resolve(total);
+        };
+        let task = __rnx_sched_register(done);
+        if task <= 0 {
+            return Promise.reject<Int>("tls send failed: could not register completion");
         }
-        return Promise.resolve(total);
+        __rnx_sched_signal(task, 0, 0);
+        return wr.promise;
     }
 
     /**
@@ -649,9 +741,87 @@ class Dns {
         if slot < 0 {
             return Promise.reject<String>(__rnx_dns_lookup_error(slot));
         }
-        if __rnx_dns_lookup_wait(slot) != 0 {
+        let wr = Promise.withResolvers<String>();
+        let done = (result: Any, flag: Int): Void => {
+            let n = __rnx_any_unbox(result);
+            if flag != 0 || n != 0 {
+                wr.reject(__rnx_dns_lookup_error(slot));
+                return;
+            }
+            wr.resolve(__rnx_dns_lookup_get(slot));
+        };
+        let task = __rnx_sched_register(done);
+        if task <= 0 {
             return Promise.reject<String>(__rnx_dns_lookup_error(slot));
         }
-        return Promise.resolve(__rnx_dns_lookup_get(slot));
+        if __rnx_reactor_bind_dns(slot, task) < 0 {
+            __rnx_sched_cancel(task);
+            return Promise.reject<String>(__rnx_dns_lookup_error(slot));
+        }
+        return wr.promise;
     }
+}
+
+fn sendOne(h: Int, byte: Int): Promise<Int> {
+    let wr = Promise.withResolvers<Int>();
+    let done = (result: Any, flag: Int): Void => {
+        let n = __rnx_any_unbox(result);
+        if flag != 0 || n < 0 {
+            wr.reject("send failed: " + __rnx_net_error_text(h));
+            return;
+        }
+        wr.resolve(1);
+    };
+    let task = __rnx_sched_register(done);
+    if task <= 0 {
+        return Promise.reject<Int>("send failed: could not register completion");
+    }
+    if __rnx_reactor_bind_send(h, byte, task) < 0 {
+        __rnx_sched_cancel(task);
+        return Promise.reject<Int>("send failed: " + __rnx_net_error_text(h));
+    }
+    return wr.promise;
+}
+
+async fn sendAll(h: Int, bytes: Array<Int>, at: Int): Promise<Int> {
+    if at >= bytes.length() {
+        return at;
+    }
+    let sent = await sendOne(h, bytes[at]);
+    if sent < 0 {
+        return 0 - 1;
+    }
+    return await sendAll(h, bytes, at + 1);
+}
+
+fn tlsSendOne(h: Int, byte: Int): Promise<Int> {
+    let wr = Promise.withResolvers<Int>();
+    let done = (result: Any, flag: Int): Void => {
+        let n = __rnx_any_unbox(result);
+        if flag != 0 || n < 0 {
+            wr.reject("tls send failed: " + __rnx_tls_error_text(h));
+            return;
+        }
+        wr.resolve(1);
+    };
+    let task = __rnx_sched_register(done);
+    if task <= 0 {
+        return Promise.reject<Int>("tls send failed: could not register completion");
+    }
+    if __rnx_reactor_bind_tls_send(h, byte, task) < 0 {
+        __rnx_sched_cancel(task);
+        return Promise.reject<Int>("tls send failed: " + __rnx_tls_error_text(h));
+    }
+    return wr.promise;
+}
+
+async fn tlsSendAll(h: Int, bytes: Array<Int>, at: Int): Promise<Int> {
+    if at >= bytes.length() {
+        return at;
+    }
+    let sent = await tlsSendOne(h, bytes[at]);
+    if sent < 0 {
+        return 0 - 1;
+    }
+    return await tlsSendAll(h, bytes, at + 1);
 }

@@ -5,6 +5,7 @@ impl<'a> Builder<'a> {
         // Must match TAG_INT/TAG_BOOL/TAG_FLOAT/TAG_STR in runtime native.rs.
         match ty {
             LirType::I64 | LirType::I8 => Some(0),
+            LirType::U64 => Some(10),
             LirType::Bool => Some(1),
             LirType::F64(_) => Some(2),
             LirType::Str => Some(3),
@@ -346,7 +347,7 @@ impl<'a> Builder<'a> {
         }
         if vt == LirType::Any {
             match slot {
-                LirType::I64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::Str => {
+                LirType::I64 | LirType::U64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::Str => {
                     let dst = self.local(slot.clone());
                     self.emit_any_unbox(dst, v, span);
                     return dst;
@@ -688,6 +689,7 @@ impl<'a> Builder<'a> {
         let target: String = match ty {
             LirType::Str => "String".to_string(),
             LirType::I64 => "Int".to_string(),
+            LirType::U64 => "UInt".to_string(),
             LirType::Bool => "Bool".to_string(),
             LirType::F64(FloatKind::Strict) => "Float".to_string(),
             LirType::F64(FloatKind::Fast) => "FastFloat".to_string(),

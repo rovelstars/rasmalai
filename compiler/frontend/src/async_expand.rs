@@ -1,6 +1,6 @@
 use crate::ast::*;
 use diagnostics::{decl_file, tag_new, Code, DeclFiles, Diagnostic, Span};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const Z: Span = Span { start: 0, end: 0 };
 
@@ -22,7 +22,7 @@ fn ident(name: &str) -> Spanned<Expr> {
 }
 
 fn int_lit(v: i64) -> Spanned<Expr> {
-    ex(Expr::Int(v))
+    ex(Expr::Int(v as i128))
 }
 
 fn call(callee: Spanned<Expr>, args: Vec<Spanned<Expr>>) -> Spanned<Expr> {
@@ -458,6 +458,22 @@ fn subst_direct_awaits(e: Spanned<Expr>, tmps: &mut Vec<String>) -> Spanned<Expr
     }
 }
 
+struct NameAllocator {
+    next: usize,
+}
+
+impl NameAllocator {
+    fn new() -> Self {
+        Self { next: 0 }
+    }
+
+    fn fresh(&mut self, kind: &str) -> String {
+        let name = format!("__rnx_async_{}_{}", kind, self.next);
+        self.next += 1;
+        name
+    }
+}
+
 pub fn expand_async(module: &mut Module, diags: &mut Vec<Diagnostic>) {
     let needs_promise = module
         .decls
@@ -487,6 +503,33 @@ pub fn expand_async(module: &mut Module, diags: &mut Vec<Diagnostic>) {
             _ => None,
         })
         .collect();
+    let globals = module_names(module);
+    let mut fn_sigs: FnSignatures = module
+        .decls
+        .iter()
+        .filter_map(|d| match &d.node {
+            Decl::Fn(f) => Some((
+                f.name.clone(),
+                (f.ret.clone().unwrap_or_else(ty_int), f.is_async),
+            )),
+            _ => None,
+        })
+        .collect();
+    for decl in &module.decls {
+        if let Decl::Class { name, members, .. } = &decl.node {
+            for member in members {
+                if let crate::ast::ClassMember::Method(f) = &member.node {
+                    let short = name.rsplit('.').next().unwrap_or(name);
+                    let qualified = format!("{short}.{}", f.name);
+                    fn_sigs.entry(qualified).or_insert((
+                        f.ret.clone().unwrap_or_else(ty_int),
+                        f.is_async,
+                    ));
+                }
+            }
+        }
+    }
+    let mut alloc = NameAllocator::new();
     for f in &asyncs {
         let is_entry = f.name == "Main" || f.name == "main";
         let out_name = if is_entry {
@@ -494,12 +537,23 @@ pub fn expand_async(module: &mut Module, diags: &mut Vec<Diagnostic>) {
         } else {
             None
         };
-        expand_promise_fn(module, f, out_name.as_deref(), !is_entry, diags);
-    }    for entry in ["Main", "main"] {
+        expand_promise_fn(
+            module,
+            f,
+            out_name.as_deref(),
+            !is_entry,
+            diags,
+            &mut alloc,
+            &globals,
+            &fn_sigs,
+        );
+    }
+    for entry in ["Main", "main"] {
         expand_entry_driver(module, entry);
     }
     if !asyncs.is_empty() {
         crate::runtime::ensure_import(module, "__rnx_any_box");
+        crate::runtime::ensure_import(module, "__rnx_sched_drain");
     }
 }
 
@@ -515,6 +569,16 @@ const LIFT_BUILTINS: &[&str] = &[
 
 fn ty_promise(inner: Type) -> Type {
     Type { path: vec![promise_path()], args: vec![inner], nullable: false, fn_sig: None, tuple: Vec::new() }
+}
+
+fn ty_array(inner: Type) -> Type {
+    Type {
+        path: vec!["Array".to_string()],
+        args: vec![inner],
+        nullable: false,
+        fn_sig: None,
+        tuple: Vec::new(),
+    }
 }
 
 pub(crate) fn promise_path() -> String {
@@ -1019,12 +1083,1808 @@ fn is_true_lit(e: &Spanned<Expr>) -> bool {
     matches!(e.node, Expr::Bool(true))
 }
 
+type TypeMap = BTreeMap<String, Option<Type>>;
+type FnSignatures = BTreeMap<String, (Type, bool)>;
+
+fn promise_inner(t: &Type) -> Option<Type> {
+    if t.fn_sig.is_none()
+        && t.tuple.is_empty()
+        && t.args.len() == 1
+        && t.path.last().is_some_and(|s| s.rsplit('.').next() == Some("Promise"))
+    {
+        Some(t.args[0].clone())
+    } else {
+        None
+    }
+}
+
+fn infer_expr_type(e: &Expr, locals: &TypeMap, fns: &FnSignatures) -> Option<Type> {
+    match e {
+        Expr::Int(v) => Some(Type::named(if *v > i64::MAX as i128 { "UInt" } else { "Int" })),
+        Expr::Float(_) => Some(Type::named("Float")),
+        Expr::Bool(_) => Some(Type::named("Bool")),
+        Expr::Interp(_) => Some(Type::named("String")),
+        Expr::Null => None,
+        Expr::Ident(n) => locals.get(n).cloned().flatten(),
+        Expr::Cast { ty, .. } => Some(ty.clone()),
+        Expr::Await(inner) => infer_expr_type(&inner.node, locals, fns).and_then(|t| promise_inner(&t)),
+        Expr::Call { callee, args, .. } => match &callee.node {
+            Expr::Ident(n) => fns.get(n).map(|(ret, is_async)| {
+                if *is_async {
+                    ty_promise(resolved_async_ret(ret.clone()))
+                } else {
+                    ret.clone()
+                }
+            }),
+            Expr::Member { base, field } => {
+                if matches!(&base.node, Expr::Ident(n) if n.rsplit('.').next() == Some("Promise"))
+                    && matches!(field.as_str(), "resolve" | "reject")
+                {
+                    let inner = args.first().and_then(|a| infer_expr_type(&a.value.node, locals, fns))?;
+                    Some(ty_promise(inner))
+                } else {
+                    let owner = infer_expr_type(&base.node, locals, fns)
+                        .and_then(|t| t.path.last().map(|s| s.rsplit('.').next().unwrap_or(s).to_string()))
+                        .or_else(|| match &base.node {
+                            Expr::Ident(n) => Some(n.rsplit('.').next().unwrap_or(n).to_string()),
+                            _ => None,
+                        });
+                    owner
+                        .and_then(|o| fns.get(&format!("{o}.{field}")))
+                        .map(|(ret, is_async)| {
+                            if *is_async { ty_promise(resolved_async_ret(ret.clone())) } else { ret.clone() }
+                        })
+                }
+            }
+            _ => None,
+        },
+        Expr::Binary { op, lhs, .. } => {
+            if matches!(op, BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq | BinOp::And | BinOp::Or) {
+                Some(Type::named("Bool"))
+            } else {
+                infer_expr_type(&lhs.node, locals, fns)
+            }
+        }
+        Expr::Unary { op, rhs } => {
+            if matches!(op, UnOp::Not) {
+                Some(Type::named("Bool"))
+            } else {
+                infer_expr_type(&rhs.node, locals, fns)
+            }
+        }
+        Expr::Postfix { expr, .. } => infer_expr_type(&expr.node, locals, fns),
+        Expr::Ternary { then, .. } => infer_expr_type(&then.node, locals, fns),
+        Expr::Coalesce { lhs, rhs } => infer_expr_type(&lhs.node, locals, fns)
+            .or_else(|| infer_expr_type(&rhs.node, locals, fns)),
+        _ => None,
+    }
+}
+
+fn ty_void() -> Type {
+    Type::named("std.prelude.Void")
+}
+
+fn ty_any() -> Type {
+    Type::named("std.prelude.Any")
+}
+
+fn member(base: Spanned<Expr>, field: &str) -> Spanned<Expr> {
+    ex(Expr::Member { base: Box::new(base), field: field.to_string() })
+}
+
+fn assign(target: Spanned<Expr>, value: Spanned<Expr>) -> Spanned<Stmt> {
+    mk_stmt(Stmt::Assign { target, op: AssignOp::Eq, value })
+}
+
+fn ret_stmt() -> Spanned<Stmt> {
+    mk_stmt(Stmt::Return(None))
+}
+
+fn resolvers_path() -> String {
+    match promise_path().rsplit_once('.') {
+        Some((base, _)) => format!("{base}.PromiseWithResolvers"),
+        None => "PromiseWithResolvers".to_string(),
+    }
+}
+
+fn ty_resolvers(t: &Type) -> Type {
+    Type {
+        path: vec![resolvers_path()],
+        args: vec![t.clone()],
+        nullable: false,
+        fn_sig: None,
+        tuple: Vec::new(),
+    }
+}
+
+fn frame_wr(frame: &str) -> Spanned<Expr> {
+    member(ident(frame), "wr")
+}
+
+fn frame_fulfill(frame: &str, value: Spanned<Expr>, box_tag: Option<i64>) -> Spanned<Expr> {
+    call(member(frame_wr(frame), "resolve"), vec![box_value(box_tag, value)])
+}
+
+fn frame_reject(frame: &str, reason: Spanned<Expr>) -> Spanned<Expr> {
+    call(member(frame_wr(frame), "reject"), vec![reason])
+}
+
+struct AwaitPlacement<'a> {
+    unsupported: bool,
+    types: &'a TypeMap,
+    fns: &'a FnSignatures,
+}
+
+impl<'a> AwaitPlacement<'a> {
+    fn block(&mut self, b: &Block) {
+        self.stmts(&b.stmts);
+    }
+
+    fn stmts(&mut self, stmts: &[Spanned<Stmt>]) {
+        for s in stmts {
+            self.stmt(&s.node);
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Var { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Assert(value)
+            | Stmt::Return(Some(value))
+            | Stmt::Throw(Some(value)) => self.expr(&value.node),
+            Stmt::If { cond, then, otherwise } => {
+                match cond {
+                    IfCond::Expr(e) | IfCond::Let { value: e, .. } => self.expr(&e.node),
+                }
+                self.block(then);
+                if let Some(e) = otherwise {
+                    match e {
+                        Else::Block(b) => self.block(b),
+                        Else::If(x) => self.stmt(&x.node),
+                    }
+                }
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { cond, body } => {
+                self.expr(&cond.node);
+                self.block(body);
+            }
+            Stmt::For { binding, iter, body } => {
+                self.expr(&iter.node);
+                if block_has_await(body)
+                    && (!for_iter_supported(&iter.node, self.types, self.fns)
+                        || matches!(binding, ForBinding::Many(_)))
+                {
+                    self.unsupported = true;
+                }
+                self.block(body);
+            }
+            Stmt::Switch { scrutinee, cases, default } => {
+                self.expr(&scrutinee.node);
+                for c in cases {
+                    if let Some(g) = &c.guard {
+                        self.expr(&g.node);
+                    }
+                    self.stmts(&c.body);
+                }
+                if let Some(d) = default {
+                    self.stmts(d);
+                }
+            }
+            Stmt::Try { body, catch, finally } => {
+                self.block(body);
+                if let Some((_, b)) = catch {
+                    self.block(b);
+                }
+                if let Some(b) = finally {
+                    self.block(b);
+                }
+            }
+            Stmt::Defer(b) | Stmt::UnsafeBlock(b) => {
+                if block_has_await(b) {
+                    self.unsupported = true;
+                }
+                self.block(b);
+            }
+            Stmt::Slot { body, .. } => {
+                if block_has_await(body) {
+                    self.unsupported = true;
+                }
+                self.block(body);
+            }
+            Stmt::Guard { value, otherwise, .. } => {
+                self.expr(&value.node);
+                if block_has_await(otherwise) {
+                    self.unsupported = true;
+                }
+                self.block(otherwise);
+            }
+            _ => {}
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        match e {
+            Expr::Await(inner) => self.expr(&inner.node),
+            Expr::Binary { op, lhs, rhs } => {
+                if matches!(op, BinOp::And | BinOp::Or)
+                    && (expr_has_await(&lhs.node) || expr_has_await(&rhs.node))
+                {
+                    self.unsupported = true;
+                }
+                self.expr(&lhs.node);
+                self.expr(&rhs.node);
+            }
+            Expr::Ternary { cond, then, otherwise } => {
+                if expr_has_await(&cond.node)
+                    || expr_has_await(&then.node)
+                    || expr_has_await(&otherwise.node)
+                {
+                    self.unsupported = true;
+                }
+                self.expr(&cond.node);
+                self.expr(&then.node);
+                self.expr(&otherwise.node);
+            }
+            Expr::Coalesce { lhs, rhs } => {
+                if expr_has_await(&lhs.node) || expr_has_await(&rhs.node) {
+                    self.unsupported = true;
+                }
+                self.expr(&lhs.node);
+                self.expr(&rhs.node);
+            }
+            Expr::OptChain { base, .. } => {
+                if expr_has_await(&base.node) {
+                    self.unsupported = true;
+                }
+                self.expr(&base.node);
+            }
+            Expr::OptCall { base, args, .. } => {
+                if expr_has_await(&base.node)
+                    || args.iter().any(|a| expr_has_await(&a.value.node))
+                {
+                    self.unsupported = true;
+                }
+                self.expr(&base.node);
+                for a in args {
+                    self.expr(&a.value.node);
+                }
+            }
+            Expr::Closure { is_async: false, body, .. } => {
+                if matches!(body, FnBody::Block(b) if block_has_await(b))
+                    || matches!(body, FnBody::Expr(x) if expr_has_await(&x.node))
+                {
+                    self.unsupported = true;
+                }
+            }
+            Expr::Call { callee, args, trailing, .. } => {
+                self.expr(&callee.node);
+                for a in args {
+                    self.expr(&a.value.node);
+                }
+                if let Some(b) = trailing {
+                    self.block(b);
+                }
+            }
+            Expr::Unary { rhs, .. } | Expr::Is { base: rhs, .. } | Expr::Member { base: rhs, .. } => {
+                self.expr(&rhs.node)
+            }
+            Expr::Postfix { expr, .. } => self.expr(&expr.node),
+            Expr::Index { base, index } => {
+                self.expr(&base.node);
+                self.expr(&index.node);
+            }
+            Expr::Range { lo, hi, .. } => {
+                self.expr(&lo.node);
+                self.expr(&hi.node);
+            }
+            Expr::Interp(parts) => {
+                for p in parts {
+                    if let InterpPart::Expr(x) = p {
+                        self.expr(&x.node);
+                    }
+                }
+            }
+            Expr::Array(items) => {
+                for i in items {
+                    self.expr(&i.expr.node);
+                }
+            }
+            Expr::Tuple(items) => {
+                for i in items {
+                    self.expr(&i.node);
+                }
+            }
+            Expr::TupleGet { base, .. } => self.expr(&base.node),
+            Expr::Record(fields) => {
+                for f in fields {
+                    self.expr(&f.value().node);
+                }
+            }
+            Expr::MapLiteral(entries) => {
+                for e in entries {
+                    self.expr(&e.value().node);
+                }
+            }
+            Expr::Macro { args, .. } => {
+                for a in args {
+                    self.expr(&a.node);
+                }
+            }
+            Expr::UnsafeBlock(b) => self.block(b),
+            Expr::Switch { scrutinee, cases, default } => {
+                self.expr(&scrutinee.node);
+                for c in cases {
+                    if let Some(g) = &c.guard {
+                        self.expr(&g.node);
+                    }
+                    match &c.body {
+                        SwitchExprBody::Expr(x) => self.expr(&x.node),
+                        SwitchExprBody::Block(b) => self.block(b),
+                    }
+                }
+                if let Some(d) = default {
+                    match d {
+                        SwitchExprBody::Expr(x) => self.expr(&x.node),
+                        SwitchExprBody::Block(b) => self.block(b),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_types_vec(stmts: &[Spanned<Stmt>], types: &mut TypeMap, fns: &FnSignatures) {
+    for s in stmts {
+        collect_types_stmt(&s.node, types, fns);
+    }
+}
+
+fn collect_types_block(b: &Block, types: &mut TypeMap, fns: &FnSignatures) {
+    collect_types_vec(&b.stmts, types, fns);
+}
+
+fn collect_types_stmt(s: &Stmt, types: &mut TypeMap, fns: &FnSignatures) {
+    match s {
+        Stmt::Var { name, ty, value, .. } => {
+            let inferred = ty.clone().or_else(|| infer_expr_type(&value.node, types, fns));
+            types.insert(name.clone(), inferred);
+        }
+        Stmt::If { then, otherwise, .. } => {
+            collect_types_block(then, types, fns);
+            match otherwise {
+                Some(Else::Block(b)) => collect_types_block(b, types, fns),
+                Some(Else::If(x)) => collect_types_stmt(&x.node, types, fns),
+                None => {}
+            }
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. }
+        | Stmt::Defer(body) | Stmt::UnsafeBlock(body) => collect_types_block(body, types, fns),
+        Stmt::Switch { cases, default, .. } => {
+            for c in cases {
+                collect_types_vec(&c.body, types, fns);
+            }
+            if let Some(d) = default {
+                collect_types_vec(d, types, fns);
+            }
+        }
+        Stmt::Try { body, catch, finally } => {
+            collect_types_block(body, types, fns);
+            if let Some((_, b)) = catch {
+                collect_types_block(b, types, fns);
+            }
+            if let Some(b) = finally {
+                collect_types_block(b, types, fns);
+            }
+        }
+        Stmt::Guard { name, value, otherwise } => {
+            types.insert(name.clone(), infer_expr_type(&value.node, types, fns));
+            collect_types_block(otherwise, types, fns);
+        }
+        _ => {}
+    }
+}
+
+fn is_array_type(t: &Type) -> bool {
+    t.fn_sig.is_none()
+        && t.tuple.is_empty()
+        && t.path.last().is_some_and(|s| s.rsplit('.').next() == Some("Array"))
+}
+
+fn for_iter_supported(iter: &Expr, types: &TypeMap, fns: &FnSignatures) -> bool {
+    match iter {
+        Expr::Array(_) => true,
+        Expr::Ident(n) => types.get(n).and_then(|t| t.as_ref()).is_some_and(is_array_type),
+        _ => infer_expr_type(iter, types, fns).is_some_and(|t| is_array_type(&t)),
+    }
+}
+
+fn v2_eligible(body: &Block, types: &TypeMap, fns: &FnSignatures) -> bool {
+    if !block_has_await(body) {
+        return false;
+    }
+    let mut scan = AwaitPlacement { unsupported: false, types, fns };
+    scan.block(body);
+    !scan.unsupported
+}
+
+fn pattern_names(p: &Pattern, out: &mut Vec<String>) {
+    match p {
+        Pattern::Literal(e) => {
+            if let Expr::Ident(n) = &e.node
+                && n.chars().next().is_some_and(|c| c.is_lowercase())
+            {
+                out.push(n.clone());
+            }
+        }
+        Pattern::Enum { args, .. } => {
+            for a in args {
+                pattern_names(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct Suspension {
+    promise: Spanned<Expr>,
+    held: String,
+    result: String,
+    params: Vec<String>,
+    next: usize,
+}
+
+#[derive(Clone)]
+struct ReturnVia {
+    target: String,
+    args: Vec<String>,
+}
+
+struct Segment {
+    name: String,
+    stmts: Vec<Spanned<Stmt>>,
+    suspension: Option<Suspension>,
+    held: Option<String>,
+    held_ty: Option<Type>,
+    result: Option<String>,
+    result_ty: Option<Type>,
+    params: Vec<String>,
+    param_tys: Vec<Option<Type>>,
+    forked: bool,
+    handler: Option<Handler>,
+    return_via: Option<ReturnVia>,
+}
+
+#[derive(Clone)]
+struct Handler {
+    catch: usize,
+    args: Vec<String>,
+    ex_name: String,
+}
+
+#[derive(Clone)]
+struct LoopCtx {
+    after: usize,
+    cont: usize,
+    args: Vec<String>,
+}
+
+enum LoopPlan {
+    While { cond: Spanned<Expr> },
+    DoWhile { cond: Spanned<Expr> },
+    For { binding: ForBinding, iter: Spanned<Expr> },
+}
+
+struct FrameContext<'a> {
+    alloc: &'a mut NameAllocator,
+    frame: String,
+    box_tag: Option<i64>,
+    segments: Vec<Segment>,
+    current: usize,
+    live: Vec<String>,
+    types: &'a mut TypeMap,
+    fns: &'a FnSignatures,
+    await_seq: usize,
+    handlers: Vec<Handler>,
+    loops: Vec<LoopCtx>,
+    return_via: Option<ReturnVia>,
+}
+
+impl<'a> FrameContext<'a> {
+    fn new(
+        alloc: &'a mut NameAllocator,
+        frame: String,
+        box_tag: Option<i64>,
+        params: &[Param],
+        types: &'a mut TypeMap,
+        fns: &'a FnSignatures,
+    ) -> Self {
+        let name = alloc.fresh("resume");
+        let names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        let param_tys: Vec<Option<Type>> = params.iter().map(|p| p.ty.clone()).collect();
+        for (p, t) in params.iter().zip(param_tys.iter()) {
+            types.insert(p.name.clone(), t.clone());
+        }
+        Self {
+            alloc,
+            frame,
+            box_tag,
+            segments: vec![Segment {
+                name,
+                stmts: Vec::new(),
+                suspension: None,
+                held: None,
+                held_ty: None,
+                result: None,
+                result_ty: None,
+                params: names.clone(),
+                param_tys,
+                forked: false,
+                handler: None,
+                return_via: None,
+            }],
+            current: 0,
+            live: names,
+            types,
+            fns,
+            await_seq: 0,
+            handlers: Vec::new(),
+            loops: Vec::new(),
+            return_via: None,
+        }
+    }
+
+    fn push(&mut self, s: Spanned<Stmt>) {
+        self.segments[self.current].stmts.push(s);
+    }
+
+    fn fresh_local(&mut self, kind: &str) -> String {
+        self.alloc.fresh(kind)
+    }
+
+    fn call_segment(&self, idx: usize, args: &[String]) -> Spanned<Stmt> {
+        let mut call_args = vec![ident(&self.frame)];
+        call_args.extend(args.iter().map(|n| ident(n)));
+        mk_stmt(Stmt::Expr(call(ident(&self.segments[idx].name), call_args)))
+    }
+
+    fn emit_into(&mut self, idx: usize, stmts: Vec<Spanned<Stmt>>) {
+        let saved = self.current;
+        self.current = idx;
+        self.emit_statements(stmts);
+        self.current = saved;
+    }
+
+    fn param_types(&self) -> Vec<Option<Type>> {
+        self.live
+            .iter()
+            .map(|n| self.types.get(n).cloned().flatten())
+            .collect()
+    }
+
+    fn fresh_segment(
+        &mut self,
+        params: Vec<String>,
+        param_tys: Vec<Option<Type>>,
+        held: Option<String>,
+        held_ty: Option<Type>,
+        result: Option<String>,
+        result_ty: Option<Type>,
+    ) -> usize {
+        let name = self.alloc.fresh("resume");
+        let handler = self.handlers.last().cloned();
+        self.segments.push(Segment {
+            name,
+            stmts: Vec::new(),
+            suspension: None,
+            held,
+            held_ty,
+            result,
+            result_ty,
+            params,
+            param_tys,
+            forked: false,
+            handler,
+            return_via: self.return_via.clone(),
+        });
+        self.segments.len() - 1
+    }
+
+    fn fresh_named_segment(
+        &mut self,
+        kind: &str,
+        params: Vec<String>,
+        param_tys: Vec<Option<Type>>,
+    ) -> usize {
+        let name = self.alloc.fresh(kind);
+        let handler = self.handlers.last().cloned();
+        self.segments.push(Segment {
+            name,
+            stmts: Vec::new(),
+            suspension: None,
+            held: None,
+            held_ty: None,
+            result: None,
+            result_ty: None,
+            params,
+            param_tys,
+            forked: true,
+            handler,
+            return_via: None,
+        });
+        self.segments.len() - 1
+    }
+
+    fn suspend(&mut self, held: String, result: String, promise_ty: Option<Type>) -> usize {
+        self.push(assign(member(ident(&self.frame), "held"), ident(&held)));
+        let next = self.segments.len();
+        self.push(assign(member(ident(&self.frame), "pc"), int_lit(next as i64)));
+        let params = self.live.clone();
+        let param_tys = self.param_types();
+        let result_ty = promise_ty.as_ref().and_then(promise_inner);
+        self.segments[self.current].suspension = Some(Suspension {
+            promise: ident(&held),
+            held: held.clone(),
+            result: result.clone(),
+            params: params.clone(),
+            next,
+        });
+        let idx = self.fresh_segment(params, param_tys, Some(held), promise_ty, Some(result.clone()), result_ty.clone());
+        self.current = idx;
+        self.live.push(result.clone());
+        self.types.insert(result, result_ty);
+        idx
+    }
+
+    fn call_resume(&self, idx: usize) -> Spanned<Stmt> {
+        self.call_resume_with(idx, &[])
+    }
+
+    fn call_resume_with(&self, idx: usize, extra: &[String]) -> Spanned<Stmt> {
+        let mut args = self.live.clone();
+        args.extend(extra.iter().cloned());
+        self.call_segment(idx, &args)
+    }
+
+    fn start_branch(
+        &mut self,
+        stmts: Vec<Spanned<Stmt>>,
+        params: Vec<String>,
+        param_tys: Vec<Option<Type>>,
+    ) -> usize {
+        let saved = self.current;
+        let idx = self.fresh_segment(params, param_tys, None, None, None, None);
+        self.current = idx;
+        self.emit_statements(stmts);
+        self.current = saved;
+        idx
+    }
+
+    fn fork_if(&mut self, cond: IfCond, then: Block, otherwise: Option<Else>, tail: Vec<Spanned<Stmt>>) {
+        let base = self.live.len();
+        let then_extra: Vec<String> = match &cond {
+            IfCond::Let { name, .. } => vec![name.clone()],
+            IfCond::Expr(_) => Vec::new(),
+        };
+        let mut then_params = self.live.clone();
+        then_params.extend(then_extra.iter().cloned());
+        let mut then_tys = self.param_types();
+        then_tys.extend(then_extra.iter().map(|_| None));
+        let else_params = self.live.clone();
+        let else_tys = self.param_types();
+        let mut then_stmts = then.stmts;
+        then_stmts.extend(tail.iter().cloned());
+        let else_stmts = match otherwise {
+            Some(Else::Block(b)) => {
+                let mut v = b.stmts;
+                v.extend(tail.iter().cloned());
+                Some(v)
+            }
+            Some(Else::If(s)) => {
+                let mut v = vec![*s];
+                v.extend(tail.iter().cloned());
+                Some(v)
+            }
+            None => None,
+        };
+        let then_idx = self.start_branch(then_stmts, then_params, then_tys);
+        let else_idx = else_stmts.map(|v| self.start_branch(v, else_params, else_tys));
+        self.live.truncate(base);
+        let then_block = Block { stmts: vec![self.call_resume_with(then_idx, &then_extra)] };
+        let otherwise = else_idx.map(|idx| Else::Block(Block { stmts: vec![self.call_resume(idx)] }));
+        self.push(sp(Stmt::If { cond, then: then_block, otherwise }, Z));
+        self.segments[self.current].forked = true;
+    }
+
+    fn fork_switch(
+        &mut self,
+        scrutinee: Spanned<Expr>,
+        cases: Vec<SwitchCase>,
+        default: Option<Vec<Spanned<Stmt>>>,
+        tail: Vec<Spanned<Stmt>>,
+    ) {
+        let base = self.live.len();
+        let params = self.live.clone();
+        let param_tys = self.param_types();
+        let mut generated = Vec::with_capacity(cases.len());
+        for c in cases {
+            let mut extra = Vec::new();
+            pattern_names(&c.pattern, &mut extra);
+            let mut case_params = params.clone();
+            case_params.extend(extra.iter().cloned());
+            let mut case_tys = param_tys.clone();
+            case_tys.extend(extra.iter().map(|_| None));
+            let mut body = c.body;
+            body.extend(tail.iter().cloned());
+            let idx = self.start_branch(body, case_params, case_tys);
+            generated.push(SwitchCase {
+                pattern: c.pattern,
+                guard: c.guard,
+                body: vec![self.call_resume_with(idx, &extra)],
+            });
+        }
+        let mut default_body = default.unwrap_or_default();
+        default_body.extend(tail);
+        let default_idx = self.start_branch(default_body, params, param_tys);
+        self.live.truncate(base);
+        self.push(sp(
+            Stmt::Switch {
+                scrutinee,
+                cases: generated,
+                default: Some(vec![self.call_resume(default_idx)]),
+            },
+            Z,
+        ));
+        self.segments[self.current].forked = true;
+    }
+
+    fn fork_loop(&mut self, plan: LoopPlan, body: Block, tail: Vec<Spanned<Stmt>>) {
+        let saved = self.current;
+        let base = self.live.len();
+        let mut head_cond: Option<Spanned<Expr>> = None;
+        let mut tail_cond: Option<Spanned<Expr>> = None;
+        let mut binding_names: Vec<String> = Vec::new();
+        let mut iter_local: Option<String> = None;
+        let mut index_local: Option<String> = None;
+        let mut prelude: Vec<Spanned<Stmt>> = Vec::new();
+        match plan {
+            LoopPlan::While { cond } => head_cond = Some(cond),
+            LoopPlan::DoWhile { cond } => tail_cond = Some(cond),
+            LoopPlan::For { binding, iter } => {
+                let value = lower_expr_for_frame(iter, self);
+                let it = self.fresh_local("it");
+                let ix = self.fresh_local("idx");
+                let it_ty = infer_expr_type(&value.node, self.types, self.fns).or_else(|| {
+                    if let Expr::Array(items) = &value.node {
+                        let inner = items
+                            .first()
+                            .and_then(|i| infer_expr_type(&i.expr.node, self.types, self.fns))
+                            .unwrap_or_else(ty_any);
+                        Some(ty_array(inner))
+                    } else {
+                        None
+                    }
+                });
+                prelude.push(mk_stmt(Stmt::Var {
+                    mutable: false,
+                    is_static: false,
+                    name: it.clone(),
+                    ty: it_ty.clone(),
+                    value,
+                }));
+                prelude.push(mk_stmt(Stmt::Var {
+                    mutable: true,
+                    is_static: false,
+                    name: ix.clone(),
+                    ty: Some(ty_int()),
+                    value: int_lit(0),
+                }));
+                self.types.insert(it.clone(), it_ty);
+                self.types.insert(ix.clone(), Some(ty_int()));
+                self.live.push(it.clone());
+                self.live.push(ix.clone());
+                binding_names = match binding {
+                    ForBinding::One(n) => vec![n],
+                    ForBinding::Many(ns) => ns,
+                };
+                iter_local = Some(it.clone());
+                index_local = Some(ix.clone());
+                head_cond = Some(ex(Expr::Binary {
+                    op: BinOp::Lt,
+                    lhs: Box::new(ident(&ix)),
+                    rhs: Box::new(call(member(ident(&it), "length"), Vec::new())),
+                }));
+            }
+        }
+        for s in prelude {
+            self.push(s);
+        }
+        let params = self.live.clone();
+        let param_tys = self.param_types();
+        let head = self.fresh_named_segment("loop", params.clone(), param_tys.clone());
+        let body_seg = self.fresh_named_segment("body", params.clone(), param_tys.clone());
+        let after = self.fresh_named_segment("after", params.clone(), param_tys.clone());
+        let cond_seg = tail_cond.as_ref().map(|_| {
+            self.fresh_named_segment("loop", params.clone(), param_tys.clone())
+        });
+        let next_seg = iter_local.as_ref().map(|_| {
+            self.fresh_named_segment("body", params.clone(), param_tys.clone())
+        });
+        let head_call = self.call_segment(head, &params);
+        let body_call = self.call_segment(body_seg, &params);
+        let after_call = self.call_segment(after, &params);
+        let cond_call = cond_seg.map(|i| self.call_segment(i, &params));
+        let next_call = next_seg.map(|i| self.call_segment(i, &params));
+        let cont_call = cond_call.clone().or(next_call.clone()).unwrap_or_else(|| head_call.clone());
+        let cont = cond_seg.or(next_seg).unwrap_or(head);
+        self.loops.push(LoopCtx { after, cont, args: params.clone() });
+        self.current = head;
+        match head_cond {
+            Some(c) => self.push(sp(
+                Stmt::If {
+                    cond: IfCond::Expr(c),
+                    then: Block { stmts: vec![body_call] },
+                    otherwise: Some(Else::Block(Block { stmts: vec![after_call.clone()] })),
+                },
+                Z,
+            )),
+            None => self.push(body_call),
+        }
+        let mut body_stmts = body.stmts;
+        if let (Some(it), Some(ix)) = (iter_local, index_local.clone()) {
+            let mut bound: Vec<Spanned<Stmt>> = binding_names
+                .into_iter()
+                .map(|n| {
+                    mk_stmt(Stmt::Var {
+                        mutable: false,
+                        is_static: false,
+                        name: n,
+                        ty: None,
+                        value: ex(Expr::Index {
+                            base: Box::new(ident(&it)),
+                            index: Box::new(ident(&ix)),
+                        }),
+                    })
+                })
+                .collect();
+            bound.append(&mut body_stmts);
+            body_stmts = bound;
+        }
+        for s in &mut body_stmts {
+            rewrite_loop_control(s, &cont_call, &after_call);
+        }
+        body_stmts.push(cont_call);
+        self.current = body_seg;
+        self.emit_statements(body_stmts);
+        if let (Some(i), Some(c)) = (cond_seg, tail_cond) {
+            self.current = i;
+            self.push(sp(
+                Stmt::If {
+                    cond: IfCond::Expr(c),
+                    then: Block { stmts: vec![head_call.clone()] },
+                    otherwise: Some(Else::Block(Block { stmts: vec![after_call.clone()] })),
+                },
+                Z,
+            ));
+        }
+        if let (Some(i), Some(ix)) = (next_seg, index_local) {
+            self.current = i;
+            self.push(mk_stmt(Stmt::Assign {
+                target: ident(&ix),
+                op: AssignOp::PlusEq,
+                value: int_lit(1),
+            }));
+            self.push(head_call.clone());
+        }
+        self.live.truncate(base);
+        self.loops.pop();
+        self.current = after;
+        self.emit_statements(tail);
+        self.current = saved;
+        self.push(head_call);
+        self.segments[saved].forked = true;
+    }
+
+    fn fork_try(
+        &mut self,
+        body: Block,
+        catch: Option<(String, Block)>,
+        finally: Option<Block>,
+        tail: Vec<Spanned<Stmt>>,
+    ) {
+        let params = self.live.clone();
+        let param_tys = self.param_types();
+        let after = self.fresh_named_segment("after", params.clone(), param_tys.clone());
+        let final_seg = finally
+            .as_ref()
+            .map(|_| self.fresh_named_segment("finally", params.clone(), param_tys.clone()));
+        let final_return = finally.as_ref().map(|_| {
+            let mut ret_params = params.clone();
+            ret_params.push("__rnx_ret".to_string());
+            let mut ret_tys = param_tys.clone();
+            ret_tys.push(None);
+            let idx = self.fresh_named_segment("final_return", ret_params, ret_tys);
+            let mut ret_stmts = finally.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
+            ret_stmts.push(mk_stmt(Stmt::Expr(frame_fulfill(
+                &self.frame,
+                ident("__rnx_ret"),
+                self.box_tag,
+            ))));
+            self.emit_into(idx, ret_stmts);
+            idx
+        });
+        let return_via = final_return.map(|i| ReturnVia {
+            target: self.segments[i].name.clone(),
+            args: params.clone(),
+        });
+        let after_call = self.call_segment(after, &params);
+        let final_call = final_seg.map(|i| self.call_segment(i, &params));
+        let handler_idx = self.handlers.len();
+        let ex_name = format!("__rnx_catch_ex_{handler_idx}");
+        let catch_param = catch.as_ref().map(|(n, _)| n.clone()).unwrap_or_else(|| ex_name.clone());
+        let mut catch_params = params.clone();
+        catch_params.push(catch_param.clone());
+        let mut catch_tys = param_tys.clone();
+        catch_tys.push(None);
+        let catch_seg = self.fresh_named_segment("catch", catch_params.clone(), catch_tys);
+        if let Some(rv) = &return_via {
+            self.segments[catch_seg].return_via = Some(ReturnVia {
+                target: rv.target.clone(),
+                args: catch_params.clone(),
+            });
+        }
+        let mut catch_stmts = match &catch {
+            Some((_, b)) => b.stmts.clone(),
+            None => Vec::new(),
+        };
+        catch_stmts.push(final_call.clone().unwrap_or_else(|| after_call.clone()));
+        if catch.is_none() {
+            catch_stmts.push(sp(Stmt::Throw(Some(ident(&catch_param))), Z));
+        }
+        let saved_return_via = self.return_via.clone();
+        self.return_via = self.segments[catch_seg].return_via.clone();
+        self.emit_into(catch_seg, catch_stmts);
+        self.return_via = saved_return_via.clone();
+        if let (Some(i), Some(b)) = (final_seg, &finally) {
+            let mut finally_stmts = b.stmts.clone();
+            finally_stmts.push(after_call.clone());
+            self.emit_into(i, finally_stmts);
+        }
+        self.emit_into(after, tail);
+        let handler = Handler {
+            catch: catch_seg,
+            args: params.clone(),
+            ex_name: ex_name.clone(),
+        };
+        let try_body = self.fresh_named_segment("resume", params.clone(), param_tys);
+        self.segments[try_body].handler = Some(handler.clone());
+        if let Some(rv) = &return_via {
+            self.segments[try_body].return_via = Some(ReturnVia {
+                target: rv.target.clone(),
+                args: params.clone(),
+            });
+        }
+        self.handlers.push(handler);
+        let mut try_stmts = body.stmts;
+        if !block_diverges(&Block { stmts: try_stmts.clone() }) {
+            try_stmts.push(final_call.clone().unwrap_or_else(|| after_call.clone()));
+        }
+        self.return_via = self.segments[try_body].return_via.clone();
+        self.emit_into(try_body, try_stmts);
+        self.return_via = saved_return_via;
+        self.handlers.pop();
+        let try_body_call = self.call_segment(try_body, &params);
+        let mut catch_args = params;
+        catch_args.push(ex_name.clone());
+        let catch_call = self.call_segment(catch_seg, &catch_args);
+        self.push(sp(
+            Stmt::Try {
+                body: Block { stmts: vec![try_body_call] },
+                catch: Some((ex_name, Block { stmts: vec![catch_call] })),
+                finally: None,
+            },
+            Z,
+        ));
+        self.segments[self.current].forked = true;
+    }
+
+    fn emit_statements(&mut self, stmts: Vec<Spanned<Stmt>>) {
+        let mut rest = stmts;
+        let mut i = 0;
+        while i < rest.len() {
+            let s = rest[i].clone();
+            i += 1;
+            match s.node {
+                Stmt::Var { mutable, is_static, name, ty, value } => {
+                    let inferred = ty.clone().or_else(|| infer_expr_type(&value.node, self.types, self.fns));
+                    let value = lower_expr_for_frame(value, self);
+                    self.types.insert(name.clone(), inferred);
+                    self.live.push(name.clone());
+                    self.push(sp(Stmt::Var { mutable, is_static, name, ty, value }, s.span));
+                }
+                Stmt::Assign { target, op, value } => {
+                    let value = lower_expr_for_frame(value, self);
+                    self.push(sp(Stmt::Assign { target, op, value }, s.span));
+                }
+                Stmt::Expr(e) => {
+                    let e = lower_expr_for_frame(e, self);
+                    self.push(sp(Stmt::Expr(e), s.span));
+                }
+                Stmt::Assert(e) => {
+                    let e = lower_expr_for_frame(e, self);
+                    self.push(sp(Stmt::Assert(e), s.span));
+                }
+                Stmt::Return(Some(e)) => {
+                    let e = lower_expr_for_frame(e, self);
+                    self.push(sp(Stmt::Return(Some(e)), s.span));
+                }
+                Stmt::Throw(Some(e)) => {
+                    let e = lower_expr_for_frame(e, self);
+                    self.push(sp(Stmt::Throw(Some(e)), s.span));
+                }
+                Stmt::If { cond, then, otherwise }
+                    if block_has_await(&then)
+                        || otherwise.as_ref().map(else_has_await).unwrap_or(false) =>
+                {
+                    let tail = rest.split_off(i);
+                    self.fork_if(cond, then, otherwise, tail);
+                    return;
+                }
+                Stmt::Switch { scrutinee, cases, default }
+                    if cases.iter().any(|c| c.body.iter().any(|x| stmt_has_await(&x.node)))
+                        || default.as_ref().map(|d| d.iter().any(|x| stmt_has_await(&x.node))).unwrap_or(false) =>
+                {
+                    let tail = rest.split_off(i);
+                    self.fork_switch(scrutinee, cases, default, tail);
+                    return;
+                }
+                Stmt::While { cond, body } if block_has_await(&body) => {
+                    let tail = rest.split_off(i);
+                    self.fork_loop(LoopPlan::While { cond }, body, tail);
+                    return;
+                }
+                Stmt::DoWhile { body, cond } if block_has_await(&body) => {
+                    let tail = rest.split_off(i);
+                    self.fork_loop(LoopPlan::DoWhile { cond }, body, tail);
+                    return;
+                }
+                Stmt::For { binding, iter, body } if block_has_await(&body) => {
+                    let tail = rest.split_off(i);
+                    self.fork_loop(LoopPlan::For { binding, iter }, body, tail);
+                    return;
+                }
+                Stmt::Try { body, catch, finally }
+                    if block_has_await(&body)
+                        || catch.as_ref().map(|(_, b)| block_has_await(b)).unwrap_or(false)
+                        || finally.as_ref().map(block_has_await).unwrap_or(false) =>
+                {
+                    let tail = rest.split_off(i);
+                    self.fork_try(body, catch, finally, tail);
+                    return;
+                }
+                Stmt::Break => {
+                    if let Some(l) = self.loops.last().cloned() {
+                        let call = self.call_segment(l.after, &l.args);
+                        self.push(sp(
+                            Stmt::UnsafeBlock(Block { stmts: vec![call, ret_stmt()] }),
+                            s.span,
+                        ));
+                    } else {
+                        self.push(sp(Stmt::Break, s.span));
+                    }
+                }
+                Stmt::Continue => {
+                    if let Some(l) = self.loops.last().cloned() {
+                        let call = self.call_segment(l.cont, &l.args);
+                        self.push(sp(
+                            Stmt::UnsafeBlock(Block { stmts: vec![call, ret_stmt()] }),
+                            s.span,
+                        ));
+                    } else {
+                        self.push(sp(Stmt::Continue, s.span));
+                    }
+                }
+                other => self.push(sp(other, s.span)),
+            }
+        }
+    }
+}
+
+fn rewrite_loop_control(s: &mut Spanned<Stmt>, cont: &Spanned<Stmt>, after: &Spanned<Stmt>) {
+    match &mut s.node {
+        Stmt::Break => {
+            s.node = Stmt::UnsafeBlock(Block { stmts: vec![after.clone(), ret_stmt()] });
+        }
+        Stmt::Continue => {
+            s.node = Stmt::UnsafeBlock(Block { stmts: vec![cont.clone(), ret_stmt()] });
+        }
+        Stmt::If { then, otherwise, .. } => {
+            for x in &mut then.stmts {
+                rewrite_loop_control(x, cont, after);
+            }
+            match otherwise {
+                Some(Else::Block(b)) => {
+                    for x in &mut b.stmts {
+                        rewrite_loop_control(x, cont, after);
+                    }
+                }
+                Some(Else::If(x)) => rewrite_loop_control(x, cont, after),
+                None => {}
+            }
+        }
+        Stmt::Switch { cases, default, .. } => {
+            for c in cases {
+                for x in &mut c.body {
+                    rewrite_loop_control(x, cont, after);
+                }
+            }
+            if let Some(d) = default {
+                for x in d {
+                    rewrite_loop_control(x, cont, after);
+                }
+            }
+        }
+        Stmt::Try { body, catch, finally } => {
+            for x in &mut body.stmts {
+                rewrite_loop_control(x, cont, after);
+            }
+            if let Some((_, b)) = catch {
+                for x in &mut b.stmts {
+                    rewrite_loop_control(x, cont, after);
+                }
+            }
+            if let Some(b) = finally {
+                for x in &mut b.stmts {
+                    rewrite_loop_control(x, cont, after);
+                }
+            }
+        }
+        Stmt::Defer(b) | Stmt::UnsafeBlock(b) => {
+            for x in &mut b.stmts {
+                rewrite_loop_control(x, cont, after);
+            }
+        }
+        Stmt::Guard { otherwise, .. } => {
+            for x in &mut otherwise.stmts {
+                rewrite_loop_control(x, cont, after);
+            }
+        }
+        Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } => {}
+        _ => {}
+    }
+}
+
+fn lower_expr_for_frame(e: Spanned<Expr>, ctx: &mut FrameContext) -> Spanned<Expr> {
+    let span = e.span;
+    match e.node {
+        Expr::Await(inner) => {
+            let value = lower_expr_for_frame(*inner, ctx);
+            let promise_ty = infer_expr_type(&value.node, ctx.types, ctx.fns);
+            let held = format!("__p{}", ctx.await_seq);
+            let result = format!("__aw{}", ctx.await_seq);
+            ctx.await_seq += 1;
+            ctx.push(mk_stmt(Stmt::Var {
+                mutable: false,
+                is_static: false,
+                name: held.clone(),
+                ty: promise_ty.clone(),
+                value,
+            }));
+            ctx.suspend(held, result.clone(), promise_ty);
+            ex(Expr::Ident(result))
+        }
+        Expr::Binary { op, lhs, rhs } => {
+            let lhs = lower_expr_for_frame(*lhs, ctx);
+            let rhs = lower_expr_for_frame(*rhs, ctx);
+            sp(Expr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }, span)
+        }
+        Expr::Is { base, target } => {
+            let base = lower_expr_for_frame(*base, ctx);
+            sp(Expr::Is { base: Box::new(base), target }, span)
+        }
+        Expr::Unary { op, rhs } => {
+            let rhs = lower_expr_for_frame(*rhs, ctx);
+            sp(Expr::Unary { op, rhs: Box::new(rhs) }, span)
+        }
+        Expr::Postfix { op, expr } => {
+            let expr = lower_expr_for_frame(*expr, ctx);
+            sp(Expr::Postfix { op, expr: Box::new(expr) }, span)
+        }
+        Expr::Ternary { cond, then, otherwise } => {
+            let cond = lower_expr_for_frame(*cond, ctx);
+            let then = lower_expr_for_frame(*then, ctx);
+            let otherwise = lower_expr_for_frame(*otherwise, ctx);
+            sp(
+                Expr::Ternary {
+                    cond: Box::new(cond),
+                    then: Box::new(then),
+                    otherwise: Box::new(otherwise),
+                },
+                span,
+            )
+        }
+        Expr::Coalesce { lhs, rhs } => {
+            let lhs = lower_expr_for_frame(*lhs, ctx);
+            let rhs = lower_expr_for_frame(*rhs, ctx);
+            sp(Expr::Coalesce { lhs: Box::new(lhs), rhs: Box::new(rhs) }, span)
+        }
+        Expr::OptChain { base, field } => {
+            let base = lower_expr_for_frame(*base, ctx);
+            sp(Expr::OptChain { base: Box::new(base), field }, span)
+        }
+        Expr::OptCall { base, field, args } => {
+            let base = lower_expr_for_frame(*base, ctx);
+            let args = args
+                .into_iter()
+                .map(|mut a| {
+                    a.value = lower_expr_for_frame(a.value, ctx);
+                    a
+                })
+                .collect();
+            sp(Expr::OptCall { base: Box::new(base), field, args }, span)
+        }
+        Expr::Range { lo, hi, inclusive } => {
+            let lo = lower_expr_for_frame(*lo, ctx);
+            let hi = lower_expr_for_frame(*hi, ctx);
+            sp(Expr::Range { lo: Box::new(lo), hi: Box::new(hi), inclusive }, span)
+        }
+        Expr::Call { callee, type_args, args, trailing } => {
+            let callee = lower_expr_for_frame(*callee, ctx);
+            let args = args
+                .into_iter()
+                .map(|mut a| {
+                    a.value = lower_expr_for_frame(a.value, ctx);
+                    a
+                })
+                .collect();
+            sp(Expr::Call { callee: Box::new(callee), type_args, args, trailing }, span)
+        }
+        Expr::Index { base, index } => {
+            let base = lower_expr_for_frame(*base, ctx);
+            let index = lower_expr_for_frame(*index, ctx);
+            sp(Expr::Index { base: Box::new(base), index: Box::new(index) }, span)
+        }
+        Expr::Member { base, field } => {
+            let base = lower_expr_for_frame(*base, ctx);
+            sp(Expr::Member { base: Box::new(base), field }, span)
+        }
+        Expr::Array(items) => {
+            let items = items
+                .into_iter()
+                .map(|mut i| {
+                    i.expr = lower_expr_for_frame(i.expr, ctx);
+                    i
+                })
+                .collect();
+            sp(Expr::Array(items), span)
+        }
+        Expr::Tuple(items) => {
+            let items = items.into_iter().map(|i| lower_expr_for_frame(i, ctx)).collect();
+            sp(Expr::Tuple(items), span)
+        }
+        Expr::TupleGet { base, index } => {
+            let base = lower_expr_for_frame(*base, ctx);
+            sp(Expr::TupleGet { base: Box::new(base), index }, span)
+        }
+        Expr::Record(fields) => {
+            let fields = fields
+                .into_iter()
+                .map(|e| e.map_value(|v| lower_expr_for_frame(v, ctx)))
+                .collect();
+            sp(Expr::Record(fields), span)
+        }
+        Expr::MapLiteral(entries) => {
+            let entries = entries
+                .into_iter()
+                .map(|e| e.map_value(|v| lower_expr_for_frame(v, ctx)))
+                .collect();
+            sp(Expr::MapLiteral(entries), span)
+        }
+        Expr::Macro { name, args, bracket } => {
+            let args = args.into_iter().map(|a| lower_expr_for_frame(a, ctx)).collect();
+            sp(Expr::Macro { name, args, bracket }, span)
+        }
+        Expr::Interp(parts) => {
+            let parts = parts
+                .into_iter()
+                .map(|p| match p {
+                    InterpPart::Expr(x) => InterpPart::Expr(lower_expr_for_frame(x, ctx)),
+                    other => other,
+                })
+                .collect();
+            sp(Expr::Interp(parts), span)
+        }
+        other => sp(other, span),
+    }
+}
+
+fn settle_segment_returns(
+    stmts: &mut Vec<Spanned<Stmt>>,
+    frame: &str,
+    box_tag: Option<i64>,
+    in_try: bool,
+    return_via: Option<&ReturnVia>,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in std::mem::take(stmts) {
+        let span = s.span;
+        match s.node {
+            Stmt::Return(None) => {
+                diags.push(
+                    Diagnostic::new(
+                        Code::E108,
+                        "async fn must return a value; bare `return` cannot settle its Promise",
+                    )
+                    .with_span(span),
+                );
+                return false;
+            }
+            Stmt::Return(Some(e)) => {
+                if let Some(rv) = return_via {
+                    let mut args: Vec<Spanned<Expr>> = vec![ident(frame)];
+                    args.extend(rv.args.iter().map(|n| ident(n)));
+                    args.push(e);
+                    out.push(mk_stmt(Stmt::Expr(call(ident(&rv.target), args))));
+                } else {
+                    out.push(mk_stmt(Stmt::Expr(frame_fulfill(frame, e, box_tag))));
+                }
+                out.push(ret_stmt());
+            }
+            Stmt::Throw(None) => out.push(sp(Stmt::Throw(None), span)),
+            Stmt::Throw(Some(e)) => {
+                if in_try {
+                    out.push(sp(Stmt::Throw(Some(e)), span));
+                } else {
+                    out.push(mk_stmt(Stmt::Expr(frame_reject(frame, e))));
+                    out.push(ret_stmt());
+                }
+            }
+            Stmt::If { cond, mut then, otherwise } => {
+                if !settle_segment_returns(&mut then.stmts, frame, box_tag, in_try, return_via, diags) {
+                    return false;
+                }
+                let otherwise = match otherwise {
+                    None => None,
+                    Some(Else::Block(mut b)) => {
+                        if !settle_segment_returns(&mut b.stmts, frame, box_tag, in_try, return_via, diags) {
+                            return false;
+                        }
+                        Some(Else::Block(b))
+                    }
+                    Some(Else::If(inner)) => {
+                        let mut v = vec![*inner];
+                        if !settle_segment_returns(&mut v, frame, box_tag, in_try, return_via, diags) {
+                            return false;
+                        }
+                        Some(Else::Block(Block { stmts: v }))
+                    }
+                };
+                out.push(sp(Stmt::If { cond, then, otherwise }, span));
+            }
+            Stmt::While { cond, mut body } => {
+                if !settle_segment_returns(&mut body.stmts, frame, box_tag, in_try, return_via, diags) {
+                    return false;
+                }
+                out.push(sp(Stmt::While { cond, body }, span));
+            }
+            Stmt::DoWhile { mut body, cond } => {
+                if !settle_segment_returns(&mut body.stmts, frame, box_tag, in_try, return_via, diags) {
+                    return false;
+                }
+                out.push(sp(Stmt::DoWhile { body, cond }, span));
+            }
+            Stmt::For { binding, iter, mut body } => {
+                if !settle_segment_returns(&mut body.stmts, frame, box_tag, in_try, return_via, diags) {
+                    return false;
+                }
+                out.push(sp(Stmt::For { binding, iter, body }, span));
+            }
+            Stmt::Switch { scrutinee, mut cases, default } => {
+                for c in cases.iter_mut() {
+                    if !settle_segment_returns(&mut c.body, frame, box_tag, in_try, return_via, diags) {
+                        return false;
+                    }
+                }
+                let mut default = default;
+                if let Some(d) = default.as_mut() {
+                    if !settle_segment_returns(d, frame, box_tag, in_try, return_via, diags) {
+                        return false;
+                    }
+                }
+                out.push(sp(Stmt::Switch { scrutinee, cases, default }, span));
+            }
+            Stmt::Try { mut body, catch, finally } => {
+                if !settle_segment_returns(&mut body.stmts, frame, box_tag, true, return_via, diags) {
+                    return false;
+                }
+                let catch = match catch {
+                    None => None,
+                    Some((name, mut b)) => {
+                        if !settle_segment_returns(&mut b.stmts, frame, box_tag, true, return_via, diags) {
+                            return false;
+                        }
+                        Some((name, b))
+                    }
+                };
+                let finally = match finally {
+                    None => None,
+                    Some(mut b) => {
+                        if !settle_segment_returns(&mut b.stmts, frame, box_tag, true, None, diags) {
+                            return false;
+                        }
+                        Some(b)
+                    }
+                };
+                out.push(sp(Stmt::Try { body, catch, finally }, span));
+            }
+            Stmt::Defer(mut b) => {
+                if !settle_segment_returns(&mut b.stmts, frame, box_tag, in_try, return_via, diags) {
+                    return false;
+                }
+                out.push(sp(Stmt::Defer(b), span));
+            }
+            Stmt::UnsafeBlock(mut b)
+                if matches!(b.stmts.last().map(|s| &s.node), Some(Stmt::Return(None))) =>
+            {
+                if let Some(last) = b.stmts.pop() {
+                    if !settle_segment_returns(&mut b.stmts, frame, box_tag, in_try, return_via, diags) {
+                        return false;
+                    }
+                    b.stmts.push(last);
+                }
+                out.push(sp(Stmt::UnsafeBlock(b), span));
+            }
+            Stmt::UnsafeBlock(mut b) => {
+                if !settle_segment_returns(&mut b.stmts, frame, box_tag, in_try, return_via, diags) {
+                    return false;
+                }
+                out.push(sp(Stmt::UnsafeBlock(b), span));
+            }
+            Stmt::Guard { name, value, mut otherwise } => {
+                if !settle_segment_returns(&mut otherwise.stmts, frame, box_tag, in_try, return_via, diags) {
+                    return false;
+                }
+                out.push(sp(Stmt::Guard { name, value, otherwise }, span));
+            }
+            other => out.push(sp(other, span)),
+        }
+    }
+    *stmts = out;
+    true
+}
+
+fn trim_after_returns(stmts: &mut Vec<Spanned<Stmt>>) {
+    if let Some(pos) = stmts.iter().position(|s| matches!(s.node, Stmt::Return(_) | Stmt::Throw(_))) {
+        stmts.truncate(pos + 1);
+        return;
+    }
+    for s in stmts.iter_mut() {
+        match &mut s.node {
+            Stmt::If { then, otherwise, .. } => {
+                trim_after_returns(&mut then.stmts);
+                match otherwise {
+                    Some(Else::Block(b)) => trim_after_returns(&mut b.stmts),
+                    Some(Else::If(_)) => {}
+                    None => {}
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::For { body, .. } => {
+                trim_after_returns(&mut body.stmts);
+            }
+            Stmt::Switch { cases, default, .. } => {
+                for c in cases.iter_mut() {
+                    trim_after_returns(&mut c.body);
+                }
+                if let Some(d) = default {
+                    trim_after_returns(d);
+                }
+            }
+            Stmt::Try { body, catch, finally } => {
+                trim_after_returns(&mut body.stmts);
+                if let Some((_, b)) = catch {
+                    trim_after_returns(&mut b.stmts);
+                }
+                if let Some(b) = finally {
+                    trim_after_returns(&mut b.stmts);
+                }
+            }
+            Stmt::Defer(b) | Stmt::UnsafeBlock(b) | Stmt::Slot { body: b, .. } => {
+                trim_after_returns(&mut b.stmts);
+            }
+            Stmt::Guard { otherwise, .. } => trim_after_returns(&mut otherwise.stmts),
+            _ => {}
+        }
+    }
+}
+
+fn build_frame_class(name: &str, t: &Type) -> Spanned<Decl> {
+    let wr_ty = ty_resolvers(t);
+    let field = |field_name: &str, ty: Type| sp(
+        ClassMember::Field(FieldDecl {
+            access: Access::Internal,
+            mutable: true,
+            name: field_name.to_string(),
+            ty: Some(ty),
+            value: None,
+            attrs: Vec::new(),
+            docs: String::new(),
+        }),
+        Z,
+    );
+    let init = sp(
+        ClassMember::Init {
+            params: vec![Param {
+                name: "wr".to_string(),
+                span: Z,
+                ty: Some(wr_ty.clone()),
+                default: None,
+                promote: false,
+            }],
+            body: Block {
+                stmts: vec![
+                    assign(member(ex(Expr::This), "wr"), ident("wr")),
+                    assign(member(ex(Expr::This), "pc"), int_lit(0)),
+                    assign(member(ex(Expr::This), "held"), ex(Expr::Null)),
+                ],
+            },
+        },
+        Z,
+    );
+    sp(
+        Decl::Class {
+            access: Access::Internal,
+            name: name.to_string(),
+            type_params: Vec::new(),
+            extends: None,
+            with: Vec::new(),
+            members: vec![field("wr", wr_ty), field("pc", ty_int()), field("held", ty_any()), init],
+            attrs: Vec::new(),
+            docs: String::new(),
+        },
+        Z,
+    )
+}
+
+fn build_starter(f: &FnDecl, frame: &str, t: &Type, first: &Segment) -> Spanned<Decl> {
+    let with_resolvers = ex(Expr::Call {
+        callee: Box::new(member(ident(&promise_path()), "withResolvers")),
+        type_args: vec![t.clone()],
+        args: Vec::new(),
+        trailing: None,
+    });
+    let mut resume_args = vec![ident(frame)];
+    resume_args.extend(first.params.iter().map(|n| ident(n)));
+    let body = Block {
+        stmts: vec![
+            mk_stmt(Stmt::Var {
+                mutable: false,
+                is_static: false,
+                name: frame.to_string(),
+                ty: None,
+                value: ex(Expr::New {
+                    target: frame.to_string(),
+                    type_args: Vec::new(),
+                    args: vec![CallArg { name: None, value: with_resolvers }],
+                }),
+            }),
+            mk_stmt(Stmt::Expr(call(ident(&first.name), resume_args))),
+            mk_stmt(Stmt::Return(Some(member(frame_wr(frame), "promise")))),
+        ],
+    };
+    sp(
+        Decl::Fn(FnDecl {
+            docs: f.docs.clone(),
+            access: f.access.clone(),
+            name: f.name.clone(),
+            type_params: f.type_params.clone(),
+            params: f.params.clone(),
+            ret: Some(ty_promise(t.clone())),
+            throws: f.throws,
+            is_unsafe: f.is_unsafe,
+            is_async: false,
+            is_static: f.is_static,
+            is_test: f.is_test,
+            is_bench: f.is_bench,
+            is_macro: f.is_macro,
+            body: FnBody::Block(body),
+            attrs: f.attrs.clone(),
+        }),
+        Z,
+    )
+}
+
+fn build_attach(
+    frame: &str,
+    suspension: &Suspension,
+    next: &Segment,
+) -> Vec<Spanned<Stmt>> {
+    let mut args = vec![ident(frame), ident(&suspension.held)];
+    args.extend(suspension.params.iter().map(|n| ident(n)));
+    args.push(ident("v"));
+    let ok = ex(Expr::Closure {
+        decay: false,
+        is_async: false,
+        params: vec![Param {
+            name: "v".to_string(),
+            span: Z,
+            ty: None,
+            default: None,
+            promote: false,
+        }],
+        ret: Some(ty_void()),
+        throws: false,
+        body: FnBody::Block(Block {
+            stmts: vec![
+                assign(
+                    member(suspension.promise.clone(), "_rejectHandlers"),
+                    ex(Expr::Array(Vec::new())),
+                ),
+                mk_stmt(Stmt::Expr(call(ident(&next.name), args))),
+            ],
+        }),
+    });
+    let err = ex(Expr::Closure {
+        decay: false,
+        is_async: false,
+        params: vec![Param {
+            name: "e".to_string(),
+            span: Z,
+            ty: None,
+            default: None,
+            promote: false,
+        }],
+        ret: Some(ty_void()),
+        throws: false,
+        body: FnBody::Block(Block {
+            stmts: vec![
+                assign(
+                    member(suspension.promise.clone(), "_handlers"),
+                    ex(Expr::Array(Vec::new())),
+                ),
+                mk_stmt(Stmt::Expr(frame_reject(frame, ident("e")))),
+            ],
+        }),
+    });
+    vec![mk_stmt(Stmt::Expr(call(member(suspension.promise.clone(), "attach"), vec![ok, err])))]
+}
+
+fn build_resume(frame: &str, seg: &Segment) -> Spanned<Decl> {
+    let mut params = vec![Param {
+        name: frame.to_string(),
+        span: Z,
+        ty: Some(Type::named(frame)),
+        default: None,
+        promote: false,
+    }];
+    if let Some(held) = &seg.held {
+        params.push(Param { name: held.clone(), span: Z, ty: seg.held_ty.clone(), default: None, promote: false });
+    }
+    for (n, t) in seg.params.iter().zip(seg.param_tys.iter()) {
+        params.push(Param { name: n.clone(), span: Z, ty: t.clone(), default: None, promote: false });
+    }
+    if let Some(result) = &seg.result {
+        params.push(Param { name: result.clone(), span: Z, ty: seg.result_ty.clone(), default: None, promote: false });
+    }
+    let stmts = seg.stmts.clone();
+    sp(
+        Decl::Fn(FnDecl {
+            docs: String::new(),
+            access: Access::Internal,
+            name: seg.name.clone(),
+            type_params: Vec::new(),
+            params,
+            ret: Some(ty_void()),
+            throws: false,
+            is_unsafe: false,
+            is_async: false,
+            is_static: false,
+            is_test: false,
+            is_bench: false,
+            is_macro: false,
+            body: FnBody::Block(Block { stmts }),
+            attrs: Vec::new(),
+        }),
+        Z,
+    )
+}
+
+fn expand_v2(
+    module: &mut Module,
+    pos: usize,
+    f: &FnDecl,
+    t: &Type,
+    box_tag: Option<i64>,
+    body: Block,
+    implicit_int: bool,
+    diags: &mut Vec<Diagnostic>,
+    alloc: &mut NameAllocator,
+    fns: &FnSignatures,
+) -> bool {
+    let frame = alloc.fresh("Frame");
+    let mut types = TypeMap::new();
+    for p in &f.params {
+        types.insert(p.name.clone(), p.ty.clone());
+    }
+    collect_types_block(&body, &mut types, fns);
+    let mut ctx = FrameContext::new(alloc, frame.clone(), box_tag, &f.params, &mut types, fns);
+    ctx.emit_statements(body.stmts);
+    let attaches: Vec<Vec<Spanned<Stmt>>> = ctx
+        .segments
+        .iter()
+        .map(|seg| {
+            seg.suspension
+                .as_ref()
+                .and_then(|susp| {
+                    ctx.segments
+                        .get(susp.next)
+                        .map(|next| build_attach(&frame, susp, next))
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let wraps: Vec<Option<(String, Spanned<Stmt>)>> = ctx
+        .segments
+        .iter()
+        .map(|s| {
+            s.handler.as_ref().map(|h| {
+                let mut args = h.args.clone();
+                args.push(h.ex_name.clone());
+                let call = ctx.call_segment(h.catch, &args);
+                (h.ex_name.clone(), call)
+            })
+        })
+        .collect();
+    for (i, seg) in ctx.segments.iter_mut().enumerate() {
+        let in_try = seg.handler.is_some();
+        let rv = seg.return_via.clone();
+        if !settle_segment_returns(&mut seg.stmts, &frame, box_tag, in_try, rv.as_ref(), diags) {
+            return false;
+        }
+        if seg.suspension.is_none() && !seg.forked && implicit_int {
+            let block = Block { stmts: seg.stmts.clone() };
+            if !block_diverges(&block) {
+                seg.stmts.push(mk_stmt(Stmt::Expr(frame_fulfill(&frame, int_lit(0), box_tag))));
+            }
+        }
+        seg.stmts.extend(attaches[i].clone());
+        if let Some((ex_name, catch_call)) = wraps[i].clone() {
+            let body = Block { stmts: std::mem::take(&mut seg.stmts) };
+            seg.stmts = vec![mk_stmt(Stmt::Try {
+                body,
+                catch: Some((ex_name, Block { stmts: vec![catch_call] })),
+                finally: None,
+            })];
+        }
+        trim_after_returns(&mut seg.stmts);
+    }
+    let mut decls = Vec::with_capacity(ctx.segments.len() + 2);
+    decls.push(build_frame_class(&frame, t));
+    decls.push(build_starter(f, &frame, t, &ctx.segments[0]));
+    for i in 0..ctx.segments.len() {
+        decls.push(build_resume(&frame, &ctx.segments[i]));
+    }
+    module.decls[pos] = decls[1].clone();
+    for (offset, d) in decls.into_iter().enumerate() {
+        if offset == 1 {
+            continue;
+        }
+        module.decls.insert(pos + offset, d);
+    }
+    true
+}
+
 fn expand_promise_fn(
     module: &mut Module,
     f: &FnDecl,
     out_name: Option<&str>,
     spawn: bool,
     diags: &mut Vec<Diagnostic>,
+    alloc: &mut NameAllocator,
+    _globals: &BTreeSet<String>,
+    fns: &FnSignatures,
 ) {
     let pos = match module.decls.iter().position(|d| match &d.node {
         Decl::Fn(x) if x.name == f.name && x.is_async => true,
@@ -1034,7 +2894,7 @@ fn expand_promise_fn(
         None => return,
     };
     let span = module.decls[pos].span;
-    let (_params, ret_opt, mut body) = match &module.decls[pos].node {
+    let (params, ret_opt, mut body) = match &module.decls[pos].node {
         Decl::Fn(fd) => (
             fd.params.clone(),
             fd.ret.clone(),
@@ -1080,6 +2940,21 @@ fn expand_promise_fn(
     }
     let wr = "__wr";
     let box_tag = box_tag_for_promise(&declared);
+    let mut pre_types = TypeMap::new();
+    for p in &params {
+        pre_types.insert(p.name.clone(), p.ty.clone());
+    }
+    collect_types_block(&body, &mut pre_types, fns);
+    if spawn && v2_eligible(&body, &pre_types, fns) {
+        let f = match &module.decls[pos].node {
+            Decl::Fn(fd) => fd.clone(),
+            _ => return,
+        };
+        if !expand_v2(module, pos, &f, &t, box_tag, body, implicit_int, diags, alloc, fns) {
+            return;
+        }
+        return;
+    }
     if !convert_returns_vec(&mut body.stmts, wr, !spawn, box_tag, diags) {
         return;
     }
@@ -1231,7 +3106,27 @@ fn expand_entry_driver(module: &mut Module, entry: &str) {
         None => return,
     };
     let span = module.decls[pos].span;
-    let waited = wait_call(call(ident(&inner), Vec::new()));
+    let pump = mk_stmt(Stmt::While {
+        cond: ex(Expr::Unary {
+            op: UnOp::Not,
+            rhs: Box::new(ex(Expr::Call {
+                callee: Box::new(ex(Expr::Member {
+                    base: Box::new(ident("__p")),
+                    field: "settled".to_string(),
+                })),
+                type_args: Vec::new(),
+                args: Vec::new(),
+                trailing: None,
+            })),
+        }),
+        body: Block {
+            stmts: vec![mk_stmt(Stmt::Expr(call(
+                ident("__rnx_sched_drain"),
+                vec![int_lit(64)],
+            )))],
+        },
+    });
+    let waited = wait_call(ident("__p"));
     let driver = Decl::Fn(FnDecl {
         docs: String::new(),
         access: Access::Internal,
@@ -1248,6 +3143,14 @@ fn expand_entry_driver(module: &mut Module, entry: &str) {
         is_macro: false,
         body: FnBody::Block(Block {
             stmts: vec![
+                mk_stmt(Stmt::Var {
+                    mutable: false,
+                    is_static: false,
+                    name: "__p".to_string(),
+                    ty: None,
+                    value: call(ident(&inner), Vec::new()),
+                }),
+                pump,
                 mk_stmt(Stmt::Var {
                     mutable: false,
                     is_static: false,
@@ -1272,16 +3175,19 @@ fn expand_entry_driver(module: &mut Module, entry: &str) {
                                 args: vec![Pattern::Literal(ident("__e"))],
                             },
                             guard: None,
-                            body: vec![
-                                mk_stmt(Stmt::Expr(call(
-                                    ident("std.io.println"),
-                                    vec![ex(Expr::Array(vec![ArrayElem {
-                                        spread: false,
-                                        expr: ident("__e"),
-                                    }]))],
-                                ))),
-                                mk_stmt(Stmt::Return(Some(int_lit(1)))),
-                            ],
+                            body: vec![mk_stmt(Stmt::Return(Some(call(
+                                ident("std.async.reportUnhandled"),
+                                vec![
+                                    ident("__e"),
+                                    call(
+                                        ex(Expr::Member {
+                                            base: Box::new(ident("__p")),
+                                            field: "foreignHandle".to_string(),
+                                        }),
+                                        Vec::new(),
+                                    ),
+                                ],
+                            ))))],
                         },
                     ],
                     default: None,

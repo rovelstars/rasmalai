@@ -202,6 +202,7 @@ impl<'a> Builder<'a> {
             let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
             match &vt {
                 LirType::I64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Pointer(_) => {}
+                LirType::Closure if matches!(want, LirType::Any) => {}
                 _ => {
                     return self.fail(self.err(
                         Code::E108,
@@ -915,6 +916,7 @@ impl<'a> Builder<'a> {
         }
         let name = match ty {
             LirType::I64 => "__rnx_int_to_str",
+            LirType::U64 => "__rnx_uint_to_str",
             LirType::F64(_) => "__rnx_float_to_str",
             LirType::Bool => "__rnx_bool_to_str",
             _ => return self.fail(self.err(Code::E108, format!("unknown method `{field}`"), span)),

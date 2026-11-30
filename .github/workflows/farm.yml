@@ -11,8 +11,15 @@ on:
       - compiler/cli/src/publish.rs
       - compiler/cli/src/task.rs
       - compiler/cli/src/cmd/publish.rs
+      - compiler/cli/src/cmd/bridge.rs
+      - compiler/cli/src/args.rs
+      - compiler/frontend/src/rustdep/oci_bridge.rs
+      - compiler/frontend/src/rustdep/bridge_targets.rs
+      - compiler/frontend/src/rustdep/artifact.rs
+      - compiler/frontend/src/rustdep/bridge.rs
       - .github/workflows/farm.yml
       - .github/scripts/farm-*.sh
+      - .github/scripts/bridge-targets.txt
   pull_request:
     paths:
       - compiler/linker/**
@@ -22,8 +29,15 @@ on:
       - compiler/cli/src/publish.rs
       - compiler/cli/src/task.rs
       - compiler/cli/src/cmd/publish.rs
+      - compiler/cli/src/cmd/bridge.rs
+      - compiler/cli/src/args.rs
+      - compiler/frontend/src/rustdep/oci_bridge.rs
+      - compiler/frontend/src/rustdep/bridge_targets.rs
+      - compiler/frontend/src/rustdep/artifact.rs
+      - compiler/frontend/src/rustdep/bridge.rs
       - .github/workflows/farm.yml
       - .github/scripts/farm-*.sh
+      - .github/scripts/bridge-targets.txt
   workflow_dispatch:
 
 permissions:
@@ -59,13 +73,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install LLVM 22
+      - name: Install LLVM 23
         run: |
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22
-          sudo apt-get install -y llvm-22-dev libpolly-22-dev gdb binutils lld-22
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23-dev libpolly-23-dev gdb binutils lld-23
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -89,14 +103,14 @@ jobs:
         run: |
           ./target/release/rnx --version
           command -v ld >/dev/null || { echo "no ld on PATH"; exit 1; }
-          command -v ld.lld >/dev/null || ln -sf /usr/lib/llvm-22/bin/ld.lld /usr/local/bin/ld.lld
+          command -v ld.lld >/dev/null || ln -sf /usr/lib/llvm-23/bin/ld.lld /usr/local/bin/ld.lld
           src="$RUNNER_TEMP/canary.rnx"
           printf 'fn Main(): Int { return 42; }\n' > "$src"
           if ! out="$(./target/release/rnx --no-color build --emit-obj --target ${{ matrix.triple }} "$src" 2>&1)"; then
             printf '%s\n' "$out"
             exit 1
           fi
-          command -v ld.lld >/dev/null || ln -sf /usr/lib/llvm-22/bin/ld.lld /usr/local/bin/ld.lld
+          command -v ld.lld >/dev/null || ln -sf /usr/lib/llvm-23/bin/ld.lld /usr/local/bin/ld.lld
           src="$RUNNER_TEMP/canary.rnx"
           printf 'fn Main(): Int { return 42; }\n' > "$src"
           out="$(./target/release/rnx --no-color build --emit-obj --target ${{ matrix.triple }} "$src")"
@@ -161,6 +175,122 @@ jobs:
           name: farm-leg-${{ matrix.triple }}
           path: farm-stage/
 
+  bridge-build:
+    name: bridge ${{ matrix.triple }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triple: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            os: linux
+          - triple: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            os: linux
+          - triple: x86_64-apple-darwin
+            runner: macos-15-intel
+            os: macos
+          - triple: aarch64-apple-darwin
+            runner: macos-15
+            os: macos
+          - triple: x86_64-pc-windows-gnu
+            runner: windows-2022
+            os: windows
+    env:
+      RNX_VENDOR_DIR: ${{ github.workspace }}/compiler/stdlib/src
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install LLVM 23 on Linux
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23-dev libpolly-23-dev
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 23 on macOS
+        if: ${{ matrix.os == 'macos' }}
+        run: |
+          brew install llvm@23
+          echo "LLVM_SYS_231_PREFIX=$(brew --prefix llvm@23)" >> "$GITHUB_ENV"
+          echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
+
+      - name: Install MSYS2 and LLVM 23 on Windows
+        if: ${{ matrix.os == 'windows' }}
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: >-
+            git
+            python
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-llvm
+            mingw-w64-ucrt-x86_64-libffi
+            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-libxml2
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+
+      - name: Build rnx
+        if: ${{ matrix.os != 'windows' }}
+        run: cargo build --release -p cli
+
+      - name: Build rnx on Windows
+        if: ${{ matrix.os == 'windows' }}
+        shell: msys2 {0}
+        run: cargo build --release -p cli
+
+      - name: Stage the bridge
+        if: ${{ matrix.os != 'windows' }}
+        run: bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}"
+
+      - name: Stage the bridge on Windows
+        if: ${{ matrix.os == 'windows' }}
+        shell: msys2 {0}
+        run: bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}"
+
+      - name: Upload bridge leg
+        uses: actions/upload-artifact@v6
+        with:
+          name: bridge-leg-${{ matrix.triple }}
+          path: farm-stage/
+
+  bridge-assemble:
+    name: assemble rust bridge index
+    needs: bridge-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v7
+        with:
+          path: farm-stage
+          pattern: bridge-leg-*
+          merge-multiple: true
+
+      - name: Assemble bridge index
+        run: bash .github/scripts/farm-assemble.sh farm-stage bridge-index
+
+      - name: Verify the full bridge matrix
+        run: bash .github/scripts/farm-verify.sh bridge-index farm-stage --bridge
+
+      - name: Verify the index with rnx
+        run: cargo build --release -p cli && ./target/release/rnx --no-color bridge verify bridge-index
+
+      - name: Upload bridge index
+        uses: actions/upload-artifact@v6
+        with:
+          name: bridge-index
+          path: bridge-index/
+
   assemble:
     name: assemble index
     needs: build
@@ -171,13 +301,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install LLVM 22
+      - name: Install LLVM 23
         run: |
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 22
-          sudo apt-get install -y llvm-22-dev libpolly-22-dev gdb binutils lld-22
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23-dev libpolly-23-dev gdb binutils lld-23
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

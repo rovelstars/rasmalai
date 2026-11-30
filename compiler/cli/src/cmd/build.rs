@@ -85,6 +85,9 @@ fn build_key(
     owned.push(entry.as_bytes().to_vec());
     owned.push(format!("jobs={jobs} memory-cap={memory_cap}").into_bytes());
     owned.push(format!("prefer={prefer:?}").into_bytes());
+    owned.push(
+        format!("resolved={}", frontend::config::resolve::current().fingerprint()).into_bytes(),
+    );
     let mut bundled: Vec<&std::path::PathBuf> = bundled.iter().collect();
     bundled.sort();
     for path in bundled {
@@ -217,7 +220,13 @@ fn env_flag_enabled(name: &str) -> bool {
     }
 }
 
-pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release: bool, lib: bool, lib_prefix: Option<String>, emit_obj: bool, target_triple: Option<String>, locked: bool, opt_level: String, time_passes: bool, trace: Option<std::path::PathBuf>, debug: bool, jobs: Option<usize>, memory_cap: Option<u64>, package: Option<String>, context: Option<std::path::PathBuf>, deny_perf_lints: Vec<String>, show_perf_notes: bool, fix: bool, fix_force: bool, fix_keep_backup: bool, expand_macros: bool, bench_harness: Option<String>, verbose: bool, quiet: bool, prefer: frontend::native::NativePrefer) {
+pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release: bool, lib: bool, lib_prefix: Option<String>, emit_obj: bool, target_triple: Option<String>, locked: bool, _opt_level: String, time_passes: bool, trace: Option<std::path::PathBuf>, debug: bool, jobs: Option<usize>, memory_cap: Option<u64>, package: Option<String>, context: Option<std::path::PathBuf>, deny_perf_lints: Vec<String>, show_perf_notes: bool, fix: bool, fix_force: bool, fix_keep_backup: bool, expand_macros: bool, bench_harness: Option<String>, verbose: bool, quiet: bool, _prefer: frontend::native::NativePrefer) {
+            let resolved = frontend::config::resolve::current();
+            let jobs = resolved.jobs().or(jobs);
+            let memory_cap = resolved.memory_cap().or(memory_cap);
+            let opt_level = resolved.opt_level().to_string();
+            let debug = resolved.debug() || debug;
+            let prefer = resolved.native_prefer();
             let path = path.map(|p| p.to_string_lossy().into_owned());
             let opt_level = parse_opt_level(&opt_level);
             let deny_raw: Vec<String> = if deny_perf_lints.is_empty() {
@@ -269,6 +278,12 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             validate_project_name(&root);
             if verbose {
                 eprintln!("rnx: building {input} ({})", if release { "release" } else { "debug" });
+                eprintln!(
+                    "rnx: profile={} lto={:?} opt={}",
+                    resolved.profile(),
+                    resolved.lto(),
+                    resolved.opt_level()
+                );
             }
             let security_issues =
                 frontend::security::verify_entry(std::path::Path::new(&input));
@@ -302,25 +317,28 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             let object_coff = selected_target.object == sysroot::target::ObjectFormat::Coff;
             let object_macho = selected_target.object == sysroot::target::ObjectFormat::MachO;
             let object_wasm = selected_target.object == sysroot::target::ObjectFormat::Wasm;
+            let imported_packages = cli::imported_rust_configs(
+                &[std::path::PathBuf::from(&input)],
+                cli::resolve_jobs(jobs),
+            );
             let lto_enabled = {
                 use frontend::rustdep::graph::requests_from_config;
                 use frontend::rustdep::toolchain::{detect_toolchain, llvm_compatible};
-                let configs: Vec<frontend::project::ProjectConfig> =
+                let mut configs: Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> =
                     match frontend::project::load_manifest(&scope_root).ok().flatten() {
                         Some(m) => match &m.workspace {
                             Some(ws) => frontend::project::resolve_workspace_members(&scope_root, ws)
                                 .ok()
-                                .map(|members| members.values().map(|(_, cfg)| cfg.clone()).collect())
+                                .map(|members| members.values().map(|(dir, cfg)| (dir.clone(), cfg.clone())).collect())
                                 .unwrap_or_default(),
-                            None => m.project.clone().into_iter().collect(),
+                            None => m.project.clone().into_iter().map(|cfg| (scope_root.clone(), cfg)).collect(),
                         },
                         None => Vec::new(),
                     };
-                let has_rust = configs.iter().any(|cfg| !requests_from_config(cfg).is_empty());
-                let opted_out = std::env::var("RNX_RUST_LTO")
-                    .is_ok_and(|value| value == "0" || value.eq_ignore_ascii_case("off"));
+                configs.extend(imported_packages.iter().map(|(dir, cfg)| (dir.clone(), cfg.clone())));
+                let has_rust = configs.iter().any(|(root, cfg)| !requests_from_config(cfg, root).is_empty());
                 release
-                    && !opted_out
+                    && resolved.lto() != frontend::rustdep::bridge::LtoMode::Off
                     && !lib
                     && !object_wasm
                     && !object_coff
@@ -622,7 +640,22 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     std::process::exit(1);
                 }
             }
-            let link_plan = match frontend::native::resolve_native_links(&scope_root, prefer, &built.native_libs) {
+            let mut declared_system_libs: Vec<String> = frontend::project::load_manifest(&scope_root)
+                .ok().flatten().and_then(|manifest| manifest.project)
+                .map(|config| config.dependencies.values().filter_map(|dependency| match dependency {
+                    frontend::project::DependencySpec::Native { lib, system: true, .. } => Some(lib.clone()),
+                    _ => None,
+                }).collect())
+                .unwrap_or_default();
+            for (_, config) in &imported_packages {
+                declared_system_libs.extend(config.dependencies.values().filter_map(|dependency| match dependency {
+                    frontend::project::DependencySpec::Native { lib, system: true, .. } => Some(lib.clone()),
+                    _ => None,
+                }));
+            }
+            declared_system_libs.sort();
+            declared_system_libs.dedup();
+            let link_plan = match frontend::native::resolve_native_links_with(&scope_root, prefer, &built.native_libs, &imported_packages) {
                 Ok(plan) => plan,
                 Err(e) => {
                     eprintln!("{e}");
@@ -663,31 +696,64 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             let link_start = std::time::Instant::now();
             let rust_bridge = {
                 use frontend::rustdep::artifact::build_bridge;
-                use frontend::rustdep::bridge::{BridgeInputs, BridgeProfile, bridge_cache_key};
+                use frontend::rustdep::bridge::{BridgeInputs, BridgeProfile, LtoMode, bridge_cache_key};
                 use frontend::rustdep::graph::{requests_from_config, requests_from_configs, verify_rust_graph};
                 use frontend::rustdep::toolchain::{detect_toolchain, llvm_compatible, llvm_fallback_warning};
 
                 let manifest = frontend::project::load_manifest(&scope_root).ok().flatten();
-                let configs: Vec<frontend::project::ProjectConfig> = match &manifest {
+                let mut configs: Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> = match &manifest {
                     Some(m) => match &m.workspace {
                         Some(ws) => frontend::project::resolve_workspace_members(&scope_root, ws)
                             .ok()
-                            .map(|members| members.values().map(|(_, cfg)| cfg.clone()).collect())
+                            .map(|members| members.values().map(|(dir, cfg)| (dir.clone(), cfg.clone())).collect())
                             .unwrap_or_default(),
-                        None => m.project.clone().into_iter().collect(),
+                        None => m.project.clone().into_iter().map(|cfg| (scope_root.clone(), cfg)).collect(),
                     },
                     None => Vec::new(),
                 };
-                let configs: Vec<&frontend::project::ProjectConfig> = configs.iter().collect();
-                let has_rust = configs.iter().any(|cfg| !requests_from_config(cfg).is_empty());
+                configs.extend(imported_packages.iter().map(|(dir, cfg)| (dir.clone(), cfg.clone())));
+                let has_rust = configs.iter().any(|(root, cfg)| !requests_from_config(cfg, root).is_empty());
                 if !has_rust {
                     None
                 } else {
                     let bridge_result = (|| -> Result<frontend::rustdep::artifact::BridgeArtifact, diagnostics::Diagnostic> {
                         let lock = frontend::deplock::ProjectDepLock::load(&scope_root).ok().flatten();
                         let graph = lock.as_ref().and_then(|l| l.rust.as_ref());
-                        for cfg in &configs {
-                            verify_rust_graph(cfg, graph)?;
+                        for (root, cfg) in &configs {
+                            verify_rust_graph(cfg, root, graph)?;
+                        }
+                        let entries: Vec<(&std::path::Path, &frontend::project::ProjectConfig)> =
+                            configs.iter().map(|(root, cfg)| (root.as_path(), cfg)).collect();
+                        let requests = requests_from_configs(&entries);
+                        let host = frontend::rustdep::bridge_targets::canonical_target(
+                            &frontend::native::host_triple(),
+                        )
+                        .to_string();
+                        let repo = manifest
+                            .as_ref()
+                            .and_then(|m| m.project.as_ref())
+                            .and_then(|p| p.rust_bridge_artifacts.clone());
+                        if let (Some(repo), Some(pin), Some(graph)) =
+                            (repo, graph.and_then(|g| g.artifact_digest.clone()), graph)
+                        {
+                            use frontend::rustdep::oci_bridge;
+                            let expected = oci_bridge::expected_from_graph(graph, &requests, &host);
+                            let key = oci_bridge::published_cache_key(graph, &requests, &host);
+                            match oci_bridge::ensure_cached_bridge(
+                                &scope_root, &key, &repo, &pin, &expected,
+                            ) {
+                                Ok(Some(artifact)) => return Ok(artifact),
+                                Ok(None) => {}
+                                Err(e) => eprintln!("notice: {e}"),
+                            }
+                            match oci_bridge::acquire_bridge(
+                                &scope_root, &key, &repo, &pin, &expected,
+                            ) {
+                                Ok(artifact) => return Ok(artifact),
+                                Err(e) => eprintln!(
+                                    "notice: published Rust bridge unavailable: {e}\nnotice: falling back to a local Cargo build"
+                                ),
+                            }
                         }
                         let toolchain = detect_toolchain()
                             .map_err(|e| diagnostics::Diagnostic::new(diagnostics::Code::E108, e))?;
@@ -698,15 +764,24 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                                 llvm_fallback_warning(&toolchain.llvm, llvm::LLVM_VERSION_TRIPLET)
                             );
                         }
-                        let profile = if release { BridgeProfile::Release } else { BridgeProfile::Dev };
+                        let profile = match resolved.profile() {
+                            "dev" | "debug" => BridgeProfile::Dev,
+                            _ => BridgeProfile::Release,
+                        };
                         let inputs = BridgeInputs {
-                            requests: requests_from_configs(&configs),
+                            requests,
                             rustc_version: toolchain.rustc.clone(),
                             llvm_version: toolchain.llvm.clone(),
                             host: toolchain.host.clone(),
                             profile,
-                            allocator_forwarding: true,
-                            lto: lto_enabled,
+                            lto: if lto_enabled { resolved.lto() } else { LtoMode::Off },
+                            // JIT compiles every wrapper body in the module
+                            // graph, including functions the program never
+                            // calls, and binds their foreign symbols up front.
+                            // AOT bridges can stay usage-filtered; dev bridges
+                            // must export the full wrapper surface.
+                            used_symbols: if release { built.native_symbols.clone() } else { Vec::new() },
+                            native_trace: false,
                         };
                         let key = bridge_cache_key(&inputs);
                         let artifact = build_bridge(&scope_root, &key, &inputs, &toolchain)?;
@@ -790,7 +865,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     .join("link")
                     .join(profile_name(release)),
                 toolchain: format!(
-                    "rnx={} llvm={} rt={} release={} opt={} target={} debug={} sysroot={} pack={} abi={}",
+                    "rnx={} llvm={} rt={} release={} opt={} target={} debug={} sysroot={} pack={} abi={} lto={:?} bridge={}",
                     env!("CARGO_PKG_VERSION"),
                     llvm::LLVM_VERSION,
                     cli::runtime_archive_hash(),
@@ -804,6 +879,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         .and_then(|pack| pack.digest.as_deref())
                         .unwrap_or("none"),
                     resolved_runtime.abi,
+                    resolved.lto(),
+                    rust_bridge.as_ref().map(|artifact| artifact.key.as_str()).unwrap_or("none"),
                 ),
                 allow_write: std::path::Path::new(&out_path).is_file(),
             };
@@ -895,7 +972,11 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     inputs.extend(rust_bridge.as_ref().map(|artifact| {
                         linker::LinkInput::ArchivePath(artifact.static_path.clone())
                     }));
-                    linker::lto::link_lto(&inputs, std::path::Path::new(&out_path), &target)
+                    inputs.extend(foreign_libs.iter().filter(|input| matches!(input, linker::LinkInput::Lib(_))).cloned());
+                    inputs.extend(declared_system_libs.iter().filter(|lib| !system_lib_names.contains(lib)).map(|lib| linker::LinkInput::Lib(lib.clone())));
+                    inputs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_libs.iter().map(|lib| linker::LinkInput::Lib(lib.clone()))));
+                    let extra_lib_dirs: Vec<std::path::PathBuf> = rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_lib_paths.clone()).collect();
+                    linker::lto::link_lto(&inputs, std::path::Path::new(&out_path), &target, &extra_lib_dirs)
                 } else if release {
                     let mut inputs = user_objects;
                     inputs.push(resolved_runtime.archive_input());
@@ -917,10 +998,12 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     )
                     .map(|_| ())
                 } else {
-                    match linker::find_shared_runtime_dir().filter(|_| !pack_selected) {
+                    match linker::find_shared_runtime_dir().filter(|_| !pack_selected && rust_bridge.is_none()) {
                         Some(lib_dir) => {
                             let mut dyn_libs = vec!["runtime_native".to_string()];
                             dyn_libs.extend(system_lib_names.iter().cloned());
+                            dyn_libs.extend(declared_system_libs.iter().filter(|lib| !system_lib_names.contains(lib)).cloned());
+                            dyn_libs.push("gcc_s".to_string());
                             let mut lib_dirs = vec![lib_dir.clone()];
                             lib_dirs.extend(system_lib_dirs.iter().cloned());
                             let mut runpath = vec![lib_dir.display().to_string()];
@@ -947,22 +1030,28 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             let mut inputs = user_objects;
                             inputs.push(resolved_runtime.archive_input());
                             inputs.extend(foreign_libs);
-                            let cache = link_cache();
-                            linker::native::native_link_static_cached_in(
-                                &inputs,
-                                std::path::Path::new(&out_path),
-                                &linker::native::StaticOpts {
-                                    entry: "_start".to_string(),
-                                    icf: false,
-                                    target: target.0.clone(),
-                                    strip: false,
-                                    lib_dirs: system_lib_dirs.clone(),
-                                    runpath: Some(system_lib_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(":")),
-                                },
-                                &cache,
-                                &link_sysroot,
-                            )
-                            .map(|_| ())
+                            inputs.extend(declared_system_libs.iter().filter(|lib| !system_lib_names.contains(lib)).map(|lib| linker::LinkInput::Lib(lib.clone())));
+                            inputs.push(linker::LinkInput::Lib("gcc_s".to_string()));
+                            if rust_bridge.is_some() {
+                                linker::link_executable(&inputs, std::path::Path::new(&out_path), &target, false)
+                            } else {
+                                let cache = link_cache();
+                                linker::native::native_link_static_cached_in(
+                                    &inputs,
+                                    std::path::Path::new(&out_path),
+                                    &linker::native::StaticOpts {
+                                        entry: "_start".to_string(),
+                                        icf: false,
+                                        target: target.0.clone(),
+                                        strip: false,
+                                        lib_dirs: system_lib_dirs.clone(),
+                                        runpath: Some(system_lib_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(":")),
+                                    },
+                                    &cache,
+                                    &link_sysroot,
+                                )
+                                .map(|_| ())
+                            }
                         }
                     }
                 }

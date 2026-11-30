@@ -74,7 +74,7 @@ rnx run --backend cranelift
 ```
 
 `rnx build` links a native Linux executable. Native UI apps still need the
-wrapper libraries described in [Native wrappers](native-wrappers), and the
+system libraries described in [Runtime boundary](native-wrappers), and the
 interpreter cannot pass `Float` to a foreign call, so use a compiled backend for
 a running app.
 

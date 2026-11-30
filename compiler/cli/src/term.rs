@@ -254,14 +254,15 @@ impl Live {
     }
 
     pub fn with_writer(quiet: bool, out: Box<dyn Write + Send>) -> Live {
+        let interval = Duration::from_millis(80);
         Live {
             out,
             enabled: !quiet && live_supported(),
             width: width(),
             lines: Vec::new(),
             drawn: 0,
-            last: Instant::now(),
-            interval: Duration::from_millis(80),
+            last: Instant::now() - interval,
+            interval,
         }
     }
 

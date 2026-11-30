@@ -303,6 +303,12 @@ pub fn toolchain_parts(
         rnx_version.as_bytes().to_vec(),
         llvm_version.as_bytes().to_vec(),
         format!("rt-{runtime_hash}").into_bytes(),
+        format!(
+            "profile={} resolved={}",
+            crate::config::resolve::current().profile(),
+            crate::config::resolve::current().fingerprint()
+        )
+        .into_bytes(),
         stdlib_sources_digest(),
     ]
 }
@@ -444,6 +450,101 @@ pub fn prune_lru(dir: &Path, keep_bytes: u64) -> std::io::Result<u64> {
     Ok(freed)
 }
 
+fn collect_tree_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            collect_tree_files(&path, out);
+        } else if meta.file_type().is_file() {
+            out.push(path);
+        }
+    }
+}
+
+pub fn dir_usage_bytes(dir: &Path) -> u64 {
+    let mut files = Vec::new();
+    collect_tree_files(dir, &mut files);
+    files
+        .iter()
+        .map(|path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
+        .sum()
+}
+
+pub fn tree_timestamp(path: &Path) -> std::time::SystemTime {
+    let mut newest = std::time::SystemTime::UNIX_EPOCH;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let meta = match std::fs::symlink_metadata(&current) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_file()
+            && let Ok(time) = meta.accessed().or_else(|_| meta.modified())
+            && time > newest
+        {
+            newest = time;
+        }
+        if meta.file_type().is_dir()
+            && let Ok(entries) = std::fs::read_dir(&current)
+        {
+            stack.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
+    newest
+}
+
+pub struct LruGroup {
+    pub name: String,
+    pub paths: Vec<(PathBuf, u64)>,
+    pub last_used: std::time::SystemTime,
+}
+
+pub fn prune_lru_groups(groups: Vec<LruGroup>, total_bytes: u64, keep_bytes: u64) -> u64 {
+    let mut ordered: Vec<LruGroup> = groups;
+    ordered.sort_by(|a, b| a.last_used.cmp(&b.last_used).then_with(|| a.name.cmp(&b.name)));
+    let mut remaining = total_bytes;
+    let mut freed = 0;
+    for group in ordered {
+        if remaining <= keep_bytes {
+            break;
+        }
+        let mut group_freed = 0;
+        for (path, bytes) in group.paths {
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let removed = if meta.file_type().is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if removed.is_ok() {
+                group_freed += bytes;
+            }
+        }
+        if group_freed > 0 {
+            remaining = remaining.saturating_sub(group_freed);
+            freed += group_freed;
+        }
+    }
+    freed
+}
+
 pub fn clean_dir(dir: &Path) -> std::io::Result<u64> {
     let mut freed = 0;
     let entries = match std::fs::read_dir(dir) {
@@ -479,26 +580,26 @@ mod tests {
     #[test]
     fn toolchain_parts_track_profile_and_toolchain() {
         let (_guard, _dir) = crate::fetch::testkit::isolate_cache("toolparts");
-        let base = toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm22");
+        let base = toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm23");
         assert_eq!(
             base,
-            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm22")
+            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm23")
         );
         assert_ne!(
             base,
-            toolchain_parts(true, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm22")
+            toolchain_parts(true, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm23")
         );
         assert_ne!(
             base,
-            toolchain_parts(false, 0, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm22")
+            toolchain_parts(false, 0, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm23")
         );
         assert_ne!(
             base,
-            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", true, "0.1.0", "rt", "llvm22")
+            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", true, "0.1.0", "rt", "llvm23")
         );
         assert_ne!(
             base,
-            toolchain_parts(false, 1, None, "aarch64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm22")
+            toolchain_parts(false, 1, None, "aarch64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm23")
         );
         assert_ne!(
             base,
@@ -510,20 +611,20 @@ mod tests {
                 false,
                 "0.1.0",
                 "rt",
-                "llvm22"
+                "llvm23"
             )
         );
         assert_ne!(
             base,
-            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.1", "rt", "llvm22")
+            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.1", "rt", "llvm23")
         );
         assert_ne!(
             base,
-            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "other", "llvm22")
+            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "other", "llvm23")
         );
         assert_ne!(
             base,
-            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm23")
+            toolchain_parts(false, 1, None, "x86_64-unknown-linux-gnu", false, "0.1.0", "rt", "llvm22")
         );
         assert_eq!(base.last().cloned().unwrap_or_default(), stdlib_sources_digest());
     }
@@ -885,5 +986,77 @@ mod tests {
         let rest = cache_usage_bytes(&dir);
         assert!(rest <= 5, "usage after prune is {rest}");
         assert_eq!(freed + rest, 10);
+    }
+
+    fn timed_file(path: &Path, bytes: &[u8], secs: u64) {
+        std::fs::write(path, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        file.set_times(std::fs::FileTimes::new().set_accessed(time).set_modified(time)).unwrap();
+    }
+
+    #[test]
+    fn dir_usage_bytes_and_tree_timestamp_walk_nested_files() {
+        let dir = crate::scratch::dir("tree-usage");
+        let nested = dir.join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        timed_file(&nested.join("file"), b"1234", 50);
+        timed_file(&dir.join("other"), b"xy", 20);
+        assert_eq!(dir_usage_bytes(&dir), 6);
+        assert_eq!(tree_timestamp(&dir), std::time::UNIX_EPOCH + std::time::Duration::from_secs(50));
+    }
+
+    #[test]
+    fn prune_lru_groups_removes_oldest_groups_first() {
+        let dir = crate::scratch::dir("group-lru");
+        let old = dir.join("old");
+        let new = dir.join("new");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        timed_file(&old.join("payload"), b"1234567", 10);
+        timed_file(&new.join("payload"), b"abc", 20);
+        let old_size = dir_usage_bytes(&old);
+        let new_size = dir_usage_bytes(&new);
+        let groups = vec![
+            LruGroup {
+                name: "new".to_string(),
+                paths: vec![(new.clone(), new_size)],
+                last_used: tree_timestamp(&new),
+            },
+            LruGroup {
+                name: "old".to_string(),
+                paths: vec![(old.clone(), old_size)],
+                last_used: tree_timestamp(&old),
+            },
+        ];
+        let freed = prune_lru_groups(groups, old_size + new_size, new_size);
+        assert_eq!(freed, old_size);
+        assert!(!old.exists());
+        assert!(new.join("payload").is_file());
+    }
+
+    #[test]
+    fn prune_lru_groups_keeps_groups_excluded_by_the_caller() {
+        let dir = crate::scratch::dir("group-lru-keep");
+        let pinned = dir.join("pinned");
+        std::fs::create_dir_all(&pinned).unwrap();
+        timed_file(&pinned.join("payload"), b"12345", 1);
+        let bytes = dir_usage_bytes(&pinned);
+        assert_eq!(prune_lru_groups(Vec::new(), bytes, 0), 0);
+        assert!(pinned.join("payload").is_file());
+        let groups = vec![LruGroup {
+            name: "pinned".to_string(),
+            paths: vec![(pinned.clone(), bytes)],
+            last_used: tree_timestamp(&pinned),
+        }];
+        assert_eq!(prune_lru_groups(groups, bytes, bytes), 0);
+        assert!(pinned.join("payload").is_file());
+        let groups = vec![LruGroup {
+            name: "pinned".to_string(),
+            paths: vec![(pinned.clone(), bytes)],
+            last_used: tree_timestamp(&pinned),
+        }];
+        assert_eq!(prune_lru_groups(groups, bytes, 0), bytes);
+        assert!(!pinned.exists());
     }
 }

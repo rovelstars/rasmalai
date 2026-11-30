@@ -139,6 +139,28 @@ println!(await load());
 println!(await loadVar());
 "#;
 
+const RETURN_IN_TRY_FINALLY: &str = r#"async fn work(): Int {
+    return 5;
+}
+
+async fn handled(): Int {
+    let acc = 0;
+    try {
+        acc = await work();
+        return acc;
+    } finally {
+        println!("fin");
+    }
+}
+
+println!(await handled());
+"#;
+
+#[test]
+fn return_in_try_with_finally_settles_after_finally() {
+    expect_backends("retfinally", RETURN_IN_TRY_FINALLY, "fin\n5\n");
+}
+
 #[test]
 fn await_promise_result_inline_unwrap_or() {
     // Inline `(await p).unwrapOr(..)` without a rebind keeps an Any

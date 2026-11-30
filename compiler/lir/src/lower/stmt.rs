@@ -306,7 +306,36 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        let expected = ty.as_ref().and_then(|t| {
+            let names = self.nominal_targs(&t.args)?;
+            let LirType::Obj(class) = self.resolve_here(t) else {
+                return None;
+            };
+            Some((class, names))
+        });
+        let previous = self.expected_specialization.take();
+        self.expected_specialization = expected;
         let (v, simple) = self.lower_expr(&value.node, value.span)?;
+        self.expected_specialization = previous;
+        let (v, simple) = match ty.as_ref().and_then(unsigned_width) {
+            Some(width) => match &value.node {
+                A::Expr::Int(n) => {
+                    let max = if width == 64 { u64::MAX as i128 } else { (1i128 << width) - 1 };
+                    if *n < 0 || *n > max {
+                        return self.fail(self.err(
+                            Code::E306,
+                            format!("integer literal out of range for unsigned {width}-bit type"),
+                            value.span,
+                        ));
+                    }
+                    let dst = self.local(LirType::U64);
+                    self.emit(Instr::Const { span: value.span, dst, lit: Lit::UInt(*n as u64) });
+                    (dst, Simple::UInt)
+                }
+                _ => (v, simple),
+            },
+            None => (v, simple),
+        };
         let t = ty.as_ref().map(|t| self.resolve_here(t)).unwrap_or_else(|| {
             // infer from value local type when known
             match self.func.locals[v as usize].clone() {
@@ -317,6 +346,11 @@ impl<'a> Builder<'a> {
                 other => other,
             }
         });
+        let t = ty
+            .as_ref()
+            .and_then(|at| self.specialized_class_for_type(at))
+            .map(LirType::Obj)
+            .unwrap_or(t);
         let s = simple_of(&t);
         if let Some(elems) = self.tuples.get(&v) {
             let vt = LirType::Tuple(
@@ -675,6 +709,11 @@ impl<'a> Builder<'a> {
                     };
                     let v = self.unbox_operand(v, span);
                     let dt = self.func.locals.get(dst as usize).cloned().unwrap_or(LirType::Any);
+                    let v = if dt == LirType::U64 {
+                        self.coerce_literal_uint(v, value, span)?
+                    } else {
+                        v
+                    };
                     let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
                     if *op == A::AssignOp::PlusEq && (dt == LirType::Str || vt == LirType::Str) {
                         let sum = self.str_concat(dst, v, span);
@@ -2279,12 +2318,19 @@ impl<'a> Builder<'a> {
     ) -> Result<SwitchPat, Diagnostic> {
         match p {
             A::Pattern::Literal(e) => match &e.node {
-                A::Expr::Int(v) => Ok(SwitchPat::Int(*v)),
+                A::Expr::Int(v) => i64::try_from(*v)
+                    .map(SwitchPat::Int)
+                    .map_err(|_| self.err(Code::E306, "case pattern exceeds signed 64-bit range", e.span)),
                 _ => Err(self.err(Code::E108, "non-int `case` patterns pending", e.span)),
             },
             A::Pattern::Range { lo, hi, inclusive } => {
                 let (a, b) = match (&lo.node, &hi.node) {
-                    (A::Expr::Int(a), A::Expr::Int(b)) => (*a, *b),
+                    (A::Expr::Int(a), A::Expr::Int(b)) => match (i64::try_from(*a), i64::try_from(*b)) {
+                        (Ok(a), Ok(b)) => (a, b),
+                        _ => {
+                            return Err(self.err(Code::E306, "range case bounds exceed signed 64-bit range", lo.span));
+                        }
+                    },
                     _ => {
                         return Err(self.err(
                             Code::E108,

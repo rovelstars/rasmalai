@@ -106,5 +106,5 @@ assert exact colors.
 
 ## Keep going
 
-Read [Native wrappers](native-wrappers) to build the libraries the app runtime
-calls.
+Read [Runtime boundary](native-wrappers) for the Rust dependencies and system
+libraries the app runtime needs.

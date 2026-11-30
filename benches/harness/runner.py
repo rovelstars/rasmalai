@@ -2,10 +2,17 @@
 """Unified multi-language benchmark suite runner.
 
 Runs every benchmark in benches/compute/* and benches/memory/*/ across all
-available toolchains (rnx, c, rust, go, node, java, dart), measuring runtime
-and peak RSS per (language, mode) configuration (median of 5 runs after 1
-warm-up) plus that configuration's build time (median of 3 builds after 1
-warm-up), validating cross-language checksums, and emitting
+available toolchains (rnx, c, rust, go, node, java, dart). Each configuration
+gets one untimed warm-up and `--runs` timed executions. Configurations are
+interleaved by run index, so machine load drifts across all of them instead of
+landing on one language. Each row records wall, user CPU, system CPU and peak
+RSS as medians, plus min/max and the sample count. Builds are cold: one untimed
+warm-up primes the OS page cache, then every timed build deletes its output
+artifact and uses a fresh compiler cache for rnx and Go.
+
+Results are validated on every timed execution against independently computed
+expected values and against the first configuration that produced each key.
+Floats use a 1e-12 relative and absolute tolerance. Output goes to
 benches/data/benchmarks.json for the website Pareto chart.
 
 Toolchains with a real dev/release switch are measured in both: rnx, c,
@@ -19,14 +26,15 @@ Usage:
                                       [--rnx PATH] [--cc clang] [--no-rebuild]
 
 Each benchmark program prints `RESULT <key> <value>` lines. `checksum` must
-agree across languages (exact for integers, 1e-6 relative tolerance for
-floats); `doclen` (json_stress) must agree exactly.
+agree across languages (exact for integers, 1e-12 relative tolerance for
+floats); `doclen` is exact; `out` is compared byte for byte.
 
-Timing uses os.wait4() rusage (ru_maxrss, exact, race-free); see
-harness/measure.sh for the equivalent standalone wrapper.
+Timing uses os.wait4() rusage via harness/measure.sh; see that wrapper for
+the equivalent standalone path.
 """
 import argparse
 import datetime
+import glob
 import json
 import math
 import os
@@ -56,7 +64,32 @@ def default_rnx():
 
 DEFAULT_RNX = default_rnx()
 
-FLOAT_TOL = 1e-6
+FLOAT_TOL = 1e-12
+FLOAT_KEYS = {"checksum"}
+
+# Values computed independently from the workload definitions, not copied
+# from any benchmark program's output. JsonStress uses a sorted-key fixture
+# so every serializer emits the same bytes; `out` is generated here rather
+# than embedded as a megabyte-long literal.
+JSON_OBJ = '{"id":7,"name":"name-7","ok":true,"score":1.5,"tags":["a","b","c"]}'
+
+EXPECTED = {
+    "fib": {"checksum": "9227465"},
+    "mandelbrot": {"checksum": "27482318"},
+    "nbody": {"checksum": "-0.16907985946428"},
+    "spectral": {"checksum": "1.274223985629771"},
+    "matmul": {"checksum": "15854469120"},
+    "binary_trees": {"checksum": "642"},
+    "json_stress": {
+        "doclen": "1360001",
+        "checksum": "491500700",
+        "out": "[" + ",".join([JSON_OBJ] * 20000) + "]",
+    },
+}
+
+REQUIRED_KEYS = {
+    "json_stress": {"checksum", "doclen", "out"},
+}
 
 BENCHES = [
     {"id": "fib", "dir": "compute/fib", "name": "fib(35)",
@@ -65,7 +98,6 @@ BENCHES = [
     {"id": "mandelbrot", "dir": "compute/mandelbrot", "name": "mandelbrot 400x400",
      "category": "compute", "float": False,
      "cflags": ["-ffp-contract=off"],
-     "rnx_variant": "FastFloat with LIR-synthesized single-rounding FMA; strict prologue",
      "description": "Double float loops, branches, 1000 escape iterations"},
     {"id": "nbody", "dir": "compute/nbody", "name": "nbody 100k steps",
      "category": "compute", "float": True,
@@ -119,7 +151,7 @@ BUILD = {
     ("go", "rel"): "go build (only mode: Go always compiles optimized, no dev build exists)",
     ("node", "rel"): "node --check (interpreted, V8 JIT: no compile step exists)",
     ("java", "rel"): "javac (only mode: javac has no -O; HotSpot tiers its own JIT)",
-    ("dart", "dev"): "dart compile kernel (JIT snapshot, no AOT; run with `dart run`)",
+    ("dart", "dev"): "dart compile kernel (portable Kernel AST; VM JIT paid in the run)",
     ("dart", "rel"): "dart compile exe (AOT native)",
 }
 
@@ -127,7 +159,7 @@ BUILD = {
 # linked artifact.
 RUN = {
     ("node", "rel"): "node <file>",
-    ("dart", "dev"): "dart run <snapshot>",
+    ("dart", "dev"): "dart run <kernel module>",
     ("java", "rel"): "java -cp <classes> <Class>",
 }
 
@@ -154,13 +186,11 @@ SRC = {
 
 
 def run_timed(argv, cwd):
-    """Run argv, return (rc, stdout, wall_ms, peak_kb) via the native helper.
+    """Run argv through measure.sh.
 
-    Delegates to harness/measure.sh, which execs the compiled
-    harness/measure helper: a ~15 KB parent that fork/execvps the target
-    and reports the child's own wait4 rusage as JSON. The parent never
-    maps a heap or interpreter runtime, so no copy-on-write pages leak
-    into the child's ru_maxrss. Single code path for all languages.
+    Returns (rc, stdout, wall_ms, user_ms, sys_ms, peak_kb). The C helper
+    fork/execs the target from a tiny parent and reports the child's own
+    wait4 rusage as JSON, so no copy-on-write pages leak into max_rss.
     """
     fd, tmppath = tempfile.mkstemp(prefix="bench-out-")
     os.close(fd)
@@ -170,11 +200,13 @@ def run_timed(argv, cwd):
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             cwd=cwd, text=True,
         )
-        rc, wall_ms, peak = 127, 0.0, 0
+        rc, wall_ms, user_ms, sys_ms, peak = 127, 0.0, 0.0, 0.0, 0
         try:
             m = json.loads(proc.stdout.strip().splitlines()[-1])
             rc = int(m["exit_code"])
             wall_ms = float(m["elapsed_ns"]) / 1e6
+            user_ms = float(m["user_time_ns"]) / 1e6
+            sys_ms = float(m["sys_time_ns"]) / 1e6
             peak = int(m["max_rss_bytes"]) // 1024
         except (ValueError, KeyError, IndexError, TypeError):
             for token in proc.stdout.split():
@@ -191,14 +223,14 @@ def run_timed(argv, cwd):
             os.remove(tmppath)
         except OSError:
             pass
-    return rc, out, wall_ms, peak
+    return rc, out, wall_ms, user_ms, sys_ms, peak
 
 
-def run_simple(argv, cwd):
+def run_simple(argv, cwd, env=None):
     """Run argv, return (rc, stdout, wall_ms); stdout+stderr captured as text."""
     t0 = time.perf_counter()
     proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          cwd=cwd, text=True)
+                          cwd=cwd, text=True, env=env)
     return proc.returncode, proc.stdout, (time.perf_counter() - t0) * 1000.0
 
 
@@ -211,6 +243,52 @@ def parse_results(stdout):
             if len(parts) == 3:
                 vals.setdefault(parts[1], []).append(parts[2])
     return vals
+
+
+def check_agrees(ref, got, is_float=False):
+    if ref is None:
+        return True
+    if is_float:
+        try:
+            a, b = float(ref), float(got)
+        except ValueError:
+            return ref == got
+        if math.isnan(a) and math.isnan(b):
+            return True
+        return math.isclose(a, b, rel_tol=FLOAT_TOL, abs_tol=FLOAT_TOL)
+    return ref == got
+
+
+def validate_results(bid, bench, vals, refs):
+    """Validate every RESULT value from one execution against expected
+    constants and the first observed value for each key. Returns errors."""
+    errors = []
+    required = set(EXPECTED.get(bid, {})) | REQUIRED_KEYS.get(bid, set()) | {"checksum"}
+    for key in sorted(required):
+        if not vals.get(key):
+            errors.append(f"missing RESULT {key}")
+    expected = EXPECTED.get(bid, {})
+    for key, got in vals.items():
+        is_float = key in FLOAT_KEYS and bench.get("float", False)
+        if key in expected and not all(check_agrees(expected[key], g, is_float) for g in got):
+            errors.append(f"{key} {got} != expected {expected[key]}")
+            continue
+        ref = refs.get(key)
+        if ref is None:
+            refs[key] = got[0]
+        elif not all(check_agrees(ref, g, is_float) for g in got):
+            errors.append(f"{key} {got} != ref {ref}")
+    return errors
+
+
+def remove_path(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 class Toolchains:
@@ -229,11 +307,6 @@ class Toolchains:
         self.status["node"] = self._ok_cmd(["node", "--version"], "node")
         self.status["java"] = self._java()
         self.status["dart"] = self._ok_cmd(["dart", "--version"], "dart")
-
-    def _ok_file(self, path, what):
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
-            return (True, f"{what}: {path}")
-        return (False, f"{what} not found: {path}")
 
     def _ok_cmd(self, argv, what):
         if shutil.which(argv[0]) is None:
@@ -290,10 +363,8 @@ def build_argv(tc, lang, mode, bench, src_path, workdir):
         return [tc.rnx, "build"] + flags + [src_path], True
     if lang == "c":
         # Strict IEEE-754 everywhere: -ffp-contract=off on every float
-        # bench (mandelbrot, nbody, spectral). Without it clang fuses
-        # a*b+c into FMA under -march=native while rnx (Float is
-        # spec-bound strict), rustc, Go, HotSpot, V8 and Dart all
-        # evaluate strictly - and the 1e-6 checksum tolerance hides it.
+        # bench (mandelbrot, nbody, spectral). All rnx float sources use
+        # strict Float, so no implementation gets implicit FMA here.
         opt = ["-O3", "-march=native"] if mode == "rel" else ["-O0"]
         return [tc.cc] + opt + bench.get("cflags", []) + \
             [src_path, "-o", artifact_path(workdir, lang, mode), "-lm"], True
@@ -316,7 +387,6 @@ def build_argv(tc, lang, mode, bench, src_path, workdir):
 def run_argv(tc, lang, mode, src_path, workdir):
     """argv that runs what build_argv produced for this mode."""
     if lang == "dart" and mode == "dev":
-        # A kernel snapshot is not an executable; the VM loads it.
         return ["dart", "run", artifact_path(workdir, lang, mode)]
     if lang == "node":
         return ["node", src_path]
@@ -328,32 +398,53 @@ def run_argv(tc, lang, mode, src_path, workdir):
     return [artifact_path(workdir, lang, mode)]
 
 
-def time_build(argv, cwd, runs):
-    """Median ms for a build step, after one untimed warm-up so the
-    reported number is a steady-state build, not a cold page cache.
+def artifact_ready(lang, mode, src, workdir):
+    if lang == "node":
+        return True
+    if lang == "java" and shutil.which("javac") is None:
+        return True
+    if lang == "java":
+        cls = os.path.splitext(os.path.basename(src))[0] + ".class"
+        return os.path.isfile(os.path.join(workdir, cls))
+    return os.path.isfile(artifact_path(workdir, lang, mode))
+
+
+def build_cleanup(lang, mode, src, workdir, cache_index=None):
+    """Paths removed before each timed build so the build is cold.
+
+    The rnx project cache lives next to the source, not in the workdir, so
+    it is deleted explicitly. Go gets a fresh GOCACHE per timed build.
+    """
+    paths = []
+    if lang == "rnx":
+        paths.append(os.path.join(os.path.dirname(src), ".rnx-cache"))
+    if lang == "java" and shutil.which("javac") is not None:
+        paths.extend(glob.glob(os.path.join(workdir, "*.class")))
+    if lang != "node":
+        paths.append(artifact_path(workdir, lang, mode))
+    env = None
+    if lang == "go" and cache_index is not None:
+        env = os.environ.copy()
+        env["GOCACHE"] = os.path.join(workdir, f"gocache-{cache_index}")
+        remove_path(env["GOCACHE"])
+    return paths, env
+
+
+def time_build(argv, cwd, runs, cleanup):
+    """Median ms of cold builds. The untimed warm-up primes the OS page
+    cache; each timed build starts without its output and compiler cache.
     Returns (ms, None) or (None, error text)."""
     rc, msg, _ = run_simple(argv, cwd)
     if rc != 0:
         return None, msg[-1500:]
     walls = []
-    for _ in range(runs):
-        _, _, ms = run_simple(argv, cwd)
+    for i in range(runs):
+        paths, env = cleanup(i)
+        for path in paths:
+            remove_path(path)
+        _, _, ms = run_simple(argv, cwd, env=env)
         walls.append(ms)
     return statistics.median(walls), None
-
-
-def check_agrees(ref, got, is_float):
-    if ref is None:
-        return True
-    if is_float:
-        try:
-            a, b = float(ref), float(got)
-        except ValueError:
-            return ref == got
-        if math.isnan(a) and math.isnan(b):
-            return True
-        return math.isclose(a, b, rel_tol=FLOAT_TOL, abs_tol=FLOAT_TOL)
-    return ref == got
 
 
 def main():
@@ -367,7 +458,7 @@ def main():
     ap.add_argument("--rnx", default=DEFAULT_RNX)
     ap.add_argument("--cc", default="clang" if shutil.which("clang") else "gcc")
     ap.add_argument("--no-rebuild", action="store_true",
-                    help="skip release builds (binaries already in workdirs)")
+                    help="reuse artifacts already in workdirs; skip build timing")
     args = ap.parse_args()
 
     benches = [b for b in BENCHES if b["id"] in args.benches.split(",")]
@@ -419,10 +510,8 @@ def main():
     for b in benches:
         bid = b["id"]
         print(f"\n## {bid}", flush=True)
-        results = []
-        ref_sum = None
-        ref_sum_rnx = None
-        ref_doclen = None
+        configs = []
+        refs = {}
         for lang in langs:
             if not tc.available(lang):
                 print(f"  {lang}: skipped ({tc.status[lang][1]})")
@@ -435,99 +524,101 @@ def main():
                 cfg, artifact = build_argv(tc, lang, mode, b, src, workdir)
                 build_ms = 0.0
                 if cfg is not None:
-                    build_ms, err = time_build(cfg, REPO, args.build_runs)
-                    if build_ms is None:
-                        failures.append(f"{bid}/{tag}: {err}")
-                        print(f"  {tag}: BUILD FAIL")
-                        continue
-                    if lang == "rnx":
-                        # rnx chooses its own output path under .rnx-cache and
-                        # prints `artifact: <path>`; stage a copy at the path
-                        # run_argv expects (the rebuild is a fresh-cache hit).
-                        rc2, out2, _ = run_simple(cfg, REPO)
-                        real = None
-                        for line in out2.splitlines():
-                            line = line.strip()
-                            if line.startswith("artifact: "):
-                                real = line[len("artifact: "):].removesuffix(" (fresh)").strip()
-                        if rc2 != 0 or not real or not os.path.isfile(real):
-                            failures.append(f"{bid}/{tag}: artifact resolve failed")
+                    if args.no_rebuild:
+                        if not artifact_ready(lang, mode, src, workdir):
+                            failures.append(f"{bid}/{tag}: --no-rebuild but artifact is missing")
+                            print(f"  {tag}: ARTIFACT MISSING (--no-rebuild)")
+                            continue
+                        print(f"  {tag}: reuse existing artifact (--no-rebuild)")
+                    else:
+                        def cleanup(index, lang=lang, mode=mode, src=src, workdir=workdir):
+                            return build_cleanup(lang, mode, src, workdir, index)
+
+                        build_ms, err = time_build(cfg, REPO, args.build_runs, cleanup)
+                        if build_ms is None:
+                            failures.append(f"{bid}/{tag}: {err}")
                             print(f"  {tag}: BUILD FAIL")
                             continue
-                        shutil.copy(real, artifact_path(workdir, lang, mode))
-                argv = run_argv(tc, lang, mode, src, workdir)
-                walls, peaks = [], []
-                out = ""
-                ok = True
-                for run in range(args.runs + 1):
-                    rc, out, wall, peak = run_timed(argv, REPO)
-                    if rc != 0:
-                        failures.append(f"{bid}/{tag}: exit {rc}\n{out[-1000:]}")
-                        print(f"  {tag}: RUN FAIL (exit {rc})")
-                        ok = False
-                        break
-                    if run > 0:
-                        walls.append(wall)
-                        peaks.append(peak)
-                if not ok:
-                    continue
-                vals = parse_results(out)
-                sums = vals.get("checksum", [])
-                if not sums:
-                    failures.append(f"{bid}/{tag}: no RESULT checksum in output")
-                    print(f"  {tag}: NO CHECKSUM")
-                    continue
-                if b.get("rnx_variant"):
-                    ref = ref_sum_rnx if lang == "rnx" else ref_sum
-                    if not check_agrees(ref, sums[0], b["float"]):
-                        failures.append(f"{bid}/{tag}: checksum {sums[0]} != ref {ref}")
-                        print(f"  {tag}: CHECKSUM MISMATCH ({sums[0]} vs {ref})")
-                        continue
-                    if lang == "rnx" and ref_sum_rnx is None:
-                        ref_sum_rnx = sums[0]
-                    if lang != "rnx" and ref_sum is None:
-                        ref_sum = sums[0]
-                else:
-                    if not check_agrees(ref_sum, sums[0], b["float"]):
-                        failures.append(f"{bid}/{tag}: checksum {sums[0]} != ref {ref_sum}")
-                        print(f"  {tag}: CHECKSUM MISMATCH ({sums[0]} vs {ref_sum})")
-                        continue
-                    if ref_sum is None:
-                        ref_sum = sums[0]
-                if "doclen" in vals:
-                    if ref_doclen is None:
-                        ref_doclen = vals["doclen"][0]
-                    elif vals["doclen"][0] != ref_doclen:
-                        failures.append(f"{bid}/{tag}: doclen {vals['doclen'][0]} != {ref_doclen}")
-                        print(f"  {tag}: DOCLEN MISMATCH")
-                        continue
-                runtime = statistics.median(walls)
-                peak_mb = statistics.median(peaks) / 1024.0
-                print(f"  {tag}: {runtime:.1f} ms / {peak_mb:.1f} MB / build {build_ms:.1f} ms  [{sums[0]}]")
-                desc = BUILD[(lang, mode)]
-                if lang == "c" and b.get("cflags"):
-                    desc = desc + " " + " ".join(b["cflags"])
-                results.append({
-                    "lang": lang,
-                    "mode": mode,
-                    "label": tag,
-                    "runtime_ms": round(runtime, 1),
-                    "peak_rss_mb": round(peak_mb, 1),
-                    "build_ms": round(build_ms, 1),
-                    "build": desc,
-                    "run": RUN.get((lang, mode), "linked artifact from the build step"),
-                    "artifact": artifact,
+                        if lang == "rnx":
+                            # rnx chooses its own output path under .rnx-cache and
+                            # prints `artifact: <path>`; stage a copy at the path
+                            # run_argv expects.
+                            rc2, out2, _ = run_simple(cfg, REPO)
+                            real = None
+                            for line in out2.splitlines():
+                                line = line.strip()
+                                if line.startswith("artifact: "):
+                                    real = line[len("artifact: "):].removesuffix(" (fresh)").strip()
+                            if rc2 != 0 or not real or not os.path.isfile(real):
+                                failures.append(f"{bid}/{tag}: artifact resolve failed")
+                                print(f"  {tag}: BUILD FAIL")
+                                continue
+                            shutil.copy(real, artifact_path(workdir, lang, mode))
+                configs.append({
+                    "lang": lang, "mode": mode, "tag": tag,
+                    "argv": run_argv(tc, lang, mode, src, workdir),
+                    "src": src, "workdir": workdir,
+                    "build_ms": build_ms, "artifact": artifact, "bad": False,
+                    "samples": [],
                 })
+
+        for run in range(args.runs + 1):
+            for cfg in configs:
+                if cfg["bad"]:
+                    continue
+                tag = f"{bid}/{cfg['tag']}"
+                rc, out, wall, user, sys_ms, peak = run_timed(cfg["argv"], REPO)
+                if rc != 0:
+                    failures.append(f"{tag}: exit {rc}\n{out[-1000:]}")
+                    print(f"  {cfg['tag']}: RUN FAIL (exit {rc})")
+                    cfg["bad"] = True
+                    continue
+                errors = validate_results(bid, b, parse_results(out), refs)
+                if errors:
+                    failures.extend(f"{tag}: {e}" for e in errors)
+                    print(f"  {cfg['tag']}: RESULT MISMATCH ({errors[0]})")
+                    cfg["bad"] = True
+                    continue
+                if run > 0:
+                    cfg["samples"].append((wall, user, sys_ms, peak))
+
+        results = []
+        for cfg in configs:
+            if cfg["bad"] or not cfg["samples"]:
+                continue
+            walls = [s[0] for s in cfg["samples"]]
+            users = [s[1] for s in cfg["samples"]]
+            syses = [s[2] for s in cfg["samples"]]
+            peaks = [s[3] for s in cfg["samples"]]
+            runtime = statistics.median(walls)
+            peak_mb = statistics.median(peaks) / 1024.0
+            tag = cfg["tag"]
+            print(f"  {tag}: {runtime:.1f} ms / {peak_mb:.1f} MB / build {cfg['build_ms']:.1f} ms")
+            desc = BUILD[(cfg["lang"], cfg["mode"])]
+            if cfg["lang"] == "c" and b.get("cflags"):
+                desc = desc + " " + " ".join(b["cflags"])
+            results.append({
+                "lang": cfg["lang"],
+                "mode": cfg["mode"],
+                "label": tag,
+                "runtime_ms": round(runtime, 1),
+                "user_ms": round(statistics.median(users), 1),
+                "sys_ms": round(statistics.median(syses), 1),
+                "min_ms": round(min(walls), 1),
+                "max_ms": round(max(walls), 1),
+                "runs": len(walls),
+                "peak_rss_mb": round(peak_mb, 1),
+                "build_ms": round(cfg["build_ms"], 1),
+                "build": desc,
+                "run": RUN.get((cfg["lang"], cfg["mode"]), "linked artifact from the build step"),
+                "artifact": cfg["artifact"],
+            })
         data["benchmarks"][bid] = {
             "name": f"{b['name']}",
             "category": b["category"],
             "description": b["description"],
             "results": results,
         }
-        if b.get("rnx_variant"):
-            data["benchmarks"][bid]["rnx_variant"] = b["rnx_variant"]
-            data["benchmarks"][bid]["checksum_ref"] = ref_sum
-            data["benchmarks"][bid]["checksum_ref_rnx"] = ref_sum_rnx
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
@@ -540,11 +631,18 @@ def main():
         seen = set()
         for r in bench["results"]:
             tag = f"{bid}/{r['label']}"
-            for k in ("runtime_ms", "peak_rss_mb", "build_ms"):
+            for k in ("runtime_ms", "user_ms", "sys_ms", "min_ms", "max_ms",
+                      "peak_rss_mb", "build_ms"):
                 v = r[k]
                 if not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
                     failures.append(f"{tag}: invalid {k}={v!r}")
                     ok = False
+            if not isinstance(r["runs"], int) or r["runs"] < 1:
+                failures.append(f"{tag}: invalid runs={r['runs']!r}")
+                ok = False
+            if not (r["min_ms"] <= r["runtime_ms"] <= r["max_ms"]):
+                failures.append(f"{tag}: median outside min/max")
+                ok = False
             if r["mode"] not in ("dev", "rel"):
                 failures.append(f"{tag}: mode must be dev or rel")
                 ok = False
@@ -559,7 +657,7 @@ def main():
             if not isinstance(r.get("artifact"), bool):
                 failures.append(f"{tag}: missing artifact flag")
                 ok = False
-            if r["build_ms"] == 0 and r["artifact"]:
+            if r["build_ms"] == 0 and r["artifact"] and not args.no_rebuild:
                 failures.append(f"{tag}: build_ms 0 for a config that builds an artifact")
                 ok = False
     if failures:
@@ -569,7 +667,7 @@ def main():
         return 1
     if not ok:
         return 1
-    print("checksums agree across languages; all numeric fields valid.")
+    print("all RESULT values and numeric fields validated.")
     return 0
 
 

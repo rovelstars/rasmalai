@@ -1,0 +1,28 @@
+import { App, Driver, measureText } from "@std/app"
+import { Build, Node } from "@std/ui"
+
+fn Main(): Int {
+    let one = measureText("Hello world", 16.0)
+    let two = measureText("Hello world Hello world", 16.0)
+    println!("measure:", one, two)
+    if one <= 0.0 { return 1 }
+    if two <= one { return 2 }
+    let app = App.launch("app", 240, 120, (b: Build): Node => {
+        b.animate(false)
+        return b.text("Hello world")
+    })
+    let ital = app.measureStyledText("Hello world", 16.0, 400, true, 0.0)
+    println!("italic:", ital)
+    if ital <= 0.0 { return 3 }
+    let bold = app.measureStyledText("Hello world", 16.0, 700, false, 0.0)
+    println!("bold:", bold)
+    if bold <= 0.0 { return 6 }
+    let frame = app.frame()
+    let records = frame.records()
+    println!("frame records:", records)
+    if records <= 0 { return 4 }
+    let driver = Driver.on(app)
+    if !driver.exists("text", "Hello world") { return 5 }
+    println!("app text backend ok")
+    return 0
+}

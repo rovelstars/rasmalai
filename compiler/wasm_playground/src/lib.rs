@@ -166,6 +166,8 @@ fn diag_hook(src: &str, diag: &Diagnostic) -> String {
             expected: None,
             footer: diag.hint.clone(),
             footer2: None,
+            trace: Vec::new(),
+            omitted_frames: 0,
         },
     )
 }
@@ -607,6 +609,8 @@ fn project_hook(
             expected: None,
             footer: diag.hint.clone(),
             footer2: None,
+            trace: Vec::new(),
+            omitted_frames: 0,
         },
     )
 }

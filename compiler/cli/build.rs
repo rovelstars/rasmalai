@@ -74,4 +74,7 @@ fn main() {
     println!("cargo:rustc-env=RNX_CHECKOUT_STDLIB={checkout}");
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=RNX_TARGET_TRIPLE={target}");
+    if target.contains("-linux-") {
+        println!("cargo:rustc-link-arg-bin=rnx=-rdynamic");
+    }
 }

@@ -1,116 +1,80 @@
 ---
-title: Native wrappers
-description: Build the C ABI libraries behind the window, text, render, and media runtime.
-section: Native wrappers
+title: Runtime boundary
+description: How @std/app reaches Rust through generated bindings instead of C ABI wrapper libraries.
+section: Runtime boundary
 order: 80
 ---
 
-# Native wrappers
+# Runtime boundary
 
-The runtime calls native code through small C ABI libraries. App code never
-imports a wrapper and never sees a raw pointer, a surface handle, or a present
-call. It imports the curated surface:
+App code never sees a raw pointer, a surface handle, or a present call. It
+imports the curated surface:
 
 ```rnx
 import { App } from "@std/app"
 ```
 
-Each directory under `wrappers/` is a Rust crate. The app loads four C ABI
-libraries directly: `host`, `parley`, `cpu`, and `media`. `host` speaks xdg-shell
-through Wayland and presents through wgpu and vello. `parley` shapes text. `cpu`
-is the CPU renderer. `media` adds audio, video, camera, and a file picker. The
-`wgpu`, `vello`, `taffy`, and `scene` crates sit behind the host and its layout
-and paint probes.
+`@std/app` calls Rust through generated bindings. There are no hand-written C
+ABI wrapper libraries. winit owns the operating system event loop and rnx owns
+app semantics, view building, and rendering.
 
-The package declares the four libraries the app loads directly in
-`Project.config`:
+The package declares four Rust dependencies and a handful of system libraries:
 
 ```rnx
-export default {
-    project: { name: "@std/app", version: "0.3.2" },
-    artifacts: "ghcr.io/rovelstars/rnx-stdlib-app",
-    dependencies: {
-        cpu_cabi: { native: "cpu_cabi", from: "libcpu_cabi.so", version: ">=0.1.0" },
-        host_cabi: { native: "host_cabi", from: "libhost_cabi.so", version: ">=0.1.0" },
-        parley_cabi: { native: "parley_cabi", from: "libparley_cabi.so", version: ">=0.1.0" },
-        media_cabi: { native: "media_cabi", from: "libmedia_cabi.so", version: ">=0.1.0" },
-    },
+dependencies: {
+    cpu: { rust: { path: "wrappers/cpu" }, package: "cpu-cabi" },
+    vello_cpu: { rust: "0.4" },
+    host_rust: { rust: { path: "wrappers/host_rust" }, package: "host-rust" },
+    media: { rust: { path: "wrappers/media_rust" }, package: "media-rust" },
+    asound: { native: "asound", system: true },
+    avcodec: { native: "avcodec", system: true },
+    avformat: { native: "avformat", system: true },
+    avutil: { native: "avutil", system: true },
+    swscale: { native: "swscale", system: true },
+    swresample: { native: "swresample", system: true },
+    parley: { rust: "0.12" },
+    fontconfig: { native: "fontconfig", system: true },
 }
 ```
 
-`artifacts` names the OCI image that carries the four runtime libraries. Each
-`from` is the blob title inside that image. `rnx add` verifies the image index
-digest pinned in the lock, downloads only the titles the package declares, and
-checks every blob digest before linking. Installs fetch the index by the digest
-pinned in the lock, so a moved `latest` tag cannot change what an older version
-downloads.
+`wrappers/cpu` wraps `vello_cpu` for the CPU renderer, `wrappers/host_rust`
+holds the winit host, and `wrappers/media_rust` holds file dialogs, audio,
+camera, and video. Each is a path source resolved against the package root, so
+the path stays relative in the manifest and in the lock file. `fontconfig`,
+`asound`, and the FFmpeg libraries are still system libraries linked by the
+bridge; replacing them needs pure Rust alternatives for font lookup and media
+decoding.
 
-Use `RNX_PREFER_NATIVE=system` to test against host-installed wrappers
-instead of the image.
+`rnx lock` records the Cargo graph in the consumer's lock file. No wrapper
+package is published and no opaque binary is downloaded.
 
-## Build and install
+## Build and check
 
-`tools/build-wrappers.sh` builds the crates and installs the `.so` and `.pc`
-files into `.rnx-cache/wrappers` by default. Set `WRAPPER_PREFIX` to install
-elsewhere, or `CARGO_TARGET_DIR` to move the Cargo output. Run these from the
-repository root:
+A normal build compiles the generated bridge:
 
 ```sh
-compiler/stdlib/src/app/tools/build-wrappers.sh
-export PKG_CONFIG_PATH="$PWD/.rnx-cache/wrappers:$PKG_CONFIG_PATH"
-export LD_LIBRARY_PATH="$PWD/.rnx-cache/wrappers:$LD_LIBRARY_PATH"
+rnx build
 rnx run --backend cranelift
 ```
 
-The script exits on a non-Linux host. The window host, accessibility bridge,
-audio output, camera capture, and file picker are Linux backends. The language,
-compiler, and headless image and scene paths stay available on other platforms,
-but there is no window host or accessibility bridge yet.
+Generated manifests and bindings live under `.rnx-cache/rust-bridge`. Cargo
+artifacts go to a shared target root under `.rnx-cache/rust-bridge-target`, so
+separate projects and tests reuse the same compiled dependencies instead of
+rebuilding them into temporary directories. Set `RNX_RUST_TARGET_ROOT` to move
+that root. Keep generated output out of git; CI regenerates anything it needs.
 
-`tools/ci-wrappers.sh` is the full local check. It stages the stdlib vendor
-tree, builds every wrapper, regenerates the bindings, runs the wrapper unit
-tests, runs the probe programs, and runs the app tests on Cranelift and LLVM. It
-also runs the surface socket probe, and the multi-window probe when
-`RNX_MULTI_PROBE=1` and a Wayland session are present.
-
-## Bindings
-
-The declarations under `.rnx-cache/generated/<lib>/bindgen.rnx` are generated,
-not committed. `rnx task wrappers` runs `tools/bindgen.sh` and regenerates them
-from every header:
+`tools/ci-app-smoke.sh` runs the app tests on Cranelift and LLVM. It needs
+lavapipe for Vulkan, at least one font, and the media system libraries. Run it
+from the repository root:
 
 ```sh
-rnx task wrappers
+compiler/stdlib/src/app/tools/ci-app-smoke.sh
 ```
 
-The underlying command is:
-
-```sh
-rnx bindgen \
-    --header wrappers/host/include/host_cabi.h \
-    --native-lib host_cabi \
-    --pkg-name std-app \
-    --out .rnx-cache/generated/host_cabi \
-    --case camel
-```
-
-Keep generated output out of git. CI regenerates it before a job that needs it,
-and a drift check compares against the generated artifact, not a checked-in copy.
-
-## The 64-bit return rule
-
-A wrapper function that the app reads as `Int` must return `int64_t` in its
-header and `i64` in Rust. The call site reads the full 64-bit return register. A
-32-bit `int` return is zero-extended, so `-1` arrives as `4294967295`. That
-breaks every negative status code: a wheel-up delta can clamp a list to its
-maximum, a GPU failure never reaches the CPU fallback, and a `-4` present retry
-is read as success.
-
-```c
-int64_t host_present(host h, const uint8_t* list, int32_t len, const int32_t* damage, int32_t count);
-```
-
-Keep the header, the Rust signature, and the rnx declaration on the same width.
+The window host, accessibility bridge, audio output, camera capture, and file
+picker are Linux backends. The language, compiler, and headless image and scene
+paths stay available on other platforms, but there is no window host or
+accessibility bridge yet.
 
 ## Runtime notes
 
@@ -118,11 +82,6 @@ The interpreter's foreign-call path accepts `Int`, `Bool`, and `Pointer`
 arguments but not `Float`. Use a compiled backend for an app that calls the
 runtime. `rnx run` uses Cranelift by default; pass `--backend llvm` for the LLVM
 path.
-
-`App.setSurfaceSocket(path)` and `RNX_SURFACE_SOCKET` route presented frames
-through `host_surface_socket_open`, `host_surface_socket_commit`,
-`host_surface_socket_id`, and `host_surface_socket_close`. That is the same
-`host_cabi` seam a runixOS surface host uses in place of the Wayland window.
 
 ## Keep going
 

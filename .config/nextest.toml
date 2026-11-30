@@ -11,8 +11,41 @@
 #   that masks a real failure is worse than the flake it hides.
 #   Quarantine-by-retry is banned: timing-based assertions must be rewritten
 #   as complexity invariants or deleted, never retried.
+# - nextest has no `env` key for profiles. A setup script writes the test-only
+#   variables through NEXTEST_ENV so ordinary `cargo build` is unaffected.
+
+experimental = ["setup-scripts"]
+
+[scripts.setup.test-env]
+command = { command-line = "tools/nextest-env.sh", relative-to = "workspace-root" }
+
+[scripts.setup.hmr-env]
+command = { command-line = "tools/nextest-hmr-env.sh", relative-to = "workspace-root" }
+
+[[profile.ci.scripts]]
+filter = "all()"
+setup = "test-env"
 
 [profile.ci]
+# Dev hot-reload tests are timing assertions on a watcher. They pass in a small
+# set but miss their deadlines when the whole workspace runs in one process,
+# because every `rust:` test queues on the shared bridge Cargo lock. Run them
+# separately with:
+#   cargo nextest run --profile hmr --cargo-profile release -p cli \
+#     --test rust_dev_hmr --test app_dev_hmr_ui
+# An explicit filter on the command line overrides this default.
+default-filter = "not (binary(rust_dev_hmr) | binary(app_dev_hmr_ui))"
+# Each test that uses `rust:` starts its own Cargo bridge build. Cargo locks
+# each shared bridge target directory, so duplicate keys serialize by
+# themselves. The setup script caps Cargo jobs at a quarter of online CPUs,
+# clamped to 1-8 (7 on the 28-core bench). Measured suite time was 421s with
+# this cap versus 513s uncapped. Nextest itself still runs at num-cpus.
+# RNX_TEST_CARGO_JOBS overrides the computed value.
+# Test runs default to ThinLTO because validation builds are not shipping
+# artifacts; an explicit RNX_RUST_LTO_MODE in the caller wins, so a fat-LTO
+# validation pass is still available. Consumer `rnx build` defaults to fat LTO
+# for the final release artifact, and dev builds have no LTO. Both LTO modes
+# pass the full suite after the global allocator was removed from bridges.
 fail-fast = false
 # Safety net so one hung test cannot wedge the whole CI job (which itself
 # caps at 360 minutes). Marked slow at 15 minutes, terminated one period
@@ -20,3 +53,19 @@ fail-fast = false
 # so this stays far clear of false positives.
 slow-timeout = { period = "15m", terminate-after = 1 }
 retries = 0
+
+[profile.hmr]
+fail-fast = false
+slow-timeout = { period = "15m", terminate-after = 1 }
+retries = 0
+
+[[profile.hmr.scripts]]
+filter = "all()"
+setup = "hmr-env"
+
+[test-groups]
+serial = { max-threads = 1 }
+
+[[profile.hmr.overrides]]
+filter = "all()"
+test-group = "serial"

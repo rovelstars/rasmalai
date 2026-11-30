@@ -11,6 +11,7 @@ pub const KIND_ANY: u64 = 5;
 pub const KIND_ARRAY: u64 = 6;
 pub const KIND_OBJ: u64 = 7;
 pub const KIND_ENUM: u64 = 8;
+pub const KIND_UINT: u64 = 10;
 
 pub fn pretty_profile() -> u64 {
     if std::env::var_os("NO_COLOR").is_some() {
@@ -275,6 +276,7 @@ impl Walker {
     fn fmt_scalar_box(&self, payload: u64, marker: u64, out: &mut String) {
         match marker as u32 {
             x if x == ANY_BOX_INT as u32 => self.num(&(payload as i64).to_string(), out),
+            x if x == ANY_BOX_UINT as u32 => self.num(&payload.to_string(), out),
             x if x == ANY_BOX_BOOL as u32 => self.boolean(if payload & 1 != 0 { "true" } else { "false" }, out),
             x if x == ANY_BOX_FLOAT as u32 => self.num(&fmt_float(f64::from_bits(payload)), out),
             _ => {
@@ -329,6 +331,7 @@ impl Walker {
     fn fmt_elem(&mut self, kind: u64, aux: u64, bits: u64, depth: usize, out: &mut String) {
         match kind {
             KIND_INT => self.num(&(bits as i64).to_string(), out),
+            KIND_UINT => self.num(&bits.to_string(), out),
             KIND_BOOL => self.boolean(if bits & 1 != 0 { "true" } else { "false" }, out),
             KIND_FLOAT => self.num(&fmt_float(f64::from_bits(bits)), out),
             KIND_STR => {

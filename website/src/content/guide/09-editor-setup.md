@@ -34,7 +34,7 @@ fn Main(): Int {
 rnx check main.rnx
 ```
 
-Exit code `0` with no output means the file is clean. That is the same result the editor should show as zero squiggles. If the terminal disagrees with the editor, the problem is the wiring, not your code.
+Exit code `0` with a `Checked main (ok)` line means the file is clean. That is the same result the editor should show as zero squiggles. If the terminal disagrees with the editor, the problem is the wiring, not your code.
 
 ## <img src="https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/visualstudiocode.svg" alt="VS Code" width="20" height="20" class="harness-logo harness-inv" /> VS Code
 

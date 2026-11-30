@@ -52,10 +52,11 @@ fn native_generic_rust_function_is_monomorphized_with_stable_names() {
 
     let app = dir.join("app");
     std::fs::create_dir_all(app.join("src")).unwrap();
+    // This probe has no default type parameters; the test checks both i32 and f64 monomorph names.
     std::fs::write(
         app.join("Project.config"),
         format!(
-            "export default {{\n    project: {{ name: \"probe-app\", version: \"0.1.0\" }},\n    entries: {{ main: \"src/main.rnx\" }},\n    permissions: [\"term:write\", \"unsafe:ffi\", \"unsafe:raw_memory\"],\n    dependencies: {{ probe: {{ rust: {{ git: \"file://{}\", rev: \"{}\" }}, package: \"probe_dep\", monomorphs: [[\"i32\"], [\"f64\"]] }} }}\n}}\n",
+            "export default {{\n    project: {{ name: \"probe-app\", version: \"0.1.0\" }},\n    entries: {{ main: \"src/main.rnx\" }},\n    permissions: [\"term:write\", \"unsafe:ffi\", \"unsafe:raw_memory\"],\n    dependencies: {{ probe: {{ rust: {{ git: \"file://{}\", rev: \"{}\" }}, package: \"probe_dep\" }} }}\n}}\n",
             crate_dir.display(),
             rev
         ),

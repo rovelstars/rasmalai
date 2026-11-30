@@ -18,6 +18,7 @@ fn result_payload_arg(t: &A::Type) -> Option<&A::Type> {
 pub(super) fn child_type_name(ty: &LirType) -> String {
     match ty {
         LirType::I64 => "Int".to_string(),
+        LirType::U64 => "UInt".to_string(),
         LirType::I8 => "Byte".to_string(),
         LirType::F64(_) => "Float".to_string(),
         LirType::Bool => "Bool".to_string(),
@@ -401,6 +402,23 @@ impl<'a> Builder<'a> {
                     }
                     return Ok((dst, Simple::Other));
                 }
+                if short_name(n) == "UInt" {
+                    if args.len() != 1 {
+                        return self.fail(self.err(Code::E108, format!("`{n}` takes 1 arg"), span));
+                    }
+                    let (v, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
+                    let sty = self.func.locals[v as usize].clone();
+                    if !matches!(sty, LirType::I64 | LirType::U64) {
+                        return self.fail(self.err(
+                            Code::E108,
+                            "`UInt(x)` needs an `Int` or `UInt` argument",
+                            span,
+                        ));
+                    }
+                    let dst = self.local(LirType::U64);
+                    self.emit_copy(dst, v, span);
+                    return Ok((dst, Simple::UInt));
+                }
                 if short_name(n) == "Float" || short_name(n) == "FastFloat" || short_name(n) == "Int" {
                     if args.len() != 1 {
                         return self.fail(self.err(Code::E108, format!("`{n}` takes 1 arg"), span));
@@ -437,7 +455,7 @@ impl<'a> Builder<'a> {
                             });
                             return Ok((dst, Simple::Int));
                         }
-                        (LirType::I64, false) => {
+                        (LirType::I64 | LirType::U64, false) => {
                             let dst = self.local(LirType::I64);
                             self.emit_copy(dst, v, span);
                             return Ok((dst, Simple::Int));
@@ -1031,7 +1049,7 @@ impl<'a> Builder<'a> {
                     }
                     return self.lower_array_method(obj, elem.as_ref().clone(), field, args, argv, span);
                 }
-                if matches!(ty, LirType::I64 | LirType::F64(_) | LirType::Bool) {
+                if matches!(ty, LirType::I64 | LirType::U64 | LirType::F64(_) | LirType::Bool) {
                     if let Some(eid) = self.find_extension(&ty, field) {
                         return self.lower_ext_call(eid, obj, args, &argv, targs, span);
                     }

@@ -469,7 +469,7 @@ pub enum Expr {
     Super,
     Bool(bool),
     Null,
-    Int(i64),
+    Int(i128),
     Float(f64),
     Interp(Vec<InterpPart>),
     Array(Vec<ArrayElem>),

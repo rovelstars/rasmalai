@@ -1,0 +1,25 @@
+import { ClusterPath } from "parley/layout/ClusterPath"
+import { CollapsibleMarginSet } from "taffy/tree/CollapsibleMarginSet"
+
+fn clusterLine(line: Int, run: Int, cluster: Int): Int {
+    let path = new ClusterPath(line, run, cluster)
+    return path.lineIndex()
+}
+
+fn clusterRun(line: Int, run: Int, cluster: Int): Int {
+    let path = new ClusterPath(line, run, cluster)
+    return path.runIndex()
+}
+
+fn collapsedMargin(first: Float, second: Float): Float {
+    return CollapsibleMarginSet.fromMargin(first).collapseWithMargin(second).resolve()
+}
+
+fn Main(): Int {
+    if clusterLine(2, 1, 3) != 2 { return 1 }
+    if clusterRun(2, 1, 3) != 1 { return 2 }
+    if collapsedMargin(6.0, 10.0) != 10.0 { return 3 }
+    if collapsedMargin(4.0, 3.0) != 4.0 { return 4 }
+    println!("app-native interop ok")
+    return 0
+}

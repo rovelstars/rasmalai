@@ -1,5 +1,7 @@
 pub mod redact;
 
+use crate::native::NativePrefer;
+use crate::rustdep::bridge::LtoMode;
 use diagnostics::{Code, Diagnostic};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,6 +14,7 @@ pub enum RustSource {
     CratesIo,
     Registry(String),
     Git { url: String, rev: Option<String> },
+    Path { path: PathBuf },
 }
 
 impl RustSource {
@@ -23,6 +26,7 @@ impl RustSource {
                 Some(rev) => format!("git:{url}#{rev}"),
                 None => format!("git:{url}"),
             },
+            RustSource::Path { path } => format!("path:{}", path.display()),
         }
     }
 }
@@ -34,7 +38,7 @@ pub enum DependencySpec {
     Git { git: String, rev: String, link: crate::license::LinkPreference },
     Url { version: String, url: String, checksum: Option<String>, link: crate::license::LinkPreference },
     Native { lib: String, system: bool, path: Option<PathBuf>, version: Option<String>, from: Option<String>, link: crate::license::LinkPreference },
-    Rust { package: Option<String>, source: RustSource, version: Option<String>, features: Vec<String>, default_features: bool, monomorphs: Vec<Vec<String>>, link: crate::license::LinkPreference },
+    Rust { package: Option<String>, source: RustSource, version: Option<String>, features: Vec<String>, default_features: bool, async_promise: bool, link: crate::license::LinkPreference },
     Alias { package: String, version: Option<String> },
 }
 
@@ -220,6 +224,59 @@ pub struct PermissionDecl {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacktraceMode {
+    Off,
+    Auto,
+    On,
+    Full,
+}
+
+impl BacktraceMode {
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(BacktraceMode::Off),
+            "auto" => Some(BacktraceMode::Auto),
+            "on" => Some(BacktraceMode::On),
+            "full" => Some(BacktraceMode::Full),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BacktraceMode::Off => "off",
+            BacktraceMode::Auto => "auto",
+            BacktraceMode::On => "on",
+            BacktraceMode::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagnosticsSettings {
+    pub backtrace: Option<BacktraceMode>,
+    pub max_frames: Option<usize>,
+    pub max_frames_full: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileSettings {
+    pub lto: Option<LtoMode>,
+    pub opt_level: Option<u8>,
+    pub debug: Option<bool>,
+    pub jobs: Option<usize>,
+    pub memory_cap: Option<u64>,
+    pub native_prefer: Option<NativePrefer>,
+    pub diagnostics: Option<DiagnosticsSettings>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Profiles {
+    pub default: ProfileSettings,
+    pub modes: BTreeMap<String, ProfileSettings>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectConfig {
     pub name: String,
@@ -235,11 +292,13 @@ pub struct ProjectConfig {
     pub permissions: Option<Vec<PermissionDecl>>,
     pub keywords: Vec<String>,
     pub artifacts: Option<String>,
+    pub rust_bridge_artifacts: Option<String>,
     pub license: Option<String>,
     pub native_pins: BTreeMap<String, NativePin>,
     pub patch: Option<PatchConfig>,
     pub tasks: BTreeMap<String, TaskDef>,
     pub bindgen: Option<BindgenDriver>,
+    pub profiles: Profiles,
 }
 
 impl ProjectConfig {
@@ -257,11 +316,17 @@ impl ProjectConfig {
         };
         match parse_config(&text) {
             Ok(c) => Ok(Some(c)),
-            Err(msg) => Err(Diagnostic::new(
-                Code::E108,
-                format!("{}: {msg}", path.display()),
-            )
-            .with_hint("Project.config is an `.rnx` module exporting a default object")),
+            Err(msg) => {
+                let mut diagnostic = Diagnostic::new(
+                    Code::E108,
+                    format!("{}: {msg}", path.display()),
+                );
+                if !msg.contains('\n') {
+                    diagnostic = diagnostic
+                        .with_hint("Project.config is an `.rnx` module exporting a default object");
+                }
+                Err(diagnostic)
+            }
         }
     }
 
@@ -307,11 +372,17 @@ pub fn load_manifest(dir: &Path) -> Result<Option<Manifest>, Diagnostic> {
     };
     match parse_manifest(&text) {
         Ok((project, workspace)) => Ok(Some(Manifest { project, workspace })),
-        Err(msg) => Err(Diagnostic::new(
-            Code::E108,
-            format!("{}: {msg}", path.display()),
-        )
-        .with_hint("Project.config is an `.rnx` module exporting a default object")),
+        Err(msg) => {
+            let mut diagnostic = Diagnostic::new(
+                Code::E108,
+                format!("{}: {msg}", path.display()),
+            );
+            if !msg.contains('\n') {
+                diagnostic = diagnostic
+                    .with_hint("Project.config is an `.rnx` module exporting a default object");
+            }
+            Err(diagnostic)
+        }
     }
 }
 
@@ -568,6 +639,9 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
             let has_version = has("version");
             let has_native = has("native");
             let has_rust = has("rust");
+            if obj_get(val, "async").is_some() && !has_rust {
+                return Err(format!("dependency `{name}`: `async` is only valid on a rust dependency"));
+            }
             if has_rust {
                 if has_path || has_url || has_version || has_native {
                     return Err(format!("dependency `{name}`: `rust` cannot mix with `path`, `url`, `version`, or `native`"));
@@ -606,7 +680,23 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                         Some(_) => return Err(format!("dependency `{name}`: rust `rev` must be a non-empty string")),
                     }
                 };
-                let (version, registry, git, rev) = match obj_get(val, "rust") {
+                let read_path = |v: Option<&ConfigValue>| -> Result<Option<PathBuf>, String> {
+                    match v {
+                        None => Ok(None),
+                        Some(ConfigValue::String(s)) if !s.is_empty() => {
+                            let path = PathBuf::from(s);
+                            if path.is_absolute() {
+                                return Err(format!("dependency `{name}`: rust `path` must be relative to the package root"));
+                            }
+                            if path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+                                return Err(format!("dependency `{name}`: rust `path` must stay inside the package root"));
+                            }
+                            Ok(Some(path))
+                        }
+                        Some(_) => return Err(format!("dependency `{name}`: rust `path` must be a non-empty relative string")),
+                    }
+                };
+                let (version, registry, git, rev, path) = match obj_get(val, "rust") {
                     Some(ConfigValue::String(s)) => {
                         if s.is_empty() {
                             return Err(format!("dependency `{name}`: rust version must not be empty"));
@@ -616,15 +706,16 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                             read_registry(obj_get(val, "registry"))?,
                             read_git(obj_get(val, "git"))?,
                             read_rev(obj_get(val, "rev"))?,
+                            read_path(obj_get(val, "path"))?,
                         )
                     }
                     Some(inner @ ConfigValue::Object(inner_fields)) => {
                         for (key, _) in inner_fields {
-                            if !["version", "registry", "git", "rev"].contains(&key.as_str()) {
-                                return Err(format!("dependency `{name}`: unknown rust field `{key}` (expected `version`, `registry`, `git`, or `rev`)"));
+                            if !["version", "registry", "git", "rev", "path"].contains(&key.as_str()) {
+                                return Err(format!("dependency `{name}`: unknown rust field `{key}` (expected `version`, `registry`, `git`, `rev`, or `path`)"));
                             }
                         }
-                        for key in ["registry", "git", "rev"] {
+                        for key in ["registry", "git", "rev", "path"] {
                             if obj_get(val, key).is_some() {
                                 return Err(format!("dependency `{name}`: declare rust `{key}` inside the `rust` table, not next to it"));
                             }
@@ -634,6 +725,7 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                             read_registry(inner.get("registry"))?,
                             read_git(inner.get("git"))?,
                             read_rev(inner.get("rev"))?,
+                            read_path(inner.get("path"))?,
                         )
                     }
                     Some(_) => {
@@ -644,17 +736,23 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                 if git.is_some() && registry.is_some() {
                     return Err(format!("dependency `{name}`: rust `git` and `registry` cannot combine"));
                 }
+                if path.is_some() && (git.is_some() || registry.is_some() || version.is_some()) {
+                    return Err(format!("dependency `{name}`: rust `path` cannot combine with `git`, `registry`, or `version`"));
+                }
                 if rev.is_some() && git.is_none() {
                     return Err(format!("dependency `{name}`: rust `rev` requires a `git` source"));
                 }
-                if version.is_none() && git.is_none() {
-                    return Err(format!("dependency `{name}`: rust dependency needs a version or a git source"));
+                if version.is_none() && git.is_none() && path.is_none() {
+                    return Err(format!("dependency `{name}`: rust dependency needs a version, a git source, or a path"));
                 }
-                let source = match git {
-                    Some(url) => RustSource::Git { url, rev },
-                    None => match registry {
-                        Some(name) => RustSource::Registry(name),
-                        None => RustSource::CratesIo,
+                let source = match path {
+                    Some(path) => RustSource::Path { path },
+                    None => match git {
+                        Some(url) => RustSource::Git { url, rev },
+                        None => match registry {
+                            Some(name) => RustSource::Registry(name),
+                            None => RustSource::CratesIo,
+                        },
                     },
                 };
                 let features = match obj_get(val, "features") {
@@ -681,36 +779,26 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                     }
                     (None, None) => true,
                 };
-                let monomorphs = match obj_get(val, "monomorphs") {
-                    Some(ConfigValue::Array(entries)) => {
-                        let mut out = Vec::with_capacity(entries.len());
-                        for entry in entries {
-                            let ConfigValue::Array(types) = entry else {
-                                return Err(format!("dependency `{name}`: `monomorphs` entries must be arrays of Rust type names"));
-                            };
-                            let mut names = Vec::with_capacity(types.len());
-                            for ty in types {
-                                match ty {
-                                    ConfigValue::String(s) if !s.is_empty()
-                                        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '<' || c == '>' || c == ',') => names.push(s.clone()),
-                                    _ => return Err(format!("dependency `{name}`: `monomorphs` type names must be non-empty Rust type paths")),
-                                }
-                            }
-                            if names.is_empty() {
-                                return Err(format!("dependency `{name}`: `monomorphs` entries must not be empty"));
-                            }
-                            out.push(names);
-                        }
-                        out
+                let async_promise = match obj_get(val, "async") {
+                    Some(ConfigValue::String(value)) if value == "promise" => true,
+                    Some(ConfigValue::String(value)) if value == "block" => false,
+                    Some(_) => {
+                        return Err(format!(
+                            "dependency `{name}`: rust `async` must be \"promise\" or \"block\""
+                        ));
                     }
-                    Some(_) => return Err(format!("dependency `{name}`: `monomorphs` must be an array of arrays")),
-                    None => Vec::new(),
+                    None => true,
                 };
+                if obj_get(val, "monomorphs").is_some() {
+                    return Err(format!(
+                        "dependency `{name}`: `monomorphs` is no longer supported.\nRemove the `monomorphs` key from this dependency; Rust monomorphs are inferred from rustdoc JSON."
+                    ));
+                }
                 let link = parse_link_value(name, val)?;
                 if link == crate::license::LinkPreference::Dynamic {
                     return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (rust dependencies link statically)"));
                 }
-                return Ok(DependencySpec::Rust { package, source, version, features, default_features, monomorphs, link });
+                return Ok(DependencySpec::Rust { package, source, version, features, default_features, async_promise, link });
             }
             if has_native {
                 if has_git || has_url {
@@ -1453,6 +1541,202 @@ fn parse_entries(val: &ConfigValue) -> Result<Entries, String> {
     Ok(Entries { main, lib, cabi, docs, bins })
 }
 
+fn parse_lto_mode(value: &str) -> Option<LtoMode> {
+    match value {
+        "off" => Some(LtoMode::Off),
+        "thin" => Some(LtoMode::Thin),
+        "fat" => Some(LtoMode::Fat),
+        _ => None,
+    }
+}
+
+fn parse_prefer(value: &str) -> Option<NativePrefer> {
+    match value {
+        "none" | "auto" => Some(NativePrefer::None),
+        "system" => Some(NativePrefer::System),
+        "bundled" => Some(NativePrefer::Bundled),
+        _ => None,
+    }
+}
+
+fn positive_usize(value: Option<&ConfigValue>) -> Option<usize> {
+    match value {
+        Some(ConfigValue::Int(n)) if *n > 0 => usize::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+fn nonnegative_u64(value: Option<&ConfigValue>) -> Option<u64> {
+    match value {
+        Some(ConfigValue::Int(n)) if *n >= 0 => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+fn diagnose_profiles(value: &ConfigValue) -> Vec<String> {
+    let fields = match value {
+        ConfigValue::Object(fields) => fields,
+        _ => return vec!["field 'profiles' must be an object".to_string()],
+    };
+    let mut out = Vec::new();
+    for (name, body) in fields {
+        if !PROFILE_NAMES.contains(&name.as_str()) {
+            out.push(format!(
+                "unknown profile '{name}' in 'profiles'; expected one of {}",
+                PROFILE_NAMES.join(", ")
+            ));
+            continue;
+        }
+        let entries = match body {
+            ConfigValue::Object(entries) => entries,
+            _ => {
+                out.push(format!("profiles.{name}: expected an object"));
+                continue;
+            }
+        };
+        for (key, val) in entries {
+            if !PROFILE_KEYS.contains(&key.as_str()) {
+                out.push(format!(
+                    "profiles.{name}: unknown key '{key}'; expected one of {}",
+                    PROFILE_KEYS.join(", ")
+                ));
+                continue;
+            }
+            let path = format!("profiles.{name}.{key}");
+            match key.as_str() {
+                "lto" => {
+                    if !matches!(val, ConfigValue::String(s) if parse_lto_mode(s).is_some()) {
+                        out.push(format!("{path}: expected 'off', 'thin', or 'fat'"));
+                    }
+                }
+                "opt_level" => {
+                    if !matches!(val, ConfigValue::Int(0 | 1)) {
+                        out.push(format!("{path}: expected 0 or 1"));
+                    }
+                }
+                "debug" => {
+                    if !matches!(val, ConfigValue::Bool(_)) {
+                        out.push(format!("{path}: expected a boolean"));
+                    }
+                }
+                "jobs" => {
+                    if !matches!(val, ConfigValue::Int(n) if *n > 0) {
+                        out.push(format!("{path}: expected a positive integer"));
+                    }
+                }
+                "memory_cap" => {
+                    if !matches!(val, ConfigValue::Int(n) if *n >= 0) {
+                        out.push(format!("{path}: expected a non-negative integer"));
+                    }
+                }
+                "native_prefer" => {
+                    if !matches!(val, ConfigValue::String(s) if parse_prefer(s).is_some()) {
+                        out.push(format!("{path}: expected 'none', 'system', or 'bundled'"));
+                    }
+                }
+                "diagnostics" => {
+                    let diag_entries = match val {
+                        ConfigValue::Object(entries) => entries,
+                        _ => {
+                            out.push(format!("{path}: expected an object"));
+                            continue;
+                        }
+                    };
+                    for (diag_key, diag_val) in diag_entries {
+                        if !DIAGNOSTICS_KEYS.contains(&diag_key.as_str()) {
+                            out.push(format!(
+                                "profiles.{name}.diagnostics: unknown key '{diag_key}'; expected one of {}",
+                                DIAGNOSTICS_KEYS.join(", ")
+                            ));
+                            continue;
+                        }
+                        let diag_path = format!("profiles.{name}.diagnostics.{diag_key}");
+                        match diag_key.as_str() {
+                            "backtrace" => {
+                                if !matches!(
+                                    diag_val,
+                                    ConfigValue::String(s) if BacktraceMode::from_str(s).is_some()
+                                ) {
+                                    out.push(format!(
+                                        "{diag_path}: expected 'off', 'auto', 'on', or 'full'"
+                                    ));
+                                }
+                            }
+                            "max_frames" | "max_frames_full" => {
+                                if !matches!(diag_val, ConfigValue::Int(n) if *n > 0) {
+                                    out.push(format!("{diag_path}: expected a positive integer"));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn parse_profile_settings(value: &ConfigValue) -> Result<ProfileSettings, String> {
+    let lto = match obj_get(value, "lto") {
+        Some(ConfigValue::String(s)) => parse_lto_mode(s),
+        _ => None,
+    };
+    let opt_level = match obj_get(value, "opt_level") {
+        Some(ConfigValue::Int(n)) => u8::try_from(*n).ok(),
+        _ => None,
+    };
+    let debug = match obj_get(value, "debug") {
+        Some(ConfigValue::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    let native_prefer = match obj_get(value, "native_prefer") {
+        Some(ConfigValue::String(s)) => parse_prefer(s),
+        _ => None,
+    };
+    let diagnostics = match obj_get(value, "diagnostics") {
+        Some(d) => Some(DiagnosticsSettings {
+            backtrace: match obj_get(d, "backtrace") {
+                Some(ConfigValue::String(s)) => BacktraceMode::from_str(s),
+                _ => None,
+            },
+            max_frames: positive_usize(obj_get(d, "max_frames")),
+            max_frames_full: positive_usize(obj_get(d, "max_frames_full")),
+        }),
+        None => None,
+    };
+    Ok(ProfileSettings {
+        lto,
+        opt_level,
+        debug,
+        jobs: positive_usize(obj_get(value, "jobs")),
+        memory_cap: nonnegative_u64(obj_get(value, "memory_cap")),
+        native_prefer,
+        diagnostics,
+    })
+}
+
+fn parse_profiles(value: &ConfigValue) -> Result<Profiles, String> {
+    if let Some(msg) = diagnose_profiles(value).first() {
+        return Err(msg.clone());
+    }
+    let fields = match value {
+        ConfigValue::Object(fields) => fields,
+        _ => return Err("field 'profiles' must be an object".to_string()),
+    };
+    let mut profiles = Profiles::default();
+    for (name, body) in fields {
+        let settings = parse_profile_settings(body)?;
+        if name == "default" {
+            profiles.default = settings;
+        } else {
+            profiles.modes.insert(name.clone(), settings);
+        }
+    }
+    Ok(profiles)
+}
+
 pub fn parse_manifest_for_publish(
     text: &str,
 ) -> Result<(Option<ProjectConfig>, Option<WorkspaceConfig>), String> {
@@ -1635,6 +1919,11 @@ pub(crate) fn parse_manifest_with(
                 Some(v) => parse_artifact_decl(v)?,
                 None => None,
             };
+            let rust_bridge_artifacts = match obj_get(top, "rustBridgeArtifacts") {
+                Some(v) => parse_artifact_decl(v)
+                    .map_err(|e| format!("field `rustBridgeArtifacts`: {e}"))?,
+                None => None,
+            };
             for (dep_name, spec) in &dependencies {
                 if let DependencySpec::Native { from: Some(title), .. } = spec
                     && artifacts.is_none()
@@ -1682,6 +1971,10 @@ pub(crate) fn parse_manifest_with(
                 Some(_) => return Err("field `license` must be a string".to_string()),
                 None => None,
             };
+            let profiles = match obj_get(top, "profiles") {
+                Some(v) => parse_profiles(v)?,
+                None => Profiles::default(),
+            };
             Some(ProjectConfig {
                 name,
                 version,
@@ -1696,11 +1989,13 @@ pub(crate) fn parse_manifest_with(
                 permissions,
                 keywords,
                 artifacts,
+                rust_bridge_artifacts,
                 license,
                 native_pins,
                 patch,
                 tasks,
                 bindgen,
+                profiles,
             })
         }
         None => None,
@@ -1736,8 +2031,11 @@ const PROJECT_KEYS: &[&str] = &["name", "version", "description", "engine", "tar
 const ENTRIES_KEYS: &[&str] = &["main", "lib", "cabi", "docs", "bins"];
 const REGISTRY_KEYS: &[&str] = &["url", "token_env", "ca_cert"];
 const WORKSPACE_KEYS: &[&str] = &["members"];
-const DEP_KEYS: &[&str] = &["path", "git", "rev", "tag", "branch", "version", "url", "checksum", "native", "system", "from", "link", "alias", "rust", "registry", "features", "default_features", "default-features", "package", "monomorphs"];
-const TOP_LEVEL_KEYS: &[&str] = &["project", "entries", "dependencies", "permissions", "keywords", "registry", "registries", "workspace", "artifacts", "native", "patch", "tasks", "bindgen", "license", "capabilities"];
+const DEP_KEYS: &[&str] = &["path", "git", "rev", "tag", "branch", "version", "url", "checksum", "native", "system", "from", "link", "alias", "rust", "registry", "features", "default_features", "default-features", "package", "monomorphs", "async"];
+const TOP_LEVEL_KEYS: &[&str] = &["project", "entries", "dependencies", "permissions", "keywords", "registry", "registries", "workspace", "artifacts", "rustBridgeArtifacts", "native", "patch", "tasks", "bindgen", "license", "capabilities", "profiles"];
+pub(crate) const PROFILE_NAMES: &[&str] = &["default", "dev", "debug", "release", "bench", "test", "run", "check", "repl"];
+const PROFILE_KEYS: &[&str] = &["lto", "opt_level", "debug", "jobs", "memory_cap", "native_prefer", "diagnostics"];
+const DIAGNOSTICS_KEYS: &[&str] = &["backtrace", "max_frames", "max_frames_full"];
 
 fn span_line(text: &str, offset: u32) -> usize {
     let off = (offset as usize).min(text.len());
@@ -1946,6 +2244,12 @@ fn manifest_to_rnx_inner(manifest: &Manifest, strip_aux: bool) -> String {
         if let Some(a) = &p.artifacts {
             out.push_str(&format!("    artifacts: {},\n", crate::deplock::rnx_string(a)));
         }
+        if let Some(a) = &p.rust_bridge_artifacts {
+            out.push_str(&format!(
+                "    rustBridgeArtifacts: {},\n",
+                crate::deplock::rnx_string(a)
+            ));
+        }
         if let Some(l) = &p.license {
             out.push_str(&format!("    license: {},\n", crate::deplock::rnx_string(l)));
         }
@@ -1994,6 +2298,29 @@ fn manifest_to_rnx_inner(manifest: &Manifest, strip_aux: bool) -> String {
         {
             out.push_str(&format!("    bindgen: {},\n", bindgen_driver_to_rnx(b)));
         }
+        let mut profile_lines = String::new();
+        if p.profiles.default != ProfileSettings::default() {
+            profile_lines.push_str(&format!(
+                "        \"default\": {},\n",
+                profile_settings_to_rnx(&p.profiles.default, 12)
+            ));
+        }
+        for (name, settings) in &p.profiles.modes {
+            let key = if name == "default" {
+                crate::deplock::rnx_string(name)
+            } else {
+                name.clone()
+            };
+            profile_lines.push_str(&format!(
+                "        {key}: {},\n",
+                profile_settings_to_rnx(settings, 12)
+            ));
+        }
+        if !profile_lines.is_empty() {
+            out.push_str("    profiles: {\n");
+            out.push_str(&profile_lines);
+            out.push_str("    },\n");
+        }
     }
     if let Some(w) = &manifest.workspace {
         out.push_str("    workspace: {\n        members: [");
@@ -2012,6 +2339,83 @@ fn manifest_to_rnx_inner(manifest: &Manifest, strip_aux: bool) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+fn profile_settings_to_rnx(settings: &ProfileSettings, indent: usize) -> String {
+    let mut fields = Vec::new();
+    if let Some(lto) = settings.lto {
+        let mode = match lto {
+            LtoMode::Off => "off",
+            LtoMode::Thin => "thin",
+            LtoMode::Fat => "fat",
+        };
+        fields.push(format!("lto: \"{mode}\""));
+    }
+    if let Some(level) = settings.opt_level {
+        fields.push(format!("opt_level: {level}"));
+    }
+    if let Some(debug) = settings.debug {
+        fields.push(format!("debug: {debug}"));
+    }
+    if let Some(jobs) = settings.jobs {
+        fields.push(format!("jobs: {jobs}"));
+    }
+    if let Some(cap) = settings.memory_cap {
+        fields.push(format!("memory_cap: {cap}"));
+    }
+    if let Some(prefer) = settings.native_prefer {
+        let value = match prefer {
+            NativePrefer::None => "none",
+            NativePrefer::System => "system",
+            NativePrefer::Bundled => "bundled",
+        };
+        fields.push(format!("native_prefer: \"{value}\""));
+    }
+    if let Some(diag) = &settings.diagnostics {
+        let mut diag_fields = Vec::new();
+        if let Some(mode) = diag.backtrace {
+            diag_fields.push(format!("backtrace: \"{}\"", mode.as_str()));
+        }
+        if let Some(value) = diag.max_frames {
+            diag_fields.push(format!("max_frames: {value}"));
+        }
+        if let Some(value) = diag.max_frames_full {
+            diag_fields.push(format!("max_frames_full: {value}"));
+        }
+        if !diag_fields.is_empty() {
+            let pad = " ".repeat(indent + 4);
+            let close = " ".repeat(indent);
+            let mut body = String::from("{\n");
+            for (i, field) in diag_fields.iter().enumerate() {
+                body.push_str(&pad);
+                body.push_str(field);
+                if i + 1 < diag_fields.len() {
+                    body.push(',');
+                }
+                body.push('\n');
+            }
+            body.push_str(&close);
+            body.push('}');
+            fields.push(format!("diagnostics: {body}"));
+        }
+    }
+    if fields.is_empty() {
+        return "{}".to_string();
+    }
+    let pad = " ".repeat(indent);
+    let close = " ".repeat(indent - 4);
+    let mut body = String::from("{\n");
+    for (i, field) in fields.iter().enumerate() {
+        body.push_str(&pad);
+        body.push_str(field);
+        if i + 1 < fields.len() {
+            body.push(',');
+        }
+        body.push('\n');
+    }
+    body.push_str(&close);
+    body.push('}');
+    body
 }
 
 fn task_meta_fields(meta: &TaskMeta) -> Vec<String> {
@@ -2163,7 +2567,7 @@ pub fn is_package_name(full: &str) -> bool {
 
 fn dep_to_rnx(spec: &DependencySpec) -> String {
     match spec {
-        DependencySpec::Rust { package, source, version, features, default_features, monomorphs, link } => {
+        DependencySpec::Rust { package, source, version, features, default_features, async_promise, link } => {
             let rust_val = match source {
                 RustSource::Git { url, rev } => {
                     let mut s = format!("{{ git: {}", crate::deplock::rnx_string(url));
@@ -2172,6 +2576,9 @@ fn dep_to_rnx(spec: &DependencySpec) -> String {
                     }
                     s.push_str(" }");
                     s
+                }
+                RustSource::Path { path } => {
+                    format!("{{ path: {} }}", crate::deplock::rnx_string(&path.to_string_lossy()))
                 }
                 _ => crate::deplock::rnx_string(version.as_deref().unwrap_or("")),
             };
@@ -2189,15 +2596,8 @@ fn dep_to_rnx(spec: &DependencySpec) -> String {
             if !default_features {
                 s.push_str(", default_features: false");
             }
-            if !monomorphs.is_empty() {
-                let groups: Vec<String> = monomorphs
-                    .iter()
-                    .map(|types| {
-                        let items: Vec<String> = types.iter().map(|ty| crate::deplock::rnx_string(ty)).collect();
-                        format!("[{}]", items.join(", "))
-                    })
-                    .collect();
-                s.push_str(&format!(", monomorphs: [{}]", groups.join(", ")));
+            if *async_promise {
+                s.push_str(", \"async\": \"promise\"");
             }
             if *link != crate::license::LinkPreference::Auto {
                 s.push_str(&format!(", link: {}", crate::deplock::rnx_string(link.as_str())));
@@ -2286,7 +2686,7 @@ fn dep_to_rnx(spec: &DependencySpec) -> String {
 }
 
 pub fn manifest_sections() -> &'static [&'static str] {
-    &["project", "entries", "registry", "dependencies", "workspace", "permissions", "keywords", "registries", "artifacts", "license", "native", "tasks", "bindgen"]
+    &["project", "entries", "registry", "dependencies", "workspace", "permissions", "keywords", "registries", "artifacts", "rustBridgeArtifacts", "license", "native", "tasks", "bindgen", "profiles"]
 }
 
 pub fn manifest_keys(section: &str) -> &'static [&'static str] {
@@ -2294,6 +2694,7 @@ pub fn manifest_keys(section: &str) -> &'static [&'static str] {
         "project" => PROJECT_KEYS,
         "entries" => ENTRIES_KEYS,
         "workspace" => WORKSPACE_KEYS,
+        "profiles" => PROFILE_NAMES,
         _ => &[],
     }
 }
@@ -2309,10 +2710,12 @@ pub fn manifest_section_doc(section: &str) -> Option<&'static str> {
         "keywords" => Some("Search keywords: an array of up to 12 lowercase/digit/hyphen tags, 24 characters each, mirroring npm keywords."),
         "registries" => Some("Scoped registry overrides keyed by scope, e.g. `registries: { \"@acme\": { url = \"...\" } }`."),
         "artifacts" => Some("One bare OCI repo ref for the version's artifact image, e.g. `artifacts: \"ghcr.io/org/sqlite3\"`. No tags, no digests; the digest is asserted out-of-band at publish time."),
+        "rustBridgeArtifacts" => Some("One bare OCI repo ref for prebuilt Rust bridge images, e.g. `rustBridgeArtifacts: \"ghcr.io/org/rust-bridge\"`. The index digest is pinned in `Project.deplock` under `rust.artifactDigest`. Without a matching artifact rnx builds the bridge locally with Cargo."),
         "license" => Some("SPDX license id for the package, e.g. `license: \"MIT\"`. Must match the LICENSE file at the package root."),
         "native" => Some("Final-consumer re-pin of transitive native sources: `native: { zlib: { system: true } }` overrides the author's declaration. Root only; member and dependency tables are ignored."),
         "tasks" => Some("Author-local task runner: `tasks: { check: [\"rnx check\", \"rnx lint\"] }`. Metatasks run other tasks with `strategy: serial | parallel` and `on-failure: stop | continue`. Never ships, never runs on consumers."),
         "bindgen" => Some("Bindgen driver: shared `headers`, `prefix`/`skip` sets, and per-output titles consumed by `rnx task bindgen`. Author-local; only the generated files ship."),
+        "profiles" => Some("Per-invocation build settings. `default` holds shared values; named profiles `dev`, `debug`, `release`, `bench`, `test`, `run`, `check`, and `repl` override only the fields they set. Precedence: CLI flag, then env var, then named profile, then `default`, then built-in."),
         _ if section.starts_with("registries.") => Some("Scoped registry override for `@scope/*`: same fields as `[registry]` plus optional `ca_cert`."),
         _ => None,
     }
@@ -2453,6 +2856,16 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
             message: "field `capabilities` must be an array of strings".to_string(),
         }),
         None => {}
+    }
+    if let Some(profiles) = obj_get(top, "profiles") {
+        for message in diagnose_profiles(profiles) {
+            out.push(ManifestIssue {
+                line: field_line(text, &module, &[], "profiles"),
+                error: true,
+                code: Code::E108,
+                message,
+            });
+        }
     }
     match obj_get(top, "project") {
         None => out.push(ManifestIssue {
@@ -2889,6 +3302,16 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
         && let Err(msg) = parse_artifact_decl(a)
     {
         out.push(ManifestIssue { line: 0, error: true, code: Code::E108, message: msg });
+    }
+    if let Some(a) = obj_get(top, "rustBridgeArtifacts")
+        && let Err(msg) = parse_artifact_decl(a)
+    {
+        out.push(ManifestIssue {
+            line: 0,
+            error: true,
+            code: Code::E108,
+            message: format!("field `rustBridgeArtifacts`: {msg}"),
+        });
     }
     if let Some(l) = obj_get(top, "license") {
         match l {
@@ -3924,6 +4347,35 @@ mod tests {
     }
 
     #[test]
+    fn rust_bridge_artifacts_round_trip_and_reject_digests() {
+        let text = "export default {\n\
+                 project: { name: \"demo\", version: \"0.1.0\" },\n\
+                 rustBridgeArtifacts: \"ghcr.io/org/rust-bridge\"\n\
+             }\n";
+        let config = parse(text);
+        assert_eq!(
+            config.rust_bridge_artifacts.as_deref(),
+            Some("ghcr.io/org/rust-bridge")
+        );
+        let manifest = parse_manifest(text).unwrap();
+        let out = manifest_to_rnx(&Manifest {
+            project: manifest.0.clone(),
+            workspace: manifest.1.clone(),
+        });
+        assert!(out.contains("rustBridgeArtifacts:"), "{out}");
+        let again = parse_manifest(&out).unwrap().0.unwrap();
+        assert_eq!(
+            again.rust_bridge_artifacts.as_deref(),
+            Some("ghcr.io/org/rust-bridge")
+        );
+        let bad = "export default {\n\
+                 project: { name: \"demo\", version: \"0.1.0\" },\n\
+                 rustBridgeArtifacts: \"ghcr.io/org/rust-bridge@sha256:aaaa\"\n\
+             }\n";
+        assert!(parse_config(bad).is_err());
+    }
+
+    #[test]
     fn artifacts_default_to_none() {
         let c = parse("export default {\n    project: { name: \"demo\", version: \"0.1.0\" }\n}\n");
         assert_eq!(c.artifacts, None);
@@ -4071,6 +4523,192 @@ mod tests {
                 issues.iter().any(|i| i.error && i.code == Code::E108),
                 "{issues:?} for {text}"
             );
+        }
+    }
+
+    fn manifest_with_profiles(body: &str) -> String {
+        format!(
+            "export default {{\n    project: {{ name: \"demo\", version: \"0.1.0\" }},\n    profiles: {{\n{body}\n    }}\n}}\n"
+        )
+    }
+
+    #[test]
+    fn parses_all_profile_names_and_settings() {
+        let text = manifest_with_profiles(concat!(
+            "        default: { lto: \"fat\", jobs: 4, memory_cap: 1024 },\n",
+            "        dev: { lto: \"off\", opt_level: 0, debug: true, native_prefer: \"system\", diagnostics: { backtrace: \"full\", max_frames: 4, max_frames_full: 16 } },\n",
+            "        debug: { debug: true },\n",
+            "        release: { lto: \"thin\" },\n",
+            "        bench: {},\n",
+            "        test: {},\n",
+            "        run: {},\n",
+            "        check: {},\n",
+            "        repl: {}"
+        ));
+        let c = parse(&text);
+        assert_eq!(c.profiles.default.lto, Some(LtoMode::Fat));
+        assert_eq!(c.profiles.default.jobs, Some(4));
+        assert_eq!(c.profiles.default.memory_cap, Some(1024));
+        for name in PROFILE_NAMES {
+            assert!(
+                *name == "default" || c.profiles.modes.contains_key(*name),
+                "missing profile {name}"
+            );
+        }
+        let dev = &c.profiles.modes["dev"];
+        assert_eq!(dev.lto, Some(LtoMode::Off));
+        assert_eq!(dev.opt_level, Some(0));
+        assert_eq!(dev.native_prefer, Some(NativePrefer::System));
+        let diag = dev.diagnostics.as_ref().unwrap();
+        assert_eq!(diag.backtrace, Some(BacktraceMode::Full));
+        assert_eq!(diag.max_frames, Some(4));
+        assert_eq!(diag.max_frames_full, Some(16));
+        assert!(c.profiles.modes["bench"].lto.is_none());
+    }
+
+    #[test]
+    fn accepts_auto_as_alias_for_none_and_serializes_as_none() {
+        let text = manifest_with_profiles("        release: { native_prefer: \"auto\" }");
+        let c = parse(&text);
+        assert_eq!(c.profiles.modes["release"].native_prefer, Some(NativePrefer::None));
+        let out = manifest_to_rnx(&Manifest { project: Some(c.clone()), workspace: None });
+        assert!(out.contains("native_prefer: \"none\""), "{out}");
+        assert!(!out.contains("native_prefer: \"auto\""), "{out}");
+        let back = parse_config(&out).unwrap();
+        assert_eq!(back.profiles.modes["release"].native_prefer, Some(NativePrefer::None));
+    }
+
+    #[test]
+    fn missing_profiles_block_parses_empty() {
+        let c = parse(
+            "export default {\n    project: { name: \"demo\", version: \"0.1.0\" }\n}\n",
+        );
+        assert_eq!(c.profiles, Profiles::default());
+    }
+
+    #[test]
+    fn rejects_bad_profiles_with_e108() {
+        let cases = [
+            (
+                "profiles: { prod: {} }",
+                "unknown profile 'prod'",
+            ),
+            (
+                "profiles: { dev: { ltoz: 1 } }",
+                "unknown key 'ltoz'",
+            ),
+            (
+                "profiles: { release: { lto: \"wide\" } }",
+                "expected 'off', 'thin', or 'fat'",
+            ),
+            (
+                "profiles: { test: { opt_level: 2 } }",
+                "expected 0 or 1",
+            ),
+            (
+                "profiles: { test: { jobs: 0 } }",
+                "expected a positive integer",
+            ),
+            (
+                "profiles: 7",
+                "field 'profiles' must be an object",
+            ),
+            (
+                "profiles: { dev: { native_prefer: \"magic\" } }",
+                "expected 'none', 'system', or 'bundled'",
+            ),
+        ];
+        for (fragment, needle) in cases {
+            let text = format!(
+                "export default {{\n    project: {{ name: \"demo\", version: \"0.1.0\" }},\n    {fragment}\n}}\n"
+            );
+            let err = parse_config(&text).unwrap_err();
+            assert!(err.contains(needle), "{err} for {text}");
+            let issues = validate_manifest_text(&text, None);
+            assert!(
+                issues.iter().any(|i| {
+                    i.error && i.code == Code::E108 && i.message.contains(needle)
+                }),
+                "{issues:?} for {text}"
+            );
+        }
+        let text = manifest_with_profiles("        prod: {}");
+        let err = parse_config(&text).unwrap_err();
+        assert!(
+            err.contains("default, dev, debug, release, bench, test, run, check, repl"),
+            "{err}"
+        );
+        let text = manifest_with_profiles("        dev: { diagnostics: { frames: 2 } }");
+        let err = parse_config(&text).unwrap_err();
+        assert!(err.contains("expected one of backtrace, max_frames, max_frames_full"), "{err}");
+    }
+
+    #[test]
+    fn profiles_round_trip_with_sorted_keys() {
+        let text = manifest_with_profiles(concat!(
+            "        release: { lto: \"thin\", jobs: 2 },\n",
+            "        default: { lto: \"fat\", diagnostics: { backtrace: \"on\", max_frames: 5 } },\n",
+            "        dev: { opt_level: 0, debug: true }"
+        ));
+        let c = parse(&text);
+        let out = manifest_to_rnx(&Manifest { project: Some(c.clone()), workspace: None });
+        let default_pos = out.find("\"default\":").unwrap();
+        let dev_pos = out.find("dev:").unwrap();
+        let release_pos = out.find("release:").unwrap();
+        assert!(default_pos < dev_pos && dev_pos < release_pos, "{out}");
+        let back = parse_config(&out).unwrap();
+        assert_eq!(back.profiles, c.profiles);
+    }
+
+    #[test]
+    fn resolve_merges_layers_and_overrides() {
+        let text = manifest_with_profiles(concat!(
+            "        default: { lto: \"fat\", jobs: 4, opt_level: 1 },\n",
+            "        release: { lto: \"thin\" },\n",
+            "        dev: { lto: \"off\", debug: true }"
+        ));
+        let c = parse(&text);
+        let overrides = crate::config::resolve::CliOverrides::default();
+        let release = c.resolve("release", &overrides).unwrap();
+        assert_eq!(release.lto(), LtoMode::Thin);
+        assert_eq!(release.jobs(), Some(4));
+        assert_eq!(release.source("lto"), crate::config::resolve::SettingSource::ModeProfile);
+        assert_eq!(release.source("jobs"), crate::config::resolve::SettingSource::DefaultProfile);
+        let dev = c.resolve("dev", &overrides).unwrap();
+        assert_eq!(dev.lto(), LtoMode::Off);
+        assert!(dev.debug());
+        let bench = c.resolve("bench", &overrides).unwrap();
+        assert_eq!(bench.lto(), LtoMode::Fat);
+        let overrides = crate::config::resolve::CliOverrides {
+            opt_level: Some(0),
+            lto_disable: Some(true),
+            ..Default::default()
+        };
+        let forced = c.resolve("release", &overrides).unwrap();
+        assert_eq!(forced.opt_level(), 0);
+        assert_eq!(forced.lto(), LtoMode::Off);
+    }
+
+    #[test]
+    fn resolve_ignores_conflicting_environment() {
+        unsafe {
+            std::env::set_var("RNX_RUST_LTO_MODE", "fat");
+            std::env::set_var("RNX_BACKTRACE", "full");
+        }
+        let c = parse(
+            "export default {\n    project: { name: \"demo\", version: \"0.1.0\" }\n}\n",
+        );
+        let overrides = crate::config::resolve::CliOverrides::default();
+        let resolved = c.resolve("release", &overrides).unwrap();
+        assert_eq!(resolved.lto(), LtoMode::Fat);
+        assert_eq!(resolved.backtrace(), BacktraceMode::Auto);
+        assert_eq!(
+            resolved.fingerprint(),
+            crate::config::resolve::ResolvedConfig::default().fingerprint()
+        );
+        unsafe {
+            std::env::remove_var("RNX_RUST_LTO_MODE");
+            std::env::remove_var("RNX_BACKTRACE");
         }
     }
 }

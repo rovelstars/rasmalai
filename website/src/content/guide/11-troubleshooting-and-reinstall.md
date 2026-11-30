@@ -51,13 +51,15 @@ rnx test
 
 `rnx fmt` normalizes layout so you stop chasing whitespace ghosts. `rnx check` revalidates in milliseconds. `rnx test` reruns the suite so you know the fix did not move the failure elsewhere.
 
-**Dependencies went stale.** A `fetch` that worked yesterday fails today, or a type from a git dependency suddenly mismatches. Dependencies resolve into `Project.deplock`; when the lockfile disagrees with the manifests, re-resolve from scratch:
+**Dependencies went stale.** A `fetch` that worked yesterday fails today, or a type from a git dependency suddenly mismatches. Dependencies resolve into `Project.deplock`; when the lockfile disagrees with the manifests and a stale `Project.deplock` is present, re-resolve from scratch:
 
 ```sh
 rm Project.deplock
 rnx fetch
 rnx check
 ```
+
+In a fresh project there is no `Project.deplock` to remove, so skip the `rm` step and start with `rnx fetch`.
 
 **The standard library cache went stale.** An `@std/*` import fails with the registry named, or `rnx doctor` reports missing packages. The binary carries no library sources, so everything `@std/*` comes from the global cache (`~/.cache/rnx`, or `$RNX_CACHE_HOME` when set). Check it, then repair it:
 
@@ -68,10 +70,10 @@ rnx doctor --repair-std
 
 `rnx download` re-seeds the same cache from scratch: that is also the recovery when you installed while offline.
 
-**The editor disagrees with the terminal.** Stale squiggles, completions from another era. The language server is almost always holding onto a closed project. Restart it through the setup command rather than reinstalling anything:
+**The editor disagrees with the terminal.** Stale squiggles, completions from another era. The language server is almost always holding onto a closed project. Restart it through the setup command for your editor, naming the editor explicitly, rather than reinstalling anything:
 
 ```sh
-rnx setup
+rnx setup vscode
 ```
 
 The [editor setup chapter](/guide/09-editor-setup) covers per-editor details.

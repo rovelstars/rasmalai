@@ -1,4 +1,5 @@
 pub mod eval;
+pub mod resolve;
 
 pub use eval::{ConfigContext, ConfigTarget, ConfigValue, eval_expr, eval_module};
 

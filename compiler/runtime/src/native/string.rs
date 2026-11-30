@@ -4,6 +4,23 @@ use super::collections::*;
 use super::io::*;
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_string_from_utf8(ptr: *const u8, len: usize) -> *mut u8 {
+    if ptr.is_null() {
+        return alloc_str("");
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    alloc_str(&String::from_utf8_lossy(bytes))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_string_data(s: *const u8) -> *const u8 {
+    if s.is_null() {
+        return std::ptr::null();
+    }
+    unsafe { s.add(STR_HEADER) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_string_from_cstr(s: *const u8) -> *mut u8 {
     if s.is_null() {
         return str_alloc(0);
@@ -130,6 +147,7 @@ pub unsafe extern "C" fn rnx_any_to_str(any: u64) -> *mut u8 {
         let payload = rnx_any_unbox(any);
         match rnx_any_tag(any) {
             t if t == TAG_INT as u64 => rnx_int_to_str(payload as i64),
+            t if t == TAG_UINT as u64 => rnx_uint_to_str(payload),
             t if t == TAG_BOOL as u64 => rnx_bool_to_str(payload as i64),
             t if t == TAG_FLOAT as u64 => rnx_float_to_str(payload),
             t if t == TAG_STR as u64 => {
@@ -176,6 +194,21 @@ pub unsafe extern "C" fn rnx_eq_any(a: u64, b: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_int_to_str(val: i64) -> *mut u8 {    let text = val.to_string();
+    let bytes = text.as_bytes();
+    let out = str_alloc(bytes.len());
+    if out.is_null() {
+        return out;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(STR_HEADER), bytes.len());
+        out.add(STR_HEADER).add(bytes.len()).write(0);
+        out
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_uint_to_str(val: u64) -> *mut u8 {
+    let text = val.to_string();
     let bytes = text.as_bytes();
     let out = str_alloc(bytes.len());
     if out.is_null() {

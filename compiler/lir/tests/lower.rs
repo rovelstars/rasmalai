@@ -931,6 +931,158 @@ fn Main(): Int {
     assert!(m.functions.iter().any(|f| f.name.contains("wrap")));
 }
 
+fn constructed_classes(m: &lir::instr::Module, function: &str) -> Vec<String> {
+    m.functions
+        .iter()
+        .find(|f| f.name == function)
+        .expect(function)
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .filter_map(|instr| match instr {
+            lir::instr::Instr::ObjNew { class, .. } => Some(m.classes[*class].name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+const GENERIC_COUNTING: &str = r#"class Counting<T> {
+  let value: T
+  init(value: T) { this.value = value }
+  fn value(): T { return this.value }
+}
+#[RustSpecialization(Counting, Int64)]
+class CountingInt64 {
+  let value: Int
+  init(value: Int) { this.value = value }
+  fn value(): Int { return this.value }
+}
+"#;
+
+#[test]
+fn generic_construction_selects_specialized_class() {
+    let m = compile(&format!(
+        "{GENERIC_COUNTING}fn Main(): Int {{
+  let c = new Counting(5)
+  let d = new Counting<Int>(7)
+  if c.value() != 5 {{ return 1 }}
+  if d.value() != 7 {{ return 2 }}
+  return 0
+}}"
+    ));
+    assert_eq!(constructed_classes(&m, "Main"), ["CountingInt64", "CountingInt64"]);
+}
+
+#[test]
+fn explicit_type_name_selects_the_monomorph_with_the_same_slot() {
+    let m = compile(&format!(
+        "{GENERIC_COUNTING}#[RustSpecialization(Counting, Int32)]
+class CountingInt32 {{
+  let value: Int
+  init(value: Int) {{ this.value = value }}
+  fn value(): Int {{ return this.value }}
+}}
+fn Main(): Int {{
+  let small = new Counting<Int32>(5)
+  let wide = new Counting<Int64>(7)
+  let plain = new Counting(9)
+  if small.value() != 5 {{ return 1 }}
+  if wide.value() != 7 {{ return 2 }}
+  if plain.value() != 9 {{ return 3 }}
+  return 0
+}}"
+    ));
+    assert_eq!(
+        constructed_classes(&m, "Main"),
+        ["CountingInt32", "CountingInt64", "CountingInt64"]
+    );
+}
+
+#[test]
+fn annotated_local_uses_the_specialized_class() {
+    let m = compile(&format!(
+        "{GENERIC_COUNTING}fn Main(): Int {{
+  let c: Counting<Int> = new Counting(5)
+  if c.value() != 5 {{ return 1 }}
+  return 0
+}}"
+    ));
+    assert_eq!(constructed_classes(&m, "Main"), ["CountingInt64"]);
+    let main = m.functions.iter().find(|f| f.name == "Main").expect("Main");
+    let calls: Vec<String> = main
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .filter_map(|instr| match instr {
+            lir::instr::Instr::Call { target, .. } => match target {
+                lir::instr::CallTarget::Fn(index) => m.functions.get(*index).map(|f| f.name.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(calls.iter().any(|name| name.contains("CountingInt64.value")), "{calls:?}");
+}
+
+#[test]
+fn annotated_bridge_return_uses_the_specialized_class() {
+    let m = compile(&format!(
+        "{GENERIC_COUNTING}fn wrap(handle: Int, tag: Int): Counting<Int> {{ return new Counting(handle) }}
+fn Main(): Int {{
+  let c: Counting<Int> = wrap(1, 0)
+  if c.value() != 1 {{ return 1 }}
+  return 0
+}}"
+    ));
+    let main = m.functions.iter().find(|f| f.name == "Main").expect("Main");
+    let calls: Vec<String> = main
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .filter_map(|instr| match instr {
+            lir::instr::Instr::Call { target, .. } => match target {
+                lir::instr::CallTarget::Fn(index) => m.functions.get(*index).map(|f| f.name.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(calls.iter().any(|name| name.contains("CountingInt64.value")), "{calls:?}");
+}
+
+#[test]
+fn untagged_class_is_not_a_specialization() {
+    let m = compile(&format!(
+        "{GENERIC_COUNTING}class CountingInt32 {{
+  let value: Int
+  init(value: Int) {{ this.value = value }}
+  fn value(): Int {{ return this.value }}
+}}
+fn Main(): Int {{
+  let c = new Counting<Int32>(5)
+  return c.value()
+}}"
+    ));
+    assert_eq!(constructed_classes(&m, "Main"), ["Counting"]);
+}
+
+#[test]
+fn generic_construction_keeps_erased_class_without_a_specialization() {
+    let m = compile(
+        r#"class Counting<T> {
+  let value: T
+  init(value: T) { this.value = value }
+  fn value(): T { return this.value }
+}
+fn Main(): Int {
+  let c = new Counting(5)
+  let base: Int = c.value()
+  return base
+}"#,
+    );
+    assert_eq!(constructed_classes(&m, "Main"), ["Counting"]);
+}
+
 #[test]
 fn collection_block_rejects_throwing_constructor() {
     let mut m = frontend::parser::Parser::parse_module(

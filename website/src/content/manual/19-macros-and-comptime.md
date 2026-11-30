@@ -124,19 +124,16 @@ let q = p.clone();
 StaticAssert!(2 + 2 == 4, "arithmetic is broken");
 ```
 
-`CompTime!(expression)` in a static initializer evaluates a constant expression or a call to a `#[CompTime]` function, then splices the resulting literal. Lookup tables land in the binary with no runtime cost:
+`CompTime!(expression)` folds a constant expression into a literal before code generation, so the value lands in the binary with no runtime cost. A static initializer is the usual home:
 
 ```rnx
-#[CompTime]
-fn Table(): Array<Int> {
-  return vec![10, 20, 30];
-}
-
 fn Main(): Int {
-  static LUT: Array<Int> = CompTime!(Table());
-  return LUT[0] + LUT[1] + LUT[2];
+  static FACTOR: Int = CompTime!(6 * 7);
+  return FACTOR;
 }
 ```
+
+`rnx check` folds literals and arithmetic over literals. A call to a `#[CompTime]` function folds too, but only where the command has a build-time runner: `rnx build` and `rnx run` do, while `rnx check` does not execute code.
 
 ## User-defined derives
 

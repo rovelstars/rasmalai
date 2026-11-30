@@ -28,6 +28,7 @@ pub extern "C" fn rnx_print_i64(val: i64) {
 pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) {
     let text = match tag {
         TAG_INT => (bits as i64).to_string(),
+        TAG_UINT => bits.to_string(),
         TAG_BOOL => (if bits != 0 { "true" } else { "false" }).to_string(),
         TAG_FLOAT => fmt_float(f64::from_bits(bits)),
         TAG_STR => {
@@ -44,6 +45,7 @@ pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) {
                 let payload = unsafe { rnx_any_unbox(bits) };
                 match inner {
                     TAG_INT => (payload as i64).to_string(),
+                    TAG_UINT => payload.to_string(),
                     TAG_BOOL => (if payload != 0 { "true" } else { "false" }).to_string(),
                     TAG_STR => {
                         if payload == 0 {

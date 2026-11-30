@@ -303,6 +303,12 @@ pub(crate) fn runtime_import_allowed(path: &Path) -> bool {
     if is_std_path(path) {
         return true;
     }
+    if path
+        .components()
+        .any(|component| matches!(component.as_os_str().to_str(), Some("bridge-builds" | "rust-bridge")))
+    {
+        return true;
+    }
     let Some(dir) = owning_package_dir(path) else {
         return false;
     };

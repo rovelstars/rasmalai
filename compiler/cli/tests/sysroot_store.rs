@@ -594,6 +594,7 @@ fn oci_add_installs_a_pack_and_checks_annotations() {
         upstream: format!("musl@sha256:{}", "cd".repeat(32)),
         source: None,
         bytes: archive,
+        ..Default::default()
     }])
     .unwrap();
     let mut files: BTreeMap<String, Vec<u8>> = assembly.manifests.iter().cloned().collect();

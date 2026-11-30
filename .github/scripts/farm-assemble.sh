@@ -59,9 +59,10 @@ def valid_title(value):
 
 
 def role_allowed(kind, role):
-    return ((kind == "binary" and role in ("runtime", "wasm"))
+    return ((kind == "binary" and role in ("runtime", "wasm", "rust-bridge"))
             or (kind == "bindings" and role == "bindgen")
-            or (kind == "media" and role == "media"))
+            or (kind == "media" and role == "media")
+            or (kind == "sysroot" and role == "sysroot"))
 
 
 metas = sorted(f for f in os.listdir(stage) if f.endswith(".meta.json"))
@@ -70,7 +71,7 @@ if not metas:
 
 config = b"{}"
 config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
-seen_targets = set()
+seen_legs = set()
 descriptors = []
 manifest_files = {}
 for meta_name in metas:
@@ -81,9 +82,12 @@ for meta_name in metas:
         if not meta.get(key):
             fail("%s: missing %s" % (meta_name, key))
     target = meta["target"]
-    if target in seen_targets:
-        fail("duplicate target %s" % target)
-    seen_targets.add(target)
+    leg = (target, meta["role"], meta["title"])
+    if leg in seen_legs:
+        fail("duplicate leg %s/%s/%s" % leg)
+    seen_legs.add(leg)
+    if meta["role"] == "rust-bridge" and meta["kind"] != "binary":
+        fail("%s: rust-bridge must use kind binary" % meta_name)
     if not valid_target(target):
         fail("%s: bad target %s" % (meta_name, target))
     if not role_allowed(meta["kind"], meta["role"]):
@@ -117,6 +121,17 @@ for meta_name in metas:
                    "run.rasmalai.role": meta["role"],
                    "run.rasmalai.target": target,
                    "run.rasmalai.upstream": meta["upstream"]}
+    extra = meta.get("annotations", {})
+    if not isinstance(extra, dict):
+        fail("%s: annotations must be an object" % meta_name)
+    for key, value in extra.items():
+        allowed = "._-/abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        if (not key or any(c not in allowed for c in key)
+                or not isinstance(value, str) or any(c.isspace() for c in value)):
+            fail("%s: bad extra annotation %s" % (meta_name, key))
+        if key in annotations:
+            fail("%s: extra annotation %s conflicts with a required annotation" % (meta_name, key))
+        annotations[key] = value
     descriptors.append({"mediaType": "application/vnd.oci.image.manifest.v1+json",
                         "digest": manifest_digest,
                         "size": len(manifest_bytes),
@@ -135,7 +150,19 @@ with open(os.path.join(out, "blobs", config_digest[7:]), "wb") as fh:
 with open(os.path.join(out, "index.json"), "wb") as fh:
     fh.write(index_bytes)
 for hexpart, body in manifest_files.items():
-    with open(os.path.join(out, "manifests", hexpart + ".json"), "wb") as fh:
+    for name in (hexpart, hexpart + ".json"):
+        with open(os.path.join(out, "manifests", name), "wb") as fh:
+            fh.write(body)
+for meta_name in metas:
+    with open(os.path.join(stage, meta_name)) as fh:
+        blob = json.load(fh)["blob"]
+    blob_path = os.path.join(stage, blob)
+    if not os.path.isfile(blob_path):
+        fail("missing blob %s" % blob)
+    with open(blob_path, "rb") as fh:
+        body = fh.read()
+    hexpart = hashlib.sha256(body).hexdigest()
+    with open(os.path.join(out, "blobs", hexpart), "wb") as fh:
         fh.write(body)
 with open(os.path.join(out, "digest.txt"), "w") as fh:
     fh.write(digest + "\n")

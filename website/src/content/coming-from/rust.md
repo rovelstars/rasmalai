@@ -168,9 +168,10 @@ try {
 ## Builds
 
 `cargo check` warms up; `rnx check` finishes. The edit loop runs the
-Cranelift JIT: `rnx run` compiles in memory and never writes a binary, a
-hot-reload swap turns around in about 7 ms, and `rnx check` typechecks with
-no codegen at all. `rnx build` writes the optimized LLVM artifact, and
-`rnx build --debug` writes an unoptimized one with symbols when you need a
-debugger. The proving-ground chart plots both artifacts. Keep your mental
-model of ownership. Lose the wait.
+Cranelift JIT: `rnx run` compiles in memory and never writes a binary, and
+`rnx check` typechecks with no codegen at all. `rnx build` writes the
+optimized LLVM artifact, and `rnx build --debug` writes an unoptimized one
+with symbols when you need a debugger. The proving-ground chart plots those
+two AOT build modes, not `rnx run`, and reads `/api/benchmarks` at runtime;
+the monthly `.github/workflows/benchmarks.yml` job refreshes the snapshot.
+Keep your mental model of ownership. Lose the wait.

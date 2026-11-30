@@ -793,7 +793,6 @@ pub extern "C" fn cpu_render(w: i32, h: i32, list: *const u8, len: i32, out: *mu
                     &Rect::new(*x, *y, x + w, y + h),
                     *radius as f32,
                     *std_dev as f32,
-                    false,
                 );
             }
             Command::RoundRectGradient {
@@ -1092,6 +1091,39 @@ pub extern "C" fn cpu_wait_images(timeout_ms: i64) -> i64 {
         };
         thread::sleep(sleep);
     }
+}
+
+pub fn render(w: i64, h: i64, list: &[u8], out: &mut [u8]) -> i64 {
+    if w <= 0 || h <= 0 || w > u16::MAX as i64 || h > u16::MAX as i64 {
+        return -1;
+    }
+    let needed = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
+    if needed.is_none_or(|n| out.len() < n || list.len() > i32::MAX as usize) {
+        return -1;
+    }
+    cpu_render(w as i32, h as i32, list.as_ptr(), list.len() as i32, out.as_mut_ptr())
+}
+
+pub fn abi_version() -> i64 {
+    cpu_abi_version()
+}
+
+pub fn register_font(id: i64, name: &str, data: &[u8]) -> i64 {
+    if id < i32::MIN as i64 || id > i32::MAX as i64
+        || name.len() > i32::MAX as usize
+        || data.len() > i32::MAX as usize
+    {
+        return -1;
+    }
+    cpu_register_font(id as i32, name.as_ptr(), name.len() as i32, data.as_ptr(), data.len() as i32)
+}
+
+pub fn image_pending() -> i64 {
+    cpu_image_pending()
+}
+
+pub fn wait_images(timeout_ms: i64) -> i64 {
+    cpu_wait_images(timeout_ms)
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use std::fmt;
 
+pub mod backtrace;
 pub mod theme;
 pub mod tree_hook;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,11 +51,13 @@ pub enum Code {
     E303,
     E304,
     E305,
+    E306,
     E402,
     E501,
     W104,
     W108,
     W109,
+    W110,
     W201,
     W202,
     W204,
@@ -106,6 +109,7 @@ impl Code {
             Code::E303 => "E303",
             Code::E304 => "E304",
             Code::E305 => "E305",
+            Code::E306 => "E306",
             Code::E402 => "E402",
             Code::E501 => "E501",
             Code::S101 => "S101",
@@ -117,6 +121,7 @@ impl Code {
             Code::W104 => "W104",
             Code::W108 => "W108",
             Code::W109 => "W109",
+            Code::W110 => "W110",
             Code::W201 => "W201",
             Code::W202 => "W202",
             Code::W204 => "W204",
@@ -131,7 +136,7 @@ impl Code {
     }
 
     pub fn is_warning(self) -> bool {
-        matches!(self, Code::W104 | Code::W108 | Code::W109 | Code::W201 | Code::W202 | Code::W204 | Code::W205 | Code::W206 | Code::P201 | Code::P202 | Code::P203)
+        matches!(self, Code::W104 | Code::W108 | Code::W109 | Code::W110 | Code::W201 | Code::W202 | Code::W204 | Code::W205 | Code::W206 | Code::P201 | Code::P202 | Code::P203)
     }
 
     pub fn is_perf_note(self) -> bool {
@@ -174,6 +179,7 @@ impl Code {
             Code::E303 => "undefined variable",
             Code::E304 => "return type mismatch",
             Code::E305 => "implicit Float/FastFloat mix",
+            Code::E306 => "unsigned integer type or range error",
             Code::E402 => "schema mismatch in typed file import",
             Code::E501 => "missing publisher token",
             Code::S101 => "capability mismatch",
@@ -185,6 +191,7 @@ impl Code {
             Code::W104 => "self-capturing closure",
             Code::W108 => "mutual strong fields",
             Code::W109 => "allowed cycle never cleared",
+            Code::W110 => "Rust item cannot be wrapped",
             Code::W201 => "unrecognized manifest section or field",
             Code::W202 => "unneeded unsafe block",
             Code::W204 => "deprecated `pub` visibility",
@@ -230,6 +237,7 @@ impl Code {
             "E303" => Code::E303,
             "E304" => Code::E304,
             "E305" => Code::E305,
+            "E306" => Code::E306,
             "E402" => Code::E402,
             "E501" => Code::E501,
             "S101" => Code::S101,
@@ -241,6 +249,7 @@ impl Code {
             "W104" => Code::W104,
             "W108" => Code::W108,
             "W109" => Code::W109,
+            "W110" => Code::W110,
             "W201" => Code::W201,
             "W202" => Code::W202,
             "W204" => Code::W204,
@@ -293,6 +302,7 @@ pub const ALL: &[Code] = &[
     Code::E303,
     Code::E304,
     Code::E305,
+    Code::E306,
     Code::E402,
     Code::E501,
     Code::S101,
@@ -304,6 +314,7 @@ pub const ALL: &[Code] = &[
     Code::W104,
     Code::W108,
     Code::W109,
+    Code::W110,
     Code::W201,
     Code::W202,
     Code::W204,

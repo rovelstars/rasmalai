@@ -553,6 +553,7 @@ mod add;
 mod audit;
 mod bench;
 mod bindgen;
+mod bridge;
 mod build;
 mod cache;
 mod check;
@@ -590,6 +591,7 @@ use self::add::run_add;
 use self::audit::run_audit;
 use self::bench::run_bench;
 use self::bindgen::run_bindgen;
+use self::bridge::run_bridge;
 use self::build::run_build;
 use self::cache::{run_cache, run_clean};
 use self::check::run_check;
@@ -757,6 +759,9 @@ pub(super) fn dispatch(
                 gzip,
             } => {
                 run_pack(package, out_dir, gzip);
+            }
+            cli::args::Command::Bridge { action } => {
+                run_bridge(action);
             }
             cli::args::Command::Publish { registry, token, artifact } => {
                 run_publish(registry, token, artifact);

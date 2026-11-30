@@ -1,24 +1,14 @@
 ---
 title: Getting started
-description: Import @std/app, run a first frame, and open a window.
+description: Build the @std/app check and read its text backend results.
 section: Getting started
 order: 10
 ---
 
 # Getting started with @std/app
 
-The package ships with the compiler, so there is no install step. Import it
-next to the `@std/ui` values your view uses:
-
-```rnx
-import { App } from "@std/app"
-import { Page, Text } from "@std/ui"
-```
-
-`@std/app` supplies the window and frame loop. `@std/ui` supplies `Page`,
-`Text`, `Button`, and the rest of the view values.
-
-## Copy this
+This package is the standard library app framework. Import it next to the
+`@std/ui` values your view uses:
 
 ```rnx
 import { App } from "@std/app"
@@ -32,54 +22,31 @@ fn Main(): Int {
 }
 ```
 
-Run it with the Cranelift backend, which is the `rnx run` default:
+From the repository root, set the vendor directory and the native library
+paths:
 
 ```sh
-rnx run
-```
-
-The program opens a Wayland window titled `Hello` and draws one label. `Escape`
-closes the window unless a dialog is open. `App.show()` returns the host status:
-zero means the loop ended normally.
-
-Native UI apps need the wrapper libraries. From the repository root, build the
-wrappers and point the loader at the prefix:
-
-```sh
-compiler/stdlib/src/app/tools/build-wrappers.sh
+export RNX_VENDOR_DIR="$PWD/compiler/stdlib/src"
 export PKG_CONFIG_PATH="$PWD/.rnx-cache/wrappers:$PKG_CONFIG_PATH"
 export LD_LIBRARY_PATH="$PWD/.rnx-cache/wrappers:$LD_LIBRARY_PATH"
-rnx run
 ```
 
-The interpreter's foreign-call path does not accept `Float`, so use a compiled
-backend for any app that calls the runtime. Cranelift and LLVM both work.
+Then build the release check from the package directory:
 
-## Check a frame without a window
-
-A frame needs no compositor. This version builds the same view, encodes it, and
-prints the node and record counts:
-
-```rnx
-import { App } from "@std/app"
-import { Page, Text } from "@std/ui"
-
-fn Main(): Int {
-    let app = App.launchView("Hello", 320, 240, () => Page(title: "Hello") {
-        Text("Hello from @std/app")
-    })
-    let frame = app.frame()
-    println!(frame.stats())
-    return 0
-}
+```text
+rnx lock
+rnx build src/main.rnx
 ```
 
-The output starts with `nodes`, `records`, `bytes`, `dropped`, and then the
-build, layout, paint, and total timings. No window is opened, so this shape fits
-a test or a machine without a display.
+The release executable is named `_std_app`. `src/main.rnx` imports the package
+through `@std/app`, so the compiler resolves it as a standard library module.
+That matters for the `runtime "dev"` import in `lib.rnx`: a copy of the package
+outside the standard library cannot import the internal tick.
 
-## Keep going
+`src/main.rnx` measures two strings, measures italic and bold variants, builds
+one headless frame, and checks the node through `Driver`. All text calls come
+from generated parley wrappers; see the overview for the remaining limits.
 
-Read [Frames and damage](guides/frames-and-damage) to draw the frame, inspect
-pixels, and understand the damage list. If you want the window loop first, open
-[Windows](guides/windows).
+To use the package from another project, put the standard library sources on
+`RNX_VENDOR_DIR` and import `@std/app`. The consumer does not declare `parley`
+itself.

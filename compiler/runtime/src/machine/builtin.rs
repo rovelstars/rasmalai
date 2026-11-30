@@ -1,4 +1,47 @@
 use super::*;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+static SCHED_TASKS: LazyLock<Mutex<BTreeMap<u64, (i64, Value)>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static SCHED_BY_ID: LazyLock<Mutex<BTreeMap<i64, u64>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static NEXT_SCHED_OWNER: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static SCHED_OWNER: u64 = NEXT_SCHED_OWNER.fetch_add(1, Ordering::Relaxed);
+}
+
+static SCHED_VALUES: std::sync::LazyLock<std::sync::Mutex<BTreeMap<u64, Value>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
+static SCHED_VALUE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn sched_store_value(v: &Value) -> u64 {
+    let n = SCHED_VALUE_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let token = 0x4000_0000_0000_0000u64 | (n << 3);
+    if let Ok(mut m) = SCHED_VALUES.lock() {
+        m.insert(token, v.clone());
+    }
+    token
+}
+
+fn sched_value_from_raw(raw: u64) -> Value {
+    if raw == 0 {
+        return Value::Null;
+    }
+    let tag = unsafe { crate::native::rnx_any_tag(raw) };
+    let payload = unsafe { crate::native::rnx_any_unbox(raw) };
+    match tag {
+        t if t == crate::native::TAG_BOOL as u64 => Value::Bool(payload != 0),
+        t if t == crate::native::TAG_FLOAT as u64 => {
+            Value::Float(f64::from_bits(payload), lir::instr::FloatKind::Strict)
+        }
+        t if t == crate::native::TAG_STR as u64 => {
+            Value::Str(crate::native::native_str(payload as *const u8))
+        }
+        _ => Value::Int(payload as i64),
+    }
+}
 
 impl<'a> Machine<'a> {
     pub(super) fn builtin(&mut self, name: &str, args: Vec<Value>, span: Span) -> Result<Value, ExecError> {
@@ -823,6 +866,54 @@ impl<'a> Machine<'a> {
                 [Value::Int(handle)] => Ok(Value::Int(crate::native::reactor::net_close(*handle))),
                 _ => Err(self.native_value_error(span)),
             },
+            "__rnx_reactor_bind_connect" => match args.as_slice() {
+                [Value::Int(handle), Value::Int(task)] => Ok(Value::Int(unsafe {
+                    crate::native::reactor::__rnx_reactor_bind_connect(*handle, *task)
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_reactor_bind_recv" => match args.as_slice() {
+                [Value::Int(handle), Value::Int(max), Value::Int(task)] => Ok(Value::Int(unsafe {
+                    crate::native::reactor::__rnx_reactor_bind_recv(*handle, *max, *task)
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_reactor_bind_send" => match args.as_slice() {
+                [Value::Int(handle), Value::Int(byte), Value::Int(task)] => Ok(Value::Int(unsafe {
+                    crate::native::reactor::__rnx_reactor_bind_send(*handle, *byte, *task)
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_reactor_bind_accept" => match args.as_slice() {
+                [Value::Int(handle), Value::Int(task)] => Ok(Value::Int(unsafe {
+                    crate::native::reactor::__rnx_reactor_bind_accept(*handle, *task)
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_reactor_bind_dns" => match args.as_slice() {
+                [Value::Int(slot), Value::Int(task)] => Ok(Value::Int(unsafe {
+                    crate::native::reactor::__rnx_reactor_bind_dns(*slot, *task)
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_reactor_bind_handshake" => match args.as_slice() {
+                [Value::Int(handle), Value::Int(task)] => Ok(Value::Int(unsafe {
+                    crate::native::reactor::tls::__rnx_reactor_bind_handshake(*handle, *task)
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_reactor_bind_tls_recv" => match args.as_slice() {
+                [Value::Int(handle), Value::Int(max), Value::Int(task)] => Ok(Value::Int(unsafe {
+                    crate::native::reactor::tls::__rnx_reactor_bind_tls_recv(*handle, *max, *task)
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_reactor_bind_tls_send" => match args.as_slice() {
+                [Value::Int(handle), Value::Int(byte), Value::Int(task)] => Ok(Value::Int(unsafe {
+                    crate::native::reactor::tls::__rnx_reactor_bind_tls_send(*handle, *byte, *task)
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
             "__rnx_dns_lookup_start" => match args.as_slice() {
                 [Value::Str(host)] => {
                     Ok(Value::Int(crate::native::reactor::dns_lookup_start(host)))
@@ -1197,6 +1288,10 @@ impl<'a> Machine<'a> {
                 [Value::Int(v)] => Ok(Value::Str(v.to_string())),
                 _ => Err(self.native_value_error(span)),
             },
+            "__rnx_uint_to_str" => match args.as_slice() {
+                [Value::UInt(v)] => Ok(Value::Str(v.to_string())),
+                _ => Err(self.native_value_error(span)),
+            },
             "__rnx_bool_to_str" => match args.as_slice() {
                 [Value::Bool(b)] => Ok(Value::Str(b.to_string())),
                 [Value::Int(v)] => Ok(Value::Str((*v != 0).to_string())),
@@ -1314,6 +1409,51 @@ impl<'a> Machine<'a> {
             "__rnx_error_str" => match args.as_slice() {
                 [v] => Ok(Value::Str(v.display())),
                 _ => Err(self.native_value_error(span)),
+            },
+            #[cfg(all(not(target_arch = "wasm32"), not(reactor_stub)))]
+            "__rnx_error_record_message" => match args.as_slice() {
+                [Value::Int(handle)] => Ok(Value::Str(crate::native::error_message_text(*handle))),
+                _ => Ok(Value::Str(String::new())),
+            },
+            #[cfg(all(not(target_arch = "wasm32"), not(reactor_stub)))]
+            "__rnx_error_record_location" => match args.as_slice() {
+                [Value::Int(handle)] => Ok(Value::Str(crate::native::error_location_text(*handle))),
+                _ => Ok(Value::Str(String::new())),
+            },
+            #[cfg(all(not(target_arch = "wasm32"), not(reactor_stub)))]
+            "__rnx_error_record_backtrace" => match args.as_slice() {
+                [Value::Int(handle)] => Ok(Value::Str(crate::native::error_backtrace_text(*handle))),
+                _ => Ok(Value::Str(String::new())),
+            },
+            #[cfg(all(not(target_arch = "wasm32"), not(reactor_stub)))]
+            "__rnx_error_record_kind" => match args.as_slice() {
+                [Value::Int(handle)] => Ok(Value::Int(crate::native::rnx_error_kind(*handle))),
+                _ => Ok(Value::Int(0)),
+            },
+            #[cfg(all(not(target_arch = "wasm32"), not(reactor_stub)))]
+            "__rnx_error_record_origin" => match args.as_slice() {
+                [Value::Int(handle)] => Ok(Value::Int(crate::native::rnx_error_origin(*handle))),
+                _ => Ok(Value::Int(0)),
+            },
+            #[cfg(all(not(target_arch = "wasm32"), not(reactor_stub)))]
+            "__rnx_error_record_frame_count" => match args.as_slice() {
+                [Value::Int(handle)] => Ok(Value::Int(crate::native::rnx_error_frame_count(*handle))),
+                _ => Ok(Value::Int(0)),
+            },
+            #[cfg(all(not(target_arch = "wasm32"), not(reactor_stub)))]
+            "__rnx_error_record_release" => match args.as_slice() {
+                [Value::Int(handle)] => Ok(Value::Int(crate::native::rnx_error_record_release(*handle))),
+                _ => Ok(Value::Int(0)),
+            },
+            #[cfg(all(not(target_arch = "wasm32"), not(reactor_stub)))]
+            "__rnx_error_take_last" => Ok(Value::Int(unsafe { crate::native::rnx_error_take_last() })),
+            "__rnx_async_reject" => match args.as_slice() {
+                [Value::Str(reason), Value::Int(error)] => {
+                    let handle = crate::native::resolve_error_handle(*error);
+                    crate::native::set_pending_error(reason, handle);
+                    Ok(Value::Int(1))
+                }
+                _ => Ok(Value::Int(1)),
             },
             "__rnx_note_type" => Ok(Value::Null),
             "__rnx_io_pretty" => match args.as_slice() {
@@ -1818,6 +1958,134 @@ impl<'a> Machine<'a> {
                     Ok(Value::Null)
                 }
                 _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_future_start" => match args.as_slice() {
+                [Value::Int(poll), Value::Int(done), Value::Int(ptr), Value::Int(pf), Value::Int(df)] => {
+                    Ok(Value::Int(unsafe {
+                        crate::native::__rnx_future_start(*poll, *done, *ptr, *pf, *df)
+                    }))
+                }
+                _ => Ok(Value::Int(-1)),
+            },
+            "__rnx_future_poll" => match args.as_slice() {
+                [Value::Int(id)] => {
+                    Ok(Value::Int(unsafe { crate::native::__rnx_future_poll(*id) }))
+                }
+                _ => Ok(Value::Int(-1)),
+            },
+            "__rnx_future_cancel" => match args.as_slice() {
+                [Value::Int(id)] => {
+                    Ok(Value::Int(unsafe { crate::native::__rnx_future_cancel(*id) }))
+                }
+                _ => Ok(Value::Int(-1)),
+            },
+            name @ ("__rnx_sched_register" | "__rnx_sched_register3") => match args.as_slice() {
+                [Value::Closure(_)] => {
+                    let box_ptr = unsafe { crate::native::rnx_closure_new(0, 0) } as u64;
+                    if box_ptr == 0 {
+                        return Ok(Value::Int(-1));
+                    }
+                    let task = if name == "__rnx_sched_register3" {
+                        unsafe { crate::native::__rnx_sched_register3(box_ptr) }
+                    } else {
+                        unsafe { crate::native::__rnx_sched_register(box_ptr) }
+                    };
+                    unsafe { crate::native::rnx_closure_release(box_ptr as *mut u8) };
+                    if task > 0 {
+                        SCHED_TASKS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(box_ptr, (task, args[0].clone()));
+                        SCHED_BY_ID
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(task, box_ptr);
+                        SCHED_OWNER.with(|owner| {
+                            crate::native::set_task_owner(task, *owner);
+                        });
+                    }
+                    Ok(Value::Int(task))
+                }
+                _ => Ok(Value::Int(-1)),
+            },
+            "__rnx_sched_signal" => match args.as_slice() {
+                [Value::Int(task), value, Value::Int(err)] => {
+                    let raw = sched_store_value(value);
+                    Ok(Value::Int(unsafe {
+                        crate::native::__rnx_sched_signal(*task, raw, *err)
+                    }))
+                }
+                _ => Ok(Value::Int(-1)),
+            },
+            "__rnx_sched_signal_error" => match args.as_slice() {
+                [Value::Int(task), value, Value::Int(err), Value::Int(error)] => {
+                    let raw = sched_store_value(value);
+                    Ok(Value::Int(unsafe {
+                        crate::native::__rnx_sched_signal_error(*task, raw, *err, *error)
+                    }))
+                }
+                _ => Ok(Value::Int(-1)),
+            },
+            "__rnx_sched_after" => match args.as_slice() {
+                [Value::Int(task), Value::Int(ms), value, Value::Int(err)] => {
+                    let raw = sched_store_value(value);
+                    Ok(Value::Int(unsafe {
+                        crate::native::__rnx_sched_after(*task, *ms, raw, *err)
+                    }))
+                }
+                _ => Ok(Value::Int(-1)),
+            },
+            "__rnx_sched_cancel" => match args.as_slice() {
+                [Value::Int(id)] => {
+                    if let Some(box_ptr) = SCHED_BY_ID.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
+                        SCHED_TASKS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&box_ptr);
+                    }
+                    Ok(Value::Int(unsafe { crate::native::__rnx_sched_cancel(*id) }))
+                }
+                _ => Ok(Value::Int(-1)),
+            },
+            "__rnx_sched_drain" => match args.as_slice() {
+                [Value::Int(max)] => {
+                    let mut count = 0i64;
+                    let owner = SCHED_OWNER.with(|o| *o);
+                    while count < *max {
+                        let Some(call) = crate::native::take_native_calls_for(1, owner)
+                            .into_iter()
+                            .next()
+                        else {
+                            break;
+                        };
+                        let entry = SCHED_TASKS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&call.box_ptr);
+                        let value = SCHED_VALUES.lock().ok()
+                            .and_then(|mut m| m.remove(&call.value))
+                            .unwrap_or_else(|| sched_value_from_raw(call.value));
+                        if let Some((task, Value::Closure(c))) = entry {
+                            SCHED_BY_ID
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&task);
+                            let mut argv = vec![value, Value::Int(call.err)];
+                            if call.with_error {
+                                argv.push(Value::Int(call.error));
+                            }
+                            argv.extend(c.captures);
+                            let _ = self.run_fn_public(c.func, argv);
+                        }
+                        unsafe {
+                            crate::native::rnx_closure_release(call.box_ptr as *mut u8);
+                            crate::native::rnx_any_release(call.value);
+                        }
+                        count += 1;
+                    }
+                    Ok(Value::Int(count))
+                }
+                _ => Ok(Value::Int(-1)),
             },
             "__rnx_barrier_wait" => match args.as_slice() {
                 [Value::Int(id), Value::Int(n)] => {

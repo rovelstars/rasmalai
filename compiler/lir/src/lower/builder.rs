@@ -67,6 +67,7 @@ impl<'a> Builder<'a> {
             nub: BTreeSet::new(),
             precise: BTreeMap::new(),
             local_targs: BTreeMap::new(),
+            expected_specialization: None,
             var_targs: BTreeMap::new(),
             targ_log: Vec::new(),
             scope_marks: Vec::new(),

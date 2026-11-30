@@ -33,9 +33,10 @@ pub fn find_rust_lld() -> Result<PathBuf, LinkError> {
     )))
 }
 
-fn stage(inputs: &[LinkInput], dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), LinkError> {
+fn stage(inputs: &[LinkInput], dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<String>), LinkError> {
     let mut objects = Vec::new();
     let mut archives = Vec::new();
+    let mut libs = Vec::new();
     for (index, input) in inputs.iter().enumerate() {
         match input {
             LinkInput::ObjectBytes(bytes) => {
@@ -58,20 +59,25 @@ fn stage(inputs: &[LinkInput], dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>
                 archives.push(path);
             }
             LinkInput::ArchivePath(path) => archives.push(path.clone()),
-            LinkInput::Lib(name) => {
-                return Err(LinkError::Unsupported(format!(
-                    "`-l{name}` is not supported in the LTO link; pass an explicit archive path"
-                )));
-            }
+            LinkInput::Lib(name) => libs.push(name.clone()),
         }
     }
-    Ok((objects, archives))
+    Ok((objects, archives, libs))
+}
+
+fn bridge_archives_first(archives: &mut [PathBuf]) {
+    archives.sort_by_key(|path| {
+        !path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("librnx_rust_bridge"))
+    });
 }
 
 pub fn link_lto(
     inputs: &[LinkInput],
     output: &Path,
     target: &TargetTriple,
+    extra_lib_dirs: &[PathBuf],
 ) -> Result<(), LinkError> {
     let lld = find_rust_lld()?;
     let sysroot = Sysroot::discover(None);
@@ -82,7 +88,12 @@ pub fn link_lto(
     ));
     std::fs::create_dir_all(&dir).map_err(|e| LinkError::Io(e.to_string()))?;
     let result = (|| {
-        let (objects, archives) = stage(inputs, &dir)?;
+        let (objects, mut archives, libs) = stage(inputs, &dir)?;
+        // A bridge built with panic=unwind and the runtime built with
+        // panic=abort both define __rust_start_panic. lld keeps the first
+        // definition, so the bridge archive has to precede the runtime
+        // archive or catch_unwind in generated futures stops working.
+        bridge_archives_first(&mut archives);
         let crt = ["Scrt1.o", "crti.o", "crtbeginS.o"];
         let crt_end = ["crtendS.o", "crtn.o"];
         let mut cmd = Command::new(&lld);
@@ -94,7 +105,7 @@ pub fn link_lto(
             .arg("--allow-multiple-definition")
             .arg("-dynamic-linker")
             .arg("/lib64/ld-linux-x86-64.so.2");
-        for dir in system_search_dirs_for(&sysroot, &target.0) {
+        for dir in system_search_dirs_for(&sysroot, &target.0).into_iter().chain(extra_lib_dirs.iter().cloned()) {
             cmd.arg("-L").arg(dir);
         }
         for name in crt {
@@ -111,7 +122,8 @@ pub fn link_lto(
             let path = system_file_in(&sysroot, &target.0, name)?;
             cmd.arg(path);
         }
-        for lib in ["c", "m", "pthread", "dl", "gcc_s"] {
+        cmd.arg("--no-as-needed");
+        for lib in ["c", "m", "pthread", "dl", "gcc_s"].iter().map(|name| name.to_string()).chain(libs.iter().cloned()) {
             cmd.arg(format!("-l{lib}"));
         }
         cmd.arg("-o").arg(output);
@@ -127,4 +139,25 @@ pub fn link_lto(
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bridge_archives_first;
+    use std::path::PathBuf;
+
+    #[test]
+    fn bridge_archive_precedes_runtime_archive() {
+        let mut archives = vec![
+            PathBuf::from("/link/libruntime_native.a"),
+            PathBuf::from("/link/librnx_rust_bridge.a"),
+            PathBuf::from("/link/libother.a"),
+        ];
+        bridge_archives_first(&mut archives);
+        let names: Vec<_> = archives
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, ["librnx_rust_bridge.a", "libruntime_native.a", "libother.a"]);
+    }
 }

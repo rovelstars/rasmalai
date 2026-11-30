@@ -190,6 +190,7 @@ impl Lower {
         match &target_ty {
             LirType::Str => Ok("String".to_string()),
             LirType::I64 => Ok("Int".to_string()),
+            LirType::U64 => Ok("UInt".to_string()),
             LirType::Bool => Ok("Bool".to_string()),
             LirType::F64(FloatKind::Strict) => Ok("Float".to_string()),
             LirType::F64(FloatKind::Fast) => Ok("FastFloat".to_string()),

@@ -150,7 +150,7 @@ pub enum ComptimeValue {
 impl ComptimeValue {
     pub fn to_expr(&self, span: Span) -> A::Expr {
         match self {
-            ComptimeValue::Int(v) => A::Expr::Int(*v),
+            ComptimeValue::Int(v) => A::Expr::Int(*v as i128),
             ComptimeValue::Float(v) => A::Expr::Float(*v),
             ComptimeValue::Bool(v) => A::Expr::Bool(*v),
             ComptimeValue::Str(s) => str_lit(s, span).node,
@@ -191,6 +191,7 @@ const KNOWN_ATTRS: &[&str] = &[
     "PgoScenario",
     "Macro",
     "Monomorph",
+    "RustSpecialization",
 ];
 
 pub fn is_syntax_macro(name: &str) -> bool {
@@ -928,7 +929,7 @@ fn expand_builtin_a(
             }
             let items: Vec<A::Spanned<A::Expr>> = bytes
                 .iter()
-                .map(|b| A::sp(A::Expr::Int(*b as i64), use_span))
+                .map(|b| A::sp(A::Expr::Int(*b as i128), use_span))
                 .collect();
             let expanded = array_of(items);
             opts.cache_insert(
@@ -952,7 +953,7 @@ pub enum ConstVal {
 impl ConstVal {
     pub fn to_expr(&self, span: Span) -> A::Expr {
         match self {
-            ConstVal::Int(v) => A::Expr::Int(*v),
+            ConstVal::Int(v) => A::Expr::Int(*v as i128),
             ConstVal::Float(v) => A::Expr::Float(*v),
             ConstVal::Bool(v) => A::Expr::Bool(*v),
             ConstVal::Str(s) => str_lit(s, span).node,
@@ -981,7 +982,7 @@ impl ConstVal {
 pub fn eval_const(expr: &A::Expr) -> Result<ConstVal, ()> {
     match expr {
         A::Expr::Bool(b) => Ok(ConstVal::Bool(*b)),
-        A::Expr::Int(i) => Ok(ConstVal::Int(*i)),
+        A::Expr::Int(i) => i64::try_from(*i).map(ConstVal::Int).map_err(|_| ()),
         A::Expr::Float(f) => Ok(ConstVal::Float(*f)),
         e if as_str_lit(e).is_some() => Ok(ConstVal::Str(as_str_lit(e).unwrap_or_default())),
         A::Expr::Unary { op, rhs } => {

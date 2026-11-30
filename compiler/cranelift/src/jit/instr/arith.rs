@@ -7,6 +7,7 @@ impl<M: Module> FnLower<'_, M> {
         };
                 let v = match lit {
                     Lit::Int(i) => b.ins().iconst(types::I64, *i),
+                    Lit::UInt(i) => b.ins().iconst(types::I64, *i as i64),
                     Lit::Bool(v) => b.ins().iconst(types::I64, *v as i64),
                     Lit::Null => b.ins().iconst(types::I64, 0),
                     Lit::Str(text) => self.str_addr(b, text)?,
@@ -129,7 +130,7 @@ impl<M: Module> FnLower<'_, M> {
                 let a = self.val(b, *lhs);
                 let c = self.val(b, *rhs);
                 if matches!(op, ArithOp::Div | ArithOp::Mod) {
-                    return self.lower_checked_div(b, *span, *op, *dst, a, c);
+                    return self.lower_checked_div(b, *span, *op, *dst, a, c, matches!(kind, NumKind::UInt));
                 }
                 let v = match op {
                     ArithOp::Add => b.ins().iadd(a, c),
@@ -144,6 +145,7 @@ impl<M: Module> FnLower<'_, M> {
                         let s = b.ins().band(c, mask);
                         match op {
                             ArithOp::Shl => b.ins().ishl(a, s),
+                            ArithOp::Shr if matches!(kind, NumKind::UInt) => b.ins().ushr(a, s),
                             ArithOp::Shr => b.ins().sshr(a, s),
                             _ => b.ins().ushr(a, s),
                         }
@@ -161,6 +163,7 @@ impl<M: Module> FnLower<'_, M> {
         dst: Local,
         a: cranelift_codegen::ir::Value,
         c: cranelift_codegen::ir::Value,
+        unsigned: bool,
     ) -> Result<(), String> {
         use cranelift_codegen::ir::condcodes::IntCC;
         let is_zero = b.ins().icmp_imm_s(IntCC::Equal, c, 0);
@@ -181,6 +184,14 @@ impl<M: Module> FnLower<'_, M> {
         b.switch_to_block(ok_bb);
         b.seal_block(trap_bb);
         b.seal_block(ok_bb);
+        if unsigned {
+            let v = match op {
+                ArithOp::Div => b.ins().udiv(a, c),
+                _ => b.ins().urem(a, c),
+            };
+            self.set(b, dst, v);
+            return Ok(());
+        }
         let neg_one = b.ins().icmp_imm_s(IntCC::Equal, c, -1);
         let is_min = b.ins().icmp_imm_s(IntCC::Equal, a, i64::MIN);
         let ov = b.ins().band(neg_one, is_min);
@@ -238,13 +249,17 @@ impl<M: Module> FnLower<'_, M> {
                 use cranelift_codegen::ir::condcodes::IntCC;
                 let a = self.val(b, *lhs);
                 let c = self.val(b, *rhs);
-                let cc = match op {
-                    CmpOp::Eq => IntCC::Equal,
-                    CmpOp::NotEq => IntCC::NotEqual,
-                    CmpOp::Lt => IntCC::SignedLessThan,
-                    CmpOp::LtEq => IntCC::SignedLessThanOrEqual,
-                    CmpOp::Gt => IntCC::SignedGreaterThan,
-                    CmpOp::GtEq => IntCC::SignedGreaterThanOrEqual,
+                let cc = match (op, matches!(kind, NumKind::UInt)) {
+                    (CmpOp::Eq, _) => IntCC::Equal,
+                    (CmpOp::NotEq, _) => IntCC::NotEqual,
+                    (CmpOp::Lt, false) => IntCC::SignedLessThan,
+                    (CmpOp::LtEq, false) => IntCC::SignedLessThanOrEqual,
+                    (CmpOp::Gt, false) => IntCC::SignedGreaterThan,
+                    (CmpOp::GtEq, false) => IntCC::SignedGreaterThanOrEqual,
+                    (CmpOp::Lt, true) => IntCC::UnsignedLessThan,
+                    (CmpOp::LtEq, true) => IntCC::UnsignedLessThanOrEqual,
+                    (CmpOp::Gt, true) => IntCC::UnsignedGreaterThan,
+                    (CmpOp::GtEq, true) => IntCC::UnsignedGreaterThanOrEqual,
                 };
                 let t = b.ins().icmp(cc, a, c);
                 let v = b.ins().uextend(types::I64, t);
@@ -299,8 +314,22 @@ impl<M: Module> FnLower<'_, M> {
                         self.set(b, *dst, r);
                     }
                     ConvertKind::FloatToInt => {
+                        use cranelift_codegen::ir::condcodes::FloatCC;
                         let f = b.ins().bitcast(types::F64, MemFlagsData::new(), v);
-                        let i = b.ins().fcvt_to_sint(types::I64, f);
+                        let upper = b.ins().f64const(9223372036854775808.0_f64);
+                        let lower = b.ins().f64const(-9223372036854775808.0_f64);
+                        let zero_f = b.ins().f64const(0.0);
+                        let nan = b.ins().fcmp(FloatCC::Unordered, f, f);
+                        let high = b.ins().fcmp(FloatCC::GreaterThanOrEqual, f, upper);
+                        let low = b.ins().fcmp(FloatCC::LessThan, f, lower);
+                        let nan_or_high = b.ins().bor(nan, high);
+                        let oob = b.ins().bor(nan_or_high, low);
+                        let safe = b.ins().select(oob, zero_f, f);
+                        let converted = b.ins().fcvt_to_sint(types::I64, safe);
+                        let max_i = b.ins().iconst(types::I64, i64::MAX);
+                        let min_i = b.ins().iconst(types::I64, i64::MIN);
+                        let sat_high = b.ins().select(high, max_i, converted);
+                        let i = b.ins().select(low, min_i, sat_high);
                         self.set(b, *dst, i);
                     }
                 }
@@ -357,7 +386,7 @@ impl<M: Module> FnLower<'_, M> {
     }
 
     pub(super) fn lower_vec_extract(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
-        let Instr::VecExtract { dst, vec, lane , ..} = ins else {
+        let Instr::VecExtract { dst, vec, lane, span , ..} = ins else {
             return Err("unreachable".to_string());
         };
                 let v = self.val(b, *vec);
@@ -372,10 +401,16 @@ impl<M: Module> FnLower<'_, M> {
                 let trap_bb = b.create_block();
                 b.ins().brif(oob, trap_bb, &[], ok_bb, &[]);
                 b.switch_to_block(trap_bb);
-                let callee = self.module.declare_func_in_func(self.panic_str, &mut b.func);
+                let callee = self.module.declare_func_in_func(self.fatal_span, &mut b.func);
                 let msg = self.str_addr(b, "vector lane out of range")?;
-                b.ins().call(callee, &[msg]);
-                b.ins().jump(ok_bb, &[]);
+                let start = b.ins().iconst(types::I64, span.start as i64);
+                let end = b.ins().iconst(types::I64, span.end as i64);
+                b.ins().call(callee, &[msg, start, end]);
+                let mut rs = Vec::with_capacity(self.ret_slots);
+                for _ in 0..self.ret_slots {
+                    rs.push(b.ins().iconst(types::I64, 0));
+                }
+                b.ins().return_(&rs);
                 b.switch_to_block(ok_bb);
                 b.seal_block(trap_bb);
                 b.seal_block(ok_bb);
@@ -498,9 +533,11 @@ impl<M: Module> FnLower<'_, M> {
                 let p1 = b.ins().fmul(a1, c1);
                 let p2 = b.ins().fmul(a2, c2);
                 let p3 = b.ins().fmul(a3, c3);
-                let s01 = b.ins().fadd(p0, p1);
-                let s23 = b.ins().fadd(p2, p3);
-                let s = b.ins().fadd(s01, s23);
+                let s = b.ins().f32const(0.0);
+                let s = b.ins().fadd(s, p0);
+                let s = b.ins().fadd(s, p1);
+                let s = b.ins().fadd(s, p2);
+                let s = b.ins().fadd(s, p3);
                 let r = self.i64_of_f32(b, s);
                 self.set(b, *dst, r);
         Ok(())

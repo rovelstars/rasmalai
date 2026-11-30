@@ -85,16 +85,17 @@ pub(super) fn run_run(path: Option<std::path::PathBuf>, entry: String, package: 
                     );
                     std::process::exit(1);
                 }
-                RunOutcome::Uncaught { message, span, func } => {
-                    let trace = cli::report::uncaught_trace(
-                        std::path::Path::new(&target.entry),
-                        span,
-                        func.as_deref(),
-                    );
+                RunOutcome::Uncaught { message, trace, .. } => {
                     eprint!("{}", cli::report::render_uncaught(&message, &trace));
                     std::process::exit(1);
                 }
-                RunOutcome::Fatal { message: m, span, func } => {
+                RunOutcome::Fatal {
+                    message: m,
+                    span,
+                    func,
+                    trace,
+                    omitted_frames,
+                } => {
                     eprint!(
                         "{}",
                         cli::report::render_runtime_error(
@@ -102,7 +103,9 @@ pub(super) fn run_run(path: Option<std::path::PathBuf>, entry: String, package: 
                             &format!("fatal: {m}"),
                             std::path::Path::new(&target.entry),
                             span,
-                            func.as_deref()
+                            func.as_deref(),
+                            &trace,
+                            omitted_frames
                         )
                     );
                     std::process::exit(1);

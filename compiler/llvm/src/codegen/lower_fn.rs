@@ -119,8 +119,11 @@ pub(super) fn build_module_subset<'ctx>(
             }
         }
     }
+    let used_foreign = lir::instr::used_native_symbols_pairs(lir);
     for f in &lir.foreign {
-        if funcs.contains_key(&f.symbol) {
+        if funcs.contains_key(&f.symbol)
+            || !used_foreign.contains(&(f.lib.clone(), f.symbol.clone()))
+        {
             continue;
         }
         let i64t = context.i64_type();
@@ -131,7 +134,7 @@ pub(super) fn build_module_subset<'ctx>(
         let mut cparams: Vec<BasicMetadataTypeEnum> = Vec::with_capacity(f.params.len());
         for p in &f.params {
             cparams.push(match p {
-                LirType::I64 => i64t.into(),
+                LirType::I64 | LirType::U64 | LirType::Any => i64t.into(),
                 LirType::I8 | LirType::Bool => i8t.into(),
                 LirType::F64(_) => f64t.into(),
                 LirType::Pointer(_) => ptr_t.into(),
@@ -145,7 +148,7 @@ pub(super) fn build_module_subset<'ctx>(
         }
         let cty = match &f.ret {
             LirType::Void => void_t.fn_type(&cparams, false),
-            LirType::I64 => i64t.fn_type(&cparams, false),
+            LirType::I64 | LirType::U64 => i64t.fn_type(&cparams, false),
             LirType::I8 | LirType::Bool => i8t.fn_type(&cparams, false),
             LirType::F64(_) => f64t.fn_type(&cparams, false),
             LirType::Pointer(_) => ptr_t.fn_type(&cparams, false),
@@ -219,6 +222,7 @@ pub(super) fn build_module_subset<'ctx>(
         None,
     );
     module.add_function("rnx_int_to_str", ptr_t.fn_type(&[i64t.into()], false), None);
+    module.add_function("rnx_uint_to_str", ptr_t.fn_type(&[i64t.into()], false), None);
     module.add_function(
         "rnx_float_to_str",
         ptr_t.fn_type(&[i64t.into()], false),
@@ -1253,7 +1257,13 @@ pub(super) fn build_module_subset<'ctx>(
     module.add_function("rnx_any_tag", i64t.fn_type(&[i64t.into()], false), None);
     module.add_function("rnx_obj_class", i64t.fn_type(&[i64t.into()], false), None);
     module.add_function("rnx_error_set", void_t.fn_type(&[i64t.into()], false), None);
+    module.add_function(
+        "rnx_async_reject",
+        i64t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
     module.add_function("rnx_error_take", i64t.fn_type(&[], false), None);
+    module.add_function("rnx_error_take_last", i64t.fn_type(&[], false), None);
     module.add_function("rnx_error_class", i64t.fn_type(&[i64t.into()], false), None);
     module.add_function("rnx_error_unbox", i64t.fn_type(&[i64t.into()], false), None);
     module.add_function("rnx_error_str", i64t.fn_type(&[i64t.into()], false), None);
@@ -1388,6 +1398,86 @@ pub(super) fn build_module_subset<'ctx>(
             .fn_type(&[i64t.into(), i64t.into()], false),
         None,
     );
+    module.add_function(
+        "__rnx_sched_register",
+        i64t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "__rnx_sched_register3",
+        i64t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "__rnx_sched_signal",
+        i64t.fn_type(&[i64t.into(), i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "__rnx_sched_signal_error",
+        i64t.fn_type(&[i64t.into(), i64t.into(), i64t.into(), i64t.into()], false),
+        None,
+    );
+    for name in [
+        "rnx_error_message",
+        "rnx_error_location",
+        "rnx_error_backtrace",
+        "rnx_error_kind",
+        "rnx_error_origin",
+        "rnx_error_frame_count",
+        "rnx_error_record_release",
+    ] {
+        module.add_function(name, i64t.fn_type(&[i64t.into()], false), None);
+    }
+    module.add_function(
+        "__rnx_sched_after",
+        i64t.fn_type(
+            &[i64t.into(), i64t.into(), i64t.into(), i64t.into()],
+            false,
+        ),
+        None,
+    );
+    module.add_function(
+        "__rnx_sched_drain",
+        i64t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "__rnx_sched_cancel",
+        i64t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "__rnx_future_start",
+        i64t.fn_type(&[i64t.into(), i64t.into(), i64t.into(), i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "__rnx_future_poll",
+        i64t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "__rnx_future_cancel",
+        i64t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    for (name, arity) in [
+        ("__rnx_reactor_bind_connect", 2usize),
+        ("__rnx_reactor_bind_recv", 3),
+        ("__rnx_reactor_bind_send", 3),
+        ("__rnx_reactor_bind_accept", 2),
+        ("__rnx_reactor_bind_dns", 2),
+        ("__rnx_reactor_bind_handshake", 2),
+        ("__rnx_reactor_bind_tls_recv", 3),
+        ("__rnx_reactor_bind_tls_send", 3),
+    ] {
+        module.add_function(
+            name,
+            i64t.fn_type(&vec![i64t.into(); arity], false),
+            None,
+        );
+    }
     let v4f32 = context.f32_type().vec_type(4);
     module.add_function(
         "llvm.minnum.v4f32",
@@ -1587,6 +1677,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
         if !matches!(
             t,
             LirType::I64
+                | LirType::U64
                 | LirType::Bool
                 | LirType::I8
                 | LirType::F64(_)
@@ -1634,7 +1725,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
         for ins in &b.instrs {
             match ins {
                 Instr::Const { lit, .. } => match lit {
-                    Lit::Int(_) | Lit::Bool(_) | Lit::Null | Lit::Str(_) | Lit::Float(..) => {}
+                    Lit::Int(_) | Lit::UInt(_) | Lit::Bool(_) | Lit::Null | Lit::Str(_) | Lit::Float(..) => {}
                 },
                 Instr::Concat { .. } | Instr::ToStr { .. } | Instr::Convert { .. } => {}
                 Instr::Cast { .. } => {}
@@ -1745,6 +1836,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                 | Instr::ArrayLen { .. } => {}
                 Instr::PtrLoad { dst, .. } => match f.locals.get(*dst as usize) {
                     Some(LirType::I64)
+                    | Some(LirType::U64)
                     | Some(LirType::I8)
                     | Some(LirType::F64(_))
                     | Some(LirType::Bool) => {}
@@ -1752,6 +1844,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                 },
                 Instr::PtrStore { val, .. } => match f.locals.get(*val as usize) {
                     Some(LirType::I64)
+                    | Some(LirType::U64)
                     | Some(LirType::I8)
                     | Some(LirType::F64(_))
                     | Some(LirType::Bool) => {}
@@ -1761,6 +1854,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                     for c in captures {
                         match f.locals.get(*c as usize) {
                             Some(LirType::I64)
+                            | Some(LirType::U64)
                             | Some(LirType::Bool)
                             | Some(LirType::Str)
                             | Some(LirType::Closure)
@@ -2106,6 +2200,7 @@ fn lower_fn<'a>(
     let print_val = runtime_fn("rnx_print_val")?;
     let print_str = runtime_fn("rnx_print_str")?;
     let int_to_str = runtime_fn("rnx_int_to_str")?;
+    let uint_to_str = runtime_fn("rnx_uint_to_str")?;
     let float_to_str = runtime_fn("rnx_float_to_str")?;
     let bool_to_str = runtime_fn("rnx_bool_to_str")?;
     let any_to_str = runtime_fn("rnx_any_to_str")?;
@@ -2322,7 +2417,9 @@ fn lower_fn<'a>(
     let any_tag = runtime_fn("rnx_any_tag")?;
     let obj_class = runtime_fn("rnx_obj_class")?;
     let error_set = runtime_fn("rnx_error_set")?;
+    let async_reject = runtime_fn("rnx_async_reject")?;
     let error_take = runtime_fn("rnx_error_take")?;
+    let error_take_last = runtime_fn("rnx_error_take_last")?;
     let error_class = runtime_fn("rnx_error_class")?;
     let error_unbox = runtime_fn("rnx_error_unbox")?;
     let error_str = runtime_fn("rnx_error_str")?;
@@ -2350,6 +2447,33 @@ fn lower_fn<'a>(
     let condvar_notify_one = runtime_fn("rnx_condvar_notify_one")?;
     let condvar_notify_all = runtime_fn("rnx_condvar_notify_all")?;
     let barrier_wait = runtime_fn("rnx_barrier_wait")?;
+    let sched_register = runtime_fn("__rnx_sched_register")?;
+    let sched_register3 = runtime_fn("__rnx_sched_register3")?;
+    let sched_signal = runtime_fn("__rnx_sched_signal")?;
+    let sched_signal_error = runtime_fn("__rnx_sched_signal_error")?;
+    let error_message = runtime_fn("rnx_error_message")?;
+    let error_location = runtime_fn("rnx_error_location")?;
+    let error_backtrace = runtime_fn("rnx_error_backtrace")?;
+    let error_kind = runtime_fn("rnx_error_kind")?;
+    let error_origin = runtime_fn("rnx_error_origin")?;
+    let error_frame_count = runtime_fn("rnx_error_frame_count")?;
+    let error_record_release = runtime_fn("rnx_error_record_release")?;
+    let sched_after = runtime_fn("__rnx_sched_after")?;
+    let sched_drain = runtime_fn("__rnx_sched_drain")?;
+    let sched_cancel = runtime_fn("__rnx_sched_cancel")?;
+    let future_start = runtime_fn("__rnx_future_start")?;
+    let future_poll = runtime_fn("__rnx_future_poll")?;
+    let future_cancel = runtime_fn("__rnx_future_cancel")?;
+    let reactor_binds: Vec<(&str, usize)> = vec![
+        ("__rnx_reactor_bind_connect", 2),
+        ("__rnx_reactor_bind_recv", 3),
+        ("__rnx_reactor_bind_send", 3),
+        ("__rnx_reactor_bind_accept", 2),
+        ("__rnx_reactor_bind_dns", 2),
+        ("__rnx_reactor_bind_handshake", 2),
+        ("__rnx_reactor_bind_tls_recv", 3),
+        ("__rnx_reactor_bind_tls_send", 3),
+    ];
     let vec_minnum = runtime_fn("llvm.minnum.v4f32")?;
     let vec_maxnum = runtime_fn("llvm.maxnum.v4f32")?;
     let vec_sqrt = runtime_fn("llvm.sqrt.v4f32")?;
@@ -2448,6 +2572,7 @@ fn lower_fn<'a>(
         print_val,
         print_str,
         int_to_str,
+        uint_to_str,
         float_to_str,
         bool_to_str,
         any_to_str,
@@ -2730,6 +2855,28 @@ fn lower_fn<'a>(
         defers: Vec::new(),
         defer_base: None,
     };
+    cx.funcs.insert("__rnx_sched_register".to_string(), sched_register);
+    cx.funcs.insert("__rnx_sched_register3".to_string(), sched_register3);
+    cx.funcs.insert("__rnx_sched_signal".to_string(), sched_signal);
+    cx.funcs.insert("__rnx_sched_signal_error".to_string(), sched_signal_error);
+    cx.funcs.insert("__rnx_error_record_message".to_string(), error_message);
+    cx.funcs.insert("__rnx_error_record_location".to_string(), error_location);
+    cx.funcs.insert("__rnx_error_record_backtrace".to_string(), error_backtrace);
+    cx.funcs.insert("__rnx_error_record_kind".to_string(), error_kind);
+    cx.funcs.insert("__rnx_error_record_origin".to_string(), error_origin);
+    cx.funcs.insert("__rnx_error_record_frame_count".to_string(), error_frame_count);
+    cx.funcs.insert("__rnx_error_record_release".to_string(), error_record_release);
+    cx.funcs.insert("__rnx_async_reject".to_string(), async_reject);
+    cx.funcs.insert("__rnx_error_take_last".to_string(), error_take_last);
+    cx.funcs.insert("__rnx_sched_after".to_string(), sched_after);
+    cx.funcs.insert("__rnx_sched_drain".to_string(), sched_drain);
+    cx.funcs.insert("__rnx_sched_cancel".to_string(), sched_cancel);
+    cx.funcs.insert("__rnx_future_start".to_string(), future_start);
+    cx.funcs.insert("__rnx_future_poll".to_string(), future_poll);
+    cx.funcs.insert("__rnx_future_cancel".to_string(), future_cancel);
+    for (name, _) in &reactor_binds {
+        cx.funcs.insert((*name).to_string(), runtime_fn(name)?);
+    }
     for b in &f.blocks {
         lir::instr::walk_instrs(&b.instrs, &mut |ins| {
             if let Instr::Defer { body, .. } = ins {
@@ -2900,6 +3047,24 @@ fn lower_term(cx: &mut FnCx, lir: &Module, term: &Terminator) -> Result<(), Diag
                     let site = cx
                         .builder
                         .build_call(cx.int_to_str, &[v.into()], "")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(x) => {
+                            let ptr = x.into_pointer_value();
+                            cx.builder
+                                .build_ptr_to_int(ptr, cx.context.i64_type(), "")
+                                .map_err(err)?
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(Code::E108, "llvm subset: tostr returned void"));
+                        }
+                    }
+                }
+                LirType::U64 => {
+                    let v = load(cx, *src)?;
+                    let site = cx
+                        .builder
+                        .build_call(cx.uint_to_str, &[v.into()], "")
                         .map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(x) => {

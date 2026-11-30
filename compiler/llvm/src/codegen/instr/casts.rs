@@ -17,6 +17,7 @@ pub(super) fn lower_casts(
             _ => {
                 let v = match lit {
                     Lit::Int(i) => cx.context.i64_type().const_int(*i as u64, true),
+                    Lit::UInt(i) => cx.context.i64_type().const_int(*i, false),
                     Lit::Bool(b) => cx.context.i64_type().const_int(*b as u64, false),
                     Lit::Null => cx.context.i64_type().const_zero(),
                     Lit::Float(f, _) => cx.context.i64_type().const_int(f.to_bits(), false),
@@ -146,11 +147,55 @@ pub(super) fn lower_casts(
                 }
                 ConvertKind::FloatToInt => {
                     let f = double_of(cx, *src)?;
-                    let i = cx
+                    let f64t = cx.context.f64_type();
+                    let i64t = cx.context.i64_type();
+                    let upper = f64t.const_float(9223372036854775808.0);
+                    let lower = f64t.const_float(-9223372036854775808.0);
+                    let zero_f = f64t.const_zero();
+                    let nan = cx
                         .builder
-                        .build_float_to_signed_int(f, cx.context.i64_type(), "i")
+                        .build_float_compare(FloatPredicate::UNO, f, f, "nan")
                         .map_err(err)?;
-                    store(cx, *dst, i.into())?;
+                    let high = cx
+                        .builder
+                        .build_float_compare(FloatPredicate::OGE, f, upper, "high")
+                        .map_err(err)?;
+                    let low = cx
+                        .builder
+                        .build_float_compare(FloatPredicate::OLT, f, lower, "low")
+                        .map_err(err)?;
+                    let oob = cx.builder.build_or(nan, high, "oob").map_err(err)?;
+                    let oob = cx.builder.build_or(oob, low, "oob").map_err(err)?;
+                    let safe = cx
+                        .builder
+                        .build_select(oob, zero_f, f, "safe")
+                        .map_err(err)?
+                        .into_float_value();
+                    let converted = cx
+                        .builder
+                        .build_float_to_signed_int(safe, i64t, "i")
+                        .map_err(err)?;
+                    let sat_high = cx
+                        .builder
+                        .build_select(
+                            high,
+                            i64t.const_int(i64::MAX as u64, false),
+                            converted,
+                            "sat_high",
+                        )
+                        .map_err(err)?
+                        .into_int_value();
+                    let result = cx
+                        .builder
+                        .build_select(
+                            low,
+                            i64t.const_int(i64::MIN as u64, false),
+                            sat_high,
+                            "sat_low",
+                        )
+                        .map_err(err)?
+                        .into_int_value();
+                    store(cx, *dst, result.into())?;
                 }
             }
         }
@@ -192,6 +237,12 @@ pub(super) fn lower_casts(
                     let v = load(cx, *src)?;
                     cx.builder
                         .build_call(cx.int_to_str, &[v.into()], "")
+                        .map_err(err)?
+                }
+                Some(LirType::U64) => {
+                    let v = load(cx, *src)?;
+                    cx.builder
+                        .build_call(cx.uint_to_str, &[v.into()], "")
                         .map_err(err)?
                 }
                 Some(LirType::F64(_)) => {

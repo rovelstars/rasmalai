@@ -139,7 +139,6 @@ const PERMISSIONS = {
 		{ perm: 'fs:write:*', reason: 'AppFiles and AppBundle write caller-provided paths' },
 		{ perm: 'unsafe:ffi', reason: 'app wraps the native host and text ABIs' },
 		{ perm: 'unsafe:raw_memory', reason: 'frame and packet buffers cross the C ABI' },
-		{ perm: 'env:read:RNX_SURFACE_SOCKET', reason: 'selects the surface socket transport' },
 		{ perm: 'env:read:RNX_UI_SCRIPT', reason: 'selects the headless UI script' },
 		{ perm: 'env:read:RNX_INSPECT', reason: 'enables the node inspector overlay' }
 	],

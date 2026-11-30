@@ -98,11 +98,15 @@ pub enum RunOutcome {
         message: String,
         span: Option<diagnostics::Span>,
         func: Option<String>,
+        trace: Vec<diagnostics::backtrace::StackFrame>,
+        omitted_frames: usize,
     },
     Fatal {
         message: String,
         span: Option<diagnostics::Span>,
         func: Option<String>,
+        trace: Vec<diagnostics::backtrace::StackFrame>,
+        omitted_frames: usize,
     },
     Compile(Vec<Diagnostic>),
 }
@@ -194,6 +198,8 @@ pub fn run_source(src: &str, entry: &str, args: Vec<Value>) -> RunResult {
             message: m,
             span: machine.error_span,
             func: machine.error_func.clone(),
+            trace: Vec::new(),
+            omitted_frames: 0,
         },
     };
     RunResult {
@@ -227,6 +233,7 @@ pub fn explain(code: &str) -> Option<(String, String)> {
         Code::E303 => "declare the variable with `let` or check the spelling",
         Code::E304 => "return a value matching the declared return type",
         Code::E305 => "convert explicitly with `.asFast()` or `.asStrict()`",
+        Code::E306 => "use a literal in range, convert with `UInt(x)` or `Int(x)`, or cast explicitly to truncate",
         Code::E117 => "simplify the comptime fn; it ran past the step budget",
         Code::E118 => "flatten the comptime recursion below the depth cap",
         Code::E119 => "split the expansion across smaller macros",
@@ -256,6 +263,7 @@ pub fn explain(code: &str) -> Option<(String, String)> {
         Code::W206 => "declare entries.cabi to pin the C surface",
         Code::W108 => "make one side `GenRef` or add `#[Allow(CyclicReference)]`",
         Code::W109 => "set the field to `null` in `deinit` or a `clear*`/`close*`/`reset*` method",
+        Code::W110 => "open the `.unsupported.md` files named in the warning and adjust or remove the listed Rust items",
     };
     Some((c.title().to_string(), fix.to_string()))
 }
@@ -304,6 +312,10 @@ pub struct FileProgram {
     pub profiler: frontend::profiler::PassProfiler,
     pub debug: Option<llvm::codegen::DebugInfo>,
     pub native_libs: Vec<String>,
+    pub decl_files: diagnostics::DeclFiles,
+    pub fn_lines: std::collections::BTreeMap<String, frontend::modules::FnLine>,
+    pub source_paths: Vec<std::path::PathBuf>,
+    pub root: std::path::PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +357,7 @@ pub fn default_jobs() -> usize {
 }
 
 pub fn resolve_jobs(requested: Option<usize>) -> usize {
+    let requested = frontend::config::resolve::current().jobs().or(requested);
     // Zero is not a usable worker count; fall back to the default.
     match requested {
         Some(n) if n > 0 => n,
@@ -353,7 +366,10 @@ pub fn resolve_jobs(requested: Option<usize>) -> usize {
 }
 
 pub fn resolve_memory_cap(requested: Option<u64>) -> u64 {
-    requested.unwrap_or_else(default_memory_cap)
+    frontend::config::resolve::current()
+        .memory_cap()
+        .or(requested)
+        .unwrap_or_else(default_memory_cap)
 }
 
 pub fn default_memory_cap() -> u64 {
@@ -442,6 +458,23 @@ pub fn load_program_opt(
     entry: &str,
 ) -> Result<FileProgram, Vec<diagnostics::Diagnostic>> {
     load_program_cfg(path, opt_level, entry, &CompileConfig::default())
+}
+
+pub fn imported_rust_configs(entries: &[std::path::PathBuf], jobs: usize) -> Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> {
+    use frontend::rustdep::graph::requests_from_config;
+    for entry in entries {
+        let _ = frontend::modules::ModuleGraph::build_collecting_parallel(entry, jobs.max(1));
+    }
+    let mut dirs: Vec<std::path::PathBuf> = frontend::fetch::used_local_override_dirs()
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs.into_iter()
+        .filter_map(|dir| frontend::project::ProjectConfig::load_from_dir(&dir).ok().flatten().map(|cfg| (dir, cfg)))
+        .filter(|(dir, cfg)| !requests_from_config(cfg, dir).is_empty())
+        .collect()
 }
 
 pub fn load_program_cfg(
@@ -556,7 +589,22 @@ pub fn load_program_cfg(
     }
     let native_libs = lir::instr::native_libs(&lowered);
     let perf_diags = lir::perflint::to_diagnostics(&lowered.perf_lints);
-    Ok(FileProgram { lir: lowered, warnings, perf_diags, profiler, debug, native_libs })
+    let decl_files = frontend::modules::merged_decl_files(&graph);
+    let fn_lines = frontend::modules::fn_lines(&graph);
+    let source_paths = graph.files.iter().map(|f| f.path.clone()).collect();
+    let root = graph.root.clone();
+    Ok(FileProgram {
+        lir: lowered,
+        warnings,
+        perf_diags,
+        profiler,
+        debug,
+        native_libs,
+        decl_files,
+        fn_lines,
+        source_paths,
+        root,
+    })
 }
 
 fn legacy_surface_warnings<'a>(
@@ -1365,6 +1413,25 @@ pub fn set_native_search_paths(
     }
     if let Some(root) = frontend::project::find_workspace_root(std::path::Path::new(entry)) {
         paths.extend(frontend::native::native_search_dirs(&root, prefer, native_libs)?);
+        let bridge_root = root.join(".rnx-cache/rust-bridge");
+        let bridge_lib = format!("lib{}.so", frontend::rustdep::artifact::NATIVE_LIB_NAME);
+        let mut bridge_dirs: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&bridge_root) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                let shared = dir.join(&bridge_lib);
+                if let Ok(meta) = shared.metadata() {
+                    if let Ok(modified) = meta.modified() {
+                        bridge_dirs.push((modified, dir));
+                    }
+                }
+            }
+        }
+        // A refreshed bridge stages a new .so under a new key. Prefer the
+        // newest so the loader binds against the build that has the symbols
+        // the current program needs.
+        bridge_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+        paths.extend(bridge_dirs.into_iter().map(|(_, dir)| dir));
     }
     if !paths.is_empty() {
         runtime::native::set_native_search_paths(paths);
@@ -1394,6 +1461,58 @@ fn uncaught_payload(e: &diagnostics::Diagnostic) -> Option<&str> {
 
 fn fatal_payload(e: &diagnostics::Diagnostic) -> Option<&str> {
     e.message.strip_prefix("fatal: ")
+}
+
+fn finish_trace(
+    mode: frontend::project::BacktraceMode,
+    mut frames: Vec<diagnostics::backtrace::StackFrame>,
+    native: Option<String>,
+    limit: usize,
+    error_handle: i64,
+) -> (Vec<diagnostics::backtrace::StackFrame>, usize) {
+    use frontend::project::BacktraceMode;
+    if mode == BacktraceMode::Off {
+        if error_handle > 0 {
+            runtime::native::rnx_error_record_release(error_handle);
+        }
+        return (Vec::new(), 0);
+    }
+    if matches!(mode, BacktraceMode::On | BacktraceMode::Full)
+        && let Some(text) = native
+    {
+        frames.extend(diagnostics::backtrace::native_frames(&text));
+    }
+    if error_handle > 0 {
+        let location = runtime::native::error_location_text(error_handle);
+        let backtrace = runtime::native::error_backtrace_text(error_handle);
+        frames.extend(report::error_native_frames(&location, &backtrace));
+        runtime::native::rnx_error_record_release(error_handle);
+    }
+    let total = frames.len();
+    let shown = total.min(limit);
+    frames.truncate(limit);
+    (frames, total.saturating_sub(shown))
+}
+
+fn fatal_trace(
+    prog: &FileProgram,
+    mode: frontend::project::BacktraceMode,
+    limit: usize,
+    span: diagnostics::Span,
+) -> (Vec<diagnostics::backtrace::StackFrame>, usize) {
+    let sites = [report::FrameSite {
+        func: None,
+        span: Some(span),
+    }];
+    let frames = report::build_trace(
+        &prog.lir,
+        &prog.decl_files,
+        &prog.source_paths,
+        &prog.fn_lines,
+        &prog.root,
+        &sites,
+    );
+    finish_trace(mode, frames, runtime::native::take_fatal_trace(), limit, 0)
 }
 
 pub fn run_files_cfg(
@@ -1448,25 +1567,85 @@ pub fn run_files_cfg(
     if cfg.perf_map && backend == TestBackend::Interpreter {
         eprintln!("warning: --perf-map needs a JIT backend (cranelift|llvm); ignored");
     }
+    let settings = frontend::config::resolve::current();
+    let mode = settings.backtrace();
+    let frame_limit = if mode == frontend::project::BacktraceMode::Full {
+        settings.max_frames_full()
+    } else {
+        settings.max_frames()
+    };
     prog.profiler.start("codegen");
     let (outcome, output) = match backend {
         TestBackend::Interpreter => {
             let leaked: &'static lir::instr::Module = Box::leak(Box::new(prog.lir));
             let mut machine = Machine::new(leaked);
+            machine.set_trace_limit(settings.max_frames_full());
             prog.profiler.stop();
             prog.profiler.start("exec");
-            let outcome = match machine.call(entry, args) {
-                Ok(v) => RunOutcome::Value(v),
-                Err(ExecError::Throw(v)) => RunOutcome::Uncaught {
-                    message: v.display(),
-                    span: machine.error_span,
-                    func: machine.error_func.clone(),
+            let result = machine.call(entry, args);
+            let pending_message = runtime::native::take_uncaught_message();
+            let error_handle = runtime::native::take_last_error_handle();
+            let sites: Vec<report::FrameSite> = machine
+                .take_backtrace()
+                .into_iter()
+                .rev()
+                .map(|frame| report::FrameSite {
+                    func: Some(frame.func),
+                    span: Some(frame.span),
+                })
+                .collect();
+            let error_span = machine.error_span;
+            let error_func = machine.error_func.clone();
+            let build_rnx = || {
+                report::build_trace(
+                    leaked,
+                    &prog.decl_files,
+                    &prog.source_paths,
+                    &prog.fn_lines,
+                    &prog.root,
+                    &sites,
+                )
+            };
+            let uncaught = |message: String| {
+                let (trace, omitted_frames) = if mode == frontend::project::BacktraceMode::Off {
+                    if error_handle > 0 {
+                        runtime::native::rnx_error_record_release(error_handle);
+                    }
+                    (
+                        report::uncaught_trace(
+                            std::path::Path::new(path),
+                            error_span,
+                            error_func.as_deref(),
+                        ),
+                        0,
+                    )
+                } else {
+                    finish_trace(mode, build_rnx(), None, frame_limit, error_handle)
+                };
+                RunOutcome::Uncaught {
+                    message,
+                    span: error_span,
+                    func: error_func.clone(),
+                    trace,
+                    omitted_frames,
+                }
+            };
+            let outcome = match result {
+                Ok(v) => match pending_message {
+                    Some(message) => uncaught(message),
+                    None => RunOutcome::Value(v),
                 },
-                Err(ExecError::Fatal(m)) => RunOutcome::Fatal {
-                    message: m,
-                    span: machine.error_span,
-                    func: machine.error_func.clone(),
-                },
+                Err(ExecError::Throw(v)) => uncaught(v.display()),
+                Err(ExecError::Fatal(m)) => {
+                    let (trace, omitted_frames) = finish_trace(mode, build_rnx(), None, frame_limit, error_handle);
+                    RunOutcome::Fatal {
+                        message: m,
+                        span: error_span,
+                        func: error_func,
+                        trace,
+                        omitted_frames,
+                    }
+                }
             };
             prog.profiler.stop();
             (outcome, machine.output.clone())
@@ -1484,6 +1663,8 @@ pub fn run_files_cfg(
                                 message: m,
                                 span: None,
                                 func: None,
+                                trace: Vec::new(),
+                                omitted_frames: 0,
                             },
                             output: Vec::new(),
                         };
@@ -1508,24 +1689,42 @@ pub fn run_files_cfg(
             }
             prog.profiler.stop();
             prog.profiler.start("exec");
-            let outcome = match jit.call(entry, &iargs) {
+            let call_result = jit.call(entry, &iargs);
+            let error_handle = runtime::native::take_last_error_handle();
+            let outcome = match call_result {
                 Ok(v) => RunOutcome::Value(Value::Int(v)),
                 Err(e) => match uncaught_payload(&e) {
-                    Some(message) => RunOutcome::Uncaught {
-                        message: message.to_string(),
-                        span: None,
-                        func: None,
-                    },
-                    None => match fatal_payload(&e) {
-                        Some(message) => RunOutcome::Fatal {
+                    Some(message) => {
+                        let (trace, omitted_frames) =
+                            finish_trace(mode, Vec::new(), None, frame_limit, error_handle);
+                        RunOutcome::Uncaught {
                             message: message.to_string(),
-                            span: e.span,
+                            span: None,
                             func: None,
-                        },
+                            trace,
+                            omitted_frames,
+                        }
+                    }
+                    None => match fatal_payload(&e) {
+                        Some(message) => {
+                            let (trace, omitted_frames) = match e.span {
+                                Some(span) => fatal_trace(&prog, mode, frame_limit, span),
+                                None => (Vec::new(), 0),
+                            };
+                            RunOutcome::Fatal {
+                                message: message.to_string(),
+                                span: e.span,
+                                func: None,
+                                trace,
+                                omitted_frames,
+                            }
+                        }
                         None => RunOutcome::Fatal {
                             message: e.message.clone(),
                             span: None,
                             func: None,
+                            trace: Vec::new(),
+                            omitted_frames: 0,
                         },
                     },
                 },
@@ -1541,6 +1740,8 @@ pub fn run_files_cfg(
                         message: "llvm backend passes no args to the entry".to_string(),
                         span: None,
                         func: None,
+                        trace: Vec::new(),
+                        omitted_frames: 0,
                     },
                     output: Vec::new(),
                 };
@@ -1554,17 +1755,32 @@ pub fn run_files_cfg(
                         RunOutcome::Value(Value::Int(v))
                     }
                     Err(e) => match uncaught_payload(&e) {
-                        Some(message) => RunOutcome::Uncaught {
-                            message: message.to_string(),
-                            span: None,
-                            func: None,
-                        },
-                        None => match fatal_payload(&e) {
-                            Some(message) => RunOutcome::Fatal {
+                        Some(message) => {
+                            let handle = runtime::native::take_last_error_handle();
+                            let (trace, omitted_frames) =
+                                finish_trace(mode, Vec::new(), None, frame_limit, handle);
+                            RunOutcome::Uncaught {
                                 message: message.to_string(),
-                                span: e.span,
+                                span: None,
                                 func: None,
-                            },
+                                trace,
+                                omitted_frames,
+                            }
+                        }
+                        None => match fatal_payload(&e) {
+                            Some(message) => {
+                                let (trace, omitted_frames) = match e.span {
+                                    Some(span) => fatal_trace(&prog, mode, frame_limit, span),
+                                    None => (Vec::new(), 0),
+                                };
+                                RunOutcome::Fatal {
+                                    message: message.to_string(),
+                                    span: e.span,
+                                    func: None,
+                                    trace,
+                                    omitted_frames,
+                                }
+                            }
                             None => RunOutcome::Compile(vec![e]),
                         },
                     },
@@ -1573,17 +1789,32 @@ pub fn run_files_cfg(
                 match llvm::codegen::execute(&prog.lir, entry) {
                     Ok(v) => RunOutcome::Value(Value::Int(v)),
                     Err(e) => match uncaught_payload(&e) {
-                        Some(message) => RunOutcome::Uncaught {
-                            message: message.to_string(),
-                            span: None,
-                            func: None,
-                        },
-                        None => match fatal_payload(&e) {
-                            Some(message) => RunOutcome::Fatal {
+                        Some(message) => {
+                            let handle = runtime::native::take_last_error_handle();
+                            let (trace, omitted_frames) =
+                                finish_trace(mode, Vec::new(), None, frame_limit, handle);
+                            RunOutcome::Uncaught {
                                 message: message.to_string(),
-                                span: e.span,
+                                span: None,
                                 func: None,
-                            },
+                                trace,
+                                omitted_frames,
+                            }
+                        }
+                        None => match fatal_payload(&e) {
+                            Some(message) => {
+                                let (trace, omitted_frames) = match e.span {
+                                    Some(span) => fatal_trace(&prog, mode, frame_limit, span),
+                                    None => (Vec::new(), 0),
+                                };
+                                RunOutcome::Fatal {
+                                    message: message.to_string(),
+                                    span: e.span,
+                                    func: None,
+                                    trace,
+                                    omitted_frames,
+                                }
+                            }
                             None => RunOutcome::Compile(vec![e]),
                         },
                     },
@@ -1634,6 +1865,7 @@ pub struct BuildOutput {
     pub objects: Vec<Vec<u8>>,
     pub stages: Vec<(String, f64)>,
     pub native_libs: Vec<String>,
+    pub native_symbols: Vec<String>,
     pub perf_diags: Vec<diagnostics::Diagnostic>,
 }
 
@@ -1671,6 +1903,12 @@ fn build_files_staged_units(
     let opt_level = if release { opt_level.max(1) } else { opt_level };
     let mut prog = load_program_cfg(path, opt_level, entry, cfg)?;
     let entry = resolve_entry(&prog.lir, entry);
+    let native_symbols: Vec<String> = lir::instr::used_native_symbols(
+        &prog.lir,
+        frontend::rustdep::graph::BRIDGE_CRATE_NAME,
+    )
+    .into_iter()
+    .collect();
     let opt = if release {
         llvm::codegen::OptLevel::Release
     } else {
@@ -1704,6 +1942,7 @@ fn build_files_staged_units(
             objects: vec![bytes],
             stages,
             native_libs: prog.native_libs,
+            native_symbols,
             perf_diags: prog.perf_diags,
         });
     }
@@ -1775,7 +2014,7 @@ fn build_files_staged_units(
         .iter()
         .map(|(name, _, dur_ns)| (name.to_string(), *dur_ns as f64 / 1_000_000.0))
         .collect();
-    Ok(BuildOutput { objects: out, stages, native_libs: prog.native_libs, perf_diags: prog.perf_diags })
+    Ok(BuildOutput { objects: out, stages, native_libs: prog.native_libs, native_symbols, perf_diags: prog.perf_diags })
 }
 
 pub fn init_project(name: &str, cwd: &std::path::Path) -> Result<std::path::PathBuf, String> {
@@ -1804,6 +2043,7 @@ pub fn init_project(name: &str, cwd: &std::path::Path) -> Result<std::path::Path
             engine: String::new(),
             targets: Vec::new(),
             capabilities: Vec::new(),
+            profiles: Default::default(),
             entries: frontend::project::Entries {
                 main: frontend::project::DEFAULT_ENTRY.to_string(),
                 lib: None,
@@ -1817,6 +2057,7 @@ pub fn init_project(name: &str, cwd: &std::path::Path) -> Result<std::path::Path
             permissions: None,
             keywords: Vec::new(),
             artifacts: None,
+            rust_bridge_artifacts: None,
             license: None,
             native_pins: std::collections::BTreeMap::new(),
             patch: None,
@@ -2025,6 +2266,7 @@ pub fn lock_scope_with_target(
         }
     };
     let manifest = frontend::project::load_manifest(&scope_root)?.ok_or_else(no_manifest)?;
+    let manifest_snapshot = manifest.clone();
     let mut targets: Vec<String> = manifest
         .project
         .as_ref()
@@ -2046,6 +2288,30 @@ pub fn lock_scope_with_target(
             frontend::deplock::ProjectDepLock::resolve_with(&scope_root, &cfg, prefer)?
         }
     };
+    let entry_paths: Vec<std::path::PathBuf> = match &manifest_snapshot.workspace {
+        Some(ws) => frontend::project::resolve_workspace_members(&scope_root, ws)?
+            .values()
+            .map(|(_, cfg)| scope_root.join(&cfg.entries.main))
+            .collect(),
+        None => manifest_snapshot.project.as_ref()
+            .map(|cfg| vec![scope_root.join(&cfg.entries.main)])
+            .unwrap_or_default(),
+    };
+    let imported = imported_rust_configs(&entry_paths, 1);
+    if !imported.is_empty() {
+        let members_snapshot = manifest_snapshot.workspace.as_ref()
+            .map(|ws| frontend::project::resolve_workspace_members(&scope_root, ws))
+            .transpose()?;
+        let mut configs: Vec<(&std::path::Path, &frontend::project::ProjectConfig)> = match &members_snapshot {
+            Some(members) => members.values().map(|(dir, cfg)| (dir.as_path(), cfg)).collect(),
+            None => manifest_snapshot.project.iter().map(|cfg| (scope_root.as_path(), cfg)).collect(),
+        };
+        configs.extend(imported.iter().map(|(dir, cfg)| (dir.as_path(), cfg)));
+        lock.rust = frontend::deplock::resolve_rust_graph_for_configs(&scope_root, &configs)?;
+        if let Some(name) = manifest_snapshot.project.as_ref().map(|cfg| cfg.name.as_str()) {
+            frontend::deplock::grant_imported_rust_capabilities(&mut lock, name);
+        }
+    }
     targets.sort();
     targets.dedup();
     if let Some(triple) = target {

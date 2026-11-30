@@ -1,18 +1,14 @@
-//! json_stress: generate a ~1 MB document of 20000 flat objects,
+//! json_stress: generate a ~1.4 MB document of 20000 flat objects,
 //! run 5 rounds of JSON.parse + JSON.stringify, checksum the output.
-//! Checksum is the char-code sum of the stringified round-trip, which
-//! is key-order insensitive (stringify may reorder keys).
-//! The document is assembled once with linear ByteBuffer writes so the
-//! run measures parse/serialize work, not builder garbage. Each round
-//! renders the full output into a reused buffer with one stringify call
-//! (same shape as the other languages' one-shot serializers) and folds
-//! the checksum over it. Prints RESULT checksum (exact integer) and
-//! RESULT doclen.
+//! The fixture uses sorted key order, which rnx emits naturally and the
+//! other serializers preserve, so all serialized bytes are identical.
+//! Prints RESULT doclen, RESULT checksum (exact integer) and RESULT out
+//! (the serialized document) for byte-for-byte validation.
 import { ByteBuffer } from "@std/bytes";
 import { JSON } from "@std/json";
 
 fn buildDoc(items: Int): String {
-    let piece = "\{\"id\": 7, \"name\": \"name-7\", \"tags\": [\"a\", \"b\", \"c\"], \"score\": 1.5, \"ok\": true}";
+    let piece = "\{\"id\":7,\"name\":\"name-7\",\"ok\":true,\"score\":1.5,\"tags\":[\"a\",\"b\",\"c\"]}";
     let total = 2 + items * (piece.length() + 1);
     let buf = ByteBuffer.allocate(total);
     let pos = 0;
@@ -52,12 +48,14 @@ fn Main(): Int {
     let cbuf = ByteBuffer.allocate(doc.length());
     let rounds = 0;
     let charsum = 0;
+    let n = 0;
     while rounds < 5 {
         let val = JSON.parse(doc);
-        let n = JSON.stringifyInto(val, cbuf, 0);
+        n = JSON.stringifyInto(val, cbuf, 0);
         charsum = checksumWindow(cbuf, n, charsum);
         rounds = rounds + 1;
     }
     println!("RESULT checksum", charsum);
+    println!("RESULT out", cbuf.readString(0, n));
     return 0;
 }

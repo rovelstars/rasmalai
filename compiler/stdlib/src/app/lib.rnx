@@ -1,14 +1,13 @@
 //! The app framework.
 //!
-//! Windows, GPU, and text live behind wrappers in `wrappers/`. Each wrapper is
-//! a Rust crate with a hand-written C header; `rnx task wrappers` regenerates
-//! the imports from those headers, and the curated surface below is what the
-//! runtime calls.
+//! Windows, GPU, and media live behind C ABI wrappers in `wrappers/`. Text
+//! shaping uses generated wrappers for a `rust:` dependency on parley 0.12.
+//! The curated surface below is what the runtime calls.
 //!
 //! An app owns its surface. `App.frame` builds a tree and encodes a display
 //! list; `App.tick` hands that list to the renderer and returns the pixels. No
 //! frame, damage, or present call reaches app code.
-import { ByteBuffer } from "@std/bytes"
+import { ByteBuffer, UInt8View, UInt32View } from "@std/bytes"
 import { fn __rnx_dev_tick(): Int as devTick } from runtime "dev"
 import { Map } from "@std/collections"
 import {
@@ -47,60 +46,60 @@ import { Env } from "@std/env"
 import { Thread } from "@std/sync"
 import fs from "@std/fs"
 import {
-    fn parley_layout(text: Pointer<Byte>, len: Int, size: Float, maxWidth: Float, maxLines: Int, wrap: Int, ellipsis: Int, out: Pointer<Byte>, cap: Int): Int as parleyLayout,
-    fn parley_layout_styled(text: Pointer<Byte>, len: Int, size: Float, maxWidth: Float, maxLines: Int, wrap: Int, ellipsis: Int, weight: Int, italic: Int, lineHeight: Float, tracking: Float, out: Pointer<Byte>, cap: Int): Int as parleyLayoutStyled,
-    fn parley_layout_rich(text: Pointer<Byte>, len: Int, size: Float, maxWidth: Float, maxLines: Int, wrap: Int, ellipsis: Int, lineHeight: Float, spans: Pointer<Byte>, spanCount: Int, out: Pointer<Byte>, cap: Int): Int as parleyLayoutRich,
-    fn parley_grapheme_next(text: Pointer<Byte>, len: Int, at: Int): Int as parleyGraphemeNext,
-    fn parley_grapheme_prev(text: Pointer<Byte>, len: Int, at: Int): Int as parleyGraphemePrev,
-    fn parley_measure(text: Pointer<Byte>, len: Int, size: Float): Float as parleyMeasure,
-    fn parley_measure_styled(text: Pointer<Byte>, len: Int, size: Float, weight: Int, italic: Int, tracking: Float): Float as parleyMeasureStyled,
-} from native "parley_cabi"
+    FontContext,
+    FontStyleValue,
+    Layout,
+    LayoutContext,
+    LineHeightValue,
+    RangeUsize,
+    StyleProperty,
+    graphemeNext,
+    graphemePrev
+} from "parley"
 import {
-    fn cpu_abi_version(): Int as cpuAbiVersion,
-    fn cpu_render(w: Int, h: Int, list: Pointer<Byte>, len: Int, out: Pointer<Byte>): Int as cpuRender,
-    fn cpu_image_pending(): Int as cpuImagePending,
-    fn cpu_wait_images(timeoutMs: Int): Int as cpuWaitImages,
-    fn cpu_register_font(id: Int, name: Pointer<Byte>, nameLen: Int, data: Pointer<Byte>, dataLen: Int): Int as cpuRegisterFont,
-} from native "cpu_cabi"
+    abiVersion as cpuAbiVersion,
+    imagePending as cpuImagePending,
+    registerFont as cpuRegisterFont,
+    render as cpuRender,
+    waitImages as cpuWaitImages,
+} from "cpu"
 import {
-    fn host_a11y(h: Pointer<Byte>, data: Pointer<Byte>, len: Int): Int as hostA11y,
-    fn host_frame_packet(h: Pointer<Byte>, data: Pointer<Byte>, len: Int): Int as hostFramePacket,
-    fn host_open_window(h: Pointer<Byte>, title: Pointer<Byte>, len: Int, w: Int, hgt: Int): Int as hostOpenWindow,
-    fn host_window_count(h: Pointer<Byte>): Int as hostWindowCount,
-    fn host_window_width(h: Pointer<Byte>, id: Int): Int as hostWindowWidth,
-    fn host_window_height(h: Pointer<Byte>, id: Int): Int as hostWindowHeight,
-    fn host_window_generation(h: Pointer<Byte>, id: Int): Int as hostWindowGeneration,
-    fn host_event_window(h: Pointer<Byte>): Int as hostEventWindow,
-    fn host_present_window(h: Pointer<Byte>, id: Int, list: Pointer<Byte>, len: Int, damage: Pointer<Byte>, count: Int): Int as hostPresentWindow,
-    fn host_abi_version(): Int as hostAbiVersion,
-    fn host_register_font(id: Int, name: Pointer<Byte>, nameLen: Int, data: Pointer<Byte>, dataLen: Int): Int as hostRegisterFont,
-    fn host_set_cursor(h: Pointer<Byte>, shape: Int): Int as hostSetCursor,
-    fn host_address(h: Pointer<Byte>): Int as hostAddress,
-    fn host_clipboard_get(h: Pointer<Byte>, out: Pointer<Byte>, cap: Int): Int as hostClipboardGet,
-    fn host_clipboard_set(h: Pointer<Byte>, text: Pointer<Byte>, len: Int): Int as hostClipboardSet,
-    fn host_close(h: Pointer<Byte>) as hostClose,
-    fn host_event_a(h: Pointer<Byte>): Int as hostEventA,
-    fn host_generation(h: Pointer<Byte>): Int as hostGeneration,
-    fn host_event_b(h: Pointer<Byte>): Int as hostEventB,
-    fn host_event_c(h: Pointer<Byte>): Int as hostEventC,
-    fn host_height(h: Pointer<Byte>): Int as hostHeight,
-    fn host_ime_disable(h: Pointer<Byte>) as hostImeDisable,
-    fn host_ime_enable(h: Pointer<Byte>, x: Int, y: Int, w: Int, hgt: Int): Int as hostImeEnable,
-    fn host_pointer_capture(h: Pointer<Byte>, mode: Int): Int as hostPointerCapture,
-    fn host_surface_socket_open(path: Pointer<Byte>, len: Int, id: Int, w: Int, h: Int): Int as hostSurfaceSocketOpen,
-    fn host_surface_socket_commit(h: Pointer<Byte>, list: Pointer<Byte>, len: Int, packet: Pointer<Byte>, packetLen: Int, damage: Pointer<Byte>, count: Int): Int as hostSurfaceSocketCommit,
-    fn host_surface_socket_close(h: Pointer<Byte>) as hostSurfaceSocketClose,
-    fn host_open(title: Pointer<Byte>, titleLen: Int, width: Int, height: Int, backend: Int): Pointer<Byte> as hostOpen,
-    fn host_present(h: Pointer<Byte>, list: Pointer<Byte>, len: Int, damage: Pointer<Int>, count: Int): Int as hostPresent,
-    fn host_capture(h: Pointer<Byte>, out: Pointer<Byte>, cap: Int): Int as hostCapture,
-    fn host_pump_timeout(h: Pointer<Byte>, block: Int): Int as hostPumpTimeout,
-    fn host_pump_for(h: Pointer<Byte>, ms: Int): Int as hostPumpFor,
-    fn host_request_frame(h: Pointer<Byte>): Int as hostRequestFrame,
-    fn host_wait_frame(h: Pointer<Byte>, ms: Int): Int as hostWaitFrame,
-    fn host_render_offscreen(w: Int, h: Int, list: Pointer<Byte>, len: Int, out: Pointer<Byte>): Int as hostRenderOffscreen,
-    fn host_text_byte(h: Pointer<Byte>, index: Int): Int as hostTextByte,
-    fn host_width(h: Pointer<Byte>): Int as hostWidth,
-} from native "host_cabi"
+    hostA11y,
+    hostFramePacket,
+    hostOpenWindow,
+    hostWindowCount,
+    hostWindowWidth,
+    hostWindowHeight,
+    hostWindowGeneration,
+    hostEventWindow,
+    hostPresentWindow,
+    hostAbiVersion,
+    hostRegisterFont,
+    hostSetCursor,
+    hostAddress,
+    hostClipboardGet,
+    hostClipboardSet,
+    hostClose,
+    hostEventA,
+    hostGeneration,
+    hostEventB,
+    hostEventC,
+    hostHeight,
+    hostImeDisable,
+    hostImeEnable,
+    hostPointerCapture,
+    hostOpen,
+    hostPresent,
+    hostCapture,
+    hostRequestFrame,
+    hostRenderOffscreen,
+    hostTextByte,
+    hostWidth,
+    hostStop,
+    hostSetStatus,
+    HostHandlerImpl,
+    hostRun,
+} from "host_rust"
 
 /** The GPU backend an app asks for. Auto prefers Vulkan and falls back to GL. */
 pub enum Renderer {
@@ -136,12 +135,7 @@ pub fn measureText(s: String, size: Float): Float {
     if s == "" {
         return 0.0
     }
-    let bytes = ByteBuffer.fromString(s)
-    let w = 0.0
-    unsafe {
-        w = parleyMeasure(Pointer.fromAddress<Byte>(bytes.address()), bytes.length(), size)
-    }
-    return w
+    return new ParleyText().measure(s, size)
 }
 
 /**
@@ -156,22 +150,12 @@ fn registerFont(face: FontFace): Bool {
     if face.name == "" || face.data.length() == 0 {
         return false
     }
-    let name = ByteBuffer.fromString(face.name)
+    let dataView = UInt8View.wrap(face.data)
     let cpuRc = 0
     let hostRc = 0
+    cpuRc = cpuRegisterFont(face.id, face.name, dataView)
     unsafe {
-        cpuRc = cpuRegisterFont(
-            face.id,
-            Pointer.fromAddress<Byte>(name.address()),
-            name.length(),
-            Pointer.fromAddress<Byte>(face.data.address()),
-            face.data.length(),)
-        hostRc = hostRegisterFont(
-            face.id,
-            Pointer.fromAddress<Byte>(name.address()),
-            name.length(),
-            Pointer.fromAddress<Byte>(face.data.address()),
-            face.data.length(),)
+        hostRc = hostRegisterFont(face.id, face.name, dataView)
     }
     return cpuRc == 0 && hostRc == 0
 }
@@ -190,12 +174,11 @@ fn registerFonts(reg: FontRegistry): Int {
     return ok
 }
 
-/**
- * The parley-backed text backend. One instance per app so the scratch buffer
- * and the shaping context are reused across frames.
- */
+/** The parley-backed text backend. Every text call uses generated parley wrappers. */
 class ParleyText {
     let buf: ByteBuffer = ByteBuffer.allocate(16 * 24)
+    let fcx: FontContext = new FontContext()
+    let cx: LayoutContext = new LayoutContext()
 
     fn ensure(bytes: Int) {
         if this.buf.length() < bytes {
@@ -207,35 +190,80 @@ class ParleyText {
         if s == "" {
             return 0
         }
-        let b = ByteBuffer.fromString(s)
-        let n = 0
-        unsafe {
-            n = parleyGraphemeNext(Pointer.fromAddress<Byte>(b.address()), b.length(), at)
-        }
-        return n
+        return graphemeNext(s, at)
     }
 
     fn prevGrapheme(s: String, at: Int): Int {
         if s == "" {
             return 0
         }
-        let b = ByteBuffer.fromString(s)
-        let n = 0
-        unsafe {
-            n = parleyGraphemePrev(Pointer.fromAddress<Byte>(b.address()), b.length(), at)
+        return graphemePrev(s, at)
+    }
+
+    fn byteToChar(s: String, byte: Int): Int {
+        let off = 0
+        let i = 0
+        while i < s.length() && off < byte {
+            off += ByteBuffer.fromString(s.slice(i, i + 1)).length()
+            i += 1
         }
-        return n
+        return i
+    }
+
+    fn charToByte(s: String, at: Int): Int {
+        let end = at
+        if end > s.length() {
+            end = s.length()
+        }
+        return ByteBuffer.fromString(s.slice(0, end)).length()
+    }
+
+    fn familyName(id: Int): String {
+        if id == 1 { return "serif" }
+        if id == 2 { return "monospace" }
+        if id == 3 { return "cursive" }
+        if id == 4 { return "fantasy" }
+        if id == 5 { return "system-ui" }
+        if id == 6 { return "ui-serif" }
+        if id == 7 { return "ui-sans-serif" }
+        if id == 8 { return "ui-monospace" }
+        if id == 9 { return "ui-rounded" }
+        if id == 10 { return "emoji" }
+        if id == 11 { return "math" }
+        return "sans-serif"
+    }
+
+    fn build(s: String, size: Float, maxWidth: Float, wrap: Bool, weight: Int, italic: Bool, lineHeight: Float, tracking: Float): Layout {
+        let builder = this.cx.rangedBuilder(this.fcx, s, 1.0, true)
+        builder.pushDefault(StyleProperty.FontSize(size))
+        builder.pushDefault(StyleProperty.FontWeight(weight))
+        if italic {
+            builder.pushDefault(StyleProperty.FontStyle(FontStyleValue.Italic))
+        }
+        if lineHeight > 0.0 {
+            builder.pushDefault(StyleProperty.LineHeight(LineHeightValue.FontSizeRelative(lineHeight)))
+        }
+        if tracking != 0.0 {
+            builder.pushDefault(StyleProperty.LetterSpacing(tracking))
+        }
+        let out = builder.build(s)
+        if wrap && maxWidth > 0.0 {
+            out.breakAllLines(maxWidth)
+        } else {
+            out.breakAllLines(null)
+        }
+        let keepCx = this.cx.handle
+        let keepFcx = this.fcx.handle
+        return out
     }
 
     fn measure(s: String, size: Float): Float {
         if s == "" {
             return 0.0
         }
-        let bytes: ByteBuffer = ByteBuffer.fromString(s)
-        let w = 0.0
-        unsafe {
-            w = parleyMeasure(Pointer.fromAddress<Byte>(bytes.address()), bytes.length(), size)
-        }
+        let layout = this.build(s, size, 0.0, false, 400, false, 0.0, 0.0)
+        let w = layout.width()
+        let keepLayout = layout.handle
         return w
     }
 
@@ -243,100 +271,100 @@ class ParleyText {
         if s == "" {
             return 0.0
         }
-        if weight == 400 && !italic && tracking == 0.0 {
-            return this.measure(s, size)
-        }
-        let bytes: ByteBuffer = ByteBuffer.fromString(s)
-        let w = 0.0
-        let style = 0
-        if italic {
-            style = 1
-        }
-        unsafe {
-            w = parleyMeasureStyled(Pointer.fromAddress<Byte>(bytes.address()), bytes.length(), size, weight, style, tracking)
-        }
-        return w
+        return this.build(s, size, 0.0, false, weight, italic, 0.0, tracking).width()
     }
 
-    fn rows(
-        s: String,
-        size: Float,
-        maxWidth: Float,
-        wrap: Bool,
-        maxLines: Int,
-        ellipsis: Bool): Array<TextRow> {
-            let rows: Array<TextRow> = []
-            if s == "" {
-                return rows
+    fn measureFit(s: String, size: Float, italic: Bool, tracking: Float): Float {
+        if s == "" {
+            return 0.0
+        }
+        return this.build(s, size, 0.0, false, 400, italic, 0.0, tracking).width()
+    }
+
+    fn fitEllipsis(s: String, startByte: Int, endByte: Int, size: Float, italic: Bool, tracking: Float, maxWidth: Float): Int {
+        let start = this.byteToChar(s, startByte)
+        let end = this.byteToChar(s, endByte)
+        let ew = this.measureFit("…", size, italic, tracking)
+        let lineText = s.slice(start, end)
+        let full = this.measureFit(lineText, size, italic, tracking)
+        if maxWidth <= 0.0 || full + ew <= maxWidth {
+            return end
+        }
+        if ew > maxWidth {
+            return start
+        }
+        let lo = 0
+        let hi = end - start
+        let best = start
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let cut = start + mid + 1
+            let candidate = s.slice(start, cut)
+            candidate = candidate + "…"
+            if this.measureFit(candidate, size, italic, tracking) <= maxWidth {
+                best = cut
+                lo = mid + 1
+            } else {
+                hi = mid
             }
-            let bytes: ByteBuffer = ByteBuffer.fromString(s)
-            let wf = 0
-            if wrap {
-                wf = 1
-            }
-            let ef = 0
-            if ellipsis {
-                ef = 1
-            }
-            let n = 0
-            this.ensure(16 * 24)
-            unsafe {
-                n = parleyLayout(
-                    Pointer.fromAddress<Byte>(bytes.address()),
-                    bytes.length(),
-                    size,
-                    maxWidth,
-                    maxLines,
-                    wf,
-                    ef,
-                    Pointer.fromAddress<Byte>(this.buf.address()),
-                    this.buf.length(),)
-            }
-            if n <= 0 {
-                return rows
-            }
-            if n * 24 > this.buf.length() {
-                this.ensure(n * 24)
-                unsafe {
-                    n = parleyLayout(
-                        Pointer.fromAddress<Byte>(bytes.address()),
-                        bytes.length(),
-                        size,
-                        maxWidth,
-                        maxLines,
-                        wf,
-                        ef,
-                        Pointer.fromAddress<Byte>(this.buf.address()),
-                        this.buf.length(),)
-                }
-                if n <= 0 {
-                    return rows
-                }
-            }
-            let i = 0
-            while i < n {
-                let o = i * 24
-                let start = this.buf.readUInt32LE(o)
-                let end = this.buf.readUInt32LE(o + 4)
-                let flags = this.buf.readUInt32LE(o + 8)
-                let width = this.buf.readFloat32LE(o + 12)
-                let height = this.buf.readFloat32LE(o + 16)
-                let baseline = this.buf.readFloat32LE(o + 20)
-                let text = s.slice(start, end)
-                let ellipsized = (flags & 1) != 0
-                if ellipsized {
-                    text = text + "…"
-                }
-                rows.push(TextRow(
-                    text: text,
-                    width: width,
-                    height: height,
-                    baseline: baseline,
-                    ellipsized: ellipsized,))
-                i += 1
-            }
+        }
+        return best
+    }
+
+    fn rowsFrom(s: String, size: Float, maxWidth: Float, wrap: Bool, maxLines: Int, ellipsis: Bool, weight: Int, italic: Bool, lineHeight: Float, tracking: Float): Array<TextRow> {
+        let rows: Array<TextRow> = []
+        if s == "" {
             return rows
         }
+        let layout = this.build(s, size, maxWidth, wrap, weight, italic, lineHeight, tracking)
+        let lines = layout.lines()
+        let total = lines.length
+        let keep = total
+        if maxLines > 0 && total > maxLines {
+            keep = maxLines
+        }
+        let i = 0
+        while i < keep {
+            let line = lines[i]
+            let m = line.metrics()
+            let range = line.textRange()
+            let start = this.byteToChar(s, range.start)
+            let end = this.byteToChar(s, range.end)
+            let width = m.advance
+            let height = m.line_height
+            let baseline = m.baseline
+            let clipped = total > keep || (maxWidth > 0.0 && width > maxWidth)
+            let marked = false
+            if ellipsis && i + 1 == keep && clipped {
+                end = this.fitEllipsis(s, range.start, range.end, size, italic, tracking, maxWidth)
+                marked = true
+                if end > start {
+                    let clippedText = s.slice(start, end)
+                    clippedText = clippedText + "…"
+                    width = this.measureFit(clippedText, size, italic, tracking)
+                } else {
+                    width = this.measureFit("…", size, italic, tracking)
+                }
+            }
+            let text = s.slice(start, end)
+            if marked {
+                text = text + "…"
+            }
+            rows.push(TextRow(
+                text: text,
+                width: width,
+                height: height,
+                baseline: baseline,
+                ellipsized: marked,))
+            i += 1
+        }
+        let keepLayout = layout.handle
+        return rows
+    }
+
+    fn rows(s: String, size: Float, maxWidth: Float, wrap: Bool, maxLines: Int, ellipsis: Bool): Array<TextRow> {
+        return this.rowsFrom(s, size, maxWidth, wrap, maxLines, ellipsis, 400, false, 0.0, 0.0)
+    }
 
     fn rowsStyled(
         s: String,
@@ -349,92 +377,7 @@ class ParleyText {
         italic: Bool,
         lineHeight: Float,
         tracking: Float): Array<TextRow> {
-            let rows: Array<TextRow> = []
-            if s == "" {
-                return rows
-            }
-            if weight == 400 && !italic && lineHeight == 0.0 && tracking == 0.0 {
-                return this.rows(s, size, maxWidth, wrap, maxLines, ellipsis)
-            }
-            let bytes: ByteBuffer = ByteBuffer.fromString(s)
-            let wf = 0
-            if wrap {
-                wf = 1
-            }
-            let ef = 0
-            if ellipsis {
-                ef = 1
-            }
-            let style = 0
-            if italic {
-                style = 1
-            }
-            let n = 0
-            this.ensure(16 * 24)
-            unsafe {
-                n = parleyLayoutStyled(
-                    Pointer.fromAddress<Byte>(bytes.address()),
-                    bytes.length(),
-                    size,
-                    maxWidth,
-                    maxLines,
-                    wf,
-                    ef,
-                    weight,
-                    style,
-                    lineHeight,
-                    tracking,
-                    Pointer.fromAddress<Byte>(this.buf.address()),
-                    this.buf.length(),)
-            }
-            if n <= 0 {
-                return rows
-            }
-            if n * 24 > this.buf.length() {
-                this.ensure(n * 24)
-                unsafe {
-                    n = parleyLayoutStyled(
-                        Pointer.fromAddress<Byte>(bytes.address()),
-                        bytes.length(),
-                        size,
-                        maxWidth,
-                        maxLines,
-                        wf,
-                        ef,
-                        weight,
-                        style,
-                        lineHeight,
-                        tracking,
-                        Pointer.fromAddress<Byte>(this.buf.address()),
-                        this.buf.length(),)
-                }
-                if n <= 0 {
-                    return rows
-                }
-            }
-            let i = 0
-            while i < n {
-                let o = i * 24
-                let start = this.buf.readUInt32LE(o)
-                let end = this.buf.readUInt32LE(o + 4)
-                let flags = this.buf.readUInt32LE(o + 8)
-                let width = this.buf.readFloat32LE(o + 12)
-                let height = this.buf.readFloat32LE(o + 16)
-                let baseline = this.buf.readFloat32LE(o + 20)
-                let text = s.slice(start, end)
-                let ellipsized = (flags & 1) != 0
-                if ellipsized {
-                    text = text + "…"
-                }
-                rows.push(TextRow(
-                    text: text,
-                    width: width,
-                    height: height,
-                    baseline: baseline,
-                    ellipsized: ellipsized,))
-                i += 1
-            }
-            return rows
+            return this.rowsFrom(s, size, maxWidth, wrap, maxLines, ellipsis, weight, italic, lineHeight, tracking)
         }
 
     fn richRows(
@@ -451,121 +394,102 @@ class ParleyText {
             if s == "" {
                 return new RichRows(rows, runs)
             }
-            let bytes: ByteBuffer = ByteBuffer.fromString(s)
-            let spanCap = spans.length() * 32
-            if spanCap == 0 {
-                spanCap = 1
+            let builder = this.cx.rangedBuilder(this.fcx, s, 1.0, true)
+            builder.pushDefault(StyleProperty.FontSize(size))
+            builder.pushDefault(StyleProperty.FontWeight(400))
+            if lineHeight > 0.0 {
+                builder.pushDefault(StyleProperty.LineHeight(LineHeightValue.FontSizeRelative(lineHeight)))
             }
-            let spanBuf: ByteBuffer = ByteBuffer.allocate(spanCap)
             let si = 0
             while si < spans.length() {
-                let o = si * 32
-                spanBuf.writeUInt32LE(o, spans[si].start)
-                spanBuf.writeUInt32LE(o + 4, spans[si].end)
-                spanBuf.writeInt32LE(o + 8, spans[si].weight)
-                let italic = 0
-                if spans[si].italic {
-                    italic = 1
+                let span = spans[si]
+                let start = this.charToByte(s, span.start)
+                let end = this.charToByte(s, span.end)
+                if end > start {
+                    let range = RangeUsize(start, end)
+                    builder.push(StyleProperty.FontWeight(span.weight), range)
+                    if span.italic {
+                        builder.push(StyleProperty.FontStyle(FontStyleValue.Italic), range)
+                    }
+                    if span.tracking != 0.0 {
+                        builder.push(StyleProperty.LetterSpacing(span.tracking), range)
+                    }
+                    builder.push(StyleProperty.FontFamily(this.familyName(span.fontFamilyId())), range)
+                    let deco = span.decorationBits()
+                    if (deco & 1) != 0 {
+                        builder.push(StyleProperty.Underline(1), range)
+                    }
+                    if (deco & 2) != 0 {
+                        builder.push(StyleProperty.Strikethrough(1), range)
+                    }
                 }
-                spanBuf.writeUInt32LE(o + 12, italic)
-                spanBuf.writeFloat64LE(o + 16, spans[si].tracking)
-                let style = spans[si].fontFamilyId() + spans[si].decorationBits() * 256
-                spanBuf.writeUInt32LE(o + 24, style)
-                spanBuf.writeUInt32LE(o + 28, 0)
                 si += 1
             }
-            let wf = 0
-            if wrap {
-                wf = 1
+            let layout = builder.build(s)
+            if wrap && maxWidth > 0.0 {
+                layout.breakAllLines(maxWidth)
+            } else {
+                layout.breakAllLines(null)
             }
-            let ef = 0
-            if ellipsis {
-                ef = 1
+            let lines = layout.lines()
+            let total = lines.length
+            let keepCount = total
+            if maxLines > 0 && total > maxLines {
+                keepCount = maxLines
             }
-            let n = 0
-            this.ensure(16)
-            unsafe {
-                n = parleyLayoutRich(
-                    Pointer.fromAddress<Byte>(bytes.address()),
-                    bytes.length(),
-                    size,
-                    maxWidth,
-                    maxLines,
-                    wf,
-                    ef,
-                    lineHeight,
-                    Pointer.fromAddress<Byte>(spanBuf.address()),
-                    spans.length(),
-                    Pointer.fromAddress<Byte>(this.buf.address()),
-                    this.buf.length(),)
-            }
-            if n <= 0 {
-                return new RichRows(rows, runs)
-            }
-            if n > this.buf.length() {
-                this.ensure(n)
-                unsafe {
-                    n = parleyLayoutRich(
-                        Pointer.fromAddress<Byte>(bytes.address()),
-                        bytes.length(),
-                        size,
-                        maxWidth,
-                        maxLines,
-                        wf,
-                        ef,
-                        lineHeight,
-                        Pointer.fromAddress<Byte>(spanBuf.address()),
-                        spans.length(),
-                        Pointer.fromAddress<Byte>(this.buf.address()),
-                        this.buf.length(),)
-                }
-                if n <= 0 {
-                    return new RichRows(rows, runs)
-                }
-            }
-            let rowCount = this.buf.readUInt32LE(0)
-            let runCount = this.buf.readUInt32LE(4)
-            let ro = 16
             let i = 0
-            while i < rowCount {
-                let o = ro + i * 24
-                let start = this.buf.readUInt32LE(o)
-                let end = this.buf.readUInt32LE(o + 4)
-                let flags = this.buf.readUInt32LE(o + 8)
-                let width = this.buf.readFloat32LE(o + 12)
-                let height = this.buf.readFloat32LE(o + 16)
-                let baseline = this.buf.readFloat32LE(o + 20)
+            while i < keepCount {
+                let line = lines[i]
+                let m = line.metrics()
+                let range = line.textRange()
+                let start = this.byteToChar(s, range.start)
+                let end = this.byteToChar(s, range.end)
+                let clipped = total > keepCount || (maxWidth > 0.0 && m.advance > maxWidth)
+                let marked = false
+                if ellipsis && i + 1 == keepCount && clipped {
+                    end = this.fitEllipsis(s, range.start, range.end, size, false, 0.0, maxWidth)
+                    marked = true
+                }
                 let text = s.slice(start, end)
-                let ellipsized = (flags & 1) != 0
-                if ellipsized {
+                if marked {
                     text = text + "…"
                 }
                 rows.push(TextRow(
                     text: text,
-                    width: width,
-                    height: height,
-                    baseline: baseline,
-                    ellipsized: ellipsized,))
+                    width: m.advance,
+                    height: m.line_height,
+                    baseline: m.baseline,
+                    ellipsized: marked,))
+                let lineRuns = line.runs()
+                let ri = 0
+                let x = 0.0
+                while ri < lineRuns.length {
+                    let run = lineRuns[ri]
+                    let rr = run.textRange()
+                    let runStart = this.byteToChar(s, rr.start)
+                    let runEnd = this.byteToChar(s, rr.end)
+                    if runEnd > runStart {
+                        runs.push(new TextRun(
+                            row: i,
+                            start: runStart,
+                            end: runEnd,
+                            x: x,
+                            advance: run.advance(),
+                            flags: 0,))
+                    }
+                    x += run.advance()
+                    ri += 1
+                }
                 i += 1
             }
-            let runBase = 16 + rowCount * 24
-            let ri = 0
-            while ri < runCount {
-                let o = runBase + ri * 32
-                runs.push(new TextRun(
-                    row: this.buf.readUInt32LE(o),
-                    start: this.buf.readUInt32LE(o + 4),
-                    end: this.buf.readUInt32LE(o + 8),
-                    x: this.buf.readFloat32LE(o + 16),
-                    advance: this.buf.readFloat32LE(o + 20),
-                    flags: this.buf.readUInt32LE(o + 12),))
-                ri += 1
-            }
+            let keepLayout = layout.handle
+            let keepCx = this.cx.handle
+            let keepFcx = this.fcx.handle
             return new RichRows(rows, runs)
         }
 }
 
-/** The app's one window. On runixOS, the surface socket owns the surface, not the app. */
+/** The app's one window. */
 pub class Window {
     let title: String
     let width: Int
@@ -806,9 +730,8 @@ pub class Surface {
             rc = hostRenderOffscreen(
                 this.width,
                 this.height,
-                Pointer.fromAddress<Byte>(this.list.address()),
-                this.list.length(),
-                Pointer.fromAddress<Byte>(this.pixels.address()),)
+                UInt8View.wrap(this.list),
+                UInt8View.wrap(this.pixels),)
         }
         if rc == -2 || rc == -3 || rc == -5 || rc == -7 || rc == -8 || rc == -9 {
             rc = this.drawCpu()
@@ -820,15 +743,11 @@ pub class Surface {
 
     /** Force the CPU renderer. Zero on success. */
     pub fn drawCpu(): Int {
-        let rc = 0
-        unsafe {
-            rc = cpuRender(
-                this.width,
-                this.height,
-                Pointer.fromAddress<Byte>(this.list.address()),
-                this.list.length(),
-                Pointer.fromAddress<Byte>(this.pixels.address()),)
-        }
+        let rc = cpuRender(
+            this.width,
+            this.height,
+            UInt8View.wrap(this.list),
+            UInt8View.wrap(this.pixels),)
         if rc == 0 {
             this.usedBackend = 2
         }
@@ -837,20 +756,12 @@ pub class Surface {
 
     /** Number of images still decoding on the CPU worker. */
     pub fn pendingImages(): Int {
-        let n = 0
-        unsafe {
-            n = cpuImagePending()
-        }
-        return n
+        return cpuImagePending()
     }
 
     /** Wait for CPU image decodes, returning the remaining count. */
     pub fn waitImages(timeoutMs: Int): Int {
-        let n = 0
-        unsafe {
-            n = cpuWaitImages(timeoutMs)
-        }
-        return n
+        return cpuWaitImages(timeoutMs)
     }
 
     /** Raw RGBA8 pixels, row-major. For dumps and tests. */
@@ -2482,6 +2393,14 @@ pub class AppBundle {
     }
 }
 
+class HostRunState {
+    let done: Bool = false
+    let count: Int = 0
+    let status: Int = 0
+    let dirty: Bool = true
+    let shotPending: Bool = false
+}
+
 pub class App {
     let window: Window
     let theme: Theme
@@ -2527,7 +2446,6 @@ pub class App {
     let resumeAnimating: Bool = true
     let eventWindow: Int = 0
     let extraWindows: Int = 0
-    let surfaceSocket: String = ""
     let pointerMode: Int = 0
     let pad: Gamepad = new Gamepad()
     let gamepadHandler: fn(Gamepad): Void
@@ -2568,7 +2486,7 @@ pub class App {
         this.rootTree.setCursorHandler((shape: Int) => {
             if app.hostAddr != 0 {
                 unsafe {
-                    hostSetCursor(Pointer.fromAddress<Byte>(app.hostAddr), shape)
+                    hostSetCursor(app.hostAddr, shape)
                 }
             }
         })
@@ -2790,7 +2708,7 @@ pub class App {
             return
         }
         unsafe {
-            hostPointerCapture(Pointer.fromAddress<Byte>(this.hostAddr), mode)
+            hostPointerCapture(this.hostAddr, mode)
         }
     }
 
@@ -2814,9 +2732,8 @@ pub class App {
         if this.hostAddr == 0 {
             return
         }
-        let bytes: ByteBuffer = ByteBuffer.fromString(s)
         unsafe {
-            hostClipboardSet(Pointer.fromAddress<Byte>(this.hostAddr), Pointer.fromAddress<Byte>(bytes.address()), bytes.length())
+            hostClipboardSet(this.hostAddr, s)
         }
     }
 
@@ -2831,7 +2748,7 @@ pub class App {
         let buf: ByteBuffer = ByteBuffer.allocate(65536)
         let n = 0
         unsafe {
-            n = hostClipboardGet(Pointer.fromAddress<Byte>(this.hostAddr), Pointer.fromAddress<Byte>(buf.address()), buf.length())
+            n = hostClipboardGet(this.hostAddr, UInt8View.wrap(buf))
         }
         if n <= 0 {
             this.clipboard = ""
@@ -2889,7 +2806,7 @@ pub class App {
         this.writeClipboard(s)
     }
 
-    fn readHostText(host: Pointer<Byte>, n: Int): String {
+    fn readHostText(host: Int, n: Int): String {
         let bytes: ByteBuffer = ByteBuffer.allocate(n)
         let i = 0
         while i < n {
@@ -2909,7 +2826,7 @@ pub class App {
         }
         let packet = this.accessibility().encode()
         unsafe {
-            hostA11y(Pointer.fromAddress<Byte>(this.hostAddr), Pointer.fromAddress<Byte>(packet.address()), packet.length())
+            hostA11y(this.hostAddr, UInt8View.wrap(packet))
         }
     }
 
@@ -2923,12 +2840,12 @@ pub class App {
             let node = Node(tree: this.rootTree, id: id)
             let cx = this.rootTree.x[id] + this.rootTree.caretX(node)
             unsafe {
-                hostImeEnable(Pointer.fromAddress<Byte>(this.hostAddr), cx, this.rootTree.y[id], 1, this.rootTree.h[id])
+                hostImeEnable(this.hostAddr, cx, this.rootTree.y[id], 1, this.rootTree.h[id])
             }
             this.imeFocused = id
         } else if this.imeFocused != -1 {
             unsafe {
-                hostImeDisable(Pointer.fromAddress<Byte>(this.hostAddr))
+                hostImeDisable(this.hostAddr)
             }
             this.imeFocused = -1
         }
@@ -3041,7 +2958,7 @@ pub class App {
         let packet = FramePacket.encode(this.rootTree, this.window.width, this.window.height, this.scaleV, this.colorV)
         if this.hostAddr != 0 {
             unsafe {
-                hostFramePacket(Pointer.fromAddress<Byte>(this.hostAddr), Pointer.fromAddress<Byte>(packet.address()), packet.length())
+                hostFramePacket(this.hostAddr, UInt8View.wrap(packet))
             }
         }
         let t3 = Clock.mono().nanos
@@ -3102,14 +3019,11 @@ pub class App {
     pub fn capture(path: String): Bool {
         if this.hostAddr != 0 {
             unsafe {
-                let w = hostWidth(Pointer.fromAddress<Byte>(this.hostAddr))
-                let h = hostHeight(Pointer.fromAddress<Byte>(this.hostAddr))
+                let w = hostWidth(this.hostAddr)
+                let h = hostHeight(this.hostAddr)
                 if w > 0 && h > 0 {
                     let pixels = ByteBuffer.allocate(w * h * 4)
-                    let n = hostCapture(
-                        Pointer.fromAddress<Byte>(this.hostAddr),
-                        Pointer.fromAddress<Byte>(pixels.address()),
-                        pixels.length(),)
+                    let n = hostCapture(this.hostAddr, UInt8View.wrap(pixels))
                     if n > 0 {
                         return fs.writeBytes(path, encodePngRgba(w, h, pixels), .Overwrite).isOk()
                     }
@@ -3132,90 +3046,18 @@ pub class App {
         return this.status
     }
 
-    /** Send frames to a surface socket instead of the Wayland window. */
-    pub fn setSurfaceSocket(path: String) {
-        this.surfaceSocket = path
-    }
-
-    fn runSurfaceSocket(path: String, limit: Int): Int {
-        let bytes: ByteBuffer = ByteBuffer.fromString(path)
-        let addr = 0
-        unsafe {
-            addr = hostSurfaceSocketOpen(
-                Pointer.fromAddress<Byte>(bytes.address()),
-                bytes.length(),
-                1,
-                this.window.width,
-                this.window.height,)
-        }
-        if addr == 0 {
-            return -2
-        }
-        let status = 0
-        let presented = 0
-        while true {
-            let tick = devTick()
-            if tick == 2 {
-                this.closeRequested = true
-                break
-            }
-            if tick == 1 {
-                this.forceFull = true
-            }
-            let f = this.framePresent()
-            let dn = f.damage().count()
-            let dmg: ByteBuffer = ByteBuffer.allocate(dn * 16)
-            let di = 0
-            while di < dn {
-                dmg.writeInt32LE(di * 16, f.damage().xAt(di))
-                dmg.writeInt32LE(di * 16 + 4, f.damage().yAt(di))
-                dmg.writeInt32LE(di * 16 + 8, f.damage().wAt(di))
-                dmg.writeInt32LE(di * 16 + 12, f.damage().hAt(di))
-                di += 1
-            }
-            let pkt = f.packet()
-            let rc = 0
-            unsafe {
-                rc = hostSurfaceSocketCommit(
-                    Pointer.fromAddress<Byte>(addr),
-                    Pointer.fromAddress<Byte>(f.list.address()),
-                    f.list.length(),
-                    Pointer.fromAddress<Byte>(pkt.address()),
-                    pkt.length(),
-                    Pointer.fromAddress<Byte>(dmg.address()),
-                    dn,)
-            }
-            if rc < 0 {
-                status = rc
-                break
-            }
-            presented += 1
-            if limit > 0 && presented >= limit {
-                break
-            }
-            if limit <= 0 && !this.animatingFlag {
-                break
-            }
-        }
-        unsafe {
-            hostSurfaceSocketClose(Pointer.fromAddress<Byte>(addr))
-        }
-        return status
-    }
-
     /** Open another toplevel; returns its window id or a negative status. */
     pub fn openWindow(title: String, w: Int, h: Int): Int {
         if this.hostAddr == 0 {
             return -1
         }
-        let bytes: ByteBuffer = ByteBuffer.fromString(title)
         let id = 0
         unsafe {
-            id = hostOpenWindow(Pointer.fromAddress<Byte>(this.hostAddr), Pointer.fromAddress<Byte>(bytes.address()), bytes.length(), w, h)
+            id = hostOpenWindow(this.hostAddr, title, w, h)
         }
         if id > 0 {
             unsafe {
-                this.extraWindows = hostWindowCount(Pointer.fromAddress<Byte>(this.hostAddr)) - 1
+                this.extraWindows = hostWindowCount(this.hostAddr) - 1
             }
         }
         return id
@@ -3227,7 +3069,7 @@ pub class App {
         }
         let count = 0
         unsafe {
-            count = hostWindowCount(Pointer.fromAddress<Byte>(this.hostAddr))
+            count = hostWindowCount(this.hostAddr)
         }
         return count
     }
@@ -3238,7 +3080,7 @@ pub class App {
         }
         let w = 0
         unsafe {
-            w = hostWindowWidth(Pointer.fromAddress<Byte>(this.hostAddr), id)
+            w = hostWindowWidth(this.hostAddr, id)
         }
         return w
     }
@@ -3249,7 +3091,7 @@ pub class App {
         }
         let h = 0
         unsafe {
-            h = hostWindowHeight(Pointer.fromAddress<Byte>(this.hostAddr), id)
+            h = hostWindowHeight(this.hostAddr, id)
         }
         return h
     }
@@ -3260,7 +3102,7 @@ pub class App {
         }
         let gen = 0
         unsafe {
-            gen = hostWindowGeneration(Pointer.fromAddress<Byte>(this.hostAddr), id)
+            gen = hostWindowGeneration(this.hostAddr, id)
         }
         return gen
     }
@@ -3287,13 +3129,7 @@ pub class App {
         }
         let rc = 0
         unsafe {
-            rc = hostPresentWindow(
-                Pointer.fromAddress<Byte>(this.hostAddr),
-                id,
-                Pointer.fromAddress<Byte>(f.list.address()),
-                f.list.length(),
-                Pointer.fromAddress<Byte>(dmg.address()),
-                dn,)
+            rc = hostPresentWindow(this.hostAddr, id, UInt8View.wrap(f.list), UInt32View.wrap(dmg))
         }
         return rc
     }
@@ -3825,300 +3661,275 @@ pub class App {
     }
 
     fn runHost(limit: Int): Int {
-        if this.surfaceSocket != "" {
-            return this.runSurfaceSocket(this.surfaceSocket, limit)
-        }
-        let envSocket = Env.get("RNX_SURFACE_SOCKET")
-        if envSocket != "" {
-            return this.runSurfaceSocket(envSocket, limit)
-        }
-        let devMode = Env.get("RNX_DEV") != ""
         let devShot = Env.get("RNX_DEV_SHOT")
-        let frameWait = 16
-        let frameWaitLong = 20
-        if devMode {
-            frameWait = 8
-            frameWaitLong = 8
-        }
-        let title = ByteBuffer.fromString(this.window.title)
+        let rs = new HostRunState()
+        let host = 0
         unsafe {
-            let host = hostOpen(
-                Pointer.fromAddress<Byte>(title.address()),
-                title.length(),
-                this.window.width,
-                this.window.height,
-                rendererId(this.rendererChoice),)
+            host = hostOpen(this.window.title, this.window.width, this.window.height, rendererId(this.rendererChoice))
             if hostWidth(host) < 0 {
                 return -1
             }
-            this.hostAddr = hostAddress(host)
-            this.hostGenerationSeen = hostGeneration(host)
-            this.deferCommit = true
-            let done = false
-            let count = 0
-            let status = 0
-            let dirty = true
-            let shotPending = devShot != ""
-            while !done {
-                if this.closeRequested {
-                    done = true
-                    continue
-                }
-                let tick = devTick()
-                if tick == 2 {
-                    this.closeRequested = true
-                    continue
-                }
-                if tick == 1 {
-                    this.forceFull = true
-                    dirty = true
-                    shotPending = true
-                }
-                this.hostFrameHook(this.frames)
-                let gen = hostGeneration(host)
-                if gen != this.hostGenerationSeen {
-                    this.hostGenerationSeen = gen
-                    this.forceFull = true
-                    dirty = true
-                }
-                let requested = false
-                if !this.suspended && (this.animatingFlag || dirty || limit > 0) {
-                    let f = this.framePresent()
-                    let dn = f.damage().count()
-                    let dmg = ByteBuffer.allocate(dn * 16)
-                    let di = 0
-                    while di < dn {
-                        dmg.writeInt32LE(di * 16, f.damage().xAt(di))
-                        dmg.writeInt32LE(di * 16 + 4, f.damage().yAt(di))
-                        dmg.writeInt32LE(di * 16 + 8, f.damage().wAt(di))
-                        dmg.writeInt32LE(di * 16 + 12, f.damage().hAt(di))
-                        di += 1
-                    }
-                    if (this.animatingFlag || limit > 0) && dn > 0 {
-                        hostRequestFrame(host)
-                        requested = true
-                    }
-                    let rc = hostPresent(
-                        host,
-                        Pointer.fromAddress<Byte>(f.list.address()),
-                        f.list.length(),
-                        Pointer.fromAddress<Int>(dmg.address()),
-                        dn,)
-                    dirty = false
-                    if rc < 0 && rc != -4 {
-                        status = rc
-                        done = true
-                    } else if rc == 0 {
-                        this.rootTree.commit()
-                        count += 1
-                        if shotPending && devShot != "" {
-                            shotPending = false
-                            this.capture(devShot)
-                        }
-                    } else if rc == -4 || rc == 1 {
-                        this.forceFull = true
-                        dirty = true
-                    }
-                    if limit > 0 && count >= limit {
-                        done = true
-                    }
-                }
-                if done {
-                    continue
-                }
-                let wait = 1
-                if this.animatingFlag || limit > 0 || devMode {
-                    wait = 0
-                }
-                let ev = 0
-                if wait == 0 {
-                    if requested {
-                        ev = hostWaitFrame(host, frameWaitLong)
-                    } else {
-                        ev = hostPumpFor(host, frameWait)
-                    }
-                } else {
-                    ev = hostPumpTimeout(host, wait)
-                }
-                while ev != 0 && !done {
-                    if ev == 1 {
-                        done = true
-                    } else if ev == 2 {
-                        this.window.width = hostEventA(host)
-                        this.window.height = hostEventB(host)
-                        dirty = true
-                    } else if ev == 8 {
-                        this.window.width = hostWidth(host)
-                        this.window.height = hostHeight(host)
-                        this.forceFull = true
-                        dirty = true
-                    } else if ev == 3 {
-                        this.pointerX = hostEventA(host)
-                        this.pointerY = hostEventB(host)
-                        this.pointerDown(this.pointerX, this.pointerY)
-                        dirty = true
-                    } else if ev == 4 {
-                        this.pointerUp(hostEventA(host), hostEventB(host))
-                        dirty = true
-                    } else if ev == 5 {
-                        this.pointerX = hostEventA(host)
-                        this.pointerY = hostEventB(host)
-                        if this.pointerX < 0 || this.pointerY < 0 || this.pointerX >= this.window.width || this.pointerY >= this.window.height {
-                            if this.rootTree.pointerLeave() {
-                                dirty = true
-                            }
-                        } else if this.pointerMove(this.pointerX, this.pointerY) {
-                            dirty = true
-                        }
-                    } else if ev == 6 {
-                        let code = hostEventA(host)
-                        if code == 1 && this.rootTree.firstRole(Role.dialog) == -1 {
-                            done = true
-                        } else {
-                            this.keyEvent(code, true)
-                            dirty = true
-                        }
-                    } else if ev == 7 {
-                        this.keyEvent(hostEventA(host), false)
-                    } else if ev == 10 {
-                        if this.pointerLeave() {
-                            dirty = true
-                        }
-                    } else if ev == 11 {
-                        let n = hostEventA(host)
-                        if n > 0 && (this.modifiers & (1 | 2 | 8)) == 0 {
-                            let id = this.rootTree.focused()
-                            if id >= 0 && this.rootTree.role[id] == 11 {
-                                this.rootTree.typeText(Node(tree: this.rootTree, id: id), this.readHostText(host, n))
-                                dirty = true
-                            }
-                        }
-                    } else if ev == 14 {
-                        let n = hostEventA(host)
-                        let id = this.rootTree.focused()
-                        if id >= 0 && this.rootTree.role[id] == 11 {
-                            let node = Node(tree: this.rootTree, id: id)
-                            if n > 0 {
-                                this.rootTree.setPreedit(node, this.readHostText(host, n))
-                            } else {
-                                this.rootTree.clearPreedit(node)
-                            }
-                            dirty = true
-                        }
-                    } else if ev == 15 {
-                        let n = hostEventA(host)
-                        let id = this.rootTree.focused()
-                        if n > 0 && id >= 0 && this.rootTree.role[id] == 11 {
-                            let node = Node(tree: this.rootTree, id: id)
-                            this.rootTree.typeText(node, this.readHostText(host, n))
-                            this.rootTree.clearPreedit(node)
-                            dirty = true
-                        }
-                    } else if ev == 16 {
-                        let id = this.rootTree.focused()
-                        if id >= 0 && this.rootTree.role[id] == 11 {
-                            if this.rootTree.deleteSurrounding(Node(tree: this.rootTree, id: id), hostEventA(host), hostEventB(host)) {
-                                dirty = true
-                            }
-                        }
-                    } else if ev == 17 {
-                        let id = this.rootTree.focused()
-                        if id >= 0 && this.rootTree.role[id] == 11 {
-                            this.rootTree.clearPreedit(Node(tree: this.rootTree, id: id))
-                            dirty = true
-                        }
-                    } else if ev == 18 {
-                        this.pad.setAxis(hostEventA(host), hostEventB(host))
-                        this.gamepadHandler(this.pad)
-                        dirty = true
-                    } else if ev == 19 {
-                        this.pad.setButton(hostEventA(host), hostEventB(host) != 0)
-                        this.gamepadHandler(this.pad)
-                        dirty = true
-                    } else if ev == 20 {
-                        this.pad.setConnected(hostEventA(host) != 0)
-                        this.gamepadHandler(this.pad)
-                        dirty = true
-                    } else if ev == 21 {
-                        let id = hostEventA(host)
-                        let act = hostEventB(host)
-                        if id >= 0 && id < this.rootTree.role.length() {
-                            let node = Node(tree: this.rootTree, id: id)
-                            if act == 0 {
-                                this.rootTree.tap(node)
-                            } else if act == 1 {
-                                this.rootTree.focusOn(node)
-                            } else if act == 2 {
-                                this.rootTree.adjust(node, 0.05)
-                            } else if act == 3 {
-                                this.rootTree.adjust(node, 0.0 - 0.05)
-                            }
-                            dirty = true
-                        }
-                    } else if ev == 22 {
-                        let id = hostEventA(host)
-                        let n = hostEventB(host)
-                        if id >= 0 && id < this.rootTree.role.length() && n > 0 {
-                            this.rootTree.setTextValue(Node(tree: this.rootTree, id: id), this.readHostText(host, n))
-                            dirty = true
-                        }
-                    } else if ev == 23 {
-                        this.suspend()
-                        dirty = true
-                    } else if ev == 24 {
-                        this.resume()
-                        dirty = true
-                    } else if ev == 25 {
-                        let id = hostEventA(host)
-                        let x = hostEventB(host)
-                        let y = hostEventC(host)
-                        if this.touchDown(id, x, y) {
-                            dirty = true
-                        }
-                    } else if ev == 26 {
-                        let id = hostEventA(host)
-                        let x = hostEventB(host)
-                        let y = hostEventC(host)
-                        if this.touchMove(id, x, y) {
-                            dirty = true
-                        }
-                    } else if ev == 27 {
-                        let id = hostEventA(host)
-                        let x = hostEventB(host)
-                        let y = hostEventC(host)
-                        if this.touchUp(id, x, y) {
-                            dirty = true
-                        }
-                    } else if ev == 28 {
-                        if this.touchCancel(hostEventA(host)) {
-                            dirty = true
-                        }
-                    } else if ev == 12 {
-                        this.textInput = true
-                    } else if ev == 13 {
-                        this.clipboardGen = hostEventA(host)
-                        this.clipboardStale = true
-                        dirty = true
-                    } else if ev == 9 {
-                        if this.rootTree.scrollAt(this.pointerX, this.pointerY, Float(hostEventA(host))) {
-                            dirty = true
-                        }
-                    }
-                    if done {
-                        break
-                    }
-                    ev = hostPumpTimeout(host, 0)
-                }
-            }
-            this.releasePointer()
-            unsafe {
-                hostImeDisable(host)
-            }
-            hostClose(host)
-            this.hostAddr = 0
-            this.imeFocused = -1
-            return status
         }
+        this.hostAddr = hostAddress(host)
+        this.hostGenerationSeen = hostGeneration(host)
+        this.deferCommit = true
+        let app = this
+        let onFrame = (): Void => {
+            if rs.done {
+                return
+            }
+            if app.closeRequested {
+                rs.done = true
+                hostStop(host)
+                return
+            }
+            let tick = devTick()
+            if tick == 2 {
+                app.closeRequested = true
+                rs.done = true
+                hostStop(host)
+                return
+            }
+            if tick == 1 {
+                app.forceFull = true
+                rs.dirty = true
+                rs.shotPending = true
+            }
+            app.hostFrameHook(app.frames)
+            let gen = hostGeneration(host)
+            if gen != app.hostGenerationSeen {
+                app.hostGenerationSeen = gen
+                app.forceFull = true
+                rs.dirty = true
+            }
+            if !app.suspended {
+                let f = app.framePresent()
+                let dn = f.damage().count()
+                let dmg = ByteBuffer.allocate(dn * 16)
+                let di = 0
+                while di < dn {
+                    dmg.writeInt32LE(di * 16, f.damage().xAt(di))
+                    dmg.writeInt32LE(di * 16 + 4, f.damage().yAt(di))
+                    dmg.writeInt32LE(di * 16 + 8, f.damage().wAt(di))
+                    dmg.writeInt32LE(di * 16 + 12, f.damage().hAt(di))
+                    di += 1
+                }
+                if (app.animatingFlag || limit > 0) && dn > 0 {
+                    hostRequestFrame(host)
+                }
+                let rc = 0
+                unsafe {
+                    rc = hostPresent(host, UInt8View.wrap(f.list), UInt32View.wrap(dmg))
+                }
+                rs.dirty = false
+                if rc < 0 && rc != -4 {
+                    rs.status = rc
+                    rs.done = true
+                    hostStop(host)
+                } else if rc == 0 {
+                    app.rootTree.commit()
+                    rs.count += 1
+                    if rs.shotPending && devShot != "" {
+                        rs.shotPending = false
+                        app.capture(devShot)
+                    }
+                } else if rc == -4 || rc == 1 {
+                    app.forceFull = true
+                    rs.dirty = true
+                }
+                if limit > 0 && rs.count >= limit {
+                    rs.done = true
+                    hostStop(host)
+                }
+            }
+        }
+        let onEvent = (ev: Int): Void => {
+            if rs.done {
+                return
+            }
+            if ev == 1 {
+                rs.done = true
+                hostStop(host)
+            } else if ev == 2 {
+                app.window.width = hostEventA(host)
+                app.window.height = hostEventB(host)
+                rs.dirty = true
+            } else if ev == 8 {
+                app.window.width = hostWidth(host)
+                app.window.height = hostHeight(host)
+                app.forceFull = true
+                rs.dirty = true
+            } else if ev == 3 {
+                app.pointerX = hostEventA(host)
+                app.pointerY = hostEventB(host)
+                app.pointerDown(app.pointerX, app.pointerY)
+                rs.dirty = true
+            } else if ev == 4 {
+                app.pointerUp(hostEventA(host), hostEventB(host))
+                rs.dirty = true
+            } else if ev == 5 {
+                app.pointerX = hostEventA(host)
+                app.pointerY = hostEventB(host)
+                if app.pointerX < 0 || app.pointerY < 0 || app.pointerX >= app.window.width || app.pointerY >= app.window.height {
+                    if app.rootTree.pointerLeave() {
+                        rs.dirty = true
+                    }
+                } else if app.pointerMove(app.pointerX, app.pointerY) {
+                    rs.dirty = true
+                }
+            } else if ev == 6 {
+                let code = hostEventA(host)
+                if code == 1 && app.rootTree.firstRole(Role.dialog) == -1 {
+                    rs.done = true
+                    hostStop(host)
+                } else {
+                    app.keyEvent(code, true)
+                    rs.dirty = true
+                }
+            } else if ev == 7 {
+                app.keyEvent(hostEventA(host), false)
+            } else if ev == 10 {
+                if app.pointerLeave() {
+                    rs.dirty = true
+                }
+            } else if ev == 11 {
+                let n = hostEventA(host)
+                if n > 0 && (app.modifiers & (1 | 2 | 8)) == 0 {
+                    let id = app.rootTree.focused()
+                    if id >= 0 && app.rootTree.role[id] == 11 {
+                        app.rootTree.typeText(Node(tree: app.rootTree, id: id), app.readHostText(host, n))
+                        rs.dirty = true
+                    }
+                }
+            } else if ev == 14 {
+                let n = hostEventA(host)
+                let id = app.rootTree.focused()
+                if id >= 0 && app.rootTree.role[id] == 11 {
+                    let node = Node(tree: app.rootTree, id: id)
+                    if n > 0 {
+                        app.rootTree.setPreedit(node, app.readHostText(host, n))
+                    } else {
+                        app.rootTree.clearPreedit(node)
+                    }
+                    rs.dirty = true
+                }
+            } else if ev == 15 {
+                let n = hostEventA(host)
+                let id = app.rootTree.focused()
+                if n > 0 && id >= 0 && app.rootTree.role[id] == 11 {
+                    let node = Node(tree: app.rootTree, id: id)
+                    app.rootTree.typeText(node, app.readHostText(host, n))
+                    app.rootTree.clearPreedit(node)
+                    rs.dirty = true
+                }
+            } else if ev == 16 {
+                let id = app.rootTree.focused()
+                if id >= 0 && app.rootTree.role[id] == 11 {
+                    if app.rootTree.deleteSurrounding(Node(tree: app.rootTree, id: id), hostEventA(host), hostEventB(host)) {
+                        rs.dirty = true
+                    }
+                }
+            } else if ev == 17 {
+                let id = app.rootTree.focused()
+                if id >= 0 && app.rootTree.role[id] == 11 {
+                    app.rootTree.clearPreedit(Node(tree: app.rootTree, id: id))
+                    rs.dirty = true
+                }
+            } else if ev == 18 {
+                app.pad.setAxis(hostEventA(host), hostEventB(host))
+                app.gamepadHandler(app.pad)
+                rs.dirty = true
+            } else if ev == 19 {
+                app.pad.setButton(hostEventA(host), hostEventB(host) != 0)
+                app.gamepadHandler(app.pad)
+                rs.dirty = true
+            } else if ev == 20 {
+                app.pad.setConnected(hostEventA(host) != 0)
+                app.gamepadHandler(app.pad)
+                rs.dirty = true
+            } else if ev == 21 {
+                let id = hostEventA(host)
+                let act = hostEventB(host)
+                if id >= 0 && id < app.rootTree.role.length() {
+                    let node = Node(tree: app.rootTree, id: id)
+                    if act == 0 {
+                        app.rootTree.tap(node)
+                    } else if act == 1 {
+                        app.rootTree.focusOn(node)
+                    } else if act == 2 {
+                        app.rootTree.adjust(node, 0.05)
+                    } else if act == 3 {
+                        app.rootTree.adjust(node, 0.0 - 0.05)
+                    }
+                    rs.dirty = true
+                }
+            } else if ev == 22 {
+                let id = hostEventA(host)
+                let n = hostEventB(host)
+                if id >= 0 && id < app.rootTree.role.length() && n > 0 {
+                    app.rootTree.setTextValue(Node(tree: app.rootTree, id: id), app.readHostText(host, n))
+                    rs.dirty = true
+                }
+            } else if ev == 23 {
+                app.suspend()
+                rs.dirty = true
+            } else if ev == 24 {
+                app.resume()
+                rs.dirty = true
+            } else if ev == 25 {
+                let id = hostEventA(host)
+                let x = hostEventB(host)
+                let y = hostEventC(host)
+                if app.touchDown(id, x, y) {
+                    rs.dirty = true
+                }
+            } else if ev == 26 {
+                let id = hostEventA(host)
+                let x = hostEventB(host)
+                let y = hostEventC(host)
+                if app.touchMove(id, x, y) {
+                    rs.dirty = true
+                }
+            } else if ev == 27 {
+                let id = hostEventA(host)
+                let x = hostEventB(host)
+                let y = hostEventC(host)
+                if app.touchUp(id, x, y) {
+                    rs.dirty = true
+                }
+            } else if ev == 28 {
+                if app.touchCancel(hostEventA(host)) {
+                    rs.dirty = true
+                }
+            } else if ev == 12 {
+                app.textInput = true
+            } else if ev == 13 {
+                app.clipboardGen = hostEventA(host)
+                app.clipboardStale = true
+                rs.dirty = true
+            } else if ev == 9 {
+                if app.rootTree.scrollAt(app.pointerX, app.pointerY, Float(hostEventA(host))) {
+                    rs.dirty = true
+                }
+            }
+        }
+        let onClose = (): Void => {
+            rs.done = true
+            hostStop(host)
+        }
+        let handler = new HostHandlerImpl(onFrame, onEvent, onClose)
+        unsafe {
+            hostRun(host, handler)
+        }
+        this.eventWindow = hostEventWindow(host)
+        this.releasePointer()
+        unsafe {
+            hostImeDisable(host)
+            hostClose(host)
+        }
+        this.hostAddr = 0
+        this.imeFocused = -1
+        return rs.status
     }
 
     /** Run a semicolon-separated UI script headless. Returns 0 when every step passes. */

@@ -104,14 +104,19 @@ pub fn link_executable(
     if let Some(flag) = ld_flag {
         cmd.arg(flag);
     }
+    cmd.arg("-Wl,--allow-multiple-definition");
     if release {
         cmd.arg("-Wl,--gc-sections");
         cmd.arg("-s");
     }
-    for s in &staged {
+    let (objects, libs) = link_argument_order(&staged);
+    for s in objects {
         cmd.arg(s);
     }
-    for lib in ["pthread", "dl", "m", "c"] {
+    for s in libs {
+        cmd.arg(s);
+    }
+    for lib in ["gcc_s", "pthread", "dl", "m", "c"] {
         cmd.arg(format!("-l{lib}"));
     }
     cmd.arg("-o").arg(output_path);
@@ -318,6 +323,12 @@ fn has_program(name: &str) -> bool {
     })
 }
 
+fn link_argument_order(staged: &[PathBuf]) -> (Vec<&PathBuf>, Vec<&PathBuf>) {
+    let objects = staged.iter().filter(|s| !s.to_string_lossy().starts_with("-l")).collect();
+    let libs = staged.iter().filter(|s| s.to_string_lossy().starts_with("-l")).collect();
+    (objects, libs)
+}
+
 fn stage_inputs(inputs: &[LinkInput], dir: &Path) -> Result<Vec<PathBuf>, LinkError> {
     let mut out = Vec::with_capacity(inputs.len());
     for (i, input) in inputs.iter().enumerate() {
@@ -350,4 +361,33 @@ fn stage_inputs(inputs: &[LinkInput], dir: &Path) -> Result<Vec<PathBuf>, LinkEr
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_argument_order;
+    use std::path::PathBuf;
+
+    #[test]
+    fn native_link_places_libraries_after_archives() {
+        let staged: Vec<PathBuf> = [
+            "/tmp/mod0.o",
+            "/tmp/lib1.a",
+            "-lfontconfig",
+            "/tmp/lib2.a",
+            "-lasound",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+        let (objects, libs) = link_argument_order(&staged);
+        assert_eq!(
+            objects.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            vec!["/tmp/mod0.o", "/tmp/lib1.a", "/tmp/lib2.a"]
+        );
+        assert_eq!(
+            libs.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+            vec!["-lfontconfig", "-lasound"]
+        );
+    }
 }

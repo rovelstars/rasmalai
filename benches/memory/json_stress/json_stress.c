@@ -1,4 +1,4 @@
-// json_stress: generate a ~1.5 MB document of 20000 flat objects,
+// json_stress: generate a ~1.4 MB document of 20000 flat objects,
 // 5 rounds of parse + compact reserialize, checksum = byte sum of output.
 #include <stdio.h>
 #include <stdlib.h>
@@ -144,7 +144,7 @@ static void sadd(Str *s, const char *t, size_t n) {
 }
 
 int main(void) {
-    const char *piece = "{\"id\": 7, \"name\": \"name-7\", \"tags\": [\"a\", \"b\", \"c\"], \"score\": 1.5, \"ok\": true}";
+    const char *piece = "{\"id\":7,\"name\":\"name-7\",\"ok\":true,\"score\":1.5,\"tags\":[\"a\",\"b\",\"c\"]}";
     size_t plen = strlen(piece);
     Str chunk = {0};
     for (int i = 0; i < 500; i++) {
@@ -162,16 +162,19 @@ int main(void) {
     printf("RESULT doclen %zu\n", doc.len);
 
     long long charsum = 0;
+    Out o = {0};
     for (int r = 0; r < 5; r++) {
         p = doc.buf;
         Val *v = parse_val();
-        Out o = {0};
+        free(o.buf);
+        o = (Out){0};
         ser(&o, v);
         for (size_t i = 0; i < o.len; i++) charsum += (unsigned char)o.buf[i];
-        free(o.buf);
         free_val(v);
     }
     printf("RESULT checksum %lld\n", charsum);
+    printf("RESULT out %.*s\n", (int)o.len, o.buf);
+    free(o.buf);
     free(chunk.buf);
     free(doc.buf);
     return 0;

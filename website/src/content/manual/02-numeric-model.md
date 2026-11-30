@@ -9,24 +9,42 @@ icon: "Sigma"
 
 Rasmalai has no platform-dependent arithmetic. Every numeric type has a fixed width on all four backends (interpreter, Cranelift JIT, LLVM, AOT). `Int` and strict `Float` are additionally bit-identical across backends; `FastFloat` permits reassociation, so its last bits may differ between backends. This chapter states them exactly.
 
-## Integers: one width
+## Integers: signed and unsigned
 
-`Int` is a 64-bit two's-complement signed integer on every platform. There are no sized integer types for general use (`u8`, `i32`, and friends do not exist in the language surface).
+`Int` is a 64-bit two's-complement signed integer on every platform. Unsigned values use `UInt`, `UInt64`, `UInt32`, `UInt16`, and `UInt8`. `Byte` is the one-byte unsigned type used by byte buffers and C interfaces.
 
-- **Overflow wraps** modulo 2^64. There is no overflow trap and no undefined behavior.
-- **Division and remainder by zero are runtime fatals.** The program aborts with a diagnostic; it never produces a garbage value.
-- **Literals**: decimal (`42`), hex (`0xFF`), binary (`0b1010`), with `_` digit separators (`9_000`). All are plain `Int`.
-- **Conversions**: `Int(x)` truncates a `Float` toward zero. `Int` operands inside `Float` arithmetic convert implicitly.
+| Type | Width | Range |
+|---|---|---|
+| `Int8` | 8 | -128..127 |
+| `Byte`, `UInt8` | 8 | 0..255 |
+| `Int16` | 16 | -32768..32767 |
+| `UInt16` | 16 | 0..65535 |
+| `Int32` | 32 | -2147483648..2147483647 |
+| `UInt32` | 32 | 0..4294967295 |
+| `Int`, `Int64` | 64 | -9223372036854775808..9223372036854775807 |
+| `UInt`, `UInt64` | 64 | 0..18446744073709551615 |
+
+All unsigned types are stored as 64-bit values. Their declared width controls literal range checks and what `as` casts keep.
+
+- **Overflow wraps** modulo 2^64 for `Int` and `UInt`. There is no overflow trap and no undefined behavior.
+- **Division and remainder use the declared signedness.** `17 / 5` is signed division; `18446744073709551615 / 2` is unsigned division. Division and remainder by zero are runtime fatals.
+- **Literals** can reach the full `UInt` range: decimal (`18446744073709551615`), hex (`0xFFFFFFFFFFFFFFFF`), and binary, with `_` digit separators. A literal above `u64::MAX` is `E306`.
+- **Initialization**: a non-negative integer literal can initialize an unsigned variable when it fits the declared width. A negative or out-of-range literal is `E306`.
+- **No implicit mixing.** A `UInt` value and an `Int` value cannot be combined in one expression without a conversion. A plain integer literal adopts the unsigned type of the other operand, so `max / 2` works. `UInt(x)` and `Int(x)` convert explicitly by reinterpreting the bits. `E306` reports any other mix.
+- **`as` casts truncate** to the target width. `4294967296 as UInt8` is `0`.
 
 ```rnx
-println!(17 / 5, 17 % 5);
-println!(0xFF_00, 0b1010);
-println!(Int(3.9), Int(-3.9));
+let max: UInt = 18446744073709551615
+let half = max / 2
+println!(max, half);
+let small: UInt8 = 255
+let wrapped = 4294967296 as UInt8
+println!(small, wrapped);
 ```
 
 ## Bitwise operators
 
-`&`, `|`, `^`, and unary `~` operate on `Int` with C-style precedence (`~` tightest, then `&`, `^`, `|`, all above equality). Combined with hex literals they express bit patterns directly:
+`&`, `|`, `^`, and unary `~` operate on `Int` or `UInt` with C-style precedence (`~` tightest, then `&`, `^`, `|`, all above equality). Both operands must use the same signedness. For `UInt`, `>>` shifts in zero bits just like `>>>`. Combined with hex literals they express bit patterns directly:
 
 ```rnx
 let flags = 0b1010;
@@ -38,7 +56,7 @@ println!(~0 & 0xFF);
 
 ## Operator precedence and conversion reference
 
-Arithmetic binds in this order, tightest first: unary (`-x`, `~x`), `*` `/` `%`, `+` `-`, shifts (`<<` `>>` `>>>`), bitwise `&`, `^`, `|`, comparisons, equality. Parentheses override. Mixing `Float` and `FastFloat` in one expression without an explicit conversion is an `E305` error; `Int` operands inside `Float` arithmetic convert implicitly.
+Arithmetic binds in this order, tightest first: unary (`-x`, `~x`), `*` `/` `%`, `+` `-`, shifts (`<<` `>>` `>>>`), bitwise `&`, `^`, `|`, comparisons, equality. Parentheses override. Mixing `Float` and `FastFloat` in one expression without an explicit conversion is an `E305` error; `Int` operands inside `Float` arithmetic convert implicitly. Mixing `Int` and `UInt` values is an `E306` error.
 
 | Expression | Result | Rule |
 |---|---|---|
@@ -124,7 +142,7 @@ println!(Float(7) / 2.0);
 
 ## Interop lanes
 
-`ByteBuffer` (`@std/bytes`) exposes the bit-level view: integer lanes read as 64-bit `Int` (signed lanes sign-extend, unsigned lanes zero-extend) and float lanes read as 64-bit `Float`. Out-of-bounds lane access aborts. This is the sanctioned path for float bitcasting and wire formats (see [Hardware and FFI](/manual/13-hardware-and-ffi)).
+`ByteBuffer` (`@std/bytes`) exposes the bit-level view: integer lanes read as 64-bit `Int` (signed lanes sign-extend, unsigned lanes zero-extend) and float lanes read as 64-bit `Float`. Out-of-bounds lane access aborts. This is the sanctioned path for float bitcasting and wire formats (see [Hardware and FFI](/manual/13-hardware-and-ffi)). For a sequence of same-width numbers, wrap the buffer in a packed view such as `UInt8View` or `Float64View`; see [Packed Buffers](/manual/23-packed-buffers).
 
 ```rnx
 import { ByteBuffer } from "@std/bytes";
@@ -138,7 +156,8 @@ println!(buf.readInt32BE(8));
 
 ## Summary
 
-- `Int`: 64-bit, wrapping overflow, fatal divide-by-zero, `Int(x)` truncates.
+- `Int`: 64-bit signed, wrapping overflow, fatal divide-by-zero, `Int(x)` truncates.
+- `UInt`: 64-bit unsigned with `UInt8`/`UInt16`/`UInt32` width tags. Unsigned division and comparisons use the full range. `E306` covers range errors and implicit mixing.
 - `Float`: strict IEEE-754 double. `FastFloat`: reassociation allowed, explicit `.asFast()` boundary required.
-- Bitwise ops on `Int` with C precedence; literal bases `0x`/`0b` with `_` separators.
+- Bitwise ops on `Int` or `UInt` with C precedence; literal bases `0x`/`0b` with `_` separators.
 - Bit-level reinterpretation goes through `ByteBuffer` lanes.

@@ -2872,7 +2872,7 @@ fn sliceBody(buf: Array<Int>, hend: Int, mode: Int, want: Int): Array<Int> {
 * let r = await fetch("http://example.com/", null);
 * println!(r.status);
 */
-async fn fetch(url: String, options: RequestOptions = null): Promise<Response> {
+fn fetch(url: String, options: RequestOptions = null): Promise<Response> {
     let method = "GET";
     let extra = new Headers();
     let body = "";
@@ -2881,7 +2881,7 @@ async fn fetch(url: String, options: RequestOptions = null): Promise<Response> {
         extra = options.extraHeaders();
         body = options.bodyText();
     }
-    return await fetchInner(url, method, extra, body);
+    return fetchInner(url, method, extra, body);
 }
 
 /**
@@ -2902,7 +2902,7 @@ async fn fetch(url: String, options: RequestOptions = null): Promise<Response> {
 * let r = await fetchInner("http://example.com/", "GET", new Headers(), "");
 * println!(r.status);
 */
-async fn fetchInner(url: String, method: String, extra: Headers, body: String): Promise<Response> {
+fn fetchInner(url: String, method: String, extra: Headers, body: String): Promise<Response> {
     let u = new URL(url);
     if u.scheme != "http" && u.scheme != "https" {
         throw "fetch: unsupported scheme";
@@ -2942,9 +2942,9 @@ async fn fetchInner(url: String, method: String, extra: Headers, body: String): 
     }
     req = req + eol + body;
     if u.scheme == "https" {
-        return await fetchOverTls(host, port, req);
+        return fetchOverTls(host, port, req);
     }
-    return await fetchOverTcp(host, port, req);
+    return fetchOverTcp(host, port, req);
 }
 
 /**

@@ -297,7 +297,7 @@ fn refused_connection_rejects() {
     let src = format!(
         "import {{ TcpStream }} from \"@std/net\";\n\nasync fn probe(): Promise<Int> {{\n    let s: TcpStream = await TcpStream.connect(\"127.0.0.1\", {port});\n    s.close();\n    return 1;\n}}\n\nlet r: Int = await probe().catchReject<Int>((e: String): Int => {{ println!(\"rejected\"); return 0; }});\nprintln!(r);\n"
     );
-    // NOTE: the catch handler runs on the rejecting worker thread, so its
-    // print lands in that worker's output buffer, not the main one.
-    run_interpreter(&src, &["0".to_string()], "refused");
+    // The catch handler runs on the main thread, so its print appears
+    // in the interpreter's output before the recovered value.
+    run_interpreter(&src, &["rejected".to_string(), "0".to_string()], "refused");
 }

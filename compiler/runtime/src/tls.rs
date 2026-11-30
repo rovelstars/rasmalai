@@ -244,6 +244,55 @@ pub fn tls_handshake_wait(slot_id: i64) -> i64 {
     super::parked_wait(&r.inner, slot_id, Op::TlsHandshake)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_handshake(handle: i64, task: i64) -> i64 {
+    let r = super::reactor();
+    if !tls_live(&r.inner, handle) {
+        return -1;
+    }
+    let slot = std::sync::Arc::new(OpSlot::new());
+    slot.bind_task(task);
+    let probe = Request { handle, op: Op::TlsHandshake, max: 0, byte: 0, slot: slot.clone() };
+    match try_tls(&r.inner, &probe) {
+        Some(result) => slot.complete(result),
+        None => {
+            let mut queue = match r.inner.queue.lock() {
+                Ok(g) => g,
+                Err(_) => return -1,
+            };
+            queue.push(probe);
+        }
+    }
+    let _ = r.waker.wake();
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_tls_recv(handle: i64, max: i64, task: i64) -> i64 {
+    let r = super::reactor();
+    if !tls_live(&r.inner, handle) {
+        return -1;
+    }
+    super::submit_op_bound(
+        &r,
+        Request { handle, op: Op::TlsRead, max, byte: 0, slot: std::sync::Arc::new(OpSlot::new()) },
+        task,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_tls_send(handle: i64, byte: i64, task: i64) -> i64 {
+    let r = super::reactor();
+    if !tls_live(&r.inner, handle) {
+        return -1;
+    }
+    super::submit_op_bound(
+        &r,
+        Request { handle, op: Op::TlsWrite, max: 0, byte, slot: std::sync::Arc::new(OpSlot::new()) },
+        task,
+    )
+}
+
 pub fn tls_recv_or_wait(handle: i64, max: i64) -> i64 {
     let r = super::reactor();
     if !tls_live(&r.inner, handle) {

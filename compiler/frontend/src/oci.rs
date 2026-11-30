@@ -310,11 +310,21 @@ pub fn fetch_index_at(bare: &str, reference: &str) -> Result<(Vec<u8>, String), 
 
 fn role_allowed(kind: &str, role: &str) -> bool {
     match kind {
-        "binary" => role == "runtime" || role == "wasm",
+        "binary" => role == "runtime" || role == "wasm" || role == "rust-bridge",
         "bindings" => role == "bindgen",
         "media" => role == "media",
         "sysroot" => role == "sysroot",
         _ => false,
+    }
+}
+
+fn admitted_roles(kind: &str) -> &'static str {
+    match kind {
+        "binary" => "runtime, wasm, rust-bridge",
+        "bindings" => "bindgen",
+        "sysroot" => "sysroot",
+        "media" => "media",
+        _ => "none",
     }
 }
 
@@ -369,6 +379,14 @@ pub fn valid_title(value: &str) -> bool {
         && !value.contains('\\')
 }
 
+pub(crate) fn valid_annotation_key(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains("..")
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b'/'
+        })
+}
+
 fn check_descriptor(bare: &str, item: &JsonValue) -> Result<OciDescriptor, Diagnostic> {
     let bad = |msg: String| Diagnostic::new(Code::E108, msg);
     let obj = match item {
@@ -411,12 +429,7 @@ fn check_descriptor(bare: &str, item: &JsonValue) -> Result<OciDescriptor, Diagn
         )));
     }
     if !role_allowed(kind, role) {
-        let admitted = match kind {
-            "binary" => "runtime, wasm",
-            "bindings" => "bindgen",
-            "sysroot" => "sysroot",
-            _ => "media",
-        };
+        let admitted = admitted_roles(kind);
         return Err(bad(format!(
             "E108: artifact descriptor {digest} carries a bad run.rasmalai.role `{}` (ref `{bare}`; kind `{kind}` admits roles {admitted})",
             if role.is_empty() { "missing" } else { role }
@@ -572,7 +585,7 @@ pub fn select_for_host_titles<'a>(
     out
 }
 
-fn fetch_manifest(bare: &str, digest: &str) -> Result<JsonValue, Diagnostic> {
+pub fn fetch_manifest(bare: &str, digest: &str) -> Result<JsonValue, Diagnostic> {
     let (url, _) = manifest_url(bare, digest)?;
     let bytes = http_get(
         &url,
@@ -1002,7 +1015,7 @@ pub fn archive_pack_dir(dir: &Path) -> Result<Vec<u8>, Diagnostic> {
         .map_err(|e| Diagnostic::new(Code::E124, format!("cannot gzip the pack archive: {e}")))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AssembleInput {
     pub role: String,
     pub title: String,
@@ -1013,6 +1026,8 @@ pub struct AssembleInput {
     pub upstream: String,
     pub source: Option<String>,
     pub bytes: Vec<u8>,
+    pub annotations: BTreeMap<String, String>,
+    pub layer_media_type: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1076,12 +1091,7 @@ pub fn assemble_index(inputs: &[AssembleInput]) -> Result<Assembly, Diagnostic> 
                 "cannot assemble `{}`: kind `{}` admits roles {}, not `{}`",
                 input.title,
                 input.kind,
-                match input.kind.as_str() {
-                    "binary" => "runtime, wasm",
-                    "bindings" => "bindgen",
-                    "sysroot" => "sysroot",
-                    _ => "media",
-                },
+                admitted_roles(&input.kind),
                 input.role,
             )));
         }
@@ -1139,8 +1149,13 @@ pub fn assemble_index(inputs: &[AssembleInput]) -> Result<Assembly, Diagnostic> 
                 )
             })
             .unwrap_or_default();
+        let layer_media_type = input
+            .layer_media_type
+            .as_deref()
+            .unwrap_or("application/vnd.oci.image.layer.v1.tar");
         let manifest = format!(
-            "{{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {{\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"{config_digest}\", \"size\": 2}}, \"layers\": [{{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar\", \"digest\": \"{blob_digest}\", \"size\": {}}}]{} }}",
+            "{{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {{\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"{config_digest}\", \"size\": 2}}, \"layers\": [{{\"mediaType\": \"{}\", \"digest\": \"{blob_digest}\", \"size\": {}}}]{} }}",
+            json_escape(layer_media_type),
             input.bytes.len(),
             manifest_annotations
         );
@@ -1162,6 +1177,24 @@ pub fn assemble_index(inputs: &[AssembleInput]) -> Result<Assembly, Diagnostic> 
         ann.insert("run.rasmalai.upstream", &input.upstream);
         if let Some(source) = input.source.as_deref() {
             ann.insert("org.opencontainers.image.source", source);
+        }
+        for (key, value) in &input.annotations {
+            if !valid_annotation_key(key)
+                || value.is_empty()
+                || value.chars().any(char::is_control)
+            {
+                return Err(bad(format!(
+                    "cannot assemble `{}`: bad extra annotation `{key}` (expected a plain key and a single-line value)",
+                    input.title,
+                )));
+            }
+            if let Some(standard) = ann.get(key.as_str()) {
+                return Err(bad(format!(
+                    "cannot assemble `{}`: extra annotation `{key}` conflicts with the standard annotation `{standard}`",
+                    input.title,
+                )));
+            }
+            ann.insert(key.as_str(), value.as_str());
         }
         let ann_json: Vec<String> = ann
             .iter()
@@ -1268,13 +1301,21 @@ fn place_blob(pkg_dir: &Path, hex: &str, bytes: &[u8]) {
 
 fn cached_blob(pkg_dir: &Path, digest: &str) -> Option<Vec<u8>> {
     let hex = digest.strip_prefix("sha256:")?;
+    let verify = |path: &Path| -> Option<Vec<u8>> {
+        let bytes = std::fs::read(path).ok()?;
+        if format!("sha256:{}", Sha256::hexdigest(&bytes)) != digest {
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        Some(bytes)
+    };
     let project = project_blob_path(pkg_dir, hex);
-    if let Ok(bytes) = std::fs::read(&project) {
+    if let Some(bytes) = verify(&project) {
         eprintln!("notice: using cached artifact blob {digest} (fetch skipped)");
         return Some(bytes);
     }
     let global = global_blob_path(hex);
-    if let Ok(bytes) = std::fs::read(&global) {
+    if let Some(bytes) = verify(&global) {
         eprintln!("notice: using cached artifact blob {digest} (fetch skipped)");
         if let Some(parent) = project.parent()
             && std::fs::create_dir_all(parent).is_ok()
@@ -1778,6 +1819,7 @@ mod tests {
                 upstream: format!("app@sha256:{}", "ef".repeat(32)),
                 source: None,
                 bytes: cpu.into_bytes(),
+                ..Default::default()
             },
             AssembleInput {
                 role: "runtime".to_string(),
@@ -1789,6 +1831,7 @@ mod tests {
                 upstream: format!("app@sha256:{}", "ef".repeat(32)),
                 source: None,
                 bytes: host.into_bytes(),
+                ..Default::default()
             },
         ];
         let assembly = assemble_index(&inputs).unwrap();
@@ -1903,7 +1946,45 @@ mod tests {
             upstream: format!("sqlite@sha256:{}", "cd".repeat(32)),
             source: None,
             bytes: format!("contents of {title}").into_bytes(),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn assemble_index_accepts_the_rust_bridge_role_and_extra_annotations() {
+        let mut input = assemble_input(
+            "rust-bridge",
+            "librnx_rust_bridge.a",
+            "binary",
+            "x86_64-unknown-linux-gnu",
+        );
+        input.annotations.insert(
+            "run.rasmalai.bridge-metadata".to_string(),
+            format!("sha256:{}", "ab".repeat(32)),
+        );
+        input.layer_media_type = Some("application/vnd.oci.image.layer.v1.tar+gzip".to_string());
+        let assembly = assemble_index(&[input]).unwrap();
+        let text = String::from_utf8_lossy(&assembly.index_bytes);
+        assert!(text.contains("rust-bridge"));
+        assert!(text.contains("bridge-metadata"));
+        let manifest = String::from_utf8_lossy(&assembly.manifests[0].1);
+        assert!(manifest.contains("application/vnd.oci.image.layer.v1.tar+gzip"));
+        let index = parse_index("ref", "tag", &assembly.index_bytes, &assembly.digest).unwrap();
+        assert_eq!(index.descriptors[0].role, "rust-bridge");
+        assert!(index.descriptors[0].os.is_some());
+        assert!(index.descriptors[0].architecture.is_some());
+    }
+
+    #[test]
+    fn assemble_index_rejects_rust_bridge_role_under_wrong_kind() {
+        let input = assemble_input(
+            "rust-bridge",
+            "librnx_rust_bridge.a",
+            "bindings",
+            "x86_64-unknown-linux-gnu",
+        );
+        let err = assemble_index(&[input]).unwrap_err();
+        assert!(err.to_string().contains("admit"));
     }
 
     #[test]

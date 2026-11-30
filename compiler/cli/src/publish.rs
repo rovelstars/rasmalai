@@ -172,7 +172,7 @@ pub fn push_plan() -> Option<(String, Option<String>)> {
 
 fn staged_role_kind(role: &str) -> Option<&'static str> {
     match role {
-        "runtime" | "wasm" => Some("binary"),
+        "runtime" | "wasm" | "rust-bridge" => Some("binary"),
         "bindgen" => Some("bindings"),
         "media" => Some("media"),
         _ => None,
@@ -217,6 +217,7 @@ pub fn collect_pipeline_inputs(
                 upstream: upstream.clone(),
                 source: Some("https://github.com/rovelstars/rasmalai".to_string()),
                 bytes,
+                ..Default::default()
             });
         }
     }
@@ -283,6 +284,7 @@ pub fn collect_pipeline_inputs(
                 upstream,
                 source: Some("https://github.com/rovelstars/rasmalai".to_string()),
                 bytes,
+                ..Default::default()
             });
         }
     }
@@ -1423,6 +1425,7 @@ mod tests {
             upstream: format!("demo@sha256:{}", "ab".repeat(32)),
             source: None,
             bytes: b"fake staged bytes".to_vec(),
+            ..Default::default()
         }]
     }
 

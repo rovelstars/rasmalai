@@ -874,8 +874,13 @@ fn custom_sysroot_shadows_host_search_order() {
     std::fs::write(packed.join("marker.o"), b"marker").unwrap();
     let dirs = native::system_search_dirs_for(&sys, GNU_TRIPLE);
     assert_eq!(dirs.first(), Some(&packed));
-    let host_dirs = native::system_search_dirs_for(&sysroot::Sysroot::host(), GNU_TRIPLE);
-    assert_eq!(&dirs[1..], &host_dirs[..], "custom sysroot must preserve the host tail verbatim");
+    let host = sysroot::Sysroot::host();
+    let host_dirs = native::system_search_dirs_for(&host, GNU_TRIPLE);
+    let host_tail = match host.target_lib_dir(GNU_TRIPLE) {
+        Some(dir) if host_dirs.first() == Some(&dir) => &host_dirs[1..],
+        _ => &host_dirs[..],
+    };
+    assert_eq!(&dirs[1..], host_tail, "custom sysroot must preserve the host tail verbatim");
     assert_eq!(
         native::system_file_in(&sys, GNU_TRIPLE, "marker.o").unwrap(),
         packed.join("marker.o")

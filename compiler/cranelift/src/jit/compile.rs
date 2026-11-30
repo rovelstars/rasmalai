@@ -119,6 +119,7 @@ impl Jit {
         builder.symbol("rnx_string_cmp", runtime::native::rnx_string_cmp as *const u8);
         builder.symbol("rnx_print_val", runtime::native::rnx_print_val as *const u8);
         builder.symbol("rnx_int_to_str", runtime::native::rnx_int_to_str as *const u8);
+        builder.symbol("rnx_uint_to_str", runtime::native::rnx_uint_to_str as *const u8);
         builder.symbol("rnx_bool_to_str", runtime::native::rnx_bool_to_str as *const u8);
         builder.symbol("rnx_any_to_str", runtime::native::rnx_any_to_str as *const u8);
         builder.symbol("rnx_eq_any_str", runtime::native::rnx_eq_any_str as *const u8);
@@ -331,6 +332,14 @@ impl Jit {
         builder.symbol("rnx_tls_recv_get", runtime::native::rnx_tls_recv_get as *const u8);
         builder.symbol("rnx_tls_error_text", runtime::native::rnx_tls_error_text as *const u8);
         builder.symbol("rnx_tls_close", runtime::native::rnx_tls_close as *const u8);
+        builder.symbol("__rnx_reactor_bind_connect", runtime::native::reactor::__rnx_reactor_bind_connect as *const u8);
+        builder.symbol("__rnx_reactor_bind_recv", runtime::native::reactor::__rnx_reactor_bind_recv as *const u8);
+        builder.symbol("__rnx_reactor_bind_send", runtime::native::reactor::__rnx_reactor_bind_send as *const u8);
+        builder.symbol("__rnx_reactor_bind_accept", runtime::native::reactor::__rnx_reactor_bind_accept as *const u8);
+        builder.symbol("__rnx_reactor_bind_dns", runtime::native::reactor::__rnx_reactor_bind_dns as *const u8);
+        builder.symbol("__rnx_reactor_bind_handshake", runtime::native::reactor::tls::__rnx_reactor_bind_handshake as *const u8);
+        builder.symbol("__rnx_reactor_bind_tls_recv", runtime::native::reactor::tls::__rnx_reactor_bind_tls_recv as *const u8);
+        builder.symbol("__rnx_reactor_bind_tls_send", runtime::native::reactor::tls::__rnx_reactor_bind_tls_send as *const u8);
         builder.symbol("rnx_process_pid", runtime::native::rnx_process_pid as *const u8);
         builder.symbol("rnx_process_remove_env", runtime::native::rnx_process_remove_env as *const u8);
         builder.symbol("rnx_process_all_env_count", runtime::native::rnx_process_all_env_count as *const u8);
@@ -388,6 +397,8 @@ impl Jit {
         builder.symbol("rnx_any_tag", runtime::native::rnx_any_tag as *const u8);
         builder.symbol("rnx_obj_class", runtime::native::rnx_obj_class as *const u8);
         builder.symbol("rnx_error_set", runtime::native::rnx_error_set as *const u8);
+        builder.symbol("rnx_async_reject", runtime::native::rnx_async_reject as *const u8);
+        builder.symbol("rnx_error_take_last", runtime::native::rnx_error_take_last as *const u8);
         builder.symbol("rnx_error_take", runtime::native::rnx_error_take as *const u8);
         builder.symbol("rnx_error_class", runtime::native::rnx_error_class as *const u8);
         builder.symbol("rnx_error_unbox", runtime::native::rnx_error_unbox as *const u8);
@@ -410,6 +421,32 @@ impl Jit {
         builder.symbol("rnx_condvar_wait_timeout", runtime::native::rnx_condvar_wait_timeout as *const u8);
         builder.symbol("rnx_condvar_notify_one", runtime::native::rnx_condvar_notify_one as *const u8);
         builder.symbol("rnx_condvar_notify_all", runtime::native::rnx_condvar_notify_all as *const u8);
+        builder.symbol("__rnx_sched_register", runtime::native::__rnx_sched_register as *const u8);
+        builder.symbol("__rnx_sched_register3", runtime::native::__rnx_sched_register3 as *const u8);
+        builder.symbol("__rnx_sched_signal", runtime::native::__rnx_sched_signal as *const u8);
+        builder.symbol(
+            "__rnx_sched_signal_error",
+            runtime::native::__rnx_sched_signal_error as *const u8,
+        );
+        builder.symbol("rnx_error_message", runtime::native::rnx_error_message as *const u8);
+        builder.symbol("rnx_error_location", runtime::native::rnx_error_location as *const u8);
+        builder.symbol("rnx_error_backtrace", runtime::native::rnx_error_backtrace as *const u8);
+        builder.symbol("rnx_error_kind", runtime::native::rnx_error_kind as *const u8);
+        builder.symbol("rnx_error_origin", runtime::native::rnx_error_origin as *const u8);
+        builder.symbol(
+            "rnx_error_frame_count",
+            runtime::native::rnx_error_frame_count as *const u8,
+        );
+        builder.symbol(
+            "rnx_error_record_release",
+            runtime::native::rnx_error_record_release as *const u8,
+        );
+        builder.symbol("__rnx_sched_after", runtime::native::__rnx_sched_after as *const u8);
+        builder.symbol("__rnx_sched_drain", runtime::native::__rnx_sched_drain as *const u8);
+        builder.symbol("__rnx_sched_cancel", runtime::native::__rnx_sched_cancel as *const u8);
+        builder.symbol("__rnx_future_start", runtime::native::__rnx_future_start as *const u8);
+        builder.symbol("__rnx_future_poll", runtime::native::__rnx_future_poll as *const u8);
+        builder.symbol("__rnx_future_cancel", runtime::native::__rnx_future_cancel as *const u8);
         builder.symbol("rnx_barrier_wait", runtime::native::rnx_barrier_wait as *const u8);
         builder.symbol("rnx_thread_pool_init", runtime::native::rnx_thread_pool_init as *const u8);
         builder.symbol("rnx_thread_pool_submit", runtime::native::rnx_thread_pool_submit as *const u8);
@@ -426,7 +463,11 @@ impl Jit {
         builder.symbol("rnx_math_ceil", runtime::native::rnx_math_ceil as *const u8);
         builder.symbol("rnx_math_round", runtime::native::rnx_math_round as *const u8);
         builder.symbol("rnx_math_log", runtime::native::rnx_math_log as *const u8);
+        let used_foreign = lir::instr::used_native_symbols_pairs(lir);
         for f in &lir.foreign {
+            if !used_foreign.contains(&(f.lib.clone(), f.symbol.clone())) {
+                continue;
+            }
             let addr = runtime::native::resolve_foreign(&f.lib, &f.symbol).ok_or_else(|| {
                 Diagnostic::new(
                     Code::E108,
@@ -533,6 +574,12 @@ impl Jit {
         let int_to_str = module
             .declare_function("rnx_int_to_str", Linkage::Import, &int_to_str_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_int_to_str: {e}")))?;
+        let mut uint_to_str_sig = Signature::new(host_call_conv());
+        uint_to_str_sig.params.push(AbiParam::new(types::I64));
+        uint_to_str_sig.returns.push(AbiParam::new(types::I64));
+        let uint_to_str = module
+            .declare_function("rnx_uint_to_str", Linkage::Import, &uint_to_str_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_uint_to_str: {e}")))?;
         let mut float_to_str_sig = Signature::new(host_call_conv());
         float_to_str_sig.params.push(AbiParam::new(types::I64));
         float_to_str_sig.returns.push(AbiParam::new(types::I64));
@@ -1314,11 +1361,21 @@ impl Jit {
         let error_set = module
             .declare_function("rnx_error_set", Linkage::Import, &void1_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_set: {e}")))?;
+        let mut async_reject_sig = Signature::new(host_call_conv());
+        async_reject_sig.params.push(AbiParam::new(types::I64));
+        async_reject_sig.params.push(AbiParam::new(types::I64));
+        async_reject_sig.returns.push(AbiParam::new(types::I64));
+        let async_reject = module
+            .declare_function("rnx_async_reject", Linkage::Import, &async_reject_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_async_reject: {e}")))?;
         let mut take_sig = Signature::new(host_call_conv());
         take_sig.returns.push(AbiParam::new(types::I64));
         let error_take = module
             .declare_function("rnx_error_take", Linkage::Import, &take_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_take: {e}")))?;
+        let error_take_last = module
+            .declare_function("rnx_error_take_last", Linkage::Import, &take_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_take_last: {e}")))?;
         let error_class = module
             .declare_function("rnx_error_class", Linkage::Import, &u64_fn_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_class: {e}")))?;
@@ -1461,6 +1518,117 @@ impl Jit {
         let math_log = module
             .declare_function("rnx_math_log", Linkage::Import, &math_log_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_math_log: {e}")))?;
+        let mut sched1_sig = Signature::new(host_call_conv());
+        sched1_sig.params.push(AbiParam::new(types::I64));
+        sched1_sig.returns.push(AbiParam::new(types::I64));
+        let sched_register = module
+            .declare_function("__rnx_sched_register", Linkage::Import, &sched1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sched_register: {e}")))?;
+        let sched_register3 = module
+            .declare_function("__rnx_sched_register3", Linkage::Import, &sched1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sched_register3: {e}")))?;
+        let sched_drain = module
+            .declare_function("__rnx_sched_drain", Linkage::Import, &sched1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sched_drain: {e}")))?;
+        let sched_cancel = module
+            .declare_function("__rnx_sched_cancel", Linkage::Import, &sched1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sched_cancel: {e}")))?;
+        let mut sched3_sig = Signature::new(host_call_conv());
+        for _ in 0..3 {
+            sched3_sig.params.push(AbiParam::new(types::I64));
+        }
+        sched3_sig.returns.push(AbiParam::new(types::I64));
+        let sched_signal = module
+            .declare_function("__rnx_sched_signal", Linkage::Import, &sched3_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sched_signal: {e}")))?;
+        let mut sched4_sig = Signature::new(host_call_conv());
+        for _ in 0..4 {
+            sched4_sig.params.push(AbiParam::new(types::I64));
+        }
+        sched4_sig.returns.push(AbiParam::new(types::I64));
+        let sched_after = module
+            .declare_function("__rnx_sched_after", Linkage::Import, &sched4_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sched_after: {e}")))?;
+        let sched_signal_error = module
+            .declare_function("__rnx_sched_signal_error", Linkage::Import, &sched4_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sched_signal_error: {e}")))?;
+        let mut error1_sig = Signature::new(host_call_conv());
+        error1_sig.params.push(AbiParam::new(types::I64));
+        error1_sig.returns.push(AbiParam::new(types::I64));
+        let error_message = module
+            .declare_function("rnx_error_message", Linkage::Import, &error1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_message: {e}")))?;
+        let error_location = module
+            .declare_function("rnx_error_location", Linkage::Import, &error1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_location: {e}")))?;
+        let error_backtrace = module
+            .declare_function("rnx_error_backtrace", Linkage::Import, &error1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_backtrace: {e}")))?;
+        let error_kind = module
+            .declare_function("rnx_error_kind", Linkage::Import, &error1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_kind: {e}")))?;
+        let error_origin = module
+            .declare_function("rnx_error_origin", Linkage::Import, &error1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_origin: {e}")))?;
+        let error_frame_count = module
+            .declare_function("rnx_error_frame_count", Linkage::Import, &error1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_frame_count: {e}")))?;
+        let error_release = module
+            .declare_function("rnx_error_record_release", Linkage::Import, &error1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_record_release: {e}")))?;
+        ids.insert("__rnx_sched_register".to_string(), sched_register);
+        ids.insert("__rnx_sched_register3".to_string(), sched_register3);
+        ids.insert("__rnx_sched_signal".to_string(), sched_signal);
+        ids.insert("__rnx_sched_signal_error".to_string(), sched_signal_error);
+        ids.insert("__rnx_error_record_message".to_string(), error_message);
+        ids.insert("__rnx_error_record_location".to_string(), error_location);
+        ids.insert("__rnx_error_record_backtrace".to_string(), error_backtrace);
+        ids.insert("__rnx_error_record_kind".to_string(), error_kind);
+        ids.insert("__rnx_error_record_origin".to_string(), error_origin);
+        ids.insert("__rnx_error_record_frame_count".to_string(), error_frame_count);
+        ids.insert("__rnx_error_record_release".to_string(), error_release);
+        ids.insert("__rnx_async_reject".to_string(), async_reject);
+        ids.insert("__rnx_error_take_last".to_string(), error_take_last);
+        ids.insert("__rnx_sched_after".to_string(), sched_after);
+        ids.insert("__rnx_sched_drain".to_string(), sched_drain);
+        ids.insert("__rnx_sched_cancel".to_string(), sched_cancel);
+        let mut future5_sig = Signature::new(host_call_conv());
+        for _ in 0..5 {
+            future5_sig.params.push(AbiParam::new(types::I64));
+        }
+        future5_sig.returns.push(AbiParam::new(types::I64));
+        let future_start = module
+            .declare_function("__rnx_future_start", Linkage::Import, &future5_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_future_start: {e}")))?;
+        let future_poll = module
+            .declare_function("__rnx_future_poll", Linkage::Import, &sched1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_future_poll: {e}")))?;
+        let future_cancel = module
+            .declare_function("__rnx_future_cancel", Linkage::Import, &sched1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_future_cancel: {e}")))?;
+        ids.insert("__rnx_future_start".to_string(), future_start);
+        ids.insert("__rnx_future_poll".to_string(), future_poll);
+        ids.insert("__rnx_future_cancel".to_string(), future_cancel);
+        for (name, arity) in [
+            ("__rnx_reactor_bind_connect", 2usize),
+            ("__rnx_reactor_bind_recv", 3),
+            ("__rnx_reactor_bind_send", 3),
+            ("__rnx_reactor_bind_accept", 2),
+            ("__rnx_reactor_bind_dns", 2),
+            ("__rnx_reactor_bind_handshake", 2),
+            ("__rnx_reactor_bind_tls_recv", 3),
+            ("__rnx_reactor_bind_tls_send", 3),
+        ] {
+            let mut sig = Signature::new(host_call_conv());
+            for _ in 0..arity {
+                sig.params.push(AbiParam::new(types::I64));
+            }
+            sig.returns.push(AbiParam::new(types::I64));
+            let id = module
+                .declare_function(name, Linkage::Import, &sig)
+                .map_err(|e| Diagnostic::new(Code::E108, format!("declare {name}: {e}")))?;
+            ids.insert(name.to_string(), id);
+        }
         let mut foreign_ids: BTreeMap<(String, String), FuncId> = BTreeMap::new();
         for f in &lir.foreign {
             let sig = foreign_sig(f);
@@ -1483,6 +1651,7 @@ impl Jit {
             print_val,
             print_str,
             int_to_str,
+            uint_to_str,
             float_to_str,
             bool_to_str,
             any_to_str,
@@ -1830,18 +1999,18 @@ impl Jit {
 pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Diagnostic> {
     let bad = |what: &str| Diagnostic::new(Code::E108, format!("jit subset: {what} in `{}`", f.name));
     for t in f.params.iter().chain(f.locals.iter()) {
-        if !matches!(t, LirType::I64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::Null | LirType::Obj(_) | LirType::GenRef(_) | LirType::Pointer(_) | LirType::Pool | LirType::Vec4f | LirType::Vec4i | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Any | LirType::Closure | LirType::Tuple(_) | LirType::Range | LirType::Error) {
+        if !matches!(t, LirType::I64 | LirType::U64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::Null | LirType::Obj(_) | LirType::GenRef(_) | LirType::Pointer(_) | LirType::Pool | LirType::Vec4f | LirType::Vec4i | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Any | LirType::Closure | LirType::Tuple(_) | LirType::Range | LirType::Error) {
             return Err(bad("non-scalar local"));
         }
     }
-    if !matches!(f.ret, LirType::I64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::Any | LirType::Void | LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Vec4f | LirType::Vec4i | LirType::Closure | LirType::Tuple(_) | LirType::Range | LirType::Error) {
+    if !matches!(f.ret, LirType::I64 | LirType::U64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::Any | LirType::Void | LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Vec4f | LirType::Vec4i | LirType::Closure | LirType::Tuple(_) | LirType::Range | LirType::Error) {
         return Err(bad("non-scalar return"));
     }
     for b in &f.blocks {
         for ins in &b.instrs {
             match ins {
                 Instr::Const { lit, .. } => match lit {
-                    Lit::Int(_) | Lit::Bool(_) | Lit::Null | Lit::Str(_) | Lit::Float(..) => {}
+                    Lit::Int(_) | Lit::UInt(_) | Lit::Bool(_) | Lit::Null | Lit::Str(_) | Lit::Float(..) => {}
                 },
                 Instr::Concat { .. } | Instr::ToStr { .. } | Instr::Convert { .. } => {},
                 Instr::Copy { dst, src , ..} => {
@@ -2194,6 +2363,7 @@ pub(super) fn lower_fn<M: Module>(
         print_val: rt.print_val,
         print_str: rt.print_str,
         int_to_str: rt.int_to_str,
+        uint_to_str: rt.uint_to_str,
         float_to_str: rt.float_to_str,
         bool_to_str: rt.bool_to_str,
         any_to_str: rt.any_to_str,

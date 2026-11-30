@@ -1,4 +1,6 @@
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RustItemKind {
@@ -13,14 +15,1334 @@ pub enum RustItemKind {
     Other,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CallbackKind {
+    Fn,
+    FnMut,
+    FnOnce,
+    ExternC,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RnxTy {
+    I8,
+    I16,
+    I32,
+    I64,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    Bool,
+    F32,
+    F64,
+    Char,
+    Str,
+    Unit,
+    Never,
+    Slice(Box<RnxTy>),
+    Array(Box<RnxTy>, usize),
+    Vec(Box<RnxTy>),
+    Option(Box<RnxTy>),
+    Result(Box<RnxTy>, Box<RnxTy>),
+    Tuple(Vec<RnxTy>),
+    Ref { mutable: bool, inner: Box<RnxTy> },
+    Ptr { mutable: bool, inner: Box<RnxTy> },
+    Future(Box<RnxTy>),
+    Iterator(Box<RnxTy>),
+    Callback { kind: CallbackKind, inputs: Vec<RnxTy>, output: Option<Box<RnxTy>> },
+    Named { path: Vec<String>, args: Vec<RnxTy> },
+    ImplTrait { trait_name: String, target: Box<RnxTy> },
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnSig {
+    pub params: Vec<(String, RnxTy)>,
+    pub result: Option<RnxTy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeShape {
+    Struct {
+        type_params: Vec<String>,
+        fields: Vec<(String, RnxTy)>,
+        all_public: bool,
+    },
+    Enum {
+        type_params: Vec<String>,
+        variants: Vec<(String, Vec<RnxTy>)>,
+        field_names: BTreeMap<String, Vec<String>>,
+    },
+}
+
+fn generic_params(params: Option<&Vec<Value>>) -> (Vec<String>, usize, bool) {
+    let mut names = Vec::new();
+    let mut lifetimes = 0;
+    let mut unsupported = false;
+    for param in params.into_iter().flatten() {
+        let name = param
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| param.get("type").and_then(Value::as_str))
+            .unwrap_or("");
+        let is_lifetime = param.get("kind").and_then(|kind| kind.get("lifetime")).is_some()
+            || param.get("lifetime").is_some()
+            || name.starts_with('\'');
+        if is_lifetime {
+            lifetimes += 1;
+            continue;
+        }
+        let synthetic = param.get("kind").and_then(|kind| kind.get("type"))
+            .and_then(|ty| ty.get("is_synthetic"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if synthetic {
+            continue;
+        }
+        let is_type = param.get("kind").and_then(|kind| kind.get("type")).is_some()
+            || param.get("type").is_some()
+            || !name.is_empty();
+        if is_type && !name.is_empty() {
+            names.push(name.to_string());
+        } else {
+            unsupported = true;
+        }
+    }
+    (names, lifetimes, unsupported)
+}
+
+fn shape_generic_params(value: &Value) -> (Vec<String>, usize) {
+    let params = value
+        .get("inner")
+        .and_then(|inner| inner.get("struct").or_else(|| inner.get("enum")))
+        .and_then(|def| def.get("generics"))
+        .and_then(|generics| generics.get("params"))
+        .and_then(Value::as_array);
+    let (names, lifetimes, _) = generic_params(params);
+    (names, lifetimes)
+}
+
+fn impl_generic_params(imp: &Value) -> (Vec<String>, usize, bool) {
+    generic_params(
+        imp.get("generics")
+            .and_then(|generics| generics.get("params"))
+            .and_then(Value::as_array),
+    )
+}
+
+fn shape_of(index: &serde_json::Map<String, Value>, value: &Value) -> Option<TypeShape> {
+    let inner = value.get("inner")?.as_object()?;
+    if let Some(def) = inner.get("struct") {
+        let plain = def.get("kind").and_then(|k| k.get("plain"));
+        if plain.is_none() && def.get("kind").and_then(|k| k.get("tuple")).is_some() {
+            return Some(TypeShape::Struct {
+                type_params: shape_generic_params(value).0,
+                fields: Vec::new(),
+                all_public: false,
+            });
+        }
+        let stripped = plain
+            .and_then(|p| p.get("has_stripped_fields").or_else(|| p.get("fields_stripped")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let fields = plain
+            .and_then(|p| p.get("fields"))
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(|id| {
+                let item = index.get(&id_of(id)?)?;
+                let name = item.get("name")?.as_str()?.to_string();
+                let ty = item.get("inner")?.get("struct_field").map(parse_ty)?;
+                let public = item.get("visibility").and_then(Value::as_str) == Some("public");
+                Some((name, ty, public))
+            })
+            .collect::<Vec<_>>();
+        let all_public = !stripped && fields.iter().all(|(_, _, public)| *public);
+        return Some(TypeShape::Struct {
+            type_params: shape_generic_params(value).0,
+            fields: fields.into_iter().map(|(name, ty, _)| (name, ty)).collect(),
+            all_public,
+        });
+    }
+    if let Some(def) = inner.get("enum") {
+        let mut field_names = BTreeMap::new();
+        let variants = def
+            .get("variants")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(|id| {
+                let item = index.get(&id_of(id)?)?;
+                let name = item.get("name")?.as_str()?.to_string();
+                let kind = item.get("inner")?.get("variant")?.get("kind")?;
+                let (types, names) = if let Some(tuple) = kind.get("tuple").and_then(Value::as_array) {
+                    let types = tuple.iter().filter_map(|fid| index.get(&id_of(fid)?).and_then(|f| f.get("inner")?.get("struct_field").map(parse_ty))).collect();
+                    (types, Vec::new())
+                } else if let Some(fields) = kind.get("struct").and_then(|s| s.get("fields")).and_then(Value::as_array) {
+                    let mut types = Vec::new();
+                    let mut names = Vec::new();
+                    for fid in fields {
+                        let field = index.get(&id_of(fid)?)?;
+                        names.push(field.get("name")?.as_str()?.to_string());
+                        types.push(field.get("inner")?.get("struct_field").map(parse_ty)?);
+                    }
+                    (types, names)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                if !names.is_empty() {
+                    field_names.insert(name.clone(), names);
+                }
+                Some((name, types))
+            })
+            .collect();
+        return Some(TypeShape::Enum { type_params: shape_generic_params(value).0, variants, field_names });
+    }
+    None
+}
+
+fn path_args(value: &Value) -> Vec<RnxTy> {
+    value
+        .get("args")
+        .and_then(|a| a.get("angle_bracketed"))
+        .and_then(|a| a.get("args"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|arg| arg.get("type").map(parse_ty))
+        .collect()
+}
+
+fn concrete_range_bounds(args: &[RnxTy]) -> Option<RnxTy> {
+    match args {
+        [RnxTy::Usize] => Some(RnxTy::Named {
+            path: vec!["std".to_string(), "ops".to_string(), "Range".to_string()],
+            args: vec![RnxTy::Usize],
+        }),
+        _ => None,
+    }
+}
+
+fn callable_args(trait_value: &Value) -> Option<(Vec<RnxTy>, Option<Box<RnxTy>>)> {
+    let parenthesized = trait_value
+        .get("args")?
+        .get("parenthesized")?;
+    let inputs = parenthesized
+        .get("inputs")?
+        .as_array()?
+        .iter()
+        .map(parse_ty)
+        .collect::<Vec<_>>();
+    if inputs.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
+        return None;
+    }
+    let output = match parenthesized.get("output")? {
+        Value::Null => None,
+        value => {
+            let ty = parse_ty(value);
+            if matches!(ty, RnxTy::Unsupported(_)) {
+                return None;
+            }
+            Some(Box::new(ty))
+        }
+    };
+    Some((inputs, output))
+}
+
+fn parse_callable_bound(bound: &Value) -> Option<RnxTy> {
+    let path = bound
+        .get("trait_bound")?
+        .get("trait")?
+        .get("path")?
+        .as_str()?;
+    let name = path.rsplit("::").next().unwrap_or(path);
+    let kind = match name {
+        "Fn" => CallbackKind::Fn,
+        "FnMut" => CallbackKind::FnMut,
+        "FnOnce" => CallbackKind::FnOnce,
+        _ => return None,
+    };
+    let (inputs, output) = callable_args(bound.get("trait_bound")?.get("trait")?)?;
+    Some(RnxTy::Callback { kind, inputs, output })
+}
+
+fn parse_function_pointer(value: &Value) -> Option<RnxTy> {
+    let pointer = value.get("function_pointer")?;
+    let sig = pointer.get("sig")?;
+    let header = pointer.get("header")?;
+    if header.get("is_unsafe").and_then(Value::as_bool).unwrap_or(false)
+        || header.get("is_async").and_then(Value::as_bool).unwrap_or(false)
+        || header.get("is_const").and_then(Value::as_bool).unwrap_or(false)
+        || sig.get("is_c_variadic").and_then(Value::as_bool).unwrap_or(false)
+    {
+        return Some(RnxTy::Unsupported("unsafe, const, async, or variadic function pointer".to_string()));
+    }
+    let abi = header.get("abi")?;
+    let c_abi = abi.get("C").is_some();
+    let inputs = sig
+        .get("inputs")?
+        .as_array()?
+        .iter()
+        .filter_map(|pair| pair.as_array().and_then(|entry| entry.get(1)).map(parse_ty))
+        .collect::<Vec<_>>();
+    if inputs.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
+        return Some(RnxTy::Unsupported("function pointer parameter does not lower".to_string()));
+    }
+    let output = match sig.get("output")? {
+        Value::Null => None,
+        value => {
+            let ty = parse_ty(value);
+            if matches!(ty, RnxTy::Unsupported(_)) {
+                return Some(RnxTy::Unsupported("function pointer result does not lower".to_string()));
+            }
+            Some(Box::new(ty))
+        }
+    };
+    if !c_abi {
+        return Some(RnxTy::Unsupported("Rust ABI function pointer is not supported; use extern \"C\"".to_string()));
+    }
+    Some(RnxTy::Callback { kind: CallbackKind::ExternC, inputs, output })
+}
+
+fn is_auto_trait_bound(bound: &Value) -> bool {
+    bound.get("trait_bound")
+        .and_then(|b| b.get("trait"))
+        .and_then(|t| t.get("path"))
+        .and_then(Value::as_str)
+        .is_some_and(|path| matches!(path.rsplit("::").next(), Some("Send" | "Sync")))
+}
+
+fn well_known_std_ty(full_path: &str, args: &[RnxTy]) -> Option<RnxTy> {
+    if !full_path.starts_with("std::") && !full_path.starts_with("core::") && !full_path.starts_with("alloc::") {
+        return None;
+    }
+    let name = full_path.rsplit("::").next().unwrap_or(full_path);
+    let path: &[&str] = match name {
+        "Instant" => &["std", "time", "Instant"],
+        "NonZeroU32" => &["std", "num", "NonZeroU32"],
+        "NonZeroUsize" => &["std", "num", "NonZeroUsize"],
+        "NonZeroIsize" => &["std", "num", "NonZeroIsize"],
+        "NonNull" if args.iter().any(|arg| {
+            matches!(arg, RnxTy::Named { path, .. } if path.last().map(String::as_str) == Some("c_void"))
+        }) => &["std", "ptr", "NonNullCVoid"],
+        _ => return None,
+    };
+    Some(RnxTy::Named { path: path.iter().map(|part| part.to_string()).collect(), args: Vec::new() })
+}
+
+fn parse_ty(value: &Value) -> RnxTy {
+    if let Some(primitive) = value.get("primitive").and_then(Value::as_str) {
+        return match primitive {
+            "i8" => RnxTy::I8,
+            "i16" => RnxTy::I16,
+            "i32" => RnxTy::I32,
+            "i64" => RnxTy::I64,
+            "isize" => RnxTy::Isize,
+            "u8" => RnxTy::U8,
+            "u16" => RnxTy::U16,
+            "u32" => RnxTy::U32,
+            "u64" => RnxTy::U64,
+            "usize" => RnxTy::Usize,
+            "bool" => RnxTy::Bool,
+            "f32" => RnxTy::F32,
+            "f64" => RnxTy::F64,
+            "char" => RnxTy::Char,
+            "str" => RnxTy::Str,
+            "never" => RnxTy::Never,
+            other => RnxTy::Named { path: vec![other.to_string()], args: Vec::new() },
+        };
+    }
+    if let Some(generic) = value.get("generic").and_then(Value::as_str) {
+        return RnxTy::Named { path: vec![generic.to_string()], args: Vec::new() };
+    }
+    if let Some(path) = value.get("resolved_path") {
+        let name = path.get("path").and_then(Value::as_str).unwrap_or("_");
+        let args = path_args(path);
+        let last = name.rsplit("::").next().unwrap_or(name);
+        if let Some(well_known) = well_known_std_ty(name, &args) {
+            return well_known;
+        }
+        return match (last, args.as_slice()) {
+            ("String" | "str", []) => RnxTy::Named { path: vec!["String".to_string()], args: Vec::new() },
+            ("Vec", [inner]) => RnxTy::Vec(Box::new(inner.clone())),
+            ("Option", [inner]) => RnxTy::Option(Box::new(inner.clone())),
+            ("Result", [ok, err]) => RnxTy::Result(Box::new(ok.clone()), Box::new(err.clone())),
+            _ => RnxTy::Named { path: name.split("::").map(str::to_string).collect(), args },
+        };
+    }
+    if let Some(reference) = value.get("borrowed_ref") {
+        let inner = reference.get("type").map(parse_ty).unwrap_or(RnxTy::Unsupported("ref".to_string()));
+        let mutable = reference.get("is_mutable").and_then(Value::as_bool).unwrap_or(false);
+        if matches!(inner, RnxTy::Str) {
+            return RnxTy::Ref { mutable, inner: Box::new(RnxTy::Str) };
+        }
+        return RnxTy::Ref { mutable, inner: Box::new(inner) };
+    }
+    if let Some(pointer) = value.get("raw_pointer") {
+        let inner = pointer.get("type").map(parse_ty).unwrap_or(RnxTy::Unsupported("ptr".to_string()));
+        let mutable = pointer.get("mutability").and_then(Value::as_str) == Some("mut");
+        return RnxTy::Ptr { mutable, inner: Box::new(inner) };
+    }
+    if let Some(inner) = value.get("slice") {
+        return RnxTy::Slice(Box::new(parse_ty(inner)));
+    }
+    if let Some(tuple) = value.get("tuple").and_then(Value::as_array) {
+        if tuple.is_empty() {
+            return RnxTy::Unit;
+        }
+        return RnxTy::Tuple(tuple.iter().map(parse_ty).collect());
+    }
+    if let Some(array) = value.get("array") {
+        let inner = array.get("type").map(parse_ty).unwrap_or(RnxTy::Unsupported("array".to_string()));
+        let len = array.get("len").and_then(Value::as_str).and_then(|s| s.parse().ok()).unwrap_or(0);
+        return RnxTy::Array(Box::new(inner), len);
+    }
+    if let Some(pointer) = value.get("function_pointer") {
+        return parse_function_pointer(value).unwrap_or_else(|| {
+            RnxTy::Unsupported(format!("unreadable function pointer: {pointer:?}"))
+        });
+    }
+    if let Some(bounds) = value.get("impl_trait").and_then(Value::as_array) {
+        let bounds: Vec<&Value> = bounds.iter().filter(|bound| !is_auto_trait_bound(bound)).collect();
+        let callbacks: Vec<&Value> = bounds.iter().copied().filter(|bound| {
+            bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str)
+                .is_some_and(|path| {
+                    let name = path.rsplit("::").next().unwrap_or(path);
+                    matches!(name, "Fn" | "FnMut" | "FnOnce")
+                })
+        }).collect();
+        if !callbacks.is_empty() {
+            if bounds.len() != 1 {
+                let names: Vec<String> = bounds.iter().map(|bound| {
+                    bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str)
+                        .unwrap_or("?").to_string()
+                }).collect();
+                return RnxTy::Unsupported(format!("callback bound combined with other bounds {}", names.join(" + ")));
+            }
+            return parse_callable_bound(callbacks[0]).unwrap_or_else(|| {
+                RnxTy::Unsupported("callback signature does not lower".to_string())
+            });
+        }
+        let as_ref_str = bounds.iter().any(|bound| {
+            let path = bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str).unwrap_or("");
+            let is_as_ref = path.rsplit("::").next() == Some("AsRef");
+            let str_arg = bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("args"))
+                .and_then(|a| a.get("angle_bracketed")).and_then(|a| a.get("args")).and_then(Value::as_array)
+                .is_some_and(|args| args.iter().any(|arg| arg.get("type").map(parse_ty) == Some(RnxTy::Str)));
+            is_as_ref && str_arg
+        });
+        if as_ref_str {
+            return RnxTy::Str;
+        }
+        let iterator_item = bounds.iter().find_map(|bound| {
+            let tr = bound.get("trait_bound").and_then(|b| b.get("trait"))?;
+            let path = tr.get("path").and_then(Value::as_str).unwrap_or("");
+            let name = path.rsplit("::").next().unwrap_or(path);
+            if !matches!(name, "Iterator" | "ExactSizeIterator" | "DoubleEndedIterator" | "FusedIterator") {
+                return None;
+            }
+            let constraints = tr.get("args")
+                .and_then(|a| a.get("angle_bracketed"))
+                .and_then(|a| a.get("constraints"))
+                .and_then(Value::as_array)?;
+            let item = constraints.iter().find(|c| c.get("name").and_then(Value::as_str) == Some("Item"))?;
+            let ty = item.get("binding")?.get("equality")?.get("type").map(parse_ty)?;
+            if matches!(ty, RnxTy::Unsupported(_)) { return None; }
+            Some(ty)
+        });
+        if let Some(item) = iterator_item {
+            return RnxTy::Iterator(Box::new(item));
+        }
+        if bounds.len() == 1 {
+            let bound = &bounds[0];
+            let path = bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str).unwrap_or("");
+            let trait_name = path.rsplit("::").next().unwrap_or(path).to_string();
+            let args = bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("args"))
+                .and_then(|a| a.get("angle_bracketed")).and_then(|a| a.get("args")).and_then(Value::as_array);
+            let arg_tys: Vec<RnxTy> = args.into_iter().flatten()
+                .filter_map(|arg| arg.get("type").map(parse_ty))
+                .collect();
+            if trait_name == "Into" {
+                if let Some(target) = arg_tys.into_iter().next()
+                    && !matches!(target, RnxTy::Unsupported(_))
+                {
+                    return RnxTy::ImplTrait { trait_name, target: Box::new(target) };
+                }
+            } else if trait_name == "RangeBounds" {
+                if let Some(target) = concrete_range_bounds(&arg_tys) {
+                    return RnxTy::ImplTrait { trait_name, target: Box::new(target) };
+                }
+            }
+            return RnxTy::Unsupported(format!("impl {path} has no concrete type binding"));
+        }
+        let names: Vec<String> = bounds.iter().map(|bound| {
+            bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str).unwrap_or("?").to_string()
+        }).collect();
+        return RnxTy::Unsupported(format!("impl trait bounds {} have no concrete type binding", names.join(" + ")));
+    }
+    if value.get("dyn_trait").is_some() {
+        return RnxTy::Unsupported("trait object".to_string());
+    }
+    RnxTy::Unsupported("unknown type".to_string())
+}
+
+fn typed_signature(value: &Value) -> Option<FnSig> {
+    let function = value.get("inner")?.get("function")?;
+    let sig = function.get("sig")?;
+    let params = sig.get("inputs").and_then(Value::as_array)?.iter().filter_map(|input| {
+        let pair = input.as_array()?;
+        let name = pair.first()?.as_str()?.to_string();
+        let ty = pair.get(1).map(parse_ty)?;
+        Some((name, ty))
+    }).collect();
+    let result = match sig.get("output") {
+        Some(Value::Null) | None => None,
+        Some(ty) => Some(parse_ty(ty)),
+    };
+    Some(FnSig { params, result })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustItem {
     pub name: String,
+    pub typed_signature: Option<FnSig>,
+    pub shape: Option<TypeShape>,
+    pub path: Vec<String>,
+    pub owner: Option<String>,
+    pub impl_trait: Option<String>,
     pub kind: RustItemKind,
     pub doc: String,
     pub signature: Option<String>,
     pub is_generic: bool,
+    pub is_async: bool,
     pub type_params: Vec<String>,
+    pub fn_type_params: Vec<String>,
+    pub generic_lifetimes: usize,
+    pub impl_bounds: Vec<(String, Vec<String>)>,
+    pub callback_params: BTreeMap<String, RnxTy>,
+    pub trait_bounds: BTreeMap<String, String>,
+    pub trait_bound_args: BTreeMap<String, Vec<RnxTy>>,
+    pub trait_impls: Arc<BTreeSet<(String, String)>>,
+    pub alias_target: Option<String>,
+    pub rust_def_path: Vec<String>,
+}
+
+impl RnxTy {
+    pub fn ty_text(&self) -> String {
+        match self {
+            RnxTy::Named { path, args } => format!("{}<{}>", path.join("::"), args.iter().map(RnxTy::ty_text).collect::<Vec<_>>().join(", ")),
+            RnxTy::Slice(t) => format!("[{}]", t.ty_text()),
+            RnxTy::Array(t, n) => format!("[{}; {n}]", t.ty_text()),
+            RnxTy::Vec(t) => format!("Vec<{}>", t.ty_text()),
+            RnxTy::Option(t) => format!("Option<{}>", t.ty_text()),
+            RnxTy::Result(a, b) => format!("Result<{}, {}>", a.ty_text(), b.ty_text()),
+            RnxTy::Tuple(items) => format!("({})", items.iter().map(RnxTy::ty_text).collect::<Vec<_>>().join(", ")),
+            RnxTy::Ref { inner, .. } => format!("&{}", inner.ty_text()),
+            RnxTy::Ptr { inner, .. } => format!("*{}", inner.ty_text()),
+            RnxTy::Future(t) => format!("Future<{}>", t.ty_text()),
+            RnxTy::Iterator(t) => format!("Iterator<Item = {}>", t.ty_text()),
+            RnxTy::Callback { inputs, output, .. } => {
+                let args = inputs.iter().map(RnxTy::ty_text).collect::<Vec<_>>().join(", ");
+                match output {
+                    Some(ty) => format!("fn({args}) -> {}", ty.ty_text()),
+                    None => format!("fn({args})"),
+                }
+            }
+            RnxTy::ImplTrait { trait_name, target } => format!("impl {trait_name} -> {}", target.ty_text()),
+            RnxTy::Unsupported(reason) => format!("unsupported({reason})"),
+            other => format!("{other:?}"),
+        }
+    }
+}
+
+impl FnSig {
+    pub fn ty_text(&self) -> String {
+        let params = self.params.iter().map(|(n, t)| format!("{}: {}", n, t.ty_text())).collect::<Vec<_>>().join(", ");
+        match &self.result {
+            Some(t) => format!("fn({params}) -> {}", t.ty_text()),
+            None => format!("fn({params})"),
+        }
+    }
+}
+
+impl RustItem {
+    pub fn is_async(&self) -> bool {
+        self.is_async
+    }
+}
+
+fn enum_value_item(name: &str, variants: Vec<(String, Vec<RnxTy>)>) -> RustItem {
+    RustItem {
+        name: name.to_string(),
+        typed_signature: None,
+        shape: Some(TypeShape::Enum { type_params: Vec::new(), variants, field_names: BTreeMap::new() }),
+        path: vec!["style".to_string()],
+        owner: None,
+        impl_trait: None,
+        kind: RustItemKind::Enum,
+        doc: String::new(),
+        signature: None,
+        is_generic: false,
+        is_async: false,
+        type_params: Vec::new(),
+        fn_type_params: Vec::new(),
+        generic_lifetimes: 0,
+        impl_bounds: Vec::new(),
+        callback_params: BTreeMap::new(),
+        trait_bounds: BTreeMap::new(),
+        trait_bound_args: BTreeMap::new(),
+        trait_impls: Arc::new(BTreeSet::new()),
+        alias_target: None,
+        rust_def_path: Vec::new(),
+    }
+}
+
+fn named(name: &str) -> RnxTy {
+    RnxTy::Named { path: vec![name.to_string()], args: Vec::new() }
+}
+
+pub fn style_value_items() -> Vec<RustItem> {
+    let generic_family = enum_value_item("GenericFamily", vec![
+        ("Serif".to_string(), Vec::new()),
+        ("SansSerif".to_string(), Vec::new()),
+        ("Monospace".to_string(), Vec::new()),
+        ("Cursive".to_string(), Vec::new()),
+        ("Fantasy".to_string(), Vec::new()),
+        ("SystemUi".to_string(), Vec::new()),
+        ("UiSerif".to_string(), Vec::new()),
+        ("UiSansSerif".to_string(), Vec::new()),
+        ("UiMonospace".to_string(), Vec::new()),
+        ("UiRounded".to_string(), Vec::new()),
+        ("Emoji".to_string(), Vec::new()),
+        ("Math".to_string(), Vec::new()),
+        ("FangSong".to_string(), Vec::new()),
+    ]);
+    let family_name = enum_value_item("FontFamilyName", vec![
+        ("Named".to_string(), vec![RnxTy::Str]),
+        ("Generic".to_string(), vec![named("GenericFamily")]),
+    ]);
+    let font_family = enum_value_item("FontFamily", vec![
+        ("Source".to_string(), vec![RnxTy::Str]),
+        ("Single".to_string(), vec![named("FontFamilyName")]),
+    ]);
+    let font_style = enum_value_item("FontStyle", vec![
+        ("Normal".to_string(), Vec::new()),
+        ("Italic".to_string(), Vec::new()),
+    ]);
+    let style_property = enum_value_item("StyleProperty", vec![
+        ("FontSize".to_string(), vec![RnxTy::F32]),
+        ("FontStyle".to_string(), vec![named("FontStyle")]),
+        ("LineHeight".to_string(), vec![named("LineHeight")]),
+        ("WordSpacing".to_string(), vec![RnxTy::F32]),
+        ("LetterSpacing".to_string(), vec![RnxTy::F32]),
+        ("FontWeight".to_string(), vec![RnxTy::I64]),
+        ("FontFamily".to_string(), vec![RnxTy::Str]),
+        ("Underline".to_string(), vec![RnxTy::I64]),
+        ("Strikethrough".to_string(), vec![RnxTy::I64]),
+    ]);
+    vec![generic_family, family_name, font_family, font_style, style_property]
+}
+
+pub fn grapheme_value_items() -> Vec<RustItem> {
+    let signature = FnSig {
+        params: vec![("text".to_string(), RnxTy::Str), ("at".to_string(), RnxTy::Usize)],
+        result: Some(RnxTy::Usize),
+    };
+    ["grapheme_next", "grapheme_prev"].into_iter().map(|name| RustItem {
+        name: name.to_string(),
+        typed_signature: Some(signature.clone()),
+        shape: None,
+        path: vec!["parley".to_string()],
+        owner: None,
+        impl_trait: None,
+        kind: RustItemKind::Function,
+        doc: String::new(),
+        signature: None,
+        is_generic: false,
+        is_async: false,
+        type_params: Vec::new(),
+        fn_type_params: Vec::new(),
+        generic_lifetimes: 0,
+        impl_bounds: Vec::new(),
+        callback_params: BTreeMap::new(),
+        trait_bounds: BTreeMap::new(),
+        trait_bound_args: BTreeMap::new(),
+        trait_impls: Arc::new(BTreeSet::new()),
+        alias_target: None,
+        rust_def_path: Vec::new(),
+    }).collect()
+}
+
+pub fn range_value_item() -> RustItem {
+    let idx = RnxTy::Named { path: vec!["Idx".to_string()], args: Vec::new() };
+    RustItem {
+        name: "Range".to_string(),
+        typed_signature: None,
+        shape: Some(TypeShape::Struct {
+            type_params: vec!["Idx".to_string()],
+            fields: vec![("start".to_string(), idx.clone()), ("end".to_string(), idx)],
+            all_public: true,
+        }),
+        path: vec!["std".to_string(), "ops".to_string()],
+        owner: None,
+        impl_trait: None,
+        kind: RustItemKind::Struct,
+        doc: String::new(),
+        signature: None,
+        is_generic: true,
+        is_async: false,
+        type_params: vec!["Idx".to_string()],
+        fn_type_params: Vec::new(),
+        generic_lifetimes: 0,
+        impl_bounds: Vec::new(),
+        callback_params: BTreeMap::new(),
+        trait_bounds: BTreeMap::new(),
+        trait_bound_args: BTreeMap::new(),
+        trait_impls: Arc::new(BTreeSet::new()),
+        alias_target: None,
+        rust_def_path: vec!["std".to_string(), "ops".to_string(), "Range".to_string()],
+    }
+}
+
+pub fn style_value_exclusions() -> Vec<(String, String)> {
+    vec![
+        ("parley::style::FontFamily::List".to_string(), "Cow<'a, [FontFamilyName]> has no rnx value shape".to_string()),
+        ("parley::font::FontStyle::Oblique".to_string(), "Option<f32> payload does not lower".to_string()),
+        ("parley::style::StyleProperty::FontWidth".to_string(), "parlance::font::FontWidth has a private tuple field".to_string()),
+        ("parley::style::StyleProperty::FontVariations".to_string(), "parley::style::FontVariations variants use unlowerable payloads".to_string()),
+        ("parley::style::StyleProperty::FontFeatures".to_string(), "parley::style::FontFeatures variants use unlowerable payloads".to_string()),
+        ("parley::style::StyleProperty::Locale".to_string(), "parlance::language::Language has no rnx value shape".to_string()),
+        ("parley::style::StyleProperty::Brush".to_string(), "generic brush type has no concrete value shape".to_string()),
+        ("parley::style::StyleProperty::UnderlineBrush".to_string(), "generic brush type has no concrete value shape".to_string()),
+        ("parley::style::StyleProperty::StrikethroughBrush".to_string(), "generic brush type has no concrete value shape".to_string()),
+        ("parley::style::StyleProperty::UnderlineOffset".to_string(), "Option<f32> payload does not lower".to_string()),
+        ("parley::style::StyleProperty::UnderlineSize".to_string(), "Option<f32> payload does not lower".to_string()),
+        ("parley::style::StyleProperty::StrikethroughOffset".to_string(), "Option<f32> payload does not lower".to_string()),
+        ("parley::style::StyleProperty::StrikethroughSize".to_string(), "Option<f32> payload does not lower".to_string()),
+        ("parley::style::StyleProperty::VerticalAlign".to_string(), "variant payload does not lower".to_string()),
+        ("parley::style::StyleProperty::WordBreak".to_string(), "variant payload does not lower".to_string()),
+        ("parley::style::StyleProperty::LineBreak".to_string(), "variant payload does not lower".to_string()),
+        ("parley::style::StyleProperty::OverflowWrap".to_string(), "variant payload does not lower".to_string()),
+        ("parley::style::StyleProperty::TextWrapMode".to_string(), "variant payload does not lower".to_string()),
+        ("parley::style::StyleProperty::WhiteSpaceCollapse".to_string(), "variant payload does not lower".to_string()),
+    ]
+}
+
+fn id_of(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_string).or_else(|| value.as_u64().map(|n| n.to_string()))
+}
+
+fn push_path(path: &[String], name: &str) -> Vec<String> {
+    let mut out = path.to_vec();
+    if out.last().is_some_and(|last| last == name) {
+        return out;
+    }
+    out.push(name.to_string());
+    out
+}
+
+fn collect_public_paths(index: &serde_json::Map<String, Value>, root: &Value) -> BTreeMap<String, Vec<String>> {
+    let mut paths = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    if let Some(id) = id_of(root) {
+        queue.push_back((id, Vec::new()));
+    }
+    let mut seen = BTreeSet::new();
+    while let Some((id, path)) = queue.pop_front() {
+        if path.len() > 24 || !seen.insert((id.clone(), path.clone())) {
+            continue;
+        }
+        let Some(item) = index.get(&id) else { continue };
+        if !is_visible(item) {
+            continue;
+        }
+        if let Some(name) = item.get("name").and_then(Value::as_str) {
+            let candidate = push_path(&path, name);
+            let entry: &mut Vec<String> = paths.entry(id.clone()).or_default();
+            if entry.len() < candidate.len() { *entry = candidate; }
+        }
+        let inner = item.get("inner").and_then(Value::as_object);
+        let Some(module) = inner.and_then(|i| i.get("module")).and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(children) = module.get("items").and_then(Value::as_array) else { continue };
+        for child in children {
+            let Some(cid) = id_of(child) else { continue };
+            let Some(citem) = index.get(&cid) else { continue };
+            if !is_visible(citem) {
+                continue;
+            }
+            let cinner = citem.get("inner").and_then(Value::as_object);
+            if cinner.and_then(|i| i.get("module")).is_some() {
+                if let Some(name) = citem.get("name").and_then(Value::as_str) {
+                    queue.push_back((cid, push_path(&path, name)));
+                }
+            } else if let Some(use_item) = cinner.and_then(|i| i.get("use")).and_then(Value::as_object) {
+                let Some(target) = use_item.get("id").and_then(id_of) else { continue };
+                let glob = use_item.get("is_glob").and_then(Value::as_bool).unwrap_or(false);
+                let mut next = path.clone();
+                if !glob {
+                    if let Some(alias) = use_item.get("name").and_then(Value::as_str) {
+                        next.push(alias.to_string());
+                    }
+                }
+                queue.push_back((target, next));
+            } else if let Some(name) = citem.get("name").and_then(Value::as_str) {
+                let candidate = push_path(&path, name);
+                let entry: &mut Vec<String> = paths.entry(cid).or_default();
+                if entry.len() < candidate.len() { *entry = candidate; }
+            }
+        }
+    }
+    paths
+}
+
+struct ImplInfo {
+    owner: String,
+    path: Vec<String>,
+    type_params: Vec<String>,
+    lifetimes: usize,
+    bounds: Vec<(String, Vec<String>)>,
+}
+
+fn generic_bounds(generics: Option<&Value>) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for param in generics.and_then(|g| g.get("params")).and_then(Value::as_array).into_iter().flatten() {
+        let name = param.get("name").and_then(Value::as_str).unwrap_or("");
+        let traits: Vec<String> = param.get("kind").and_then(|k| k.get("type")).and_then(|t| t.get("bounds")).and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|bound| bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str))
+            .map(|path| path.rsplit("::").next().unwrap_or(path).to_string())
+            .filter(|name| !matches!(name.as_str(), "Send" | "Sync"))
+            .collect();
+        if !traits.is_empty() {
+            out.push((name.to_string(), traits));
+        }
+    }
+    for predicate in generics.and_then(|g| g.get("where_predicates")).and_then(Value::as_array).into_iter().flatten() {
+        let Some(name) = predicate.get("bound_predicate").and_then(|b| b.get("type")).and_then(|t| t.get("generic")).and_then(Value::as_str) else { continue };
+        let traits: Vec<String> = predicate.get("bound_predicate").and_then(|b| b.get("bounds")).and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|bound| bound.get("trait_bound").and_then(|tb| tb.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str))
+            .map(|path| path.rsplit("::").next().unwrap_or(path).to_string())
+            .filter(|name| !matches!(name.as_str(), "Send" | "Sync"))
+            .collect();
+        if !traits.is_empty() {
+            if let Some(existing) = out.iter_mut().find(|(param, _)| param == name) {
+                existing.1.extend(traits);
+            } else {
+                out.push((name.to_string(), traits));
+            }
+        }
+    }
+    out
+}
+
+fn callback_bounds(generics: Option<&Value>) -> BTreeMap<String, RnxTy> {
+    let mut out = BTreeMap::new();
+    let collect = |params: Option<&Vec<Value>>, out: &mut BTreeMap<String, RnxTy>| {
+        for param in params.into_iter().flatten() {
+            let Some(name) = param.get("name").and_then(Value::as_str) else { continue };
+            let bounds = param
+                .get("kind")
+                .and_then(|kind| kind.get("type"))
+                .and_then(|ty| ty.get("bounds"))
+                .and_then(Value::as_array);
+            for bound in bounds.into_iter().flatten() {
+                if let Some(ty) = parse_callable_bound(bound) {
+                    out.insert(name.to_string(), ty);
+                }
+            }
+        }
+    };
+    collect(generics.and_then(|g| g.get("params")).and_then(Value::as_array), &mut out);
+    for predicate in generics.and_then(|g| g.get("where_predicates")).and_then(Value::as_array).into_iter().flatten() {
+        let Some(name) = predicate.get("bound_predicate").and_then(|b| b.get("type")).and_then(|t| t.get("generic")).and_then(Value::as_str) else { continue };
+        for bound in predicate.get("bound_predicate").and_then(|b| b.get("bounds")).and_then(Value::as_array).into_iter().flatten() {
+            if let Some(ty) = parse_callable_bound(bound) {
+                out.insert(name.to_string(), ty);
+            }
+        }
+    }
+    out
+}
+
+fn foreign_trait_bounds(generics: Option<&Value>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (param, traits) in generic_bounds(generics) {
+        if let Some(name) = traits.iter().find(|trait_name| {
+            !matches!(trait_name.as_str(), "Fn" | "FnMut" | "FnOnce")
+        }) {
+            out.insert(param, name.clone());
+        }
+    }
+    out
+}
+
+fn foreign_trait_bound_args(generics: Option<&Value>) -> BTreeMap<String, Vec<RnxTy>> {
+    let mut out = BTreeMap::new();
+    let collect = |params: Option<&Vec<Value>>, out: &mut BTreeMap<String, Vec<RnxTy>>| {
+        for param in params.into_iter().flatten() {
+            let Some(name) = param.get("name").and_then(Value::as_str) else { continue };
+            let bounds = param
+                .get("kind")
+                .and_then(|kind| kind.get("type"))
+                .and_then(|ty| ty.get("bounds"))
+                .and_then(Value::as_array);
+            for bound in bounds.into_iter().flatten() {
+                if is_auto_trait_bound(bound) {
+                    continue;
+                }
+                let Some(trait_value) = bound.get("trait_bound").and_then(|b| b.get("trait")) else { continue };
+                let path = trait_value.get("path").and_then(Value::as_str).unwrap_or("");
+                let short = path.rsplit("::").next().unwrap_or(path);
+                if matches!(short, "Fn" | "FnMut" | "FnOnce") {
+                    continue;
+                }
+                let args = path_args(trait_value);
+                if !args.is_empty() && !args.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
+                    out.insert(name.to_string(), args);
+                }
+            }
+        }
+    };
+    collect(generics.and_then(|g| g.get("params")).and_then(Value::as_array), &mut out);
+    for predicate in generics.and_then(|g| g.get("where_predicates")).and_then(Value::as_array).into_iter().flatten() {
+        let Some(name) = predicate.get("bound_predicate").and_then(|b| b.get("type")).and_then(|t| t.get("generic")).and_then(Value::as_str) else { continue };
+        for bound in predicate.get("bound_predicate").and_then(|b| b.get("bounds")).and_then(Value::as_array).into_iter().flatten() {
+            if is_auto_trait_bound(bound) {
+                continue;
+            }
+            let Some(trait_value) = bound.get("trait_bound").and_then(|b| b.get("trait")) else { continue };
+            let args = path_args(trait_value);
+            if !args.is_empty() && !args.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
+                out.insert(name.to_string(), args);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitMethodDef {
+    pub name: String,
+    pub sig: FnSig,
+    pub doc: String,
+    pub callback_params: BTreeMap<String, RnxTy>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitDef {
+    pub name: String,
+    pub path: Vec<String>,
+    pub rust_path: String,
+    pub type_params: Vec<String>,
+    pub type_param_defaults: Vec<Option<RnxTy>>,
+    pub lifetimes: usize,
+    pub methods: Vec<TraitMethodDef>,
+    pub supertraits: Vec<String>,
+    pub doc: String,
+}
+
+pub fn parse_trait_defs(text: &str) -> Result<Vec<TraitDef>, String> {
+    let root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
+    let Some(index) = root.get("index").and_then(Value::as_object) else {
+        return Err("rustdoc JSON has no `index` object".to_string());
+    };
+    let paths = collect_public_paths(index, root.get("root").unwrap_or(&Value::Null));
+    let aliases = type_aliases(index);
+    let mut out = Vec::new();
+    for (id, value) in index {
+        if kind_of(value) != RustItemKind::Trait || !is_visible(value) {
+            continue;
+        }
+        let Some(def) = value.get("inner").and_then(|inner| inner.get("trait")) else { continue };
+        let Some(name) = value.get("name").and_then(Value::as_str) else { continue };
+        let generic_param_values = def.get("generics").and_then(|generics| generics.get("params")).and_then(Value::as_array);
+        let (type_params, lifetimes, unsupported) = generic_params(generic_param_values);
+        let mut type_param_defaults: Vec<Option<RnxTy>> = generic_param_values.into_iter().flatten()
+            .filter(|param| {
+                let name = param.get("name").and_then(Value::as_str).unwrap_or("");
+                !name.starts_with('\'')
+                    && param.get("kind").and_then(|kind| kind.get("type")).is_some()
+                    && !param.get("kind").and_then(|kind| kind.get("type")).and_then(Value::as_object)
+                        .is_some_and(|ty| ty.get("is_synthetic").and_then(Value::as_bool).unwrap_or(false))
+            })
+            .map(|param| {
+                param.get("kind").and_then(|kind| kind.get("type")).and_then(|ty| ty.get("default"))
+                    .map(|default| {
+                        let mut ty = parse_ty(default);
+                        resolve_alias(&mut ty, &aliases);
+                        ty
+                    })
+            })
+            .collect();
+        type_param_defaults.resize(type_params.len(), None);
+        let mut methods = Vec::new();
+        for method_id in def.get("items").and_then(Value::as_array).into_iter().flatten() {
+            let Some(method) = id_of(method_id).and_then(|mid| index.get(&mid)) else { continue };
+            if kind_of(method) != RustItemKind::Function || is_hidden(method) {
+                continue;
+            }
+            let Some(method_name) = method.get("name").and_then(Value::as_str) else { continue };
+            let header = method.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("header"));
+            if header.and_then(|h| h.get("is_unsafe")).and_then(Value::as_bool).unwrap_or(false)
+                || header.and_then(|h| h.get("is_async")).and_then(Value::as_bool).unwrap_or(false)
+            {
+                continue;
+            }
+            let generics = method.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"));
+            let (method_type_params, _, method_unsupported) = generic_params(generics.and_then(|g| g.get("params")).and_then(Value::as_array));
+            let callbacks = callback_bounds(generics);
+            if method_unsupported || method_type_params.iter().any(|param| !callbacks.contains_key(param)) {
+                continue;
+            }
+            let Some(mut sig) = typed_signature(method) else { continue };
+            for (_, ty) in &mut sig.params {
+                resolve_alias(ty, &aliases);
+            }
+            if let Some(ty) = sig.result.as_mut() {
+                resolve_alias(ty, &aliases);
+            }
+            methods.push(TraitMethodDef {
+                name: method_name.to_string(),
+                sig,
+                doc: method.get("docs").and_then(Value::as_str).unwrap_or("").to_string(),
+                callback_params: callback_bounds(generics),
+            });
+        }
+        let path = paths.get(id).cloned().unwrap_or_else(|| vec![name.to_string()]);
+        let rust_path = format!("crate::{}", path.join("::"));
+        if unsupported {
+            continue;
+        }
+        out.push(TraitDef {
+            name: name.to_string(),
+            path,
+            rust_path,
+            type_params,
+            type_param_defaults,
+            lifetimes,
+            methods,
+            supertraits: def.get("bounds").and_then(Value::as_array).into_iter().flatten()
+                .filter_map(|bound| bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str))
+                .map(|path| path.rsplit("::").next().unwrap_or(path).to_string())
+                .filter(|name| name != "Sized")
+                .collect(),
+            doc: value.get("docs").and_then(Value::as_str).unwrap_or("").to_string(),
+        });
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path).then(a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+fn impl_info(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    imp: &Value,
+) -> Option<ImplInfo> {
+    if imp.get("trait").is_some_and(|value| !value.is_null()) {
+        return None;
+    }
+    if imp.get("is_synthetic").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let (type_params, lifetimes, unsupported) = impl_generic_params(imp);
+    if unsupported {
+        return None;
+    }
+    let ty = imp.get("for")?;
+    let ty = ty.get("resolved_path").unwrap_or(ty);
+    let raw = ty.get("path").and_then(Value::as_str).or_else(|| ty.get("name").and_then(Value::as_str))?;
+    let owner = raw.rsplit("::").next().unwrap_or(raw).replace(['<', '>'], "");
+    if owner.is_empty() {
+        return None;
+    }
+    if let Some(args) = ty.get("args").and_then(|args| args.get("angle_bracketed")).and_then(|args| args.get("args")).and_then(Value::as_array) {
+        for arg in args {
+            if arg.get("lifetime").is_some() {
+                continue;
+            }
+            let Some(name) = arg.get("type").and_then(|ty| ty.get("generic")).and_then(Value::as_str) else {
+                return None;
+            };
+            if !type_params.iter().any(|param| param == name) {
+                return None;
+            }
+        }
+    }
+    let id = id_of(ty.get("id")?)?;
+    let _ = index.get(&id)?;
+    Some(ImplInfo {
+        owner,
+        path: paths.get(&id).cloned().unwrap_or_default(),
+        type_params,
+        lifetimes,
+        bounds: generic_bounds(imp.get("generics")),
+    })
+}
+
+fn method_item_ids(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for value in index.values() {
+        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else {
+            continue;
+        };
+        if impl_info(index, paths, imp).is_none() {
+            continue;
+        }
+        let Some(methods) = imp.get("items").and_then(Value::as_array) else { continue };
+        for mid in methods {
+            if let Some(id) = id_of(mid) {
+                out.insert(id);
+            }
+        }
+    }
+    out
+}
+
+fn method_items(index: &serde_json::Map<String, Value>, paths: &BTreeMap<String, Vec<String>>) -> Vec<RustItem> {
+    let mut out = Vec::new();
+    for value in index.values() {
+        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else {
+            continue;
+        };
+        let Some(info) = impl_info(index, paths, imp) else { continue };
+        let Some(methods) = imp.get("items").and_then(Value::as_array) else { continue };
+        for mid in methods {
+            let Some(id) = id_of(mid) else { continue };
+            let Some(item) = index.get(&id) else { continue };
+            if !is_visible(item) {
+                continue;
+            }
+            let fname = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let kind = kind_of(item);
+            if kind != RustItemKind::Function && kind != RustItemKind::Method {
+                continue;
+            }
+            let doc = item.get("docs").and_then(Value::as_str).unwrap_or("").to_string();
+            let signature = signature_of(item, fname, kind);
+            let fn_generics = item
+                .get("inner")
+                .and_then(|inner| inner.get("function"))
+                .and_then(|function| function.get("generics"))
+                .and_then(|generics| generics.get("params"))
+                .and_then(Value::as_array);
+            let (fn_type_params, _, _) = generic_params(fn_generics);
+            out.push(RustItem {
+                name: fname.to_string(),
+                path: info.path.clone(),
+                owner: Some(info.owner.clone()),
+                impl_trait: None,
+                kind: RustItemKind::Method,
+                doc,
+                signature,
+                typed_signature: typed_signature(item),
+                shape: None,
+                is_generic: !info.type_params.is_empty() || !fn_type_params.is_empty(),
+                is_async: is_async_fn(item),
+                type_params: info.type_params.clone(),
+                fn_type_params,
+                generic_lifetimes: info.lifetimes,
+                impl_bounds: info.bounds.clone(),
+                callback_params: callback_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                trait_bounds: foreign_trait_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                trait_impls: Arc::new(BTreeSet::new()),
+                alias_target: None,
+                rust_def_path: rust_def_path(item),
+            });
+        }
+    }
+    out
+}
+
+struct TraitImplInfo {
+    owner: String,
+    path: Vec<String>,
+    trait_path: String,
+    type_params: Vec<String>,
+    lifetimes: usize,
+    bounds: Vec<(String, Vec<String>)>,
+}
+
+fn trait_impl_info(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    imp: &Value,
+) -> Option<TraitImplInfo> {
+    let trait_value = imp.get("trait")?;
+    if trait_value.is_null() || imp.get("is_synthetic").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let trait_path = trait_value.get("path").and_then(Value::as_str).unwrap_or("");
+    if trait_path.is_empty() || trait_path.rsplit("::").next() == Some("Drop") {
+        return None;
+    }
+    let is_default = trait_path.rsplit("::").next() == Some("Default");
+    let local = trait_value.get("id")
+        .and_then(id_of)
+        .and_then(|id| paths.get(&id))
+        .is_some();
+    if !local && !is_default {
+        return None;
+    }
+    let trait_path = if is_default {
+        "std::default::Default".to_string()
+    } else if local {
+        let full = trait_value.get("id").and_then(id_of).and_then(|id| paths.get(&id)).map(|path| path.join("::"));
+        full.filter(|path| path.contains("::")).map(|path| format!("crate::{path}")).unwrap_or_else(|| trait_path.to_string())
+    } else {
+        trait_path.to_string()
+    };
+    let ty = imp.get("for")?;
+    let ty = ty.get("resolved_path").unwrap_or(ty);
+    let raw = ty.get("path").and_then(Value::as_str)
+        .or_else(|| ty.get("name").and_then(Value::as_str))
+        .or_else(|| ty.get("generic").and_then(Value::as_str))?;
+    let owner = raw.rsplit("::").next().unwrap_or(raw).replace(['<', '>'], "");
+    if owner.is_empty() {
+        return None;
+    }
+    let (mut type_params, lifetimes, unsupported) = impl_generic_params(imp);
+    if unsupported || lifetimes > 0 {
+        return None;
+    }
+    if imp.get("blanket_impl").is_some_and(|value| !value.is_null()) {
+        type_params.clear();
+    }
+    if let Some(args) = ty.get("args").and_then(|args| args.get("angle_bracketed")).and_then(|args| args.get("args")).and_then(Value::as_array) {
+        for arg in args {
+            let Some(name) = arg.get("type").and_then(|ty| ty.get("generic")).and_then(Value::as_str) else { return None; };
+            if !type_params.iter().any(|param| param == name) {
+                return None;
+            }
+        }
+    }
+    let (id, path) = match ty.get("id").and_then(id_of) {
+        Some(id) => (id.clone(), paths.get(&id).cloned().unwrap_or_default()),
+        None if ty.get("generic").is_some() => (String::new(), Vec::new()),
+        None => return None,
+    };
+    Some(TraitImplInfo {
+        owner,
+        path,
+        trait_path: trait_path.to_string(),
+        type_params,
+        lifetimes,
+        bounds: generic_bounds(imp.get("generics")),
+    })
+}
+
+fn trait_method_ids(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for value in index.values() {
+        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
+        if trait_impl_info(index, paths, imp).is_none() {
+            continue;
+        }
+        let Some(methods) = imp.get("items").and_then(Value::as_array) else { continue };
+        for mid in methods {
+            if let Some(id) = id_of(mid) {
+                out.insert(id);
+            }
+        }
+    }
+    out
+}
+
+fn impl_owner_names(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = index.values().filter_map(|value| {
+        let imp = value.get("inner")?.get("impl")?;
+        impl_info(index, paths, imp).map(|info| info.owner)
+    }).collect();
+    for value in index.values() {
+        let Some(def) = value.get("inner").and_then(|inner| inner.get("struct")) else { continue };
+        let plain = def.get("kind").and_then(|kind| kind.get("plain"));
+        let stripped = plain
+            .and_then(|entry| entry.get("has_stripped_fields").or_else(|| entry.get("fields_stripped")))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let private_field = plain.and_then(|entry| entry.get("fields")).and_then(Value::as_array)
+            .is_some_and(|fields| fields.iter().any(|field| {
+                id_of(field)
+                    .and_then(|id| index.get(&id))
+                    .and_then(|item| item.get("visibility").and_then(Value::as_str))
+                    != Some("public")
+            }));
+        if stripped || private_field {
+            if let Some(name) = value.get("name").and_then(Value::as_str) {
+                out.insert(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn trait_method_items(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    class_owners: &BTreeSet<String>,
+) -> Vec<RustItem> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for value in index.values() {
+        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
+        let Some(info) = trait_impl_info(index, paths, imp) else { continue };
+        if !class_owners.contains(&info.owner) {
+            continue;
+        }
+        let Some(methods) = imp.get("items").and_then(Value::as_array) else { continue };
+        for mid in methods {
+            let Some(id) = id_of(mid) else { continue };
+            let Some(item) = index.get(&id) else { continue };
+            if is_hidden(item) {
+                continue;
+            }
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let kind = kind_of(item);
+            if kind != RustItemKind::Function && kind != RustItemKind::Method {
+                continue;
+            }
+            let key = (info.owner.clone(), info.trait_path.clone(), name.to_string());
+            if !seen.insert(key) {
+                continue;
+            }
+            out.push(RustItem {
+                name: name.to_string(),
+                typed_signature: typed_signature(item),
+                shape: None,
+                path: info.path.clone(),
+                owner: Some(info.owner.clone()),
+                impl_trait: Some(info.trait_path.clone()),
+                kind: RustItemKind::Method,
+                doc: item.get("docs").and_then(Value::as_str).unwrap_or("").to_string(),
+                signature: signature_of(item, name, kind),
+                is_generic: !info.type_params.is_empty(),
+                is_async: is_async_fn(item),
+                type_params: info.type_params.clone(),
+                fn_type_params: Vec::new(),
+                generic_lifetimes: info.lifetimes,
+                impl_bounds: info.bounds.clone(),
+                callback_params: callback_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                trait_bounds: foreign_trait_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                trait_impls: Arc::new(BTreeSet::new()),
+                alias_target: None,
+                rust_def_path: rust_def_path(item),
+            });
+        }
+    }
+    out
 }
 
 fn kind_of(value: &Value) -> RustItemKind {
@@ -55,11 +1377,8 @@ fn kind_of(value: &Value) -> RustItemKind {
     }
 }
 
-fn is_visible(value: &Value) -> bool {
-    if value.get("visibility").and_then(Value::as_str) != Some("public") {
-        return false;
-    }
-    let hidden = value
+fn is_hidden(value: &Value) -> bool {
+    value
         .get("attrs")
         .and_then(Value::as_array)
         .is_some_and(|attrs| {
@@ -67,8 +1386,11 @@ fn is_visible(value: &Value) -> bool {
                 attr.as_str().is_some_and(|s| s.contains("doc(hidden)"))
                     || attr.get("other").and_then(Value::as_str).is_some_and(|s| s.contains("doc(hidden)"))
             })
-        });
-    !hidden
+        })
+}
+
+fn is_visible(value: &Value) -> bool {
+    value.get("visibility").and_then(Value::as_str) == Some("public") && !is_hidden(value)
 }
 
 fn render_type(value: &Value) -> String {
@@ -134,6 +1456,16 @@ fn render_type_checked(value: &Value) -> Option<String> {
     }
 }
 
+fn is_async_fn(value: &Value) -> bool {
+    value
+        .get("inner")
+        .and_then(|i| i.get("function"))
+        .and_then(|f| f.get("header"))
+        .and_then(|h| h.get("is_async"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn signature_of(value: &Value, name: &str, kind: RustItemKind) -> Option<String> {
     if !matches!(kind, RustItemKind::Function | RustItemKind::Method) {
         return None;
@@ -157,14 +1489,131 @@ fn signature_of(value: &Value, name: &str, kind: RustItemKind) -> Option<String>
     Some(format!("fn {name}({}){output}", params.join(", ")))
 }
 
+fn rust_def_path(value: &Value) -> Vec<String> {
+    let Some(name) = value.get("name").and_then(Value::as_str) else { return Vec::new(); };
+    let file = value.get("span").and_then(|span| span.get("filename")).and_then(Value::as_str).unwrap_or("");
+    let Some(index) = file.rfind("/src/") else { return vec![name.to_string()]; };
+    let mut parts: Vec<String> = file[index + 5..].split('/').filter_map(|part| {
+        if part.is_empty() || part == "lib.rs" || part == "mod.rs" { None } else { Some(part.trim_end_matches(".rs").to_string()) }
+    }).collect();
+    parts.push(name.to_string());
+    parts
+}
+
+fn type_aliases(index: &serde_json::Map<String, Value>) -> BTreeMap<String, (Vec<String>, RnxTy)> {
+    let mut out = BTreeMap::new();
+    for value in index.values() {
+        let Some(alias) = value.get("inner").and_then(|inner| inner.get("type_alias")) else { continue };
+        let Some(name) = value.get("name").and_then(Value::as_str) else { continue };
+        let (params, _, _) = generic_params(alias.get("generics").and_then(|g| g.get("params")).and_then(Value::as_array));
+        if let Some(ty) = alias.get("type").map(parse_ty) {
+            out.insert(name.to_string(), (params, ty));
+        }
+    }
+    out
+}
+
+fn alias_substitute(ty: &mut RnxTy, params: &[String], args: &[RnxTy]) {
+    if let RnxTy::Named { path, args: own } = ty {
+        if path.len() == 1 {
+            if let Some(index) = params.iter().position(|p| p == &path[0]) {
+                if let Some(replacement) = args.get(index) {
+                    *ty = replacement.clone();
+                    return;
+                }
+            }
+        }
+    }
+    match ty {
+        RnxTy::Named { args: inner_args, .. } => for arg in inner_args { alias_substitute(arg, params, args); },
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner) | RnxTy::Iterator(inner)
+        | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => alias_substitute(inner, params, args),
+        RnxTy::Callback { inputs, output, .. } => {
+            for ty in inputs { alias_substitute(ty, params, args); }
+            if let Some(ty) = output { alias_substitute(ty, params, args); }
+        }
+        RnxTy::Array(inner, _) => alias_substitute(inner, params, args),
+        RnxTy::Result(ok, err) => { alias_substitute(ok, params, args); alias_substitute(err, params, args); },
+        RnxTy::Tuple(items) => for item in items { alias_substitute(item, params, args); },
+        _ => {}
+    }
+}
+
+fn resolve_alias(ty: &mut RnxTy, aliases: &BTreeMap<String, (Vec<String>, RnxTy)>) {
+    if let RnxTy::Named { path, args } = ty {
+        if path.len() == 1 {
+            if let Some((params, target)) = aliases.get(&path[0]) {
+                if params.len() == args.len() {
+                    let mut concrete = target.clone();
+                    alias_substitute(&mut concrete, params, args);
+                    *ty = concrete;
+                    return;
+                }
+            }
+        }
+    }
+    match ty {
+        RnxTy::Named { args: inner_args, .. } => for arg in inner_args { resolve_alias(arg, aliases); },
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner) | RnxTy::Iterator(inner)
+        | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => resolve_alias(inner, aliases),
+        RnxTy::Callback { inputs, output, .. } => {
+            for ty in inputs { resolve_alias(ty, aliases); }
+            if let Some(ty) = output { resolve_alias(ty, aliases); }
+        }
+        RnxTy::Array(inner, _) => resolve_alias(inner, aliases),
+        RnxTy::Result(ok, err) => { resolve_alias(ok, aliases); resolve_alias(err, aliases); },
+        RnxTy::Tuple(items) => for item in items { resolve_alias(item, aliases); },
+        _ => {}
+    }
+}
+
+fn collect_trait_impls(index: &serde_json::Map<String, Value>) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for value in index.values() {
+        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
+        let Some(trait_path) = imp.get("trait").and_then(|t| t.get("path")).and_then(Value::as_str) else { continue };
+        let trait_name = trait_path.rsplit("::").next().unwrap_or(trait_path).to_string();
+        let ty = imp.get("for").unwrap_or(&Value::Null);
+        let ty = ty.get("resolved_path").unwrap_or(ty);
+        if let Some(primitive) = ty.get("primitive").and_then(Value::as_str) {
+            out.insert((trait_name, primitive.to_string()));
+        } else if let Some(generic) = ty.get("generic").and_then(Value::as_str) {
+            if generic != "Self" {
+                out.insert((trait_name, "*".to_string()));
+            }
+        } else if let Some(path) = ty.get("path").and_then(Value::as_str) {
+            out.insert((trait_name, path.rsplit("::").next().unwrap_or(path).to_string()));
+        }
+    }
+    out
+}
+
 pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
     let root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
     let Some(index) = root.get("index").and_then(Value::as_object) else {
         return Err("rustdoc JSON has no `index` object".to_string());
     };
+    let paths = collect_public_paths(index, root.get("root").unwrap_or(&Value::Null));
+    let class_owners = impl_owner_names(index, &paths);
+    let mut method_ids = method_item_ids(index, &paths);
+    method_ids.extend(trait_method_ids(index, &paths));
     let mut items = Vec::new();
-    for value in index.values() {
-        if !is_visible(value) {
+    for (id, value) in index {
+        if !is_visible(value) || method_ids.contains(id) {
+            continue;
+        }
+        if value
+            .get("inner")
+            .and_then(|i| i.get("function"))
+            .and_then(|f| f.get("sig"))
+            .and_then(|sig| sig.get("inputs"))
+            .and_then(Value::as_array)
+            .and_then(|inputs| inputs.first())
+            .and_then(|input| input.as_array())
+            .and_then(|pair| pair.first())
+            .and_then(Value::as_str)
+            == Some("self")
+        {
             continue;
         }
         let Some(name) = value.get("name").and_then(Value::as_str) else {
@@ -179,20 +1628,143 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
             .and_then(|f| f.get("generics"))
             .and_then(|g| g.get("params"))
             .and_then(Value::as_array);
-        let type_params: Vec<String> = params
-            .into_iter()
-            .flatten()
-            .filter_map(|param| {
-                param.as_str().map(str::to_string).or_else(|| {
-                    param.get("name").and_then(Value::as_str).map(str::to_string)
-                })
-            })
-            .collect();
+        let (type_params, _, _) = generic_params(params);
         let is_generic = !type_params.is_empty();
-        items.push(RustItem { name: name.to_string(), kind, doc, signature, is_generic, type_params });
+        let (_, shape_lifetimes) = shape_generic_params(value);
+        items.push(RustItem {
+            name: name.to_string(),
+            path: paths.get(id).cloned().unwrap_or_default(),
+            owner: None,
+            impl_trait: None,
+            kind,
+            doc,
+            signature,
+            typed_signature: typed_signature(value),
+            shape: shape_of(index, value),
+            is_generic,
+            is_async: is_async_fn(value),
+            type_params,
+            fn_type_params: Vec::new(),
+            generic_lifetimes: shape_lifetimes,
+            impl_bounds: generic_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+            callback_params: callback_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+            trait_bounds: foreign_trait_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+            trait_bound_args: foreign_trait_bound_args(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+            trait_impls: Arc::new(BTreeSet::new()),
+            alias_target: None,
+            rust_def_path: rust_def_path(value),
+        });
     }
-    items.sort_by(|a, b| a.kind_rank().cmp(&b.kind_rank()).then(a.name.cmp(&b.name)));
+    items.extend(method_items(index, &paths));
+    items.extend(trait_method_items(index, &paths, &class_owners));
+    let aliases = type_aliases(index);
+    let trait_impls = Arc::new(collect_trait_impls(index));
+    for item in &mut items {
+        item.trait_impls = trait_impls.clone();
+        if let Some(sig) = item.typed_signature.as_mut() {
+            for (_, ty) in &mut sig.params {
+                resolve_alias(ty, &aliases);
+            }
+            if let Some(ty) = sig.result.as_mut() {
+                resolve_alias(ty, &aliases);
+            }
+        }
+        if let Some(shape) = item.shape.as_mut() {
+            match shape {
+                TypeShape::Struct { fields, .. } => for (_, ty) in fields { resolve_alias(ty, &aliases); },
+                TypeShape::Enum { variants, .. } => for (_, fields) in variants { for ty in fields { resolve_alias(ty, &aliases); } },
+            }
+        }
+    }
+    items.sort_by(|a, b| {
+        a.path.cmp(&b.path)
+            .then(a.kind_rank().cmp(&b.kind_rank()))
+            .then(a.name.cmp(&b.name))
+            .then(a.owner.cmp(&b.owner))
+    });
     Ok(items)
+}
+
+fn default_type_text(ty: &RnxTy) -> Option<String> {
+    match ty {
+        RnxTy::I8 => Some("i8".into()),
+        RnxTy::I16 => Some("i16".into()),
+        RnxTy::I32 => Some("i32".into()),
+        RnxTy::I64 => Some("i64".into()),
+        RnxTy::Isize => Some("isize".into()),
+        RnxTy::U8 => Some("u8".into()),
+        RnxTy::U16 => Some("u16".into()),
+        RnxTy::U32 => Some("u32".into()),
+        RnxTy::U64 => Some("u64".into()),
+        RnxTy::Usize => Some("usize".into()),
+        RnxTy::Bool => Some("bool".into()),
+        RnxTy::Char => Some("char".into()),
+        RnxTy::F32 => Some("f32".into()),
+        RnxTy::F64 => Some("f64".into()),
+        RnxTy::Str => Some("String".into()),
+        RnxTy::Array(inner, _) if matches!(inner.as_ref(), RnxTy::U8) => Some("i32".into()),
+        RnxTy::Named { path, args } if args.is_empty() => Some(path.join("::")),
+        _ => None,
+    }
+}
+
+/// Concrete Rust type tuples taken from the default type parameters declared
+/// in rustdoc JSON. An item contributes a tuple only when every one of its
+/// type parameters has a default that rnx can name as a Rust type path. These
+/// defaults let the bridge instantiate generic Rust APIs without the project
+/// declaring monomorphs by hand.
+pub fn parse_type_param_defaults(text: &str) -> BTreeMap<String, Vec<String>> {
+    let root: Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(_) => return BTreeMap::new(),
+    };
+    let Some(index) = root.get("index").and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    let aliases = type_aliases(index);
+    let mut out = BTreeMap::new();
+    for value in index.values() {
+        if !is_visible(value) {
+            continue;
+        }
+        let Some(name) = value.get("name").and_then(Value::as_str) else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        let generics = value
+            .get("inner")
+            .and_then(|inner| inner.get("struct").or_else(|| inner.get("enum")).or_else(|| inner.get("function")))
+            .and_then(|item| item.get("generics"))
+            .and_then(|generics| generics.get("params"))
+            .and_then(Value::as_array);
+        let Some(params) = generics else { continue };
+        let mut tuple = Vec::new();
+        let mut complete = true;
+        for param in params {
+            if param.get("name").and_then(Value::as_str).is_some_and(|name| name.starts_with('\'')) {
+                continue;
+            }
+            let Some(kind) = param.get("kind").and_then(|kind| kind.get("type")) else { continue };
+            if kind.get("is_synthetic").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            let Some(default) = kind.get("default") else {
+                complete = false;
+                break;
+            };
+            let mut ty = parse_ty(default);
+            resolve_alias(&mut ty, &aliases);
+            let Some(rendered) = default_type_text(&ty) else {
+                complete = false;
+                break;
+            };
+            tuple.push(rendered);
+        }
+        if complete && !tuple.is_empty() {
+            out.insert(name.to_string(), tuple);
+        }
+    }
+    out
 }
 
 impl RustItemKind {
@@ -233,20 +1805,32 @@ fn capitalize(word: &str) -> String {
     }
 }
 
+pub fn rnx_ident(name: &str) -> String {
+    if name == "new" {
+        return "create".to_string();
+    }
+    if crate::token::keyword(name).is_some() {
+        format!("{name}_")
+    } else {
+        name.to_string()
+    }
+}
+
 pub fn rnx_function_name(rust: &str) -> String {
     let mut parts = rust.split('_').filter(|p| !p.is_empty());
     let Some(first) = parts.next() else {
-        return rust.to_string();
+        return rnx_ident(rust);
     };
     let mut out = first.to_string();
     for part in parts {
         out.push_str(&capitalize(part));
     }
-    out
+    rnx_ident(&out)
 }
 
 pub fn rnx_type_name(rust: &str) -> String {
-    rust.split('_').filter(|p| !p.is_empty()).map(capitalize).collect()
+    let out: String = rust.split('_').filter(|p| !p.is_empty()).map(capitalize).collect();
+    rnx_ident(&out)
 }
 
 pub fn monomorph_suffix(base: &str, type_names: &[&str]) -> String {
@@ -255,6 +1839,34 @@ pub fn monomorph_suffix(base: &str, type_names: &[&str]) -> String {
         out.push_str(&rnx_type_name(ty));
     }
     out
+}
+
+pub fn specialization_type_name(rust: &str) -> Option<String> {
+    let name = match rust.trim() {
+        "i8" => "Int8",
+        "i16" => "Int16",
+        "i32" => "Int32",
+        "i64" | "isize" => "Int64",
+        "u8" => "UInt8",
+        "u16" => "UInt16",
+        "u32" => "UInt32",
+        "u64" | "usize" => "UInt64",
+        "f32" => "Float32",
+        "f64" => "Float",
+        "bool" => "Bool",
+        "char" => "Int",
+        "str" | "String" => "String",
+        _ => return None,
+    };
+    Some(name.to_string())
+}
+
+pub fn canonical_specialization_name(name: &str) -> String {
+    match name.rsplit('.').next().unwrap_or(name) {
+        "Int" => "Int64".to_string(),
+        "UInt" => "UInt64".to_string(),
+        other => other.to_string(),
+    }
 }
 
 pub fn dedupe_names(names: Vec<String>) -> Vec<String> {
@@ -335,12 +1947,538 @@ mod tests {
         assert_eq!(docs_to_rnx("ends with */ marker"), "/**\n * ends with * / marker\n */\n");
     }
 
+    const GENERIC_JSON: &str = r##"{
+      "root": "0:10",
+      "index": {
+        "0:10": {
+          "id": "0:10", "name": "probe", "visibility": "public", "kind": {"module": null}, "attrs": [], "docs": "",
+          "inner": {"module": {"items": ["0:1", "0:9"]}}
+        },
+        "0:1": {
+          "id": "0:1", "name": "Counting", "visibility": "public",
+          "kind": {"struct": null}, "attrs": [], "docs": "A counted value.",
+          "inner": {"struct": {"generics": {"params": [
+            {"name": "'a", "kind": {"lifetime": {"outlives": []}}},
+            {"name": "T", "kind": {"type": {"bounds": [], "default": null}}}
+          ]}, "kind": {"plain": {"fields": [], "has_stripped_fields": true}}}}
+        },
+        "0:2": {
+          "id": "0:2", "name": null, "visibility": "default", "attrs": [],
+          "inner": {"impl": {"trait": null, "is_synthetic": false,
+            "generics": {"params": [
+              {"name": "'b", "kind": {"lifetime": {"outlives": []}}},
+              {"name": "T", "kind": {"type": {"bounds": [], "default": null}}}
+            ]},
+            "for": {"resolved_path": {"path": "Counting", "id": "0:1", "args": {"angle_bracketed": {"args": [
+              {"lifetime": "'b"}, {"type": {"generic": "T"}}
+            ]}}}},
+            "items": ["0:3", "0:4", "0:7"]
+          }}
+        },
+        "0:3": {
+          "id": "0:3", "name": "new", "visibility": "public", "attrs": [], "docs": "Creates a value.",
+          "inner": {"function": {"sig": {"inputs": [["value", {"generic": "T"}]], "output": {"generic": "Self"}}, "generics": {}, "header": {}}}
+        },
+        "0:4": {
+          "id": "0:4", "name": "value", "visibility": "public", "attrs": [], "docs": "Reads the value.",
+          "inner": {"function": {"sig": {"inputs": [["self", {"borrowed_ref": {"type": {"generic": "Self"}}}]], "output": {"generic": "T"}}, "generics": {}, "header": {}}}
+        },
+        "0:7": {
+          "id": "0:7", "name": "convert", "visibility": "public", "attrs": [], "docs": "Converts a value.",
+          "inner": {"function": {"sig": {"inputs": [["self", {"borrowed_ref": {"type": {"generic": "Self"}}}], ["value", {"generic": "U"}]], "output": {"generic": "U"}}, "generics": {"params": [{"name": "U", "kind": {"type": {"bounds": [], "default": null}}}]}, "header": {}}}
+        },
+        "0:5": {
+          "id": "0:5", "name": null, "visibility": "default", "attrs": [],
+          "inner": {"impl": {"trait": {"path": "Clone", "id": "0:9"}, "is_synthetic": false,
+            "generics": {"params": []},
+            "for": {"resolved_path": {"path": "Counting", "id": "0:1"}},
+            "items": ["0:6"]
+          }}
+        },
+        "0:6": {
+          "id": "0:6", "name": "clone", "visibility": "public", "attrs": [],
+          "inner": {"function": {"sig": {"inputs": [["self", {"generic": "Self"}]], "output": {"generic": "Self"}}, "generics": {}, "header": {}}}
+        },
+        "0:9": {
+          "id": "0:9", "name": "Clone", "visibility": "public", "kind": {"trait": null}, "attrs": [], "docs": "",
+          "inner": {"trait": {"items": []}}
+        }
+      }
+    }"##;
+
+    #[test]
+    fn generic_inherent_impl_methods_are_extracted() {
+        let items = parse_rustdoc_json(GENERIC_JSON).unwrap();
+        let clone = items.iter().find(|item| item.name == "clone").unwrap();
+        assert_eq!(clone.owner.as_deref(), Some("Counting"));
+        assert_eq!(clone.impl_trait.as_deref(), Some("Clone"));
+        let constructor = items.iter().find(|item| item.name == "new").unwrap();
+        assert_eq!(constructor.owner.as_deref(), Some("Counting"));
+        assert_eq!(constructor.type_params, vec!["T".to_string()]);
+        assert_eq!(constructor.generic_lifetimes, 1);
+        assert!(constructor.is_generic);
+        let method = items.iter().find(|item| item.name == "value").unwrap();
+        assert_eq!(method.type_params, vec!["T".to_string()]);
+        assert_eq!(method.generic_lifetimes, 1);
+        let convert = items.iter().find(|item| item.name == "convert").unwrap();
+        assert_eq!(convert.type_params, vec!["T".to_string()]);
+        assert_eq!(convert.fn_type_params, vec!["U".to_string()]);
+        assert!(convert.is_generic);
+        let shape = items.iter().find(|item| item.name == "Counting").unwrap();
+        assert!(matches!(&shape.shape, Some(TypeShape::Struct { type_params, .. }) if type_params == &vec!["T".to_string()]));
+    }
+
     #[test]
     fn naming_follows_language_rules() {
         assert_eq!(rnx_function_name("request_device"), "requestDevice");
         assert_eq!(rnx_function_name("render"), "render");
+        assert_eq!(rnx_function_name("new"), "create");
+        assert_eq!(rnx_ident("new"), "create");
+        assert_eq!(rnx_ident("is"), "is_");
+        assert_eq!(rnx_ident("default"), "default_");
+        assert_eq!(rnx_ident("value"), "value");
         assert_eq!(rnx_type_name("texture_format"), "TextureFormat");
         assert_eq!(monomorph_suffix("requestDevice", &["i32"]), "requestDeviceI32");
+        assert_eq!(specialization_type_name("i32").as_deref(), Some("Int32"));
+        assert_eq!(specialization_type_name("i64").as_deref(), Some("Int64"));
+        assert_eq!(specialization_type_name("u32").as_deref(), Some("UInt32"));
+        assert_eq!(specialization_type_name("f64").as_deref(), Some("Float"));
+        assert_eq!(specialization_type_name("Vec<u8>"), None);
+        assert_eq!(canonical_specialization_name("Int"), "Int64");
+        assert_eq!(canonical_specialization_name("Int64"), "Int64");
+        assert_eq!(canonical_specialization_name("UInt"), "UInt64");
+        assert_eq!(canonical_specialization_name("Float"), "Float");
         assert_eq!(dedupe_names(vec!["open".into(), "open".into(), "open".into()]), vec!["open", "open1", "open2"]);
+    }
+
+    #[test]
+    fn impl_as_ref_str_lowers_to_a_string_parameter() {
+        let value = serde_json::json!({
+            "impl_trait": [{
+                "trait_bound": {
+                    "trait": {
+                        "path": "AsRef",
+                        "args": { "angle_bracketed": { "args": [{ "type": { "primitive": "str" } }] } }
+                    }
+                }
+            }]
+        });
+        assert_eq!(parse_ty(&value), RnxTy::Str);
+    }
+
+    #[test]
+    fn tuple_structs_with_stripped_fields_become_opaque_shapes() {
+        let json = r##"{
+          "format_version": 1,
+          "index": {
+            "0:1": {
+              "id": "0:1", "name": "NodeId", "visibility": "public",
+              "kind": {"struct": null}, "attrs": [], "docs": "",
+              "inner": {"struct": {"kind": {"tuple": [null]}, "generics": {"params": []}}}
+            }
+          }
+        }"##;
+        let items = parse_rustdoc_json(json).unwrap();
+        assert_eq!(items[0].shape, Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        }));
+    }
+
+    #[test]
+    fn iterator_trait_bound_reads_the_item_association() {
+        let value = serde_json::json!({
+            "impl_trait": [
+                {"trait_bound": {"trait": {
+                    "path": "ExactSizeIterator",
+                    "args": {"angle_bracketed": {"args": [], "constraints": [
+                        {"name": "Item", "binding": {"equality": {"type": {
+                            "resolved_path": {"path": "parley::layout::Line", "args": {
+                                "angle_bracketed": {"args": [
+                                    {"lifetime": "'_"},
+                                    {"type": {"generic": "B"}}
+                                ]}
+                            }}
+                        }}}}
+                    ]}}}
+                }},
+                {"outlives": "'_"},
+                {"trait_bound": {"trait": {"path": "Clone", "args": null}}}
+            ]
+        });
+        assert_eq!(
+            parse_ty(&value),
+            RnxTy::Iterator(Box::new(RnxTy::Named {
+                path: vec!["parley".into(), "layout".into(), "Line".into()],
+                args: vec![named("B")],
+            }))
+        );
+    }
+
+    #[test]
+    fn synthetic_range_and_grapheme_items_are_available() {
+        assert_eq!(range_value_item().name, "Range");
+        let names: Vec<String> = grapheme_value_items().into_iter().map(|item| item.name).collect();
+        assert_eq!(names, vec!["grapheme_next", "grapheme_prev"]);
+    }
+
+    #[test]
+    fn range_bounds_usize_binds_to_a_concrete_range() {
+        let value = serde_json::json!({
+            "impl_trait": [{
+                "trait_bound": {
+                    "trait": {
+                        "path": "RangeBounds",
+                        "args": { "angle_bracketed": { "args": [{ "type": { "primitive": "usize" } }] } }
+                    }
+                }
+            }]
+        });
+        assert_eq!(parse_ty(&value), RnxTy::ImplTrait {
+            trait_name: "RangeBounds".to_string(),
+            target: Box::new(RnxTy::Named {
+                path: vec!["std".into(), "ops".into(), "Range".into()],
+                args: vec![RnxTy::Usize],
+            }),
+        });
+        let unbound = serde_json::json!({
+            "impl_trait": [{
+                "trait_bound": {
+                    "trait": {
+                        "path": "RangeBounds",
+                        "args": { "angle_bracketed": { "args": [] } }
+                    }
+                }
+            }]
+        });
+        assert!(matches!(parse_ty(&unbound), RnxTy::Unsupported(_)));
+    }
+
+    fn parenthesized(path: &str, inputs: serde_json::Value, output: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "trait_bound": {
+                "trait": {
+                    "path": path,
+                    "args": { "parenthesized": { "inputs": inputs, "output": output } }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn rustdoc_callable_forms_use_parenthesized_trait_args() {
+        let cb = parse_ty(&serde_json::json!({
+            "impl_trait": [parenthesized("Fn", serde_json::json!([{ "primitive": "i32" }]), serde_json::json!({ "primitive": "i32" }))]
+        }));
+        assert_eq!(cb, RnxTy::Callback {
+            kind: CallbackKind::Fn,
+            inputs: vec![RnxTy::I32],
+            output: Some(Box::new(RnxTy::I32)),
+        });
+
+        let unit = parse_ty(&serde_json::json!({
+            "impl_trait": [parenthesized("core::ops::FnMut", serde_json::json!([{ "primitive": "i32" }]), serde_json::Value::Null)]
+        }));
+        assert_eq!(unit, RnxTy::Callback {
+            kind: CallbackKind::FnMut,
+            inputs: vec![RnxTy::I32],
+            output: None,
+        });
+
+        let once = parse_ty(&serde_json::json!({
+            "impl_trait": [parenthesized("FnOnce", serde_json::json!([{ "primitive": "i32" }]), serde_json::Value::Null)]
+        }));
+        assert_eq!(once, RnxTy::Callback {
+            kind: CallbackKind::FnOnce,
+            inputs: vec![RnxTy::I32],
+            output: None,
+        });
+
+        let pointer = parse_ty(&serde_json::json!({
+            "function_pointer": {
+                "sig": {
+                    "inputs": [["_", { "primitive": "i32" }]],
+                    "output": { "primitive": "i32" },
+                    "is_c_variadic": false
+                },
+                "generic_params": [],
+                "header": { "abi": { "C": { "unwind": false } }, "is_const": false, "is_unsafe": false, "is_async": false }
+            }
+        }));
+        assert_eq!(pointer, RnxTy::Callback {
+            kind: CallbackKind::ExternC,
+            inputs: vec![RnxTy::I32],
+            output: Some(Box::new(RnxTy::I32)),
+        });
+
+        let rust_pointer = parse_ty(&serde_json::json!({
+            "function_pointer": {
+                "sig": { "inputs": [], "output": null, "is_c_variadic": false },
+                "generic_params": [],
+                "header": { "abi": "Rust", "is_const": false, "is_unsafe": false, "is_async": false }
+            }
+        }));
+        assert!(matches!(&rust_pointer, RnxTy::Unsupported(reason) if reason.contains("Rust ABI function pointer")), "{rust_pointer:?}");
+
+        let mixed = parse_ty(&serde_json::json!({
+            "impl_trait": [
+                parenthesized("Fn", serde_json::json!([]), serde_json::Value::Null),
+                { "trait_bound": { "trait": { "path": "Send" } } }
+            ]
+        }));
+        assert!(matches!(mixed, RnxTy::Callback { kind: CallbackKind::Fn, .. }), "{mixed:?}");
+    }
+
+    #[test]
+    fn generic_fn_bound_is_recorded_as_a_callback_type() {
+        let generics = serde_json::json!({
+            "params": [{
+                "name": "F",
+                "kind": { "type": {
+                    "bounds": [parenthesized("FnMut", serde_json::json!([{ "primitive": "i32" }]), serde_json::json!({ "primitive": "i32" }))],
+                    "default": null,
+                    "is_synthetic": false
+                } }
+            }],
+            "where_predicates": []
+        });
+        let bounds = callback_bounds(Some(&generics));
+        assert_eq!(bounds.get("F"), Some(&RnxTy::Callback {
+            kind: CallbackKind::FnMut,
+            inputs: vec![RnxTy::I32],
+            output: Some(Box::new(RnxTy::I32)),
+        }));
+    }
+
+    #[test]
+    fn style_property_carries_weight_family_and_decorations() {
+        let property = style_value_items().into_iter().find(|item| item.name == "StyleProperty").unwrap();
+        let Some(TypeShape::Enum { variants, .. }) = &property.shape else { panic!("StyleProperty must be an enum") };
+        for name in ["FontWeight", "FontFamily", "Underline", "Strikethrough"] {
+            assert!(variants.iter().any(|(variant, _)| variant == name), "missing {name}");
+        }
+        let exclusions = style_value_exclusions();
+        assert!(!exclusions.iter().any(|(name, _)| name.ends_with("::FontWeight")));
+        assert!(!exclusions.iter().any(|(name, _)| name.ends_with("::FontFamily")));
+        assert!(!exclusions.iter().any(|(name, _)| name.ends_with("::Underline")));
+        assert!(!exclusions.iter().any(|(name, _)| name.ends_with("::Strikethrough")));
+    }
+    const TRAIT_JSON: &str = r##"{
+      "root": "0:1",
+      "index": {
+        "0:1": {
+          "id": "0:1", "name": "probe", "visibility": "public",
+          "kind": {"module": null}, "attrs": [], "docs": "",
+          "inner": {"module": {"items": ["0:2", "0:5"]}}
+        },
+        "0:2": {
+          "id": "0:2", "name": "Handler", "visibility": "public",
+          "kind": {"trait": null}, "attrs": [], "docs": "A handler.",
+          "inner": {"trait": {
+            "items": ["0:3", "0:4"],
+            "generics": {"params": [], "where_predicates": []},
+            "bounds": []
+          }}
+        },
+        "0:3": {
+          "id": "0:3", "name": "on_start", "visibility": "default",
+          "kind": {"function": null}, "attrs": [], "docs": "Start.",
+          "inner": {"function": {
+            "sig": {"inputs": [["self", {"borrowed_ref": {"lifetime": null, "is_mutable": true, "type": {"generic": "Self"}}}], ["count", {"primitive": "i32"}]], "output": null, "is_c_variadic": false},
+            "generics": {"params": [], "where_predicates": []},
+            "header": {"is_unsafe": false, "is_async": false}
+          }}
+        },
+        "0:4": {
+          "id": "0:4", "name": "on_tick", "visibility": "default",
+          "kind": {"function": null}, "attrs": [], "docs": "Tick.",
+          "inner": {"function": {
+            "sig": {"inputs": [["self", {"borrowed_ref": {"lifetime": null, "is_mutable": true, "type": {"generic": "Self"}}}], ["count", {"primitive": "i32"}]], "output": {"primitive": "i32"}, "is_c_variadic": false},
+            "generics": {"params": [], "where_predicates": []},
+            "header": {"is_unsafe": false, "is_async": false}
+          }}
+        },
+        "0:5": {
+          "id": "0:5", "name": "drive", "visibility": "public",
+          "kind": {"function": null}, "attrs": [], "docs": "Drive.",
+          "inner": {"function": {
+            "sig": {"inputs": [["handler", {"borrowed_ref": {"lifetime": null, "is_mutable": true, "type": {"generic": "H"}}}], ["times", {"primitive": "i32"}]], "output": {"primitive": "i32"}, "is_c_variadic": false},
+            "generics": {"params": [{"name": "H", "kind": {"type": {"bounds": [{"trait_bound": {"trait": {"path": "Handler", "id": "0:2", "args": null}}}]}}}]},
+            "header": {}
+          }}
+        }
+      }
+    }"##;
+
+    #[test]
+    fn trait_definitions_and_bounds_come_from_rustdoc_json() {
+        let traits = parse_trait_defs(TRAIT_JSON).unwrap();
+        assert_eq!(traits.len(), 1);
+        let handler = &traits[0];
+        assert_eq!(handler.name, "Handler");
+        assert_eq!(handler.rust_path, "crate::Handler");
+        assert_eq!(handler.methods.len(), 2);
+        assert_eq!(handler.methods[0].name, "on_start");
+        assert!(handler.methods[1].sig.result.is_some());
+        let items = parse_rustdoc_json(TRAIT_JSON).unwrap();
+        let drive = items.iter().find(|item| item.name == "drive").unwrap();
+        assert_eq!(drive.trait_bounds.get("H").map(String::as_str), Some("Handler"));
+        assert!(drive.callback_params.is_empty());
+    }
+
+    #[test]
+    fn trait_defaults_and_call_site_bindings_come_from_rustdoc_json() {
+        let json = serde_json::json!({
+            "format_version": 60,
+            "root": "0",
+            "index": {
+                "0": {
+                    "id": "0", "crate_id": 0, "name": "", "kind": "module",
+                    "inner": { "module": { "is_crate": true, "items": ["1", "3"] } }
+                },
+                "1": {
+                    "id": "1", "crate_id": 0, "name": "Handler", "kind": "trait", "visibility": "public",
+                    "inner": { "trait": {
+                        "generics": { "params": [
+                            { "name": "T", "kind": { "type": {
+                                "bounds": [], "default": { "tuple": [] }, "is_synthetic": false
+                            } } }
+                        ], "where_predicates": [] },
+                        "bounds": [],
+                        "items": ["2"]
+                    } }
+                },
+                "2": {
+                    "id": "2", "crate_id": 0, "name": "on_start", "kind": "function", "visibility": "public",
+                    "inner": { "function": {
+                        "header": {}, "generics": { "params": [], "where_predicates": [] },
+                        "sig": { "inputs": [
+                            ["self", { "generic": "Self" }],
+                            ["value", { "generic": "T" }]
+                        ], "output": null }
+                    } }
+                },
+                "3": {
+                    "id": "3", "crate_id": 0, "name": "drive", "kind": "function", "visibility": "public",
+                    "inner": { "function": {
+                        "header": {},
+                        "generics": { "params": [
+                            { "name": "H", "kind": { "type": {
+                                "bounds": [{ "trait_bound": { "trait": {
+                                    "path": "Handler", "id": "1",
+                                    "args": { "angle_bracketed": {
+                                        "args": [{ "type": { "primitive": "i32" } }],
+                                        "constraints": []
+                                    } }
+                                }, "generic_params": [], "modifier": "none" } }],
+                                "default": null, "is_synthetic": false
+                            } } }
+                        ], "where_predicates": [] },
+                        "sig": { "inputs": [["handler", { "generic": "H" }]], "output": null }
+                    } }
+                }
+            },
+            "paths": {
+                "1": ["Handler"],
+                "2": ["Handler", "on_start"],
+                "3": ["drive"]
+            }
+        });
+        let text = json.to_string();
+        let traits = parse_trait_defs(&text).unwrap();
+        assert_eq!(traits.len(), 1);
+        assert_eq!(traits[0].type_params, ["T"]);
+        assert_eq!(traits[0].type_param_defaults, [Some(RnxTy::Unit)]);
+        let items = parse_rustdoc_json(&text).unwrap();
+        let drive = items.iter().find(|item| item.name == "drive").unwrap();
+        assert_eq!(drive.trait_bounds.get("H").map(String::as_str), Some("Handler"));
+        assert_eq!(drive.trait_bound_args.get("H"), Some(&vec![RnxTy::I32]));
+    }
+
+    #[test]
+    fn well_known_std_types_have_value_shapes() {
+        for path in [
+            "std::time::Instant",
+            "std::num::NonZeroU32",
+            "std::num::NonZeroUsize",
+            "std::num::NonZeroIsize",
+        ] {
+            let value = serde_json::json!({ "resolved_path": { "path": path } });
+            let RnxTy::Named { path: actual, args } = parse_ty(&value) else { panic!("not a named type: {path}") };
+            assert_eq!(actual.join("::"), path);
+            assert!(args.is_empty(), "{path}");
+        }
+        let non_null = serde_json::json!({
+            "resolved_path": {
+                "path": "std::ptr::NonNull",
+                "args": { "angle_bracketed": { "args": [
+                    { "type": { "resolved_path": { "path": "std::ffi::c_void" } } }
+                ] } }
+            }
+        });
+        let RnxTy::Named { path, args } = parse_ty(&non_null) else { panic!("NonNull must be named") };
+        assert_eq!(path.join("::"), "std::ptr::NonNullCVoid");
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn auto_traits_are_ignored_in_callable_and_trait_bounds() {
+        let callable = parse_ty(&serde_json::json!({
+            "impl_trait": [
+                parenthesized("FnMut", serde_json::json!([]), serde_json::Value::Null),
+                { "trait_bound": { "trait": { "path": "Send" } } }
+            ]
+        }));
+        assert!(matches!(callable, RnxTy::Callback { kind: CallbackKind::FnMut, .. }), "{callable:?}");
+        let generics = serde_json::json!({
+            "params": [{ "name": "H", "kind": { "type": { "bounds": [
+                { "trait_bound": { "trait": { "path": "Handler" } } },
+                { "trait_bound": { "trait": { "path": "Send" } } }
+            ] } } }],
+            "where_predicates": []
+        });
+        assert_eq!(
+            foreign_trait_bounds(Some(&generics)).get("H").map(String::as_str),
+            Some("Handler")
+        );
+        let other = parse_ty(&serde_json::json!({
+            "impl_trait": [
+                parenthesized("Fn", serde_json::json!([]), serde_json::Value::Null),
+                { "trait_bound": { "trait": { "path": "Clone" } } }
+            ]
+        }));
+        assert!(matches!(&other, RnxTy::Unsupported(reason) if reason.contains("other bounds")), "{other:?}");
+    }
+
+    #[test]
+    fn type_param_defaults_become_rust_monomorph_tuples() {
+        let text = serde_json::json!({
+            "format_version": 1,
+            "root": "0:0",
+            "index": {
+                "0:1": {
+                    "id": "0:1", "name": "LayoutContext", "visibility": "public",
+                    "kind": {"struct": null},
+                    "inner": {"struct": {"generics": {"params": [
+                        {"name": "B", "kind": {"type": {
+                            "bounds": [{"trait_bound": {"trait": {"path": "Brush"}}}],
+                            "default": {"array": {"type": {"primitive": "u8"}}, "len": "4"}
+                        }}}
+                    ]}}}
+                },
+                "0:2": {
+                    "id": "0:2", "name": "NoDefault", "visibility": "public",
+                    "kind": {"struct": null},
+                    "inner": {"struct": {"generics": {"params": [
+                        {"name": "T", "kind": {"type": {"bounds": [], "default": null}}}
+                    ]}}}
+                }
+            }
+        })
+        .to_string();
+        let defaults = parse_type_param_defaults(&text);
+        assert_eq!(defaults.get("LayoutContext"), Some(&vec!["i32".to_string()]));
+        assert!(!defaults.contains_key("NoDefault"));
     }
 }

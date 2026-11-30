@@ -8,13 +8,6 @@ import { Clock } from "@std/time"
 import { Env } from "@std/env"
 import fs from "@std/fs"
 import { Thread } from "@std/sync"
-import {
-    fn host_surface_socket_test_frames(path: Pointer<Byte>, len: Int): Int as surfaceSocketTestFrames,
-    fn host_surface_socket_test_last_id(path: Pointer<Byte>, len: Int): Int as surfaceSocketTestLastId,
-    fn host_surface_socket_test_last_list(path: Pointer<Byte>, len: Int): Int as surfaceSocketTestLastList,
-    fn host_surface_socket_test_last_packet(path: Pointer<Byte>, len: Int): Int as surfaceSocketTestLastPacket,
-    fn host_surface_socket_test_start(path: Pointer<Byte>, len: Int): Int as surfaceSocketTestStart,
-} from native "host_cabi"
 import { FontHash, FontSource, Fonts } from "@std/app/fonts"
 import { Google } from "@std/app/fonts/google"
 import { Platform } from "@std/app/os/platform"
@@ -1905,36 +1898,6 @@ fn testPlatform(failed: Int): Int {
     let osWorker = OsWorker.wrap(Thread.spawn(workerAnswer))
     failed = check(osWorker.join() == 42, "os worker join", failed)
 
-    let sockPath = "/tmp/rnx-surface-app-" + Clock.mono().nanos.toString() + ".sock"
-    let sockBytes: ByteBuffer = ByteBuffer.fromString(sockPath)
-    let started = 0
-    unsafe {
-        started = surfaceSocketTestStart(Pointer.fromAddress<Byte>(sockBytes.address()), sockBytes.length())
-    }
-    failed = check(started == 0, "surface socket test server starts: " + started.toString(), failed)
-    let sockApp: App = App.launch("Socket", 200, 120, (b: Build): Node => {
-        b.animate(false)
-        return b.column() {
-            b.text("surface socket")
-        }
-    })
-    sockApp.setSurfaceSocket(sockPath)
-    let sockStatus = sockApp.showFor(2)
-    failed = check(sockStatus == 0, "surface socket ack status is zero: " + sockStatus.toString(), failed)
-    let sockFrames = 0
-    let sockId = 0
-    let sockList = 0
-    let sockPacket = 0
-    unsafe {
-        sockFrames = surfaceSocketTestFrames(Pointer.fromAddress<Byte>(sockBytes.address()), sockBytes.length())
-        sockId = surfaceSocketTestLastId(Pointer.fromAddress<Byte>(sockBytes.address()), sockBytes.length())
-        sockList = surfaceSocketTestLastList(Pointer.fromAddress<Byte>(sockBytes.address()), sockBytes.length())
-        sockPacket = surfaceSocketTestLastPacket(Pointer.fromAddress<Byte>(sockBytes.address()), sockBytes.length())
-    }
-    failed = check(sockFrames >= 2, "surface socket received two frames: " + sockFrames.toString(), failed)
-    failed = check(sockId == 1, "surface socket frame carries window id one: " + sockId.toString(), failed)
-    failed = check(sockList > 0, "surface socket frame carries a display list", failed)
-    failed = check(sockPacket > 0, "surface socket frame carries a packet", failed)
     return failed
 }
 

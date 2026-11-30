@@ -9,6 +9,79 @@ pub enum ColorWhen {
     Never,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Dev,
+    Debug,
+    Release,
+    Bench,
+    Test,
+    Run,
+    Check,
+    Repl,
+}
+
+impl Mode {
+    pub fn from_command(command: &Command) -> Self {
+        match command {
+            Command::Dev { .. } => Mode::Dev,
+            // `--release` is deprecated and ignored: optimized is already the default.
+            Command::Build { debug: true, .. } => Mode::Debug,
+            Command::Build { .. } => Mode::Release,
+            Command::Bench { .. } => Mode::Bench,
+            Command::Test { .. } => Mode::Test,
+            Command::Run { .. } => Mode::Run,
+            Command::Check { .. } => Mode::Check,
+            Command::Repl => Mode::Repl,
+            // These commands are not build profiles, so they share the neutral run profile.
+            Command::Explain { .. }
+            | Command::CpuTier
+            | Command::Init { .. }
+            | Command::Setup { .. }
+            | Command::Lsp
+            | Command::Lint { .. }
+            | Command::Fmt { .. }
+            | Command::Lock { .. }
+            | Command::Update { .. }
+            | Command::Fetch { .. }
+            | Command::Install { .. }
+            | Command::X { .. }
+            | Command::Download { .. }
+            | Command::Doctor { .. }
+            | Command::Doc { .. }
+            | Command::Pack { .. }
+            | Command::Unpack { .. }
+            | Command::Bridge { .. }
+            | Command::Publish { .. }
+            | Command::Unpublish { .. }
+            | Command::Vendor { .. }
+            | Command::Audit { .. }
+            | Command::Add { .. }
+            | Command::Target { .. }
+            | Command::Sysroot { .. }
+            | Command::Cache { .. }
+            | Command::Clean { .. }
+            | Command::Bindgen { .. }
+            | Command::Task { .. }
+            | Command::Completions { .. }
+            | Command::Mcp => Mode::Run,
+        }
+    }
+
+    pub fn profile(self) -> &'static str {
+        match self {
+            Mode::Dev => "dev",
+            Mode::Debug => "debug",
+            Mode::Release => "release",
+            Mode::Bench => "bench",
+            Mode::Test => "test",
+            Mode::Run => "run",
+            Mode::Check => "check",
+            Mode::Repl => "repl",
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "rnx",
@@ -38,6 +111,10 @@ pub struct Cli {
     /// Suppress progress banners and non-error telemetry
     #[arg(short, long, global = true)]
     pub quiet: bool,
+
+    /// Backtrace rendering: off, auto, on, or full. Overrides Project.config and RNX_BACKTRACE.
+    #[arg(long, global = true, value_name = "MODE")]
+    pub backtrace: Option<String>,
 
     /// Resolve every native dependency from the host system (`pkg-config` verified, fail-closed)
     #[arg(long, global = true, conflicts_with = "prefer_bundled")]
@@ -371,6 +448,11 @@ pub enum Command {
         #[arg(long)]
         out_dir: Option<String>,
     },
+    /// Publish or verify prebuilt Rust bridge artifacts
+    Bridge {
+        #[command(subcommand)]
+        action: BridgeAction,
+    },
     /// Publish the current project to the Rasmalai registry
     Publish {
         /// Registry base URL
@@ -693,6 +775,50 @@ fn parse_tier(value: &str) -> Result<u8, String> {
         "3" => Ok(3),
         _ => Err("tier must be 1, 2, or 3".to_string()),
     }
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum BridgeAction {
+    /// Record a published bridge index digest in Project.deplock
+    Pin {
+        /// Index digest printed by `rnx bridge publish` (`sha256:<64 hex>`)
+        digest: String,
+    },
+    /// Stage a locally built bridge for publication
+    Stage {
+        /// Target triple (defaults to the host triple)
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Publish staged rust-bridge layers as one digest-pinned OCI index
+    Publish {
+        /// Bare OCI repo ref (defaults to `rustBridgeArtifacts` in Project.config)
+        #[arg(long, env = "RNX_RUST_BRIDGE_OCI")]
+        repo: Option<String>,
+        /// OCI registry base URL (defaults to RNX_OCI_PUSH_URL or the repo host)
+        #[arg(long)]
+        push_url: Option<String>,
+        /// Registry token (defaults to RNX_OCI_PUSH_TOKEN)
+        #[arg(long, env = "RNX_OCI_PUSH_TOKEN")]
+        token: Option<String>,
+        /// Registry username (defaults to RNX_OCI_PUSH_USERNAME)
+        #[arg(long, env = "RNX_OCI_PUSH_USERNAME")]
+        username: Option<String>,
+        /// Publish only the targets that are staged locally
+        #[arg(long)]
+        allow_partial: bool,
+        /// Assemble and verify locally without pushing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Verify a built rust-bridge index without contacting a registry
+    Verify {
+        /// Directory containing index.json, digest.txt, manifests/ and blobs/
+        dir: PathBuf,
+        /// Check one target instead of the full v1 target list
+        #[arg(long)]
+        target: Option<String>,
+    },
 }
 
 /// Build cache management

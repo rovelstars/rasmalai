@@ -1,3 +1,4 @@
+use super::backtrace::{FrameOrigin, StackFrame};
 use super::theme::{AuraColor, AuraTheme};
 
 pub struct TreeHook {
@@ -10,6 +11,8 @@ pub struct TreeHook {
     pub expected: Option<String>,
     pub footer: Option<String>,
     pub footer2: Option<String>,
+    pub trace: Vec<StackFrame>,
+    pub omitted_frames: usize,
 }
 
 fn gutter_width(hook: &TreeHook) -> usize {
@@ -74,6 +77,50 @@ pub fn render(theme: &AuraTheme, hook: &TreeHook) -> String {
             }
         }
     }
+    if !hook.trace.is_empty() {
+        out.push_str(&muted("│"));
+        out.push('\n');
+        out.push_str(&muted("├─ stack trace (rnx, innermost first):"));
+        out.push('\n');
+        for (i, frame) in hook.trace.iter().enumerate() {
+            out.push_str(&muted(&format!("│  #{i}  ")));
+            match frame.origin {
+                FrameOrigin::Rnx => {
+                    out.push_str(&theme.paint(AuraColor::Text, &frame.name));
+                    if let Some(file) = &frame.file {
+                        out.push(' ');
+                        let location = match (frame.line, frame.col) {
+                            (Some(line), Some(col)) => format!("{file}:{line}:{col}"),
+                            (Some(line), None) => format!("{file}:{line}"),
+                            _ => file.clone(),
+                        };
+                        out.push_str(&theme.paint(AuraColor::Cyan, &location));
+                    }
+                }
+                FrameOrigin::Native => {
+                    out.push_str(&theme.paint(AuraColor::Orange, "[native]"));
+                    out.push(' ');
+                    out.push_str(&theme.paint(AuraColor::Muted, &frame.name));
+                }
+            }
+            out.push('\n');
+        }
+        let shown = hook.trace.len();
+        let tail = if hook.omitted_frames > 0 {
+            let noun = if shown == 1 { "frame" } else { "frames" };
+            format!("{shown} {noun} shown, {} omitted", hook.omitted_frames)
+        } else {
+            let noun = if shown == 1 { "frame" } else { "frames" };
+            format!("{shown} {noun} shown")
+        };
+        let prefix = if hook.footer.is_some() || hook.footer2.is_some() {
+            "├─ "
+        } else {
+            "└─ "
+        };
+        out.push_str(&muted(&format!("{prefix}{tail}")));
+        out.push('\n');
+    }
     if hook.footer.is_some() || hook.footer2.is_some() {
         out.push_str(&muted("│"));
         out.push('\n');
@@ -116,6 +163,8 @@ mod tests {
                 "fix: append '.0' to form a Float literal ('42.0')".to_string(),
             ),
             footer2: None,
+            trace: Vec::new(),
+            omitted_frames: 0,
         }
     }
 
@@ -160,8 +209,58 @@ mod tests {
             expected: None,
             footer: None,
             footer2: None,
+            trace: Vec::new(),
+            omitted_frames: 0,
         };
         let out = render(&AuraTheme::plain(), &hook);
         assert_eq!(out, "┌─ warning[W201]: unrecognized field\n");
+    }
+
+    fn traced() -> TreeHook {
+        let mut hook = sample();
+        hook.footer = None;
+        hook.trace = vec![
+            crate::backtrace::StackFrame::rnx("leaf").at("src/main.rnx".to_string(), 2, 12),
+            crate::backtrace::StackFrame::native("rnx_fatal_span"),
+        ];
+        hook
+    }
+
+    #[test]
+    fn trace_renders_stable_plain_output() {
+        let out = render(&AuraTheme::plain(), &traced());
+        assert!(out.contains("├─ stack trace (rnx, innermost first):\n"), "{out}");
+        assert!(out.contains("│  #0  leaf src/main.rnx:2:12\n"), "{out}");
+        assert!(out.contains("│  #1  [native] rnx_fatal_span\n"), "{out}");
+        assert!(out.ends_with("└─ 2 frames shown\n"), "{out}");
+        assert!(!out.contains('\x1b'), "{out}");
+    }
+
+    #[test]
+    fn trace_omitted_tail_counts_frames() {
+        let mut hook = traced();
+        hook.trace.truncate(1);
+        hook.omitted_frames = 3;
+        let out = render(&AuraTheme::plain(), &hook);
+        assert!(out.ends_with("└─ 1 frame shown, 3 omitted\n"), "{out}");
+        assert!(!out.contains("#1"), "{out}");
+    }
+
+    #[test]
+    fn empty_trace_keeps_footer_bytes() {
+        let out = render(&AuraTheme::plain(), &sample());
+        assert!(out.ends_with("└─ fix: append '.0' to form a Float literal ('42.0')\n"), "{out}");
+        assert!(!out.contains("stack trace"), "{out}");
+    }
+
+    #[test]
+    fn trace_colored_frames_use_distinct_palette() {
+        let theme = AuraTheme {
+            enabled: true,
+            truecolor: true,
+        };
+        let out = render(&theme, &traced());
+        assert!(out.contains("\x1b[38;2;130;226;255msrc/main.rnx:2:12\x1b[0m"), "{out}");
+        assert!(out.contains("\x1b[38;2;255;202;133m[native]\x1b[0m"), "{out}");
     }
 }

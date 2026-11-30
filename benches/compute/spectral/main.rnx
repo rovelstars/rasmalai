@@ -1,24 +1,21 @@
 //! spectral-norm N=300, 10 power iterations on AtA.
 //! Prints RESULT checksum (norm estimate, float, compare with tolerance).
 //!
-//! The accumulation is `FastFloat`: power iteration is a visuals-grade
-//! estimate (spec 04_NUMERICS lists this class under FastFloat use).
-//! All values stay finite, so dropping per-op NaN canonicalization is
-//! bit-neutral here; LIR FMA synthesis fuses the `s + a*x` reduction
-//! identically on both backends. The estimate agrees with the strict
-//! spelling to ~1e-15 relative, inside the harness float tolerance, on
-//! every backend and language.
+//! Every value and operation here is strict `Float`, matching the
+//! `-ffp-contract=off` C build and the strict evaluation in the other peers.
+//! No implicit FMA and no reassociation: all languages use the same numeric
+//! contract for this workload.
 import { Math } from "@std/math";
 
-fn a_elem(i: Int, j: Int): FastFloat {
+fn a_elem(i: Int, j: Int): Float {
     let w = (i + j) * (i + j + 1) / 2 + i + 1;
-    return 1.0.asFast() / FastFloat(w);
+    return 1.0 / Float(w);
 }
 
-fn av(x: Array<FastFloat>, y: Array<FastFloat>, n: Int) {
+fn av(x: Array<Float>, y: Array<Float>, n: Int) {
     let i = 0;
     while i < n {
-        let s: FastFloat = 0.0.asFast();
+        let s: Float = 0.0;
         let j = 0;
         while j < n {
             s = s + a_elem(i, j) * x[j];
@@ -29,10 +26,10 @@ fn av(x: Array<FastFloat>, y: Array<FastFloat>, n: Int) {
     }
 }
 
-fn atv(x: Array<FastFloat>, y: Array<FastFloat>, n: Int) {
+fn atv(x: Array<Float>, y: Array<Float>, n: Int) {
     let i = 0;
     while i < n {
-        let s: FastFloat = 0.0.asFast();
+        let s: Float = 0.0;
         let j = 0;
         while j < n {
             s = s + a_elem(j, i) * x[j];
@@ -43,21 +40,21 @@ fn atv(x: Array<FastFloat>, y: Array<FastFloat>, n: Int) {
     }
 }
 
-fn atav(x: Array<FastFloat>, y: Array<FastFloat>, tmp: Array<FastFloat>, n: Int) {
+fn atav(x: Array<Float>, y: Array<Float>, tmp: Array<Float>, n: Int) {
     av(x, tmp, n);
     atv(tmp, y, n);
 }
 
 fn Main(): Int {
     let n = 300;
-    let u: Array<FastFloat> = [];
-    let v: Array<FastFloat> = [];
-    let tmp: Array<FastFloat> = [];
+    let u: Array<Float> = [];
+    let v: Array<Float> = [];
+    let tmp: Array<Float> = [];
     let i = 0;
     while i < n {
-        u.push(1.0.asFast());
-        v.push(0.0.asFast());
-        tmp.push(0.0.asFast());
+        u.push(1.0);
+        v.push(0.0);
+        tmp.push(0.0);
         i = i + 1;
     }
     let k = 0;
@@ -66,14 +63,14 @@ fn Main(): Int {
         atav(v, u, tmp, n);
         k = k + 1;
     }
-    let vBv: FastFloat = 0.0.asFast();
-    let vv: FastFloat = 0.0.asFast();
+    let vBv: Float = 0.0;
+    let vv: Float = 0.0;
     let j = 0;
     while j < n {
         vBv = vBv + u[j] * v[j];
         vv = vv + v[j] * v[j];
         j = j + 1;
     }
-    println!("RESULT checksum", Math.sqrt((vBv / vv).asStrict()).asFast());
+    println!("RESULT checksum", Math.sqrt(vBv / vv));
     return 0;
 }

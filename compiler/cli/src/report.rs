@@ -246,10 +246,8 @@ pub fn render_diagnostic_with_label(
         })
         .unwrap_or(0);
     let footer = diag.hint.as_deref().map(|h| format!("note: {h}"));
-    let footer2 = match crate::explain(diag.code.as_str()) {
-        Some((_, fix)) if diag.hint.as_deref() != Some(fix.as_str()) => {
-            Some(format!("fix: {}", render_fix_text(theme, &fix)))
-        }
+    let footer2 = match (diag.hint.is_none(), crate::explain(diag.code.as_str())) {
+        (true, Some((_, fix))) => Some(format!("fix: {}", render_fix_text(theme, &fix))),
         _ => None,
     };
     let hook = diagnostics::tree_hook::TreeHook {
@@ -262,6 +260,8 @@ pub fn render_diagnostic_with_label(
         expected: None,
         footer,
         footer2,
+        trace: Vec::new(),
+        omitted_frames: 0,
     };
     diagnostics::tree_hook::render(theme, &hook)
 }
@@ -461,19 +461,33 @@ fn render_lenient_errors(
     out
 }
 
+fn func_path_matches(path: &Path, root: &Path, func: &str) -> bool {
+    let prefix = match func.rfind('.') {
+        Some(i) => &func[..i],
+        None => return false,
+    };
+    let suffix = format!("/{}", prefix.replace("::", "/"));
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    let stem = rel.strip_suffix(".rnx").unwrap_or(&rel);
+    stem == prefix.replace("::", "/") || stem.ends_with(&suffix)
+}
+
 fn func_file(
     files: &[(PathBuf, String, frontend::ast::Module)],
     root: &Path,
     func: &str,
 ) -> Option<usize> {
-    let prefix = func.rfind('.').map(|i| &func[..i])?;
-    let suffix = format!("/{}", prefix.replace("::", "/"));
-    files.iter().position(|(path, _, _)| {
-        let rel = path.strip_prefix(root).unwrap_or(path);
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        let stem = rel.strip_suffix(".rnx").unwrap_or(&rel);
-        stem == prefix.replace("::", "/") || stem.ends_with(&suffix)
-    })
+    files
+        .iter()
+        .position(|(path, _, _)| func_path_matches(path, root, func))
+}
+
+pub fn file_for_func(paths: &[PathBuf], root: &Path, func: &str) -> Option<PathBuf> {
+    paths
+        .iter()
+        .find(|path| func_path_matches(path, root, func))
+        .cloned()
 }
 
 fn find_decl_span(module: &frontend::ast::Module, short: &str) -> Option<u32> {
@@ -503,6 +517,8 @@ fn render_box_at(
     line: usize,
     col: usize,
     pointer_col: usize,
+    trace: &[diagnostics::backtrace::StackFrame],
+    omitted_frames: usize,
 ) -> String {
     let lines: Vec<&str> = src.lines().collect();
     let line_idx = line.saturating_sub(1);
@@ -537,6 +553,8 @@ fn render_box_at(
         expected: None,
         footer: None,
         footer2: None,
+        trace: trace.to_vec(),
+        omitted_frames,
     };
     diagnostics::tree_hook::render(theme, &hook)
 }
@@ -559,6 +577,8 @@ pub fn render_runtime_error(
     entry: &Path,
     span: Option<diagnostics::Span>,
     func: Option<&str>,
+    trace: &[diagnostics::backtrace::StackFrame],
+    omitted_frames: usize,
 ) -> String {
     let root = frontend::project::find_project_root(entry).unwrap_or_else(|| {
         entry
@@ -605,7 +625,7 @@ pub fn render_runtime_error(
                     None => (1, 1, 0),
                 },
             };
-            return render_box_at(theme, title, path, src, line, col, pointer_col);
+            return render_box_at(theme, title, path, src, line, col, pointer_col, trace, omitted_frames);
         }
     }
     if let Some(span) = span
@@ -630,7 +650,7 @@ pub fn render_runtime_error(
                 .nth(line.saturating_sub(1))
                 .map(|text| text.chars().count().min(col.saturating_sub(1)))
                 .unwrap_or(0);
-            return render_box_at(theme, title, entry, &src, line, col, pointer_col);
+            return render_box_at(theme, title, entry, &src, line, col, pointer_col, trace, omitted_frames);
         }
     }
     if let Some(span) = span
@@ -660,7 +680,7 @@ pub fn render_runtime_error(
                 .nth(line.saturating_sub(1))
                 .map(|text| text.chars().count().min(col.saturating_sub(1)))
                 .unwrap_or(0);
-            return render_box_at(theme, title, &path, &src, line, col, pointer_col);
+            return render_box_at(theme, title, &path, &src, line, col, pointer_col, trace, omitted_frames);
         }
     }
     let hook = diagnostics::tree_hook::TreeHook {
@@ -673,25 +693,51 @@ pub fn render_runtime_error(
         expected: None,
         footer: None,
         footer2: None,
+        trace: trace.to_vec(),
+        omitted_frames,
     };
     diagnostics::tree_hook::render(theme, &hook)
 }
 
-pub struct UncaughtFrame {
-    pub func: String,
-    pub file: String,
-    pub line: usize,
-    pub col: usize,
-}
-
-pub fn render_uncaught(message: &str, trace: &[UncaughtFrame]) -> String {
+pub fn render_uncaught(message: &str, trace: &[diagnostics::backtrace::StackFrame]) -> String {
     let mut out = format!("Uncaught exception: {message}\n");
     if !trace.is_empty() {
         out.push_str("Stack trace:\n");
         for f in trace {
-            out.push_str(&format!("  at {} ({}:{}:{})\n", f.func, f.file, f.line, f.col));
+            let name = if f.origin == diagnostics::backtrace::FrameOrigin::Native {
+                format!("[native] {}", f.name)
+            } else {
+                f.name.clone()
+            };
+            let file = f.file.as_deref().unwrap_or("<unknown source>");
+            match (f.line, f.col) {
+                (Some(line), Some(col)) => {
+                    out.push_str(&format!("  at {name} ({file}:{line}:{col})\n"));
+                }
+                _ => out.push_str(&format!("  at {name} ({file})\n")),
+            }
         }
     }
+    out
+}
+
+pub fn error_native_frames(
+    location: &str,
+    backtrace: &str,
+) -> Vec<diagnostics::backtrace::StackFrame> {
+    let mut out = Vec::new();
+    if !location.is_empty() {
+        let mut parts = location.rsplitn(3, ':');
+        let col = parts.next().and_then(|text| text.parse::<usize>().ok());
+        let line = parts.next().and_then(|text| text.parse::<usize>().ok());
+        let file = parts.next().unwrap_or(location).to_string();
+        let mut frame = diagnostics::backtrace::StackFrame::native(file.clone());
+        if let (Some(line), Some(col)) = (line, col) {
+            frame = frame.at(file, line, col);
+        }
+        out.push(frame);
+    }
+    out.extend(diagnostics::backtrace::native_frames(backtrace));
     out
 }
 
@@ -699,7 +745,7 @@ pub fn uncaught_trace(
     entry: &Path,
     span: Option<diagnostics::Span>,
     func: Option<&str>,
-) -> Vec<UncaughtFrame> {
+) -> Vec<diagnostics::backtrace::StackFrame> {
     let (span, func) = match (span, func) {
         (Some(s), Some(f)) if s != lir::instr::UNKNOWN_SPAN => (s, f),
         _ => return Vec::new(),
@@ -709,12 +755,94 @@ pub fn uncaught_trace(
         return Vec::new();
     }
     let (line, col) = diagnostics::line_col(&src, span.start.min(src.len() as u32));
-    vec![UncaughtFrame {
-        func: func.to_string(),
-        file: relative_display(entry),
-        line,
-        col,
-    }]
+    vec![diagnostics::backtrace::StackFrame::rnx(func)
+        .at(relative_display(entry), line, col)]
+}
+
+fn lir_term_span(term: &lir::instr::Terminator) -> Option<Span> {
+    match term {
+        lir::instr::Terminator::BrIf { span, .. }
+        | lir::instr::Terminator::BrErr { span, .. }
+        | lir::instr::Terminator::Switch { span, .. }
+        | lir::instr::Terminator::Throw { span, .. }
+        | lir::instr::Terminator::Rethrow { span, .. }
+        | lir::instr::Terminator::Unreachable { span } => Some(*span),
+        lir::instr::Terminator::Ret(_) | lir::instr::Terminator::Br(_) => None,
+    }
+}
+
+pub fn name_for_span(module: &lir::instr::Module, span: Span) -> Option<String> {
+    for whole in [true, false] {
+        let mut best: Option<(usize, Span)> = None;
+        for (idx, func) in module.functions.iter().enumerate() {
+            for bb in &func.blocks {
+                let candidates = bb.instrs.iter().map(|ins| ins.span()).chain(lir_term_span(&bb.term));
+                for candidate in candidates {
+                    let contains = if whole {
+                        candidate.start <= span.start && span.end <= candidate.end
+                    } else {
+                        candidate.start <= span.start && span.start <= candidate.end
+                    };
+                    if !contains {
+                        continue;
+                    }
+                    let len = candidate.end.saturating_sub(candidate.start);
+                    let tighter = match best {
+                        Some((_, held)) => len < held.end.saturating_sub(held.start),
+                        None => true,
+                    };
+                    if tighter {
+                        best = Some((idx, candidate));
+                    }
+                }
+            }
+        }
+        if let Some((idx, _)) = best {
+            return module.functions.get(idx).map(|f| f.name.clone());
+        }
+    }
+    None
+}
+
+pub struct FrameSite {
+    pub func: Option<usize>,
+    pub span: Option<Span>,
+}
+
+pub fn build_trace(
+    module: &lir::instr::Module,
+    decl_files: &diagnostics::DeclFiles,
+    source_paths: &[PathBuf],
+    fn_lines: &std::collections::BTreeMap<String, frontend::modules::FnLine>,
+    root: &Path,
+    sites: &[FrameSite],
+) -> Vec<diagnostics::backtrace::StackFrame> {
+    let mut out = Vec::new();
+    for site in sites {
+        let span = site.span.unwrap_or(lir::instr::UNKNOWN_SPAN);
+        let name = site
+            .func
+            .and_then(|idx| module.functions.get(idx))
+            .map(|f| f.name.clone())
+            .or_else(|| name_for_span(module, span))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let path = diagnostics::decl_file(decl_files, span)
+            .or_else(|| file_for_func(source_paths, root, &name))
+            .or_else(|| Some(root.to_path_buf()));
+        let mut frame = diagnostics::backtrace::StackFrame::rnx(name.clone());
+        if let Some(path) = path
+            && let Ok(src) = std::fs::read_to_string(&path)
+        {
+            if span != lir::instr::UNKNOWN_SPAN && (span.start as usize) <= src.len() {
+                let (line, col) = line_col(&src, span.start);
+                frame = frame.at(relative_display(&path), line, col);
+            } else if let Some(entry) = fn_lines.get(&name) {
+                frame = frame.at(relative_display(&path), entry.line as usize, 1);
+            }
+        }
+        out.push(frame);
+    }
+    out
 }
 
 pub fn render_security_issues(diags: &[diagnostics::Diagnostic]) -> String {
@@ -967,6 +1095,47 @@ mod tests {
     }
 
     #[test]
+    fn error_native_frames_appends_location_then_backtrace() {
+        let location = "crate/src/lib.rs:3:34";
+        let backtrace = "stack backtrace:\n  0: frame one\n  1: frame two\n";
+        let frames = error_native_frames(location, backtrace);
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|f| f.origin == diagnostics::backtrace::FrameOrigin::Native));
+        assert!(frames[0].to_string().contains("[native]"));
+        assert!(frames[0].to_string().contains("crate/src/lib.rs:3:34"));
+        let plain = render_uncaught("boom", &frames);
+        assert_eq!(plain.matches("[native]").count(), 3);
+        assert!(error_native_frames("", "").is_empty());
+    }
+
+    #[test]
+    fn name_for_span_breaks_ties_by_lowest_function_index() {
+        use lir::instr::{Block, Function, Instr, Module, Terminator};
+        let span = Span { start: 10, end: 20 };
+        let function = |name: &str| Function {
+            name: name.to_string(),
+            params: Vec::new(),
+            sig_params: Vec::new(),
+            ret: lir::instr::LirType::Void,
+            throws: false,
+            is_unsafe: false,
+            method_self: false,
+            is_pub: false,
+            is_closure: false,
+            locals: vec![lir::instr::LirType::I64],
+            blocks: vec![Block {
+                instrs: vec![Instr::Copy { span, dst: 0, src: 0 }],
+                term: Terminator::Ret(vec![]),
+            }],
+        };
+        let module = Module {
+            functions: vec![function("first"), function("second")],
+            ..Module::default()
+        };
+        assert_eq!(name_for_span(&module, span).as_deref(), Some("first"));
+    }
+
+    #[test]
     fn ambiguous_span_falls_back_to_entry() {
         let dir = crate::scratch::dir("attr");
         let src = "fn Main(): Int {\n    return 0;\n}\n";
@@ -977,7 +1146,7 @@ mod tests {
         let module = parse(src);
         let span = module.decls[0].span;
         let theme = diagnostics::theme::AuraTheme::plain();
-        let out = render_runtime_error(&theme, "fatal: boom", &b_path, Some(span), None);
+        let out = render_runtime_error(&theme, "fatal: boom", &b_path, Some(span), None, &[], 0);
         assert!(out.contains("b.rnx"), "{out}");
         assert!(!out.contains("a.rnx"), "{out}");
     }

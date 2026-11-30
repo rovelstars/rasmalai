@@ -1,85 +1,117 @@
 ---
-title: The app runtime
-description: Build windows, frames, input, routing, and tests with @std/app.
+title: @std/app
+description: Native windows and frames with a generated parley text backend.
 section: Overview
 order: 0
 ---
 
-# The app runtime
+# @std/app
 
-`@std/app` turns a `@std/ui` view into pixels and routes input back into it. It
-owns the window, the frame loop, the renderer call, the accessibility
-projection, and the test driver. App code stays on values: you return a `View`
-from a function, and the package mounts it into the node tree.
+`lib.rnx` keeps the public API of `@std/app`. All seven native text functions
+now use generated parley 0.12 wrappers, and `parley_cabi` is no longer a
+dependency. The package entry is `lib.rnx`; `src/main.rnx` is the release demo
+entry.
 
 ```rnx
-import { App } from "@std/app"
-import { Button, Page, Text } from "@std/ui"
-
-class Counter {
-    let n: Int = 0
-}
+import { App, measureText } from "@std/app"
+import { Page, Text } from "@std/ui"
 
 fn Main(): Int {
-    let state = new Counter()
-    let app = App.launchView("Counter", 320, 220, () => Page(title: "Counter") {
-        Text("Clicks " + state.n.toString())
-        Button("Add", () => { state.n += 1 })
+    println!("width:", measureText("Hello", 16.0))
+    let app = App.launchView("Hello", 320, 240, () => Page(title: "Hello") {
+        Text("Hello from @std/app")
     })
     return app.show()
 }
 ```
 
-## The main types
+## What uses generated wrappers
 
-`App` owns one window, a theme, a view function, and a frame clock. Use
-`App.launchView` for a `fn(): View`, or `App.launch` for a `fn(Build): Node`.
-`App.show()` opens the window and runs until it closes. `App.frame()` builds and
-encodes a frame without opening a window.
+`measureText` and `ParleyText.measure` build a ranged layout with
+`pushDefault(StyleProperty.FontSize(size))`, break lines, and read
+`Layout.width()`. The wrapper's `scale = size / 16` route and this `FontSize`
+route produce the same widths.
 
-`Frame` is one encoded frame. It carries the display list, the semantic
-snapshot, the damage regions, and the node packet. `App.draw(frame)` renders it
-into a `Surface`, which holds RGBA8 pixels and can report a pixel, encode a PNG,
-or write one to disk.
+`ParleyText.rows` reads line records from the generated API:
+`Layout.lines()`, `Line.metrics()`, and `Line.textRange()`. Byte offsets are
+mapped to character offsets before building a `TextRow`. Ellipsis fitting
+measures candidate strings through the same generated layout path.
 
-`Driver` drives the accessibility projection of the same tree that input uses.
-It finds nodes by role and name, presses them, sets values, and takes
-screenshots. `Mcp.on(driver)` projects the driver as MCP tools for agents.
+`measureStyled` and `rowsStyled` pass the weight to
+`pushDefault(StyleProperty.FontWeight(weight))` for every value. Italic, line
+height, and letter spacing use the same generated style properties.
 
-`ViewRouter` maps paths to `View` values. `Route` and `RouteMatch` add nested
-layouts and outlets. The older `Router` class does the same for `fn(): Node`
-builders.
+`richRows` builds a ranged layout and pushes style properties for each
+`TextSpan`: weight, italic, tracking, font family, underline, and
+strikethrough. `RangedBuilder.push` takes a `RangeUsize` with byte offsets, so
+character offsets are converted before each push. The layout is broken with
+`breakAllLines(maxWidth)`, then `Layout.lines()`, `Line.metrics()`, and
+`Line.runs()` produce rows and runs. The layout and both contexts stay alive
+until the rows are built.
 
-`AppBundle` writes the `app.json` manifest for a name, version, entry, and
-capability list. `AppConfig` holds the title, size, appearance, and entry before
-a window exists.
+`nextGrapheme` and `prevGrapheme` call the bridge helpers `graphemeNext` and
+`graphemePrev`. They use `unicode_segmentation::grapheme_indices(true)`, the
+same call the old C ABI wrapper used.
 
-`WindowSet` tracks several windows and their focus, visibility, pause state,
-and frame counts. `Renderer`, `Appearance`, `Gamepad`, `Accessibility`,
-`Notifications`, `AppFiles`, and `Worker` cover the rest of the package.
+Font families in rich spans match the old C ABI behavior. `familyName(id)`
+maps ids 1 through 11 to the generic family names `serif`, `monospace`,
+`cursive`, `fantasy`, `system-ui`, `ui-serif`, `ui-sans-serif`, `ui-monospace`,
+`ui-rounded`, `emoji`, and `math`, and every other id to `sans-serif`. The
+removed `parley_cabi` wrapper mapped the same ids to the corresponding
+`GenericFamily` values and defaulted to `SansSerif`. The generated path passes
+each name through `StyleProperty.FontFamily`; parley resolves those names to
+the same generic families. Neither path reads a named face registered through
+`FontRegistry`, so neither selects a registered font face for a span.
 
-## Guides
+`Layout.breakAllLines` takes `Float?` in the generated wrapper and the bridge
+converts the slot to `f32`. Callers pass the width directly.
 
-Read [Getting started](getting-started) for the import line and a first frame.
-Then pick a topic:
+## Value conversions
 
-- [Windows](guides/windows): open a host window, choose a backend, and manage
-  suspension or extra windows.
-- [Frames and damage](guides/frames-and-damage): build, draw, measure, and
-  screenshot a frame, and repaint only what changed.
-- [Input](guides/input): pointer, keyboard, touch, wheel, shortcuts, and
-  gamepads.
-- [Reactive state](guides/reactive-state): signals, computed values, effects,
-  and keyed components.
-- [Routing](guides/routing): flat and nested routes, params, history, and
-  transitions.
-- [Testing](guides/testing): drive the UI headless with `Driver`, scripts, and
-  MCP.
-- [Native wrappers](guides/native-wrappers): build the C ABI libraries behind
-  the runtime.
-- [Packaging](guides/packaging): declare an app and write its manifest.
+The generator declares concrete bindings for values whose rustdoc shape is
+stripped or wrapped:
 
-Related packages include `@std/app/fonts` for a content-addressed font cache,
-`@std/app/media` for audio, video, camera, and a file picker, and the
-`@std/app/os/platform`, `@std/app/os/notifications`, `@std/app/os/files`, and
-`@std/app/os/workers` modules.
+- `impl RangeBounds<usize>` becomes `std::ops::Range<usize>`, exposed as
+  `RangeUsize` with `start` and `end` fields.
+- `FontWeight` uses `FontWeight::new(value)` on the Rust side and an `Int`
+  payload on the rnx side.
+- `FontFamily` uses `FontFamily::Source(Cow::Owned(value))` and a `String`
+  payload.
+- Underline and strikethrough use `Int` payloads with 1 and 0, because rnx
+  cannot pass an inline `if` expression as a generated argument.
+
+## Native boundary
+
+`fontconfig` remains a native system dependency because
+`FontContext::new` enumerates system fonts. The window and event loop now come
+from `wrappers/host_rust`, a package-relative Rust path source that uses winit.
+`host_cabi` is no longer a dependency of the app. The CPU renderer uses `vello_cpu`
+0.4 through a package-relative Rust path source to `wrappers/cpu`, so `cpu_cabi`
+is no longer a native dependency of the app. The old C ABI wrapper crates have
+been removed; only the Rust path sources and the shared `scene` crate remain.
+The media surface uses
+`wrappers/media_rust` as a Rust path source with rfd, rodio, nokhwa, and
+ffmpeg-next. `media_cabi` is no longer a native dependency of the app. The
+bridge links `asound` and the FFmpeg system libraries for those crates.
+
+## Importing the package
+
+A separate project can import `@std/app` from `RNX_VENDOR_DIR` without
+declaring a `rust:` dependency itself. The build finds the rust dependencies,
+native libraries, and capability grants of the imported package, and `rnx lock`
+records them in the consumer's lock file. The release test
+`compiler/cli/tests/app_text_backend.rs` covers that path.
+
+`@std/app` imports `devTick` from runtime `dev` as it did before the port. The
+internal `__rnx_dev_tick` symbol resolves for the virtual `@std/app` module. A
+copy of the package outside the standard library cannot use that import, so
+keep dev builds pointed at the toolchain package.
+
+## Remaining limits
+
+`FontFamily::List`, `TextStyle`, `StyleSet::inner`, `StyleSet::remove`, and the
+PlainEditor driver methods still need value shapes or trait bounds the
+generator does not infer. Those items affect editor APIs and style
+introspection, not the seven text calls in this package. A released `rnx`
+resolves `@std/app` from its seeded cache or the registry; a published package
+must declare the parley `rust:` dependency for those builds to find the bridge.

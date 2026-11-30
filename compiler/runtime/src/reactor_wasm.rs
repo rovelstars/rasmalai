@@ -1,3 +1,139 @@
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_register(_closure: u64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_register3(_closure: u64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_signal(_task: i64, _value: u64, _err: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_signal_error(
+    _task: i64,
+    _value: u64,
+    _err: i64,
+    _error: i64,
+) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_after(_task: i64, _ms: i64, _value: u64, _err: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_drain(_max: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_cancel(_id: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_future_start(
+    _poll_task: i64,
+    _done_task: i64,
+    _ptr: i64,
+    _poll_fn: i64,
+    _drop_fn: i64,
+) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_future_poll(_id: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_future_cancel(_id: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_async_reject(_reason: *const u8, _error: i64) -> i64 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_take_last() -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_ingest(_record: *const ()) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_message(_handle: i64) -> *mut u8 {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_location(_handle: i64) -> *mut u8 {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_backtrace(_handle: i64) -> *mut u8 {
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_kind(_handle: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_origin(_handle: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_frame_count(_handle: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_record_release(_handle: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_connect(_handle: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_recv(_handle: i64, _max: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_send(_handle: i64, _byte: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_accept(_handle: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_dns(_slot: i64, _task: i64) -> i64 {
+    -1
+}
+
 pub fn net_connect_start(_host: &str, _port: i64) -> i64 {
     -1
 }
@@ -71,6 +207,21 @@ pub fn dns_lookup_get(_slot: i64) -> String {
 
 pub fn dns_lookup_error(_slot: i64) -> String {
     "DNS resolution is unsupported in WebAssembly".to_string()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_handshake(_handle: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_tls_recv(_handle: i64, _max: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_tls_send(_handle: i64, _byte: i64, _task: i64) -> i64 {
+    -1
 }
 
 pub mod tls {

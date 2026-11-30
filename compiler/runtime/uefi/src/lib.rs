@@ -198,6 +198,16 @@ pub extern "C" fn rnx_report_fatal() -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_async_reject(_reason: *const u8, _error: i64) -> i64 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_take_last() -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_error_take() -> u64 {
     0
 }

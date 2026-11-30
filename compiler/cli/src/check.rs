@@ -107,6 +107,8 @@ impl ManifestReport<'_> {
                 expected: None,
                 footer: None,
                 footer2: None,
+                trace: Vec::new(),
+                omitted_frames: 0,
             };
             self.stderr
                 .push_str(&diagnostics::tree_hook::render(&self.theme, &hook));

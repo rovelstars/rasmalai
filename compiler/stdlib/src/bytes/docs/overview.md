@@ -24,6 +24,19 @@ println!(frame.readUInt16BE(0), frame.readInt32LE(2));
 
 That prints `4660 -2`.
 
+For a sequence of same-width numbers, wrap the buffer in a packed view: `UInt8View`, `UInt16View`, `UInt32View`, `UInt64View`, `Float32View`, or `Float64View`. A view holds its buffer, counts elements with `length()`, and reads or writes element `i` at byte offset `i * width` with little-endian lanes. An index outside `0..length()` stops the program with `byte buffer out of bounds`.
+
+```rnx
+import { ByteBuffer, UInt8View } from "@std/bytes";
+
+let bytes = UInt8View.wrap(ByteBuffer.fromArray([1, 2, 3]));
+println!(bytes.length(), bytes.get(1));
+bytes.set(2, 9);
+println!(bytes.buf.readUInt8(2));
+```
+
+That prints `3 2` and then `9`. A `UInt8View` stores one byte per element, so `byteLength()` is the same as `length()`. Rust slice and vector arguments in generated interop wrappers use these views instead of raw pointer slots.
+
 ## Guides
 
 [Getting started](getting-started) shows the import and a first program. [Byte order](guides/byte-order) explains when to pick `LE` or `BE` and what a mismatched reader does to a field. [Reading and writing lanes](guides/reading-and-writing) covers lane widths, text, slicing, and copying ranges.

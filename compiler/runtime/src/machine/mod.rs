@@ -9,6 +9,14 @@ pub enum ExecError {
     Fatal(String),
 }
 
+pub const MAX_TRACE_FRAMES: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LirFrame {
+    pub func: usize,
+    pub span: Span,
+}
+
 pub struct Machine<'a> {
     pub module: &'a Module,
     pub arena: Arena,
@@ -23,6 +31,10 @@ pub struct Machine<'a> {
     depth: u32,
     ptr_seq: i64,
     json_maps: BTreeSet<i64>,
+    stack_slots: BTreeSet<usize>,
+    frames: Vec<LirFrame>,
+    backtrace: Vec<LirFrame>,
+    trace_limit: usize,
 }
 
 fn term_span(term: &Terminator) -> Option<Span> {
@@ -88,13 +100,37 @@ impl<'a> Machine<'a> {
             depth: 0,
             ptr_seq: 0,
             json_maps: BTreeSet::new(),
+            stack_slots: BTreeSet::new(),
+            frames: Vec::new(),
+            backtrace: Vec::new(),
+            trace_limit: 8,
         }
     }
 
+    pub fn set_trace_limit(&mut self, limit: usize) {
+        self.trace_limit = limit.min(MAX_TRACE_FRAMES);
+    }
+
+    pub fn take_backtrace(&mut self) -> Vec<LirFrame> {
+        std::mem::take(&mut self.backtrace)
+    }
+
+    pub fn backtrace(&self) -> &[LirFrame] {
+        &self.backtrace
+    }
 
     fn note_error(&mut self, span: Span) {
+        if self.backtrace.is_empty() && !self.frames.is_empty() {
+            self.backtrace = self.frames.clone();
+        }
         if self.error_span.is_none() && span != UNKNOWN_SPAN {
             self.error_span = Some(span);
+        }
+    }
+
+    fn note_span(&mut self, span: Span) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.span = span;
         }
     }
 
@@ -222,12 +258,27 @@ impl<'a> Machine<'a> {
             ever_owned: BTreeSet::new(),
             nborrowed,
         };
+        let tracked = self.trace_limit > 0;
+        if tracked {
+            if self.frames.len() >= self.trace_limit {
+                self.frames.remove(0);
+            }
+            self.frames.push(LirFrame { func: fi, span: UNKNOWN_SPAN });
+        }
+        let result = self.run_fn_body(&mut fr);
+        if tracked {
+            self.frames.pop();
+        }
+        result
+    }
+
+    fn run_fn_body(&mut self, fr: &mut Frame) -> Result<Vec<Value>, ExecError> {
         loop {
-            let term = self.run_block(&mut fr)?;
+            let term = self.run_block(fr)?;
             match term {
                 Flow::Return { values, locals } => {
-                    self.drain_defers(&mut fr, 0)?;
-                    self.drop_frame_roots(&mut fr, &locals)?;
+                    self.drain_defers(fr, 0)?;
+                    self.drop_frame_roots(fr, &locals)?;
                     return Ok(values);
                 }
                 Flow::Goto(bb) => {
@@ -241,6 +292,7 @@ impl<'a> Machine<'a> {
     fn run_block(&mut self, fr: &mut Frame) -> Result<Flow, ExecError> {
         let instrs = self.module.functions[fr.func].blocks[fr.bb].instrs.clone();
         for ins in &instrs {
+            self.note_span(ins.span());
             if let Err(e) = self.exec(fr, ins) {
                 self.note_error(ins.span());
                 self.note_func(fr);
@@ -248,6 +300,9 @@ impl<'a> Machine<'a> {
             }
         }
         let term = self.module.functions[fr.func].blocks[fr.bb].term.clone();
+        if let Some(span) = term_span(&term) {
+            self.note_span(span);
+        }
         match self.exec_term(fr, term.clone()) {
             Err(e) => {
                 if let Some(span) = term_span(&term) {
@@ -265,6 +320,7 @@ impl<'a> Machine<'a> {
         while fr.defers.len() > keep {
             let body = fr.defers.pop().unwrap_or_default();
             for ins in &body.clone() {
+                self.note_span(ins.span());
                 if let Err(e) = self.exec(fr, ins) {
                     self.note_error(ins.span());
                     self.note_func(fr);
@@ -386,6 +442,7 @@ impl<'a> Machine<'a> {
             let _ = self.run_fn(deinit, vec![o]);
         }
         self.arena.release(slot);
+        self.stack_slots.remove(&slot);
         Ok(())
     }
 
@@ -425,6 +482,10 @@ impl<'a> Machine<'a> {
         let borrowed = !fr.owned.contains(&src);
         let v = fr.locals[src as usize].clone();
         fr.locals[dst as usize] = v;
+        if (dst as usize) < fr.nborrowed {
+            // A borrowed destination cannot own the reference, so the source keeps its root.
+            return Ok(());
+        }
         fr.owned.remove(&src);
         fr.ever_owned.remove(&src);
         if borrowed {
@@ -546,7 +607,41 @@ impl<'a> Machine<'a> {
     }
 }
 
-fn arith(op: ArithOp, a: &Value, b: &Value) -> Result<Value, ExecError> {
+fn as_u64(v: &Value) -> Result<u64, ExecError> {
+    match v {
+        Value::UInt(u) => Ok(*u),
+        Value::Int(i) => Ok(*i as u64),
+        other => Err(ExecError::Fatal(format!("unsigned operand needs `UInt`, got {}", other.display()))),
+    }
+}
+
+fn arith(op: ArithOp, kind: NumKind, a: &Value, b: &Value) -> Result<Value, ExecError> {
+    if matches!(kind, NumKind::UInt) {
+        let (x, y) = (as_u64(a)?, as_u64(b)?);
+        let r = match op {
+            ArithOp::Add => x.wrapping_add(y),
+            ArithOp::Sub => x.wrapping_sub(y),
+            ArithOp::Mul => x.wrapping_mul(y),
+            ArithOp::Div => {
+                if y == 0 {
+                    return Err(ExecError::Fatal("division by zero".to_string()));
+                }
+                x / y
+            }
+            ArithOp::Mod => {
+                if y == 0 {
+                    return Err(ExecError::Fatal("division by zero".to_string()));
+                }
+                x % y
+            }
+            ArithOp::BitAnd => x & y,
+            ArithOp::BitOr => x | y,
+            ArithOp::BitXor => x ^ y,
+            ArithOp::Shl => x.wrapping_shl((y & 63) as u32),
+            ArithOp::Shr | ArithOp::Zshr => x.wrapping_shr((y & 63) as u32),
+        };
+        return Ok(Value::UInt(r));
+    }
     match (a, b) {
         (Value::Pointer(x), Value::Int(y)) => match op {
             ArithOp::Add => Ok(Value::Pointer(x.wrapping_add(*y))),
@@ -635,12 +730,25 @@ fn arith(op: ArithOp, a: &Value, b: &Value) -> Result<Value, ExecError> {
 fn num(v: &Value) -> Result<(f64, FloatKind), ExecError> {
     match v {
         Value::Int(i) => Ok((*i as f64, FloatKind::Strict)),
+        Value::UInt(i) => Ok((*i as f64, FloatKind::Strict)),
         Value::Float(f, k) => Ok((*f, *k)),
         _ => Err(ExecError::Fatal(format!("not a number: {}", v.display()))),
     }
 }
 
-fn cmp(op: CmpOp, a: &Value, b: &Value) -> Result<bool, ExecError> {
+fn cmp(op: CmpOp, kind: NumKind, a: &Value, b: &Value) -> Result<bool, ExecError> {
+    if matches!(kind, NumKind::UInt) {
+        let x = as_u64(a)?;
+        let y = as_u64(b)?;
+        return Ok(match op {
+            CmpOp::Eq => x == y,
+            CmpOp::NotEq => x != y,
+            CmpOp::Lt => x < y,
+            CmpOp::LtEq => x <= y,
+            CmpOp::Gt => x > y,
+            CmpOp::GtEq => x >= y,
+        });
+    }
     match op {
         CmpOp::Eq => Ok(eq(a, b)),
         CmpOp::NotEq => Ok(!eq(a, b)),
@@ -676,5 +784,95 @@ fn eq(a: &Value, b: &Value) -> bool {
         (Value::Null, Value::Null) => true,
         (Value::Obj { slot: a, epoch: x }, Value::Obj { slot: b, epoch: y }) => a == b && x == y,
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn function(name: &str, instrs: Vec<Instr>, term: Terminator) -> Function {
+        Function {
+            name: name.to_string(),
+            params: Vec::new(),
+            sig_params: Vec::new(),
+            ret: LirType::Void,
+            throws: false,
+            is_unsafe: false,
+            method_self: false,
+            is_pub: false,
+            is_closure: false,
+            locals: Vec::new(),
+            blocks: vec![Block { instrs, term }],
+        }
+    }
+
+    fn call(target: usize, span: Span) -> Instr {
+        Instr::Call {
+            span,
+            dsts: Vec::new(),
+            err: None,
+            target: CallTarget::Fn(target),
+            args: Vec::new(),
+        }
+    }
+
+    fn nested_module() -> Module {
+        let outer = Span { start: 10, end: 20 };
+        let middle = Span { start: 30, end: 40 };
+        let leaf = Span { start: 50, end: 60 };
+        Module {
+            functions: vec![
+                function("Main", vec![call(1, outer)], Terminator::Ret(Vec::new())),
+                function("middle", vec![call(2, middle)], Terminator::Ret(Vec::new())),
+                function("leaf", Vec::new(), Terminator::Unreachable { span: leaf }),
+            ],
+            fn_index: BTreeMap::from([
+                ("Main".to_string(), 0),
+                ("middle".to_string(), 1),
+                ("leaf".to_string(), 2),
+            ]),
+            ..Module::default()
+        }
+    }
+
+    fn failing_machine(limit: usize) -> Machine<'static> {
+        let leaked: &'static Module = Box::leak(Box::new(nested_module()));
+        let mut machine = Machine::new(leaked);
+        machine.set_trace_limit(limit);
+        let result = machine.call("Main", Vec::new());
+        assert!(matches!(&result, Err(ExecError::Fatal(_))), "{result:?}");
+        machine
+    }
+
+    #[test]
+    fn snapshot_records_push_order_and_leaf_span() {
+        let machine = failing_machine(8);
+        let trace = machine.backtrace();
+        assert_eq!(trace.len(), 3);
+        assert_eq!(trace[0].func, 0);
+        assert_eq!(trace[1].func, 1);
+        assert_eq!(trace[2].func, 2);
+        assert_eq!(trace[2].span, Span { start: 50, end: 60 });
+        assert_eq!(machine.error_span, Some(Span { start: 50, end: 60 }));
+        assert_eq!(machine.error_func.as_deref(), Some("leaf"));
+    }
+
+    #[test]
+    fn snapshot_is_bounded_by_trace_limit() {
+        let machine = failing_machine(2);
+        let trace = machine.backtrace();
+        assert_eq!(trace.len(), 2);
+        assert_eq!(trace[0].func, 1);
+        assert_eq!(trace[1].func, 2);
+    }
+
+    #[test]
+    fn zero_trace_limit_keeps_legacy_error_fields() {
+        let machine = failing_machine(0);
+        assert!(machine.backtrace().is_empty());
+        assert_eq!(machine.error_span, Some(Span { start: 50, end: 60 }));
+        assert_eq!(machine.error_func.as_deref(), Some("leaf"));
     }
 }

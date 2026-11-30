@@ -27,7 +27,7 @@ import { Build, Key, Node, Role, Tree } from "@std/ui"
 fn screen(b: Build): Node {
     let root = b.column()
     root.addChild(b.heading("Appearance"))
-    root.addChild(b.text("Choose how runixOS looks and moves."))
+    root.addChild(b.text("Choose how the interface looks and moves."))
     root.addChild(b.checkbox("Reduce motion", false, () => {}))
     return root
 }
@@ -731,8 +731,11 @@ and media backends.
 
 ## Requirements
 
-The renderer is a native wrapper, so `rnx run` needs the wrapper libraries.
-`compiler/stdlib/src/app/tools/ci-wrappers.sh` builds all four, installs them
-into a prefix, and runs the probes and a smoke app on Cranelift and LLVM.
+The renderer, host, and media backends are Rust path sources under
+`compiler/stdlib/src/app/wrappers/`. winit owns the operating system event loop
+and rnx owns app semantics. `rnx run` needs the system libraries those Rust
+crates link: `fontconfig` for text, and `asound` plus the FFmpeg libraries for
+media. `compiler/stdlib/src/app/tools/ci-app-smoke.sh` runs the app tests on
+Cranelift and LLVM.
 The interpreter's foreign-call path accepts `Int`, `Bool`, and `Pointer` but not
 `Float`, so use a compiled backend for an app that calls the runtime.

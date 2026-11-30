@@ -2440,6 +2440,7 @@ pub(crate) const ANY_BOX_INT: u64 = 0b001;
 pub(crate) const ANY_BOX_BOOL: u64 = 0b010;
 pub(crate) const ANY_BOX_FLOAT: u64 = 0b011;
 pub(crate) const ANY_BOX_STR: u64 = 0b100;
+pub(crate) const ANY_BOX_UINT: u64 = 0b101;
 pub(crate) const ANY_BOX_SIZE: usize = 16;
 
 static ANY_BOXES: std::sync::LazyLock<std::sync::Mutex<BoxSet>> =
@@ -2686,6 +2687,7 @@ pub(crate) fn any_box_marker(tag: u32) -> u64 {
         TAG_BOOL => ANY_BOX_BOOL,
         TAG_FLOAT => ANY_BOX_FLOAT,
         TAG_STR => ANY_BOX_STR,
+        TAG_UINT => ANY_BOX_UINT,
         _ => 0,
     }
 }
@@ -2783,6 +2785,7 @@ pub unsafe extern "C" fn rnx_any_tag(any: u64) -> u64 {
             x if x == ANY_BOX_INT as u32 => TAG_INT as u64,
             x if x == ANY_BOX_BOOL as u32 => TAG_BOOL as u64,
             x if x == ANY_BOX_FLOAT as u32 => TAG_FLOAT as u64,
+            x if x == ANY_BOX_UINT as u32 => TAG_UINT as u64,
             _ => TAG_STR as u64,
         }
     } else {
@@ -2805,9 +2808,49 @@ pub unsafe extern "C" fn rnx_obj_class(ptr: *const u8) -> u64 {
     word
 }
 
+static PENDING_ERROR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PENDING_ERROR_HANDLE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 thread_local! {
-    static PENDING_ERROR: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PENDING_FATAL: std::cell::Cell<Option<(String, u32, u32)>> = const { std::cell::Cell::new(None) };
+    static LAST_FATAL_BACKTRACE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_pending_error(reason: &str, error: i64) {
+    let ptr = alloc_str(reason) as u64;
+    if ptr != 0 {
+        PENDING_ERROR.store(ptr, std::sync::atomic::Ordering::SeqCst);
+    }
+    PENDING_ERROR_HANDLE.store(error, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn resolve_error_handle(error: i64) -> i64 {
+    #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+    {
+        if error > 0 {
+            error
+        } else {
+            super::error::last_error_handle()
+        }
+    }
+    #[cfg(any(target_arch = "wasm32", reactor_stub))]
+    {
+        if error > 0 { error } else { 0 }
+    }
+}
+
+fn capture_fatal_backtrace() -> Option<String> {
+    use std::backtrace::{Backtrace, BacktraceStatus};
+    let backtrace = Backtrace::capture();
+    if !matches!(backtrace.status(), BacktraceStatus::Captured) {
+        return None;
+    }
+    let text = backtrace.to_string();
+    let lines: Vec<&str> = text.lines().take(32).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    Some(lines.join("\n"))
 }
 
 #[inline]
@@ -2817,12 +2860,23 @@ pub(crate) fn error_is_object(w: u64) -> bool {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_error_set(payload: u64) {
-    PENDING_ERROR.with(|c| c.set(payload));
+    PENDING_ERROR.store(payload, std::sync::atomic::Ordering::SeqCst);
+    PENDING_ERROR_HANDLE.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_error_take() -> u64 {
-    PENDING_ERROR.with(|c| c.replace(0))
+    PENDING_ERROR.swap(0, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_async_reject(reason: *const u8, error: i64) -> i64 {
+    let handle = resolve_error_handle(error);
+    if !reason.is_null() {
+        set_pending_error(&native_str(reason), handle);
+    }
+    1
 }
 
 #[unsafe(no_mangle)]
@@ -2838,13 +2892,30 @@ pub unsafe extern "C" fn rnx_fatal_span(msg: *const u8, start: u64, end: u64) {
         let cur = c.take();
         match cur {
             Some(held) => c.set(Some(held)),
-            None => c.set(Some((text, start as u32, end as u32))),
+            None => {
+                LAST_FATAL_BACKTRACE.with(|trace| {
+                    if let Ok(mut held) = trace.try_borrow_mut()
+                        && held.is_none()
+                    {
+                        *held = capture_fatal_backtrace();
+                    }
+                });
+                c.set(Some((text, start as u32, end as u32)));
+            }
         }
     });
 }
 
 pub fn take_fatal() -> Option<(String, u32, u32)> {
     PENDING_FATAL.with(|c| c.take())
+}
+
+pub fn take_fatal_trace() -> Option<String> {
+    LAST_FATAL_BACKTRACE.with(|c| c.try_borrow_mut().ok().and_then(|mut held| held.take()))
+}
+
+pub fn fatal_trace() -> Option<String> {
+    LAST_FATAL_BACKTRACE.with(|c| c.try_borrow().ok().and_then(|held| (*held).clone()))
 }
 
 #[unsafe(no_mangle)]
@@ -2936,6 +3007,17 @@ pub unsafe extern "C" fn rnx_report_uncaught(w: u64) -> i32 {
         String::from_utf8_lossy(str_bytes(w as *const u8)).into_owned()
     };
     eprintln!("Uncaught exception: {msg}");
+    #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+    {
+        let handle = PENDING_ERROR_HANDLE.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if handle > 0 {
+            let native = super::error::error_native_trace_text(handle);
+            if !native.is_empty() {
+                eprint!("{native}");
+            }
+            super::error::rnx_error_record_release(handle);
+        }
+    }
     if !error_is_object(w) {
         unsafe { rnx_release_str(w as *mut u8) };
     }
@@ -2943,7 +3025,7 @@ pub unsafe extern "C" fn rnx_report_uncaught(w: u64) -> i32 {
 }
 
 pub fn take_uncaught_message() -> Option<String> {
-    let w = PENDING_ERROR.with(|c| c.replace(0));
+    let w = PENDING_ERROR.swap(0, std::sync::atomic::Ordering::SeqCst);
     if w == 0 {
         return None;
     }
@@ -3003,6 +3085,9 @@ pub unsafe extern "C" fn rnx_typeof_any(val: u64) -> *mut u8 {
         let tag = rnx_any_tag(val);
         if tag == TAG_INT as u64 {
             return alloc_str("Int");
+        }
+        if tag == TAG_UINT as u64 {
+            return alloc_str("UInt");
         }
         if tag == TAG_BOOL as u64 {
             return alloc_str("Bool");
@@ -3070,6 +3155,7 @@ pub(crate) fn any_box_tag(any: u64) -> Option<u32> {
         ANY_BOX_BOOL => Some(TAG_BOOL),
         ANY_BOX_FLOAT => Some(TAG_FLOAT),
         ANY_BOX_STR => Some(TAG_STR),
+        ANY_BOX_UINT => Some(TAG_UINT),
         _ => None,
     }
 }
@@ -3408,6 +3494,40 @@ pub unsafe extern "C" fn rnx_closure_invoke1(box_ptr: *mut u8, arg: u64) -> u64 
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_closure_invoke_many(box_ptr: *mut u8, argv: *const u64, argc: usize) -> u64 {
+    if closure_decay_dead(box_ptr) {
+        return 0;
+    }
+    match closure_args(box_ptr) {
+        Some((fid, caps)) => match closure_code(fid) {
+            Some(code) => {
+                if caps.len() + argc > 8 {
+                    rnx_panic(
+                        b"callback has too many arguments and captures\0".as_ptr(),
+                        "callback has too many arguments and captures".len(),
+                    );
+                }
+                let mut full = Vec::with_capacity(caps.len() + argc);
+                if argc > 0 {
+                    if argv.is_null() {
+                        rnx_panic(b"callback argument pointer is null\0".as_ptr(), "callback argument pointer is null".len());
+                    }
+                    unsafe { full.extend_from_slice(std::slice::from_raw_parts(argv, argc)) };
+                }
+                full.extend(caps);
+                closure_call(code, &full)
+            }
+            None => unsafe {
+                rnx_panic(b"unknown closure\0".as_ptr(), "unknown closure".len());
+            }
+        },
+        None => unsafe {
+            rnx_panic(b"bad closure\0".as_ptr(), "bad closure".len());
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_closure_new(fid: u64, ncaps: usize) -> *mut u8 {
     let size = 32usize.wrapping_add(ncaps.wrapping_mul(16));
     unsafe {
@@ -3567,13 +3687,11 @@ unsafe extern "C" fn rnx_closure_dtor(b: *mut u8) {
             } else if tag == TAG_CLOSURE {
                 rnx_closure_release(val);
             } else if tag == TAG_OBJ || tag == TAG_ARRAY {
-                if let Some(d) = CLOSURE_DESCS
+                CLOSURE_DESCS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&(id, i))
-                {
-                    release_capture(tag, val, &d);
-                }
+                    .remove(&(id, i));
+                rnx_any_release(val as u64);
             }
         }
     }
