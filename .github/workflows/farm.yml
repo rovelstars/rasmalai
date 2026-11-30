@@ -196,8 +196,8 @@ jobs:
             runner: macos-15
             os: macos
           - triple: x86_64-pc-windows-gnu
-            runner: windows-2022
-            os: windows
+            runner: ubuntu-24.04
+            os: linux
     env:
       RNX_VENDOR_DIR: ${{ github.workspace }}/compiler/stdlib/src
     steps:
@@ -209,69 +209,31 @@ jobs:
           wget -qO llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           sudo ./llvm.sh 23
-          sudo apt-get install -y llvm-23-dev libpolly-23-dev gcc-aarch64-linux-gnu
+          sudo apt-get install -y llvm-23-dev libpolly-23-dev gcc-aarch64-linux-gnu gcc-mingw-w64-x86-64
           echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
 
       - name: Install LLVM 23 on macOS
         if: ${{ matrix.os == 'macos' }}
         run: bash .github/scripts/install-llvm23-macos.sh
 
-      - name: Install MSYS2 and LLVM 23 on Windows
-        if: ${{ matrix.os == 'windows' }}
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          install: >-
-            git
-            python
-            mingw-w64-ucrt-x86_64-toolchain
-            mingw-w64-ucrt-x86_64-llvm
-            mingw-w64-ucrt-x86_64-libffi
-            mingw-w64-ucrt-x86_64-zstd
-            mingw-w64-ucrt-x86_64-libxml2
-
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.triple }}
 
-      - name: Bridge cargo into msys2 PATH
-        if: ${{ matrix.os == 'windows' }}
-        shell: pwsh
-        run: |
-          $cargo = (Get-Command cargo.exe).Path
-          $msysCargo = '/' + $cargo.Substring(0, 1).ToLower() + ($cargo.Substring(2) -replace '\\', '/')
-          "CARGO_EXE=$msysCargo" >> $env:GITHUB_ENV
-
       - name: Build rnx
-        if: ${{ matrix.os != 'windows' }}
         run: cargo build --release -p cli
 
-      - name: Build rnx on Windows
-        if: ${{ matrix.os == 'windows' }}
-        shell: msys2 {0}
-        env:
-          LLVM_SYS_231_PREFIX: /ucrt64
-          RUSTFLAGS: -l ffi
-        run: |
-          export PATH="$(dirname "$CARGO_EXE"):$PATH"
-          "$CARGO_EXE" build --release --target x86_64-pc-windows-gnu -p cli
-
       - name: Stage the bridge
-        if: ${{ matrix.os != 'windows' }}
         run: |
           if [ "${{ matrix.triple }}" = "aarch64-unknown-linux-gnu" ]; then
             export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
             export RUSTFLAGS="-C link-arg=-fuse-ld=bfd"
           fi
+          if [ "${{ matrix.triple }}" = "x86_64-pc-windows-gnu" ]; then
+            export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+          fi
           bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}"
-
-      - name: Stage the bridge on Windows
-        if: ${{ matrix.os == 'windows' }}
-        shell: msys2 {0}
-        run: |
-          export PATH="$(dirname "$CARGO_EXE"):$PATH"
-          bash .github/scripts/farm-bridge-leg.sh "${{ matrix.triple }}" target/x86_64-pc-windows-gnu/release/rnx.exe
 
       - name: Upload bridge leg
         uses: actions/upload-artifact@v6
