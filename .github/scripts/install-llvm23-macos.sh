@@ -22,7 +22,16 @@ esac
 
 url="https://github.com/macports/macports-base/releases/download/v${macports_version}/${pkg}"
 installer="$RUNNER_TEMP/${pkg}"
-curl -fsSL "$url" -o "$installer"
+for attempt in 1 2 3 4; do
+	if curl -fsSL --retry 2 --retry-delay 3 --retry-all-errors "$url" -o "$installer"; then
+		break
+	fi
+	if [ "$attempt" -eq 4 ]; then
+		GH_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}" gh release download "v${macports_version}" \
+			--repo macports/macports-base --pattern "$pkg" --dir "$RUNNER_TEMP" --clobber
+	fi
+	sleep $((attempt * 5))
+done
 actual="$(shasum -a 256 "$installer" | cut -d' ' -f1)"
 if [ "$actual" != "$sha" ]; then
 	echo "install-llvm23-macos: bad MacPorts package checksum ($actual)" >&2
