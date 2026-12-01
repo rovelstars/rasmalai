@@ -532,6 +532,7 @@ pub struct RustItem {
 impl RnxTy {
     pub fn ty_text(&self) -> String {
         match self {
+            RnxTy::Named { path, args } if args.is_empty() => path.join("::"),
             RnxTy::Named { path, args } => format!("{}<{}>", path.join("::"), args.iter().map(RnxTy::ty_text).collect::<Vec<_>>().join(", ")),
             RnxTy::Slice(t) => format!("[{}]", t.ty_text()),
             RnxTy::Array(t, n) => format!("[{}; {n}]", t.ty_text()),

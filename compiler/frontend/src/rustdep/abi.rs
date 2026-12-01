@@ -461,16 +461,30 @@ pub fn augment_std_structs(module: &str, items: &[RustItem], structs: &mut BTree
     }
 }
 
+const PARTIAL_ENUMS: &[&str] = &[
+    "winit::event::Event",
+    "winit::event::WindowEvent",
+    "winit::error::OsError",
+];
+
+fn partial_enum(rust_path: &str) -> bool {
+    PARTIAL_ENUMS.iter().any(|suffix| rust_path.ends_with(suffix))
+}
+
 pub fn collect_enums(module: &str, items: &[RustItem]) -> BTreeMap<String, EnumInfo> {
     let mut out = BTreeMap::new();
     for item in items {
         let Some(TypeShape::Enum { type_params, variants, field_names }) = &item.shape else { continue };
-        if variants.iter().any(|(_, fields)| fields.iter().any(|ty| payload_rnx_type(ty).is_none())) {
-            continue;
-        }
         let mut path_parts: Vec<String> = std::iter::once(module.to_string()).chain(clean_path(&item.path)).collect();
         if path_parts.last().is_some_and(|last| last == &item.name) { path_parts.pop(); }
         path_parts.push(item.name.clone());
+        let rust_path = format!("crate::{}", path_parts.join("::"));
+        let unlowerable = variants
+            .iter()
+            .any(|(_, fields)| fields.iter().any(|ty| payload_rnx_type(ty).is_none()));
+        if unlowerable && !partial_enum(&rust_path) {
+            continue;
+        }
         let rnx_name = match item.name.as_str() {
             "FontFamily" => "FontFamilyValue".to_string(),
             "FontStyle" => "FontStyleValue".to_string(),
@@ -479,13 +493,14 @@ pub fn collect_enums(module: &str, items: &[RustItem]) -> BTreeMap<String, EnumI
         };
         out.insert(item.name.clone(), EnumInfo {
             rnx_name,
-            rust_path: format!("crate::{}", path_parts.join("::")),
+            rust_path,
             module_path: path_parts.clone(),
             type_params: type_params.clone(),
             variants: variants.clone(),
             field_names: field_names.clone(),
             doc: item.doc.clone(),
-            partial: matches!(item.name.as_str(), "FontFamily" | "FontFamilyName" | "FontStyle" | "StyleProperty"),
+            partial: unlowerable
+                || matches!(item.name.as_str(), "FontFamily" | "FontFamilyName" | "FontStyle" | "StyleProperty"),
         });
     }
     out
@@ -3811,17 +3826,59 @@ fn resolve_impl_trait(ty: &mut RnxTy) {
 }
 
 fn instantiate(sig: &FnSig, item: &RustItem, monomorphs: &[Vec<String>]) -> Vec<(String, FnSig, Vec<String>)> {
+    let all_params: Vec<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
+    let data_params: Vec<String> = all_params
+        .iter()
+        .filter(|param| !item.callback_params.contains_key(*param))
+        .cloned()
+        .collect();
     if !item.callback_params.is_empty() {
-        let mut concrete = sig.clone();
-        for (_, ty) in concrete.params.iter_mut() {
-            substitute_callback(ty, &item.callback_params);
-            resolve_impl_trait(ty);
+        let matched: Vec<&Vec<String>> = if data_params.is_empty() {
+            Vec::new()
+        } else {
+            monomorphs.iter().filter(|types| types.len() == data_params.len()).collect()
+        };
+        if matched.is_empty() {
+            let mut concrete = sig.clone();
+            for (_, ty) in concrete.params.iter_mut() {
+                substitute_callback(ty, &item.callback_params);
+                resolve_impl_trait(ty);
+            }
+            if let Some(result) = concrete.result.as_mut() {
+                substitute_callback(result, &item.callback_params);
+                resolve_impl_trait(result);
+            }
+            return vec![(String::new(), concrete, Vec::new())];
         }
-        if let Some(result) = concrete.result.as_mut() {
-            substitute_callback(result, &item.callback_params);
-            resolve_impl_trait(result);
-        }
-        return vec![(String::new(), concrete, Vec::new())];
+        let single = matched.len() == 1;
+        return matched
+            .into_iter()
+            .map(move |types| {
+                let suffix = if single {
+                    String::new()
+                } else {
+                    types
+                        .iter()
+                        .map(|name| suffix_for(&RnxTy::Named {
+                            path: name.split("::").map(str::to_string).collect(),
+                            args: Vec::new(),
+                        }))
+                        .collect()
+                };
+                let mut concrete = sig.clone();
+                for (_, ty) in concrete.params.iter_mut() {
+                    substitute_callback(ty, &item.callback_params);
+                    substitute(ty, &data_params, types);
+                    resolve_impl_trait(ty);
+                }
+                if let Some(result) = concrete.result.as_mut() {
+                    substitute_callback(result, &item.callback_params);
+                    substitute(result, &data_params, types);
+                    resolve_impl_trait(result);
+                }
+                (suffix, concrete, types.clone())
+            })
+            .collect();
     }
     if !item.is_generic {
         let mut concrete = sig.clone();
@@ -4391,7 +4448,7 @@ pub fn lower_module_with_promise(
 ) -> ModuleLowering {
     let mut out = Vec::new();
     let mut unsupported = Vec::new();
-    let enums = collect_enums(module, items);
+    let mut enums = collect_enums(module, items);
     let (mut structs, struct_unsupported) = collect_structs(module, items, monomorphs, &enums);
     augment_std_structs(module, items, &mut structs);
     unsupported.extend(struct_unsupported);
@@ -4403,6 +4460,19 @@ pub fn lower_module_with_promise(
     let needed_std = referenced_std_opaques(items);
     for info in std_opaques(module).into_iter().filter(|info| needed_std.contains(&info.rnx_name)) {
         opaques.entry(info.rnx_name.clone()).or_insert(info);
+    }
+    let enums_snapshot = enums.clone();
+    for info in enums.values_mut() {
+        if !partial_enum(&info.rust_path) {
+            continue;
+        }
+        let before = info.variants.len();
+        info.variants.retain(|(_, fields)| {
+            fields.iter().all(|ty| payload_layout(ty, &enums_snapshot, &structs, &opaques, &trait_impls, 0).is_some())
+        });
+        if info.variants.len() < before {
+            info.partial = true;
+        }
     }
     let mut trait_impl_names: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut trait_reasons: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -4556,14 +4626,20 @@ pub fn lower_module_with_promise(
             continue;
         }
         let all_type_params: Vec<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
+        let data_params: Vec<String> = all_type_params
+            .iter()
+            .filter(|param| !item.callback_params.contains_key(*param))
+            .cloned()
+            .collect();
         if !item.callback_params.is_empty()
-            && all_type_params.iter().any(|param| !item.callback_params.contains_key(param))
+            && !data_params.is_empty()
+            && !monomorphs.iter().any(|types| types.len() == data_params.len())
         {
             unsupported.push(UnsupportedItem {
                 module_path: module_segments(module, item),
                 name: item.name.clone(),
                 reason: format!(
-                    "callback type parameter {} is mixed with non-callback type parameters",
+                    "callback type parameter {} is mixed with non-callback type parameters without a monomorph binding",
                     item.callback_params.keys().cloned().collect::<Vec<_>>().join(", ")
                 ),
             });
@@ -6227,6 +6303,39 @@ mod tests {
     }
 
     #[test]
+    fn partial_enum_keeps_lowerable_variants() {
+        let mut shape = item("OsError", Vec::new(), None);
+        shape.kind = RustItemKind::Enum;
+        shape.path = vec!["OsError".to_string()];
+        shape.shape = Some(TypeShape::Enum {
+            type_params: Vec::new(),
+            variants: vec![
+                ("NoBackend".to_string(), Vec::new()),
+                ("Misc".to_string(), vec![RnxTy::Str]),
+                ("Opaque".to_string(), vec![RnxTy::Unsupported("io::Error".to_string())]),
+            ],
+            field_names: BTreeMap::new(),
+        });
+        let use_it = item("describe", vec![("err".into(), named("OsError"))], Some(RnxTy::I64));
+        let items = vec![shape, use_it];
+        let lowered = lower_module("winit::error", &items, &[], &[]);
+        assert!(
+            lowered.fns.iter().any(|f| f.rnx_name == "describe"),
+            "allowlisted enum must not block its callers: {:?}", lowered.unsupported
+        );
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let bodies = lowered
+            .fns
+            .iter()
+            .map(|f| f.wrapper_body.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(bodies.contains("case .Misc"), "{bodies}");
+        assert!(bodies.contains("default:"), "{bodies}");
+        assert!(!bodies.contains("case .Opaque"), "{bodies}");
+    }
+
+    #[test]
     fn strings_cross_as_utf8_bytes_and_a_buffer_roundtrip() {
         let items = vec![item(
             "greet",
@@ -6609,6 +6718,31 @@ mod tests {
         let f = fns.iter().find(|entry| entry.rnx_name == "generic").unwrap();
         assert!(f.wrapper_body.contains("cb: fn(Int): Int"), "{}", f.wrapper_body);
         assert!(f.bridge_code.contains("__a0: i32"), "{}", f.bridge_code);
+    }
+
+    #[test]
+    fn mixed_callback_and_data_params_use_monomorph() {
+        let mut generic = item(
+            "run",
+            vec![("value".into(), named("T")), ("cb".into(), named("F"))],
+            Some(RnxTy::I32),
+        );
+        generic.is_generic = true;
+        generic.type_params = vec!["T".to_string()];
+        generic.fn_type_params = vec!["F".to_string()];
+        generic.callback_params.insert(
+            "F".to_string(),
+            callback(CallbackKind::FnMut, Some(RnxTy::I32)),
+        );
+        let (fns, unsupported) = lower_items(
+            "probe",
+            &[generic],
+            &[vec!["i32".to_string()]],
+        );
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let f = fns.iter().find(|entry| entry.rnx_name == "run").unwrap();
+        assert!(f.wrapper_body.contains("value: Int"), "{}", f.wrapper_body);
+        assert!(f.bridge_code.contains("i32"), "{}", f.bridge_code);
     }
 
     #[test]

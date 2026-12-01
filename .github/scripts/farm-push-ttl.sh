@@ -18,7 +18,7 @@ push_blob() {
     local digest="sha256:$hex"
     local headers code location resume
     headers="$(mktemp)"
-    code="$(curl -sS -D "$headers" -o /dev/null -w '%{http_code}' -X POST --data-binary "@$file" -H 'Content-Type: application/octet-stream' "$base/v2/$repo/blobs/uploads/?digest=$digest")"
+    code="$(curl -sS --retry 3 --retry-delay 2 --retry-all-errors -D "$headers" -o /dev/null -w '%{http_code}' -X POST --data-binary "@$file" -H 'Content-Type: application/octet-stream' "$base/v2/$repo/blobs/uploads/?digest=$digest")"
     case "$code" in
         201)
             rm -f "$headers"
@@ -42,7 +42,7 @@ push_blob() {
         http*) ;;
         *) resume="$base$resume" ;;
     esac
-    code="$(curl -sS -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$file" -H 'Content-Type: application/octet-stream' "$resume")"
+    code="$(curl -sS --retry 3 --retry-delay 2 --retry-all-errors -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$file" -H 'Content-Type: application/octet-stream' "$resume")"
     case "$code" in
         2*) return 0 ;;
         *) fail "blob $digest resume answered HTTP $code" ;;
@@ -54,7 +54,7 @@ put_manifest() {
     local reference="$2"
     local media="$3"
     local code
-    code="$(curl -sS -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$file" -H "Content-Type: $media" "$base/v2/$repo/manifests/$reference")"
+    code="$(curl -sS --retry 3 --retry-delay 2 --retry-all-errors -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$file" -H "Content-Type: $media" "$base/v2/$repo/manifests/$reference")"
     case "$code" in
         2*) return 0 ;;
         *) fail "manifest $reference push answered HTTP $code" ;;
