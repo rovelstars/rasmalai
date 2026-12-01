@@ -59,7 +59,7 @@ fn windows_host_exports() {
         .expect("cannot write host export definition");
     let arg = def.to_string_lossy().replace('\\', "/");
     println!("cargo:rerun-if-changed=../runtime/src");
-    println!("cargo:rustc-link-arg=-Wl,{arg}");
+    println!("cargo:rustc-link-arg-bin=rnx=-Wl,{arg}");
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
