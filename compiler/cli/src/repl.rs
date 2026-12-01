@@ -42,6 +42,8 @@ pub struct ReplSession {
     session_id: u64,
     verbose: bool,
     stats: ReplStats,
+    cached_lir: Option<lir::instr::Module>,
+    base_module: Option<A::Module>,
 }
 
 fn zero_span() -> Span {
@@ -447,6 +449,8 @@ impl ReplSession {
             session_id: SESSION_CTR.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             verbose: false,
             stats: ReplStats::default(),
+            cached_lir: None,
+            base_module: None,
         }
     }
 
@@ -456,6 +460,8 @@ impl ReplSession {
         self.def_decls = 0;
         self.fns.clear();
         self.globals.clear();
+        self.cached_lir = None;
+        self.base_module = None;
     }
 
     fn parse_pre_desugar(&mut self, source: &str) -> Result<(A::Module, usize), Vec<String>> {
@@ -476,8 +482,7 @@ impl ReplSession {
         std::fs::write(&file, source)
             .map_err(|e| vec![err(format!("repl write: {e}"))])
             .map_err(|e| self.render_errors(&e))?;
-        let g = frontend::modules::ModuleGraph::build(&file)
-            .map_err(|e| vec![e])
+        let g = frontend::modules::ModuleGraph::build_collecting_reuse_deps(&file)
             .map_err(|e| self.render_errors(&e))?;
         let root_count = g.files.iter().find(|f| f.path == g.root).map(|f| f.module.decls.len()).unwrap_or(0);
         let mut m = g.resolve().map_err(|e| vec![e]).map_err(|e| self.render_errors(&e))?;
@@ -508,6 +513,14 @@ impl ReplSession {
     }
 
     pub fn eval(&mut self, block: &str) -> ReplOut {
+        let timing = std::env::var_os("RNX_REPL_TIMING").is_some();
+        let mut step = timing.then(std::time::Instant::now);
+        let tick = |step: &mut Option<std::time::Instant>, label: &str| {
+            if let Some(start) = *step {
+                eprintln!("[repl] {label}: {}ms", start.elapsed().as_millis());
+                *step = Some(std::time::Instant::now());
+            }
+        };
         let t = block.trim();
         if t.is_empty() {
             return ReplOut::Lines(Vec::new());
@@ -519,24 +532,51 @@ impl ReplSession {
             return ReplOut::Lines(self.type_of(rest.trim()));
         }
         self.stats.evals += 1;
-        let candidate = if self.defs.is_empty() {
-            t.to_string()
-        } else {
-            format!("{}\n{t}", self.defs)
-        };
-        let mut module = match self.parse_pre_desugar(&candidate) {
-            Ok((m, _)) => m,
-            Err(lines) => return ReplOut::Lines(lines),
-        };
-        if module.decls.len() < self.def_decls {
-            self.def_decls = 0;
+        if self.base_module.is_none() {
+            match self.parse_pre_desugar("") {
+                Ok((m, _)) => self.base_module = Some(m),
+                Err(lines) => return ReplOut::Lines(lines),
+            }
         }
-        let new_start = self.def_decls.min(module.decls.len());
-        let prepared = match self.prepare(&mut module, new_start, t.len(), candidate.len(), EVAL_FN) {
+        let block = match frontend::parser::Parser::parse_module_all(t) {
+            Ok(m) => m,
+            Err(es) => return ReplOut::Lines(self.render_errors(&es)),
+        };
+        let mut module;
+        let new_start;
+        if block.decls.iter().any(|d| matches!(d.node, A::Decl::Import(_))) {
+            let candidate = if self.defs.is_empty() {
+                t.to_string()
+            } else {
+                format!("{}\n{t}", self.defs)
+            };
+            match self.parse_pre_desugar(&candidate) {
+                Ok((m, count)) => {
+                    module = m;
+                    new_start = count;
+                }
+                Err(lines) => return ReplOut::Lines(lines),
+            }
+        } else {
+            module = self.base_module.clone().expect("base module initialized above");
+            new_start = module.decls.len();
+            module.decls.extend(block.decls);
+        }
+        tick(&mut step, "parse");
+        let mut macro_opts = frontend::macros::MacroOptions::new(
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        );
+        let macro_diags = frontend::macros::expand_syntax(&mut module, &mut macro_opts);
+        if let Some(e) = macro_diags.into_iter().find(|d| !d.code.is_warning()) {
+            return ReplOut::Lines(self.render_errors(&[e]));
+        }
+        let prepared = match self.prepare(&mut module, new_start, t.len(), t.len(), EVAL_FN) {
             Ok(p) => p,
             Err(e) => return ReplOut::Lines(self.render_errors(&[e])),
         };
+        tick(&mut step, "prepare");
         let desugar_errs = frontend::desugar::desugar(&mut module);
+        tick(&mut step, "desugar");
         if !desugar_errs.is_empty() {
             return ReplOut::Lines(self.render_errors(&desugar_errs));
         }
@@ -546,27 +586,41 @@ impl ReplSession {
                 sem_errs.push(d);
             }
         }
-        if let Ok(user) = frontend::parser::Parser::parse_module(&candidate) {
+        if let Ok(user) = frontend::parser::Parser::parse_module(t) {
             for r in frontend::security::collect_runtime_imports(&user) {
                 sem_errs.push(frontend::security::runtime_frame_rejection(
                     &r.module, &r.symbol, r.span,
                 ));
             }
         }
+        tick(&mut step, "semantic");
         if !sem_errs.is_empty() {
             return ReplOut::Lines(self.render_errors(&sem_errs));
         }
-        let lowered = match lir::lower::lower(&module) {
+        let changed: BTreeSet<String> = prepared
+            .ast_fns
+            .iter()
+            .cloned()
+            .chain(std::iter::once(EVAL_FN.to_string()))
+            .collect();
+        let lowered = match self.cached_lir.as_ref() {
+            Some(prev) => lir::lower::lower_incremental(&module, prev.clone(), &changed),
+            None => lir::lower::lower(&module),
+        };
+        let lowered = match lowered {
             Ok(l) => l,
             Err(e) => return ReplOut::Lines(self.render_errors(&[e])),
         };
+        tick(&mut step, "lower");
         if let Some(e) = lir::verify::verify(&lowered).into_iter().next() {
             return ReplOut::Lines(self.render_errors(&[e]));
         }
+        self.cached_lir = Some(lowered.clone());
         let mut out = match self.sync(&lowered, &prepared.ast_fns, &module) {
             Ok(v) => v,
             Err(e) => return ReplOut::Lines(self.render_errors(&[e])),
         };
+        tick(&mut step, "sync");
         self.commit_defs(t, &prepared);
         self.refresh_records(&module, &prepared.ast_fns);
         if prepared.has_eval {
@@ -580,6 +634,7 @@ impl ReplSession {
                 Err(e) => out.extend(self.render_errors(&[e])),
             }
         }
+        tick(&mut step, "run");
         ReplOut::Lines(out)
     }
 
@@ -588,24 +643,15 @@ impl ReplSession {
             Some(off) => block.get(..off).unwrap_or("").trim_end(),
             None => block.trim_end(),
         };
-        if part.is_empty() {
-            return;
-        }
-        if self.defs.is_empty() {
-            self.defs = part.to_string();
-        } else {
-            self.defs.push('\n');
-            self.defs.push_str(part);
-        }
-        let defs = std::mem::take(&mut self.defs);
-        match self.parse_pre_desugar(&defs) {
-            Ok((m, root_count)) => {
-                let _ = m;
-                self.def_decls = root_count;
-                self.defs = defs;
+        if !part.is_empty() {
+            if self.defs.is_empty() {
+                self.defs = part.to_string();
+            } else {
+                self.defs.push('\n');
+                self.defs.push_str(part);
             }
-            Err(_) => {
-                self.defs = defs;
+            if let (Ok(m), Some(base)) = (frontend::parser::Parser::parse_module(part), self.base_module.as_mut()) {
+                base.decls.extend(m.decls);
             }
         }
     }
