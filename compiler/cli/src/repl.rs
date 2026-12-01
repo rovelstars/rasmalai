@@ -23,6 +23,14 @@ struct GlobalInfo {
     init: Option<A::Expr>,
 }
 
+#[derive(Default)]
+struct ReplStats {
+    evals: usize,
+    defined: usize,
+    swapped: usize,
+    errors: usize,
+}
+
 pub struct ReplSession {
     jit: Option<Jit>,
     defs: String,
@@ -32,6 +40,8 @@ pub struct ReplSession {
     snap_idx: usize,
     file_idx: usize,
     session_id: u64,
+    verbose: bool,
+    stats: ReplStats,
 }
 
 fn zero_span() -> Span {
@@ -435,6 +445,8 @@ impl ReplSession {
             snap_idx: 0,
             file_idx: 0,
             session_id: SESSION_CTR.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            verbose: false,
+            stats: ReplStats::default(),
         }
     }
 
@@ -461,11 +473,14 @@ impl ReplSession {
         // `render_compile_errors` reads the source back off disk to point at
         // the offending line, so the diagnostics have to be rendered here,
         // while `dir` is still on disk. Callers get lines, not diagnostics.
-        let fail = |errs: Vec<diagnostics::Diagnostic>| self.render_errors(&errs);
-        std::fs::write(&file, source).map_err(|e| vec![err(format!("repl write: {e}"))]).map_err(fail)?;
-        let g = frontend::modules::ModuleGraph::build(&file).map_err(|e| vec![e]).map_err(fail)?;
+        std::fs::write(&file, source)
+            .map_err(|e| vec![err(format!("repl write: {e}"))])
+            .map_err(|e| self.render_errors(&e))?;
+        let g = frontend::modules::ModuleGraph::build(&file)
+            .map_err(|e| vec![e])
+            .map_err(|e| self.render_errors(&e))?;
         let root_count = g.files.iter().find(|f| f.path == g.root).map(|f| f.module.decls.len()).unwrap_or(0);
-        let mut m = g.resolve().map_err(|e| vec![e]).map_err(fail)?;
+        let mut m = g.resolve().map_err(|e| vec![e]).map_err(|e| self.render_errors(&e))?;
         frontend::harness::strip_tests(&mut m);
         frontend::harness::strip_benches(&mut m);
         Ok((m, root_count))
@@ -481,7 +496,8 @@ impl ReplSession {
         }
     }
 
-    fn render_errors(&self, errs: &[diagnostics::Diagnostic]) -> Vec<String> {
+    fn render_errors(&mut self, errs: &[diagnostics::Diagnostic]) -> Vec<String> {
+        self.stats.errors += 1;
         let theme = diagnostics::theme::AuraTheme::active();
         let path = std::path::Path::new("repl.rnx");
         crate::report::render_compile_errors(&theme, path, errs)
@@ -502,6 +518,7 @@ impl ReplSession {
         if let Some(rest) = t.strip_prefix(":type ") {
             return ReplOut::Lines(self.type_of(rest.trim()));
         }
+        self.stats.evals += 1;
         let candidate = if self.defs.is_empty() {
             t.to_string()
         } else {
@@ -554,7 +571,11 @@ impl ReplSession {
         self.refresh_records(&module, &prepared.ast_fns);
         if prepared.has_eval {
             match self.run_eval(&lowered) {
-                Ok(Some(line)) => out.push(line),
+                Ok(Some(line)) => {
+                    if self.verbose || !is_opaque_value(&line) {
+                        out.push(result_line(&line));
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => out.extend(self.render_errors(&[e])),
             }
@@ -600,12 +621,24 @@ impl ReplSession {
                 self.reset_state();
                 Some(ReplOut::Lines(vec!["\x1b[2J\x1b[HSession reset.".to_string()]))
             }
-            ":help" => Some(ReplOut::Lines(vec![
-                ":exit, :quit  Exit the REPL.".to_string(),
-                ":reset        Drop all definitions.".to_string(),
-                ":clear        Clear the screen and reset.".to_string(),
-                ":type <expr>  Print the static type (Any when unannotated).".to_string(),
-            ])),
+            ":verbose" => {
+                self.verbose = !self.verbose;
+                let state = if self.verbose { "on" } else { "off" };
+                Some(ReplOut::Lines(vec![format!("verbose {state}")]))
+            }
+            ":stats" => {
+                let theme = diagnostics::theme::AuraTheme::active();
+                use diagnostics::theme::AuraColor::{Cyan, Muted};
+                let num = |n: usize| theme.paint(Cyan, &n.to_string());
+                Some(ReplOut::Lines(vec![format!(
+                    "{} {} | {} {} | {} {} | {} {}",
+                    theme.paint(Muted, "evals"), num(self.stats.evals),
+                    theme.paint(Muted, "defined"), num(self.stats.defined),
+                    theme.paint(Muted, "swapped"), num(self.stats.swapped),
+                    theme.paint(Muted, "errors"), num(self.stats.errors),
+                )]))
+            }
+            ":help" => Some(ReplOut::Lines(help_lines())),
             _ => None,
         }
     }
@@ -921,7 +954,10 @@ impl ReplSession {
             match jit.slot_of(&lir) {
                 None => {
                     jit.define_new_function(&lir, lowered).map_err(|e| e)?;
-                    lines.push(describe_define(ast));
+                    self.stats.defined += 1;
+                    if self.verbose || !is_stdlib_fn(ast) {
+                        lines.push(describe_define(ast));
+                    }
                 }
                 Some(slot) => {
                     let changed = match self.fns.get(ast) {
@@ -930,7 +966,12 @@ impl ReplSession {
                     };
                     if changed {
                         match jit.hot_swap_function(slot, lowered) {
-                            Ok(()) => lines.push(describe_update(ast)),
+                            Ok(()) => {
+                                self.stats.swapped += 1;
+                                if self.verbose || !is_stdlib_fn(ast) {
+                                    lines.push(describe_update(ast));
+                                }
+                            }
                             Err(e) => {
                                 return Err(err(format!(
                                     "cannot redefine `{ast}` ({e:?}); :reset to change its signature"
@@ -1027,6 +1068,35 @@ fn fn_keys(module: &A::Module, ast: &str) -> (String, String) {
         }
     }
     (String::new(), String::new())
+}
+
+fn is_stdlib_fn(ast: &str) -> bool {
+    ast.starts_with("std.")
+}
+
+fn is_opaque_value(text: &str) -> bool {
+    text.starts_with('<') && text.ends_with('>')
+}
+
+fn help_lines() -> Vec<String> {
+    let theme = diagnostics::theme::AuraTheme::active();
+    use diagnostics::theme::AuraColor::{Cyan, Muted, Purple};
+    let cmd = |text: &str| theme.paint(Cyan, text);
+    let desc = |text: &str| theme.paint(Muted, text);
+    vec![
+        theme.paint(Purple, "commands"),
+        format!("  {}   {}", cmd(":exit, :quit"), desc("leave the session")),
+        format!("  {}         {}", cmd(":reset"), desc("drop all definitions")),
+        format!("  {}         {}", cmd(":clear"), desc("clear screen and reset")),
+        format!("  {}   {}", cmd(":type <expr>"), desc("show the static type")),
+        format!("  {}         {}", cmd(":stats"), desc("show session counters")),
+        format!("  {}       {}", cmd(":verbose"), desc("toggle internal swap messages")),
+    ]
+}
+
+fn result_line(text: &str) -> String {
+    let theme = diagnostics::theme::AuraTheme::active();
+    format!("{} {}", theme.paint(diagnostics::theme::AuraColor::Green, "=>"), text)
 }
 
 fn format_bits(ret: &lir::instr::LirType, bits: u64) -> Option<String> {
@@ -1133,13 +1203,12 @@ impl Default for ReplSession {
 }
 
 pub fn run_interactive() {
+    frontend::fetch::suppress_local_override_warnings(true);
     let theme = diagnostics::theme::AuraTheme::active();
     println!(
-        "{} {}",
-        theme.paint(
-            diagnostics::theme::AuraColor::Purple,
-            &format!("Rasmalai v{}", env!("CARGO_PKG_VERSION"))
-        ),
+        "{} {}  {}",
+        theme.paint(diagnostics::theme::AuraColor::Purple, "rnx"),
+        env!("CARGO_PKG_VERSION"),
         theme.paint(
             diagnostics::theme::AuraColor::Muted,
             &format!("(JIT, {})", std::env::consts::ARCH)
@@ -1149,7 +1218,7 @@ pub fn run_interactive() {
         "{}",
         theme.paint(
             diagnostics::theme::AuraColor::Muted,
-            "Type :exit to quit, :help for directives."
+            ":help for commands, :exit to quit."
         )
     );
     println!();
@@ -1181,6 +1250,7 @@ pub fn run_interactive() {
                         for l in lines {
                             println!("{l}");
                         }
+                        println!();
                     }
                 }
             }
@@ -1237,13 +1307,22 @@ mod tests {
         let out = lines_of(&mut s, "import { missing } from \"./nope\";");
         assert!(!out.is_empty(), "diagnostic expected");
 
-        // A clean parse, then the :type path, which parses a second time.
+        // A clean parse confirms user definitions but hides stdlib swaps;
+        // :verbose restores the per-function messages for debugging.
         let out = lines_of(&mut s, "let a = 2;");
         assert!(out.iter().any(|l| l.contains("variable a")), "{out:?}");
+        assert!(out.iter().all(|l| !l.contains("std.")), "stdlib swaps must stay hidden: {out:?}");
+        s.verbose = true;
+        let out = lines_of(&mut s, "let b = 3;");
+        assert!(out.iter().any(|l| l.contains("variable b")), "{out:?}");
+        s.verbose = false;
+
         let out = lines_of(&mut s, "a + 4");
         assert!(out.iter().any(|l| l.contains("6")), "{out:?}");
         let out = lines_of(&mut s, ":type a");
         assert!(!out.is_empty(), "type line expected");
+        let out = lines_of(&mut s, ":stats");
+        assert!(out.iter().any(|l| l.contains("evals")), "{out:?}");
 
         assert!(scratch_dirs().is_empty(), "stray after: {:?}", scratch_dirs());
     }

@@ -47,6 +47,16 @@ fn warned_roots() -> &'static std::sync::Mutex<BTreeSet<PathBuf>> {
     WARNED.get_or_init(|| std::sync::Mutex::new(BTreeSet::new()))
 }
 
+fn warnings_suppressed() -> &'static std::sync::atomic::AtomicBool {
+    static SUPPRESSED: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
+        std::sync::OnceLock::new();
+    SUPPRESSED.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
+}
+
+pub fn suppress_local_override_warnings(suppress: bool) {
+    warnings_suppressed().store(suppress, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn override_root(dir: &Path) -> PathBuf {
     for ancestor in dir.ancestors() {
         if ancestor.file_name().and_then(|name| name.to_str()) == Some("@std") {
@@ -90,6 +100,9 @@ pub fn used_local_override_dirs() -> Vec<(String, PathBuf)> {
 }
 
 pub fn warn_local_overrides() {
+    if warnings_suppressed().load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let pending = {
         let mut pending = pending_overrides().lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *pending)
