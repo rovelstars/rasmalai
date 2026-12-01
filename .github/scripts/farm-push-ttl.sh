@@ -12,13 +12,20 @@ fail() {
     exit 1
 }
 
+# ttl.sh occasionally accepts a connection and then stalls mid-transfer. Without
+# a per-request ceiling the retries wait forever and the job hangs until its
+# 120-minute timeout. Bound each attempt so a stall becomes a retryable error.
+curl_push() {
+    curl -sS --connect-timeout 10 --max-time 120 --retry 3 --retry-delay 2 --retry-all-errors "$@"
+}
+
 push_blob() {
     local file="$1"
     local hex="$2"
     local digest="sha256:$hex"
     local headers code location resume
     headers="$(mktemp)"
-    code="$(curl -sS --retry 3 --retry-delay 2 --retry-all-errors -D "$headers" -o /dev/null -w '%{http_code}' -X POST --data-binary "@$file" -H 'Content-Type: application/octet-stream' "$base/v2/$repo/blobs/uploads/?digest=$digest")"
+    code="$(curl_push -D "$headers" -o /dev/null -w '%{http_code}' -X POST --data-binary "@$file" -H 'Content-Type: application/octet-stream' "$base/v2/$repo/blobs/uploads/?digest=$digest")"
     case "$code" in
         201)
             rm -f "$headers"
@@ -42,7 +49,7 @@ push_blob() {
         http*) ;;
         *) resume="$base$resume" ;;
     esac
-    code="$(curl -sS --retry 3 --retry-delay 2 --retry-all-errors -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$file" -H 'Content-Type: application/octet-stream' "$resume")"
+    code="$(curl_push -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$file" -H 'Content-Type: application/octet-stream' "$resume")"
     case "$code" in
         2*) return 0 ;;
         *) fail "blob $digest resume answered HTTP $code" ;;
@@ -54,7 +61,7 @@ put_manifest() {
     local reference="$2"
     local media="$3"
     local code
-    code="$(curl -sS --retry 3 --retry-delay 2 --retry-all-errors -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$file" -H "Content-Type: $media" "$base/v2/$repo/manifests/$reference")"
+    code="$(curl_push -o /dev/null -w '%{http_code}' -X PUT --data-binary "@$file" -H "Content-Type: $media" "$base/v2/$repo/manifests/$reference")"
     case "$code" in
         2*) return 0 ;;
         *) fail "manifest $reference push answered HTTP $code" ;;
@@ -87,7 +94,7 @@ put_manifest "$index_dir/index.json" "$tag" "application/vnd.oci.image.index.v1+
 
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
-curl -sS -H 'Accept: application/vnd.oci.image.index.v1+json' "$base/v2/$repo/manifests/$digest" -o "$tmp"
+curl -sS --connect-timeout 10 --max-time 120 -H 'Accept: application/vnd.oci.image.index.v1+json' "$base/v2/$repo/manifests/$digest" -o "$tmp"
 [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "${digest#sha256:}" ] || fail "anonymous read-back digest mismatch"
 echo "farm-push-ttl: pushed $repo:$tag index $digest, anonymous read-back matches"
 echo "farm-push-ttl: note: ttl.sh tags expire $tag after push (canary-grade origin; the uploaded farm-index artifact remains the evidence)"
