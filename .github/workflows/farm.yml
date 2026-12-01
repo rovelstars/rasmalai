@@ -388,7 +388,10 @@ jobs:
         # ttl.sh is canary-grade and ephemeral: tags rot after the named
         # TTL. The uploaded farm-index artifact remains the evidence; a
         # durable origin is a follow-up.
-        run: bash .github/scripts/farm-push-ttl.sh farm-stage farm-index "rnx-farm-${GITHUB_RUN_ID}" "24h"
+        run: |
+          if ! bash .github/scripts/farm-push-ttl.sh farm-stage farm-index "rnx-farm-${GITHUB_RUN_ID}" "24h"; then
+            echo "::warning ::ttl.sh canary push failed; the farm-index artifact remains the evidence"
+          fi
 
       - name: Upload farm index
         uses: actions/upload-artifact@v6

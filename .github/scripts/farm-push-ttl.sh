@@ -16,7 +16,7 @@ fail() {
 # a per-request ceiling the retries wait forever and the job hangs until its
 # 120-minute timeout. Bound each attempt so a stall becomes a retryable error.
 curl_push() {
-    curl -sS --connect-timeout 10 --max-time 120 --retry 3 --retry-delay 2 --retry-all-errors "$@"
+    curl -sS --connect-timeout 8 --max-time 45 --retry 2 --retry-delay 2 --retry-all-errors "$@"
 }
 
 push_blob() {
@@ -94,7 +94,7 @@ put_manifest "$index_dir/index.json" "$tag" "application/vnd.oci.image.index.v1+
 
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
-curl -sS --connect-timeout 10 --max-time 120 -H 'Accept: application/vnd.oci.image.index.v1+json' "$base/v2/$repo/manifests/$digest" -o "$tmp"
+curl -sS --connect-timeout 8 --max-time 45 -H 'Accept: application/vnd.oci.image.index.v1+json' "$base/v2/$repo/manifests/$digest" -o "$tmp"
 [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "${digest#sha256:}" ] || fail "anonymous read-back digest mismatch"
 echo "farm-push-ttl: pushed $repo:$tag index $digest, anonymous read-back matches"
 echo "farm-push-ttl: note: ttl.sh tags expire $tag after push (canary-grade origin; the uploaded farm-index artifact remains the evidence)"
