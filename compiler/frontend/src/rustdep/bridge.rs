@@ -1,6 +1,6 @@
 use crate::checksum::Sha256;
 use crate::rustdep::graph::{BRIDGE_ABI_VERSION, RustGraphRequest};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -288,6 +288,205 @@ fn toml_string(value: &str) -> String {
         }
     }
     out.push('"');
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LockPackage {
+    pub name: String,
+    pub version: String,
+    pub dependencies: Vec<String>,
+}
+
+fn quoted_value(line: &str) -> Option<&str> {
+    line.trim().strip_prefix('"')?.rsplit_once('"').map(|(value, _)| value)
+}
+
+pub(crate) fn parse_cargo_lock(text: &str) -> Vec<LockPackage> {
+    let mut packages = Vec::new();
+    let mut current: Option<LockPackage> = None;
+    let mut in_dependencies = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line == "[[package]]" {
+            if let Some(package) = current.take()
+                && !package.name.is_empty()
+                && !package.version.is_empty()
+            {
+                packages.push(package);
+            }
+            current = Some(LockPackage { name: String::new(), version: String::new(), dependencies: Vec::new() });
+            in_dependencies = false;
+            continue;
+        }
+        let Some(package) = current.as_mut() else { continue };
+        if in_dependencies {
+            if line.starts_with(']') {
+                in_dependencies = false;
+            } else if let Some(entry) = quoted_value(line)
+                && !entry.is_empty()
+            {
+                package.dependencies.push(entry.to_string());
+            }
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("name = ") {
+            if let Some(name) = quoted_value(value) {
+                package.name = name.to_string();
+            }
+        } else if let Some(value) = line.strip_prefix("version = ") {
+            if let Some(version) = quoted_value(value) {
+                package.version = version.to_string();
+            }
+        } else if line.starts_with("dependencies = [") {
+            in_dependencies = !line.contains(']');
+        }
+    }
+    if let Some(package) = current.take()
+        && !package.name.is_empty()
+        && !package.version.is_empty()
+    {
+        packages.push(package);
+    }
+    packages
+}
+
+fn normalized_name(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+pub(crate) fn resolve_lock_version(
+    packages: &[LockPackage],
+    root: &str,
+    declared: &BTreeSet<String>,
+    target_versions: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<(String, String), String> {
+    let wanted = normalized_name(root);
+    let candidates: Vec<&LockPackage> = packages
+        .iter()
+        .filter(|package| normalized_name(&package.name) == wanted)
+        .collect();
+    if candidates.is_empty() {
+        return Err(format!("Cargo.lock has no version for crate `{root}` referenced by the generated bridge"));
+    }
+    let names: BTreeSet<&str> = candidates.iter().map(|package| package.name.as_str()).collect();
+    if names.len() != 1 {
+        let listed: Vec<&str> = names.iter().copied().collect();
+        return Err(format!("Cargo.lock has ambiguous package names for crate `{root}`: {}", listed.join(", ")));
+    }
+    let lock_name = names.iter().next().copied().unwrap_or(root).to_string();
+    let versions: BTreeSet<&str> = candidates.iter().map(|package| package.version.as_str()).collect();
+    let mut from_declared: BTreeSet<&str> = BTreeSet::new();
+    for package in packages {
+        let package_name = normalized_name(&package.name);
+        if !declared.iter().any(|name| normalized_name(name) == package_name) {
+            continue;
+        }
+        for entry in &package.dependencies {
+            let mut fields = entry.split_whitespace();
+            let Some(name) = fields.next() else { continue };
+            if normalized_name(name) != wanted {
+                continue;
+            }
+            match fields.next() {
+                Some(version) if version.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+                    from_declared.insert(version);
+                }
+                _ => {
+                    if versions.len() == 1 {
+                        if let Some(version) = versions.iter().next() {
+                            from_declared.insert(version);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let chosen = if versions.len() == 1 {
+        versions.iter().next().copied()
+    } else {
+        let active: BTreeSet<&str> = target_versions
+            .get(&wanted)
+            .map(|set| {
+                set.iter()
+                    .map(String::as_str)
+                    .filter(|version| versions.contains(version))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if active.len() == 1 {
+            active.iter().next().copied()
+        } else if from_declared.len() == 1 {
+            from_declared.iter().next().copied()
+        } else {
+            let listed: Vec<&str> = versions.iter().copied().collect();
+            return Err(format!(
+                "Cargo.lock lists multiple versions of `{root}` ({}) and the target dependency graph does not select one",
+                listed.join(", ")
+            ));
+        }
+    };
+    let Some(chosen) = chosen else {
+        return Err(format!("Cargo.lock has no usable version for crate `{root}`"));
+    };
+    Ok((lock_name, chosen.to_string()))
+}
+
+fn dependency_pin(name: &str, version: &str) -> String {
+    format!("{} = {{ version = {} }}", toml_key(name), toml_string(version))
+}
+
+pub(crate) fn merge_dependencies(manifest: &str, extra: &BTreeMap<String, String>) -> String {
+    if extra.is_empty() {
+        return manifest.to_string();
+    }
+    let mut out = String::new();
+    let mut entries: Vec<String> = Vec::new();
+    let mut in_dependencies = false;
+    let mut flushed = false;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[dependencies]" {
+            in_dependencies = true;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_dependencies {
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                for (name, version) in extra {
+                    entries.push(dependency_pin(name, version));
+                }
+                entries.sort();
+                for entry in &entries {
+                    out.push_str(entry);
+                    out.push('\n');
+                }
+                out.push('\n');
+                in_dependencies = false;
+                flushed = true;
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                entries.push(trimmed.to_string());
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if in_dependencies && !flushed {
+        for (name, version) in extra {
+            entries.push(dependency_pin(name, version));
+        }
+        entries.sort();
+        for entry in &entries {
+            out.push_str(entry);
+            out.push('\n');
+        }
+    }
     out
 }
 
@@ -633,6 +832,127 @@ pub fn bridge_source(inputs: &BridgeInputs) -> String {
     out
 }
 
+pub(crate) fn is_builtin_crate_root(name: &str) -> bool {
+    // Prelude types and primitive method paths are not crate roots. Generated
+    // source uses `Box::new` and `str::trim` without a leading `std::`, and a
+    // lexical scan would otherwise try to add a `Box` dependency.
+    matches!(
+        name,
+        "std" | "core" | "alloc" | "crate" | "self" | "super"
+            | "Box" | "String" | "Vec" | "Option" | "Result" | "Iterator"
+            | "Clone" | "Copy" | "Default" | "Send" | "Sync" | "Sized"
+            | "Fn" | "FnMut" | "FnOnce" | "Some" | "None" | "Ok" | "Err"
+            | "str" | "bool" | "char" | "usize" | "isize"
+            | "u8" | "u16" | "u32" | "u64" | "u128"
+            | "i8" | "i16" | "i32" | "i64" | "i128"
+            | "f32" | "f64"
+    )
+}
+
+fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_ident_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn follows_path_segment(bytes: &[u8], start: usize) -> bool {
+    if start < 3 || &bytes[start - 2..start] != b"::" {
+        return false;
+    }
+    let previous = bytes[start - 3];
+    is_ident_continue(previous) || matches!(previous, b'>' | b')' | b']')
+}
+
+pub(crate) fn scan_path_roots(source: &str) -> BTreeSet<String> {
+    let bytes = source.as_bytes();
+    let mut roots = BTreeSet::new();
+    let mut index = 0;
+    let mut in_line_comment = false;
+    let mut block_depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_line_comment {
+            if byte == b'\n' {
+                in_line_comment = false;
+            }
+            index += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+                block_depth += 1;
+                index += 2;
+                continue;
+            }
+            if byte == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                block_depth -= 1;
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            in_line_comment = true;
+            index += 2;
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            block_depth = 1;
+            index += 2;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if is_ident_start(byte) {
+            let start = index;
+            index += 1;
+            while index < bytes.len() && is_ident_continue(bytes[index]) {
+                index += 1;
+            }
+            if !follows_path_segment(bytes, start)
+                && bytes.get(index) == Some(&b':')
+                && bytes.get(index + 1) == Some(&b':')
+            {
+                roots.insert(source[start..index].to_string());
+            }
+            continue;
+        }
+        index += 1;
+    }
+    roots
+}
+
+pub(crate) fn with_alloc_extern(source: &str) -> String {
+    if source.contains("extern crate alloc;") {
+        return source.to_string();
+    }
+    const MARKER: &str = "//! Generated by rnx. Do not edit.\n";
+    if let Some(rest) = source.strip_prefix(MARKER) {
+        format!("{MARKER}extern crate alloc;\n{rest}")
+    } else {
+        format!("extern crate alloc;\n{source}")
+    }
+}
+
 pub fn generate_bridge(root: &Path, key: &str, inputs: &BridgeInputs) -> Result<BridgeFiles, String> {
     let dir = bridge_dir(root, key);
     std::fs::create_dir_all(dir.join("src"))
@@ -901,5 +1221,158 @@ mod tests {
         let text = bridge_manifest(&inputs, "testkey");
         assert!(text.contains("git = \"https://example.invalid/gfx\""));
         assert!(text.contains("rev = \"abc123\""));
+    }
+
+    const SAMPLE_LOCK: &str = r#"# This file is automatically @generated by Cargo.
+version = 4
+
+[[package]]
+name = "winit"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "bitflags 2.13.2",
+ "dpi",
+ "raw-window-handle 0.6.2",
+]
+
+[[package]]
+name = "bitflags"
+version = "1.3.2"
+
+[[package]]
+name = "bitflags"
+version = "2.13.2"
+
+[[package]]
+name = "dpi"
+version = "0.1.2"
+
+[[package]]
+name = "raw-window-handle"
+version = "0.6.2"
+
+[[package]]
+name = "ambiguous"
+version = "1.0.0"
+
+[[package]]
+name = "ambiguous"
+version = "2.0.0"
+
+[[package]]
+name = "dup"
+version = "1.0.0"
+
+[[package]]
+name = "dup"
+version = "2.0.0"
+"#;
+
+    fn declared() -> BTreeSet<String> {
+        ["winit", "accesskit"].into_iter().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn lock_parser_reads_packages_versions_and_dependency_edges() {
+        let packages = parse_cargo_lock(SAMPLE_LOCK);
+        assert_eq!(packages.len(), 9);
+        assert_eq!(packages[0].name, "winit");
+        assert_eq!(packages[0].version, "0.30.0");
+        assert_eq!(packages[0].dependencies, vec!["bitflags 2.13.2", "dpi", "raw-window-handle 0.6.2"]);
+        assert_eq!(packages[1].version, "1.3.2");
+        assert_eq!(packages[2].version, "2.13.2");
+        assert!(parse_cargo_lock("version = 4\n").is_empty());
+    }
+
+    #[test]
+    fn lock_versions_are_selected_from_declared_dependency_edges() {
+        let packages = parse_cargo_lock(SAMPLE_LOCK);
+        let declared = declared();
+        let no_targets = BTreeMap::new();
+        assert_eq!(resolve_lock_version(&packages, "bitflags", &declared, &no_targets), Ok(("bitflags".to_string(), "2.13.2".to_string())));
+        assert_eq!(resolve_lock_version(&packages, "dpi", &declared, &no_targets), Ok(("dpi".to_string(), "0.1.2".to_string())));
+        assert_eq!(
+            resolve_lock_version(&packages, "raw_window_handle", &declared, &no_targets),
+            Ok(("raw-window-handle".to_string(), "0.6.2".to_string()))
+        );
+    }
+
+    #[test]
+    fn lock_versions_reject_missing_and_ambiguous_crates() {
+        let packages = parse_cargo_lock(SAMPLE_LOCK);
+        let declared = declared();
+        let no_targets = BTreeMap::new();
+        assert!(resolve_lock_version(&packages, "missing", &declared, &no_targets).is_err_and(|e| e.contains("no version")));
+        let ambiguous = resolve_lock_version(&packages, "ambiguous", &declared, &no_targets).unwrap_err();
+        assert!(ambiguous.contains("multiple versions"), "{ambiguous}");
+        assert!(ambiguous.contains("1.0.0") && ambiguous.contains("2.0.0"), "{ambiguous}");
+    }
+
+    #[test]
+    fn target_filtered_versions_select_a_transitive_crate() {
+        let packages = parse_cargo_lock(SAMPLE_LOCK);
+        let declared = declared();
+        let no_targets = BTreeMap::new();
+        assert!(resolve_lock_version(&packages, "dup", &declared, &no_targets).is_err_and(|e| e.contains("multiple versions")));
+        let targets: BTreeMap<String, BTreeSet<String>> =
+            [("dup".to_string(), BTreeSet::from(["2.0.0".to_string()]))].into_iter().collect();
+        assert_eq!(
+            resolve_lock_version(&packages, "dup", &declared, &targets),
+            Ok(("dup".to_string(), "2.0.0".to_string()))
+        );
+        let multiple: BTreeMap<String, BTreeSet<String>> =
+            [("dup".to_string(), BTreeSet::from(["1.0.0".to_string(), "2.0.0".to_string()]))]
+                .into_iter()
+                .collect();
+        assert!(resolve_lock_version(&packages, "dup", &declared, &multiple).is_err_and(|e| e.contains("multiple versions")));
+    }
+
+    #[test]
+    fn dependency_merge_sorts_all_entries_and_preserves_sections() {
+        let manifest = "[package]\nname = \"x\"\n\n[dependencies]\nwinit = \"0.30\"\n\n[profile.dev]\npanic = \"abort\"\n";
+        let extra: BTreeMap<String, String> = [
+            ("dpi".to_string(), "0.1.2".to_string()),
+            ("bitflags".to_string(), "2.13.2".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let merged = merge_dependencies(manifest, &extra);
+        assert_eq!(merged.matches("[dependencies]").count(), 1);
+        assert!(merged.contains("bitflags = { version = \"2.13.2\" }\ndpi = { version = \"0.1.2\" }\nwinit = \"0.30\"\n"), "{merged}");
+        assert!(merged.contains("[profile.dev]\npanic = \"abort\"\n"), "{merged}");
+        assert_eq!(merge_dependencies(manifest, &BTreeMap::new()), manifest);
+    }
+
+    #[test]
+    fn source_scan_finds_only_path_roots_outside_comments_and_strings() {
+        let source = r#"
+// dpi::Ignored::from_line_comment()
+/* cursor_icon::Ignored::from_block_comment() */
+let text = "smol_str::Ignored::from_string";
+pub mod winit { pub use ::winit::*; }
+let a = std::ops::Range::default();
+let b = dpi::PhysicalSize::new(1, 2);
+let c = bitflags::bitflags! {};
+let d = crate::winit::dpi::PhysicalPos;
+let e = alloc::vec::Vec::<u8>::new();
+"#;
+        let roots = scan_path_roots(source);
+        for expected in ["winit", "std", "dpi", "bitflags", "alloc", "crate"] {
+            assert!(roots.contains(expected), "missing {expected}: {roots:?}");
+        }
+        for absent in ["ops", "Ignored", "smol_str", "cursor_icon", "vec"] {
+            assert!(!roots.contains(absent), "unexpected {absent}: {roots:?}");
+        }
+    }
+
+    #[test]
+    fn alloc_extern_is_added_once_after_the_generated_header() {
+        let source = "//! Generated by rnx. Do not edit.\nfn main() {}\n";
+        assert_eq!(
+            with_alloc_extern(source),
+            "//! Generated by rnx. Do not edit.\nextern crate alloc;\nfn main() {}\n"
+        );
+        assert_eq!(with_alloc_extern("extern crate alloc;\nfn main() {}\n"), "extern crate alloc;\nfn main() {}\n");
     }
 }

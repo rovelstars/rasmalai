@@ -268,6 +268,60 @@ fn parse_callable_bound(bound: &Value) -> Option<RnxTy> {
     Some(RnxTy::Callback { kind, inputs, output })
 }
 
+fn dyn_callable_ty(value: &Value) -> Option<RnxTy> {
+    let bounds = value.get("dyn_trait")?.as_array()?;
+    let mut callback = None;
+    for bound in bounds {
+        if is_auto_trait_bound(bound) {
+            continue;
+        }
+        let Some(parsed) = parse_callable_bound(bound) else { return None; };
+        if callback.is_some() {
+            return None;
+        }
+        callback = Some(parsed);
+    }
+    callback
+}
+
+fn dyn_unsupported_ty(value: &Value) -> RnxTy {
+    let names = dyn_trait_names(value);
+    let description = if names.is_empty() {
+        "trait object".to_string()
+    } else {
+        format!("trait object dyn {}", names.join(" + "))
+    };
+    RnxTy::Unsupported(format!("{description} has no concrete callable signature"))
+}
+
+fn boxed_callable_ty(path: &Value) -> Option<RnxTy> {
+    let name = path.get("path").and_then(Value::as_str)?;
+    if name.rsplit("::").next() != Some("Box") {
+        return None;
+    }
+    let args = path.get("args")?.get("angle_bracketed")?.get("args")?.as_array()?;
+    let [arg] = args.as_slice() else { return None; };
+    let inner = arg.get("type")?;
+    if inner.get("dyn_trait").is_none() {
+        return None;
+    }
+    Some(dyn_callable_ty(inner).unwrap_or_else(|| dyn_unsupported_ty(inner)))
+}
+
+fn dyn_trait_names(value: &Value) -> Vec<String> {
+    value
+        .get("dyn_trait")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|bound| !is_auto_trait_bound(bound))
+        .filter_map(|bound| {
+            bound.get("trait_bound")?.get("trait")?.get("path")?.as_str()
+                .map(|path| path.rsplit("::").next().unwrap_or(path).to_string())
+        })
+        .collect()
+}
+
 fn parse_function_pointer(value: &Value) -> Option<RnxTy> {
     let pointer = value.get("function_pointer")?;
     let sig = pointer.get("sig")?;
@@ -361,6 +415,9 @@ fn parse_ty(value: &Value) -> RnxTy {
         let name = path.get("path").and_then(Value::as_str).unwrap_or("_");
         let args = path_args(path);
         let last = name.rsplit("::").next().unwrap_or(name);
+        if let Some(callback) = boxed_callable_ty(path) {
+            return callback;
+        }
         if let Some(well_known) = well_known_std_ty(name, &args) {
             return well_known;
         }
@@ -483,7 +540,7 @@ fn parse_ty(value: &Value) -> RnxTy {
         return RnxTy::Unsupported(format!("impl trait bounds {} have no concrete type binding", names.join(" + ")));
     }
     if value.get("dyn_trait").is_some() {
-        return RnxTy::Unsupported("trait object".to_string());
+        return dyn_unsupported_ty(value);
     }
     RnxTy::Unsupported("unknown type".to_string())
 }
@@ -946,7 +1003,8 @@ pub struct TraitDef {
 }
 
 pub fn parse_trait_defs(text: &str) -> Result<Vec<TraitDef>, String> {
-    let root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
+    let mut root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
+    resolve_external_type_paths(&mut root);
     let Some(index) = root.get("index").and_then(Value::as_object) else {
         return Err("rustdoc JSON has no `index` object".to_string());
     };
@@ -1638,11 +1696,7 @@ fn resolve_external_type_paths(root: &mut Value) {
         }
         qualified.insert(id, segments.join("::"));
     }
-    if let Some(index) = root.get_mut("index").and_then(Value::as_object_mut) {
-        for value in index.values_mut() {
-            rewrite_resolved_paths(value, &qualified);
-        }
-    }
+    rewrite_resolved_paths(root, &qualified);
 }
 
 pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
@@ -1772,10 +1826,11 @@ fn default_type_text(ty: &RnxTy) -> Option<String> {
 /// defaults let the bridge instantiate generic Rust APIs without the project
 /// declaring monomorphs by hand.
 pub fn parse_type_param_defaults(text: &str) -> BTreeMap<String, Vec<String>> {
-    let root: Value = match serde_json::from_str(text) {
+    let mut root: Value = match serde_json::from_str(text) {
         Ok(value) => value,
         Err(_) => return BTreeMap::new(),
     };
+    resolve_external_type_paths(&mut root);
     let Some(index) = root.get("index").and_then(Value::as_object) else {
         return BTreeMap::new();
     };
@@ -2315,6 +2370,77 @@ mod tests {
             ]
         }));
         assert!(matches!(mixed, RnxTy::Callback { kind: CallbackKind::Fn, .. }), "{mixed:?}");
+    }
+
+    fn boxed_dyn(path: &str, trait_name: &str, inputs: serde_json::Value, output: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+        let mut bounds = vec![parenthesized(trait_name, inputs, output)];
+        if !extra.is_null() {
+            bounds.push(extra);
+        }
+        serde_json::json!({
+            "resolved_path": {
+                "path": path,
+                "args": { "angle_bracketed": { "args": [
+                    { "type": { "dyn_trait": bounds } }
+                ] } }
+            }
+        })
+    }
+
+    #[test]
+    fn boxed_callable_trait_objects_lower_to_callbacks() {
+        let value = boxed_dyn(
+            "alloc::boxed::Box", "Fn", serde_json::json!([{ "primitive": "i32" }]),
+            serde_json::json!({ "primitive": "i32" }), serde_json::Value::Null,
+        );
+        assert_eq!(parse_ty(&value), RnxTy::Callback {
+            kind: CallbackKind::Fn,
+            inputs: vec![RnxTy::I32],
+            output: Some(Box::new(RnxTy::I32)),
+        });
+
+        let value = boxed_dyn(
+            "std::boxed::Box", "FnMut", serde_json::json!([{ "primitive": "u32" }]),
+            serde_json::Value::Null,
+            serde_json::json!({ "trait_bound": { "trait": { "path": "Send" } } }),
+        );
+        assert_eq!(parse_ty(&value), RnxTy::Callback {
+            kind: CallbackKind::FnMut,
+            inputs: vec![RnxTy::U32],
+            output: None,
+        });
+
+        let value = boxed_dyn(
+            "Box", "FnOnce", serde_json::json!([]), serde_json::Value::Null, serde_json::Value::Null,
+        );
+        assert_eq!(parse_ty(&value), RnxTy::Callback {
+            kind: CallbackKind::FnOnce,
+            inputs: Vec::new(),
+            output: None,
+        });
+    }
+
+    #[test]
+    fn non_callable_trait_objects_stay_unsupported_with_a_reason() {
+        let value = serde_json::json!({
+            "dyn_trait": [{ "trait_bound": { "trait": { "path": "std::error::Error" } } }]
+        });
+        let ty = parse_ty(&value);
+        assert!(matches!(&ty, RnxTy::Unsupported(reason)
+            if reason.contains("trait object dyn Error") && reason.contains("no concrete callable signature")), "{ty:?}");
+
+        let value = boxed_dyn(
+            "alloc::boxed::Box", "Fn", serde_json::json!([{ "primitive": "i32" }]),
+            serde_json::Value::Null,
+            serde_json::json!({ "trait_bound": { "trait": { "path": "Clone" } } }),
+        );
+        let ty = parse_ty(&value);
+        assert!(matches!(&ty, RnxTy::Unsupported(reason) if reason.contains("trait object")), "{ty:?}");
+
+        let value = serde_json::json!({
+            "dyn_trait": [parenthesized("Fn", serde_json::json!([]), serde_json::Value::Null)]
+        });
+        assert!(matches!(parse_ty(&value), RnxTy::Unsupported(_)));
     }
 
     #[test]

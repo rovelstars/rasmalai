@@ -130,6 +130,78 @@ fn windows_host_import(source: &Path, target_dir: &Path) -> Result<PathBuf, Stri
     Err(format!("no usable dlltool: {last}"))
 }
 
+fn rustdoc_external_crates(target_dir: &Path, inputs: &BridgeInputs) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let doc_dir = target_dir.join(&inputs.host).join("doc");
+    for request in &inputs.requests {
+        let candidates = [
+            format!("{}.json", request.cargo_name),
+            format!("{}.json", request.cargo_name.replace('-', "_")),
+        ];
+        let Some(text) = candidates
+            .iter()
+            .find_map(|name| std::fs::read_to_string(doc_dir.join(name)).ok())
+        else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(external) = value.get("external_crates").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for info in external.values() {
+            if let Some(name) = info.get("name").and_then(serde_json::Value::as_str) {
+                names.insert(name.replace('-', "_"));
+            }
+        }
+    }
+    names
+}
+
+fn target_crate_versions(
+    cargo: &Path,
+    manifest: &Path,
+    host: &str,
+    target_dir: &Path,
+) -> Result<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>, Diagnostic> {
+    let output = Command::new(cargo)
+        .arg("metadata")
+        .arg("--format-version")
+        .arg("1")
+        .arg("--filter-platform")
+        .arg(host)
+        .arg("--manifest-path")
+        .arg(manifest)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .output()
+        .map_err(|e| Diagnostic::new(Code::E108, format!("cannot run cargo metadata for the Rust bridge: {e}")))?;
+    if !output.status.success() {
+        return Err(Diagnostic::new(
+            Code::E108,
+            format!(
+                "cargo metadata failed for the generated Rust bridge: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| Diagnostic::new(Code::E108, format!("cannot parse cargo metadata for the Rust bridge: {e}")))?;
+    let mut versions: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    if let Some(packages) = value.get("packages").and_then(|value| value.as_array()) {
+        for package in packages {
+            let Some(name) = package.get("name").and_then(|value| value.as_str()) else { continue };
+            let Some(version) = package.get("version").and_then(|value| value.as_str()) else { continue };
+            versions
+                .entry(name.replace('-', "_"))
+                .or_insert_with(std::collections::BTreeSet::new)
+                .insert(version.to_string());
+        }
+    }
+    Ok(versions)
+}
+
 pub fn build_bridge(
     root: &Path,
     key: &str,
@@ -200,11 +272,48 @@ pub fn build_bridge(
         };
         eprint!("{}", diagnostics::tree_hook::render(&theme, &hook));
     }
-    if !exports.is_empty() {
-        let source = std::fs::read_to_string(&files.source_path)
-            .map_err(|e| Diagnostic::new(Code::E108, format!("cannot read bridge source: {e}")))?;
-        std::fs::write(&files.source_path, format!("{source}\n{exports}"))
-            .map_err(|e| Diagnostic::new(Code::E108, format!("cannot write bridge source: {e}")))?;
+    let source = std::fs::read_to_string(&files.source_path)
+        .map_err(|e| Diagnostic::new(Code::E108, format!("cannot read bridge source: {e}")))?;
+    let source = if exports.is_empty() { source } else { format!("{source}\n{exports}") };
+    let roots = bridge::scan_path_roots(&source);
+    let source = if roots.contains("alloc") { bridge::with_alloc_extern(&source) } else { source };
+    std::fs::write(&files.source_path, &source)
+        .map_err(|e| Diagnostic::new(Code::E108, format!("cannot write bridge source: {e}")))?;
+    let mut declared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for request in &inputs.requests {
+        declared.insert(request.name.clone());
+        declared.insert(request.name.replace('-', "_"));
+        declared.insert(request.cargo_name.clone());
+        declared.insert(request.cargo_name.replace('-', "_"));
+    }
+    let rustdoc_crates = rustdoc_external_crates(&target_dir, inputs);
+    let external: std::collections::BTreeSet<String> = roots
+        .into_iter()
+        .filter(|root| !bridge::is_builtin_crate_root(root))
+        .filter(|root| {
+            let normalized = root.replace('-', "_");
+            rustdoc_crates.contains(&normalized)
+        })
+        .filter(|root| !declared.contains(&root.replace('-', "_")))
+        .collect();
+    if !external.is_empty() {
+        let lock_text = std::fs::read_to_string(files.cargo_lock_path())
+            .map_err(|e| Diagnostic::new(Code::E108, format!("cannot read generated Cargo.lock: {e}")))?;
+        let packages = bridge::parse_cargo_lock(&lock_text);
+        let target_versions = target_crate_versions(&toolchain.cargo_path, &files.manifest_path, &inputs.host, &target_dir)?;
+        let mut extra: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        for root in &external {
+            let (name, version) = bridge::resolve_lock_version(&packages, root, &declared, &target_versions).map_err(|e| {
+                Diagnostic::new(Code::E108, e)
+                    .with_hint("check the external crate paths emitted by the generated Rust bridge")
+            })?;
+            extra.insert(name, version);
+        }
+        let manifest = std::fs::read_to_string(&files.manifest_path)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("cannot read bridge manifest: {e}")))?;
+        let merged = bridge::merge_dependencies(&manifest, &extra);
+        std::fs::write(&files.manifest_path, merged)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("cannot write bridge manifest: {e}")))?;
     }
     let surface_digests = crate::rustdep::surface::generate_surfaces(key, &items, &traits)?;
     crate::rustdep::build_layout::ensure_layout(root, key, &surface_digests, &monomorphs, inputs, &items, &traits)?;
