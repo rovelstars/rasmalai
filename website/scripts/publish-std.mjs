@@ -23,6 +23,7 @@ const stage = join(root, '.std-publish');
 
 const SITE = (process.env['SITE_URL'] ?? 'https://rasmalai.rovelstars.com').replace(/\/$/, '');
 const TOKEN = process.env['PUBLISH_TOKEN'];
+const ARTIFACT_DIGEST = process.env['ARTIFACT_DIGEST'];
 if (!TOKEN) {
 	console.error('publish-std: missing PUBLISH_TOKEN');
 	process.exit(1);
@@ -155,14 +156,27 @@ function renderPermissions(name, manifest) {
 	return `,\n    permissions: [${items.join(', ')}]`;
 }
 
-// Native and system dependencies survive; path dependencies point at the
-// checkout and cannot travel with the published package.
-function renderDependencies(manifest) {
+// Native and system dependencies survive. A package-relative rust: path
+// source travels with the package when its directory is staged below.
+function renderDependencies(name, manifest) {
 	const deps = manifest?.dependencies ?? {};
-	const keep = Object.entries(deps).filter(([, v]) => !(v && typeof v === 'object' && 'path' in v));
+	const keep = Object.entries(deps).filter(([, v]) => {
+		if (!v || typeof v !== 'object') return true;
+		if (!('path' in v)) return true;
+		const path = v.path;
+		return typeof path === 'string' && !path.includes('..') && !path.startsWith('/');
+	});
 	if (keep.length === 0) return '';
 	const items = keep.map(([key, value]) => `${JSON.stringify(key)}: ${JSON.stringify(value)}`);
 	return `,\n    dependencies: { ${items.join(', ')} }`;
+}
+
+function stagedPathSources(name, manifest) {
+	return Object.values(manifest?.dependencies ?? {})
+		.filter((v) => v && typeof v === 'object' && typeof v.path === 'string')
+		.map((v) => v.path)
+		.filter((path) => !path.includes('..') && !path.startsWith('/'))
+		.filter((path) => existsSync(join(stdDir, name, path)));
 }
 
 function renderArtifacts(manifest) {
@@ -243,9 +257,13 @@ while (pending.length > 0) {
 			console.log(`publish-std: skip ${full}@${cliVersion} (dependency @std/${brokenDep} failed)`);
 			continue;
 		}
+		const manifest = await sourceManifest(name);
 		const dir = join(stage, name.replace('/', '_'));
 		mkdirSync(join(dir, 'src'), { recursive: true });
 		cpSync(join(stdDir, name, 'lib.rnx'), join(dir, 'src', 'lib.rnx'));
+		for (const path of stagedPathSources(name, manifest)) {
+			cpSync(join(stdDir, name, path), join(dir, path), { recursive: true });
+		}
 		const docsDir = join(stdDir, name, 'docs');
 		if (existsSync(docsDir)) cpSync(docsDir, join(dir, 'docs'), { recursive: true });
 		const stagedArtifacts = join(stdDir, name, '.rnx-cache', 'publish');
@@ -256,12 +274,11 @@ while (pending.length > 0) {
 			cpSync(join(stdDir, name, sub), join(dir, 'src', sub));
 		}
 		if (!existsSync(join(dir, 'Project.config'))) {
-			const manifest = await sourceManifest(name);
 			writeFileSync(join(dir, 'README.md'), `# ${full}\n\n${moduleBlurb(name)}\n`);
 			cpSync(join(repo, 'LICENSE'), join(dir, 'LICENSE'));
 			writeFileSync(
 				join(dir, 'Project.config'),
-				`export default {\n    project: {\n        name: "${full}",\n        version: "${cliVersion}",\n        description: ${JSON.stringify(moduleBlurb(name))},\n        engine: ">=${cliVersion}"\n    },\n    entries: {\n        main: "src/lib.rnx",\n        docs: "docs"\n    }${renderArtifacts(manifest)}${renderDependencies(manifest)}${renderPermissions(name, manifest)}\n}\n`
+				`export default {\n    project: {\n        name: "${full}",\n        version: "${cliVersion}",\n        description: ${JSON.stringify(moduleBlurb(name))},\n        engine: ">=${cliVersion}"\n    },\n    entries: {\n        main: "src/lib.rnx",\n        docs: "docs"\n    }${renderArtifacts(manifest)}${renderDependencies(name, manifest)}${renderPermissions(name, manifest)}\n}\n`
 			);
 			rnx(['fmt', join(dir, 'Project.config')], dir);
 			for (const f of [join(dir, 'src', 'lib.rnx'), ...(SUBMODULES[name] ?? []).map((s) => join(dir, 'src', s))]) {
@@ -277,7 +294,11 @@ while (pending.length > 0) {
 		const outDir = join(dir, 'dist');
 		mkdirSync(outDir, { recursive: true });
 		try {
-			rnx(['publish', '--registry', SITE], dir);
+			const publishArgs = ['publish', '--registry', SITE];
+			if (ARTIFACT_DIGEST && (manifest?.artifacts || manifest?.rustBridgeArtifacts)) {
+				publishArgs.push('--artifact', ARTIFACT_DIGEST);
+			}
+			rnx(publishArgs, dir);
 			published++;
 			progressed = true;
 			console.log(`publish-std: published ${full}@${cliVersion}`);

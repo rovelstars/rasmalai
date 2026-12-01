@@ -1,7 +1,8 @@
 //! The app framework.
 //!
-//! Windows, GPU, and media live behind C ABI wrappers in `wrappers/`. Text
-//! shaping uses generated wrappers for a `rust:` dependency on parley 0.12.
+//! The host, CPU renderer, and media backends are package-relative Rust path
+//! sources under `wrappers/`. Text shaping uses generated wrappers for a
+//! `rust:` dependency on parley 0.12.
 //! The curated surface below is what the runtime calls.
 //!
 //! An app owns its surface. `App.frame` builds a tree and encodes a display
