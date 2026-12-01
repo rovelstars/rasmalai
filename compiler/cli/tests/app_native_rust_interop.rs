@@ -15,7 +15,7 @@ fn vendor() -> PathBuf {
 }
 
 fn package() -> PathBuf {
-    vendor().join("app-native")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app-native")
 }
 
 fn rnx(dir: &Path, args: &[&str]) -> std::process::Output {
