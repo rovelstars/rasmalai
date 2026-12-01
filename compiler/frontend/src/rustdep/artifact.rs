@@ -94,37 +94,15 @@ pub struct BridgeArtifact {
 }
 
 fn windows_host_import(source: &Path, target_dir: &Path) -> Result<PathBuf, String> {
-    let text = std::fs::read_to_string(source.join("src/lib.rs"))
-        .map_err(|e| format!("cannot read bridge source: {e}"))?;
-    let mut symbols = Vec::new();
-    let mut in_extern = false;
-    for line in text.lines() {
-        if line.contains("extern \"C\" {") {
-            in_extern = true;
-            continue;
-        }
-        if in_extern && line.trim_start().starts_with('}') {
-            in_extern = false;
-            continue;
-        }
-        if !in_extern {
-            continue;
-        }
-        let trimmed = line.trim_start();
-        let name = trimmed
-            .strip_prefix("fn ")
-            .or_else(|| trimmed.strip_prefix("pub fn "))
-            .and_then(|rest| rest.split('(').next())
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
-        if let Some(name) = name {
-            symbols.push(name.to_string());
-        }
-    }
+    let mut symbols: Vec<&str> = include_str!("../../../runtime/host_exports.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
     symbols.sort();
     symbols.dedup();
     if symbols.is_empty() {
-        return Err("no host symbols in generated bridge source".to_string());
+        return Err("empty host export list".to_string());
     }
     let def = source.join("rnx_host.def");
     let exports = symbols

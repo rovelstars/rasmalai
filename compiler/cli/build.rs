@@ -1,53 +1,14 @@
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
-
-fn collect_host_exports(root: &Path, out: &mut BTreeSet<String>) {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_host_exports(&path, out);
-            continue;
-        }
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let mut no_mangle = false;
-        for line in text.lines() {
-            if line.contains("#[no_mangle]") || line.contains("#[unsafe(no_mangle)]") {
-                no_mangle = true;
-                continue;
-            }
-            if no_mangle && line.contains("extern \"C\" fn ") {
-                if let Some(name) = line.split("fn ").nth(1).and_then(|rest| rest.split('(').next()) {
-                    let name = name.trim();
-                    let valid = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-                    if valid {
-                        out.insert(name.to_string());
-                    }
-                }
-            }
-            no_mangle = false;
-        }
-    }
-}
 
 fn windows_host_exports() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let mut symbols = BTreeSet::new();
-    collect_host_exports(Path::new("../runtime/src"), &mut symbols);
-    if symbols.is_empty() {
-        panic!("no host exports found in compiler/runtime/src");
-    }
+    let list = std::fs::read_to_string("../runtime/host_exports.txt")
+        .expect("cannot read compiler/runtime/host_exports.txt");
+    let symbols: Vec<&str> = list.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+    assert!(!symbols.is_empty(), "empty host export list");
     let exports = symbols
         .iter()
         .map(|name| format!("    {name}"))
@@ -58,7 +19,7 @@ fn windows_host_exports() {
     std::fs::write(&def, format!("EXPORTS\n{exports}\n"))
         .expect("cannot write host export definition");
     let arg = def.to_string_lossy().replace('\\', "/");
-    println!("cargo:rerun-if-changed=../runtime/src");
+    println!("cargo:rerun-if-changed=../runtime/host_exports.txt");
     println!("cargo:rustc-link-arg-bin=rnx=-Wl,{arg}");
 }
 
