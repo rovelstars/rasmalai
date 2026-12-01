@@ -566,17 +566,49 @@ pub fn collect_opaques(
     let alias_paths: BTreeMap<String, Vec<String>> = items.iter().filter_map(|item| {
         item.alias_target.as_ref().map(|target| (item.name.clone(), target.split("::").map(str::to_string).collect()))
     }).collect();
-    let blocked: BTreeSet<String> = items.iter().filter(|item| item.path.len() <= 2 && item.rust_def_path.len() >= 4).map(|item| item.name.clone()).collect();
+    fn named_args(ty: &RnxTy, out: &mut BTreeMap<String, Vec<String>>) {
+        match ty {
+            RnxTy::Named { path, args } => {
+                if path.len() > 1 {
+                    let name = path.last().cloned().unwrap_or_default();
+                    let rendered: Vec<String> = args.iter().filter_map(rust_ty_text).collect();
+                    if rendered.len() == args.len() {
+                        out.entry(name).or_insert(rendered);
+                    }
+                }
+                for arg in args { named_args(arg, out); }
+            }
+            RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } | RnxTy::Option(inner)
+            | RnxTy::Vec(inner) | RnxTy::Slice(inner) | RnxTy::Future(inner)
+            | RnxTy::Iterator(inner) | RnxTy::Array(inner, _) => named_args(inner, out),
+            RnxTy::Result(ok, err) => { named_args(ok, out); named_args(err, out); }
+            RnxTy::Tuple(items) => for item in items { named_args(item, out); },
+            RnxTy::ImplTrait { target, .. } => named_args(target, out),
+            RnxTy::Callback { inputs, output, .. } => {
+                for input in inputs { named_args(input, out); }
+                if let Some(output) = output { named_args(output, out); }
+            }
+            _ => {}
+        }
+    }
+    let trait_bound_names: BTreeSet<String> = items.iter()
+        .flat_map(|item| item.trait_bounds.keys().cloned())
+        .collect();
+    let mut external_args: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in items {
+        if let Some(sig) = &item.typed_signature {
+            for (_, ty) in &sig.params { named_args(ty, &mut external_args); }
+            if let Some(ty) = &sig.result { named_args(ty, &mut external_args); }
+        }
+    }
     let mut out = BTreeMap::new();
     for (name, path, doc) in names {
-        if blocked.contains(&name) {
-            continue;
-        }
         let path = alias_paths.get(&name).cloned().or_else(|| defined_paths.get(&name).cloned()).unwrap_or(path);
+        let external = !defined.contains(&name);
         if name == "String" || name == "Result" || name == "Self" || generic_params.contains(&name)
+            || trait_bound_names.contains(&name)
             || primitive_ty(&name).is_some()
             || structs.contains_key(&name) || enums.contains_key(&name)
-            || !defined.contains(&name)
             || path.first().is_some_and(|first| matches!(first.as_str(), "core" | "std" | "alloc" | "crate"))
         {
             continue;
@@ -609,18 +641,35 @@ pub fn collect_opaques(
         };
         let facade_name = safe_rnx_name(&rnx_type_name(&name));
         for (variant_index, (suffix, types)) in variants.into_iter().enumerate() {
-            let key = format!("{name}{suffix}");
+            let mut generics = vec!["'static".to_string(); lifetimes];
+            generics.extend(types.iter().cloned());
+            if external {
+                if let Some(args) = external_args.get(&name) {
+                    generics = args.clone();
+                }
+            }
+            let key = if external {
+                let arg_suffix: String = generics.iter().map(|ty| suffix_for(&RnxTy::Named {
+                    path: ty.split("::").map(str::to_string).collect(),
+                    args: Vec::new(),
+                })).collect();
+                format!("{name}{arg_suffix}")
+            } else {
+                format!("{name}{suffix}")
+            };
             if out.contains_key(&key) {
                 continue;
             }
-            let mut generics = vec!["'static".to_string(); lifetimes];
-            generics.extend(types.iter().cloned());
             let generic_text = if generics.is_empty() {
                 String::new()
             } else {
                 format!("<{}>", generics.join(", "))
             };
-            let mut clean_parts: Vec<String> = std::iter::once(module.to_string()).chain(clean_path(&path)).collect();
+            let mut clean_parts: Vec<String> = if external {
+                clean_path(&path).collect()
+            } else {
+                std::iter::once(module.to_string()).chain(clean_path(&path)).collect()
+            };
             if clean_parts.last().is_some_and(|last| last == &name) {
                 clean_parts.pop();
             }
@@ -632,7 +681,11 @@ pub fn collect_opaques(
             }
             out.insert(key, OpaqueInfo {
                 rnx_name: safe_rnx_name(&format!("{}{}", rnx_type_name(&name), suffix)),
-                rust_path: format!("crate::{}", rust_parts.join("::")),
+                rust_path: if external {
+                    rust_parts.join("::")
+                } else {
+                    format!("crate::{}", rust_parts.join("::"))
+                },
                 module_path: clean_parts,
                 destroy_symbol: format!("rnx_{stem}{suffix}_destroy"),
                 destroy_alias: format!("rust{}{suffix}Destroy", rnx_type_name(&name)),
@@ -5743,6 +5796,24 @@ mod tests {
 
     fn named(name: &str) -> RnxTy {
         RnxTy::Named { path: vec![name.to_string()], args: Vec::new() }
+    }
+
+    #[test]
+    fn external_named_type_becomes_an_opaque_handle() {
+        let size = RnxTy::Named {
+            path: vec!["dpi".to_string(), "PhysicalSize".to_string()],
+            args: vec![RnxTy::U32],
+        };
+        let call = item("size", Vec::new(), Some(size));
+        let lowered = lower_module("winit", &[call], &[], &[]);
+        assert!(lowered.unsupported.is_empty(), "keys={:?} {:?}", lowered.opaques.keys().collect::<Vec<_>>(), lowered.unsupported);
+        let opaque = lowered
+            .opaques
+            .values()
+            .find(|info| info.rust_path == "dpi::PhysicalSize<u32>")
+            .expect("external named type is an opaque handle");
+        assert_eq!(opaque.destroy_symbol, "rnx_dpi_PhysicalSize_destroy");
+        assert!(lowered.fns.iter().any(|f| f.symbol == opaque.destroy_symbol));
     }
 
     #[test]
