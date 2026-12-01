@@ -80,7 +80,7 @@ fn lock_resolves_a_local_rust_crate_into_the_rust_graph() {
     assert!(text.contains("rust: {"), "{text}");
     assert!(text.contains("name: \"probe_dep\""), "{text}");
     assert!(text.contains("cargoLockDigest: \"sha256:"), "{text}");
-    assert!(text.contains("bridgeAbi: 5"), "{text}");
+    assert!(text.contains("bridgeAbi: 6"), "{text}");
 
     let bridge = app.join(".rnx-cache/rust-bridge");
     let manifests: Vec<std::path::PathBuf> = std::fs::read_dir(&bridge)
