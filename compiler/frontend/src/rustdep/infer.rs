@@ -1,6 +1,6 @@
 use crate::ast::{ClassMember, Decl, Expr, FnBody, Module, Spanned, Stmt, Type};
 use crate::parser::Parser;
-use crate::rustdep::docs::{RnxTy, RustItem, TraitDef, TypeShape, rnx_function_name};
+use crate::rustdep::docs::{RnxTy, RustItem, TraitDef, TypeShape, rnx_function_name, rnx_type_name};
 use diagnostics::{Code, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,33 @@ fn declared_type_params(item: &RustItem) -> &[String] {
         }
         _ => &item.type_params,
     }
+}
+
+fn call_key(name: &str) -> String {
+    name.chars().filter(|c| *c != '_').flat_map(char::to_lowercase).collect()
+}
+
+fn all_type_params(item: &RustItem) -> Vec<String> {
+    declared_type_params(item).iter().chain(item.fn_type_params.iter()).cloned().collect()
+}
+
+fn binding_params(item: &RustItem) -> &[String] {
+    if item.owner.is_some() && !item.fn_type_params.is_empty() {
+        &item.fn_type_params
+    } else {
+        declared_type_params(item)
+    }
+}
+
+fn is_generic_source(item: &RustItem) -> bool {
+    !declared_type_params(item).is_empty() || item.is_generic || !item.fn_type_params.is_empty()
+}
+
+fn is_concrete_rust_type(name: &str) -> bool {
+    if name.len() == 1 {
+        return name.as_bytes()[0].is_ascii_lowercase() || name == "_";
+    }
+    !matches!(name, "T" | "U" | "P" | "S" | "F" | "G" | "R" | "K" | "V" | "E")
 }
 
 fn suffix_type(name: &str) -> Option<String> {
@@ -42,7 +69,9 @@ pub fn infer_monomorphs(
         let mut tuples: BTreeSet<Vec<String>> = BTreeSet::new();
         if let Some(entry) = defaults.get(&module) {
             for tuple in entry.values() {
-                tuples.insert(tuple.clone());
+                if tuple.iter().all(|name| is_concrete_rust_type(name)) {
+                    tuples.insert(tuple.clone());
+                }
             }
         }
         let module_items = items.get(&module).map(Vec::as_slice).unwrap_or(&[]);
@@ -109,21 +138,23 @@ fn literal_type(expr: &Expr) -> Option<String> {
     }
 }
 
-fn collect_expr(expr: &Expr, named: &BTreeSet<String>, out: &mut BTreeMap<String, BTreeSet<Vec<String>>>) {
-    let call_arg_types = |type_args: &[Type], args: &[crate::ast::CallArg]| -> Vec<String> {
-        let mut types: Vec<String> = type_args.iter().filter_map(|ty| rnx_type_arg(ty, named)).collect();
-        if types.is_empty() {
-            if let Some(first) = args.first() {
-                if let Some(ty) = literal_type(&first.value.node) {
-                    types.push(ty);
-                }
-            }
+type Observed = BTreeMap<String, BTreeSet<Vec<String>>>;
+type Annotations = BTreeMap<String, Vec<String>>;
+
+fn call_arg_types(type_args: &[Type], args: &[crate::ast::CallArg], named: &BTreeSet<String>) -> Vec<String> {
+    let mut types: Vec<String> = type_args.iter().filter_map(|ty| rnx_type_arg(ty, named)).collect();
+    for arg in args.iter().skip(types.len()) {
+        if let Some(ty) = literal_type(&arg.value.node) {
+            types.push(ty);
         }
-        types
-    };
+    }
+    types
+}
+
+fn collect_expr(expr: &Expr, named: &BTreeSet<String>, annotations: &mut Annotations, out: &mut Observed) {
     match expr {
         Expr::New { target, type_args, args } => {
-            let mut types = call_arg_types(type_args, args);
+            let mut types = call_arg_types(type_args, args, named);
             if let Some(ty) = suffix_type(target) {
                 types.push(ty);
             }
@@ -131,142 +162,162 @@ fn collect_expr(expr: &Expr, named: &BTreeSet<String>, out: &mut BTreeMap<String
                 out.entry(target.clone()).or_default().insert(types);
             }
             for arg in args {
-                collect_expr(&arg.value.node, named, out);
+                collect_expr(&arg.value.node, named, annotations, out);
             }
         }
         Expr::Call { callee, type_args, args, .. } => {
-            let target = match &callee.node {
-                Expr::Ident(name) => Some(name.clone()),
-                Expr::Member { field, .. } => Some(field.clone()),
-                _ => None,
+            let (target, receiver) = match &callee.node {
+                Expr::Ident(name) => (Some(name.clone()), None),
+                Expr::Member { base, field } => {
+                    let receiver = match &base.node {
+                        Expr::Ident(name) => Some(name.clone()),
+                        _ => None,
+                    };
+                    (Some(field.clone()), receiver)
+                }
+                _ => (None, None),
             };
             if let Some(target) = target {
                 if let Some(ty) = suffix_type(&target) {
                     out.entry(String::new()).or_default().insert(vec![ty]);
                 }
-                let types = call_arg_types(type_args, args);
+                let types = call_arg_types(type_args, args, named);
                 if !types.is_empty() {
-                    out.entry(target).or_default().insert(types);
+                    out.entry(target.clone()).or_default().insert(types.clone());
+                    if let Some(prefix) = receiver.and_then(|name| annotations.get(&name).cloned()) {
+                        let mut combined = prefix;
+                        combined.extend(types.iter().cloned());
+                        out.entry(target).or_default().insert(combined);
+                    }
                 }
             }
-            collect_expr(&callee.node, named, out);
+            collect_expr(&callee.node, named, annotations, out);
             for arg in args {
-                collect_expr(&arg.value.node, named, out);
+                collect_expr(&arg.value.node, named, annotations, out);
             }
         }
-        Expr::Cast { expr, .. } => collect_expr(&expr.node, named, out),
+        Expr::Cast { expr, .. } => collect_expr(&expr.node, named, annotations, out),
         Expr::Binary { lhs, rhs, .. } => {
-            collect_expr(&lhs.node, named, out);
-            collect_expr(&rhs.node, named, out);
+            collect_expr(&lhs.node, named, annotations, out);
+            collect_expr(&rhs.node, named, annotations, out);
         }
-        Expr::Unary { rhs, .. } | Expr::Postfix { expr: rhs, .. } => collect_expr(&rhs.node, named, out),
+        Expr::Unary { rhs, .. } | Expr::Postfix { expr: rhs, .. } => collect_expr(&rhs.node, named, annotations, out),
         Expr::Ternary { cond, then, otherwise } => {
-            collect_expr(&cond.node, named, out);
-            collect_expr(&then.node, named, out);
-            collect_expr(&otherwise.node, named, out);
+            collect_expr(&cond.node, named, annotations, out);
+            collect_expr(&then.node, named, annotations, out);
+            collect_expr(&otherwise.node, named, annotations, out);
         }
         Expr::Coalesce { lhs, rhs } => {
-            collect_expr(&lhs.node, named, out);
-            collect_expr(&rhs.node, named, out);
+            collect_expr(&lhs.node, named, annotations, out);
+            collect_expr(&rhs.node, named, annotations, out);
         }
         Expr::Array(items) => {
             for item in items {
-                collect_expr(&item.expr.node, named, out);
+                collect_expr(&item.expr.node, named, annotations, out);
             }
         }
         Expr::Record(items) => {
             for item in items {
-                collect_expr(&item.value().node, named, out);
+                collect_expr(&item.value().node, named, annotations, out);
             }
         }
         Expr::MapLiteral(items) => {
             for item in items {
-                collect_expr(&item.value().node, named, out);
+                collect_expr(&item.value().node, named, annotations, out);
             }
         }
         Expr::Index { base, index } => {
-            collect_expr(&base.node, named, out);
-            collect_expr(&index.node, named, out);
+            collect_expr(&base.node, named, annotations, out);
+            collect_expr(&index.node, named, annotations, out);
         }
-        Expr::Member { base, .. } | Expr::OptChain { base, .. } => collect_expr(&base.node, named, out),
+        Expr::Member { base, .. } | Expr::OptChain { base, .. } => collect_expr(&base.node, named, annotations, out),
         Expr::OptCall { base, args, .. } => {
-            collect_expr(&base.node, named, out);
+            collect_expr(&base.node, named, annotations, out);
             for arg in args {
-                collect_expr(&arg.value.node, named, out);
+                collect_expr(&arg.value.node, named, annotations, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_stmt(stmt: &Stmt, named: &BTreeSet<String>, out: &mut BTreeMap<String, BTreeSet<Vec<String>>>) {
+fn collect_stmt(stmt: &Stmt, named: &BTreeSet<String>, annotations: &mut Annotations, out: &mut Observed) {
     match stmt {
-        Stmt::Expr(expr) => collect_expr(&expr.node, named, out),
-        Stmt::Var { value, .. } => collect_expr(&value.node, named, out),
+        Stmt::Expr(expr) => collect_expr(&expr.node, named, annotations, out),
+        Stmt::Var { name, ty, value, .. } => {
+            if let Some(args) = ty.as_ref().map(|ty| {
+                ty.args.iter().filter_map(|arg| rnx_type_arg(arg, named)).collect::<Vec<_>>()
+            }) {
+                if !args.is_empty() {
+                    annotations.insert(name.clone(), args);
+                }
+            }
+            collect_expr(&value.node, named, annotations, out);
+        }
         Stmt::Assign { target, value, .. } => {
-            collect_expr(&target.node, named, out);
-            collect_expr(&value.node, named, out);
+            collect_expr(&target.node, named, annotations, out);
+            collect_expr(&value.node, named, annotations, out);
         }
         Stmt::If { cond, then, otherwise } => {
             if let crate::ast::IfCond::Expr(expr) = cond {
-                collect_expr(&expr.node, named, out);
+                collect_expr(&expr.node, named, annotations, out);
             }
-            collect_stmts(&then.stmts, named, out);
+            collect_stmts(&then.stmts, named, annotations, out);
             if let Some(otherwise) = otherwise {
                 match otherwise {
-                    crate::ast::Else::Block(block) => collect_stmts(&block.stmts, named, out),
-                    crate::ast::Else::If(stmt) => collect_stmt(&stmt.node, named, out),
+                    crate::ast::Else::Block(block) => collect_stmts(&block.stmts, named, annotations, out),
+                    crate::ast::Else::If(stmt) => collect_stmt(&stmt.node, named, annotations, out),
                 }
             }
         }
         Stmt::While { cond, body } | Stmt::DoWhile { cond, body } => {
-            collect_expr(&cond.node, named, out);
-            collect_stmts(&body.stmts, named, out);
+            collect_expr(&cond.node, named, annotations, out);
+            collect_stmts(&body.stmts, named, annotations, out);
         }
         Stmt::For { iter, body, .. } => {
-            collect_expr(&iter.node, named, out);
-            collect_stmts(&body.stmts, named, out);
+            collect_expr(&iter.node, named, annotations, out);
+            collect_stmts(&body.stmts, named, annotations, out);
         }
         Stmt::Return(value) => {
             if let Some(value) = value {
-                collect_expr(&value.node, named, out);
+                collect_expr(&value.node, named, annotations, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_stmts(stmts: &[crate::ast::Spanned<Stmt>], named: &BTreeSet<String>, out: &mut BTreeMap<String, BTreeSet<Vec<String>>>) {
+fn collect_stmts(stmts: &[crate::ast::Spanned<Stmt>], named: &BTreeSet<String>, annotations: &mut Annotations, out: &mut Observed) {
     for stmt in stmts {
-        collect_stmt(&stmt.node, named, out);
+        collect_stmt(&stmt.node, named, annotations, out);
     }
 }
 
-fn collect_module(module: &Module, named: &BTreeSet<String>, out: &mut BTreeMap<String, BTreeSet<Vec<String>>>) {
+fn collect_module(module: &Module, named: &BTreeSet<String>, annotations: &mut Annotations, out: &mut Observed) {
     for decl in &module.decls {
         match &decl.node {
             Decl::Fn(f) => {
                 match &f.body {
-                    FnBody::Block(block) => collect_stmts(&block.stmts, named, out),
-                    FnBody::Expr(expr) => collect_expr(&expr.node, named, out),
+                    FnBody::Block(block) => collect_stmts(&block.stmts, named, annotations, out),
+                    FnBody::Expr(expr) => collect_expr(&expr.node, named, annotations, out),
                 }
             }
             Decl::Class { members, .. } | Decl::Struct { members, .. } | Decl::Trait { members, .. } => {
                 for member in members {
                     match &member.node {
                         ClassMember::Method(f) => match &f.body {
-                            FnBody::Block(block) => collect_stmts(&block.stmts, named, out),
-                            FnBody::Expr(expr) => collect_expr(&expr.node, named, out),
+                            FnBody::Block(block) => collect_stmts(&block.stmts, named, annotations, out),
+                            FnBody::Expr(expr) => collect_expr(&expr.node, named, annotations, out),
                         },
                         ClassMember::Init { body, .. } | ClassMember::OnReload { body, .. } => {
-                            collect_stmts(&body.stmts, named, out)
+                            collect_stmts(&body.stmts, named, annotations, out)
                         }
                         _ => {}
                     }
                 }
             }
-            Decl::Const { value, .. } => collect_expr(&value.node, named, out),
-            Decl::Stmt(stmt) => collect_stmt(&stmt.node, named, out),
+            Decl::Const { value, .. } => collect_expr(&value.node, named, annotations, out),
+            Decl::Stmt(stmt) => collect_stmt(&stmt.node, named, annotations, out),
             _ => {}
         }
     }
@@ -310,7 +361,7 @@ fn check_binding_args(
     file: &Path,
     out: &mut Vec<Diagnostic>,
 ) {
-    let Some((params, bounds)) = generics.get(target) else { return };
+    let Some((params, bounds)) = generics.get(&call_key(target)) else { return };
     for (slot, ty) in type_args.iter().enumerate() {
         let Some(arg) = ty.path.last() else { continue };
         if matches!(
@@ -690,9 +741,9 @@ pub fn check_call_site_bindings(
     for module_items in items.values() {
         for item in module_items {
             named.insert(item.name.clone());
-            let params = declared_type_params(item);
+            let params = binding_params(item);
             if !params.is_empty() {
-                generics.insert(item.name.clone(), (params.to_vec(), item.impl_bounds.clone()));
+                generics.insert(call_key(&rnx_function_name(&item.name)), (params.to_vec(), item.impl_bounds.clone()));
             }
         }
     }
@@ -708,55 +759,92 @@ pub fn check_call_site_bindings(
     out
 }
 
-/// Adds tuples bound at rnx call sites: explicit type arguments and scalar
-/// argument literals. Only names that match a generic Rust item in the
-/// dependency are considered, so unrelated rnx generics do not inflate the
-/// bridge.
+/// Adds tuples bound at rnx call sites: explicit type arguments, scalar
+/// argument literals, and type annotations on a method receiver. Tuples are
+/// matched to the full arity of a generic item, including both the owner and
+/// the method type parameters of a generic impl. Existing tuples from rustdoc
+/// defaults win at the same arity, so call sites only fill gaps.
 pub fn infer_from_rnx_sources(
     root: &Path,
     items: &BTreeMap<String, Vec<RustItem>>,
     mut result: BTreeMap<String, Vec<Vec<String>>>,
 ) -> BTreeMap<String, Vec<Vec<String>>> {
-    let named: BTreeSet<String> = items
-        .values()
-        .flatten()
-        .filter(|item| !declared_type_params(item).is_empty() || item.is_generic)
-        .map(|item| item.name.clone())
-        .collect();
-    let mut observed: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
+    let named: BTreeSet<String> = items.values().flatten().map(|item| item.name.clone()).collect();
+    let mut raw_observed: Observed = BTreeMap::new();
+    let mut annotations = BTreeMap::new();
     let mut files = Vec::new();
     let mut visited = BTreeSet::new();
     rnx_files(root, &mut files, &mut visited);
     for file in files {
         let Ok(source) = std::fs::read_to_string(&file) else { continue };
         if let Ok(module) = Parser::parse_module_all(&source) {
-            collect_module(&module, &named, &mut observed);
+            collect_module(&module, &named, &mut annotations, &mut raw_observed);
         }
     }
+    let observed: Observed = raw_observed
+        .into_iter()
+        .map(|(name, tuples)| (call_key(&name), tuples))
+        .collect();
     let globals: BTreeSet<Vec<String>> = observed.get("").cloned().unwrap_or_default();
     for (module, module_items) in items {
-        let names: BTreeSet<String> = module_items
-            .iter()
-            .filter(|item| !declared_type_params(item).is_empty() || item.is_generic)
-            .map(|item| item.name.clone())
-            .collect();
-        if result.get(module).is_some_and(|tuples| !tuples.is_empty()) {
-            continue;
-        }
         let mut tuples: BTreeSet<Vec<String>> = result
             .get(module)
             .cloned()
             .unwrap_or_default()
             .into_iter()
             .collect();
-        tuples.extend(globals.iter().cloned());
-        for (base, observed_tuples) in &observed {
-            if base.is_empty() || !names.contains(base) {
+        let had_defaults = !tuples.is_empty();
+        if !had_defaults {
+            tuples.extend(globals.iter().cloned());
+        }
+        for item in module_items.iter().filter(|item| is_generic_source(item)) {
+            let params = all_type_params(item);
+            let arity = params.len();
+            if arity == 0 || (had_defaults && tuples.iter().any(|tuple| tuple.len() == arity)) {
                 continue;
             }
-            tuples.extend(observed_tuples.iter().cloned());
+            let key = call_key(&rnx_function_name(&item.name));
+            let mut candidates = observed.get(&key).cloned().unwrap_or_default();
+            let raw_key = call_key(&item.name);
+            if raw_key != key {
+                if let Some(extra) = observed.get(&raw_key) {
+                    candidates.extend(extra.iter().cloned());
+                }
+            }
+            let mut owner_tuples: BTreeSet<Vec<String>> = tuples
+                .iter()
+                .filter(|tuple| tuple.len() == item.type_params.len())
+                .cloned()
+                .collect();
+            if let Some(owner) = &item.owner {
+                let owner_key = call_key(&rnx_type_name(owner));
+                if let Some(found) = observed.get(&owner_key) {
+                    owner_tuples.extend(
+                        found.iter().filter(|tuple| tuple.len() == item.type_params.len()).cloned(),
+                    );
+                }
+            }
+            for tuple in candidates {
+                if tuple.len() == arity {
+                    tuples.insert(tuple);
+                } else if !item.fn_type_params.is_empty() && tuple.len() == item.fn_type_params.len() {
+                    for owner in &owner_tuples {
+                        let mut combined = owner.clone();
+                        combined.extend(tuple.iter().cloned());
+                        if combined.len() == arity {
+                            tuples.insert(combined);
+                        }
+                    }
+                }
+            }
         }
-        result.insert(module.clone(), tuples.into_iter().collect());
+        result.insert(
+            module.clone(),
+            tuples
+                .into_iter()
+                .filter(|tuple| tuple.iter().all(|name| is_concrete_rust_type(name)))
+                .collect(),
+        );
     }
     result
 }
@@ -1015,5 +1103,117 @@ mod tests {
         assert!(rejected_rust_items(&items, &BTreeMap::new(), &BTreeMap::new(), Some(&unused)).is_empty());
     }
 
+    fn impl_method_item(
+        name: &str,
+        owner: &str,
+        owner_params: &[&str],
+        method_params: &[&str],
+        bounds: Vec<(String, Vec<String>)>,
+    ) -> RustItem {
+        RustItem {
+            name: name.to_string(),
+            typed_signature: None,
+            shape: None,
+            path: vec!["winit".to_string()],
+            owner: Some(owner.to_string()),
+            impl_trait: None,
+            kind: crate::rustdep::docs::RustItemKind::Method,
+            doc: String::new(),
+            signature: None,
+            is_generic: true,
+            is_async: false,
+            type_params: owner_params.iter().map(|name| name.to_string()).collect(),
+            fn_type_params: method_params.iter().map(|name| name.to_string()).collect(),
+            generic_lifetimes: 0,
+            impl_bounds: bounds,
+            callback_params: BTreeMap::new(),
+            trait_bounds: BTreeMap::new(),
+            trait_bound_args: BTreeMap::new(),
+            trait_impls: std::sync::Arc::new(BTreeSet::new()),
+            alias_target: None,
+            rust_def_path: Vec::new(),
+        }
+    }
 
+    #[test]
+    fn generic_impl_method_binds_owner_and_method_parameters_from_calls() {
+        let dir = crate::scratch::dir("infer-impl-owner-and-method");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "import { Event } from \"winit\"\nfn Main(): Int {\n    let event: Event<Int32> = createEvent()\n    event.mapNonuserEvent(\"hello\")\n    return 0\n}\n",
+        )
+        .unwrap();
+        let items = BTreeMap::from([(
+            "winit".to_string(),
+            vec![impl_method_item("map_nonuser_event", "Event", &["T"], &["U"], Vec::new())],
+        )]);
+        let inferred = infer_from_rnx_sources(&dir, &items, BTreeMap::new());
+        assert_eq!(inferred["winit"], vec![vec!["i32".to_string(), "String".to_string()]]);
+    }
+
+    #[test]
+    fn method_parameters_are_inferred_from_each_literal_argument() {
+        let dir = crate::scratch::dir("infer-method-arity");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "fn Main(): Int {\n    window.setImeCursorArea(7, \"hi\")\n    return 0\n}\n",
+        )
+        .unwrap();
+        let items = BTreeMap::from([(
+            "winit".to_string(),
+            vec![impl_method_item("set_ime_cursor_area", "Window", &[], &["P", "S"], Vec::new())],
+        )]);
+        let inferred = infer_from_rnx_sources(&dir, &items, BTreeMap::new());
+        assert_eq!(inferred["winit"], vec![vec!["i32".to_string(), "String".to_string()]]);
+    }
+
+    #[test]
+    fn defaults_fill_owner_parameter_and_calls_fill_method_parameter() {
+        let dir = crate::scratch::dir("infer-default-owner-method");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "fn Main(): Int {\n    event.mapNonuserEvent(2.5)\n    return 0\n}\n",
+        )
+        .unwrap();
+        let items = BTreeMap::from([(
+            "winit".to_string(),
+            vec![impl_method_item("map_nonuser_event", "Event", &["T"], &["U"], Vec::new())],
+        )]);
+        let mut defaults = BTreeMap::new();
+        let mut entry = BTreeMap::new();
+        entry.insert("Event".to_string(), vec!["i32".to_string()]);
+        defaults.insert("winit".to_string(), entry);
+        let inferred = infer_monomorphs(&defaults, &items);
+        let inferred = infer_from_rnx_sources(&dir, &items, inferred);
+        assert_eq!(inferred["winit"], vec![
+            vec!["i32".to_string()],
+            vec!["i32".to_string(), "f64".to_string()],
+        ]);
+    }
+
+    #[test]
+    fn call_site_binding_error_names_the_method_parameter() {
+        let dir = crate::scratch::dir("infer-method-param-diagnostic");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "fn Main(): Int {\n    window.setImeCursorArea<MissingType>(7, \"hi\")\n    return 0\n}\n",
+        )
+        .unwrap();
+        let items = BTreeMap::from([(
+            "winit".to_string(),
+            vec![impl_method_item(
+                "set_ime_cursor_area",
+                "Window",
+                &["T"],
+                &["S"],
+                vec![("S".to_string(), vec!["Copy".to_string()])],
+            )],
+        )]);
+        let diagnostics = check_call_site_bindings(&dir, &items);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let message = &diagnostics[0].message;
+        assert!(message.contains("type parameter `S`"), "{message}");
+        assert!(message.contains("`MissingType`"), "{message}");
+        assert!(message.contains("Copy"), "{message}");
+    }
 }
