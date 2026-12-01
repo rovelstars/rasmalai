@@ -1589,8 +1589,65 @@ fn collect_trait_impls(index: &serde_json::Map<String, Value>) -> BTreeSet<(Stri
     out
 }
 
+fn rewrite_resolved_paths(value: &mut Value, qualified: &BTreeMap<String, String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(path) = map.get_mut("resolved_path").and_then(Value::as_object_mut) {
+                if let Some(id) = path.get("id").and_then(Value::as_u64).map(|id| id.to_string()) {
+                    if let Some(full) = qualified.get(&id) {
+                        path.insert("path".to_string(), Value::String(full.clone()));
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                rewrite_resolved_paths(child, qualified);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_resolved_paths(item, qualified);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_external_type_paths(root: &mut Value) {
+    let Some(paths) = root.get("paths").and_then(Value::as_object).cloned() else { return; };
+    let Some(external) = root.get("external_crates").and_then(Value::as_object).cloned() else { return; };
+    let mut qualified: BTreeMap<String, String> = BTreeMap::new();
+    for (id, entry) in paths {
+        let Some(crate_id) = entry.get("crate_id").and_then(Value::as_u64) else { continue; };
+        if crate_id == 0 {
+            continue;
+        }
+        let crate_name = external
+            .get(&crate_id.to_string())
+            .and_then(|info| info.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let segments: Vec<&str> = entry
+            .get("path")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if crate_name.is_empty() || segments.first().copied() != Some(crate_name) {
+            continue;
+        }
+        qualified.insert(id, segments.join("::"));
+    }
+    if let Some(index) = root.get_mut("index").and_then(Value::as_object_mut) {
+        for value in index.values_mut() {
+            rewrite_resolved_paths(value, &qualified);
+        }
+    }
+}
+
 pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
-    let root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
+    let mut root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
+    resolve_external_type_paths(&mut root);
     let Some(index) = root.get("index").and_then(Value::as_object) else {
         return Err("rustdoc JSON has no `index` object".to_string());
     };
@@ -2085,6 +2142,35 @@ mod tests {
             fields: Vec::new(),
             all_public: false,
         }));
+    }
+
+    #[test]
+    fn external_type_ids_resolve_to_qualified_paths() {
+        let json = r##"{
+          "format_version": 1,
+          "paths": {
+            "1257": {"crate_id": 2, "path": ["core", "time", "Duration"], "kind": "struct"}
+          },
+          "external_crates": {
+            "2": {"name": "core", "html_root_url": "https://doc.rust-lang.org/"}
+          },
+          "index": {
+            "0:5": {
+              "id": "0:5", "name": "wait", "visibility": "public",
+              "kind": {"function": null}, "attrs": [], "docs": "",
+              "inner": {"function": {"sig": {
+                "inputs": [["timeout", {"resolved_path": {"path": "Duration", "id": 1257, "args": null}}]],
+                "output": null
+              }, "generics": {"params": []}}}
+            }
+          }
+        }"##;
+        let items = parse_rustdoc_json(json).unwrap();
+        let sig = items[0].typed_signature.as_ref().unwrap();
+        assert_eq!(sig.params, vec![("timeout".to_string(), RnxTy::Named {
+            path: vec!["core".into(), "time".into(), "Duration".into()],
+            args: Vec::new(),
+        })]);
     }
 
     #[test]
