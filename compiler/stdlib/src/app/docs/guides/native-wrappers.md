@@ -18,11 +18,10 @@ import { App } from "@std/app"
 ABI wrapper libraries. winit owns the operating system event loop and rnx owns
 app semantics, view building, and rendering.
 
-The package declares four Rust dependencies and a handful of system libraries:
+The package declares three Rust dependencies and a handful of system libraries:
 
 ```rnx
 dependencies: {
-    cpu: { rust: { path: "wrappers/cpu" }, package: "cpu-cabi" },
     vello_cpu: { rust: "0.4" },
     host_rust: { rust: { path: "wrappers/host_rust" }, package: "host-rust" },
     media: { rust: { path: "wrappers/media_rust" }, package: "media-rust" },
@@ -37,10 +36,10 @@ dependencies: {
 }
 ```
 
-`wrappers/cpu` wraps `vello_cpu` for the CPU renderer, `wrappers/host_rust`
-holds the winit host, and `wrappers/media_rust` holds file dialogs, audio,
-camera, and video. Each is a path source resolved against the package root, so
-the path stays relative in the manifest and in the lock file. `fontconfig`,
+The CPU renderer is rnx code that calls `vello_cpu` directly.
+`wrappers/host_rust` holds the winit host, and `wrappers/media_rust` holds file
+dialogs, audio, camera, and video. Each is a path source resolved against the
+package root, so the path stays relative in the manifest and in the lock file. `fontconfig`,
 `asound`, and the FFmpeg libraries are still system libraries linked by the
 bridge; replacing them needs pure Rust alternatives for font lookup and media
 decoding.

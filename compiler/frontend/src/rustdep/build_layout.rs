@@ -61,6 +61,25 @@ pub fn build_digest(
     for (module, digest) in surfaces {
         material.push_str(&format!("surface:{module}:{digest}\n"));
     }
+    for (module, paths) in inputs.opaque_paths_by_module() {
+        for (name, path) in paths {
+            material.push_str(&format!("opaque:{module}:{name}:{path}\n"));
+        }
+    }
+    for (module, types) in inputs.opaque_constructors_by_module() {
+        for (type_name, methods) in types {
+            for (name, signature) in methods {
+                material.push_str(&format!("ctor:{module}:{type_name}:{name}:{signature}\n"));
+            }
+        }
+    }
+    for (module, types) in inputs.opaque_methods_by_module() {
+        for (type_name, methods) in types {
+            for (name, signature) in methods {
+                material.push_str(&format!("method:{module}:{type_name}:{name}:{signature}\n"));
+            }
+        }
+    }
     for (module, tuples) in monomorphs {
         material.push_str(&format!("mono:{module}:{}\n", tuples.iter().map(|t| t.join(",")).collect::<Vec<_>>().join(";")));
     }
@@ -355,7 +374,10 @@ pub fn ensure_layout(
     items: &BTreeMap<String, Vec<RustItem>>,
     traits: &BTreeMap<String, Vec<TraitDef>>,
 ) -> Result<String, Diagnostic> {
-    let (_, wrapper_digest) = rustdoc::generate_wrappers_with_digest_promise(root, key, items, traits, monomorphs, inputs.async_promise(), inputs.native_trace_enabled())?;
+    let externals = inputs.opaque_paths_by_module();
+    let constructors = inputs.opaque_constructors_by_module();
+    let methods = inputs.opaque_methods_by_module();
+    let (_, wrapper_digest) = rustdoc::generate_wrappers_with_digest_promise_methods(root, key, items, traits, monomorphs, inputs.async_promise(), inputs.native_trace_enabled(), inputs.main_class(), &externals, &constructors, &methods, &rustdoc::declared_media_modules(&inputs.requests))?;
     let modules: BTreeSet<String> = items.keys().cloned().collect();
     let used = crate::rustdep::usage::imported_wrapper_paths(root, &modules);
     let digest = build_digest(&wrapper_digest, surface_digests, monomorphs, &used, inputs);

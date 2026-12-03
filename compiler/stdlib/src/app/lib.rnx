@@ -58,12 +58,16 @@ import {
     graphemePrev
 } from "parley"
 import {
-    abiVersion as cpuAbiVersion,
-    imagePending as cpuImagePending,
-    registerFont as cpuRegisterFont,
-    render as cpuRender,
-    waitImages as cpuWaitImages,
-} from "cpu"
+    Affine,
+    BezPath,
+    Color,
+    PaintType,
+    PixmapMut,
+    Rect,
+    RenderContext,
+    Resources,
+    RoundedRect,
+} from "vello_cpu"
 import {
     hostA11y,
     hostFramePacket,
@@ -140,9 +144,9 @@ pub fn measureText(s: String, size: Float): Float {
 }
 
 /**
- * Register one named face with both renderers. The face id must be in the
- * named range, and the name and data must be non-empty. Both calls happen under
- * one `unsafe` block; true means both returned zero.
+ * Register one named face with the host renderer. The face id must be in the
+ * named range, and the name and data must be non-empty. True means the host
+ * returned zero.
  */
 fn registerFont(face: FontFace): Bool {
     if face.id < 100 || face.id >= 116 {
@@ -152,13 +156,11 @@ fn registerFont(face: FontFace): Bool {
         return false
     }
     let dataView = UInt8View.wrap(face.data)
-    let cpuRc = 0
     let hostRc = 0
-    cpuRc = cpuRegisterFont(face.id, face.name, dataView)
     unsafe {
         hostRc = hostRegisterFont(face.id, face.name, dataView)
     }
-    return cpuRc == 0 && hostRc == 0
+    return hostRc == 0
 }
 
 /** Register every face in `reg`, returning how many both renderers accepted. */
@@ -710,6 +712,111 @@ fn encodePngRgba(width: Int, height: Int, pixels: ByteBuffer): ByteBuffer {
     return out
 }
 
+fn cpuSolidPaint(color: Int): PaintType {
+    let r = (color >> 24) & 255
+    let g = (color >> 16) & 255
+    let b = (color >> 8) & 255
+    let a = color & 255
+    return PaintType.fromColor(Color.fromRgba8(r, g, b, a))
+}
+
+fn cpuStraighten(out: ByteBuffer, byteCount: Int): Int {
+    let i = 0
+    while i < byteCount {
+        let a = out.readUInt8(i + 3)
+        if a == 0 {
+            out.writeUInt8(i, 0)
+            out.writeUInt8(i + 1, 0)
+            out.writeUInt8(i + 2, 0)
+        } else {
+            let r = (out.readUInt8(i) * 255 + a / 2) / a
+            let g = (out.readUInt8(i + 1) * 255 + a / 2) / a
+            let b = (out.readUInt8(i + 2) * 255 + a / 2) / a
+            if r > 255 { r = 255 }
+            if g > 255 { g = 255 }
+            if b > 255 { b = 255 }
+            out.writeUInt8(i, r)
+            out.writeUInt8(i + 1, g)
+            out.writeUInt8(i + 2, b)
+        }
+        i += 4
+    }
+    return 0
+}
+
+pub fn renderCpuNative(list: ByteBuffer, width: Int, height: Int, out: ByteBuffer): Int {
+    if width <= 0 || height <= 0 || width > 65535 || height > 65535 {
+        return -1
+    }
+    let byteCount = width * height * 4
+    if out.length() < byteCount {
+        return -1
+    }
+    if list.length() < 32 {
+        return -1
+    }
+    if list.readUInt32LE(0) != 0x44584E52 || list.readUInt32LE(4) != 3 {
+        return -1
+    }
+    let count = list.readUInt32LE(8)
+    if list.readUInt32LE(12) != 64 {
+        return -1
+    }
+    let blobStart = list.readUInt32LE(16)
+    if 32 + count * 64 > list.length() || blobStart > list.length() {
+        return -1
+    }
+    let pixmap = PixmapMut.create(width, height, UInt8View.wrap(out))
+    if pixmap == null {
+        return -2
+    }
+    let ctx = new RenderContext(width, height)
+    let resources = new Resources()
+    ctx.setTransform(Affine.scale(1.0))
+    let i = 0
+    while i < count {
+        let o = 32 + i * 64
+        let kind = list.readUInt32LE(o)
+        let x = list.readFloat64LE(o + 16)
+        let y = list.readFloat64LE(o + 24)
+        let w = list.readFloat64LE(o + 32)
+        let h = list.readFloat64LE(o + 40)
+        if kind == 1 || kind == 5 || kind == 9 {
+            ctx.setPaint(cpuSolidPaint(list.readUInt32LE(o + 4)))
+        }
+        if kind == 1 {
+            ctx.fillRect(Rect.create(x, y, x + w, y + h))
+        } else if kind == 5 {
+            let radius = list.readFloat64LE(o + 48)
+            ctx.fillPath(RoundedRect.create(x, y, x + w, y + h, radius).toPath(0.1))
+        } else if kind == 9 {
+            let at = list.readUInt32LE(o + 8)
+            let points = list.readUInt32LE(o + 12)
+            if blobStart + at + points * 16 > list.length() {
+                return -3
+            }
+            let path = BezPath.create()
+            let j = 0
+            while j < points {
+                let px = list.readFloat64LE(blobStart + at + j * 16)
+                let py = list.readFloat64LE(blobStart + at + j * 16 + 8)
+                if j == 0 {
+                    path.moveTo(px, py)
+                } else {
+                    path.lineTo(px, py)
+                }
+                j += 1
+            }
+            path.closePath()
+            ctx.fillPath(path)
+        }
+        i += 1
+    }
+    ctx.flush()
+    ctx.render(pixmap, resources)
+    return cpuStraighten(out, byteCount)
+}
+
 pub class Surface {
     let width: Int
     let height: Int
@@ -744,25 +851,21 @@ pub class Surface {
 
     /** Force the CPU renderer. Zero on success. */
     pub fn drawCpu(): Int {
-        let rc = cpuRender(
-            this.width,
-            this.height,
-            UInt8View.wrap(this.list),
-            UInt8View.wrap(this.pixels),)
+        let rc = renderCpuNative(this.list, this.width, this.height, this.pixels)
         if rc == 0 {
             this.usedBackend = 2
         }
         return rc
     }
 
-    /** Number of images still decoding on the CPU worker. */
+    /** Number of images still decoding. The native renderer has no async decoder. */
     pub fn pendingImages(): Int {
-        return cpuImagePending()
+        return 0
     }
 
-    /** Wait for CPU image decodes, returning the remaining count. */
+    /** Wait for image decodes. The native renderer has no async decoder. */
     pub fn waitImages(timeoutMs: Int): Int {
-        return cpuWaitImages(timeoutMs)
+        return 0
     }
 
     /** Raw RGBA8 pixels, row-major. For dumps and tests. */

@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 pub const MANIFEST_FILE: &str = "Project.config";
 pub const DEFAULT_ENTRY: &str = "src/main.rnx";
 
+pub type OpaqueConstructors = BTreeMap<String, BTreeMap<String, String>>;
+pub type OpaqueMethods = BTreeMap<String, BTreeMap<String, String>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RustSource {
     CratesIo,
@@ -38,7 +41,7 @@ pub enum DependencySpec {
     Git { git: String, rev: String, link: crate::license::LinkPreference },
     Url { version: String, url: String, checksum: Option<String>, link: crate::license::LinkPreference },
     Native { lib: String, system: bool, path: Option<PathBuf>, version: Option<String>, from: Option<String>, link: crate::license::LinkPreference },
-    Rust { package: Option<String>, source: RustSource, version: Option<String>, features: Vec<String>, default_features: bool, async_promise: bool, link: crate::license::LinkPreference },
+    Rust { package: Option<String>, source: RustSource, version: Option<String>, features: Vec<String>, default_features: bool, async_promise: bool, main_class: Option<String>, opaque_paths: BTreeMap<String, String>, opaque_constructors: OpaqueConstructors, opaque_methods: OpaqueMethods, link: crate::license::LinkPreference },
     Alias { package: String, version: Option<String> },
 }
 
@@ -580,6 +583,78 @@ fn parse_link_value(name: &str, val: &ConfigValue) -> Result<crate::license::Lin
     }
 }
 
+fn is_rust_ident(name: &str) -> bool {
+    let Some(first) = name.as_bytes().first() else { return false };
+    (first.is_ascii_alphabetic() || *first == b'_')
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn parse_opaque_constructors(name: &str, val: &ConfigValue) -> Result<OpaqueConstructors, String> {
+    let ConfigValue::Object(entries) = val else {
+        return Err(format!("dependency `{name}`: rust `opaqueConstructors` must be an object"));
+    };
+    let mut out = BTreeMap::new();
+    for (type_name, constructors) in entries {
+        if !is_rust_ident(type_name) {
+            return Err(format!("dependency `{name}`: rust `opaqueConstructors` key `{type_name}` is not a Rust type name"));
+        }
+        let ConfigValue::Object(constructors) = constructors else {
+            return Err(format!("dependency `{name}`: rust `opaqueConstructors.{type_name}` must be an object"));
+        };
+        if constructors.is_empty() {
+            return Err(format!("dependency `{name}`: rust `opaqueConstructors.{type_name}` needs at least one constructor"));
+        }
+        let mut methods = BTreeMap::new();
+        for (ctor_name, signature) in constructors {
+            if !is_rust_ident(ctor_name) {
+                return Err(format!("dependency `{name}`: rust `opaqueConstructors.{type_name}` key `{ctor_name}` is not a Rust function name"));
+            }
+            let ConfigValue::String(signature) = signature else {
+                return Err(format!("dependency `{name}`: rust `opaqueConstructors.{type_name}.{ctor_name}` must be a string"));
+            };
+            crate::rustdep::abi::parse_constructor_signature(signature).map_err(|reason| {
+                format!("dependency `{name}`: rust `opaqueConstructors.{type_name}.{ctor_name}` {reason}")
+            })?;
+            methods.insert(ctor_name.clone(), signature.clone());
+        }
+        out.insert(type_name.clone(), methods);
+    }
+    Ok(out)
+}
+
+fn parse_opaque_methods(name: &str, val: &ConfigValue) -> Result<OpaqueMethods, String> {
+    let ConfigValue::Object(entries) = val else {
+        return Err(format!("dependency `{name}`: rust `opaqueMethods` must be an object"));
+    };
+    let mut out = BTreeMap::new();
+    for (type_name, methods) in entries {
+        if !is_rust_ident(type_name) {
+            return Err(format!("dependency `{name}`: rust `opaqueMethods` key `{type_name}` is not a Rust type name"));
+        }
+        let ConfigValue::Object(methods) = methods else {
+            return Err(format!("dependency `{name}`: rust `opaqueMethods.{type_name}` must be an object"));
+        };
+        if methods.is_empty() {
+            return Err(format!("dependency `{name}`: rust `opaqueMethods.{type_name}` needs at least one method"));
+        }
+        let mut entries = BTreeMap::new();
+        for (method_name, signature) in methods {
+            if !is_rust_ident(method_name) {
+                return Err(format!("dependency `{name}`: rust `opaqueMethods.{type_name}` key `{method_name}` is not a Rust function name"));
+            }
+            let ConfigValue::String(signature) = signature else {
+                return Err(format!("dependency `{name}`: rust `opaqueMethods.{type_name}.{method_name}` must be a string"));
+            };
+            crate::rustdep::abi::parse_method_signature(signature).map_err(|reason| {
+                format!("dependency `{name}`: rust `opaqueMethods.{type_name}.{method_name}` {reason}")
+            })?;
+            entries.insert(method_name.clone(), signature.clone());
+        }
+        out.insert(type_name.clone(), entries);
+    }
+    Ok(out)
+}
+
 fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, String> {
     match val {
         ConfigValue::String(s) => {
@@ -641,6 +716,15 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
             let has_rust = has("rust");
             if obj_get(val, "async").is_some() && !has_rust {
                 return Err(format!("dependency `{name}`: `async` is only valid on a rust dependency"));
+            }
+            if obj_get(val, "opaquePaths").is_some() && !has_rust {
+                return Err(format!("dependency `{name}`: `opaquePaths` is only valid on a rust dependency"));
+            }
+            if obj_get(val, "opaqueConstructors").is_some() && !has_rust {
+                return Err(format!("dependency `{name}`: `opaqueConstructors` is only valid on a rust dependency"));
+            }
+            if obj_get(val, "opaqueMethods").is_some() && !has_rust {
+                return Err(format!("dependency `{name}`: `opaqueMethods` is only valid on a rust dependency"));
             }
             if has_rust {
                 if has_path || has_url || has_version || has_native {
@@ -794,11 +878,38 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                         "dependency `{name}`: `monomorphs` is no longer supported.\nRemove the `monomorphs` key from this dependency; Rust monomorphs are inferred from rustdoc JSON."
                     ));
                 }
+                let main_class = match obj_get(val, "main_class") {
+                    Some(ConfigValue::String(value)) if !value.is_empty() => Some(value.clone()),
+                    Some(_) => return Err(format!("dependency `{name}`: rust `main_class` must be a non-empty string")),
+                    None => None,
+                };
+                let opaque_paths = match obj_get(val, "opaquePaths") {
+                    None => BTreeMap::new(),
+                    Some(ConfigValue::Object(entries)) => {
+                        let mut out = BTreeMap::new();
+                        for (key, value) in entries {
+                            let ConfigValue::String(path) = value else {
+                                return Err(format!("dependency `{name}`: rust `opaquePaths.{key}` must be a string"));
+                            };
+                            out.insert(key.clone(), path.clone());
+                        }
+                        out
+                    }
+                    Some(_) => return Err(format!("dependency `{name}`: rust `opaquePaths` must be an object")),
+                };
+                let opaque_constructors = match obj_get(val, "opaqueConstructors") {
+                    None => BTreeMap::new(),
+                    Some(value) => parse_opaque_constructors(name, value)?,
+                };
+                let opaque_methods = match obj_get(val, "opaqueMethods") {
+                    None => BTreeMap::new(),
+                    Some(value) => parse_opaque_methods(name, value)?,
+                };
                 let link = parse_link_value(name, val)?;
                 if link == crate::license::LinkPreference::Dynamic {
                     return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (rust dependencies link statically)"));
                 }
-                return Ok(DependencySpec::Rust { package, source, version, features, default_features, async_promise, link });
+                return Ok(DependencySpec::Rust { package, source, version, features, default_features, async_promise, main_class, opaque_paths, opaque_constructors, opaque_methods, link });
             }
             if has_native {
                 if has_git || has_url {
@@ -2031,7 +2142,7 @@ const PROJECT_KEYS: &[&str] = &["name", "version", "description", "engine", "tar
 const ENTRIES_KEYS: &[&str] = &["main", "lib", "cabi", "docs", "bins"];
 const REGISTRY_KEYS: &[&str] = &["url", "token_env", "ca_cert"];
 const WORKSPACE_KEYS: &[&str] = &["members"];
-const DEP_KEYS: &[&str] = &["path", "git", "rev", "tag", "branch", "version", "url", "checksum", "native", "system", "from", "link", "alias", "rust", "registry", "features", "default_features", "default-features", "package", "monomorphs", "async"];
+const DEP_KEYS: &[&str] = &["path", "git", "rev", "tag", "branch", "version", "url", "checksum", "native", "system", "from", "link", "alias", "rust", "registry", "features", "default_features", "default-features", "package", "monomorphs", "async", "main_class", "opaquePaths", "opaqueConstructors", "opaqueMethods"];
 const TOP_LEVEL_KEYS: &[&str] = &["project", "entries", "dependencies", "permissions", "keywords", "registry", "registries", "workspace", "artifacts", "rustBridgeArtifacts", "native", "patch", "tasks", "bindgen", "license", "capabilities", "profiles"];
 pub(crate) const PROFILE_NAMES: &[&str] = &["default", "dev", "debug", "release", "bench", "test", "run", "check", "repl"];
 const PROFILE_KEYS: &[&str] = &["lto", "opt_level", "debug", "jobs", "memory_cap", "native_prefer", "diagnostics"];
@@ -2567,7 +2678,7 @@ pub fn is_package_name(full: &str) -> bool {
 
 fn dep_to_rnx(spec: &DependencySpec) -> String {
     match spec {
-        DependencySpec::Rust { package, source, version, features, default_features, async_promise, link } => {
+        DependencySpec::Rust { package, source, version, features, default_features, async_promise, main_class, opaque_paths, opaque_constructors, opaque_methods, link } => {
             let rust_val = match source {
                 RustSource::Git { url, rev } => {
                     let mut s = format!("{{ git: {}", crate::deplock::rnx_string(url));
@@ -2598,6 +2709,73 @@ fn dep_to_rnx(spec: &DependencySpec) -> String {
             }
             if *async_promise {
                 s.push_str(", \"async\": \"promise\"");
+            }
+            if let Some(main_class) = main_class {
+                s.push_str(&format!(", main_class: {}", crate::deplock::rnx_string(main_class)));
+            }
+            if !opaque_paths.is_empty() {
+                let entries: Vec<String> = opaque_paths
+                    .iter()
+                    .map(|(name, path)| {
+                        let key = if is_ident_key(name) {
+                            name.clone()
+                        } else {
+                            crate::deplock::rnx_string(name)
+                        };
+                        format!("{key}: {}", crate::deplock::rnx_string(path))
+                    })
+                    .collect();
+                s.push_str(&format!(", opaquePaths: {{ {} }}", entries.join(", ")));
+            }
+            if !opaque_constructors.is_empty() {
+                let entries: Vec<String> = opaque_constructors
+                    .iter()
+                    .map(|(type_name, constructors)| {
+                        let key = if is_ident_key(type_name) {
+                            type_name.clone()
+                        } else {
+                            crate::deplock::rnx_string(type_name)
+                        };
+                        let methods: Vec<String> = constructors
+                            .iter()
+                            .map(|(name, signature)| {
+                                let key = if is_ident_key(name) {
+                                    name.clone()
+                                } else {
+                                    crate::deplock::rnx_string(name)
+                                };
+                                format!("{key}: {}", crate::deplock::rnx_string(signature))
+                            })
+                            .collect();
+                        format!("{key}: {{ {} }}", methods.join(", "))
+                    })
+                    .collect();
+                s.push_str(&format!(", opaqueConstructors: {{ {} }}", entries.join(", ")));
+            }
+            if !opaque_methods.is_empty() {
+                let entries: Vec<String> = opaque_methods
+                    .iter()
+                    .map(|(type_name, methods)| {
+                        let key = if is_ident_key(type_name) {
+                            type_name.clone()
+                        } else {
+                            crate::deplock::rnx_string(type_name)
+                        };
+                        let items: Vec<String> = methods
+                            .iter()
+                            .map(|(name, signature)| {
+                                let key = if is_ident_key(name) {
+                                    name.clone()
+                                } else {
+                                    crate::deplock::rnx_string(name)
+                                };
+                                format!("{key}: {}", crate::deplock::rnx_string(signature))
+                            })
+                            .collect();
+                        format!("{key}: {{ {} }}", items.join(", "))
+                    })
+                    .collect();
+                s.push_str(&format!(", opaqueMethods: {{ {} }}", entries.join(", ")));
             }
             if *link != crate::license::LinkPreference::Auto {
                 s.push_str(&format!(", link: {}", crate::deplock::rnx_string(link.as_str())));
@@ -4711,6 +4889,90 @@ mod tests {
             std::env::remove_var("RNX_BACKTRACE");
         }
     }
+
+    #[test]
+    fn rust_opaque_paths_round_trip() {
+        let text = concat!(
+            "export default {\n",
+            "    project: { name: \"demo\", version: \"0.1.0\" },\n",
+            "    dependencies: { vello_cpu: { rust: \"0.4\", opaquePaths: { Rect: \"crate::vello_cpu::Rect\", BlendMode: \"crate::vello_cpu::BlendMode\" } } }\n",
+            "}\n",
+        );
+        let c = parse(text);
+        let Some(DependencySpec::Rust { opaque_paths, .. }) = c.dependencies.get("vello_cpu") else {
+            panic!("vello_cpu is a Rust dependency");
+        };
+        let expected: BTreeMap<String, String> = [
+            ("BlendMode".to_string(), "crate::vello_cpu::BlendMode".to_string()),
+            ("Rect".to_string(), "crate::vello_cpu::Rect".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(opaque_paths, &expected);
+        let out = manifest_to_rnx(&Manifest { project: Some(c.clone()), workspace: None });
+        assert!(
+            out.contains("opaquePaths: { BlendMode: \"crate::vello_cpu::BlendMode\", Rect: \"crate::vello_cpu::Rect\" }"),
+            "{out}"
+        );
+        let back = parse_config(&out).unwrap();
+        assert_eq!(back.dependencies, c.dependencies);
+    }
+
+    #[test]
+    fn rust_opaque_paths_reject_non_string_values() {
+        let text = concat!(
+            "export default { project: { name: \"demo\", version: \"0.1.0\" }, ",
+            "dependencies: { vello_cpu: { rust: \"0.4\", opaquePaths: { Rect: 1 } } } }\n",
+        );
+        let err = parse_config(text).unwrap_err();
+        assert!(err.contains("opaquePaths.Rect") && err.contains("must be a string"), "{err}");
+    }
+
+    #[test]
+    fn rust_opaque_constructors_round_trip() {
+        let text = concat!(
+            "export default {\n",
+            "    project: { name: \"demo\", version: \"0.1.0\" },\n",
+            "    dependencies: { vello_cpu: { rust: \"0.4\", opaquePaths: { Rect: \"crate::vello_cpu::Rect\" }, ",
+            "opaqueConstructors: { Rect: { new: \"fn(x0: f64, y0: f64, x1: f64, y1: f64) -> Self\" } } } }\n",
+            "}\n",
+        );
+        let c = parse(text);
+        let Some(DependencySpec::Rust { opaque_constructors, .. }) = c.dependencies.get("vello_cpu") else {
+            panic!("vello_cpu is a Rust dependency");
+        };
+        let expected: BTreeMap<String, BTreeMap<String, String>> = [(
+            "Rect".to_string(),
+            [("new".to_string(), "fn(x0: f64, y0: f64, x1: f64, y1: f64) -> Self".to_string())]
+                .into_iter()
+                .collect(),
+        )]
+        .into_iter()
+        .collect();
+        assert_eq!(opaque_constructors, &expected);
+        let out = manifest_to_rnx(&Manifest { project: Some(c.clone()), workspace: None });
+        assert!(
+            out.contains("opaqueConstructors: { Rect: { new: \"fn(x0: f64, y0: f64, x1: f64, y1: f64) -> Self\" } }"),
+            "{out}"
+        );
+        let back = parse_config(&out).unwrap();
+        assert_eq!(back.dependencies, c.dependencies);
+    }
+
+    #[test]
+    fn rust_opaque_constructors_reject_unsupported_parameter_type() {
+        let text = concat!(
+            "export default { project: { name: \"demo\", version: \"0.1.0\" }, ",
+            "dependencies: { vello_cpu: { rust: \"0.4\", opaqueConstructors: { Rect: { new: \"fn(x: i32) -> Self\" } } } } }\n",
+        );
+        let err = parse_config(text).unwrap_err();
+        assert!(
+            err.contains("opaqueConstructors.Rect.new")
+                && err.contains("unsupported parameter type `i32`")
+                && err.contains("expected f64, i64, usize, or bool"),
+            "{err}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4765,5 +5027,19 @@ mod patch_tests {
 
         let e = parse_config(&cfg("{ vendor: { path: \"vendor\", wat: \"no\" } }")).unwrap_err();
         assert!(e.contains("not a patch field"), "{e}");
+    }
+
+    #[test]
+    fn rust_main_class_round_trips() {
+        let text = "export default { project: { name: \"probe\", version: \"0.1.0\" }, dependencies: { winit: { rust: \"0.30\", main_class: \"EventLoopBuilder\" } } }";
+        let config = parse_config(text).unwrap();
+        let Some(DependencySpec::Rust { main_class, .. }) = config.dependencies.get("winit") else {
+            panic!("winit is a Rust dependency");
+        };
+        assert_eq!(main_class.as_deref(), Some("EventLoopBuilder"));
+        let dep = dep_to_rnx(&config.dependencies["winit"]);
+        assert!(dep.contains("main_class: \"EventLoopBuilder\""), "{dep}");
+        let again = parse_config(&format!("export default {{ project: {{ name: \"probe\", version: \"0.1.0\" }}, dependencies: {{ winit: {dep} }} }}")).unwrap();
+        assert!(matches!(again.dependencies.get("winit"), Some(DependencySpec::Rust { main_class: Some(name), .. }) if name == "EventLoopBuilder"));
     }
 }

@@ -78,8 +78,9 @@ fn app_uses_generated_parley_for_text_backend() {
     assert!(manifest.contains("fontconfig: { native:"), "missing native dep fontconfig");
     assert!(manifest.contains("host_rust: { rust: { path: \"wrappers/host_rust\" }"), "missing host_rust path source");
     assert!(!manifest.contains("host_cabi:"), "the host still declares host_cabi as native");
-    assert!(manifest.contains("vello_cpu: { rust: \"0.4\" }"), "missing vello_cpu Rust dep");
-    assert!(manifest.contains("cpu: { rust: { path:"), "missing the local CPU path source");
+    assert!(manifest.contains("vello_cpu: { rust: \"0.4\", opaquePaths:"), "missing vello_cpu Rust dep with opaque paths");
+    assert!(manifest.contains("PixmapMut: \"crate::vello_cpu::PixmapMut\""), "missing the PixmapMut opaque path");
+    assert!(!manifest.contains("cpu: { rust: { path:"), "the CPU path source is still declared");
     assert!(!manifest.contains("cpu_cabi:"), "the CPU backend still declares cpu_cabi as native");
     assert!(!manifest.contains("parley_cabi:"), "the text backend still declares parley_cabi");
 

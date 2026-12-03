@@ -939,6 +939,8 @@ mod tests {
             features: Vec::new(),
             default_features: true,
             async_promise: false,
+            main_class: None,
+            opaque_paths: std::collections::BTreeMap::new(),
         };
         let lock = format!("sha256:{}", "44".repeat(32));
         let a = bridge_upstream_digest(&[request("a"), request("b")], &lock);

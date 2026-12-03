@@ -116,13 +116,18 @@ fn rnx_type_arg(ty: &Type, named: &BTreeSet<String>) -> Option<String> {
     let name = ty.path.last()?;
     match name.as_str() {
         "Int" | "Int32" => Some("i32".to_string()),
+        "Int8" => Some("i8".to_string()),
+        "Int16" => Some("i16".to_string()),
         "Int64" => Some("i64".to_string()),
+        "UInt8" | "Byte" => Some("u8".to_string()),
+        "UInt16" => Some("u16".to_string()),
         "UInt" | "UInt32" => Some("u32".to_string()),
         "UInt64" => Some("u64".to_string()),
         "Float" | "Float32" => Some("f64".to_string()),
         "Float64" => Some("f64".to_string()),
         "String" => Some("String".to_string()),
         "Bool" => Some("bool".to_string()),
+        "Char" => Some("char".to_string()),
         other if named.contains(other) => Some(other.to_string()),
         _ => None,
     }
@@ -759,11 +764,61 @@ pub fn check_call_site_bindings(
     out
 }
 
+fn observed_for_item(item: &RustItem, observed: &Observed) -> BTreeSet<Vec<String>> {
+    let key = call_key(&rnx_function_name(&item.name));
+    let mut out = observed.get(&key).cloned().unwrap_or_default();
+    let raw_key = call_key(&item.name);
+    if raw_key != key {
+        if let Some(extra) = observed.get(&raw_key) {
+            out.extend(extra.iter().cloned());
+        }
+    }
+    out
+}
+
+fn symbolic_bound_index(item: &RustItem, ty: &RnxTy) -> Option<usize> {
+    let RnxTy::Named { path, args } = ty else { return None };
+    if path.len() != 1 || !args.is_empty() {
+        return None;
+    }
+    all_type_params(item).iter().position(|param| param == &path[0])
+}
+
+fn trait_keyed_call_site_tuples(
+    items: &BTreeMap<String, Vec<RustItem>>,
+    observed: &Observed,
+) -> BTreeMap<String, Vec<Vec<String>>> {
+    let mut by_trait: BTreeMap<String, BTreeSet<Vec<String>>> = BTreeMap::new();
+    for module_items in items.values() {
+        for item in module_items {
+            if item.trait_bounds.is_empty() {
+                continue;
+            }
+            let params = all_type_params(item);
+            let candidates = observed_for_item(item, observed);
+            for (param, trait_name) in &item.trait_bounds {
+                let Some(args) = item.trait_bound_args.get(param) else { continue };
+                for arg in args {
+                    let Some(index) = symbolic_bound_index(item, arg) else { continue };
+                    for tuple in candidates.iter().filter(|tuple| tuple.len() == params.len()) {
+                        let Some(value) = tuple.get(index) else { continue };
+                        if is_concrete_rust_type(value) && !params.contains(value) {
+                            by_trait.entry(trait_name.clone()).or_default().insert(tuple.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    by_trait.into_iter().map(|(name, tuples)| (name, tuples.into_iter().collect())).collect()
+}
+
 /// Adds tuples bound at rnx call sites: explicit type arguments, scalar
 /// argument literals, and type annotations on a method receiver. Tuples are
 /// matched to the full arity of a generic item, including both the owner and
 /// the method type parameters of a generic impl. Existing tuples from rustdoc
-/// defaults win at the same arity, so call sites only fill gaps.
+/// defaults win at the same arity, except for items whose foreign-trait bound
+/// needs a call-site binding, so call sites only fill gaps otherwise.
 pub fn infer_from_rnx_sources(
     root: &Path,
     items: &BTreeMap<String, Vec<RustItem>>,
@@ -786,6 +841,7 @@ pub fn infer_from_rnx_sources(
         .map(|(name, tuples)| (call_key(&name), tuples))
         .collect();
     let globals: BTreeSet<Vec<String>> = observed.get("").cloned().unwrap_or_default();
+    let trait_call_sites = trait_keyed_call_site_tuples(items, &observed);
     for (module, module_items) in items {
         let mut tuples: BTreeSet<Vec<String>> = result
             .get(module)
@@ -800,22 +856,23 @@ pub fn infer_from_rnx_sources(
         for item in module_items.iter().filter(|item| is_generic_source(item)) {
             let params = all_type_params(item);
             let arity = params.len();
-            if arity == 0 || (had_defaults && tuples.iter().any(|tuple| tuple.len() == arity)) {
+            let trait_binding_needed = item.trait_bounds.values().any(|name| {
+                trait_call_sites.get(name).is_some_and(|found| {
+                    found.iter().any(|tuple| tuple.len() == arity)
+                })
+            });
+            if arity == 0 || (had_defaults && !trait_binding_needed && tuples.iter().any(|tuple| tuple.len() == arity)) {
                 continue;
             }
-            let key = call_key(&rnx_function_name(&item.name));
-            let mut candidates = observed.get(&key).cloned().unwrap_or_default();
-            let raw_key = call_key(&item.name);
-            if raw_key != key {
-                if let Some(extra) = observed.get(&raw_key) {
-                    candidates.extend(extra.iter().cloned());
-                }
-            }
+            let candidates = observed_for_item(item, &observed);
             let mut owner_tuples: BTreeSet<Vec<String>> = tuples
                 .iter()
                 .filter(|tuple| tuple.len() == item.type_params.len())
                 .cloned()
                 .collect();
+            if item.owner.is_some() && item.type_params.is_empty() {
+                owner_tuples.insert(Vec::new());
+            }
             if let Some(owner) = &item.owner {
                 let owner_key = call_key(&rnx_type_name(owner));
                 if let Some(found) = observed.get(&owner_key) {
@@ -877,6 +934,44 @@ mod tests {
     }
 
     #[test]
+    fn defaults_win_over_bound_derived_implementors() {
+        let item = crate::rustdep::docs::RustItem {
+            name: "Layout".to_string(),
+            typed_signature: None,
+            shape: None,
+            path: vec!["parley".to_string()],
+            owner: None,
+            impl_trait: None,
+            kind: crate::rustdep::docs::RustItemKind::Struct,
+            doc: String::new(),
+            signature: None,
+            is_generic: true,
+            is_async: false,
+            type_params: vec!["T".to_string()],
+            fn_type_params: Vec::new(),
+            generic_lifetimes: 0,
+            impl_bounds: vec![("T".to_string(), vec!["Copy".to_string()])],
+            callback_params: BTreeMap::new(),
+            trait_bounds: BTreeMap::new(),
+            trait_bound_args: BTreeMap::new(),
+            trait_impls: std::sync::Arc::new(BTreeSet::from([(
+                "Copy".to_string(),
+                "Tree".to_string(),
+            )])),
+            alias_target: None,
+            owner_args: Vec::new(),
+            rust_def_path: Vec::new(),
+        };
+        let items = BTreeMap::from([("parley".to_string(), vec![item])]);
+        let mut defaults = BTreeMap::new();
+        let mut entry = BTreeMap::new();
+        entry.insert("Layout".to_string(), vec!["i32".to_string()]);
+        defaults.insert("parley".to_string(), entry);
+        let inferred = infer_monomorphs(&defaults, &items);
+        assert_eq!(inferred["parley"], vec![vec!["i32".to_string()]]);
+    }
+
+    #[test]
     fn unresolvable_call_site_argument_names_parameter_and_bound() {
         let dir = crate::scratch::dir("infer-diagnostic");
         std::fs::write(
@@ -908,6 +1003,7 @@ mod tests {
                 trait_bound_args: BTreeMap::new(),
                 trait_impls: std::sync::Arc::new(BTreeSet::new()),
                 alias_target: None,
+                owner_args: Vec::new(),
                 rust_def_path: Vec::new(),
             }],
         );
@@ -951,6 +1047,7 @@ mod tests {
                 trait_bound_args: BTreeMap::new(),
                 trait_impls: std::sync::Arc::new(BTreeSet::new()),
                 alias_target: None,
+                owner_args: Vec::new(),
                 rust_def_path: Vec::new(),
             }],
         );
@@ -984,6 +1081,7 @@ mod tests {
             trait_bound_args: BTreeMap::new(),
             trait_impls: std::sync::Arc::new(BTreeSet::new()),
             alias_target: None,
+            owner_args: Vec::new(),
             rust_def_path: Vec::new(),
         }
     }
@@ -1072,6 +1170,7 @@ mod tests {
             trait_bound_args: BTreeMap::new(),
             trait_impls: std::sync::Arc::new(BTreeSet::new()),
             alias_target: None,
+            owner_args: Vec::new(),
             rust_def_path: Vec::new(),
         }
     }
@@ -1131,6 +1230,34 @@ mod tests {
             trait_bound_args: BTreeMap::new(),
             trait_impls: std::sync::Arc::new(BTreeSet::new()),
             alias_target: None,
+            owner_args: Vec::new(),
+            rust_def_path: Vec::new(),
+        }
+    }
+
+    fn named_type_item(name: &str) -> crate::rustdep::docs::RustItem {
+        crate::rustdep::docs::RustItem {
+            name: name.to_string(),
+            typed_signature: None,
+            shape: None,
+            path: vec!["winit".to_string()],
+            owner: None,
+            impl_trait: None,
+            kind: crate::rustdep::docs::RustItemKind::Struct,
+            doc: String::new(),
+            signature: None,
+            is_generic: false,
+            is_async: false,
+            type_params: Vec::new(),
+            fn_type_params: Vec::new(),
+            generic_lifetimes: 0,
+            impl_bounds: Vec::new(),
+            callback_params: BTreeMap::new(),
+            trait_bounds: BTreeMap::new(),
+            trait_bound_args: BTreeMap::new(),
+            trait_impls: std::sync::Arc::new(BTreeSet::new()),
+            alias_target: None,
+            owner_args: Vec::new(),
             rust_def_path: Vec::new(),
         }
     }
@@ -1189,6 +1316,115 @@ mod tests {
             vec!["i32".to_string()],
             vec!["i32".to_string(), "f64".to_string()],
         ]);
+    }
+
+    #[test]
+    fn run_callback_binding_combines_with_known_owner_tuple() {
+        let dir = crate::scratch::dir("infer-run-callback-owner");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "import { run, Callback } from \"winit\"\nfn Main(): Int {\n    eventLoop.run<Callback>(1)\n    return 0\n}\n",
+        )
+        .unwrap();
+        let items = BTreeMap::from([(
+            "winit".to_string(),
+            vec![
+                impl_method_item("run", "EventLoop", &["T"], &["F"], Vec::new()),
+                named_type_item("Callback"),
+            ],
+        )]);
+        let mut defaults = BTreeMap::new();
+        let mut entry = BTreeMap::new();
+        entry.insert("EventLoop".to_string(), vec!["i32".to_string()]);
+        defaults.insert("winit".to_string(), entry);
+        let inferred = infer_monomorphs(&defaults, &items);
+        let inferred = infer_from_rnx_sources(&dir, &items, inferred);
+        assert_eq!(inferred["winit"], vec![
+            vec!["i32".to_string()],
+            vec!["i32".to_string(), "Callback".to_string()],
+        ]);
+    }
+
+    #[test]
+    fn run_callback_binding_combines_with_unit_owner_tuple() {
+        let dir = crate::scratch::dir("infer-run-callback-unit-owner");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "import { run, Callback } from \"winit\"\nfn Main(): Int {\n    eventLoop.run<Callback>(1)\n    return 0\n}\n",
+        )
+        .unwrap();
+        let items = BTreeMap::from([(
+            "winit".to_string(),
+            vec![
+                impl_method_item("run", "EventLoop", &[], &["F"], Vec::new()),
+                named_type_item("Callback"),
+            ],
+        )]);
+
+        let with_unit_owner = BTreeMap::from([("winit".to_string(), vec![Vec::new()])]);
+        let inferred = infer_from_rnx_sources(&dir, &items, with_unit_owner);
+        assert!(inferred["winit"].contains(&vec!["Callback".to_string()]), "{inferred:?}");
+
+        let inferred = infer_from_rnx_sources(&dir, &items, BTreeMap::new());
+        assert!(inferred["winit"].contains(&vec!["Callback".to_string()]), "{inferred:?}");
+    }
+
+    #[test]
+    fn trait_keyed_call_site_tuples_follow_symbolic_bound_arguments() {
+        let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
+        run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
+        run_app.trait_bound_args.insert(
+            "A".to_string(),
+            vec![crate::rustdep::docs::RnxTy::Named {
+                path: vec!["T".to_string()],
+                args: Vec::new(),
+            }],
+        );
+        let items = BTreeMap::from([(
+            "winit".to_string(),
+            vec![run_app, named_type_item("MyEvent"), named_type_item("MyHandler")],
+        )]);
+        let observed = Observed::from([(
+            "runapp".to_string(),
+            BTreeSet::from([
+                vec!["MyEvent".to_string(), "MyHandler".to_string()],
+                vec!["OtherEvent".to_string(), "OtherHandler".to_string()],
+            ]),
+        )]);
+        let keyed = trait_keyed_call_site_tuples(&items, &observed);
+        assert_eq!(keyed["ApplicationHandler"], vec![
+            vec!["MyEvent".to_string(), "MyHandler".to_string()],
+            vec!["OtherEvent".to_string(), "OtherHandler".to_string()],
+        ]);
+    }
+
+    #[test]
+    fn trait_call_sites_keep_tuples_when_defaults_have_the_same_arity() {
+        let dir = crate::scratch::dir("infer-trait-call-site");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "import { runApp } from \"winit\"\nfn Main(): Int {\n    let app: EventLoop<MyEvent> = createLoop()\n    app.runApp<MyHandler>(1)\n    return 0\n}\n",
+        )
+        .unwrap();
+        let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
+        run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
+        run_app.trait_bound_args.insert(
+            "A".to_string(),
+            vec![crate::rustdep::docs::RnxTy::Named {
+                path: vec!["T".to_string()],
+                args: Vec::new(),
+            }],
+        );
+        let items = BTreeMap::from([(
+            "winit".to_string(),
+            vec![run_app, named_type_item("EventLoop"), named_type_item("MyEvent"), named_type_item("MyHandler")],
+        )]);
+        let defaults = BTreeMap::from([(
+            "winit".to_string(),
+            vec![vec!["i32".to_string(), "DefaultHandler".to_string()]],
+        )]);
+        let inferred = infer_from_rnx_sources(&dir, &items, defaults);
+        assert!(inferred["winit"].contains(&vec!["MyEvent".to_string(), "MyHandler".to_string()]), "{inferred:?}");
     }
 
     #[test]

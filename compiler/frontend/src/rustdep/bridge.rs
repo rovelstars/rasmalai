@@ -1,5 +1,5 @@
 use crate::checksum::Sha256;
-use crate::rustdep::graph::{BRIDGE_ABI_VERSION, RustGraphRequest};
+use crate::rustdep::graph::{self, BRIDGE_ABI_VERSION, RustGraphRequest};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -34,6 +34,75 @@ pub struct BridgeInputs {
 impl BridgeInputs {
     pub fn async_promise(&self) -> bool {
         self.requests.iter().any(|request| request.async_promise)
+    }
+
+    pub fn main_class(&self) -> Option<&str> {
+        self.requests.iter().find_map(|request| request.main_class.as_deref())
+    }
+
+    pub fn opaque_paths_by_module(&self) -> BTreeMap<String, BTreeMap<String, String>> {
+        self.requests
+            .iter()
+            .filter_map(|request| {
+                let paths: BTreeMap<String, String> = request
+                    .opaque_paths
+                    .iter()
+                    .filter(|(name, _)| *name != graph::OPAQUE_CONSTRUCTORS_KEY && *name != graph::OPAQUE_METHODS_KEY && *name != graph::BITFLAGS_KEY && *name != graph::EXTERNAL_VALUES_KEY && *name != graph::MONOMORPHS_KEY)
+                    .map(|(name, path)| (name.clone(), path.clone()))
+                    .collect();
+                (!paths.is_empty()).then_some((request.name.clone(), paths))
+            })
+            .collect()
+    }
+
+    pub fn bitflags_by_module(&self) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+        self.requests
+            .iter()
+            .filter_map(|request| {
+                let names = request.bitflags();
+                (!names.is_empty()).then_some((request.name.clone(), names))
+            })
+            .collect()
+    }
+
+    pub fn external_values_by_module(&self) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+        self.requests
+            .iter()
+            .filter_map(|request| {
+                let names = request.external_values();
+                (!names.is_empty()).then_some((request.name.clone(), names))
+            })
+            .collect()
+    }
+
+    pub fn monomorphs_by_module(&self) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
+        self.requests
+            .iter()
+            .filter_map(|request| {
+                let monomorphs = request.monomorphs();
+                (!monomorphs.is_empty()).then_some((request.name.clone(), monomorphs))
+            })
+            .collect()
+    }
+
+    pub fn opaque_constructors_by_module(&self) -> BTreeMap<String, crate::project::OpaqueConstructors> {
+        self.requests
+            .iter()
+            .filter_map(|request| {
+                let constructors = request.opaque_constructors();
+                (!constructors.is_empty()).then_some((request.name.clone(), constructors))
+            })
+            .collect()
+    }
+
+    pub fn opaque_methods_by_module(&self) -> BTreeMap<String, crate::project::OpaqueMethods> {
+        self.requests
+            .iter()
+            .filter_map(|request| {
+                let methods = request.opaque_methods();
+                (!methods.is_empty()).then_some((request.name.clone(), methods))
+            })
+            .collect()
     }
 
     pub fn native_trace_enabled(&self) -> bool {
@@ -981,6 +1050,8 @@ mod tests {
             features: vec!["trace".to_string()],
             default_features: false,
             async_promise: false,
+            main_class: None,
+            opaque_paths: BTreeMap::new(),
         }
     }
 
@@ -1092,6 +1163,22 @@ mod tests {
     }
 
     #[test]
+    fn opaque_paths_change_the_cache_key() {
+        let base = bridge_cache_key(&inputs());
+        let mut changed = inputs();
+        changed.requests[0].opaque_paths.insert(
+            "Rect".to_string(),
+            "crate::vello_cpu::Rect".to_string(),
+        );
+        let with_rect = bridge_cache_key(&changed);
+        assert_ne!(base, with_rect);
+        changed.requests[0]
+            .opaque_paths
+            .insert("Rect".to_string(), "crate::vello_cpu::OtherRect".to_string());
+        assert_ne!(with_rect, bridge_cache_key(&changed));
+    }
+
+    #[test]
     fn native_trace_flag_only_changes_keys_when_enabled() {
         let off = bridge_cache_key(&inputs());
         let unchanged = BridgeInputs { native_trace: false, ..inputs() };
@@ -1198,6 +1285,8 @@ mod tests {
             features: Vec::new(),
             default_features: true,
             async_promise: false,
+            main_class: None,
+            opaque_paths: BTreeMap::new(),
         }];
         let manifest = bridge_manifest(&inputs, "testkey");
         assert!(manifest.contains("path = \"/tmp/pkg/wrappers/cpu\""), "{manifest}");
@@ -1217,6 +1306,8 @@ mod tests {
             features: Vec::new(),
             default_features: true,
             async_promise: false,
+            main_class: None,
+            opaque_paths: BTreeMap::new(),
         }];
         let text = bridge_manifest(&inputs, "testkey");
         assert!(text.contains("git = \"https://example.invalid/gfx\""));

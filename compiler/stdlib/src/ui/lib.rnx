@@ -10774,9 +10774,17 @@ fn monoRichRuns(
                                                             return this.count
                                                         }
 
+                                                        pub fn recordBytes(): ByteBuffer {
+                                                            return this.records
+                                                        }
+
                                                         /** Bytes in the unshifted blob table, before a font table is prepended. */
                                                         pub fn blobLength(): Int {
                                                             return this.blob.length()
+                                                        }
+
+                                                        pub fn blobBytes(): Array<Int> {
+                                                            return this.blob
                                                         }
 
                                                         pub fn dropped(): Int {
@@ -10858,6 +10866,14 @@ fn monoRichRuns(
                                                             return this.fontIds.length()
                                                         }
 
+                                                        pub fn fontIds(): Array<Int> {
+                                                            return this.fontIds
+                                                        }
+
+                                                        pub fn fontNames(): Array<String> {
+                                                            return this.fontNames
+                                                        }
+
                                                         /** Bytes the font table occupies at the start of the blob. Zero when no named face is used. */
                                                         pub fn fontTableLength(): Int {
                                                             if this.fontIds.length() == 0 {
@@ -10903,6 +10919,10 @@ fn monoRichRuns(
 
                                                         fn recordUsesBlobOffset(kind: Int): Bool {
                                                             return kind == 2 || kind == 6 || kind == 9 || kind == 11 || kind == 12 || kind == 25
+                                                        }
+
+                                                        pub fn usesBlobOffset(kind: Int): Bool {
+                                                            return this.recordUsesBlobOffset(kind)
                                                         }
 
                                                         /** Append a path blob: the verb bytes first, then the f64 payload. */

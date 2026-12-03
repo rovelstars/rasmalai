@@ -1248,6 +1248,27 @@ impl Default for ReplSession {
     }
 }
 
+const PROMPT_GLYPH: &str = "❯";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvalOutcome {
+    Success,
+    Failure,
+}
+
+fn prompt_color(outcome: Option<EvalOutcome>) -> diagnostics::theme::AuraColor {
+    use diagnostics::theme::AuraColor::{Green, Muted, Red};
+    match outcome {
+        None => Muted,
+        Some(EvalOutcome::Success) => Green,
+        Some(EvalOutcome::Failure) => Red,
+    }
+}
+
+fn prompt_for(theme: diagnostics::theme::AuraTheme, outcome: Option<EvalOutcome>) -> String {
+    format!("{} ", theme.paint(prompt_color(outcome), PROMPT_GLYPH))
+}
+
 pub fn run_interactive() {
     frontend::fetch::suppress_local_override_warnings(true);
     let theme = diagnostics::theme::AuraTheme::active();
@@ -1277,9 +1298,14 @@ pub fn run_interactive() {
     };
     let mut session = ReplSession::new();
     let mut pending = String::new();
+    let mut last_outcome = None;
     loop {
-        let prompt = if pending.is_empty() { "rnx> " } else { "... " };
-        match editor.readline(prompt) {
+        let prompt = if pending.is_empty() {
+            prompt_for(theme, last_outcome)
+        } else {
+            "... ".to_string()
+        };
+        match editor.readline(&prompt) {
             Ok(line) => {
                 let _ = editor.add_history_entry(line.as_str());
                 if !pending.is_empty() {
@@ -1290,7 +1316,17 @@ pub fn run_interactive() {
                     continue;
                 }
                 let block = std::mem::take(&mut pending);
-                match session.eval(&block) {
+                let evals_before = session.stats.evals;
+                let errors_before = session.stats.errors;
+                let out = session.eval(&block);
+                if session.stats.evals > evals_before {
+                    last_outcome = Some(if session.stats.errors > errors_before {
+                        EvalOutcome::Failure
+                    } else {
+                        EvalOutcome::Success
+                    });
+                }
+                match out {
                     ReplOut::Exit => break,
                     ReplOut::Lines(lines) => {
                         for l in lines {
@@ -1335,6 +1371,29 @@ mod tests {
             ReplOut::Lines(lines) => lines,
             ReplOut::Exit => panic!("unexpected exit for {input:?}"),
         }
+    }
+
+    #[test]
+    fn prompt_color_follows_last_evaluation_outcome() {
+        use diagnostics::theme::AuraColor::{Green, Muted, Red};
+        assert_eq!(prompt_color(None), Muted);
+        assert_eq!(prompt_color(Some(EvalOutcome::Success)), Green);
+        assert_eq!(prompt_color(Some(EvalOutcome::Failure)), Red);
+
+        let theme = diagnostics::theme::AuraTheme { enabled: true, truecolor: true };
+        assert_eq!(prompt_for(theme, None), "\x1b[38;2;109;109;109m❯\x1b[0m ");
+        assert_eq!(
+            prompt_for(theme, Some(EvalOutcome::Success)),
+            "\x1b[38;2;97;255;202m❯\x1b[0m "
+        );
+        assert_eq!(
+            prompt_for(theme, Some(EvalOutcome::Failure)),
+            "\x1b[38;2;255;103;103m❯\x1b[0m "
+        );
+        assert_eq!(
+            prompt_for(diagnostics::theme::AuraTheme::plain(), Some(EvalOutcome::Failure)),
+            "❯ "
+        );
     }
 
     // A single test: `eval` owns its scratch directory for the length of the

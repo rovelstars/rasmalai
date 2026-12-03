@@ -1180,13 +1180,30 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut chunk = [0u8; 512];
+            let mut expected = None;
             loop {
+                if let Some(end) = expected {
+                    if request.len() >= end {
+                        break;
+                    }
+                }
                 match stream.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
                         request.extend_from_slice(&chunk[..n]);
-                        if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                            break;
+                        if expected.is_none() {
+                            if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&request[..pos]);
+                                let length = head.lines().find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    if name.eq_ignore_ascii_case("content-length") {
+                                        value.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                }).unwrap_or(0);
+                                expected = Some(pos + 4 + length);
+                            }
                         }
                     }
                     Err(_) => break,

@@ -228,13 +228,21 @@ pub fn build_bridge(
     if let Some(diagnostic) = crate::rustdep::infer::rejected_rust_items_with_promise(&items, &traits, &monomorphs, used.as_ref(), inputs.async_promise()).into_iter().next() {
         return Err(diagnostic);
     }
-    let (exports, keep_symbols, unsupported) = crate::rustdep::rustdoc::c_exports_with_promise(
+    let externals = inputs.opaque_paths_by_module();
+    let constructors = inputs.opaque_constructors_by_module();
+    let methods = inputs.opaque_methods_by_module();
+    let (exports, keep_symbols, unsupported) = crate::rustdep::rustdoc::c_exports_with_promise_methods(
         &items,
         &traits,
         &monomorphs,
         used.as_ref(),
         inputs.async_promise(),
         inputs.native_trace_enabled(),
+        inputs.main_class(),
+        &externals,
+        &constructors,
+        &methods,
+        &crate::rustdep::rustdoc::declared_media_modules(&inputs.requests),
     );
     if !unsupported.is_empty() {
         let wrappers = files.dir.join("wrappers");

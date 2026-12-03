@@ -116,6 +116,6 @@ fn generic_tagged_payload_carries_an_opaque_handle_and_a_value_struct() {
     }
     assert!(bridge.contains("crate::probe::Event<crate::probe::Token>"), "{bridge}");
     assert!(bridge.contains("crate::probe::Event::Token(__a0_0)"), "{bridge}");
-    assert!(bridge.contains("Box::into_raw(Box::new(__a0_0)) as i64"), "{bridge}");
+    assert!(bridge.contains("Box::into_raw(Box::new(__a0_0)) as *mut u8 as i64"), "{bridge}");
     assert!(bridge.contains("crate::probe::Event::Point(__a0_0)"), "{bridge}");
 }

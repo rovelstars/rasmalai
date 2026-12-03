@@ -85,10 +85,10 @@ stripped or wrapped:
 `fontconfig` remains a native system dependency because
 `FontContext::new` enumerates system fonts. The window and event loop now come
 from `wrappers/host_rust`, a package-relative Rust path source that uses winit.
-`host_cabi` is no longer a dependency of the app. The CPU renderer uses `vello_cpu`
-0.4 through a package-relative Rust path source to `wrappers/cpu`, so `cpu_cabi`
-is no longer a native dependency of the app. The old C ABI wrapper crates have
-been removed; only the Rust path sources and the shared `scene` crate remain.
+`host_cabi` is no longer a dependency of the app. The CPU renderer is rnx code
+that calls `vello_cpu` 0.4 directly through generated wrappers; there is no
+CPU wrapper crate or `cpu_cabi` dependency. The other Rust path sources and the
+shared `scene` crate remain for the host and media surfaces.
 The media surface uses
 `wrappers/media_rust` as a Rust path source with rfd, rodio, nokhwa, and
 ffmpeg-next. `media_cabi` is no longer a native dependency of the app. The

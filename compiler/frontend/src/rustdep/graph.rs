@@ -1,17 +1,91 @@
 use crate::checksum::Sha256;
 use crate::config::ConfigValue;
 use crate::deplock::rnx_string;
-use crate::project::{DependencySpec, ProjectConfig, RustSource};
+use crate::project::{DependencySpec, OpaqueConstructors, OpaqueMethods, ProjectConfig, RustSource};
 use crate::rustdep::bridge::{self, BridgeInputs, BridgeProfile, LtoMode};
 use crate::rustdep::toolchain::{self, ToolchainInfo};
 use diagnostics::{Code, Diagnostic};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const BRIDGE_ABI_VERSION: u32 = 6;
+pub const BRIDGE_ABI_VERSION: u32 = 7;
 pub const RUST_GRAPH_VERSION: u32 = 1;
 pub const BRIDGE_CRATE_NAME: &str = "rnx_rust_bridge";
+
+pub const OPAQUE_CONSTRUCTORS_KEY: &str = "@opaqueConstructors";
+pub const OPAQUE_METHODS_KEY: &str = "@opaqueMethods";
+pub const BITFLAGS_KEY: &str = "@bitflags";
+pub const EXTERNAL_VALUES_KEY: &str = "@externalValues";
+pub const MONOMORPHS_KEY: &str = "@monomorphs";
+
+fn push_encoded_field(out: &mut String, field: &str) {
+    out.push_str(&format!("{}:{field}", field.len()));
+}
+
+fn take_encoded_field<'a>(text: &'a str, cursor: &mut usize) -> Option<&'a str> {
+    let start = *cursor;
+    while text.as_bytes().get(*cursor).is_some_and(u8::is_ascii_digit) {
+        *cursor += 1;
+    }
+    if start == *cursor || text.as_bytes().get(*cursor) != Some(&b':') {
+        return None;
+    }
+    let len: usize = text[start..*cursor].parse().ok()?;
+    *cursor += 1;
+    let end = cursor.checked_add(len)?;
+    let field = text.get(*cursor..end)?;
+    *cursor = end;
+    Some(field)
+}
+
+pub fn encode_opaque_constructors(constructors: &OpaqueConstructors) -> String {
+    let mut out = String::new();
+    for (type_name, methods) in constructors {
+        push_encoded_field(&mut out, type_name);
+        push_encoded_field(&mut out, &methods.len().to_string());
+        for (name, signature) in methods {
+            push_encoded_field(&mut out, name);
+            push_encoded_field(&mut out, signature);
+        }
+    }
+    out
+}
+
+pub fn decode_opaque_constructors(text: &str) -> OpaqueConstructors {
+    let mut out = BTreeMap::new();
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let Some(type_name) = take_encoded_field(text, &mut cursor) else { break };
+        let Some(count) = take_encoded_field(text, &mut cursor)
+            .and_then(|value| value.parse::<usize>().ok())
+        else { break };
+        let methods = out.entry(type_name.to_string()).or_insert_with(BTreeMap::new);
+        for _ in 0..count {
+            let Some(name) = take_encoded_field(text, &mut cursor) else { break };
+            let Some(signature) = take_encoded_field(text, &mut cursor) else { break };
+            methods.insert(name.to_string(), signature.to_string());
+        }
+    }
+    out
+}
+
+pub fn encode_opaque_methods(methods: &OpaqueMethods) -> String {
+    let mut out = String::new();
+    for (type_name, entries) in methods {
+        push_encoded_field(&mut out, type_name);
+        push_encoded_field(&mut out, &entries.len().to_string());
+        for (name, signature) in entries {
+            push_encoded_field(&mut out, name);
+            push_encoded_field(&mut out, signature);
+        }
+    }
+    out
+}
+
+pub fn decode_opaque_methods(text: &str) -> OpaqueMethods {
+    decode_opaque_constructors(text)
+}
 
 fn canonical_lock_digest(key: &str, lock_bytes: &[u8]) -> String {
     let key_name = bridge::bridge_package_name(key);
@@ -29,9 +103,63 @@ pub struct RustGraphRequest {
     pub features: Vec<String>,
     pub default_features: bool,
     pub async_promise: bool,
+    pub main_class: Option<String>,
+    pub opaque_paths: BTreeMap<String, String>,
+}
+
+fn parse_monomorphs(text: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for spec in text.split(';') {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            continue;
+        }
+        let Some((name, args)) = spec.split_once('<') else { continue; };
+        let args = args.trim_end_matches('>');
+        let types: Vec<String> = args.split(',').map(|arg| arg.trim().to_string()).filter(|arg| !arg.is_empty()).collect();
+        if !types.is_empty() {
+            out.insert(name.trim().to_string(), types);
+        }
+    }
+    out
 }
 
 impl RustGraphRequest {
+    pub fn opaque_constructors(&self) -> OpaqueConstructors {
+        self.opaque_paths
+            .get(OPAQUE_CONSTRUCTORS_KEY)
+            .map(|text| decode_opaque_constructors(text))
+            .unwrap_or_default()
+    }
+
+    pub fn opaque_methods(&self) -> OpaqueMethods {
+        self.opaque_paths
+            .get(OPAQUE_METHODS_KEY)
+            .map(|text| decode_opaque_methods(text))
+            .unwrap_or_default()
+    }
+
+    pub fn bitflags(&self) -> BTreeSet<String> {
+        self.opaque_paths
+            .get(BITFLAGS_KEY)
+            .map(|text| text.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn external_values(&self) -> BTreeSet<String> {
+        self.opaque_paths
+            .get(EXTERNAL_VALUES_KEY)
+            .map(|text| text.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn monomorphs(&self) -> BTreeMap<String, Vec<String>> {
+        self.opaque_paths
+            .get(MONOMORPHS_KEY)
+            .map(|text| parse_monomorphs(text))
+            .unwrap_or_default()
+    }
+
     pub fn descriptor(&self) -> String {
         let mut s = format!("{}@{}", self.cargo_name, self.source.describe());
         if let Some(version) = &self.version {
@@ -40,6 +168,25 @@ impl RustGraphRequest {
         s.push_str(&format!(":{}", self.features.join(",")));
         s.push_str(if self.default_features { ":default" } else { ":no-default" });
         s.push_str(if self.async_promise { ":promise" } else { ":block" });
+        if let Some(main_class) = &self.main_class {
+            s.push_str(&format!(":main={main_class}"));
+        }
+        for (name, path) in &self.opaque_paths {
+            if name == OPAQUE_CONSTRUCTORS_KEY || name == OPAQUE_METHODS_KEY || name == BITFLAGS_KEY || name == EXTERNAL_VALUES_KEY || name == MONOMORPHS_KEY {
+                continue;
+            }
+            s.push_str(&format!(":opaque[{name}]={path}"));
+        }
+        for (type_name, methods) in self.opaque_constructors() {
+            for (name, signature) in methods {
+                s.push_str(&format!(":ctor[{type_name}.{name}]={signature}"));
+            }
+        }
+        for (type_name, methods) in self.opaque_methods() {
+            for (name, signature) in methods {
+                s.push_str(&format!(":method[{type_name}.{name}]={signature}"));
+            }
+        }
         s
     }
 }
@@ -96,7 +243,20 @@ pub fn requests_from_config(config: &ProjectConfig, root: &Path) -> Vec<RustGrap
         .dependencies
         .iter()
         .filter_map(|(name, spec)| match spec {
-            DependencySpec::Rust { package, source, version, features, default_features, async_promise, .. } => {
+            DependencySpec::Rust { package, source, version, features, default_features, async_promise, main_class, opaque_paths, opaque_constructors, opaque_methods, .. } => {
+                let mut paths = opaque_paths.clone();
+                if !opaque_constructors.is_empty() {
+                    paths.insert(
+                        OPAQUE_CONSTRUCTORS_KEY.to_string(),
+                        encode_opaque_constructors(opaque_constructors),
+                    );
+                }
+                if !opaque_methods.is_empty() {
+                    paths.insert(
+                        OPAQUE_METHODS_KEY.to_string(),
+                        encode_opaque_methods(opaque_methods),
+                    );
+                }
                 Some(RustGraphRequest {
                     name: name.clone(),
                     cargo_name: package.clone().unwrap_or_else(|| name.clone()),
@@ -106,6 +266,8 @@ pub fn requests_from_config(config: &ProjectConfig, root: &Path) -> Vec<RustGrap
                     features: features.clone(),
                     default_features: *default_features,
                     async_promise: *async_promise,
+                    main_class: main_class.clone(),
+                    opaque_paths: paths,
                 })
             }
             _ => None,
@@ -481,7 +643,14 @@ pub fn parse_rust_graph(value: &ConfigValue) -> Result<RustGraph, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_lock_digest;
+    use super::{canonical_lock_digest, parse_monomorphs};
+
+    #[test]
+    fn declared_monomorphs_parse_into_type_tuples() {
+        let parsed = parse_monomorphs("Size<f64>;EventLoop<(), ()>;");
+        assert_eq!(parsed["Size"], vec!["f64"]);
+        assert_eq!(parsed["EventLoop"], vec!["()", "()"]);
+    }
 
     #[test]
     fn lock_digest_ignores_the_bridge_cache_key() {

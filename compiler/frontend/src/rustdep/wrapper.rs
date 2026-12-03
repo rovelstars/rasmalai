@@ -681,6 +681,7 @@ mod tests {
             trait_bound_args: std::collections::BTreeMap::new(),
             trait_impls: std::sync::Arc::new(std::collections::BTreeSet::new()),
             alias_target: None,
+            owner_args: Vec::new(),
             rust_def_path: Vec::new(),
         }
     }
