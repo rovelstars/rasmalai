@@ -82,6 +82,8 @@ The fixed paths are:
 |---|---|
 | `GET /api/v0/packages` | catalog of package summaries |
 | `GET /api/v0/packages/<name>` (or `@<scope>/<name>`) | 302 to the latest versioned URL, never content |
+| `GET .../<name>/<sub-resource>` without a version | 302 to the same sub-resource at the latest version, for example `/chunks` |
+| `GET /api/packages/...` | 308 to the same path under `/api/v0/packages` |
 | `GET .../<name>@<version>` | pinned version; older `/<name>/<version>` path form 308-redirects here |
 | `GET .../<name>@<version>` | metadata: status, checksums, engine range, api/manifest/chunks/guides links |
 | `GET .../<version>/api` | the jsdoc snapshot JSON |
@@ -91,7 +93,7 @@ The fixed paths are:
 | `GET .../<name>@<version>/guides[/<slug>]` | guide index or one guide, 404 when the package ships none |
 | `GET /api/v0/advisories` | registry-signed advisory feed: active advisories plus `keyId`, `publicKey`, and `signature` |
 
-Version metadata and content chunks cache as immutable for a year; a missing name or version answers 404 JSON and a tombstoned version answers 410. The status of a version is the one part of that metadata that changes after the publish, so the server purges the version URLs when a yank or a takedown lands, and then reads the edge back: the purge counts as done only when the edge answers with the new state instead of the old copy. Without the purge credentials (`CF_ZONE_ID` and `CF_PURGE_TOKEN`) nothing is purged, and the one-year lifetime of the metadata route is the bound. Tooling that must see one consistent generation (stdlib seeding, stdlib docs, the playground) reads transport payloads under a fixed `?origin-direct=1` namespace instead of the bare URL; the server answers that namespace `no-store`, so it always reflects origin live truth and can never hold a stale generation.
+Version metadata and content chunks cache as immutable for a year with `Cache-Control: public, max-age=31536000, immutable`. Unversioned pointers, including the `/api/packages` alias, answer a 302 with `Cache-Control: public, max-age=86400, s-maxage=86400`, so a pointer can lag a publish by at most one day. A missing name or version answers 404 JSON and a tombstoned version answers 410. Every `/api` error is JSON with a `code` and a `message`, including unknown routes and framework errors, so clients never receive an HTML error page. The status of a version is the one part of that metadata that changes after the publish, so the server purges the version URLs when a yank or a takedown lands, and then reads the edge back: the purge counts as done only when the edge answers with the new state instead of the old copy. Without the purge credentials (`CF_ZONE_ID` and `CF_PURGE_TOKEN`) nothing is purged, and the one-year lifetime of the metadata route is the bound. Tooling that must see one consistent generation (stdlib seeding, stdlib docs, the playground) reads transport payloads under a fixed `?origin-direct=1` namespace instead of the bare URL; the server answers that namespace `no-store`, bypasses the edge cache, and always reflects origin live truth.
 
 The chunk manifest is served compressed to a client that asks for it, and the route answers with `Vary: accept-encoding` so the cache never hands one encoding to a client that asked for the other. A chunk digest is accepted in either case: an upper case digest is the same digest, not a missing chunk.
 
@@ -115,14 +117,14 @@ A version that ships no file index at all answers 404 `no-file-index` on the chu
 
 ### Playground stdlib prefetch
 
-The web playground carries no standard library inside its wasm engine either: engine download pre-resolves the pinned `@std` set at the engine version, preloads `@std/prelude`, then resolves each compilation in two phases. The engine reports the missing modules (`prelude` plus the transitive closure of the user's `@std/*` imports) and the page fetches them from the same site's registry before checking. Chunk bytes verify per-hash in the browser and persist in IndexedDB beside the engine bytes; versioned package URLs are immutable, so entries cache forever and only fall away when the engine version moves on. User code keeps the plain `@std/<module>` form throughout. No URL imports exist; all fetching is toolchain-initiated against the same domain.
+The web playground carries no standard library inside its wasm engine either: engine download preloads `@std/prelude`, then each compilation resolves in two phases. The engine reports the missing modules (`prelude` plus the transitive closure of the user's `@std/*` imports). The page follows an unversioned registry pointer for each package, reads the concrete version from the redirect, then fetches the chunk manifest and chunk bytes from that versioned path. Chunk bytes verify per hash in the browser and persist in IndexedDB beside the engine bytes under the resolved version. A new published version reaches the playground when the one-day pointer cache expires; old entries stay valid under their own versions. User code keeps the plain `@std/<module>` form throughout. No URL imports exist; all fetching is toolchain-initiated against the same domain.
 
 ## Status code reference
 
 | Status | Meaning | Body |
 |---|---|---|
 | `200` / `201` | version is live | metadata or stored manifest digest |
-| `302` | name without version | redirect to the latest versioned URL, never content |
+| `302` | name without version, or sub-resource without version | redirect to the latest versioned URL, never content |
 | `400` | bad input | `invalid package name`, `bad-range`, `admin yank needs a recorded security cause` |
 | `403` | not the owner | `package <name> is owned by someone else`, `scope @<scope> is not yours` |
 | `404` | missing name, version, guide, or file index | JSON error |

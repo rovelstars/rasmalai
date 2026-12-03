@@ -55,7 +55,6 @@ export function hasApi(): boolean {
 	return cached !== null;
 }
 
-export const ENGINE_VERSION = '0.4.0';
 export const STD_LICENSE = 'MIT';
 
 export interface StdModuleMeta {

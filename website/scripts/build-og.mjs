@@ -158,7 +158,7 @@ try {
 }
 
 try {
-	const res = await fetch(`${SITE}/api/packages`);
+	const res = await fetch(`${SITE}/api/v0/packages`);
 	if (!res.ok) throw new Error(`catalog ${res.status}`);
 	const body = await res.json();
 	const pkgs = Array.isArray(body.packages) ? body.packages : [];

@@ -1,7 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
-	import { ENGINE_VERSION, STD_MODULES } from '$lib/docs/stdlib';
+	import { STD_MODULES } from '$lib/docs/stdlib';
+	import { LATEST_REF } from '$lib/versions';
 	import { humanDate } from '$lib/packages-meta';
 	import { Search } from 'lucide-svelte';
 	import '$lib/styles/registry.css';
@@ -107,7 +108,7 @@
 			author: 'Rovel Stars',
 			license: 'MIT OR Apache-2.0',
 			keywords: ['stdlib'],
-			latest: ENGINE_VERSION,
+			latest: LATEST_REF,
 			updatedAt: 0,
 			versionCount: 1,
 			dependents: 0
@@ -315,7 +316,7 @@
 							<div class="reg-row-main">
 								<div class="reg-row-title">
 									<a href="/packages/{p.name}" class="reg-name">{p.name}</a>
-									<span class="reg-version">v{p.latest}</span>
+									<span class="reg-version">{p.latest === LATEST_REF ? 'latest' : `v${p.latest}`}</span>
 									<span class="reg-license">{p.license}</span>
 								</div>
 								<p class="reg-desc">{p.description}</p>

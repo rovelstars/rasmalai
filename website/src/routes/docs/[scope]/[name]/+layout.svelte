@@ -5,7 +5,8 @@
 	import DocsShell from '$lib/components/DocsShell.svelte';
 	import { STDLIB_ICONS } from '$lib/docs/nav';
 	import { buildPackagePageNav } from '$lib/docs/package-pages';
-	import { ENGINE_VERSION, stdApiModule, quickstartFor } from '$lib/docs/stdlib';
+	import { stdApiModule, quickstartFor } from '$lib/docs/stdlib';
+	import { LATEST_REF } from '$lib/versions';
 	import { encodeSnippet } from '$lib/playground/share';
 
 	let { children } = $props();
@@ -49,7 +50,7 @@
 			return null;
 		}
 	});
-	let version = $derived((page.data.version as string | undefined) ?? ENGINE_VERSION);
+	let version = $derived((page.data.version as string | undefined) ?? LATEST_REF);
 	let versions = $derived((page.data.versions as string[] | undefined) ?? [version]);
 	let latest = $derived((page.data.latest as string | undefined) ?? version);
 	function onVersionChange(event: Event) {
@@ -86,11 +87,11 @@
 					class="docs-version"
 				>
 					{#each versions as v}
-						<option value={v}>v{v}</option>
+						<option value={v}>{v === LATEST_REF ? 'latest' : `v${v}`}</option>
 					{/each}
 				</select>
 			{:else}
-				<span class="text-aura-faint" title="Documented version">v{version}</span>
+				<span class="text-aura-faint" title="Documented version">{version === LATEST_REF ? 'latest' : `v${version}`}</span>
 			{/if}
 			{#if tryCode}
 				<a

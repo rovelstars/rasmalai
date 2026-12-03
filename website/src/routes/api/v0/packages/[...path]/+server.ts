@@ -22,7 +22,7 @@ import {
 	packagePointerUrls
 } from '$lib/server/db';
 import { safeEqual, sessionUser, readSessionCookie, userScopes, checkBrowserOrigin } from '$lib/server/auth';
-import { specHeaders, splitNameVersion } from '$lib/server/registry';
+import { specHeaders, splitNameVersion, VERSION_RE } from '$lib/server/registry';
 import { CANONICAL_ORIGIN } from '$lib/site';
 import { sanitizeGuideHtml } from '$lib/server/sanitize';
 
@@ -41,7 +41,13 @@ function withdrawn(version: string, reason: string) {
 	);
 }
 
-function parsePath(path: string): { full: string; rest: string[] } | null {
+interface ParsedPath {
+	full: string;
+	rest: string[];
+	pinned: boolean;
+}
+
+function parsePath(path: string): ParsedPath | null {
 	const segs = path.split('/').filter(Boolean);
 	if (segs.length === 0) return null;
 	const scoped = segs[0].startsWith('@');
@@ -53,9 +59,9 @@ function parsePath(path: string): { full: string; rest: string[] } | null {
 	const full = scopeSeg ? `${scopeSeg}/${nv.name}` : nv.name;
 	if (!parsePackageName(full)) return null;
 	if (nv.version) {
-		return { full, rest: [nv.version, ...tail] };
+		return { full, rest: [nv.version, ...tail], pinned: true };
 	}
-	return { full, rest: tail };
+	return { full, rest: tail, pinned: false };
 }
 
 function readWithdrawReason(manifestJson: string): string {
@@ -145,16 +151,28 @@ export async function GET({ params, platform, setHeaders, url }) {
 	const env = (platform?.env ?? {}) as Record<string, string | undefined>;
 	const parsed = parsePath(params.path ?? '');
 	if (!parsed) return notFound('invalid package path');
-	const { full, rest } = parsed;
+	const { full, rest, pinned } = parsed;
 
-	if (rest.length === 0) {
+	if (!pinned) {
+		if (VERSION_RE.test(rest[0] ?? '')) {
+			const legacy = rest.slice(1).length === 0 ? '' : `/${rest.slice(1).join('/')}`;
+			return new Response(null, {
+				status: 308,
+				headers: {
+					Location: `/api/v0/packages/${full}@${rest[0]}${legacy}${url.search}`,
+					'Cache-Control': 'public, max-age=86400, s-maxage=86400',
+					...specHeaders()
+				}
+			});
+		}
 		const latest = await getLatestVersion(env, full);
 		if (!latest) return notFound(`package ${full} does not exist`);
+		const suffix = rest.length === 0 ? '' : `/${rest.join('/')}`;
 		return new Response(null, {
 			status: 302,
 			headers: {
-				Location: `/api/v0/packages/${full}/${latest}`,
-				'Cache-Control': 'public, max-age=300, s-maxage=300',
+				Location: `/api/v0/packages/${full}@${latest}${suffix}${url.search}`,
+				'Cache-Control': 'public, max-age=86400, s-maxage=86400',
 				...specHeaders()
 			}
 		});
@@ -370,7 +388,7 @@ async function readRequestId(request: Request): Promise<string> {
 export async function POST({ params, request, platform, url }) {
 	const env = (platform?.env ?? {}) as Record<string, string | undefined>;
 	const parsed = parsePath(params.path ?? '');
-	if (!parsed) return notFound('invalid package path');
+	if (!parsed || !parsed.pinned) return notFound('invalid package path');
 	const { full, rest } = parsed;
 	const [version, action] = rest;
 	if (!version || (action !== 'yank' && action !== 'takedown' && action !== 'unpublish') || rest.length !== 2) {

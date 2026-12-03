@@ -1989,7 +1989,16 @@ export async function purgeUrls(
 
 export function packagePointerUrls(origin: string, full: string, version?: string): string[] {
 	const base = origin.replace(/\/$/, '');
-	const urls = [`${base}/api/v0/packages`, `${base}/api/v0/packages/${full}`];
+	const urls = [
+		`${base}/api/v0/packages`,
+		`${base}/api/v0/packages/${full}`,
+		`${base}/api/packages`,
+		`${base}/api/packages/${full}`
+	];
+	for (const sub of ['api', 'manifest', 'chunks', 'guides']) {
+		urls.push(`${base}/api/v0/packages/${full}/${sub}`);
+		urls.push(`${base}/api/packages/${full}/${sub}`);
+	}
 	if (version) {
 		urls.push(`${base}/api/v0/packages/${full}@${version}`);
 		urls.push(`${base}/api/v0/packages/${full}@${version}/api`);

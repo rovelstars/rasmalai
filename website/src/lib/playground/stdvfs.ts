@@ -9,6 +9,7 @@
 // IndexedDB beside the engine bytes forever.
 
 import { CANONICAL_ORIGIN } from '$lib/site';
+import { LATEST_REF } from '$lib/versions';
 
 export interface ChunkEntry {
 	name: string;
@@ -20,6 +21,8 @@ export interface ChunkEntry {
 export const STD_DB = 'rnx-engine';
 export const STD_STORE = 'std';
 const STD_KEY_PREFIX = 'std::';
+const VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const RESOLVED_BASES = new Map<string, string>();
 // TODO: lower this once account management is real and the analyzer can
 // stream a package instead of holding the whole tree in memory.
 const MAX_STD_MODULE_BYTES = 5 * 1024 * 1024;
@@ -294,25 +297,50 @@ async function writeStdCache(db: IDBDatabase, version: string, rest: string, sou
 	});
 }
 
-export async function sweepStaleStd(db: IDBDatabase, version: string): Promise<void> {
-	return new Promise((resolve) => {
-		try {
-			const tx = db.transaction(STD_STORE, 'readwrite');
-			const store = tx.objectStore(STD_STORE);
-			const req = store.getAllKeys();
-			req.onsuccess = () => {
-				for (const k of req.result) {
-					if (typeof k === 'string' && k.startsWith(STD_KEY_PREFIX) && !k.startsWith(stdKey(version, ''))) {
-						store.delete(k);
-					}
-				}
-				resolve();
-			};
-			req.onerror = () => resolve();
-		} catch {
-			resolve();
-		}
-	});
+function baseFor(rest: string, version: string, origin: string): string {
+	const suffix = version === LATEST_REF ? '' : `@${version}`;
+	return `${origin}/api/v0/packages/${stdPackageOf(rest)}${suffix}`;
+}
+
+export async function resolveStdBase(
+	full: string,
+	origin: string,
+	fetchImpl: typeof fetch = fetch
+): Promise<string> {
+	const key = `${origin}|${full}`;
+	const hit = RESOLVED_BASES.get(key);
+	if (hit) return hit;
+	const pointer = `${origin}/api/v0/packages/${full}`;
+	const res = await fetchImpl(pointer);
+	const redirected = res.status >= 300 && res.status < 400;
+	if (!res.ok && !redirected) {
+		throw new Error(`stdlib resolve failed: ${full} answered HTTP ${res.status}`);
+	}
+	const final = new URL(res.headers.get('location') || res.url || pointer, pointer);
+	const marker = `/api/v0/packages/${full}@`;
+	const at = final.pathname.indexOf(marker);
+	const version = at < 0 ? '' : final.pathname.slice(at + marker.length).split('/')[0] ?? '';
+	if (!VERSION_RE.test(version)) {
+		throw new Error(`stdlib resolve failed: ${full} redirect did not name a stable version`);
+	}
+	const base = `${origin}/api/v0/packages/${full}@${version}`;
+	RESOLVED_BASES.set(key, base);
+	return base;
+}
+
+function versionOfBase(base: string): string {
+	return base.slice(base.lastIndexOf('@') + 1);
+}
+
+async function stdBase(
+	rest: string,
+	version: string,
+	origin: string,
+	fetchImpl: typeof fetch
+): Promise<string> {
+	return version === LATEST_REF
+		? resolveStdBase(stdPackageOf(rest), origin, fetchImpl)
+		: baseFor(rest, version, origin);
 }
 
 export async function fetchStdModule(
@@ -323,10 +351,10 @@ export async function fetchStdModule(
 	fallbackOrigin?: string
 ): Promise<string> {
 	try {
-		return await fetchStdModuleFrom(rest, version, origin, fetchImpl);
+		return await fetchStdModuleFrom(rest, await stdBase(rest, version, origin, fetchImpl), fetchImpl);
 	} catch (e) {
 		if (fallbackOrigin && fallbackOrigin !== origin && isHttp404(e)) {
-			return await fetchStdModuleFrom(rest, version, fallbackOrigin, fetchImpl);
+			return await fetchStdModuleFrom(rest, await stdBase(rest, version, fallbackOrigin, fetchImpl), fetchImpl);
 		}
 		throw e;
 	}
@@ -338,12 +366,11 @@ function isHttp404(e: unknown): boolean {
 
 async function fetchStdModuleFrom(
 	rest: string,
-	version: string,
-	origin: string,
+	base: string,
 	fetchImpl: typeof fetch
 ): Promise<string> {
 	const full = stdPackageOf(rest);
-	const base = `${origin}/api/v0/packages/${full}@${version}`;
+	const label = base.slice(base.indexOf('/api/v0/packages/') + '/api/v0/packages/'.length);
 	// Tooling reads under a fixed `?origin-direct=1` namespace instead of
 	// the bare URL. Shared edge caches can hold manifest generations
 	// whose chunks no longer match resolve integrity, and client
@@ -354,7 +381,7 @@ async function fetchStdModuleFrom(
 	// in IndexedDB.
 	const manifestRes = await fetchImpl(`${base}/chunks?origin-direct=1`);
 	if (!manifestRes.ok) {
-		throw new Error(`stdlib fetch failed: ${full}@${version} chunks manifest answered HTTP ${manifestRes.status}`);
+		throw new Error(`stdlib fetch failed: ${label} chunks manifest answered HTTP ${manifestRes.status}`);
 	}
 	let entries: ChunkEntry[];
 	try {
@@ -362,15 +389,15 @@ async function fetchStdModuleFrom(
 		if (!Array.isArray(body.entries) || !body.entries.every(isChunkEntry)) throw new Error('bad shape');
 		entries = body.entries as ChunkEntry[];
 	} catch {
-		throw new Error(`stdlib fetch failed: ${full}@${version} chunks manifest is malformed`);
+		throw new Error(`stdlib fetch failed: ${label} chunks manifest is malformed`);
 	}
 	const entry = findFileEntry(entries, entryCandidates(rest));
 	if (!entry) {
-		throw new Error(`stdlib fetch failed: ${full}@${version} ships no ${entryCandidates(rest)[0]}`);
+		throw new Error(`stdlib fetch failed: ${label} ships no ${entryCandidates(rest)[0]}`);
 	}
 	const parts = await Promise.all(
 		entry.chunks.map(async (hash) => {
-			if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error(`stdlib fetch failed: bad chunk hash in ${full}@${version}`);
+			if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error(`stdlib fetch failed: bad chunk hash in ${label}`);
 			// Same origin-direct namespace as the manifest fetch above:
 			// the salted key is always populated from origin, so chunk
 			// bytes match the manifest generation by construction (and are
@@ -402,12 +429,21 @@ export async function ensureStdModule(
 	// Local dev serves the working copy instead of a pinned registry
 	// package. Skip IndexedDB so a stdlib edit is visible on the next run.
 	const dev = isDevOrigin(origin);
+	let cacheVersion = version;
+	if (version === LATEST_REF) {
+		try {
+			cacheVersion = versionOfBase(await resolveStdBase(stdPackageOf(rest), origin, fetchImpl));
+		} catch (e) {
+			if (!fallbackOrigin || fallbackOrigin === origin || !isHttp404(e)) throw e;
+			cacheVersion = versionOfBase(await resolveStdBase(stdPackageOf(rest), fallbackOrigin, fetchImpl));
+		}
+	}
 	if (db && !dev) {
-		const cached = await readStdCache(db, version, rest);
+		const cached = await readStdCache(db, cacheVersion, rest);
 		if (cached !== null) return cached;
 	}
 	const source = await fetchStdModule(rest, version, origin, fetchImpl, fallbackOrigin);
-	if (db && !dev) await writeStdCache(db, version, rest, source);
+	if (db && !dev) await writeStdCache(db, cacheVersion, rest, source);
 	return source;
 }
 

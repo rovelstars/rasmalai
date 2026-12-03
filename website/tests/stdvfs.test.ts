@@ -13,6 +13,7 @@ import {
 	stdPackageOf,
 	type ChunkEntry
 } from '../src/lib/playground/stdvfs.ts';
+import { LATEST_REF } from '../src/lib/versions.ts';
 import { createHash } from 'node:crypto';
 
 describe('stdvfs package mapping', () => {
@@ -189,6 +190,52 @@ describe('fetchStdModule', () => {
 			/HTTP 410/
 		);
 		assert.equal(calls, 1);
+	});
+});
+
+describe('unversioned stdlib pointer', () => {
+	function pointerFetch(version: string, finalPath: string, inner: typeof fetch, seen: string[]): typeof fetch {
+		return (async (input: string | URL | Request) => {
+			const url = String(input);
+			seen.push(url);
+			if (new URL(url).pathname === finalPath) {
+				const res = new Response('', { status: 302 });
+				Object.defineProperty(res, 'url', {
+					value: `https://example.test${finalPath}@${version}`
+				});
+				return res;
+			}
+			return inner(url);
+		}) as typeof fetch;
+	}
+
+	it('follows the pointer to the concrete version before reading chunks', async () => {
+		const src = new TextEncoder().encode('export fn get(): Int { return 0; }\n');
+		const hash = createHash('sha256').update(src).digest('hex');
+		const inner = mockFetch(new Map([['src/http.rnx', src]]), new Map([[hash, src]]));
+		const seen: string[] = [];
+		const fetchImpl = pointerFetch('0.3.7', '/api/v0/packages/@std/net', inner as typeof fetch, seen);
+		const text = await fetchStdModule('net/http', LATEST_REF, 'https://example.test', fetchImpl);
+		assert.equal(text, new TextDecoder().decode(src));
+		assert.equal(seen[0], 'https://example.test/api/v0/packages/@std/net');
+		assert.ok(
+			seen.some((u) => u === 'https://example.test/api/v0/packages/@std/net@0.3.7/chunks?origin-direct=1')
+		);
+		assert.ok(
+			seen.some((u) => u === `https://example.test/api/v0/packages/@std/net@0.3.7/chunk/${hash}?origin-direct=1`)
+		);
+	});
+
+	it('fails closed when the pointer does not name a version', async () => {
+		const seen: string[] = [];
+		const fetchImpl = (async (input: string | URL | Request) => {
+			const url = String(input);
+			seen.push(url);
+			const res = new Response('', { status: 302 });
+			Object.defineProperty(res, 'url', { value: 'https://example.test/api/v0/packages/@std/web' });
+			return res;
+		}) as typeof fetch;
+		await assert.rejects(fetchStdModule('web', LATEST_REF, 'https://example.test', fetchImpl), /did not name a stable version/);
 	});
 });
 

@@ -1,5 +1,6 @@
 import type { PlaygroundRunner, RunResult } from '$lib/playground/runner';
-import { ensureStdForSource, ensureStdModule, openStdDb, resolveRegistryOrigin, sweepStaleStd } from '$lib/playground/stdvfs';
+import { ensureStdForSource, ensureStdModule, openStdDb, resolveRegistryOrigin } from '$lib/playground/stdvfs';
+import { LATEST_REF } from '$lib/versions';
 
 export type EngineState = 'unloaded' | 'downloading' | 'ready' | 'running' | 'complete' | 'error';
 
@@ -164,7 +165,6 @@ class Engine {
 	private runner: PlaygroundRunner | null = null;
 	private loading: Promise<void> | null = null;
 	private RunnerClass: typeof PlaygroundRunner | null = null;
-	private stdPin: string | null = null;
 	private stdDb: IDBDatabase | null = null;
 
 	get loaded(): boolean {
@@ -385,18 +385,16 @@ class Engine {
 	private async preloadStdlib(): Promise<void> {
 		if (!this.runner) return;
 		this.stdDb = await openStdDb();
-		this.stdPin = await this.runner.stdPin();
 		const origin = this.registryOrigins();
-		const prelude = await ensureStdModule('prelude', this.stdPin, origin.origin, this.stdDb, fetch, origin.fallback);
+		const prelude = await ensureStdModule('prelude', LATEST_REF, origin.origin, this.stdDb, fetch, origin.fallback);
 		await this.runner.stdProvide('prelude', prelude);
-		if (this.stdDb && this.stdPin) await sweepStaleStd(this.stdDb, this.stdPin);
 	}
 
 	private async ensureStd(source: string): Promise<void> {
-		if (!this.runner || !this.stdPin) return;
+		if (!this.runner) return;
 		try {
 			const origins = this.registryOrigins();
-			await ensureStdForSource(this.runner, source, this.stdPin, origins.origin, this.stdDb, fetch, origins.fallback);
+			await ensureStdForSource(this.runner, source, LATEST_REF, origins.origin, this.stdDb, fetch, origins.fallback);
 		} catch (e) {
 			if (e instanceof Error && /timed out|did not converge/.test(e.message)) throw e;
 			// Transient fetch failures stay non-fatal (retried on the next
