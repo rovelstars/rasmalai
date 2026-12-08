@@ -9808,6 +9808,7 @@ fn generate_trait_impl(
                 statements.push(format!("{rnx_name}({})", forwarded.join(", ")));
             }
             let invalidation = wrapped.iter().map(|(index, _)| format!("__w{index}.handle = 0;"))
+                .chain(tagged.iter().map(|index| format!("__buf{index}.handle = 0;")))
                 .collect::<Vec<_>>().join("\n    ");
             format!("({raw_params}): Void => {{\n    {}\n    {invalidation}\n}}",
                 statements.join("\n    "))
@@ -16600,6 +16601,52 @@ mod tests {
             ),
             Some("T?".to_string())
         );
+    }
+
+    #[test]
+    fn tagged_trait_callback_buffer_handle_is_released_after_decode() {
+        let mut command = item("Command", Vec::new(), None);
+        command.kind = RustItemKind::Enum;
+        command.path = vec!["probe".to_string(), "Command".to_string()];
+        command.shape = Some(TypeShape::Enum {
+            type_params: Vec::new(),
+            variants: vec![
+                ("Nop".to_string(), Vec::new()),
+                ("Add".to_string(), vec![RnxTy::I32, RnxTy::I32]),
+            ],
+            field_names: BTreeMap::new(),
+        });
+        let def = TraitDef {
+            crate_name: None,
+            name: "Handler".to_string(),
+            path: vec!["probe".to_string(), "Handler".to_string()],
+            rust_path: "crate::probe::Handler".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: vec![TraitMethodDef {
+                name: "on_command".to_string(),
+                sig: FnSig {
+                    params: vec![
+                        ("self".to_string(), named("Self")),
+                        ("command".to_string(), named("Command")),
+                    ],
+                    result: None,
+                },
+                doc: String::new(),
+                callback_params: BTreeMap::new(),
+                has_body: false,
+            }],
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let mut caller = item("drive", vec![("handler".to_string(), named("H"))], None);
+        caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
+        let lowered = lower_module("probe", &[command, caller], &[def], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let register = lowered.fns.iter().find(|entry| entry.symbol == "rnx_probe_handler_impl_register").unwrap();
+        assert!(register.wrapper_body.contains("let __buf0 = new ByteBuffer(__raw0)"), "{}", register.wrapper_body);
+        assert!(register.wrapper_body.contains("__buf0.handle = 0;"), "{}", register.wrapper_body);
     }
 
     #[test]
