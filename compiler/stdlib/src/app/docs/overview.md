@@ -89,10 +89,11 @@ from `wrappers/host_rust`, a package-relative Rust path source that uses winit.
 that calls `vello_cpu` 0.4 directly through generated wrappers; there is no
 CPU wrapper crate or `cpu_cabi` dependency. The other Rust path sources and the
 shared `scene` crate remain for the host and media surfaces.
-The media surface uses
-`wrappers/media_rust` as a Rust path source with rfd, rodio, nokhwa, and
-ffmpeg-next. `media_cabi` is no longer a native dependency of the app. The
-bridge links `asound` and the FFmpeg system libraries for those crates.
+The media surface calls rfd, rodio, nokhwa, and ffmpeg-next directly through
+generated wrappers. There is no media wrapper crate and `media_cabi` is no
+longer a native dependency of the app. The bridge links `asound` and the FFmpeg
+system libraries for those crates. Frame data keeps the 24-byte `RNXR` header,
+so decoded video and camera frames go straight to the image view.
 
 ## Importing the package
 

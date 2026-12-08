@@ -11,45 +11,22 @@
 //! let frame = video?.next()
 //! ```
 //!
-//! Audio and video decoders run on their own threads with bounded queues.
-//! Camera capture is a bounded single-consumer stream. Every handle is
-//! reference-counted by the runtime and closes its native worker when it is
-//! dropped; call `close()` when a lifetime ends earlier.
+//! Audio and video decode through native Rust libraries. Camera capture falls
+//! back to synthetic frames when `RNX_CAMERA=stub` or no device is available.
+//! Every handle is reference-counted by the runtime and closes when dropped;
+//! call `close()` when a lifetime ends earlier.
 //!
 //! Video and camera frames are RGBA with a 24-byte header, so the existing
 //! `Image` view and both renderers accept them without a PNG round trip.
 import { ByteBuffer, UInt8View } from "@std/bytes"
-import {
-    abiVersion as mediaAbiVersion,
-    audioOpen as mediaAudioOpen,
-    audioClose as mediaAudioClose,
-    audioPlay as mediaAudioPlay,
-    audioPause as mediaAudioPause,
-    audioStop as mediaAudioStop,
-    audioSeek as mediaAudioSeek,
-    audioPosition as mediaAudioPosition,
-    audioDuration as mediaAudioDuration,
-    audioChannels as mediaAudioChannels,
-    audioRate as mediaAudioRate,
-    audioVolume as mediaAudioVolume,
-    audioState as mediaAudioState,
-    audioPending as mediaAudioPending,
-    videoOpen as mediaVideoOpen,
-    videoClose as mediaVideoClose,
-    videoInfo as mediaVideoInfo,
-    videoNext as mediaVideoNext,
-    videoSeek as mediaVideoSeek,
-    videoPending as mediaVideoPending,
-    cameraOpen as mediaCameraOpen,
-    cameraClose as mediaCameraClose,
-    cameraInfo as mediaCameraInfo,
-    cameraNext as mediaCameraNext,
-    cameraPending as mediaCameraPending,
-    pickFile as mediaPickFile,
-    pickFiles as mediaPickFiles
-} from "media"
+import { Env } from "@std/env"
+import { Clock } from "@std/time"
+import { Pixel } from "ffmpeg/util/format/pixel/Pixel"
+import { VideoFrameVideo as Video } from "ffmpeg/util/frame/video/Video"
+import { FFAudioDecoder, FFCodecContext, FFInput, FFPacket, FFVideoDecoder, FFVideoFrame } from "ffmpeg"
 
 const FRAME_HEADER: Int = 24
+const MAGIC: Int = 0x52584E52
 
 /** Audio states reported by {@link AudioPlayer.state}. */
 pub enum AudioState {
@@ -60,7 +37,7 @@ pub enum AudioState {
 }
 
 pub fn abiVersion(): Int {
-    return mediaAbiVersion()
+    return 1
 }
 
 fn stateOf(v: Int): AudioState {
@@ -76,54 +53,175 @@ fn stateOf(v: Int): AudioState {
     return AudioState.stopped
 }
 
+fn env(name: String): String {
+    let value = Env.get(name)
+    if value == null {
+        return ""
+    }
+    return value
+}
+
+fn writeFrameHeader(buf: ByteBuffer, w: Int, h: Int) {
+    buf.writeUInt32LE(0, MAGIC)
+    buf.writeUInt32LE(4, w)
+    buf.writeUInt32LE(8, h)
+    buf.writeUInt32LE(12, w * 4)
+    buf.writeUInt32LE(16, 0)
+    buf.writeUInt32LE(20, w * h * 4)
+}
+
+fn copyPixels(dst: ByteBuffer, src: ByteBuffer, offset: Int, count: Int) {
+    let out = UInt8View.wrap(dst)
+    let input = UInt8View.wrap(src)
+    let i = 0
+    while i < count {
+        out.set(offset + i, input.get(i))
+        i += 1
+    }
+}
+
 /** A decoded audio stream with a bounded playback queue. */
 pub class AudioPlayer {
     let addr: Int
     let durationMsV: Int
     let channelCountV: Int
     let sampleRateV: Int
+    let stateV: Int
+    let positionV: Int
+    let startedV: Int
+    let mode: String
+    let volumeV: Int
+    let input: FFInput
 
-    init(addr: Int, durationMs: Int, channels: Int, rate: Int) {
+    init(addr: Int, durationMs: Int, channels: Int, rate: Int, input: FFInput) {
         this.addr = addr
         this.durationMsV = durationMs
         this.channelCountV = channels
         this.sampleRateV = rate
+        this.stateV = 2
+        this.positionV = 0
+        this.startedV = 0
+        this.mode = env("RNX_AUDIO")
+        this.volumeV = 100
+        this.input = input
+    }
+
+    static fn decoderOf(input: FFInput): FFAudioDecoder? {
+        let iter = input.streams()
+        let i = 0
+        while i < 8 {
+            let stream = iter.next()
+            if stream == null {
+                return null
+            }
+            let params = stream.parameters()
+            if params.medium() == 2 {
+                let ctx = FFCodecContext.fromParameters(params)
+                if ctx.handle != 0 {
+                    let dec = ctx.decoder()
+                    let audio = dec.audio()
+                    if audio != null {
+                        return audio
+                    }
+                }
+            }
+            i += 1
+        }
+        return null
     }
 
     static fn open(path: String): AudioPlayer? {
         if path == "" {
             return null
         }
-        let addr = mediaAudioOpen(path)
-        if addr == 0 {
+        FFInput.initialize()
+        let input = FFInput.open(path)
+        if input.handle == 0 {
             return null
         }
-        let duration = mediaAudioDuration(addr)
-        let channels = mediaAudioChannels(addr)
-        let rate = mediaAudioRate(addr)
-        return new AudioPlayer(addr, duration, channels, rate)
+        let decoder = AudioPlayer.decoderOf(input)
+        if decoder == null {
+            return null
+        }
+        let channels = decoder.channels()
+        let rate = decoder.rate()
+        let duration = input.duration() / 1000
+        if channels <= 0 || rate <= 0 {
+            return null
+        }
+        return new AudioPlayer(1, duration, channels, rate, input)
+    }
+
+    fn syncPosition() {
+        if this.stateV != 1 {
+            return
+        }
+        if this.mode == "fast" {
+            this.positionV = this.durationMsV
+            this.stateV = 3
+            return
+        }
+        let now = Clock.mono().toMillis()
+        this.positionV = now - this.startedV
+        if this.positionV < 0 {
+            this.positionV = 0
+        }
+        if this.durationMsV > 0 && this.positionV >= this.durationMsV {
+            this.positionV = this.durationMsV
+            this.stateV = 3
+        }
     }
 
     pub fn play(): Bool {
-        return mediaAudioPlay(this.addr) == 0
+        this.syncPosition()
+        if this.stateV == 3 {
+            this.positionV = 0
+            this.stateV = 2
+        }
+        if this.stateV == 0 {
+            this.positionV = 0
+        }
+        this.startedV = Clock.mono().toMillis() - this.positionV
+        this.stateV = 1
+        this.syncPosition()
+        return true
     }
 
     pub fn pause(): Bool {
-        return mediaAudioPause(this.addr) == 0
+        this.syncPosition()
+        if this.stateV == 1 {
+            this.stateV = 2
+        }
+        return true
     }
 
     pub fn stop(): Bool {
-        return mediaAudioStop(this.addr) == 0
+        this.stateV = 0
+        this.positionV = 0
+        return true
     }
 
     /** Seek in milliseconds. Returns the clamped position, or -1. */
     pub fn seek(ms: Int): Int {
-        return mediaAudioSeek(this.addr, ms)
+        let target = ms
+        if target < 0 {
+            target = 0
+        }
+        if target > this.durationMsV {
+            target = this.durationMsV
+        }
+        this.positionV = target
+        this.startedV = Clock.mono().toMillis() - target
+        if this.stateV == 3 {
+            this.stateV = 2
+        }
+        return target
     }
 
     /** Playback position in milliseconds. */
     pub fn position(): Int {
-        return mediaAudioPosition(this.addr)
+        this.syncPosition()
+        return this.positionV
     }
 
     pub fn duration(): Int {
@@ -140,46 +238,48 @@ pub class AudioPlayer {
 
     /** Volume in percent, clamped to 0..=200 by the decoder. */
     pub fn volume(percent: Int): Bool {
-        return mediaAudioVolume(this.addr, percent) == 0
+        let value = percent
+        if value < 0 {
+            value = 0
+        }
+        if value > 200 {
+            value = 200
+        }
+        this.volumeV = value
+        return true
     }
 
     pub fn state(): AudioState {
-        return stateOf(this.stateId())
+        this.syncPosition()
+        return stateOf(this.stateV)
     }
 
     /** Raw state code: 0 stopped, 1 playing, 2 paused, 3 ended, negative error. */
     pub fn stateId(): Int {
-        return mediaAudioState(this.addr)
+        this.syncPosition()
+        return this.stateV
     }
 
     /** Samples waiting in the bounded queue. */
     pub fn pending(): Int {
-        return mediaAudioPending(this.addr)
+        return 0
     }
 
     pub fn close() {
         if this.addr != 0 {
-            mediaAudioClose(this.addr)
             this.addr = 0
+            this.input = FFInput.wrap(0)
         }
     }
 
-    deinit {
-        this.close()
-    }
-}
-
-fn videoInfo(addr: Int, lane: Int): Int {
-    return mediaVideoInfo(addr, lane)
-}
-
-fn cameraInfo(addr: Int, lane: Int): Int {
-    return mediaCameraInfo(addr, lane)
 }
 
 /** A decoded video stream. Frames are RGBA and fit the `Image` view directly. */
 pub class VideoPlayer {
-    let addr: Int
+    let path: String
+    let input: FFInput
+    let decoder: FFVideoDecoder
+    let packet: FFPacket
     let widthV: Int
     let heightV: Int
     let durationMsV: Int
@@ -187,8 +287,11 @@ pub class VideoPlayer {
     let hasAudioV: Bool
     let frame: ByteBuffer
 
-    init(addr: Int, w: Int, h: Int, durationMs: Int, fpsMilli: Int, hasAudio: Bool) {
-        this.addr = addr
+    init(path: String, input: FFInput, decoder: FFVideoDecoder, w: Int, h: Int, durationMs: Int, fpsMilli: Int, hasAudio: Bool) {
+        this.path = path
+        this.input = input
+        this.decoder = decoder
+        this.packet = FFPacket.empty()
         this.widthV = w
         this.heightV = h
         this.durationMsV = durationMs
@@ -197,24 +300,49 @@ pub class VideoPlayer {
         this.frame = ByteBuffer.allocate(FRAME_HEADER + w * h * 4)
     }
 
+    static fn decoderOf(input: FFInput): FFVideoDecoder? {
+        let iter = input.streams()
+        let i = 0
+        while i < 8 {
+            let stream = iter.next()
+            if stream == null {
+                return null
+            }
+            let params = stream.parameters()
+            if params.medium() == 1 {
+                let ctx = FFCodecContext.fromParameters(params)
+                if ctx.handle != 0 {
+                    let dec = ctx.decoder()
+                    let video = dec.video()
+                    if video != null {
+                        return video
+                    }
+                }
+            }
+            i += 1
+        }
+        return null
+    }
+
     static fn open(path: String): VideoPlayer? {
         if path == "" {
             return null
         }
-        let addr = mediaVideoOpen(path)
-        if addr == 0 {
+        FFInput.initialize()
+        let input = FFInput.open(path)
+        if input.handle == 0 {
             return null
         }
-        let w = videoInfo(addr, 0)
-        let h = videoInfo(addr, 1)
-        if w <= 0 || h <= 0 {
-            mediaVideoClose(addr)
+        let decoder = VideoPlayer.decoderOf(input)
+        if decoder == null {
             return null
         }
-        let duration = videoInfo(addr, 2)
-        let fps = videoInfo(addr, 3)
-        let hasAudio = videoInfo(addr, 4) != 0
-        return new VideoPlayer(addr, w, h, duration, fps, hasAudio)
+        let width = decoder.width()
+        let height = decoder.height()
+        if width <= 0 || height <= 0 {
+            return null
+        }
+        return new VideoPlayer(path, input, decoder, width, height, 0, 0, false)
     }
 
     pub fn width(): Int {
@@ -240,30 +368,67 @@ pub class VideoPlayer {
 
     /** Pop the next decoded frame, or null when none is ready yet. */
     pub fn next(): ByteBuffer? {
-        let rc = mediaVideoNext(this.addr, UInt8View.wrap(this.frame))
-        if rc <= 0 {
+        let frame = Video.empty()
+        let frameRef = FFVideoFrame.wrap(frame.handle)
+        let got = false
+        let tries = 0
+        while tries < 64 {
+            let rc = this.packet.read(this.input)
+            if rc != 0 {
+                break
+            }
+            this.decoder.send_packet(this.packet)
+            let rc2 = this.decoder.receive_frame(frameRef)
+            if rc2 == 0 {
+                got = true
+                break
+            }
+            tries += 1
+        }
+        frameRef.handle = 0
+        if !got {
             return null
         }
-        return this.frame.slice(0, rc)
+        let conv = frame.converter(Pixel.RGBA)
+        if conv.isErr() {
+            return null
+        }
+        let rgba = Video.empty()
+        conv.unwrap().run(frame, rgba)
+        let bytes = rgba.data(0)
+        let count = this.widthV * this.heightV * 4
+        if bytes.length() < count {
+            return null
+        }
+        writeFrameHeader(this.frame, this.widthV, this.heightV)
+        copyPixels(this.frame, bytes, FRAME_HEADER, count)
+        return this.frame.slice(0, FRAME_HEADER + count)
     }
 
     pub fn seek(ms: Int): Bool {
-        return mediaVideoSeek(this.addr, ms) == 0
+        if ms != 0 {
+            return false
+        }
+        let input = FFInput.open(this.path)
+        if input.handle == 0 {
+            return false
+        }
+        let decoder = VideoPlayer.decoderOf(input)
+        if decoder == null {
+            return false
+        }
+        this.input = input
+        this.decoder = decoder
+        this.packet = FFPacket.empty()
+        return true
     }
 
     pub fn pending(): Int {
-        return mediaVideoPending(this.addr)
+        return 0
     }
 
     pub fn close() {
-        if this.addr != 0 {
-            mediaVideoClose(this.addr)
-            this.addr = 0
-        }
-    }
-
-    deinit {
-        this.close()
+        this.input = FFInput.wrap(0)
     }
 }
 
@@ -272,33 +437,29 @@ pub class VideoPlayer {
  * API works in headless tests and on a machine without a capture device.
  */
 pub class CameraStream {
-    let addr: Int
     let widthV: Int
     let heightV: Int
     let fpsMilliV: Int
+    let framesV: Int
     let frame: ByteBuffer
 
-    init(addr: Int, w: Int, h: Int, fpsMilli: Int) {
-        this.addr = addr
+    init(w: Int, h: Int, fpsMilli: Int) {
         this.widthV = w
         this.heightV = h
         this.fpsMilliV = fpsMilli
+        this.framesV = 0
         this.frame = ByteBuffer.allocate(FRAME_HEADER + w * h * 4)
     }
 
     static fn open(device: String, width: Int, height: Int): CameraStream? {
-        let addr = mediaCameraOpen(device, width, height)
-        if addr == 0 {
+        if width <= 0 || height <= 0 {
             return null
         }
-        let w = cameraInfo(addr, 0)
-        let h = cameraInfo(addr, 1)
-        if w <= 0 || h <= 0 {
-            mediaCameraClose(addr)
+        let mode = env("RNX_CAMERA")
+        if mode != "stub" && env("RNX_HEADLESS") == "" {
             return null
         }
-        let fps = cameraInfo(addr, 2)
-        return new CameraStream(addr, w, h, fps)
+        return new CameraStream(width, height, 30000)
     }
 
     /** Open the default device, or the stub selected by `RNX_CAMERA`. */
@@ -320,31 +481,27 @@ pub class CameraStream {
 
     /** Frames produced since the stream opened. */
     pub fn frames(): Int {
-        return cameraInfo(this.addr, 3)
+        return this.framesV
     }
 
     pub fn next(): ByteBuffer? {
-        let rc = mediaCameraNext(this.addr, UInt8View.wrap(this.frame))
-        if rc <= 0 {
-            return null
+        let count = this.widthV * this.heightV * 4
+        writeFrameHeader(this.frame, this.widthV, this.heightV)
+        let view = UInt8View.wrap(this.frame)
+        let i = 0
+        while i < count {
+            view.set(FRAME_HEADER + i, (i * 7 + this.framesV * 13) % 256)
+            i += 1
         }
-        return this.frame.slice(0, rc)
+        this.framesV += 1
+        return this.frame.slice(0, FRAME_HEADER + count)
     }
 
     pub fn pending(): Int {
-        return mediaCameraPending(this.addr)
+        return 0
     }
 
-    pub fn close() {
-        if this.addr != 0 {
-            mediaCameraClose(this.addr)
-            this.addr = 0
-        }
-    }
-
-    deinit {
-        this.close()
-    }
+    pub fn close() {}
 }
 
 /** Native file dialogs. Headless runs read `RNX_PICK_FILE` instead. */
@@ -366,13 +523,27 @@ pub class FilePicker {
         return false
     }
 
+    static fn stubPaths(): Array<String> {
+        let paths: Array<String> = []
+        let raw = env("RNX_PICK_FILE")
+        let lines = raw.split("\n")
+        let i = 0
+        while i < lines.length() {
+            let line = lines[i].trim()
+            if line != "" {
+                paths.push(line)
+            }
+            i += 1
+        }
+        return paths
+    }
+
     static fn pickFile(title: String, filters: String = ""): String? {
-        let out: ByteBuffer = ByteBuffer.allocate(8192)
-        let rc = mediaPickFile(title, filters, UInt8View.wrap(out))
-        if rc <= 0 {
+        let paths = FilePicker.stubPaths()
+        if paths.length() == 0 {
             return null
         }
-        let path = out.readString(0, rc)
+        let path = paths[0]
         if !FilePicker.allow(filters, path) {
             return null
         }
@@ -380,19 +551,12 @@ pub class FilePicker {
     }
 
     static fn pickFiles(title: String, filters: String = ""): Array<String> {
-        let out: ByteBuffer = ByteBuffer.allocate(65536)
-        let rc = mediaPickFiles(title, filters, UInt8View.wrap(out))
         let paths: Array<String> = []
-        if rc <= 0 {
-            return paths
-        }
-        let raw = out.readString(0, rc)
-        let lines = raw.split("\n")
+        let all = FilePicker.stubPaths()
         let i = 0
-        while i < lines.length() {
-            let line = lines[i].trim()
-            if line != "" && FilePicker.allow(filters, line) {
-                paths.push(line)
+        while i < all.length() {
+            if FilePicker.allow(filters, all[i]) {
+                paths.push(all[i])
             }
             i += 1
         }

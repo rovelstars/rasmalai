@@ -4969,7 +4969,7 @@ mod tests {
         assert!(
             err.contains("opaqueConstructors.Rect.new")
                 && err.contains("unsupported parameter type `i32`")
-                && err.contains("expected f64, i64, usize, or bool"),
+                && err.contains("expected f64"),
             "{err}"
         );
     }

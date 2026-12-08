@@ -17,6 +17,40 @@ pub(crate) fn staging_path(root: &Path, tag: &str) -> PathBuf {
     root.join(unique)
 }
 
+pub(crate) fn replace_call_aliases(source: String, renames: &BTreeMap<String, String>) -> String {
+    if renames.is_empty() {
+        return source;
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut iter = source.char_indices().peekable();
+    while let Some((start, ch)) = iter.next() {
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(next_start, next)) = iter.peek() {
+                if next.is_ascii_alphanumeric() || next == '_' {
+                    end = next_start + next.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            let token = &source[start..end];
+            if source[end..].starts_with('(') {
+                if let Some(new) = renames.get(token) {
+                    out.push_str(new);
+                } else {
+                    out.push_str(token);
+                }
+            } else {
+                out.push_str(token);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub(crate) fn publish_dir(staged: &Path, target: &Path) -> Result<(), Diagnostic> {
     match std::fs::rename(staged, target) {
         Ok(()) => Ok(()),
@@ -89,6 +123,23 @@ pub fn build_digest(
     Sha256::hexdigest(material.as_bytes())
 }
 
+/// Declares every configured Rust dependency as used, even when the source
+/// that ran `rnx lock` has not imported it yet. The marker written by lock
+/// selects the build digest used for module resolution later, so a digest
+/// built from imports alone can omit a shim the build then cannot resolve.
+fn layout_used_paths<'a>(
+    root: &Path,
+    items: &BTreeMap<String, Vec<crate::rustdep::docs::RustItem>>,
+    declared: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<String> {
+    let modules: BTreeSet<String> = items.keys().cloned().collect();
+    let mut used = crate::rustdep::usage::imported_wrapper_paths(root, &modules);
+    for name in declared {
+        used.insert(name.to_string());
+    }
+    used
+}
+
 fn tag(module: &str) -> String {
     module
         .split(|c: char| c == '_' || c == '/')
@@ -103,26 +154,33 @@ fn tag(module: &str) -> String {
         .collect()
 }
 
+fn declaration_name(line: &str, keywords: &[&str]) -> Option<String> {
+    if line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let trimmed = line.trim();
+    let unqualified = trimmed
+        .strip_prefix("export ")
+        .or_else(|| trimmed.strip_prefix("pub "))
+        .unwrap_or(trimmed);
+    for keyword in keywords {
+        if let Some(rest) = unqualified.strip_prefix(keyword) {
+            let name = rest.split(|c: char| c == '(' || c == '{' || c == '<' || c.is_whitespace()).next().unwrap_or("");
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn exported_names(source: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for line in source.lines() {
-        if line.starts_with(char::is_whitespace) {
-            continue;
+        if let Some(name) = declaration_name(line, &["fn ", "class ", "struct ", "enum ", "trait ", "interface ", "record "]) {
+            out.insert(name);
         }
         let trimmed = line.trim();
-        let unqualified = trimmed
-            .strip_prefix("export ")
-            .or_else(|| trimmed.strip_prefix("pub "))
-            .unwrap_or(trimmed);
-        for keyword in ["fn ", "class ", "struct ", "enum ", "trait ", "interface ", "record "] {
-            if let Some(rest) = unqualified.strip_prefix(keyword) {
-                let name = rest.split(|c: char| c == '(' || c == '{' || c == '<' || c.is_whitespace()).next().unwrap_or("");
-                if !name.is_empty() {
-                    out.insert(name.to_string());
-                }
-                break;
-            }
-        }
         if let Some(list) = trimmed.strip_prefix("export {") {
             if let Some(end) = list.find('}') {
                 for spec in list[..end].split(',') {
@@ -135,6 +193,43 @@ fn exported_names(source: &str) -> BTreeSet<String> {
         }
     }
     out
+}
+
+pub(crate) fn declared_type_names(source: &str) -> BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(|line| declaration_name(line, &["class ", "struct ", "enum ", "trait ", "interface ", "record "]))
+        .collect()
+}
+
+fn declared_kinds(source: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let unqualified = trimmed
+            .strip_prefix("export ")
+            .or_else(|| trimmed.strip_prefix("pub "))
+            .unwrap_or(trimmed);
+        for (keyword, kind) in [("class ", "class"), ("struct ", "struct"), ("enum ", "enum")] {
+            if let Some(rest) = unqualified.strip_prefix(keyword) {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    out.entry(name).or_default().insert(kind.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn exported_fn_names(source: &str) -> BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(|line| declaration_name(line, &["fn "]))
+        .collect()
 }
 
 fn collect_wrapper_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
@@ -155,6 +250,12 @@ fn collect_wrapper_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf
             out.push((name, path));
         }
     }
+}
+
+fn import_alias_line(line: &str) -> Option<String> {
+    let (_, alias) = line.trim().rsplit_once(" as ")?;
+    let alias = alias.trim_end_matches(',').trim();
+    (!alias.is_empty()).then(|| alias.to_string())
 }
 
 fn split_imports(source: &str) -> (Vec<Vec<String>>, String) {
@@ -183,7 +284,351 @@ fn split_imports(source: &str) -> (Vec<Vec<String>>, String) {
     (imports, body.join("\n"))
 }
 
-fn rename_identifiers(source: &str, map: &BTreeMap<String, String>, prefix: &str) -> String {
+fn read_manifest(wrapper_dir: &Path) -> BTreeMap<String, (String, Vec<String>)> {
+    let Ok(text) = std::fs::read_to_string(wrapper_dir.join("_manifest.tsv")) else {
+        return BTreeMap::new();
+    };
+    let mut manifest = BTreeMap::new();
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        if let (Some(module), Some(owner)) = (fields.next(), fields.next())
+            && !module.is_empty()
+            && !owner.is_empty()
+        {
+            let types = fields.next().unwrap_or("")
+                .split(',').filter(|name| !name.is_empty()).map(str::to_string).collect();
+            manifest.insert(module.to_string(), (owner.to_string(), types));
+        }
+    }
+    manifest
+}
+
+fn declaration_kind_and_name(line: &str) -> Option<(&'static str, String)> {
+    if line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let trimmed = line.trim();
+    let unqualified = trimmed
+        .strip_prefix("export ")
+        .or_else(|| trimmed.strip_prefix("pub "))
+        .unwrap_or(trimmed);
+    for keyword in ["class ", "struct ", "enum ", "trait ", "interface ", "record ", "fn "] {
+        if let Some(rest) = unqualified.strip_prefix(keyword) {
+            let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            if !name.is_empty() {
+                let kind = match keyword {
+                    "class " => "class",
+                    _ => "type",
+                };
+                return Some((kind, name));
+            }
+        }
+    }
+    None
+}
+
+fn brace_delta(line: &str, in_block_comment: &mut bool) -> i64 {
+    let chars: Vec<char> = line.chars().collect();
+    let mut state = if *in_block_comment { 2u8 } else { 0u8 };
+    let mut delta = 0i64;
+    let mut i = 0;
+    while i < chars.len() {
+        match state {
+            0 => match chars[i] {
+                '/' if chars.get(i + 1) == Some(&'/') => {
+                    state = 1;
+                    i += 2;
+                }
+                '/' if chars.get(i + 1) == Some(&'*') => {
+                    state = 2;
+                    i += 2;
+                }
+                '"' => {
+                    state = 3;
+                    i += 1;
+                }
+                '\'' => {
+                    state = 4;
+                    i += 1;
+                }
+                '{' => {
+                    delta += 1;
+                    i += 1;
+                }
+                '}' => {
+                    delta -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+            1 => i = chars.len(),
+            2 => {
+                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    state = 0;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            3 => {
+                if chars[i] == '\\' {
+                    i += 2;
+                } else if chars[i] == '"' {
+                    state = 0;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                if chars[i] == '\\' {
+                    i += 2;
+                } else if chars[i] == '\'' {
+                    state = 0;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    *in_block_comment = state == 2;
+    delta
+}
+
+fn flush_pending(out: &mut String, pending: &mut Vec<String>) {
+    for line in pending.drain(..) {
+        out.push_str(&line);
+        out.push('\n');
+    }
+}
+
+fn dedupe_named_declarations(body: &str, emitted: &mut BTreeSet<String>) -> String {
+    let mut out = String::new();
+    let mut pending: Vec<String> = Vec::new();
+    let mut current: Option<(String, String, Vec<String>, i64)> = None;
+    let mut in_block_comment = false;
+    for line in body.lines() {
+        if let Some((_, _, lines, depth)) = current.as_mut() {
+            lines.push(line.to_string());
+            *depth += brace_delta(line, &mut in_block_comment);
+            if *depth <= 0 {
+                let (kind, name, lines, _) = current.take().expect("active declaration");
+                if emitted.insert(format!("{kind}:{name}")) {
+                    flush_pending(&mut out, &mut pending);
+                    for block_line in lines {
+                        out.push_str(&block_line);
+                        out.push('\n');
+                    }
+                } else {
+                    pending.clear();
+                }
+            }
+            continue;
+        }
+        if let Some((kind, name)) = declaration_kind_and_name(line) {
+            let depth = brace_delta(line, &mut in_block_comment);
+            if depth <= 0 {
+                if emitted.insert(format!("{kind}:{name}")) {
+                    flush_pending(&mut out, &mut pending);
+                    out.push_str(line);
+                    out.push('\n');
+                } else {
+                    pending.clear();
+                }
+            } else {
+                current = Some((kind.to_string(), name, vec![line.to_string()], depth));
+            }
+            continue;
+        }
+        let trimmed = line.trim();
+        let attaches = trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("#[");
+        pending.push(line.to_string());
+        if !attaches {
+            flush_pending(&mut out, &mut pending);
+        }
+    }
+    if let Some((kind, name, lines, _)) = current.take()
+        && emitted.insert(format!("{kind}:{name}"))
+    {
+        flush_pending(&mut out, &mut pending);
+        for line in lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    flush_pending(&mut out, &mut pending);
+    out
+}
+
+fn struct_block(source: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let start = lines.iter().position(|line| {
+        let trimmed = line.trim_start();
+        trimmed == format!("pub struct {name} {{")
+    })?;
+    let mut out = String::new();
+    for line in &lines[start..] {
+        out.push_str(line);
+        out.push('\n');
+        if line.trim() == "}" {
+            break;
+        }
+    }
+    Some(out)
+}
+
+fn replace_doubled_classes_with_structs(body: &str) -> String {
+    let structs: BTreeSet<String> = body.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start().strip_prefix("pub struct ")?;
+            let name = trimmed.trim_end_matches(" {").trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect();
+    let classes: BTreeSet<String> = body.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_start().strip_prefix("export class ")?;
+            let name = trimmed.trim_end_matches(" {").trim();
+            (!name.is_empty()).then(|| name.to_string())
+        })
+        .collect();
+    let pairs: BTreeMap<String, String> = classes.iter()
+        .filter_map(|class| {
+            structs.iter()
+                .find(|name| {
+                    class.strip_prefix(name.as_str())
+                        .is_some_and(|rest| !rest.is_empty() && name.ends_with(rest))
+                })
+                .map(|base| (class.clone(), base.clone()))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return body.to_string();
+    }
+    let mut out = String::new();
+    let mut lines = body.lines().peekable();
+    while let Some(line) = lines.next() {
+        let class_name = line.trim_start().strip_prefix("export class ")
+            .and_then(|rest| rest.strip_suffix(" {"))
+            .map(str::trim);
+        if let Some(class_name) = class_name
+            && let Some(base) = pairs.get(class_name)
+            && let Some(block) = struct_block(body, base)
+        {
+            let block = block.replacen(
+                &format!("pub struct {base} {{"),
+                &format!("pub struct {class_name} {{"),
+                1,
+            );
+            out.push_str(&block);
+            let mut depth = 1usize;
+            while depth > 0
+                && let Some(next) = lines.next()
+            {
+                depth = depth.saturating_add(next.matches('{').count())
+                    .saturating_sub(next.matches('}').count());
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn disambiguate_colliding_enums(
+    body: &str,
+    colliding: &BTreeMap<String, BTreeSet<String>>,
+) -> String {
+    let mut out = body.to_string();
+    for (canonical, variants) in colliding {
+        let enum_name = format!("{canonical}Enum");
+        out = out.replace(
+            &format!("pub enum {canonical} {{"),
+            &format!("pub enum {enum_name} {{"),
+        );
+        out = out.replace(
+            &format!("export enum {canonical} {{"),
+            &format!("export enum {enum_name} {{"),
+        );
+        for variant in variants {
+            out = out.replace(
+                &format!("{canonical}.{variant}"),
+                &format!("{enum_name}.{variant}"),
+            );
+        }
+    }
+    out
+}
+
+fn variants_of_enum(source: &str, name: &str) -> BTreeSet<String> {
+    let header = format!("enum {name} {{");
+    let mut out = BTreeSet::new();
+    let mut in_enum = false;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let unqualified = trimmed
+            .strip_prefix("pub ")
+            .or_else(|| trimmed.strip_prefix("export "))
+            .unwrap_or(trimmed);
+        if unqualified.starts_with(&header) {
+            in_enum = true;
+            continue;
+        }
+        if !in_enum {
+            continue;
+        }
+        if trimmed == "}" {
+            in_enum = false;
+            continue;
+        }
+        let variant = trimmed
+            .trim_end_matches(',')
+            .split(|c: char| c == '(' || c == ',' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        if variant.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            out.insert(variant.to_string());
+        }
+    }
+    out
+}
+
+fn enum_variant_names(source: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut in_enum = false;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("pub enum ") || trimmed.starts_with("export enum ") {
+            in_enum = true;
+            continue;
+        }
+        if !in_enum {
+            continue;
+        }
+        if trimmed == "}" {
+            in_enum = false;
+            continue;
+        }
+        let variant = trimmed.trim_end_matches(',').split(|c: char| c == '(' || c == ',' || c.is_whitespace()).next().unwrap_or("");
+        if variant.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            out.insert(variant.to_string());
+        }
+    }
+    out
+}
+
+fn rename_identifiers(
+    source: &str,
+    map: &BTreeMap<String, String>,
+    fn_map: &BTreeMap<String, String>,
+    enum_variants: &BTreeSet<String>,
+    preserved: &BTreeSet<String>,
+) -> String {
     #[derive(PartialEq)]
     enum State {
         Normal,
@@ -196,7 +641,14 @@ fn rename_identifiers(source: &str, map: &BTreeMap<String, String>, prefix: &str
     let mut out = String::new();
     let mut state = State::Normal;
     let mut after_dot = false;
-    let mut last_ident = String::new();
+    let mut last_was_renamed = false;
+    let mut in_export_list = false;
+    let mut brace_depth: usize = 0;
+    let mut paren_depth: usize = 0;
+    let mut enum_pending = false;
+    let mut in_enum = false;
+    let mut enum_brace: usize = 0;
+    let mut expect_variant = false;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -232,17 +684,66 @@ fn rename_identifiers(source: &str, map: &BTreeMap<String, String>, prefix: &str
                         i += 1;
                     }
                     let token: String = chars[start..i].iter().collect();
-                    let renamed = if after_dot && !last_ident.starts_with(prefix) {
+                    let next_nonspace = chars[i..].iter().find(|ch| !ch.is_whitespace()).copied();
+                    let is_call = next_nonspace == Some('(');
+                    let in_enum_variant = in_enum
+                        && brace_depth == enum_brace + 1
+                        && paren_depth == 0
+                        && expect_variant;
+                    let renamed = if preserved.contains(&token) {
                         token.clone()
+                    } else if in_enum_variant || (after_dot && enum_variants.contains(&token)) {
+                        token.clone()
+                    } else if after_dot {
+                        if last_was_renamed {
+                            map.get(&token).cloned().unwrap_or_else(|| token.clone())
+                        } else {
+                            token.clone()
+                        }
+                    } else if let Some(value) = map.get(&token) {
+                        value.clone()
+                    } else if (is_call || in_export_list)
+                        && let Some(value) = fn_map.get(&token)
+                    {
+                        value.clone()
                     } else {
-                        map.get(&token).cloned().unwrap_or_else(|| token.clone())
+                        token.clone()
                     };
-                    if !after_dot {
-                        last_ident = renamed.clone();
+                    last_was_renamed = renamed != token;
+                    if in_enum_variant {
+                        expect_variant = false;
+                    } else if !after_dot && token == "enum" {
+                        enum_pending = true;
+                    } else if token == "export" && next_nonspace == Some('{') {
+                        in_export_list = true;
                     }
                     out.push_str(&renamed);
                     after_dot = false;
                     continue;
+                }
+                if c == '{' {
+                    if enum_pending {
+                        in_enum = true;
+                        enum_brace = brace_depth;
+                        enum_pending = false;
+                        expect_variant = true;
+                    }
+                    brace_depth += 1;
+                } else if c == '}' {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    in_export_list = false;
+                    if in_enum && brace_depth == enum_brace {
+                        in_enum = false;
+                        expect_variant = false;
+                    }
+                } else if in_enum && brace_depth == enum_brace + 1 {
+                    if c == '(' {
+                        paren_depth += 1;
+                    } else if c == ')' {
+                        paren_depth = paren_depth.saturating_sub(1);
+                    } else if c == ',' && paren_depth == 0 {
+                        expect_variant = true;
+                    }
                 }
                 after_dot = c == '.';
                 out.push(c);
@@ -287,6 +788,7 @@ pub fn generate_build_layout(
     wrapper_dir: &Path,
     digest: &str,
     used: Option<&BTreeSet<String>>,
+    preserved: &BTreeSet<String>,
 ) -> Result<PathBuf, Diagnostic> {
     let root = builds_root();
     let dir = root.join(digest);
@@ -299,35 +801,147 @@ pub fn generate_build_layout(
     })?;
     let mut files = Vec::new();
     collect_wrapper_files(wrapper_dir, wrapper_dir, &mut files);
-    if let Some(used) = used {
-        if !used.is_empty() {
-            files.retain(|(module, _)| used.contains(module));
+    let manifest = read_manifest(wrapper_dir);
+    let mut global_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (module, path) in &files {
+        let Ok(source) = std::fs::read_to_string(path) else { continue };
+        let owner = manifest.get(module)
+            .map(|(owner, _)| owner.clone())
+            .unwrap_or_else(|| module.split('/').next().unwrap_or(module).to_string());
+        let mut names = declared_type_names(&source);
+        if let Some((_, types)) = manifest.get(module) {
+            names.extend(types.iter().cloned());
+        }
+        let prefix = tag(&owner);
+        for name in names {
+            let canonical = format!("{prefix}{name}");
+            global_names.entry(name).or_default().insert(canonical);
         }
     }
-    let mut imports: Vec<String> = Vec::new();
-    let mut seen_imports: BTreeSet<String> = BTreeSet::new();
-    let mut bodies: Vec<String> = Vec::new();
-    let mut shims: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    if let Some(used) = used {
+        if !used.is_empty() {
+            let owner_of = |module: &String| {
+                manifest.get(module)
+                    .map(|(owner, _)| owner.clone())
+                    .unwrap_or_else(|| module.split('/').next().unwrap_or(module).to_string())
+            };
+            let used_owners: BTreeSet<String> = used.iter().map(owner_of).collect();
+            files.retain(|(module, _)| used_owners.contains(&owner_of(module)));
+        }
+    }
+    let mut sources: Vec<(String, String)> = Vec::new();
     for (module, path) in &files {
         let source = std::fs::read_to_string(path).map_err(|e| {
             Diagnostic::new(Code::E108, format!("cannot read generated wrapper: {e}"))
         })?;
-        let (module_imports, body) = split_imports(&source);
+        sources.push((module.clone(), source));
+    }
+    let owner_of = |module: &String| {
+        manifest.get(module)
+            .map(|(owner, _)| owner.clone())
+            .unwrap_or_else(|| module.split('/').next().unwrap_or(module).to_string())
+    };
+    let mut canonical_kinds: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut variants_by_canonical: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (module, source) in &sources {
+        let prefix = tag(&owner_of(module));
+        for (name, kinds) in declared_kinds(source) {
+            let canonical = format!("{prefix}{name}");
+            canonical_kinds.entry(canonical.clone()).or_default().extend(kinds.iter().cloned());
+            if kinds.contains("enum") {
+                variants_by_canonical.entry(canonical).or_default().extend(variants_of_enum(source, &name));
+            }
+        }
+    }
+    let colliding_enums: BTreeMap<String, BTreeSet<String>> = canonical_kinds.iter()
+        .filter(|(_, kinds)| kinds.contains("enum") && kinds.contains("class"))
+        .map(|(canonical, _)| {
+            (canonical.clone(), variants_by_canonical.get(canonical).cloned().unwrap_or_default())
+        })
+        .collect();
+    let mut alias_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (module, source) in &sources {
+        let (module_imports, _) = split_imports(source);
+        for block in module_imports {
+            for line in block {
+                if let Some(alias) = import_alias_line(&line) {
+                    alias_owners.entry(alias).or_default().insert(module.clone());
+                }
+            }
+        }
+    }
+    let mut imports: Vec<String> = Vec::new();
+    let mut seen_imports: BTreeSet<String> = BTreeSet::new();
+    let mut bodies: Vec<(String, bool)> = Vec::new();
+    let mut emitted_types: BTreeSet<String> = BTreeSet::new();
+    let mut shims: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (module, source) in &sources {
+        let (mut module_imports, mut body) = split_imports(source);
+        let mut alias_renames: BTreeMap<String, String> = BTreeMap::new();
+        for block in &mut module_imports {
+            for line in block.iter_mut() {
+                if let Some(alias) = import_alias_line(line)
+                    && alias_owners.get(&alias).is_some_and(|owners| owners.len() > 1)
+                {
+                    let renamed = format!("{alias}{}", tag(module));
+                    alias_renames.insert(alias.clone(), renamed.clone());
+                    *line = line.replacen(&format!(" as {alias}"), &format!(" as {renamed}"), 1);
+                }
+            }
+        }
+        body = replace_call_aliases(body, &alias_renames);
         for block in module_imports {
             let key = block.join("\n");
             if seen_imports.insert(key) {
                 imports.extend(block);
             }
         }
-        let prefix = tag(module);
-        let names = exported_names(&source);
-        let rename: BTreeMap<String, String> = names
-            .iter()
-            .map(|name| (name.clone(), format!("{prefix}{name}")))
+        let owner = manifest.get(module)
+            .map(|(owner, _)| owner.clone())
+            .unwrap_or_else(|| module.split('/').next().unwrap_or(module).to_string());
+        let prefix = tag(&owner);
+        let mut rename: BTreeMap<String, String> = global_names.iter()
+            .filter_map(|(name, canonical)| {
+                if canonical.len() == 1 {
+                    canonical.iter().next().map(|value| (name.clone(), value.clone()))
+                } else {
+                    let own = format!("{prefix}{name}");
+                    canonical.contains(&own).then_some((name.clone(), own))
+                }
+            })
             .collect();
-        bodies.push(rename_identifiers(&body, &rename, &prefix));
-        for name in &names {
-            shims.entry(module.clone()).or_default().push((format!("{prefix}{name}"), name.clone()));
+        let fn_rename: BTreeMap<String, String> = exported_fn_names(source)
+            .into_iter()
+            .filter(|name| !rename.contains_key(name))
+            .map(|name| {
+                let renamed = format!("{prefix}{name}");
+                (name, renamed)
+            })
+            .collect();
+        let mut reverse: BTreeMap<String, String> = rename.iter()
+            .chain(fn_rename.iter())
+            .map(|(local, canonical)| (canonical.clone(), local.clone()))
+            .collect();
+        for canonical in colliding_enums.keys() {
+            if let Some(local) = canonical.strip_prefix(&prefix) {
+                reverse.insert(format!("{canonical}Enum"), local.to_string());
+            }
+        }
+        let enum_variants = enum_variant_names(source);
+        let renamed = rename_identifiers(&body, &rename, &fn_rename, &enum_variants, preserved);
+        let renamed = disambiguate_colliding_enums(&renamed, &colliding_enums);
+        let renamed = replace_doubled_classes_with_structs(&renamed);
+        let has_facade = renamed.contains("export class ") && renamed.contains("let tag: Int;");
+        let mut shim_names: BTreeSet<String> = exported_names(&renamed);
+        bodies.push((renamed, has_facade));
+        if let Some((_, types)) = manifest.get(module) {
+            for name in types {
+                shim_names.insert(rename.get(name).cloned().unwrap_or_else(|| name.clone()));
+            }
+        }
+        for name in shim_names {
+            let original = reverse.get(&name).cloned().unwrap_or_else(|| name.clone());
+            shims.entry(module.clone()).or_default().push((name, original));
         }
     }
     let mut bridge = String::from("// Generated by rnx. One namespace for all Rust wrappers.\n");
@@ -335,10 +949,19 @@ pub fn generate_build_layout(
         bridge.push_str(&line);
         bridge.push('\n');
     }
-    for body in bodies {
-        bridge.push_str(&body);
+    bodies.sort_by_key(|(body, has_facade)| (!*has_facade, std::cmp::Reverse(body.len())));
+    for (body, _) in bodies {
+        let deduped = dedupe_named_declarations(&body, &mut emitted_types);
+        bridge.push_str(&deduped);
         bridge.push('\n');
     }
+    let available = exported_names(&bridge);
+    for names in shims.values_mut() {
+        names.retain(|(unique, _)| available.contains(unique));
+        names.sort();
+        names.dedup();
+    }
+    shims.retain(|_, names| !names.is_empty());
     std::fs::write(staged.join("bridge.rnx"), &bridge).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot write bridge.rnx: {e}"))
     })?;
@@ -377,11 +1000,21 @@ pub fn ensure_layout(
     let externals = inputs.opaque_paths_by_module();
     let constructors = inputs.opaque_constructors_by_module();
     let methods = inputs.opaque_methods_by_module();
-    let (_, wrapper_digest) = rustdoc::generate_wrappers_with_digest_promise_methods(root, key, items, traits, monomorphs, inputs.async_promise(), inputs.native_trace_enabled(), inputs.main_class(), &externals, &constructors, &methods, &rustdoc::declared_media_modules(&inputs.requests))?;
-    let modules: BTreeSet<String> = items.keys().cloned().collect();
-    let used = crate::rustdep::usage::imported_wrapper_paths(root, &modules);
+    let module_crates: BTreeMap<String, String> = inputs
+        .requests
+        .iter()
+        .map(|request| {
+            (
+                request.name.clone(),
+                request.cargo_name.replace('-', "_"),
+            )
+        })
+        .collect();
+    let (_, wrapper_digest) = rustdoc::generate_wrappers_with_digest_promise_methods(root, key, items, traits, monomorphs, inputs.async_promise(), inputs.native_trace_enabled(), inputs.main_class(), &externals, &constructors, &methods, &rustdoc::declared_media_modules(&inputs.requests), &module_crates)?;
+    let used = layout_used_paths(root, items, inputs.requests.iter().map(|request| request.name.as_str()));
     let digest = build_digest(&wrapper_digest, surface_digests, monomorphs, &used, inputs);
-    generate_build_layout(&rustdoc::wrappers_root().join(&wrapper_digest), &digest, Some(&used))?;
+    let registry = crate::rustdep::registry::WorkspaceRegistry::build(items, traits, &module_crates);
+    generate_build_layout(&rustdoc::wrappers_root().join(&wrapper_digest), &digest, Some(&used), registry.preserved_names())?;
     let marker = crate::rustdep::bridge::bridge_dir(root, key).join("wrapper-layout");
     std::fs::write(marker, &digest).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot write wrapper layout marker: {e}"))
@@ -394,12 +1027,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn declared_rust_dependencies_are_layout_used_even_without_imports() {
+        let root = crate::scratch::dir("layout-used-declared");
+        std::fs::write(root.join("main.rnx"), "export fn main(): Int { return 0 }\n").unwrap();
+        let items: BTreeMap<String, Vec<crate::rustdep::docs::RustItem>> = BTreeMap::new();
+        let used = layout_used_paths(&root, &items, ["probe".to_string()].iter().map(String::as_str));
+        assert!(used.contains("probe"), "declared dependency must get a shim: {used:?}");
+    }
+
+    #[test]
+    fn cascading_alias_renames_do_not_rewrite_each_other() {
+        let renames = BTreeMap::from([
+            ("rustBufferSlice".to_string(), "rustBufferSliceBuffer".to_string()),
+            ("rustBufferSliceBuffer".to_string(), "rustBufferSliceBufferBuffer".to_string()),
+        ]);
+        let body = "rustBufferSlice(this, a, b)\nrustBufferSliceBuffer(this)\nrnx_wgpu_Buffer_destroy(this)\n";
+        let replaced = replace_call_aliases(body.to_string(), &renames);
+        assert_eq!(
+            replaced,
+            "rustBufferSliceBuffer(this, a, b)\nrustBufferSliceBufferBuffer(this)\nrnx_wgpu_Buffer_destroy(this)\n"
+        );
+    }
+
+    #[test]
     fn staging_paths_are_unique_within_a_process() {
         let root = Path::new("staging");
         let first = staging_path(root, "probe");
         let second = staging_path(root, "probe");
         assert_ne!(first, second);
         assert!(first.starts_with(root));
+    }
+
+    #[test]
+    fn free_function_renames_skip_parameters_and_fields() {
+        let source = "fn origin(x: Int): Int {\n    return x\n}\nfn make(origin: Int): Int {\n    return origin\n}\nexport { make }\n";
+        let fn_map = BTreeMap::from([("origin".to_string(), "Wgpuorigin".to_string())]);
+        let out = rename_identifiers(source, &BTreeMap::new(), &fn_map, &BTreeSet::new(), &BTreeSet::new());
+        assert!(out.contains("fn Wgpuorigin("), "{out}");
+        assert!(out.contains("fn make(origin: Int)"), "{out}");
+        assert!(out.contains("return origin"), "{out}");
+    }
+
+    #[test]
+    fn dedupe_keeps_struct_and_class_of_the_same_name() {
+        let body = "pub struct Recording {\n    let commands: Int\n}\n\nexport class Recording {\n    let handle: Int\n}\n";
+        let mut emitted = BTreeSet::new();
+        let out = dedupe_named_declarations(body, &mut emitted);
+        assert!(out.contains("pub struct Recording"), "{out}");
+        assert!(out.contains("export class Recording"), "{out}");
+    }
+
+    #[test]
+    fn colliding_enum_and_class_get_distinct_names() {
+        let colliding = BTreeMap::from([(
+            "FfmpegContext".to_string(),
+            BTreeSet::from(["Input".to_string(), "Output".to_string()]),
+        )]);
+        let body = "pub enum FfmpegContext {\n    Input(Int),\n    Output(Int),\n}\n\nexport class FfmpegContext {\n    let handle: Int\n}\n\nfn make(): FfmpegContext {\n    return FfmpegContext.Input(0)\n}\n";
+        let out = disambiguate_colliding_enums(body, &colliding);
+        assert!(out.contains("pub enum FfmpegContextEnum {"), "{out}");
+        assert!(out.contains("export class FfmpegContext {"), "{out}");
+        assert!(out.contains("return FfmpegContextEnum.Input(0)"), "{out}");
+        assert!(out.contains("fn make(): FfmpegContext {"), "{out}");
+    }
+
+    #[test]
+    fn exported_fn_names_excludes_class_methods() {
+        let source = "export fn free(): Int {\n    return 1\n}\nexport class Holder {\n    static fn wrap(): Holder {\n        return new Holder()\n    }\n}\n";
+        let names = exported_fn_names(source);
+        assert!(names.contains("free"), "{names:?}");
+        assert!(!names.contains("wrap"), "{names:?}");
+    }
+
+    #[test]
+    fn shims_export_names_present_in_the_bridge() {
+        let base = crate::scratch::dir("layout-shim-symmetry");
+        let wrapper_dir = base.join("wrappers");
+        std::fs::create_dir_all(&wrapper_dir).unwrap();
+        std::fs::write(
+            wrapper_dir.join("_manifest.tsv"),
+            "wgpu\twgpu\t\n",
+        ).unwrap();
+        std::fs::write(
+            wrapper_dir.join("wgpu.rnx"),
+            "export fn isBrowserWebgpuSupported(): Bool {\n    return true\n}\nfn newInstanceWithWebgpuDetection(): Int {\n    return 1\n}\nexport { newInstanceWithWebgpuDetection }\n",
+        ).unwrap();
+        let digest = format!("shim-symmetry-{}", std::process::id());
+        let dir = generate_build_layout(&wrapper_dir, &digest, None, &BTreeSet::new()).unwrap();
+        let bridge = std::fs::read_to_string(dir.join("bridge.rnx")).unwrap();
+        let shim = std::fs::read_to_string(dir.join("wgpu.rnx")).unwrap();
+        assert!(bridge.contains("export fn WgpuisBrowserWebgpuSupported(): Bool"), "{bridge}");
+        assert!(shim.contains("export { WgpuisBrowserWebgpuSupported as isBrowserWebgpuSupported }"), "{shim}");
+        assert!(shim.contains("export { WgpunewInstanceWithWebgpuDetection as newInstanceWithWebgpuDetection }"), "{shim}");
+        for line in shim.lines().filter(|line| line.starts_with("export {")) {
+            let name = line
+                .split("export { ")
+                .nth(1)
+                .and_then(|rest| rest.split(" as ").next())
+                .unwrap_or("");
+            assert!(bridge.contains(&format!("fn {name}(")) || bridge.contains(&format!("class {name} ")), "missing {name} in bridge: {bridge}");
+        }
     }
 
     #[test]

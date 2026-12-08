@@ -849,6 +849,8 @@ pub fn bridge_source(inputs: &BridgeInputs) -> String {
              fn drop(&mut self) { unsafe { rnx_closure_release(self.0) } }\n\
          }\n\n\
          pub struct RnxPersistentCallback(*mut u8);\n\n\
+         unsafe impl Send for RnxPersistentCallback {}\n\
+         unsafe impl Sync for RnxPersistentCallback {}\n\n\
          impl RnxPersistentCallback {\n    \
              pub fn new(ctx: i64) -> Self {\n        \
                  let ptr = ctx as *mut u8;\n        \
@@ -869,6 +871,24 @@ pub fn bridge_source(inputs: &BridgeInputs) -> String {
          }\n\n\
          impl Drop for RnxFnPtrGuard {\n    \
              fn drop(&mut self) { RNX_CALLBACK_CTX.with(|cell| cell.set(self.0)); }\n\
+         }\n\n\
+         pub struct RnxCallArena(std::cell::RefCell<Vec<(*mut (), unsafe fn(*mut ()))>>);\n\n\
+         impl RnxCallArena {\n    \
+             pub fn new() -> Self { Self(std::cell::RefCell::new(Vec::new())) }\n    \
+             pub unsafe fn stash<T>(&self, value: T) -> &T {\n        \
+                 unsafe fn drop_val<T>(ptr: *mut ()) { drop(Box::from_raw(ptr as *mut T)); }\n        \
+                 let raw = Box::into_raw(Box::new(value));\n        \
+                 self.0.borrow_mut().push((raw as *mut (), drop_val::<T>));\n        \
+                 &*(raw as *const T)\n    \
+             }\n\
+         }\n\n\
+         impl Drop for RnxCallArena {\n    \
+             fn drop(&mut self) {\n        \
+                 let mut items = self.0.borrow_mut();\n        \
+                 for (ptr, drop_fn) in items.drain(..).rev() {\n            \
+                     unsafe { drop_fn(ptr) };\n        \
+                 }\n    \
+             }\n\
          }\n\n",
     );
     out.push_str("#[no_mangle]\npub extern \"C\" fn rnx_bridge_init() {\n");

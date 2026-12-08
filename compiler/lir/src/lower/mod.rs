@@ -1688,6 +1688,20 @@ impl<'a> Builder<'a> {
         self.variant_of_path(path)
     }
 
+    fn variant_of_path_with_arity(&self, path: &[String], arity: usize) -> Option<(usize, usize)> {
+        let vname = path.last()?;
+        for (id, e) in self.module.enums.iter().enumerate() {
+            let Some(vi) = e.variant_index.get(vname) else { continue };
+            if path.len() > 1 && short_name(&e.name) != path[path.len() - 2] {
+                continue;
+            }
+            if e.variants[*vi].payload.len() == arity {
+                return Some((id, *vi));
+            }
+        }
+        None
+    }
+
     fn current_class(&self) -> Option<&str> {
         self.enclosing.as_deref()
     }
@@ -2174,6 +2188,28 @@ mod incremental_tests {
         assert_eq!(dump(&next, "B"), dump(&prev, "B"));
         assert_eq!(dump(&next, "Main"), dump(&prev, "Main"));
         assert_ne!(dump(&next, "A"), dump(&prev, "A"));
+    }
+
+    #[test]
+    fn switch_pattern_resolves_shared_variant_name_by_payload_arity() {
+        let module = parse(
+            "enum LineHeightValue {\n\
+                Absolute(Float)\n\
+             }\n\
+             enum Position {\n\
+                Static,\n\
+                Absolute,\n\
+             }\n\
+             fn tag(p: Position): Int {\n\
+                return switch (p) {\n\
+                case .Static: 0,\n\
+                case .Absolute: 2,\n\
+                default: 0,\n\
+                }\n\
+             }\n\
+             fn Main(): Int { return tag(Position.Absolute) }\n",
+        );
+        lower(&module).expect("fieldless variant resolves against the scrutinee enum");
     }
 
     #[test]

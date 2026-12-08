@@ -70,8 +70,10 @@ fn rust_cross_module_opaque_references_are_self_contained_on_llvm() {
     let rnx = env!("CARGO_BIN_EXE_rnx");
     let lock = Command::new(rnx).arg("lock").current_dir(&app).output().unwrap();
     assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
-    let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/outer.rnx")).unwrap();
-    assert!(wrapper.contains("export class Widget {"), "{}", &wrapper[..wrapper.len().min(1200)]);
+    let wrappers = app.join(".rnx-cache/rust-bridge/wrappers");
+    let wrapper = std::fs::read_to_string(wrappers.join("outer.rnx")).unwrap();
+    let widget = std::fs::read_to_string(wrappers.join("inner/Widget.rnx")).unwrap();
+    assert!(widget.contains("export class Widget {"), "{}", &widget[..widget.len().min(1200)]);
     assert!(!wrapper.contains("import { Widget }"), "{}", &wrapper[..wrapper.len().min(1200)]);
 
     let build = Command::new(rnx).arg("build").current_dir(&app).output().unwrap();

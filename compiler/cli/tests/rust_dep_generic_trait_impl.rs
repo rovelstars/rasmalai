@@ -111,7 +111,7 @@ fn generic_foreign_trait_uses_call_site_and_default_bindings() {
     assert!(wrapper.contains("export class HandlerImplI32 {"), "{wrapper}");
     assert!(wrapper.contains("init(onStart: fn(Int): Void, onTick: fn(Int): Int)"), "{wrapper}");
     assert!(wrapper.contains("export class HandlerImpl {"), "{wrapper}");
-    assert!(wrapper.contains("init(onStart: fn(Void): Void, onTick: fn(Int): Int)"), "{wrapper}");
+    assert!(wrapper.contains("init(onStart: fn(): Void, onTick: fn(Int): Int)"), "{wrapper}");
     assert!(wrapper.contains("fn drive(handler: HandlerImplI32, times: Int): Int"), "{wrapper}");
     assert!(wrapper.contains("fn driveDefault(handler: HandlerImpl): Int"), "{wrapper}");
 

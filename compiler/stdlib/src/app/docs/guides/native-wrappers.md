@@ -18,13 +18,16 @@ import { App } from "@std/app"
 ABI wrapper libraries. winit owns the operating system event loop and rnx owns
 app semantics, view building, and rendering.
 
-The package declares three Rust dependencies and a handful of system libraries:
+The package declares Rust dependencies and a handful of system libraries:
 
 ```rnx
 dependencies: {
     vello_cpu: { rust: "0.4" },
     host_rust: { rust: { path: "wrappers/host_rust" }, package: "host-rust" },
-    media: { rust: { path: "wrappers/media_rust" }, package: "media-rust" },
+    rfd: { rust: "0.18", features: ["xdg-portal"], default_features: false },
+    rodio: { rust: "0.23" },
+    nokhwa: { rust: "0.10.11" },
+    ffmpeg: { rust: "9.1.0", package: "ffmpeg-next" },
     asound: { native: "asound", system: true },
     avcodec: { native: "avcodec", system: true },
     avformat: { native: "avformat", system: true },
@@ -37,12 +40,12 @@ dependencies: {
 ```
 
 The CPU renderer is rnx code that calls `vello_cpu` directly.
-`wrappers/host_rust` holds the winit host, and `wrappers/media_rust` holds file
-dialogs, audio, camera, and video. Each is a path source resolved against the
-package root, so the path stays relative in the manifest and in the lock file. `fontconfig`,
-`asound`, and the FFmpeg libraries are still system libraries linked by the
-bridge; replacing them needs pure Rust alternatives for font lookup and media
-decoding.
+`wrappers/host_rust` holds the winit host and is a path source resolved against
+the package root, so the path stays relative in the manifest and in the lock
+file. Media calls `rfd`, `rodio`, `nokhwa`, and `ffmpeg-next` directly through
+generated wrappers; there is no media wrapper crate. `fontconfig`, `asound`,
+and the FFmpeg libraries are still system libraries linked by the bridge;
+replacing them needs pure Rust alternatives for font lookup and media decoding.
 
 `rnx lock` records the Cargo graph in the consumer's lock file. No wrapper
 package is published and no opaque binary is downloaded.

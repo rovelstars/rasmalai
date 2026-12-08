@@ -299,7 +299,7 @@ fn rejects_invalid_rust_declarations() {
         ("{ rust: \"1\", opaqueConstructors: { Rect: { new: \"fn(x: i32) -> Self\" } } }", "unsupported parameter type `i32`"),
         ("{ rust: \"1\", opaqueConstructors: { Rect: { new: \"fn(x: f64) -> Rect\" } } }", "must return `Self`"),
         ("{ rust: \"1\", opaqueConstructors: { PixmapMut: { new: \"fn(buf: &[u8]) -> Self\" } } }", "immutable byte slices"),
-        ("{ rust: \"1\", opaqueConstructors: { Rect: { new: \"fn(w: u16) -> Option<Rect>\" } } }", "must return `Self` or `Option<Self>`"),
+        ("{ rust: \"1\", opaqueConstructors: { Rect: { new: \"fn(w: u16) -> Option<Rect>\" } } }", "must return `Self`"),
         ("{ rust: \"1\", opaqueConstructors: { Rect: { new: \"fn(buf: Vec<u8>) -> Self\" } } }", "unsupported parameter type `Vec<u8>`"),
     ];
     for (decl, expected) in cases {
@@ -548,10 +548,10 @@ fn opaque_methods_reject_invalid_declarations() {
         ("opaqueMethods: { BezPath: [] }", "opaqueMethods.BezPath"),
         ("opaqueMethods: { BezPath: {} }", "needs at least one method"),
         ("opaqueMethods: { BezPath: { closePath: 1 } }", "opaqueMethods.BezPath.closePath"),
-        ("opaqueMethods: { BezPath: { closePath: \"fn(self)\" } }", "by-value receivers"),
+        ("opaqueMethods: { BezPath: { closePath: \"fn(self: i64)\" } }", "by-value receivers"),
         ("opaqueMethods: { BezPath: { closePath: \"fn(&mut self, x: f32)\" } }", "unsupported parameter type `f32`"),
-        ("opaqueMethods: { BezPath: { closePath: \"fn(&mut self) -> f64\" } }", "unsupported result type `f64`"),
-        ("opaqueMethods: { BezPath: { closePath: \"fn(&mut self) -> Option<BezPath>\" } }", "unsupported result type"),
+        ("opaqueMethods: { BezPath: { closePath: \"fn(&mut self) -> Vec<u8>\" } }", "unsupported result type"),
+        ("opaqueMethods: { BezPath: { closePath: \"fn(&mut self) -> Option<Vec<u8>>\" } }", "unsupported optional result type"),
         ("opaqueMethods: { BezPath: { closePath: \"fn(x: f64, &self)\" } }", "first parameter"),
         ("opaqueConstructors: { Color: { fromRgba8: \"fn(r: i32, g: u8, b: u8, a: u8) -> Self\" } }", "unsupported parameter type `i32`"),
     ];

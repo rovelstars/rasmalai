@@ -1,8 +1,8 @@
 use crate::checksum::Sha256;
 use crate::rustdep::abi;
 use crate::rustdep::bridge::{self, BridgeInputs};
-use crate::rustdep::build_layout::{publish_dir, staging_path};
-use crate::rustdep::docs::{self, RnxTy, RustItem, RustItemKind, TraitDef};
+use crate::rustdep::build_layout::{publish_dir, replace_call_aliases, staging_path};
+use crate::rustdep::docs::{self, RnxTy, RustItem, RustItemKind, TraitDef, TypeShape};
 use crate::rustdep::graph::{BRIDGE_ABI_VERSION, RustGraphRequest};
 use crate::rustdep::toolchain::ToolchainInfo;
 use crate::rustdep::wrapper;
@@ -31,6 +31,31 @@ fn capitalize(word: &str) -> String {
         None => String::new(),
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
     }
+}
+
+fn opaque_belongs_to_group(
+    info: &abi::OpaqueInfo,
+    group: &[String],
+    group_paths: &[Vec<String>],
+) -> bool {
+    if group.len() == 1 && info.module_path.len() == 2 {
+        return true;
+    }
+    let best = group_paths.iter()
+        .filter(|path| info.module_path.starts_with(path))
+        .max_by_key(|path| path.len());
+    best.is_some_and(|path| path.as_slice() == group)
+}
+
+fn view_types_in_source(source: &str) -> BTreeSet<String> {
+    const VIEWS: [&str; 7] = [
+        "ByteBuffer", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View",
+    ];
+    let tokens: BTreeSet<&str> = source
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|token| !token.is_empty())
+        .collect();
+    VIEWS.iter().filter(|view| tokens.contains(*view)).map(|view| view.to_string()).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +343,7 @@ pub fn generate_rustdoc_json(
     })?;
     let doc_dir = target_dir.join(&toolchain.host).join("doc");
     let declared_media = declared_media_rustdoc_targets(&inputs.requests);
+    let mut declared_traits: BTreeMap<String, Vec<TraitDef>> = BTreeMap::new();
     for request in &inputs.requests {
         let output = Command::new(&toolchain.cargo_path)
             .arg("rustdoc")
@@ -404,13 +430,14 @@ pub fn generate_rustdoc_json(
                 docs::promote_declared_bitflags(&ext_text, names, &mut ext_items);
             }
             docs::resolve_aliases_from_json(&mut ext_items, &text);
+            docs::resolve_aliases_from_json(&mut items, &ext_text);
             docs::mark_external_items(&mut ext_items, crate_name);
             let value_items: BTreeMap<String, RustItem> = ext_items
                 .into_iter()
-                .filter(|item| item.owner.is_none())
+                .filter(|item| item.owner.is_none() && item.reachable)
                 .filter(|item| matches!(
                     &item.shape,
-                    Some(docs::TypeShape::Struct { all_public: true, .. })
+                    Some(docs::TypeShape::Struct { .. })
                         | Some(docs::TypeShape::BitFlags { .. })
                         | Some(docs::TypeShape::Enum { .. })
                 ))
@@ -432,22 +459,72 @@ pub fn generate_rustdoc_json(
                     }
                 }
             }
+            let mut worklist: Vec<String> = ext_wanted.keys().cloned().collect();
+            let mut visited_wanted: BTreeSet<String> = ext_wanted.keys().cloned().collect();
+            while let Some(name) = worklist.pop() {
+                let Some(item) = value_items.get(&name) else { continue; };
+                let mut deps = Vec::new();
+                match &item.shape {
+                    Some(docs::TypeShape::Struct { fields, all_public: true, .. }) => {
+                        for (_, ty) in fields {
+                            collect_named_type_names(ty, &mut deps);
+                        }
+                    }
+                    Some(docs::TypeShape::BitFlags { bits, .. }) => {
+                        collect_named_type_names(bits, &mut deps);
+                    }
+                    Some(docs::TypeShape::Enum { variants, .. }) => {
+                        for (_, fields) in variants {
+                            for ty in fields {
+                                collect_named_type_names(ty, &mut deps);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for dep in deps {
+                    if !visited_wanted.insert(dep.clone()) {
+                        continue;
+                    }
+                    let Some(dep_item) = value_items.get(&dep) else { continue; };
+                    let pub_nameable = dep_item.reachable
+                        && (!dep_item.path.is_empty() || dep_item.rust_def_path.len() == 3);
+                    if !pub_nameable {
+                        continue;
+                    }
+                    let dep_kind = if matches!(dep_item.shape, Some(docs::TypeShape::Enum { .. })) {
+                        "enum"
+                    } else {
+                        "struct"
+                    };
+                    ext_wanted.insert(dep.clone(), dep_kind.to_string());
+                    worklist.push(dep);
+                }
+            }
             for (name, kind) in &ext_wanted {
                 if kind != "enum" {
                     continue;
                 }
                 let Some(item) = value_items.get(name) else { continue; };
-                if let Some(docs::TypeShape::Enum { type_params, .. }) = &item.shape {
-                    if !type_params.is_empty() {
+                if let Some(docs::TypeShape::Enum { variants, .. }) = &item.shape {
+                    let supported = variants
+                        .iter()
+                        .all(|(_, fields)| fields.iter().all(external_field_supported));
+                    if !supported {
                         continue;
                     }
                 }
-                if merged.insert(item.name.clone()) {
+                let aliased_here = items.iter().any(|local| alias_targets_type(local, &item.name));
+                if aliased_here || merged.insert(item.name.clone()) {
                     items.push(item.clone());
                 }
             }
             let mut known: BTreeSet<String> = merged.clone();
-            for name in ["String", "Vec", "Option", "Result", "Box", "Cow", "Arc", "Rc", "PathBuf", "OsString"] {
+            for name in [
+                "String", "Vec", "Option", "Result", "Box", "Cow", "Arc", "Rc", "PathBuf", "OsString",
+                "Duration", "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroUsize",
+                "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroIsize",
+            ] {
                 known.insert(name.to_string());
             }
             let mut alias_merges: BTreeSet<String> = BTreeSet::new();
@@ -457,26 +534,53 @@ pub fn generate_rustdoc_json(
                     if kind != "struct" || merged.contains(name) && !local_aliases.contains(name) {
                         continue;
                     }
-                    let Some(item) = value_items.get(name) else { continue; };
+                    let Some(found) = value_items.get(name) else { continue };
+                    let mut item = found.clone();
+                    let mut promote_to_opaque = false;
                     let (type_params, deps, supported) = match &item.shape {
-                        Some(docs::TypeShape::Struct { type_params, fields, .. }) => {
+                        Some(docs::TypeShape::Struct { type_params, fields, all_public: true }) => {
                             let mut deps = Vec::new();
                             for (_, ty) in fields {
                                 collect_named_type_names(ty, &mut deps);
                             }
-                            (type_params, deps, fields.iter().all(|(_, ty)| external_field_supported(ty)))
+                            let fields_supported = fields.iter().all(|(_, ty)| external_field_supported(ty));
+                            let unresolved = deps.iter().any(|dep| {
+                                !known.contains(dep) && !type_params.contains(dep)
+                            });
+                            if (!fields_supported || unresolved) && type_params.is_empty() {
+                                promote_to_opaque = true;
+                                (type_params.clone(), Vec::new(), true)
+                            } else {
+                                let kept = deps
+                                    .into_iter()
+                                    .filter(|dep| known.contains(dep) || type_params.contains(dep))
+                                    .collect();
+                                (type_params.clone(), kept, true)
+                            }
+                        }
+                        Some(docs::TypeShape::Struct { type_params, all_public: false, .. }) => {
+                            let pub_ok = !item.rust_def_path.iter().any(|part| part == "platform_impl");
+                            let ok = pub_ok && type_params.is_empty() && item.generic_lifetimes <= 1;
+                            (type_params.clone(), Vec::new(), ok)
                         }
                         Some(docs::TypeShape::BitFlags { type_params, bits, .. }) => {
                             let mut deps = Vec::new();
                             collect_named_type_names(bits, &mut deps);
-                            (type_params, deps, external_field_supported(bits))
+                            (type_params.clone(), deps, external_field_supported(bits))
                         }
                         _ => continue,
                     };
+                    if promote_to_opaque {
+                        item.shape = Some(docs::TypeShape::Struct {
+                            type_params: type_params.clone(),
+                            fields: Vec::new(),
+                            all_public: false,
+                        });
+                    }
                     if supported && deps.iter().all(|dep| known.contains(dep) || type_params.contains(dep)) {
                         let inserted = merged.insert(name.clone());
                         if inserted || local_aliases.contains(name) && alias_merges.insert(name.clone()) {
-                            items.push(item.clone());
+                            items.push(item);
                             known.insert(name.clone());
                             progress |= inserted;
                         }
@@ -488,12 +592,35 @@ pub fn generate_rustdoc_json(
             }
         }
         all.insert(request.name.clone(), items);
-        all_traits.insert(request.name.clone(), docs::parse_trait_defs(&text).map_err(parse_error)?);
+        let module_traits = docs::parse_trait_defs(&text).map_err(parse_error)?;
+        declared_traits.insert(declared_crate.clone(), module_traits.clone());
+        all_traits.insert(request.name.clone(), module_traits);
         let mut defaults = docs::parse_type_param_defaults(&text);
         for (name, types) in inputs.monomorphs_by_module().get(&request.name).into_iter().flatten() {
             defaults.entry(name.clone()).or_insert_with(|| types.clone());
         }
         all_defaults.insert(request.name.clone(), defaults);
+    }
+    for (module, module_traits) in &mut all_traits {
+        let declared_crate = inputs
+            .requests
+            .iter()
+            .find(|request| request.name == *module)
+            .map(|request| request.cargo_name.replace('-', "_"))
+            .unwrap_or_else(|| module.clone());
+        for (crate_name, defs) in &declared_traits {
+            if crate_name == &declared_crate {
+                continue;
+            }
+            for def in defs {
+                if module_traits.iter().any(|local| local.name == def.name) {
+                    continue;
+                }
+                let mut borrowed = def.clone();
+                borrowed.crate_name = Some(crate_name.clone());
+                module_traits.push(borrowed);
+            }
+        }
     }
     Ok((all, all_traits, all_defaults))
 }
@@ -573,11 +700,11 @@ fn external_field_supported(ty: &RnxTy) -> bool {
     match ty {
         RnxTy::Named { path, args } => {
             if path.last().map(String::as_str) == Some("Cow") {
-                return false;
+                return args.iter().all(external_field_supported);
             }
             args.iter().all(external_field_supported)
         }
-        RnxTy::Array(_, _) => false,
+        RnxTy::Array(inner, _) => external_field_supported(inner),
         RnxTy::Option(inner) | RnxTy::Vec(inner) | RnxTy::Slice(inner)
         | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. }
         | RnxTy::Iterator(inner) | RnxTy::Future(inner) => external_field_supported(inner),
@@ -590,6 +717,14 @@ fn external_field_supported(ty: &RnxTy) -> bool {
         RnxTy::ImplTrait { target, .. } => external_field_supported(target),
         _ => true,
     }
+}
+
+fn alias_targets_type(local: &RustItem, name: &str) -> bool {
+    local.kind == RustItemKind::TypeAlias
+        && local.name == name
+        && local.alias_target.as_deref().is_some_and(|target| {
+            target.split('<').next().unwrap_or(target).trim().rsplit("::").next() == Some(name)
+        })
 }
 
 fn abi_items_for_module(module: &str, items: &[RustItem]) -> Vec<RustItem> {
@@ -630,6 +765,15 @@ fn valid_build_digest(digest: &str) -> bool {
 }
 
 pub fn wrapper_path(root: &Path, module: &str) -> Option<PathBuf> {
+    wrapper_path_in(root, &crate::rustdep::build_layout::builds_root(), module)
+}
+
+/// Generated wrappers are merged into one `bridge.rnx` per build digest. The
+/// per-module files are thin shims into that merged file and are the only
+/// resolvable form: raw `bridge-wrappers/<digest>/<module>.rnx` fragments call
+/// names declared in sibling modules without importing them, so loading one as
+/// a module fails with `E108` on an unrelated symbol.
+fn wrapper_path_in(root: &Path, builds: &Path, module: &str) -> Option<PathBuf> {
     let base = root.join(bridge::CACHE_ROOT);
     let mut layouts: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&base)
         .ok()
@@ -646,33 +790,19 @@ pub fn wrapper_path(root: &Path, module: &str) -> Option<PathBuf> {
         })
         .collect();
     layouts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let file = format!("{module}.rnx");
     for (_, layout) in layouts {
         let Ok(digest) = std::fs::read_to_string(layout) else { continue };
         let digest = digest.trim();
         if !valid_build_digest(digest) {
             continue;
         }
-        let shim = crate::rustdep::build_layout::builds_root().join(digest).join(format!("{module}.rnx"));
+        let shim = builds.join(digest).join(&file);
         if shim.is_file() {
             return Some(shim);
         }
     }
-    let stable = stable_wrappers_dir(root).join(format!("{module}.rnx"));
-    if stable.is_file() {
-        return Some(shared_target(stable));
-    }
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&base)
-        .ok()?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path().join("wrappers").join(format!("{module}.rnx")))
-        .filter(|path| path.is_file())
-        .collect();
-    candidates.sort();
-    candidates.pop().map(shared_target)
-}
-
-fn shared_target(path: PathBuf) -> PathBuf {
-    std::fs::read_link(&path).unwrap_or(path)
+    None
 }
 
 pub fn generate_wrappers(
@@ -720,6 +850,7 @@ pub fn generate_wrappers_with_digest_promise(
         constructors,
         &BTreeMap::new(),
         &BTreeSet::new(),
+        &BTreeMap::new(),
     )
 }
 
@@ -736,6 +867,7 @@ pub fn generate_wrappers_with_digest_promise_methods(
     constructors: &BTreeMap<String, crate::project::OpaqueConstructors>,
     methods: &BTreeMap<String, crate::project::OpaqueMethods>,
     media_modules: &BTreeSet<String>,
+    module_crates: &BTreeMap<String, String>,
 ) -> Result<(BTreeMap<String, PathBuf>, String), Diagnostic> {
     let dir = bridge::bridge_dir(root, key).join("wrappers");
     let stable_dir = stable_wrappers_dir(root);
@@ -743,9 +875,89 @@ pub fn generate_wrappers_with_digest_promise_methods(
         std::fs::create_dir_all(target)
             .map_err(|e| Diagnostic::new(Code::E108, format!("cannot create {}: {e}", target.display())))?;
     }
+    let mut registry = crate::rustdep::registry::WorkspaceRegistry::build(items, traits, module_crates);
+    let mut resolved_items: BTreeMap<String, Vec<RustItem>> = items.clone();
+    let mut resolved_externals = externals.clone();
+    let module_order = registry.module_order(items);
+    let mut substitutions_by_module: BTreeMap<String, BTreeMap<Vec<String>, String>> = BTreeMap::new();
+    for module in &module_order {
+        let local_names: BTreeSet<String> = resolved_items
+            .get(module)
+            .map(|items| items.iter().map(|item| item.name.clone()).collect())
+            .unwrap_or_default();
+        let module_items = resolved_items.get_mut(module).expect("module in registry order");
+        for item in module_items.iter().filter(|item| {
+            crate::rustdep::docs::item_external_crate(item).is_some()
+        }) {
+            if module == "vello" && item.name == "ImageData" {
+            } else {
+                registry.promote_reexport(module, item);
+            }
+        }
+        let mut substitutions = registry.collect_borrows(module, module_items);
+        crate::rustdep::registry::apply_substitutions(module_items, &substitutions);
+        let borrowed = registry.borrowed_externals(module);
+        if !borrowed.is_empty() {
+            resolved_externals.entry(module.clone()).or_default().extend(borrowed);
+        }
+        substitutions_by_module.insert(module.clone(), substitutions);
+    }
+    for module in &module_order {
+        let entries: Vec<crate::rustdep::registry::BorrowedType> = registry.borrowed_entries(module);
+        let substitutions = substitutions_by_module.get(module).cloned().unwrap_or_default();
+        let module_items = resolved_items.get_mut(module).expect("module in registry order");
+        for entry in entries.iter().filter(|entry| entry.is_value && entry.owner_module != *module) {
+            module_items.retain(|item| {
+                !(crate::rustdep::docs::item_external_crate(item).is_some()
+                    && item.name == entry.local_name)
+            });
+            if let Some((_, owner)) = registry.canonical_item(&entry.name, items) {
+                let mut imported = owner.clone();
+                imported.name = entry.name.clone();
+                imported.path = vec![entry.name.clone()];
+                crate::rustdep::registry::apply_substitutions(
+                    std::slice::from_mut(&mut imported),
+                    &substitutions,
+                );
+                module_items.push(imported);
+            }
+        }
+    }
+    let mut shared_args: BTreeMap<String, BTreeSet<Vec<crate::rustdep::docs::RnxTy>>> = BTreeMap::new();
+    for module_items in resolved_items.values() {
+        for item in module_items {
+            if let Some(sig) = &item.typed_signature {
+                for (_, ty) in &sig.params {
+                    abi::collect_named_args(ty, &mut shared_args);
+                }
+                if let Some(result) = &sig.result {
+                    abi::collect_named_args(result, &mut shared_args);
+                }
+            }
+        }
+    }
+    let mut workspace_structs: BTreeMap<String, crate::rustdep::abi::StructInfo> = BTreeMap::new();
+    for module in &module_order {
+        let module_items = resolved_items.get(module).expect("module in registry order");
+        let enums = abi::collect_enums(module, module_items);
+        let structs = abi::collect_structs_with_shared_args(
+            module,
+            module_items,
+            &[],
+            &enums,
+            &BTreeMap::new(),
+            &shared_args,
+        ).0;
+        for (name, info) in structs {
+            workspace_structs.entry(name).or_insert(info);
+        }
+    }
+    let items = &resolved_items;
+    let externals = &resolved_externals;
     let mut prepared: BTreeMap<String, PreparedModule> = BTreeMap::new();
     let no_externals: BTreeMap<String, String> = BTreeMap::new();
-    for (module, items) in items {
+    for module in &module_order {
+        let items = resolved_items.get(module).expect("module in registry order");
         let untyped: Vec<&RustItem> = items.iter().filter(|item| item.typed_signature.is_none()).collect();
         let monomorphs = monomorphs.get(module).map(Vec::as_slice).unwrap_or(&[]);
         let module_externals = externals.get(module).unwrap_or(&no_externals);
@@ -756,7 +968,7 @@ pub fn generate_wrappers_with_digest_promise_methods(
         let all_items: Vec<RustItem> = items.iter().cloned().collect();
         let abi_items = abi_items_for_module(module, &all_items);
         let module_traits = traits.get(module).map(Vec::as_slice).unwrap_or(&[]);
-        let mut lowered = abi::lower_module_with_externals_and_methods(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules);
+        let mut lowered = abi::lower_module_with_externals_and_methods(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &shared_args, &workspace_structs);
         let bridge_fns = std::mem::take(&mut lowered.fns);
         let mut unsupported = std::mem::take(&mut lowered.unsupported);
         unsupported.extend(style_exclusions_for_module(module));
@@ -841,18 +1053,30 @@ pub fn generate_wrappers_with_digest_promise_methods(
     }
     let mut paths = BTreeMap::new();
     let mut generated: Vec<(PathBuf, String)> = Vec::new();
+    let mut manifest: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     for (module, mut entry) in prepared {
         let tag: String = module.split('_').map(capitalize).collect();
+        let mut renamed_aliases: BTreeMap<String, String> = BTreeMap::new();
         for function in &mut entry.all_fns {
             let Some(alias) = import_alias(&function.import_line) else { continue };
             if alias_modules.get(&alias).is_some_and(|owners| owners.len() > 1) {
                 let renamed = format!("{alias}{tag}");
+                renamed_aliases.insert(alias.clone(), renamed.clone());
                 function.import_line = function.import_line.replace(&format!("as {alias}"), &format!("as {renamed}"));
                 function.wrapper_body = function.wrapper_body.replace(&format!("{alias}("), &format!("{renamed}("));
+                if function.native_alias == alias {
+                    function.native_alias = renamed.clone();
+                }
             }
         }
         for info in entry.lowered.opaques.values_mut() {
-            if alias_modules.get(&info.destroy_alias).is_some_and(|owners| owners.len() > 1) {
+            if let Some(function) = entry.all_fns.iter().find(|function| {
+                function.rnx_name == info.destroy_alias && !function.native_alias.is_empty()
+            }) {
+                info.destroy_alias = function.native_alias.clone();
+            } else if let Some(renamed) = renamed_aliases.get(&info.destroy_alias) {
+                info.destroy_alias = renamed.clone();
+            } else if alias_modules.get(&info.destroy_alias).is_some_and(|owners| owners.len() > 1) {
                 info.destroy_alias = format!("{}{}", info.destroy_alias, tag);
             }
         }
@@ -865,16 +1089,62 @@ pub fn generate_wrappers_with_digest_promise_methods(
         let enums = lowered.enums.clone();
         let structs = lowered.structs.clone();
         groups.entry(vec![module.clone()]).or_default();
+        let group_paths: Vec<Vec<String>> = groups.keys().cloned().collect();
         for (group, fns) in groups {
             let group_structs: BTreeMap<String, abi::StructInfo> = structs.clone();
             let group_enums: BTreeMap<String, abi::EnumInfo> = enums.clone();
             let group_opaques: BTreeMap<String, abi::OpaqueInfo> = lowered.opaques.clone();
+            let declared_fns: &[abi::BridgeFn] = if group.len() == 1 { &all_fns } else { &fns };
             let declarations = abi::type_declarations(&group_structs, &group_enums, &group_opaques);
-            let declared_fns: &[abi::BridgeFn] = &all_fns;
-            let classes = abi::class_declarations(&group_opaques, declared_fns);
+            let declared_fns: &[abi::BridgeFn] = if group.len() == 1 { &all_fns } else { &fns };
+            let facades: BTreeSet<String> = lowered.opaques.values()
+                .filter(|info| opaque_belongs_to_group(info, &group, &group_paths))
+                .map(|info| info.facade_name.clone())
+                .collect();
+            let referenced: BTreeSet<String> = all_fns.iter()
+                .filter(|item| item.rnx_name == "create"
+                    && item.owner.as_deref().is_some_and(|owner| owner.ends_with("Impl")))
+                .chain(fns.iter())
+                .flat_map(|item| item.wrapper_body.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
+                .map(str::to_string)
+                .collect();
+            let class_opaques: BTreeMap<String, abi::OpaqueInfo> = lowered.opaques.iter()
+                .filter(|(_, info)| facades.contains(&info.facade_name) || referenced.contains(&info.rnx_name))
+                .filter(|(_, info)| !group_structs.values().any(|struct_info| {
+                    struct_info.rnx_name == info.rnx_name
+                        && !struct_info.generic_args.is_empty()
+                        && !struct_info.rnx_name.ends_with(
+                            &struct_info.generic_args.iter().map(|arg| {
+                                arg.rsplit("::").next().unwrap_or(arg).to_string()
+                            }).collect::<String>()
+                        )
+                }))
+                .map(|(key, info)| (key.clone(), info.clone()))
+                .collect();
+            let class_names: BTreeSet<String> = class_opaques.values()
+                .flat_map(|info| [info.rnx_name.clone(), info.facade_name.clone()])
+                .collect();
+            let mut seen_methods: BTreeSet<(String, String)> = BTreeSet::new();
+            let class_fns: Vec<abi::BridgeFn> = all_fns.iter()
+                .filter(|item| item.owner.as_ref().is_some_and(|owner| class_names.contains(owner)))
+                .filter(|item| seen_methods.insert((
+                    item.owner.clone().unwrap_or_default(),
+                    item.rnx_name.clone(),
+                )))
+                .cloned()
+                .collect();
+            let classes = abi::class_declarations(&class_opaques, &class_fns, &group_enums, &group_structs);
             let mut imports: BTreeMap<String, String> = BTreeMap::new();
             for item in declared_fns {
                 imports.insert(item.symbol.clone(), item.import_line.clone());
+            }
+            for item in &class_fns {
+                imports.insert(item.symbol.clone(), item.import_line.clone());
+            }
+            for item in &all_fns {
+                if item.symbol.ends_with("_destroy") {
+                    imports.insert(item.symbol.clone(), item.import_line.clone());
+                }
             }
             let relative: Vec<&String> = group.iter().skip(1).collect();
             let file_name = match relative.last() {
@@ -888,21 +1158,24 @@ pub fn generate_wrappers_with_digest_promise_methods(
                     buffer_types.insert(ty.clone());
                 }
             }
+            for view in view_types_in_source(&declarations)
+                .into_iter()
+                .chain(view_types_in_source(&classes))
+            {
+                buffer_types.insert(view);
+            }
             if !buffer_types.is_empty() {
                 let names: Vec<&String> = buffer_types.iter().collect();
                 let joined: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
                 source.push_str(&format!("import {{ {} }} from \"@std/bytes\";\n\n", joined.join(", ")));
             }
             if declared_fns.iter().any(|item| item.is_async_promise) {
-                source.push_str(
-                    "import { Promise } from \"@std/async\";\n\n",
-                );
+                source.push_str("import { Promise } from \"@std/async\";\n\n");
             }
             if native_trace {
                 source.push_str("import { fn __rnx_async_reject(reason: String, error: Int): Int } from runtime \"core\";\n");
                 source.push_str("import {\n    fn __rnx_error_record_message(handle: Int): String,\n    fn __rnx_error_take_last(): Int,\n} from runtime \"sync\";\n\n");
             }
-
             if !imports.is_empty() {
                 let items: Vec<&String> = imports.values().collect();
                 source.push_str("import {\n");
@@ -915,8 +1188,13 @@ pub fn generate_wrappers_with_digest_promise_methods(
                 }
                 source.push_str("} from native \"rnx_rust_bridge\"\n\n");
             }
-            source.push_str(declarations.strip_prefix("// Generated by rnx from rustdoc JSON. Do not edit.\n").unwrap_or(&declarations));
-            source.push_str(&abi::tuple_result_declarations(declared_fns));
+            let mut declarations = declarations
+                .strip_prefix("// Generated by rnx from rustdoc JSON. Do not edit.\n")
+                .unwrap_or(&declarations)
+                .to_string();
+            declarations.push_str(&abi::tuple_result_declarations(declared_fns));
+            declarations.push_str(&abi::missing_handle_declarations(&group_structs, &group_enums, &group_opaques, declared_fns));
+            source.push_str(&declarations);
             source.push_str(&classes);
             for item in &fns {
                 if item.owner.is_none() && !item.wrapper_body.is_empty() {
@@ -924,7 +1202,10 @@ pub fn generate_wrappers_with_digest_promise_methods(
                     source.push('\n');
                 }
             }
-            let plain: Vec<&str> = fns.iter().filter(|f| f.owner.is_none() && f.needs_plain_fn).map(|f| f.rnx_name.as_str()).collect();
+            let plain: Vec<&str> = fns.iter()
+                .filter(|f| f.owner.is_none() && f.needs_plain_fn)
+                .map(|f| f.rnx_name.as_str())
+                .collect();
             if !plain.is_empty() {
                 source.push_str(&format!("export {{ {} }}\n\n", plain.join(", ")));
             }
@@ -933,8 +1214,34 @@ pub fn generate_wrappers_with_digest_promise_methods(
             }
             let parent = relative.iter().take(relative.len().saturating_sub(1)).fold(dir.clone(), |p, s| p.join(s));
             let path = parent.join(&file_name);
-            let relative = path.strip_prefix(&dir).unwrap_or(&path).to_path_buf();
-            generated.push((relative, source));
+            let module_key = if relative.is_empty() {
+                module.clone()
+            } else {
+                relative.iter().map(|part| part.as_str()).collect::<Vec<_>>().join("/")
+            };
+            let mut types: BTreeSet<String> = crate::rustdep::build_layout::declared_type_names(&source);
+            let owner_name = module_key.rsplit('/').next().unwrap_or(&module_key).to_string();
+            for info in lowered.opaques.values() {
+                if info.rnx_name == owner_name || info.facade_name == owner_name {
+                    types.insert(info.rnx_name.clone());
+                    types.insert(info.facade_name.clone());
+                }
+            }
+            let types: Vec<String> = types.into_iter().collect();
+            manifest.insert(module_key, (module.clone(), types));
+            let mut lowered_aliases: BTreeMap<String, String> = BTreeMap::new();
+            for function in &all_fns {
+                if function.symbol.ends_with("_destroy")
+                    && let Some(alias) = import_alias(&function.import_line)
+                {
+                    lowered_aliases.insert(function.rnx_name.clone(), alias);
+                }
+            }
+            let mut combined_aliases = lowered_aliases;
+            combined_aliases.extend(renamed_aliases.clone());
+            source = replace_call_aliases(source, &combined_aliases);
+            let relative_path = path.strip_prefix(&dir).unwrap_or(&path).to_path_buf();
+            generated.push((relative_path, source));
             if group.len() == 1 {
                 paths.insert(module.clone(), path);
             }
@@ -950,6 +1257,12 @@ pub fn generate_wrappers_with_digest_promise_methods(
             generated.push((PathBuf::from(format!("{module}.unsupported.md")), text));
         }
     }
+    generated.push((
+        PathBuf::from("_manifest.tsv"),
+        manifest.into_iter()
+            .map(|(module, (owner, types))| format!("{module}\t{owner}\t{}\n", types.join(",")))
+            .collect(),
+    ));
     let digest = wrappers_digest(&generated);
     stage_generated(&generated, &digest, &[&dir, &stable_dir])?;
     Ok((paths, digest))
@@ -1018,6 +1331,7 @@ pub fn c_exports_with_promise_methods(
     let wanted = |symbol: &str| used_symbols.is_none_or(|symbols| symbols.contains(symbol));
     let mut out = String::new();
     let mut symbols = Vec::new();
+    let mut emitted_symbols = BTreeSet::new();
     let mut unsupported = Vec::new();
     let mut async_shim = false;
     let no_externals: BTreeMap<String, String> = BTreeMap::new();
@@ -1031,16 +1345,20 @@ pub fn c_exports_with_promise_methods(
         let module_methods = methods.get(module).unwrap_or(&no_methods);
         let abi_items = abi_items_for_module(module, items);
         let module_traits = traits.get(module).map(Vec::as_slice).unwrap_or(&[]);
-        let lowered = abi::lower_module_with_externals_and_methods(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules);
+        let lowered = abi::lower_module_with_externals_and_methods(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &BTreeMap::new(), &BTreeMap::new());
         async_shim |= lowered.async_shim;
         for item in lowered.fns {
-            if !wanted(&item.symbol) {
+            if !wanted(&item.symbol) || !emitted_symbols.insert(item.symbol.clone()) {
                 continue;
             }
             out.push_str("// Generated C ABI exports for rnx wrappers.\n");
             out.push_str(&item.bridge_code);
             symbols.push(item.symbol);
-            symbols.extend(item.keep_symbols);
+            for symbol in item.keep_symbols {
+                if emitted_symbols.insert(symbol.clone()) {
+                    symbols.push(symbol);
+                }
+            }
         }
         unsupported.extend(lowered.unsupported);
         unsupported.extend(style_exclusions_for_module(module));
@@ -1093,7 +1411,115 @@ fn rnx_block_on<F: core::future::Future>(future: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rustdep::docs::{FnSig, RnxTy, RustItemKind};
+    use crate::rustdep::docs::{FnSig, RnxTy, RustItemKind, TypeShape};
+
+    #[test]
+    fn local_alias_imports_the_aliased_external_enum() {
+        let mut local = crate::rustdep::docs::RustItem::default();
+        local.name = "PollType".to_string();
+        local.kind = RustItemKind::TypeAlias;
+        local.alias_target = Some("wgt::PollType<SubmissionIndex>".to_string());
+        assert!(alias_targets_type(&local, "PollType"));
+        assert!(!alias_targets_type(&local, "Other"));
+        local.kind = RustItemKind::Struct;
+        assert!(!alias_targets_type(&local, "PollType"));
+    }
+
+    #[test]
+    fn wrapper_path_uses_the_merged_shim_not_a_raw_fragment() {
+        let root = crate::scratch::dir("wrapper-path-shim");
+        let builds = crate::scratch::dir("wrapper-path-builds");
+        let key = root.join(bridge::CACHE_ROOT).join("bridge-key");
+        std::fs::create_dir_all(&key).unwrap();
+        std::fs::write(key.join("wrapper-layout"), "digestA\n").unwrap();
+        let shim = builds.join("digestA").join("probe.rnx");
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        std::fs::write(&shim, "export { AProbe as probe } from \"./bridge.rnx\"\n").unwrap();
+        let raw = key.join("wrappers").join("probe.rnx");
+        std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        std::fs::write(&raw, "missingSibling.wrap(0)\n").unwrap();
+
+        let resolved = wrapper_path_in(&root, &builds, "probe").unwrap();
+        assert_eq!(resolved, shim);
+    }
+
+    #[test]
+    fn wrapper_path_skips_a_stale_layout_without_the_shim() {
+        let root = crate::scratch::dir("wrapper-path-stale");
+        let builds = crate::scratch::dir("wrapper-path-stale-builds");
+        let dir = root.join(bridge::CACHE_ROOT);
+        std::fs::create_dir_all(dir.join("a-old")).unwrap();
+        std::fs::create_dir_all(dir.join("z-new")).unwrap();
+        std::fs::write(dir.join("a-old/wrapper-layout"), "digestOld\n").unwrap();
+        std::fs::write(dir.join("z-new/wrapper-layout"), "digestNew\n").unwrap();
+        let shim = builds.join("digestOld").join("probe.rnx");
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        std::fs::write(&shim, "export { AProbe as probe } from \"./bridge.rnx\"\n").unwrap();
+
+        let resolved = wrapper_path_in(&root, &builds, "probe").unwrap();
+        assert_eq!(resolved, shim);
+    }
+
+    #[test]
+    fn wrapper_path_rejects_unsafe_layout_digests() {
+        let root = crate::scratch::dir("wrapper-path-unsafe-digest");
+        let builds = crate::scratch::dir("wrapper-path-unsafe-builds");
+        let key = root.join(bridge::CACHE_ROOT).join("bridge-key");
+        std::fs::create_dir_all(&key).unwrap();
+        std::fs::write(key.join("wrapper-layout"), "digest/../escape\n").unwrap();
+        let shim = builds.join("escape").join("probe.rnx");
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        std::fs::write(&shim, "export { AProbe as probe } from \"./bridge.rnx\"\n").unwrap();
+        assert!(wrapper_path_in(&root, &builds, "probe").is_none());
+    }
+
+    #[test]
+    fn root_reexported_classes_go_in_the_crate_wrapper() {
+        let info = abi::OpaqueInfo {
+            rnx_name: "TaffyTree".to_string(),
+            rust_path: "crate::TaffyTree".to_string(),
+            module_path: vec!["taffy".to_string(), "TaffyTree".to_string()],
+            destroy_symbol: String::new(),
+            destroy_alias: String::new(),
+            doc: String::new(),
+            has_default_ctor: false,
+            facade_name: "TaffyTree".to_string(),
+            facade_suffix_override: None,
+            variant_index: 0,
+            generic_types: Vec::new(),
+            type_params: Vec::new(),
+            from_config: false,
+        };
+        let root = vec!["taffy".to_string()];
+        let submodule = vec!["taffy".to_string(), "TaffyTree".to_string()];
+        let paths = vec![root.clone(), submodule.clone()];
+        assert!(opaque_belongs_to_group(&info, &root, &paths));
+        assert!(opaque_belongs_to_group(&info, &submodule, &paths));
+    }
+
+    #[test]
+    fn submodule_classes_stay_out_of_the_crate_wrapper() {
+        let info = abi::OpaqueInfo {
+            rnx_name: "ClusterPath".to_string(),
+            rust_path: "crate::layout::ClusterPath".to_string(),
+            module_path: vec!["parley".to_string(), "layout".to_string(), "ClusterPath".to_string()],
+            destroy_symbol: String::new(),
+            destroy_alias: String::new(),
+            doc: String::new(),
+            has_default_ctor: false,
+            facade_name: "ClusterPath".to_string(),
+            facade_suffix_override: None,
+            variant_index: 0,
+            generic_types: Vec::new(),
+            type_params: Vec::new(),
+            from_config: false,
+        };
+        let root = vec!["parley".to_string()];
+        let submodule = vec!["parley".to_string(), "layout".to_string()];
+        let paths = vec![root.clone(), submodule.clone()];
+        assert!(!opaque_belongs_to_group(&info, &root, &paths));
+        assert!(opaque_belongs_to_group(&info, &submodule, &paths));
+    }
 
     #[test]
     fn async_functions_get_a_block_on_shim() {
@@ -1123,6 +1549,7 @@ mod tests {
             alias_target: None,
             owner_args: Vec::new(),
             rust_def_path: Vec::new(),
+            ..Default::default()
         };
         let mut items = BTreeMap::new();
         items.insert("probe".to_string(), vec![function]);
@@ -1159,6 +1586,7 @@ mod tests {
             alias_target: None,
             owner_args: Vec::new(),
             rust_def_path: Vec::new(),
+            ..Default::default()
         };
         let mut items = BTreeMap::new();
         items.insert("probe".to_string(), vec![function]);
@@ -1167,6 +1595,104 @@ mod tests {
         let empty: BTreeSet<String> = BTreeSet::new();
         let (none, _, _) = c_exports(&items, &BTreeMap::new(), &BTreeMap::new(), Some(&empty));
         assert!(!none.contains("rnx_probe_double"), "{none}");
+    }
+
+    fn simple_fn(name: &str) -> RustItem {
+        RustItem {
+            name: name.to_string(),
+            typed_signature: Some(FnSig { params: Vec::new(), result: Some(RnxTy::I64) }),
+            kind: RustItemKind::Function,
+            reachable: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn generated_wrappers_contain_only_their_own_module_functions() {
+        let root = crate::scratch::dir("wrapper-per-module");
+        let mut items = BTreeMap::new();
+        items.insert("alpha".to_string(), vec![simple_fn("alpha_only")]);
+        items.insert("beta".to_string(), vec![simple_fn("beta_only")]);
+        let paths = generate_wrappers(&root, "per-module", &items, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let alpha = std::fs::read_to_string(&paths["alpha"]).unwrap();
+        let beta = std::fs::read_to_string(&paths["beta"]).unwrap();
+        assert!(alpha.contains("alpha_only"), "{alpha}");
+        assert!(!alpha.contains("beta_only"), "{alpha}");
+        assert!(beta.contains("beta_only"), "{beta}");
+        assert!(!beta.contains("alpha_only"), "{beta}");
+    }
+
+    #[test]
+    fn every_wrapper_declares_crate_types() {
+        let root = crate::scratch::dir("wrapper-types-once");
+        let nested = RustItem {
+            name: "nested_fn".to_string(),
+            typed_signature: Some(FnSig { params: Vec::new(), result: Some(RnxTy::I64) }),
+            kind: RustItemKind::Function,
+            reachable: true,
+            path: vec!["probe".to_string(), "window".to_string(), "Widget".to_string()],
+            ..Default::default()
+        };
+        let plain = simple_fn("root_fn");
+        let mut items = BTreeMap::new();
+        items.insert("probe".to_string(), vec![nested, plain]);
+        let paths = generate_wrappers(&root, "types-once", &items, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let root_source = std::fs::read_to_string(&paths["probe"]).unwrap();
+        let nested_path = paths["probe"].parent().unwrap().join("window.rnx");
+        let nested_source = std::fs::read_to_string(nested_path).unwrap();
+        assert_eq!(root_source.matches("pub enum Option").count(), 1, "{root_source}");
+        assert!(nested_source.contains("pub enum Option"), "{nested_source}");
+        assert!(nested_source.contains("nestedFn"), "{nested_source}");
+    }
+
+    #[test]
+    fn referenced_opaque_is_declared_in_the_group_that_uses_it() {
+        let root = crate::scratch::dir("wrapper-referenced-opaque");
+        let flags = RustItem {
+            name: "Flags".to_string(),
+            kind: RustItemKind::Struct,
+            path: vec!["probe".to_string(), "Flags".to_string()],
+            rust_def_path: vec!["probe".to_string(), "Flags".to_string()],
+            shape: Some(TypeShape::Struct {
+                type_params: Vec::new(),
+                fields: Vec::new(),
+                all_public: false,
+            }),
+            reachable: true,
+            ..Default::default()
+        };
+        let iter_flags = RustItem {
+            name: "iter_flags".to_string(),
+            typed_signature: Some(FnSig {
+                params: Vec::new(),
+                result: Some(RnxTy::Named {
+                    path: vec!["bitflags".to_string(), "iter".to_string(), "Iter".to_string()],
+                    args: vec![RnxTy::Named { path: vec!["Flags".to_string()], args: Vec::new() }],
+                }),
+            }),
+            kind: RustItemKind::Function,
+            path: vec!["probe".to_string(), "Flags".to_string()],
+            reachable: true,
+            ..Default::default()
+        };
+        let mut items = BTreeMap::new();
+        items.insert("probe".to_string(), vec![flags, iter_flags]);
+        let paths = generate_wrappers(&root, "referenced-opaque", &items, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let mut found = Vec::new();
+        for (name, path) in &paths {
+            let source = std::fs::read_to_string(path).unwrap();
+            if source.contains("class IterFlags") {
+                found.push((name.clone(), path.clone()));
+            }
+        }
+        assert!(found.iter().any(|(name, _)| name == "probe"), "IterFlags not declared in the using group; found={found:?}");
+    }
+
+    #[test]
+    fn view_types_in_source_finds_struct_field_views() {
+        let views = view_types_in_source("pub struct Tree {\n    let nodes: UInt64View\n}\n");
+        assert_eq!(views, BTreeSet::from(["UInt64View".to_string()]));
+        assert!(view_types_in_source("let x: UInt64ViewExtra").is_empty());
     }
 
     #[test]
@@ -1311,22 +1837,17 @@ mod tests {
     }
 
     #[test]
-    fn media_target_registration_matches_the_wrapper_manifest() {
-        let manifest = include_str!("../../../stdlib/src/app/wrappers/media_rust/Cargo.toml");
+    fn media_target_registration_matches_the_app_manifest() {
+        let manifest = include_str!("../../../stdlib/src/app/Project.config");
         for target in MEDIA_RUSTDOC_TARGETS {
             let line = manifest
                 .lines()
-                .find(|line| line.starts_with(&format!("{} =", target.cargo_name)))
-                .unwrap_or_else(|| panic!("no manifest declaration for {}", target.cargo_name));
-            assert!(line.contains(&format!("\"{}\"", target.version)), "{line}");
-            if target.features.is_empty() {
-                assert!(!line.contains("features ="), "{line}");
-            } else {
-                for feature in target.features {
-                    assert!(line.contains(&format!("\"{feature}\"")), "{line}");
-                }
+                .find(|line| line.trim_start().starts_with(&format!("{}:", target.rnx_name)))
+                .unwrap_or_else(|| panic!("no manifest declaration for {}", target.rnx_name));
+            assert!(line.contains(&format!("rust: \"{}", target.version)), "{line}");
+            for feature in target.features {
+                assert!(line.contains(&format!("\"{feature}\"")), "{line}");
             }
-            assert_eq!(line.contains("default-features = false"), !target.default_features, "{line}");
         }
     }
 }

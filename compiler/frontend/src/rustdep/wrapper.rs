@@ -683,6 +683,7 @@ mod tests {
             alias_target: None,
             owner_args: Vec::new(),
             rust_def_path: Vec::new(),
+            ..Default::default()
         }
     }
 

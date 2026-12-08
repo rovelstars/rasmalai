@@ -167,19 +167,24 @@ fn app_media_uses_rust_dependencies_for_all_four_areas() {
     let libs = native_libs();
     let package = vendor().join("app");
     let manifest = std::fs::read_to_string(package.join("Project.config")).unwrap();
-    assert!(manifest.contains("media: { rust: { path: \"wrappers/media_rust\" }, package: \"media-rust\" }"));
+    assert!(manifest.contains("rodio: { rust: \"0.23\""), "media must use native rodio");
+    assert!(manifest.contains("rfd: { rust: \"0.18\""), "media must use native rfd");
+    assert!(manifest.contains("nokhwa: { rust: \"0.10.11\""), "media must use native nokhwa");
+    assert!(manifest.contains("ffmpeg: { rust: \"9.1.0\", package: \"ffmpeg-next\""), "media must use native ffmpeg");
+    assert!(!manifest.contains("wrappers/media_rust"), "media_rust wrapper must be gone");
     assert!(!manifest.contains("media_cabi:"), "media_cabi must be gone from @std/app");
     let source = std::fs::read_to_string(package.join("src/media.rnx")).unwrap();
     assert!(!source.contains("from native \"media_cabi\""), "media still imports the C ABI");
     assert!(!source.contains("unsafe {"), "media no longer needs raw pointer calls");
-    assert!(source.contains("} from \"media\""), "media must import the generated wrapper");
+    assert!(!source.contains("} from \"media\""), "media must not import the removed wrapper");
+    assert!(source.contains("} from \"ffmpeg\""), "media must import ffmpeg");
 
     let base = scratch::dir("app-media-rust-backend");
     let app = base.join("app");
     std::fs::create_dir_all(app.join("src")).unwrap();
     std::fs::write(
         app.join("Project.config"),
-        "export default {\n    project: { name: \"app-media-rust\", version: \"0.1.0\" },\n    entries: { main: \"src/main.rnx\" },\n    permissions: [\n        \"term:write\",\n        { perm: \"env:read:RNX_TEST_VIDEO\", reason: \"optional video fixture\" },\n        \"unsafe:ffi\",\n        \"unsafe:raw_memory\",\n    ],\n}\n",
+        "export default {\n    project: { name: \"app-media-rust\", version: \"0.1.0\" },\n    entries: { main: \"src/main.rnx\" },\n    permissions: [\n        \"term:write\",\n        \"fs:read:/**\",\n        \"fs:write:/**\",\n        \"fs:delegated\",\n        { perm: \"env:read:RNX_TEST_VIDEO\", reason: \"optional video fixture\" },\n        { perm: \"env:read:RNX_AUDIO\", reason: \"audio backend mode\" },\n        { perm: \"env:read:RNX_CAMERA\", reason: \"camera stub mode\" },\n        { perm: \"env:read:RNX_HEADLESS\", reason: \"headless mode\" },\n        { perm: \"env:read:RNX_PICK_FILE\", reason: \"file picker stub\" },\n        \"unsafe:ffi\",\n        \"unsafe:raw_memory\",\n    ],\n}\n",
     )
     .unwrap();
     std::fs::write(app.join("src/main.rnx"), MAIN).unwrap();
@@ -188,18 +193,10 @@ fn app_media_uses_rust_dependencies_for_all_four_areas() {
     let lock = rnx(&app, &["lock"], &libs);
     assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
     let deplock = std::fs::read_to_string(app.join("Project.deplock")).unwrap();
-    assert!(deplock.contains("source: \"path:wrappers/media_rust\""), "deplock must record the media Rust path");
+    assert!(deplock.contains("ffmpeg-next"), "deplock must record native ffmpeg");
+    assert!(deplock.contains("rodio"), "deplock must record native rodio");
+    assert!(!deplock.contains("wrappers/media_rust"), "media_rust path must not be locked");
     assert!(!deplock.to_ascii_lowercase().contains("media_cabi"), "no native media_cabi may be locked");
-
-    let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/media.rnx")).unwrap();
-    for signature in [
-        "fn pickFile(title: String, filters: String, out: UInt8View): Int",
-        "fn audioOpen(path: String): Int",
-        "fn cameraNext(handle: Int, out: UInt8View): Int",
-        "fn videoNext(handle: Int, out: UInt8View): Int",
-    ] {
-        assert!(wrapper.contains(signature), "missing wrapper signature: {signature}");
-    }
 
     let build = rnx(&app, &["build"], &libs);
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
@@ -215,10 +212,10 @@ fn app_media_uses_rust_dependencies_for_all_four_areas() {
         bridge_source.push_str(&std::fs::read_to_string(path).unwrap());
     }
     for call in [
-        "crate::media::pick_file(",
-        "crate::media::audio_open(",
-        "crate::media::camera_open(",
-        "crate::media::video_open(",
+        "crate::ffmpeg::init()",
+        "crate::ffmpeg::format::input(",
+        "crate::ffmpeg::codec::context::Context::from_parameters(",
+        "crate::ffmpeg::codec::packet::Packet::empty()",
     ] {
         assert!(bridge_source.contains(call), "bridge is missing {call}");
     }
@@ -240,6 +237,12 @@ fn app_media_uses_rust_dependencies_for_all_four_areas() {
         command.env("RNX_TEST_VIDEO", video);
     }
     let output = command.output().unwrap();
-    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(String::from_utf8_lossy(&output.stdout).contains("media rust ok"));
 }

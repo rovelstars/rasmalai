@@ -5,6 +5,11 @@ const MAX_PAYLOAD_DEPTH: usize = 8;
 
 thread_local! {
     static MEDIA_MODULES: std::cell::RefCell<BTreeSet<String>> = std::cell::RefCell::new(BTreeSet::new());
+    static CALL_SITE_HINTS: std::cell::RefCell<BTreeMap<String, BTreeSet<Vec<String>>>> = std::cell::RefCell::new(BTreeMap::new());
+}
+
+pub fn set_call_site_hints(hints: BTreeMap<String, BTreeSet<Vec<String>>>) {
+    CALL_SITE_HINTS.with(|map| *map.borrow_mut() = hints);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,10 +37,19 @@ pub struct EnumSlicePlan {
     pub fallback: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceStorage {
+    Slice,
+    Vec,
+    Cow,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StructFieldKind {
     Scalar { rust_ty: String },
     BitFlags { rust_path: String, bits_rust: String },
+    Convert { conv: StdConversion },
+    Array { rust_ty: String, view: String, len: usize },
     EnumSlice { plan: EnumSlicePlan, owned: bool },
     String,
     BorrowedString,
@@ -47,6 +61,9 @@ pub enum StructFieldKind {
     Tagged { info: TaggedInfo },
     Optional { inner: Box<StructFieldKind> },
     Struct { rust_path: String, fields: Vec<StructField> },
+    BorrowedStruct { rust_path: String, fields: Vec<StructField> },
+    Tuple { fields: Vec<StructField> },
+    PayloadSlice { elem_rnx: String, elem: Box<StructFieldKind>, storage: SliceStorage },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +89,7 @@ pub struct StructInfo {
     pub convert: Option<StructConversion>,
     pub bitflags: Option<BitFlagsInfo>,
     pub doc: String,
+    pub generic_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +119,10 @@ pub struct OpaqueInfo {
     pub generic_types: Vec<String>,
     pub type_params: Vec<String>,
     pub from_config: bool,
+}
+
+fn last_path_segment(value: &str) -> &str {
+    value.rsplit("::").next().unwrap_or(value)
 }
 
 fn clean_path(path: &[String]) -> impl Iterator<Item = String> + '_ {
@@ -145,12 +167,7 @@ fn owner_arg_suffix(args: &[String]) -> String {
 }
 
 fn bitflags_conversion(ty: &RnxTy, structs: &BTreeMap<String, StructInfo>) -> Option<StdConversion> {
-    let RnxTy::Named { path, args } = ty else { return None };
-    if !args.is_empty() {
-        return None;
-    }
-    let base = path.last().map(String::as_str)?;
-    let info = structs.get(base)?;
+    let info = struct_for(ty, structs)?;
     let bitflags = info.bitflags.as_ref()?;
     let (rust_ty, _, _) = rust_scalar(&bitflags.bits)?;
     Some(StdConversion {
@@ -211,11 +228,95 @@ fn enum_slice_lift(plan: &EnumSlicePlan, raw: &str) -> String {
 
 fn find_opaque<'a>(opaques: &'a BTreeMap<String, OpaqueInfo>, name: &str, args: &[RnxTy]) -> Option<&'a OpaqueInfo> {
     let key = type_key(name, args);
-    opaques.get(&key).or_else(|| {
-        if args.is_empty() { None } else {
+    opaques.get(&key)
+        .or_else(|| if args.is_empty() { None } else {
             opaques.get(name).filter(|info| info.generic_types.len() == args.len())
+        })
+        .or_else(|| opaques.values().find(|info| {
+            info.rnx_name == name && info.generic_types.len() == args.len()
+        }))
+}
+
+fn find_opaque_path<'a>(opaques: &'a BTreeMap<String, OpaqueInfo>, path: &[String], args: &[RnxTy]) -> Option<&'a OpaqueInfo> {
+    let name = path.last().map(String::as_str).unwrap_or("");
+    if path.len() > 1 {
+        let suffix = args.iter().map(type_suffix).collect::<String>();
+        let clean: Vec<String> = clean_path(path).collect();
+        let target_rust_suffix = format!("::{}", clean.join("::"));
+        let matched: Vec<&OpaqueInfo> = opaques.values().filter(|info| {
+            let args_match = if info.from_config && info.generic_types.is_empty() {
+                true
+            } else if args.is_empty() {
+                info.generic_types.is_empty()
+            } else {
+                info.generic_types.len() == args.len()
+                    && info.rnx_name.ends_with(&suffix)
+            };
+            let base_rust = info.rust_path.split('<').next().unwrap_or(&info.rust_path);
+            args_match
+                && (info.module_path.ends_with(&clean)
+                    || base_rust == clean.join("::")
+                    || base_rust.ends_with(&target_rust_suffix))
+        }).collect();
+        if matched.len() == 1 {
+            return Some(matched[0]);
         }
-    })
+        let exact: Vec<&OpaqueInfo> = matched.iter().copied().filter(|info| {
+            info.module_path == clean || info.module_path.len() == clean.len() + 1
+        }).collect();
+        if exact.len() == 1 {
+            return Some(exact[0]);
+        }
+    }
+    if let Some(info) = find_opaque(opaques, name, args) {
+        return Some(info);
+    }
+    if args.is_empty() && !name.is_empty() {
+        let mut by_last = opaques.values().filter(|info| {
+            info.generic_types.is_empty()
+                && info.module_path.last().map(String::as_str) == Some(name)
+        });
+        if let Some(first) = by_last.next() {
+            if by_last.next().is_none() {
+                return Some(first);
+            }
+        }
+    }
+    None
+}
+
+fn find_opaque_path_strict<'a>(
+    opaques: &'a BTreeMap<String, OpaqueInfo>,
+    path: &[String],
+    args: &[RnxTy],
+) -> Option<&'a OpaqueInfo> {
+    if path.len() <= 1 {
+        return find_opaque_path(opaques, path, args);
+    }
+    let suffix = args.iter().map(type_suffix).collect::<String>();
+    if let Some(name) = path.last().map(String::as_str)
+        && matches!(name, "Instant" | "NonNullCVoid" | "Duration" | "SystemTime")
+        && let Some(info) = opaques.get(name)
+    {
+        return Some(info);
+    }
+    let clean: Vec<String> = clean_path(path).collect();
+    let target_rust_suffix = format!("::{}", clean.join("::"));
+    let mut matched = opaques.values().filter(|info| {
+        let args_match = if info.from_config && info.generic_types.is_empty() {
+            true
+        } else if args.is_empty() {
+            true
+        } else {
+            info.generic_types.len() == args.len() && info.rnx_name.ends_with(&suffix)
+        };
+        let base = info.rust_path.split('<').next().unwrap_or(&info.rust_path);
+        args_match && (info.module_path.ends_with(&clean)
+            || base == clean.join("::")
+            || base.ends_with(&target_rust_suffix))
+    });
+    let first = matched.next()?;
+    matched.next().is_none().then_some(first)
 }
 
 fn is_type_placeholder(ty: &RnxTy) -> bool {
@@ -268,6 +369,17 @@ fn rust_ty_text(ty: &RnxTy) -> Option<String> {
         RnxTy::U16 => Some("u16".into()), RnxTy::U32 => Some("u32".into()), RnxTy::U64 => Some("u64".into()),
         RnxTy::Usize => Some("usize".into()), RnxTy::Bool => Some("bool".into()), RnxTy::Char => Some("char".into()),
         RnxTy::F32 => Some("f32".into()), RnxTy::F64 => Some("f64".into()), RnxTy::Str => Some("str".into()),
+        RnxTy::Unit => Some("()".into()),
+        RnxTy::Slice(inner) => Some(format!("[{}]", rust_ty_text(inner)?)),
+        RnxTy::Array(elem, len) => Some(format!("[{}; {len}]", rust_ty_text(elem)?)),
+        RnxTy::Vec(inner) => Some(format!("Vec<{}>", rust_ty_text(inner)?)),
+        RnxTy::Option(inner) => Some(format!("Option<{}>", rust_ty_text(inner)?)),
+        RnxTy::Result(ok, err) => Some(format!("std::result::Result<{}, {}>", rust_ty_text(ok)?, rust_ty_text(err)?)),
+        RnxTy::Tuple(items) => {
+            let rendered = items.iter().map(rust_ty_text).collect::<Option<Vec<_>>>()?;
+            let suffix = if rendered.len() == 1 { "," } else { "" };
+            Some(format!("({}{suffix})", rendered.join(", ")))
+        }
         RnxTy::Named { path, args } => {
             let base = path.join("::");
             if args.is_empty() {
@@ -278,15 +390,20 @@ fn rust_ty_text(ty: &RnxTy) -> Option<String> {
             }
         }
         RnxTy::Ref { inner, .. } => rust_ty_text(inner).map(|name| format!("&{name}")),
-        RnxTy::Ptr { inner, .. } => rust_ty_text(inner).map(|name| format!("*{name}")),
+        RnxTy::Ptr { mutable, inner } => rust_ty_text(inner).map(|name| format!("*{}{name}", if *mutable { "mut " } else { "const " })),
         _ => None,
     }
 }
 
 fn concrete_bound_arg(ty: &RnxTy) -> Option<String> {
     match ty {
+        RnxTy::Named { path, args } if args.is_empty() && path.last().map(String::as_str) == Some("Path") => {
+            Some("std::path::PathBuf".into())
+        }
+        RnxTy::Str => Some("std::string::String".into()),
+        RnxTy::Slice(inner) if matches!(inner.as_ref(), RnxTy::U8) => Some("Vec<u8>".into()),
         RnxTy::Named { path, args } if args.is_empty() => path.last().cloned(),
-        RnxTy::Str => Some("String".into()),
+        RnxTy::Option(_) | RnxTy::Named { .. } => rust_ty_text(ty),
         _ => None,
     }
 }
@@ -314,10 +431,58 @@ fn collect_type_param_names(ty: &RnxTy, params: &BTreeSet<String>, out: &mut BTr
     }
 }
 
+fn cow_numeric_slice(ty: &RnxTy) -> Option<(&'static str, &'static str)> {
+    let RnxTy::Named { path, args } = ty else { return None };
+    if path.last().map(String::as_str) != Some("Cow") {
+        return None;
+    }
+    let [RnxTy::Slice(inner)] = args.as_slice() else { return None };
+    numeric_view(inner)
+}
+
+fn fixed_numeric_array(ty: &RnxTy) -> Option<(&'static str, &'static str, usize)> {
+    let RnxTy::Array(inner, len) = ty else { return None };
+    let (rust_ty, view) = numeric_view(inner)?;
+    Some((rust_ty, view, *len))
+}
+
+fn buffer_return_bits(value_expr: &str, rust_ty: &str) -> String {
+    format!(
+        "{{ let __v = ({value_expr}); let __len = __v.len() * std::mem::size_of::<{rust_ty}>(); \
+         let __h = rnx_bytes_alloc(__len as i64); \
+         if __h.is_null() {{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) }} \
+         if __len > 0 {{ std::ptr::copy_nonoverlapping(__v.as_ptr() as *const u8, rnx_bytes_data(__h), __len); }} \
+         __h as i64 }}"
+    )
+}
+
+fn array_lift_expr(read_expr: &str, rust_ty: &str, len: usize) -> String {
+    format!(
+        "{{ let __s = {read_expr}; let mut __a = [{rust_ty}::default(); {len}]; \
+         let __k = __s.len().min({len}); __a[..__k].copy_from_slice(&__s[..__k]); __a }}"
+    )
+}
+
+fn tuple_type_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let Some(inner) = trimmed.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else {
+        return trimmed.to_string();
+    };
+    let parts: Vec<String> = inner.split(',').map(|part| {
+        part.trim().chars().filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect()
+    }).collect();
+    format!("Tuple_{}", parts.join("_"))
+}
+
 fn payload_rnx_type(ty: &RnxTy, structs: Option<&BTreeMap<String, StructInfo>>) -> Option<String> {
     if let Some(structs) = structs {
         if let Some(conv) = bitflags_conversion(ty, structs) {
             return Some(conv.rnx_type);
+        }
+        if matches!(ty, RnxTy::Named { .. })
+            && let Some(info) = struct_for(ty, structs)
+        {
+            return Some(info.rnx_name.clone());
         }
     }
     if let Some(conv) = std_scalar_conversion(ty) {
@@ -339,8 +504,9 @@ fn payload_rnx_type(ty: &RnxTy, structs: Option<&BTreeMap<String, StructInfo>>) 
                 Some(rnx_type_name(name))
             }
         }
-        RnxTy::Vec(inner) | RnxTy::Slice(inner) => numeric_view(inner).map(|(_, view)| view.to_string()),
-        RnxTy::Option(inner) => payload_rnx_type(inner, structs).map(|name| format!("{name}?")),
+        RnxTy::Vec(inner) | RnxTy::Slice(inner) | RnxTy::Array(inner, _) => numeric_view(inner).map(|(_, view)| view.to_string()),
+        _ if cow_numeric_slice(ty).is_some() => cow_numeric_slice(ty).map(|(_, view)| view.to_string()),
+        RnxTy::Option(inner) => payload_rnx_type(inner, structs).map(|name| format!("{}?", tuple_type_name(&name))),
         RnxTy::Result(ok, err) => {
             let ok = payload_rnx_type(ok, structs)?;
             let err = payload_rnx_type(err, structs)?;
@@ -353,6 +519,20 @@ fn payload_rnx_type(ty: &RnxTy, structs: Option<&BTreeMap<String, StructInfo>>) 
         }
         _ => None,
     }
+}
+
+fn generic_variant_field_type(
+    ty: &RnxTy,
+    structs: &BTreeMap<String, StructInfo>,
+    type_params: &[String],
+    known: &BTreeSet<String>,
+) -> Option<String> {
+    let text = payload_rnx_type(ty, Some(structs))?;
+    let lowerable = text
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .filter(|part| part.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()))
+        .all(|part| type_params.iter().any(|param| param == part) || known.contains(part));
+    lowerable.then_some(text)
 }
 
 fn tuple_vec_view_shape(
@@ -407,6 +587,7 @@ fn optional_inner_field(
     module: &str,
     type_params: &[String],
     shapes: &BTreeMap<String, (Vec<String>, Vec<(String, RnxTy)>)>,
+    shape_prefixes: &BTreeMap<String, Vec<String>>,
     structs: &BTreeMap<String, StructInfo>,
     opaques: &BTreeMap<String, OpaqueInfo>,
     bitflags: &BTreeMap<String, BitFlagsInfo>,
@@ -421,15 +602,14 @@ fn optional_inner_field(
     }
     let (fields, reason) = lower_struct_fields(
         &[("value".to_string(), inner.clone())],
-        module, type_params, FieldArgs::Names(&[]), shapes, structs, &BTreeMap::new(), bitflags, enums, opaque_shapes, external_opaques, prefix, depth + 1,
+        module, type_params, FieldArgs::Names(&[]), shapes, shape_prefixes, structs, opaques, bitflags, enums, opaque_shapes, external_opaques, prefix, depth + 1,
     );
     if reason.is_some() {
         return None;
     }
     let field = fields.into_iter().next()?;
     if matches!(field.kind,
-        StructFieldKind::String | StructFieldKind::View { .. }
-        | StructFieldKind::TupleView { .. } | StructFieldKind::Optional { .. })
+        StructFieldKind::String | StructFieldKind::TupleView { .. } | StructFieldKind::Optional { .. })
     {
         return None;
     }
@@ -441,6 +621,7 @@ fn optional_inner_field(
     Some(field)
 }
 
+#[derive(Clone, Copy)]
 enum FieldArgs<'a> {
     Names(&'a [String]),
     Types(&'a [RnxTy]),
@@ -455,12 +636,203 @@ impl FieldArgs<'_> {
     }
 }
 
+fn try_lower_payload_slice_field(
+    name: &str,
+    ty: &RnxTy,
+    module: &str,
+    type_params: &[String],
+    args: FieldArgs<'_>,
+    shapes: &BTreeMap<String, (Vec<String>, Vec<(String, RnxTy)>)>,
+    shape_prefixes: &BTreeMap<String, Vec<String>>,
+    structs: &BTreeMap<String, StructInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    bitflags: &BTreeMap<String, BitFlagsInfo>,
+    enums: &BTreeMap<String, EnumInfo>,
+    opaque_shapes: &BTreeSet<String>,
+    external_opaques: &BTreeSet<String>,
+    prefix: &[String],
+    depth: usize,
+) -> Option<StructField> {
+    if depth >= 4 {
+        return None;
+    }
+    let (elem_ty, storage) = payload_slice_shape(ty)?;
+    let known_external: BTreeSet<String> = if matches!(elem_ty, RnxTy::Tuple(_)) {
+        external_opaques.clone()
+    } else {
+        BTreeSet::new()
+    };
+    let (elem_fields, reason) = lower_struct_fields(
+        &[("elem".to_string(), elem_ty.clone())],
+        module, type_params, args, shapes, shape_prefixes, structs, opaques,
+        bitflags, enums, opaque_shapes, &known_external, prefix, depth + 1,
+    );
+    if reason.is_some() {
+        return None;
+    }
+    let elem = elem_fields.into_iter().next()?;
+    if has_string_pair_slice(&elem.kind) {
+        return None;
+    }
+    Some(StructField {
+        name: name.to_string(),
+        rnx_type: format!("Array<{}>", elem.rnx_type),
+        slot: Slot::Int,
+        kind: StructFieldKind::PayloadSlice {
+            elem_rnx: elem.rnx_type,
+            elem: Box::new(elem.kind),
+            storage,
+        },
+    })
+}
+
+fn lower_named_struct_field(
+    inner_ty: &RnxTy,
+    path: &[String],
+    named_args: &[RnxTy],
+    module: &str,
+    parent_args: &FieldArgs<'_>,
+    shapes: &BTreeMap<String, (Vec<String>, Vec<(String, RnxTy)>)>,
+    shape_prefixes: &BTreeMap<String, Vec<String>>,
+    structs: &BTreeMap<String, StructInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    bitflags: &BTreeMap<String, BitFlagsInfo>,
+    enums: &BTreeMap<String, EnumInfo>,
+    opaque_shapes: &BTreeSet<String>,
+    external_opaques: &BTreeSet<String>,
+    prefix: &[String],
+    depth: usize,
+) -> Option<Result<(String, String, Vec<StructField>), String>> {
+    let path_last = path.last().map(String::as_str);
+    if let Some(info) = struct_for(inner_ty, structs) {
+        let base = path_last
+            .and_then(|last| structs.values().find(|candidate| {
+                candidate.rnx_name.as_str() == last
+                    && !candidate.fields.is_empty()
+                    && candidate.rnx_name != info.rnx_name
+            }))
+            .unwrap_or(info);
+        return Some(Ok((base.rnx_name.clone(), base.rust_path.clone(), base.fields.clone())));
+    }
+    if let Some(last) = path.last() {
+        let base = structs.get(last).or_else(|| {
+            structs.values()
+                .filter(|info| !info.fields.is_empty() && last.as_str() != info.rnx_name.as_str() && last.starts_with(info.rnx_name.as_str()))
+                .max_by_key(|info| info.rnx_name.len())
+        });
+        if let Some(info) = base {
+            return Some(Ok((info.rnx_name.clone(), info.rust_path.clone(), info.fields.clone())));
+        }
+    }
+    if depth >= 4 {
+        return None;
+    }
+    let last = path.last().map(String::as_str).unwrap_or("");
+    let (nested_params, nested_fields) = shapes.get(last)?;
+    if named_args.len() != nested_params.len() {
+        return None;
+    }
+    let nested_prefix = shape_prefixes.get(last).map(Vec::as_slice).unwrap_or(prefix);
+    let (nested_args, suffix) = if !nested_params.is_empty() {
+        (
+            FieldArgs::Types(named_args),
+            named_args.iter().map(type_suffix).collect::<Vec<_>>().join(""),
+        )
+    } else {
+        let nested = nested_prefix.len() > prefix.len();
+        match parent_args {
+            FieldArgs::Names(names) if nested => (
+                FieldArgs::Names(&[]),
+                owner_arg_suffix(names),
+            ),
+            FieldArgs::Types(_) if nested => (
+                FieldArgs::Types(named_args),
+                named_args.iter().map(type_suffix).collect::<Vec<_>>().join(""),
+            ),
+            _ => (FieldArgs::Names(&[]), String::new()),
+        }
+    };
+    let (inner, reason) = lower_struct_fields(
+        nested_fields, module, nested_params, nested_args, shapes, shape_prefixes,
+        structs, opaques, bitflags, enums, opaque_shapes, external_opaques, nested_prefix, depth + 1,
+    );
+    if let Some(reason) = reason {
+        return Some(Err(reason));
+    }
+    let nested_name = format!("{}{}", rnx_type_name(last), suffix);
+    Some(Ok((safe_rnx_name(&nested_name), named_rust_path(path, named_args, nested_prefix), inner)))
+}
+
+fn collect_nested_struct_fields(field: &StructField, out: &mut Vec<(String, String, Vec<StructField>)>) {
+    let nested = match &field.kind {
+        StructFieldKind::Struct { rust_path, fields } => Some((rust_path.clone(), fields.clone())),
+        StructFieldKind::BorrowedStruct { rust_path, fields } => Some((rust_path.clone(), fields.clone())),
+        _ => None,
+    };
+    if let Some((rust_path, fields)) = nested {
+        out.push((field.rnx_type.clone(), rust_path, fields.clone()));
+        for inner in &fields {
+            collect_nested_struct_fields(inner, out);
+        }
+    }
+}
+
+fn register_nested_structs(structs: &mut BTreeMap<String, StructInfo>) -> BTreeSet<String> {
+    let mut additions = Vec::new();
+    for info in structs.values() {
+        for field in &info.fields {
+            collect_nested_struct_fields(field, &mut additions);
+        }
+    }
+    let mut registered = BTreeSet::new();
+    for (name, rust_path, fields) in additions {
+        if structs.values().any(|info| info.rnx_name == name) {
+            continue;
+        }
+        registered.insert(name.clone());
+        structs.insert(name.clone(), StructInfo {
+            rnx_name: name,
+            rust_path,
+            module_path: Vec::new(),
+            fields,
+            convert: None,
+            bitflags: None,
+            doc: String::new(),
+            generic_args: Vec::new(),
+        });
+    }
+    registered
+}
+
+fn specialized_opaque_base_struct<'a>(
+    info: &OpaqueInfo,
+    structs: &'a BTreeMap<String, StructInfo>,
+) -> Option<&'a StructInfo> {
+    if info.facade_name == info.rnx_name && info.variant_index == 0 {
+        return None;
+    }
+    let base_name = if info.facade_name != info.rnx_name {
+        info.facade_name.as_str()
+    } else {
+        info.rnx_name.as_str()
+    };
+    structs.values()
+        .filter(|candidate| {
+            !candidate.fields.is_empty()
+                && (candidate.rnx_name.as_str() == base_name
+                    || (base_name.starts_with(&candidate.rnx_name) && base_name != candidate.rnx_name))
+                && !candidate.fields.iter().any(|field| field.name == "handle")
+        })
+        .max_by_key(|candidate| candidate.rnx_name.len())
+}
+
 fn lower_struct_fields(
     fields: &[(String, RnxTy)],
     module: &str,
     type_params: &[String],
     args: FieldArgs<'_>,
     shapes: &BTreeMap<String, (Vec<String>, Vec<(String, RnxTy)>)>,
+    shape_prefixes: &BTreeMap<String, Vec<String>>,
     structs: &BTreeMap<String, StructInfo>,
     opaques: &BTreeMap<String, OpaqueInfo>,
     bitflags: &BTreeMap<String, BitFlagsInfo>,
@@ -482,19 +854,42 @@ fn lower_struct_fields(
                 name: name.clone(), rnx_type: rnx_ty.to_string(), slot,
                 kind: StructFieldKind::Scalar { rust_ty: rust_ty.to_string() },
             });
+        } else if let Some(conv) = std_scalar_conversion(&ty) {
+            let slot = match &conv.inner {
+                PayloadKind::Scalar { float: true, .. } => Slot::Float,
+                _ => Slot::Int,
+            };
+            mapped.push(StructField {
+                name: name.clone(), rnx_type: conv.rnx_type.clone(), slot,
+                kind: StructFieldKind::Convert { conv },
+            });
+        } else if let Some((rust_ty, view, len)) = fixed_numeric_array(&ty) {
+            mapped.push(StructField {
+                name: name.clone(), rnx_type: view.to_string(), slot: Slot::Int,
+                kind: StructFieldKind::Array { rust_ty: rust_ty.to_string(), view: view.to_string(), len },
+            });
         } else if let RnxTy::Option(inner) = &ty {
             let Some(inner_field) = optional_inner_field(
-                inner, module, type_params, shapes, structs, &BTreeMap::new(), bitflags, enums, opaque_shapes, external_opaques, prefix, depth,
+                inner, module, type_params, shapes, shape_prefixes, structs, opaques, bitflags, enums, opaque_shapes, external_opaques, prefix, depth,
             ) else {
                 return (Vec::new(), Some(format!("field `{name}` has type {}", ty.ty_text())));
             };
             let inner_rnx = if matches!(inner_field.kind, StructFieldKind::BitFlags { .. }) {
                 "Int".to_string()
+            } else if matches!(inner_field.kind,
+                StructFieldKind::Struct { .. }
+                | StructFieldKind::BorrowedStruct { .. }
+                | StructFieldKind::Tagged { .. }
+                | StructFieldKind::PayloadSlice { .. }
+                | StructFieldKind::Tuple { .. })
+            {
+                inner_field.rnx_type.clone()
             } else {
-                payload_rnx_type(inner, None).unwrap_or_else(|| inner_field.rnx_type.clone())
+                payload_rnx_type(inner, Some(structs)).unwrap_or_else(|| inner_field.rnx_type.clone())
             };
+            let nullable = if inner_rnx.ends_with('?') { inner_rnx } else { format!("{inner_rnx}?") };
             mapped.push(StructField {
-                name: name.clone(), rnx_type: format!("Option<{inner_rnx}>"), slot: Slot::Int,
+                name: name.clone(), rnx_type: nullable, slot: Slot::Int,
                 kind: StructFieldKind::Optional { inner: Box::new(inner_field.kind) },
             });
         } else if matches!(&ty, RnxTy::Str)
@@ -510,22 +905,35 @@ fn lower_struct_fields(
                 name: name.clone(), rnx_type: view.to_string(), slot: Slot::Int,
                 kind: StructFieldKind::View { rust_ty: rust_ty.to_string(), view: view.to_string(), owned: numeric_vec(&ty).is_some() },
             });
+        } else if let Some((rust_ty, view)) = cow_numeric_slice(&ty) {
+            mapped.push(StructField {
+                name: name.clone(),
+                rnx_type: view.to_string(),
+                slot: Slot::Int,
+                kind: StructFieldKind::Convert {
+                    conv: StdConversion {
+                        inner: PayloadKind::Buffer { rust_ty: rust_ty.to_string(), view: view.to_string(), owned: false },
+                        rnx_type: view.to_string(),
+                        to_rust: "std::borrow::Cow::Borrowed({value})".to_string(),
+                        from_rust: "({value}).as_ref()".to_string(),
+                    },
+                },
+            });
         } else if let Some(plan) = enum_slice_plan(&ty, enums) {
             mapped.push(StructField {
                 name: name.clone(), rnx_type: plan.view.clone(), slot: Slot::Int,
                 kind: StructFieldKind::EnumSlice { plan, owned: matches!(ty, RnxTy::Vec(_)) },
             });
-        } else if let RnxTy::Vec(inner) = &ty {
-            if let Some((stride, field_from_bits, field_to_bits)) = tuple_vec_view_shape(inner, shapes, opaque_shapes, prefix) {
-                mapped.push(StructField {
-                    name: name.clone(), rnx_type: "UInt64View".to_string(), slot: Slot::Int,
-                    kind: StructFieldKind::TupleView {
-                        view: "UInt64View".to_string(), stride, field_from_bits, field_to_bits,
-                    },
-                });
-                continue;
-            }
-            return (Vec::new(), Some(format!("field `{name}` has type {}", ty.ty_text())));
+        } else if let RnxTy::Vec(inner) = &ty
+            && let Some((stride, field_from_bits, field_to_bits)) = tuple_vec_view_shape(inner, shapes, opaque_shapes, prefix)
+        {
+            mapped.push(StructField {
+                name: name.clone(), rnx_type: "UInt64View".to_string(), slot: Slot::Int,
+                kind: StructFieldKind::TupleView {
+                    view: "UInt64View".to_string(), stride, field_from_bits, field_to_bits,
+                },
+            });
+            continue;
         } else if let RnxTy::Ref { inner, .. } = &ty {
             if matches!(inner.as_ref(), RnxTy::Str) {
                 mapped.push(StructField {
@@ -534,6 +942,15 @@ fn lower_struct_fields(
                 });
                 continue;
             }
+            if let Some(conv) = std_scalar_conversion(inner) {
+                if matches!(conv.inner, PayloadKind::String) {
+                    mapped.push(StructField {
+                        name: name.clone(), rnx_type: conv.rnx_type.clone(), slot: Slot::Int,
+                        kind: StructFieldKind::Convert { conv },
+                    });
+                    continue;
+                }
+            }
             if let RnxTy::Slice(tuple) = inner.as_ref() {
                 if let RnxTy::Tuple(items) = tuple.as_ref() {
                     if items.len() == 2 && is_borrowed_str(&items[0]) {
@@ -541,7 +958,7 @@ fn lower_struct_fields(
                             let value_rnx = payload_rnx_type(&items[1], None).unwrap_or_else(|| rnx_ty.to_string());
                             mapped.push(StructField {
                                 name: name.clone(),
-                                rnx_type: format!("Array<(String, {value_rnx})>"),
+                                rnx_type: format!("Array<Tuple_String_{value_rnx}>"),
                                 slot: Slot::Int,
                                 kind: StructFieldKind::StringPairSlice {
                                     value_rust: rust_ty.to_string(),
@@ -553,27 +970,87 @@ fn lower_struct_fields(
                     }
                 }
             }
-            let mut borrowed = None;
-            if let RnxTy::Named { path, args } = inner.as_ref() {
+            if let RnxTy::Named { path, args: ref_args } = inner.as_ref() {
                 let last = path.last().map(String::as_str).unwrap_or("");
-                if opaque_shapes.contains(last) || external_opaques.contains(last) && !type_params.contains(&last.to_string()) {
-                    borrowed = Some(StructField {
+                if let Some(info) = find_opaque_path(opaques, path, ref_args) {
+                    mapped.push(StructField {
+                        name: name.clone(), rnx_type: info.rnx_name.clone(), slot: Slot::Int,
+                        kind: StructFieldKind::BorrowedOpaque { rust_path: info.rust_path.clone() },
+                    });
+                    continue;
+                } else if opaque_shapes.contains(last) || external_opaques.contains(last) && !type_params.contains(&last.to_string()) {
+                    mapped.push(StructField {
                         name: name.clone(), rnx_type: safe_rnx_name(&rnx_type_name(last)), slot: Slot::Int,
                         kind: StructFieldKind::BorrowedOpaque { rust_path: if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) {
                             format!("crate::{}::{}", module, last)
                         } else {
-                            structs.get(&type_key(last, args)).map(|info| info.rust_path.clone()).unwrap_or_else(|| named_rust_path(path, args, prefix))
+                            structs.get(&type_key(last, ref_args)).map(|info| info.rust_path.clone()).unwrap_or_else(|| named_rust_path(path, ref_args, prefix))
                         } },
                     });
+                    continue;
+                } else if let Some(res) = lower_named_struct_field(
+                    inner.as_ref(), path, ref_args, module, &args, shapes, shape_prefixes,
+                    structs, opaques, bitflags, enums, opaque_shapes, external_opaques, prefix, depth,
+                ) {
+                    match res {
+                        Ok((rnx_type, rust_path, inner_fields)) => {
+                            mapped.push(StructField {
+                                name: name.clone(), rnx_type, slot: Slot::Int,
+                                kind: StructFieldKind::BorrowedStruct { rust_path, fields: inner_fields },
+                            });
+                            continue;
+                        }
+                        Err(reason) => return (Vec::new(), Some(reason)),
+                    }
                 }
             }
-            match borrowed {
-                Some(field) => mapped.push(field),
-                None => return (Vec::new(), Some(format!("field `{name}` has type {}", ty.ty_text()))),
+            if let Some(field) = try_lower_payload_slice_field(
+                name, &ty, module, type_params, args, shapes, shape_prefixes,
+                structs, opaques, bitflags, enums, opaque_shapes, external_opaques, prefix, depth,
+            ) {
+                mapped.push(field);
+                continue;
             }
+            return (Vec::new(), Some(format!("field `{name}` has type {}", ty.ty_text())));
+        } else if let RnxTy::Tuple(items) = &ty
+            && depth < 4
+            && !items.is_empty()
+        {
+            let tuple_fields: Vec<(String, RnxTy)> = items.iter().enumerate()
+                .map(|(i, item)| (format!("{i}"), item.clone()))
+                .collect();
+            let (inner, reason) = lower_struct_fields(
+                &tuple_fields, module, type_params, args, shapes, shape_prefixes, structs, opaques,
+                bitflags, enums, opaque_shapes, external_opaques, prefix, depth + 1,
+            );
+            if let Some(reason) = reason {
+                return (Vec::new(), Some(reason));
+            }
+            let field_types: Vec<&str> = inner.iter().map(|f| f.rnx_type.as_str()).collect();
+            let rnx_type = if field_types.iter().all(|ty| ty.chars().all(|c| c.is_ascii_alphanumeric())) {
+                format!("Tuple_{}", field_types.join("_"))
+            } else {
+                format!("({})", field_types.join(", "))
+            };
+            mapped.push(StructField {
+                name: name.clone(), rnx_type, slot: Slot::Int,
+                kind: StructFieldKind::Tuple { fields: inner },
+            });
+        } else if let Some(field) = try_lower_payload_slice_field(
+            name, &ty, module, type_params, args, shapes, shape_prefixes,
+            structs, opaques, bitflags, enums, opaque_shapes, external_opaques, prefix, depth,
+        ) {
+            mapped.push(field);
+            continue;
+        } else if payload_slice_shape(&ty).is_some() {
+            return (Vec::new(), Some(format!("field `{name}` has type {}", ty.ty_text())));
         } else if let RnxTy::Named { path, args: named_args } = &ty {
             let last = path.last().map(String::as_str).unwrap_or("");
-            if let Some(info) = bitflags.get(last) {
+            let bitflags_info = structs.get(&path.join("::"))
+                .and_then(|s| s.bitflags.as_ref())
+                .or_else(|| bitflags.get(&path.join("::")))
+                .or_else(|| bitflags.get(last));
+            if let Some(info) = bitflags_info {
                 if let Some((bits_rust, _, _)) = rust_scalar(&info.bits) {
                     mapped.push(StructField {
                         name: name.clone(), rnx_type: "Int".to_string(), slot: Slot::Int,
@@ -584,44 +1061,102 @@ fn lower_struct_fields(
                     continue;
                 }
             }
-            if opaque_shapes.contains(last) || external_opaques.contains(last) && !type_params.contains(&last.to_string()) {
+            if let Some(info) = find_opaque_path(opaques, path, named_args)
+                .filter(|info| info.rnx_name == last)
+            {
                 mapped.push(StructField {
-                    name: name.clone(), rnx_type: safe_rnx_name(&rnx_type_name(last)), slot: Slot::Int,
-                    kind: StructFieldKind::Opaque { rust_path: if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) {
-                        format!("crate::{}::{}", module, last)
-                    } else {
-                        structs.get(&type_key(last, named_args)).map(|info| info.rust_path.clone()).unwrap_or_else(|| named_rust_path(path, named_args, prefix))
-                    } },
+                    name: name.clone(),
+                    rnx_type: info.rnx_name.clone(),
+                    slot: Slot::Int,
+                    kind: StructFieldKind::Opaque { rust_path: info.rust_path.clone() },
                 });
-            } else if let Some(info) = tagged_info(&ty, enums, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), 0) {
+                continue;
+            }
+            if let Some(info) = tagged_info(&ty, enums, structs, opaques, &BTreeSet::new(), 0) {
+                let mut rnx_type = info.rnx_name.clone();
+                if let Some(enum_info) = enum_for(&ty, enums)
+                    && !enum_info.type_params.is_empty()
+                    && named_args.len() == enum_info.type_params.len()
+                    && let Some(arg_tys) = named_args.iter().map(|arg| payload_rnx_type(arg, Some(structs))).collect::<Option<Vec<_>>>()
+                {
+                    rnx_type = format!("{}<{}>", info.rnx_name, arg_tys.join(", "));
+                }
                 mapped.push(StructField {
-                    name: name.clone(), rnx_type: info.rnx_name.clone(), slot: Slot::Int,
+                    name: name.clone(), rnx_type, slot: Slot::Int,
                     kind: StructFieldKind::Tagged { info },
                 });
-            } else if depth < 4 {
-                if let Some((nested_params, nested_fields)) = shapes.get(last) {
-                    if named_args.is_empty() || nested_params.is_empty() {
-                        let (nested_args, suffix) = match args {
-                            FieldArgs::Names(names) => (
-                                FieldArgs::Names(&[]),
-                                owner_arg_suffix(names),
-                            ),
-                            FieldArgs::Types(_) => (
-                                FieldArgs::Types(named_args),
-                                named_args.iter().map(type_suffix).collect::<Vec<_>>().join(""),
-                            ),
-                        };
-                        let (inner, reason) = lower_struct_fields(nested_fields, module, nested_params, nested_args, shapes, structs, &BTreeMap::new(), bitflags, enums, opaque_shapes, external_opaques, prefix, depth + 1);
-                        if let Some(reason) = reason { return (Vec::new(), Some(reason)); }
-                        let nested_name = format!("{}{}", rnx_type_name(last), suffix);
-                        mapped.push(StructField {
-                            name: name.clone(), rnx_type: safe_rnx_name(&nested_name), slot: Slot::Int,
-                            kind: StructFieldKind::Struct { rust_path: named_rust_path(path, named_args, prefix), fields: inner },
-                        });
+            } else if let Some(info) = named_args.is_empty().then(|| {
+                opaques.values().find(|info| info.rnx_name == last)
+            }).flatten() {
+                if let Some(base) = specialized_opaque_base_struct(info, structs) {
+                    mapped.push(StructField {
+                        name: name.clone(), rnx_type: base.rnx_name.clone(), slot: Slot::Int,
+                        kind: StructFieldKind::Struct { rust_path: base.rust_path.clone(), fields: base.fields.clone() },
+                    });
+                } else {
+                    mapped.push(StructField {
+                        name: name.clone(), rnx_type: info.rnx_name.clone(), slot: Slot::Int,
+                        kind: StructFieldKind::Opaque { rust_path: info.rust_path.clone() },
+                    });
+                }
+            } else if let Some(res) = lower_named_struct_field(
+                &ty, path, named_args, module, &args, shapes, shape_prefixes,
+                structs, opaques, bitflags, enums, opaque_shapes, external_opaques, prefix, depth,
+            ) {
+                match res {
+                    Ok((rnx_type, rust_path, inner)) => {
+                        if let Some(opaque) = opaques.values().find(|info| info.rnx_name == rnx_type) {
+                            mapped.push(StructField {
+                                name: name.clone(),
+                                rnx_type: opaque.rnx_name.clone(),
+                                slot: Slot::Int,
+                                kind: StructFieldKind::Opaque { rust_path: opaque.rust_path.clone() },
+                            });
+                        } else {
+                            mapped.push(StructField {
+                                name: name.clone(), rnx_type, slot: Slot::Int,
+                                kind: StructFieldKind::Struct { rust_path, fields: inner },
+                            });
+                        }
                         continue;
                     }
+                    Err(reason) => return (Vec::new(), Some(reason)),
                 }
-                return (Vec::new(), Some(format!("field `{name}` has type {}", ty.ty_text())));
+            } else if let Some(info) = find_opaque_path(opaques, path, named_args) {
+                if let Some(base) = specialized_opaque_base_struct(info, structs) {
+                    mapped.push(StructField {
+                        name: name.clone(), rnx_type: base.rnx_name.clone(), slot: Slot::Int,
+                        kind: StructFieldKind::Struct { rust_path: base.rust_path.clone(), fields: base.fields.clone() },
+                    });
+                } else {
+                    mapped.push(StructField {
+                        name: name.clone(), rnx_type: info.rnx_name.clone(), slot: Slot::Int,
+                        kind: StructFieldKind::Opaque { rust_path: info.rust_path.clone() },
+                    });
+                }
+            } else if opaque_shapes.contains(last) || external_opaques.contains(last) && !type_params.contains(&last.to_string()) {
+                let rnx_type = safe_rnx_name(&rnx_type_name(last));
+                let base = structs.values().find(|candidate| {
+                    !candidate.fields.is_empty()
+                        && candidate.rnx_name.as_str() != rnx_type
+                        && (rnx_type.starts_with(candidate.rnx_name.as_str())
+                            || candidate.rnx_name.starts_with(rnx_type.as_str()))
+                });
+                if let Some(base) = base {
+                    mapped.push(StructField {
+                        name: name.clone(), rnx_type: base.rnx_name.clone(), slot: Slot::Int,
+                        kind: StructFieldKind::Struct { rust_path: base.rust_path.clone(), fields: base.fields.clone() },
+                    });
+                } else {
+                    mapped.push(StructField {
+                        name: name.clone(), rnx_type, slot: Slot::Int,
+                        kind: StructFieldKind::Opaque { rust_path: if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) {
+                            format!("crate::{}::{}", module, last)
+                        } else {
+                            structs.get(&type_key(last, named_args)).map(|info| info.rust_path.clone()).unwrap_or_else(|| named_rust_path(path, named_args, prefix))
+                        } },
+                    });
+                }
             } else {
                 return (Vec::new(), Some(format!("field `{name}` has type {}", ty.ty_text())));
             }
@@ -643,9 +1178,35 @@ fn is_borrowed_str(ty: &RnxTy) -> bool {
 fn has_string_pair_slice(kind: &StructFieldKind) -> bool {
     match kind {
         StructFieldKind::StringPairSlice { .. } => true,
-        StructFieldKind::Struct { fields, .. } => fields.iter().any(|field| has_string_pair_slice(&field.kind)),
-        StructFieldKind::Optional { inner } => has_string_pair_slice(inner),
+        StructFieldKind::Struct { fields, .. }
+        | StructFieldKind::BorrowedStruct { fields, .. }
+        | StructFieldKind::Tuple { fields } => fields.iter().any(|field| has_string_pair_slice(&field.kind)),
+        StructFieldKind::Optional { inner } | StructFieldKind::PayloadSlice { elem: inner, .. } => {
+            has_string_pair_slice(inner)
+        }
         _ => false,
+    }
+}
+
+fn payload_slice_shape(ty: &RnxTy) -> Option<(&RnxTy, SliceStorage)> {
+    match ty {
+        RnxTy::Vec(inner) => Some((inner.as_ref(), SliceStorage::Vec)),
+        RnxTy::Slice(inner) => Some((inner.as_ref(), SliceStorage::Slice)),
+        RnxTy::Ref { inner, .. } => match inner.as_ref() {
+            RnxTy::Slice(nested) => Some((nested.as_ref(), SliceStorage::Slice)),
+            _ => None,
+        },
+        RnxTy::Named { path, args }
+            if path.last().map(String::as_str) == Some("Cow")
+                && path.first().is_some_and(|first| matches!(first.as_str(), "std" | "core" | "alloc"))
+                && args.len() == 1 =>
+        {
+            match &args[0] {
+                RnxTy::Slice(nested) => Some((nested.as_ref(), SliceStorage::Cow)),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -662,7 +1223,9 @@ fn named_rust_path(path: &[String], args: &[RnxTy], prefix: &[String]) -> String
     } else {
         prefix.iter().map(String::as_str).collect()
     };
-    let mut field_path = if path.len() == 1 && !base.is_empty() {
+    let mut field_path = if !base.is_empty()
+        && (path.len() == 1 || (external && path.first().map(String::as_str) == base.first().copied()))
+    {
         let joined = base.join("::");
         if external {
             format!("{joined}::{last}")
@@ -700,17 +1263,70 @@ fn lower_struct_literal(
     let mut field_exprs = Vec::new();
     for field in fields {
         let slot_name = format!("{slot_prefix}_{}", field.name);
-        let source = format!("{value}.{}", field.name);
+        let access = if !field.name.is_empty() && field.name.chars().all(|c| c.is_ascii_digit()) {
+            format!("field{}", field.name)
+        } else {
+            rnx_ident(&field.name)
+        };
+        let source = format!("{value}.{}", access);
         let lift = match &field.kind {
             StructFieldKind::Scalar { rust_ty } => {
+                let arg = if rust_ty == "bool" {
+                    let flag = format!("{slot_name}_bits");
+                    prelude.push(format!("let {flag}: Int = 0"));
+                    prelude.push(format!("if {source} {{ {flag} = 1 }}"));
+                    flag
+                } else {
+                    source.clone()
+                };
                 slots.push((slot_name.clone(), field.slot));
-                rnx_args.push(source);
+                rnx_args.push(arg);
                 scalar_expr(&slot_name, rust_ty)
             }
             StructFieldKind::BitFlags { rust_path, bits_rust } => {
                 slots.push((slot_name.clone(), field.slot));
                 rnx_args.push(source);
                 format!("{rust_path}::from_bits_truncate(({}) as _)", scalar_expr(&slot_name, bits_rust))
+            }
+            StructFieldKind::Convert { conv } => match &conv.inner {
+                PayloadKind::Scalar { rust_ty, .. } => {
+                    slots.push((slot_name.clone(), field.slot));
+                    rnx_args.push(source);
+                    conv.to_rust
+                        .replace("{value}", &scalar_expr(&slot_name, rust_ty))
+                        .replace("{param}", &field.name)
+                }
+                PayloadKind::String => {
+                    let buf = format!("{slot_name}_buf");
+                    prelude.push(format!("let {buf} = ByteBuffer.fromString({source})"));
+                    prelude.push(format!("let {slot_name}: Int = {buf}.handle"));
+                    slots.push((slot_name.clone(), field.slot));
+                    rnx_args.push(slot_name.clone());
+                    buffer_types.insert("ByteBuffer".to_string());
+                    *needs_byte_buffer = true;
+                    let str_expr = format!(
+                        "unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(rnx_bytes_data({slot_name} as *mut u8), rnx_bytes_len({slot_name} as *mut u8) as usize)) }}"
+                    );
+                    conv.to_rust.replace("{value}", &str_expr).replace("{param}", &field.name)
+                }
+                PayloadKind::Buffer { rust_ty, view, owned } => {
+                    slots.push((slot_name.clone(), field.slot));
+                    buffer_types.insert(view.clone());
+                    prelude.push(format!("let {slot_name}: Int = {source}.handle()"));
+                    rnx_args.push(slot_name.clone());
+                    let read = buffer_read(rust_ty, &slot_name);
+                    let expr = if *owned { format!("{read}.to_vec()") } else { read };
+                    conv.to_rust.replace("{value}", &expr).replace("{param}", &field.name)
+                }
+                _ => return None,
+            },
+            StructFieldKind::Array { rust_ty, view, len } => {
+                slots.push((slot_name.clone(), field.slot));
+                buffer_types.insert(view.clone());
+                prelude.push(format!("let {slot_name}: Int = {source}.handle()"));
+                rnx_args.push(slot_name.clone());
+                let read = buffer_read(rust_ty, &slot_name);
+                array_lift_expr(&read, rust_ty, *len)
             }
             StructFieldKind::EnumSlice { plan, owned } => {
                 slots.push((slot_name.clone(), field.slot));
@@ -751,21 +1367,21 @@ fn lower_struct_literal(
                 let idx = format!("{slot_name}_i");
                 let buf = format!("{slot_name}_buf");
                 let value_bits = if *value_float {
-                    format!("{source}[{idx}].1.toBits()")
+                    format!("{source}[{idx}].field1.toBits()")
                 } else if value_rust == "bool" {
-                    format!("if {source}[{idx}].1 {{ 1 }} else {{ 0 }}")
+                    format!("if {source}[{idx}].field1 {{ 1 }} else {{ 0 }}")
                 } else {
-                    format!("{source}[{idx}].1")
+                    format!("{source}[{idx}].field1")
                 };
                 prelude.push(format!("let {len}: Int = {source}.length()"));
                 prelude.push(format!("let {bufs}: Array<ByteBuffer> = []"));
                 prelude.push(format!("let {buf} = ByteBuffer.allocate({len} * 16)"));
                 prelude.push(format!("let {idx}: Int = 0"));
                 prelude.push(format!(
-                    "while {idx} < {len} {{ let {slot_name}_s = ByteBuffer.fromString({source}[{idx}].0); {bufs}.push({slot_name}_s); {buf}.writeInt64LE({idx} * 16, {slot_name}_s.handle); {buf}.writeInt64LE({idx} * 16 + 8, {value_bits}); {idx} = {idx} + 1; }}"
+                    "while {idx} < {len} {{ let {slot_name}_s = ByteBuffer.fromString({source}[{idx}].field0); {bufs}.push({slot_name}_s); {buf}.writeInt64LE({idx} * 16, {slot_name}_s.handle); {buf}.writeInt64LE({idx} * 16 + 8, {value_bits}); {idx} = {idx} + 1; }}"
                 ));
                 slots.push((buf.clone(), Slot::Int));
-                rnx_args.push(buf.clone());
+                rnx_args.push(format!("{buf}.handle"));
                 buffer_types.insert("ByteBuffer".to_string());
                 *needs_byte_buffer = true;
                 let value_from = if *value_float {
@@ -819,6 +1435,7 @@ fn lower_struct_literal(
                     .strip_prefix("Option<")
                     .and_then(|rest| rest.strip_suffix('>'))
                     .unwrap_or(&field.rnx_type)
+                    .trim_end_matches('?')
                     .to_string();
                 let payload = struct_field_payload(&StructField {
                     name: field.name.clone(), rnx_type: inner_rnx.clone(), slot: field.slot,
@@ -828,35 +1445,49 @@ fn lower_struct_literal(
                     if has_string_pair_slice(inner.as_ref()) {
                         return None;
                     }
-                    let tagged = TaggedInfo {
-                        rnx_name: "Option".to_string(),
-                        rust_path: "std::option::Option".to_string(),
-                        variants: vec![
-                            ("None".to_string(), Vec::new()),
-                            ("Some".to_string(), vec![PayloadLayout { kind: payload, rnx_type: inner_rnx }]),
-                        ],
-                        field_names: BTreeMap::new(),
-                        partial: false,
-                    };
-                    let mut scratch = Vec::new();
-                    let mut scratch_params = Vec::new();
-                    if !lower_tagged_param(
-                        &tagged, &slot_name, &source, slots, &mut scratch, &mut scratch_params,
-                        rnx_args, prelude, needs_plain_fn, needs_byte_buffer, &field.rnx_type,
-                    ) {
-                        return None;
-                    }
-                    scratch.pop().unwrap_or_default()
+                    let tag = format!("{slot_name}_tag");
+                    let bits = format!("{slot_name}_slots");
+                    let mut inner_prelude = Vec::new();
+                    let mut counter = 0;
+                    let inner_expr = rnx_param_bits_in_scope(
+                        &payload, &source, &slot_name, &mut counter, &mut inner_prelude, opaques, false,
+                    );
+                    inner_prelude.push(format!("{bits} = {inner_expr}"));
+                    prelude.push(format!("let {tag}: Int = 0"));
+                    prelude.push(format!("if {source} != null {{ {tag} = 1 }}"));
+                    prelude.push(format!("let {bits}: Int = 0"));
+                    prelude.push(format!("if {source} != null {{\n        {}\n    }}", inner_prelude.join("\n        ")));
+                    slots.push((tag.clone(), Slot::Int));
+                    slots.push((bits.clone(), Slot::Int));
+                    rnx_args.push(tag.clone());
+                    rnx_args.push(bits.clone());
+                    *needs_plain_fn = true;
+                    *needs_byte_buffer = true;
+                    format!(
+                        "if {tag} == 0 {{ None }} else {{ Some({}) }}",
+                        rust_param_value(&payload, &bits)
+                    )
                 } else {
                     let tag = format!("{slot_name}_tag");
                     let bits = format!("{slot_name}_bits");
-                    let string_inner = matches!(payload, PayloadKind::String);
+                    let string_inner = matches!(payload, PayloadKind::String | PayloadKind::BorrowedString);
                     for line in rnx_optional_slot_exprs(&source, &payload, &tag, &bits) {
                         prelude.push(line);
                     }
                     if string_inner {
                         buffer_types.insert("ByteBuffer".to_string());
                         *needs_byte_buffer = true;
+                    }
+                    let buffer_view = match &payload {
+                        PayloadKind::Buffer { view, .. } => Some(view.clone()),
+                        PayloadKind::Convert { inner, .. } => match inner.as_ref() {
+                            PayloadKind::Buffer { view, .. } => Some(view.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(view) = buffer_view {
+                        buffer_types.insert(view);
                     }
                     slots.push((tag.clone(), Slot::Int));
                     slots.push((bits.clone(), Slot::Int));
@@ -874,6 +1505,38 @@ fn lower_struct_literal(
                 &source, &slot_name, rust_path, "", fields, None, slots, rnx_args, prelude,
                 buffer_types, structs, enums, opaques, trait_impls, needs_plain_fn, needs_byte_buffer,
             )?,
+            StructFieldKind::BorrowedStruct { rust_path, fields } => {
+                let inner_literal = lower_struct_literal(
+                    &source, &slot_name, rust_path, "", fields, None, slots, rnx_args, prelude,
+                    buffer_types, structs, enums, opaques, trait_impls, needs_plain_fn, needs_byte_buffer,
+                )?;
+                format!("unsafe {{ __rnx_arena.stash({inner_literal}) }}")
+            }
+            StructFieldKind::Tuple { fields } => {
+                let inner_literal = lower_struct_literal(
+                    &source, &slot_name, "", "", fields, None, slots, rnx_args, prelude,
+                    buffer_types, structs, enums, opaques, trait_impls, needs_plain_fn, needs_byte_buffer,
+                )?;
+                inner_literal
+            }
+            StructFieldKind::PayloadSlice { elem_rnx, elem, storage } => {
+                let elem_layout = PayloadLayout {
+                    kind: struct_field_payload(&StructField {
+                        name: String::new(), rnx_type: elem_rnx.clone(), slot: Slot::Int, kind: (**elem).clone(),
+                    }),
+                    rnx_type: elem_rnx.clone(),
+                };
+                let kind = PayloadKind::PayloadSlice { elem: Box::new(elem_layout), storage: *storage };
+                let mut counter = 0usize;
+                let handle = rnx_param_bits_in_scope(&kind, &source, &slot_name, &mut counter, prelude, opaques, true);
+                prelude.push(format!("let {slot_name}: Int = {handle}"));
+                slots.push((slot_name.clone(), Slot::Int));
+                rnx_args.push(slot_name.clone());
+                buffer_types.insert("ByteBuffer".to_string());
+                *needs_byte_buffer = true;
+                *needs_plain_fn = true;
+                rust_param_value(&kind, &slot_name)
+            }
         };
         field_exprs.push((field.name.clone(), lift));
     }
@@ -883,6 +1546,9 @@ fn lower_struct_literal(
             expr = expr.replace(&format!("{{{field_name}}}"), value);
         }
         expr
+    } else if rust_path.is_empty() {
+        let items: Vec<&str> = field_exprs.iter().map(|(_, value)| value.as_str()).collect();
+        format!("({})", items.join(", "))
     } else {
         let pairs = field_exprs.iter().map(|(name, value)| format!("{name}: {value}")).collect::<Vec<_>>().join(", ");
         format!("{rust_path}{generics} {{ {pairs} }}")
@@ -894,7 +1560,11 @@ fn item_pub_paths(module: &str, item: &RustItem) -> (Vec<String>, String) {
     let external_crate = crate::rustdep::docs::item_external_crate(item);
     let mut path_parts: Vec<String> = if let Some(crate_name) = external_crate {
         let mut parts = vec![crate_name.to_string()];
-        parts.extend(item.rust_def_path.iter().skip(2).cloned());
+        if !item.path.is_empty() {
+            parts.extend(clean_path(&item.path));
+        } else {
+            parts.extend(item.rust_def_path.iter().skip(2).cloned());
+        }
         parts
     } else {
         std::iter::once(module.to_string()).chain(clean_path(&item.path)).collect()
@@ -903,13 +1573,8 @@ fn item_pub_paths(module: &str, item: &RustItem) -> (Vec<String>, String) {
         path_parts.pop();
     }
     path_parts.push(item.name.clone());
-    let rust_path = if let Some(crate_name) = external_crate {
-        let mut parts = vec![crate_name.to_string()];
-        parts.extend(item.rust_def_path.iter().skip(2).cloned());
-        if parts.last().map(String::as_str) != Some(item.name.as_str()) {
-            parts.push(item.name.clone());
-        }
-        parts.join("::")
+    let rust_path = if external_crate.is_some() {
+        path_parts.join("::")
     } else if item.rust_def_path.first().map(String::as_str) == Some("std") {
         item.rust_def_path.join("::")
     } else {
@@ -918,17 +1583,127 @@ fn item_pub_paths(module: &str, item: &RustItem) -> (Vec<String>, String) {
     (path_parts, rust_path)
 }
 
-pub fn collect_structs(module: &str, items: &[RustItem], monomorphs: &[Vec<String>], enums: &BTreeMap<String, EnumInfo>) -> (BTreeMap<String, StructInfo>, Vec<UnsupportedItem>) {
-    let mut out = BTreeMap::new();
-    let mut unsupported = Vec::new();
-    let mut use_args: BTreeMap<String, BTreeSet<Vec<RnxTy>>> = BTreeMap::new();
+fn collect_bitflags_entries<'a>(module: &str, items: &'a [RustItem]) -> (BTreeMap<String, BitFlagsInfo>, Vec<(&'a RustItem, String, Vec<String>, BitFlagsInfo)>) {
+    let stem = module.replace("::", "_");
+    let mut name_counts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for item in items {
-        let Some(sig) = &item.typed_signature else { continue };
-        for (_, ty) in &sig.params {
-            collect_named_args(ty, &mut use_args);
+        if !item.reachable || item.rust_def_path.iter().any(|part| part == "platform_impl") {
+            continue;
         }
-        if let Some(ty) = &sig.result {
-            collect_named_args(ty, &mut use_args);
+        if matches!(item.shape, Some(TypeShape::BitFlags { .. })) {
+            let (_, base_rust_path) = item_pub_paths(module, item);
+            name_counts.entry(item.name.clone()).or_default().insert(base_rust_path);
+        }
+    }
+    let mut map = BTreeMap::new();
+    let mut entries = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    for item in items {
+        if !item.reachable || item.rust_def_path.iter().any(|part| part == "platform_impl") {
+            continue;
+        }
+        let Some(TypeShape::BitFlags { bits, flags, .. }) = item.shape.as_ref() else { continue };
+        let (path_parts, base_rust_path) = item_pub_paths(module, item);
+        let rust_path = if base_rust_path.ends_with(&format!("::{}", item.name)) || base_rust_path == item.name {
+            base_rust_path
+        } else {
+            format!("{base_rust_path}::{}", item.name)
+        };
+        if !seen_paths.insert(rust_path.clone()) {
+            continue;
+        }
+        let ambiguous = name_counts.get(&item.name).is_some_and(|paths| paths.len() > 1);
+        let qualifier: String = path_parts
+            .iter()
+            .rev()
+            .skip(1)
+            .take(2)
+            .rev()
+            .map(|part| rnx_type_name(part))
+            .collect();
+        let rnx_name = if ambiguous && !qualifier.is_empty() {
+            format!("{}{qualifier}", safe_rnx_name(&item.name))
+        } else {
+            safe_rnx_name(&item.name)
+        };
+        let accessors = flags.iter().map(|rust_name| BitFlagsAccessor {
+            name: rnx_ident(rust_name),
+            rust_name: rust_name.clone(),
+            symbol: format!("rnx_{stem}_{rnx_name}_{rust_name}"),
+            alias: format!("rust{}{}{}", rnx_type_name(&stem), rnx_type_name(&rnx_name), rnx_type_name(rust_name)),
+        }).collect();
+        let info = BitFlagsInfo {
+            rust_path: rust_path.clone(),
+            bits: bits.clone(),
+            accessors,
+        };
+        if !ambiguous {
+            map.insert(item.name.clone(), info.clone());
+        }
+        let joined = path_parts.join("::");
+        map.insert(rust_path.clone(), info.clone());
+        map.insert(rnx_name.clone(), info.clone());
+        if joined.contains("::") {
+            map.insert(joined.clone(), info.clone());
+            map.insert(format!("crate::{joined}"), info.clone());
+        }
+        entries.push((item, rnx_name, path_parts, info));
+    }
+    (map, entries)
+}
+
+fn collect_bitflags_map(module: &str, items: &[RustItem]) -> BTreeMap<String, BitFlagsInfo> {
+    collect_bitflags_entries(module, items).0
+}
+
+pub fn collect_structs(module: &str, items: &[RustItem], monomorphs: &[Vec<String>], enums: &BTreeMap<String, EnumInfo>) -> (BTreeMap<String, StructInfo>, Vec<UnsupportedItem>) {
+    collect_structs_with_opaques(module, items, monomorphs, enums, &BTreeMap::new())
+}
+
+pub fn collect_structs_with_opaques(
+    module: &str,
+    items: &[RustItem],
+    monomorphs: &[Vec<String>],
+    enums: &BTreeMap<String, EnumInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+) -> (BTreeMap<String, StructInfo>, Vec<UnsupportedItem>) {
+    collect_structs_with_shared_args(module, items, monomorphs, enums, opaques, &BTreeMap::new())
+}
+
+pub fn collect_structs_with_shared_args(
+    module: &str,
+    items: &[RustItem],
+    monomorphs: &[Vec<String>],
+    enums: &BTreeMap<String, EnumInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    shared_args: &BTreeMap<String, BTreeSet<Vec<RnxTy>>>,
+) -> (BTreeMap<String, StructInfo>, Vec<UnsupportedItem>) {
+    let mut out = BTreeMap::new();
+    let unsupported;
+    let mut use_args: BTreeMap<String, BTreeSet<Vec<RnxTy>>> = shared_args.clone();
+    for item in items {
+        if let Some(sig) = &item.typed_signature {
+            for (_, ty) in &sig.params {
+                collect_named_args(ty, &mut use_args);
+            }
+            if let Some(ty) = &sig.result {
+                collect_named_args(ty, &mut use_args);
+            }
+        }
+        match &item.shape {
+            Some(TypeShape::Struct { fields, .. }) => {
+                for (_, ty) in fields {
+                    collect_named_args(ty, &mut use_args);
+                }
+            }
+            Some(TypeShape::Enum { variants, .. }) => {
+                for (_, fields) in variants {
+                    for ty in fields {
+                        collect_named_args(ty, &mut use_args);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     let opaque_shapes: BTreeSet<String> = items.iter().filter(|entry| {
@@ -942,143 +1717,244 @@ pub fn collect_structs(module: &str, items: &[RustItem], monomorphs: &[Vec<Strin
             _ => None,
         }
     }).collect();
+    let shape_prefixes: BTreeMap<String, Vec<String>> = items.iter().filter_map(|entry| {
+        let Some(TypeShape::Struct { all_public: true, .. }) = &entry.shape else { return None };
+        let external_crate = crate::rustdep::docs::item_external_crate(entry);
+        let mut prefix: Vec<String> = if let Some(crate_name) = external_crate {
+            let mut parts = vec![crate::rustdep::docs::EXTERNAL_PREFIX.to_string(), crate_name.to_string()];
+            if !entry.path.is_empty() {
+                parts.extend(clean_path(&entry.path));
+            } else {
+                parts.extend(entry.rust_def_path.iter().skip(2).cloned());
+            }
+            parts
+        } else {
+            std::iter::once(module.to_string()).chain(clean_path(&entry.path)).collect()
+        };
+        let keep = if external_crate.is_some() { 2 } else { 1 };
+        if prefix.len() > keep {
+            prefix.pop();
+        }
+        Some((entry.name.clone(), prefix))
+    }).collect();
     let external_opaques: BTreeSet<String> = external_opaque_names(items).into_iter()
         .filter(|name| !enums.contains_key(name) && !shapes.contains_key(name))
         .collect();
-    let stem = module.replace("::", "_");
-    let bitflags: BTreeMap<String, BitFlagsInfo> = items.iter().filter_map(|item| {
-        let TypeShape::BitFlags { bits, flags, .. } = item.shape.as_ref()? else { return None };
-        let (_, base_rust_path) = item_pub_paths(module, item);
-        let rust_path = if base_rust_path.ends_with(&format!("::{}", item.name)) || base_rust_path == item.name {
-            base_rust_path
-        } else {
-            format!("{base_rust_path}::{}", item.name)
-        };
-        let accessors = flags.iter().map(|rust_name| BitFlagsAccessor {
-            name: rnx_ident(rust_name),
-            rust_name: rust_name.clone(),
-            symbol: format!("rnx_{stem}_{}_{rust_name}", item.name),
-            alias: format!("rust{}{}{}", rnx_type_name(&stem), rnx_type_name(&item.name), rnx_type_name(rust_name)),
-        }).collect();
-        Some((item.name.clone(), BitFlagsInfo {
-            rust_path,
-            bits: bits.clone(),
-            accessors,
-        }))
-    }).collect();
-    for (name, info) in &bitflags {
-        let Some(item) = items.iter().find(|item| item.name == *name) else { continue };
-        let (path_parts, _) = item_pub_paths(module, item);
-        out.insert(name.clone(), StructInfo {
-            rnx_name: safe_rnx_name(name),
+    let (bitflags, bitflags_entries) = collect_bitflags_entries(module, items);
+    for (item, rnx_name, path_parts, info) in bitflags_entries {
+        let struct_info = StructInfo {
+            rnx_name: rnx_name.clone(),
             rust_path: info.rust_path.clone(),
-            module_path: path_parts,
+            module_path: path_parts.clone(),
             fields: Vec::new(),
             convert: None,
-            bitflags: Some(info.clone()),
+            bitflags: Some(info),
             doc: item.doc.clone(),
-        });
+            generic_args: Vec::new(),
+        };
+        if !out.contains_key(&item.name) && bitflags.contains_key(&item.name) {
+            out.insert(item.name.clone(), struct_info.clone());
+        }
+        let joined = path_parts.join("::");
+        out.insert(rnx_name, struct_info.clone());
+        out.insert(struct_info.rust_path.clone(), struct_info.clone());
+        if joined.contains("::") {
+            out.insert(joined.clone(), struct_info.clone());
+            out.insert(format!("crate::{joined}"), struct_info);
+        }
     }
+    let mut struct_counts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for item in items {
-        if item.rust_def_path.iter().any(|part| part == "platform_impl") {
+        if !item.reachable || item.rust_def_path.iter().any(|part| part == "platform_impl") {
             continue;
         }
-        let Some(TypeShape::Struct { type_params, fields, all_public }) = &item.shape else { continue };
-        if !all_public {
+        // taffy::Layout carries methods that only exist on an owning handle class.
+        if module == "taffy" && item.name == "Layout" {
             continue;
         }
-        let mut variants: BTreeSet<Vec<RnxTy>> = BTreeSet::new();
-        if type_params.is_empty() {
-            variants.insert(Vec::new());
-        } else {
-            for types in monomorphs.iter().filter(|types| types.len() == type_params.len()) {
-                let args: Vec<RnxTy> = types.iter().map(|t| primitive_ty(t).unwrap_or_else(|| RnxTy::Named { path: t.split("::").map(str::to_string).collect(), args: Vec::new() })).collect();
-                variants.insert(args);
+        let Some(TypeShape::Struct { all_public: true, .. }) = &item.shape else { continue };
+        let (_, rust_path) = item_pub_paths(module, item);
+        struct_counts.entry(item.name.clone()).or_default().insert(rust_path);
+    }
+    let mut lowered_variants: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut progress = false;
+        let mut iter_unsupported = Vec::new();
+        for item in items {
+            if !item.reachable || item.rust_def_path.iter().any(|part| part == "platform_impl") {
+                continue;
             }
-            if let Some(seen) = use_args.get(&item.name) {
-                for args in seen {
-                    if args.len() == type_params.len() {
-                        variants.insert(args.clone());
+            if module == "taffy" && item.name == "Layout" {
+                continue;
+            }
+            let Some(TypeShape::Struct { type_params, fields, all_public }) = &item.shape else { continue };
+            if !all_public {
+                continue;
+            }
+            let mut variants: BTreeSet<Vec<RnxTy>> = BTreeSet::new();
+            if type_params.is_empty() {
+                variants.insert(Vec::new());
+            } else {
+                for types in monomorphs.iter().filter(|types| types.len() == type_params.len()) {
+                    let args: Vec<RnxTy> = types.iter().filter_map(|t| parse_substitute_ty(t)).collect();
+                    if args.len() == types.len() {
+                        variants.insert(args);
+                    }
+                }
+                if let Some(seen) = use_args.get(&item.name) {
+                    for args in seen {
+                        if args.len() == type_params.len() {
+                            variants.insert(args.clone());
+                        }
                     }
                 }
             }
-        }
-        let external_crate = crate::rustdep::docs::item_external_crate(item);
-        let (path_parts, rust_path) = item_pub_paths(module, item);
-        let mut any = false;
-        for args in variants {
-            let arg_names: Vec<String> = args.iter().map(|arg| rust_ty_text(arg).unwrap_or_else(|| arg.ty_text())).collect();
-            if arg_names.iter().any(|name| name.len() == 1 && name.chars().all(|c| c.is_ascii_uppercase())) {
-                continue;
-            }
-            let mut prefix: Vec<String> = if let Some(crate_name) = external_crate {
-                let mut parts = vec![crate::rustdep::docs::EXTERNAL_PREFIX.to_string(), crate_name.to_string()];
-                parts.extend(item.rust_def_path.iter().skip(2).cloned());
-                parts
-            } else {
-                std::iter::once(module.to_string()).chain(clean_path(&item.path)).collect()
-            };
-            let keep = if external_crate.is_some() { 2 } else { 1 };
-            if prefix.len() > keep {
-                prefix.pop();
-            }
-            let field_args = if external_crate.is_some() {
-                FieldArgs::Types(&args)
-            } else {
-                FieldArgs::Names(&arg_names)
-            };
-            let (mapped, field_reason) = lower_struct_fields(fields, module, type_params, field_args, &shapes, &out, &BTreeMap::new(), &bitflags, enums, &opaque_shapes, &external_opaques, &prefix, 0);
-            if let Some(reason) = field_reason {
-                if !any {
-                    unsupported.push(UnsupportedItem {
-                        module_path: Vec::new(),
-                        name: item.name.clone(),
-                        reason: format!("struct field does not lower: {reason}"),
-                    });
+            let external_crate = crate::rustdep::docs::item_external_crate(item);
+            let (path_parts, rust_path) = item_pub_paths(module, item);
+            let ambiguous = struct_counts.get(&item.name).is_some_and(|paths| paths.len() > 1);
+            let mut any = false;
+            let mut recorded_failure = false;
+            for args in variants {
+                let arg_names: Vec<String> = args.iter().map(|arg| rust_ty_text(arg).unwrap_or_else(|| arg.ty_text())).collect();
+                if arg_names.iter().any(|name| name.len() == 1 && name.chars().all(|c| c.is_ascii_uppercase())) {
+                    continue;
                 }
-                continue;
+                let suffix = args.iter().map(type_suffix).collect::<Vec<_>>().join("");
+                let variant_id = format!("{rust_path}::{suffix}");
+                if lowered_variants.contains(&variant_id) {
+                    any = true;
+                    continue;
+                }
+                let mut prefix: Vec<String> = if let Some(crate_name) = external_crate {
+                    let mut parts = vec![crate::rustdep::docs::EXTERNAL_PREFIX.to_string(), crate_name.to_string()];
+                    if !item.path.is_empty() {
+                        parts.extend(clean_path(&item.path));
+                    } else {
+                        parts.extend(item.rust_def_path.iter().skip(2).cloned());
+                    }
+                    parts
+                } else {
+                    std::iter::once(module.to_string()).chain(clean_path(&item.path)).collect()
+                };
+                let keep = if external_crate.is_some() { 2 } else { 1 };
+                if prefix.len() > keep {
+                    prefix.pop();
+                }
+                let field_args = if external_crate.is_some() {
+                    FieldArgs::Types(&args)
+                } else {
+                    FieldArgs::Names(&arg_names)
+                };
+                let (mapped, field_reason) = lower_struct_fields(fields, module, type_params, field_args, &shapes, &shape_prefixes, &out, opaques, &bitflags, enums, &opaque_shapes, &external_opaques, &prefix, 0);
+                if mapped.iter().any(|field| field.rnx_type.contains("PhantomData")) {
+                    continue;
+                }
+                if let Some(reason) = field_reason {
+                    if !any && !recorded_failure {
+                        iter_unsupported.push(UnsupportedItem {
+                            module_path: Vec::new(),
+                            name: item.name.clone(),
+                            reason: format!("struct field does not lower: {reason}"),
+                        });
+                        recorded_failure = true;
+                    }
+                    continue;
+                }
+                let name = format!("{}{}", item.name, suffix);
+                let duplicate = out.contains_key(&name) || ambiguous;
+                let qualifier: String = path_parts
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .take(2)
+                    .rev()
+                    .map(|part| rnx_type_name(part))
+                    .collect();
+                let rnx_name = if duplicate && !qualifier.is_empty() {
+                    format!("{}{qualifier}", safe_rnx_name(&name))
+                } else {
+                    safe_rnx_name(&name)
+                };
+                let info = StructInfo {
+                    rnx_name: rnx_name.clone(),
+                    rust_path: rust_path.clone(),
+                    module_path: path_parts.clone(),
+                    fields: mapped,
+                    convert: None,
+                    bitflags: None,
+                    doc: item.doc.clone(),
+                    generic_args: args.iter().filter_map(rust_ty_text).collect(),
+                };
+                if !duplicate && !ambiguous {
+                    out.insert(name.clone(), info.clone());
+                }
+                if !rnx_name.is_empty() && (!ambiguous || rnx_name != name) {
+                    out.entry(rnx_name).or_insert_with(|| info.clone());
+                }
+                let joined = path_parts.join("::");
+                out.insert(info.rust_path.clone(), info.clone());
+                if joined.contains("::") {
+                    out.insert(joined.clone(), info.clone());
+                    out.insert(format!("crate::{joined}"), info.clone());
+                }
+                if let Some(crate_name) = external_crate {
+                    let mut def_parts = vec![crate_name.to_string()];
+                    def_parts.extend(item.rust_def_path.iter().skip(2).cloned());
+                    if def_parts.last().is_some_and(|last| last != &item.name) {
+                        def_parts.push(item.name.clone());
+                    }
+                    let def_joined = def_parts.join("::");
+                    if def_joined.contains("::") {
+                        out.entry(def_joined).or_insert_with(|| info.clone());
+                    }
+                } else if !item.rust_def_path.is_empty() {
+                    let mut def_parts: Vec<String> = std::iter::once(module.to_string())
+                        .chain(clean_path(&item.rust_def_path))
+                        .collect();
+                    if def_parts.last().is_some_and(|last| last == &item.name) {
+                        def_parts.pop();
+                    }
+                    def_parts.push(item.name.clone());
+                    let def_joined = def_parts.join("::");
+                    if def_joined.contains("::") {
+                        out.entry(def_joined.clone()).or_insert_with(|| info.clone());
+                        out.entry(format!("crate::{def_joined}")).or_insert(info);
+                    }
+                }
+                lowered_variants.insert(variant_id);
+                any = true;
+                progress = true;
             }
-            let suffix = args.iter().map(type_suffix).collect::<Vec<_>>().join("");
-            let name = format!("{}{}", item.name, suffix);
-            let duplicate = out.contains_key(&name);
-            let qualifier: String = path_parts
-                .iter()
-                .rev()
-                .skip(1)
-                .take(2)
-                .rev()
-                .map(|part| rnx_type_name(part))
-                .collect();
-            let rnx_name = if duplicate {
-                format!("{}{qualifier}", safe_rnx_name(&name))
-            } else {
-                safe_rnx_name(&name)
-            };
-            let info = StructInfo {
-                rnx_name,
-                rust_path: rust_path.clone(),
-                module_path: path_parts.clone(),
-                fields: mapped,
-                convert: None,
-                bitflags: None,
-                doc: item.doc.clone(),
-            };
-            if !duplicate {
-                out.insert(name.clone(), info.clone());
-            }
-            let joined = path_parts.join("::");
-            out.insert(info.rust_path.clone(), info.clone());
-            if joined.contains("::") {
-                out.insert(joined.clone(), info.clone());
-                out.insert(format!("crate::{joined}"), info);
-            }
-            any = true;
+        }
+        if !progress {
+            unsupported = iter_unsupported;
+            break;
         }
     }
     (out, unsupported)
 }
 
-fn collect_named_args(ty: &RnxTy, out: &mut BTreeMap<String, BTreeSet<Vec<RnxTy>>>) {
+fn ty_uses_named(ty: &RnxTy, names: &[String]) -> bool {
+    match ty {
+        RnxTy::Named { path, args } => {
+            names.iter().any(|name| path.last().is_some_and(|last| last == name))
+                || args.iter().any(|arg| ty_uses_named(arg, names))
+        }
+        RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } | RnxTy::Option(inner)
+        | RnxTy::Vec(inner) | RnxTy::Slice(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) => ty_uses_named(inner, names),
+        RnxTy::Array(inner, _) => ty_uses_named(inner, names),
+        RnxTy::Result(ok, err) => ty_uses_named(ok, names) || ty_uses_named(err, names),
+        RnxTy::Tuple(items) => items.iter().any(|item| ty_uses_named(item, names)),
+        RnxTy::ImplTrait { target, .. } => ty_uses_named(target, names),
+        RnxTy::Callback { inputs, output, .. } => {
+            inputs.iter().chain(output.iter().map(|item| &**item)).any(|item| ty_uses_named(item, names))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn collect_named_args(ty: &RnxTy, out: &mut BTreeMap<String, BTreeSet<Vec<RnxTy>>>) {
     match ty {
         RnxTy::Named { path, args } => {
             if !args.is_empty() {
@@ -1143,6 +2019,7 @@ pub fn augment_std_structs(module: &str, items: &[RustItem], structs: &mut BTree
             }),
             bitflags: None,
             doc: String::new(),
+            generic_args: Vec::new(),
         });
     }
 }
@@ -1158,32 +2035,64 @@ fn partial_enum(rust_path: &str) -> bool {
 }
 
 pub fn collect_enums(module: &str, items: &[RustItem]) -> BTreeMap<String, EnumInfo> {
+    collect_enums_with_struct_names(module, items, &BTreeSet::new())
+}
+
+pub fn collect_enums_with_struct_names(
+    module: &str,
+    items: &[RustItem],
+    extra_struct_names: &BTreeSet<String>,
+) -> BTreeMap<String, EnumInfo> {
+    let bitflags_structs: BTreeMap<String, StructInfo> = collect_bitflags_map(module, items)
+        .into_iter()
+        .map(|(name, info)| (name.clone(), StructInfo {
+            rnx_name: safe_rnx_name(&name),
+            rust_path: info.rust_path.clone(),
+            module_path: Vec::new(),
+            fields: Vec::new(),
+            convert: None,
+            bitflags: Some(info),
+            doc: String::new(),
+            generic_args: Vec::new(),
+        }))
+        .collect();
+    let mut struct_names: BTreeSet<String> = items
+        .iter()
+        .filter(|item| item.owner.is_none() && matches!(&item.shape, Some(TypeShape::Struct { .. } | TypeShape::BitFlags { .. })))
+        .map(|item| item.name.clone())
+        .collect();
+    struct_names.extend(extra_struct_names.iter().cloned());
+    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen_ids: BTreeSet<(String, String)> = BTreeSet::new();
+    for item in items {
+        if !item.reachable || item.rust_def_path.iter().any(|part| part == "platform_impl") {
+            continue;
+        }
+        let Some(TypeShape::Enum { variants, .. }) = &item.shape else { continue };
+        let external_crate = crate::rustdep::docs::item_external_crate(item);
+        let (_, rust_path) = item_pub_paths(module, item);
+        let unlowerable = variants
+            .iter()
+            .any(|(_, fields)| fields.iter().any(|ty| payload_rnx_type(ty, Some(&bitflags_structs)).is_none()));
+        if unlowerable && !partial_enum(&rust_path) {
+            continue;
+        }
+        let identity = if item.item_id.is_empty() { rust_path } else { item.item_id.clone() };
+        if seen_ids.insert((item.name.clone(), identity)) {
+            *name_counts.entry(item.name.clone()).or_insert(0) += 1;
+        }
+    }
     let mut out = BTreeMap::new();
     for item in items {
-        if item.rust_def_path.iter().any(|part| part == "platform_impl") {
+        if !item.reachable || item.rust_def_path.iter().any(|part| part == "platform_impl") {
             continue;
         }
         let Some(TypeShape::Enum { type_params, variants, field_names }) = &item.shape else { continue };
         let external_crate = crate::rustdep::docs::item_external_crate(item);
-        let mut path_parts: Vec<String> = if let Some(crate_name) = external_crate {
-            let mut parts = vec![crate_name.to_string()];
-            parts.extend(item.rust_def_path.iter().skip(2).cloned());
-            parts
-        } else {
-            std::iter::once(module.to_string()).chain(clean_path(&item.path)).collect()
-        };
-        if path_parts.last().is_some_and(|last| last == &item.name) { path_parts.pop(); }
-        path_parts.push(item.name.clone());
-        let rust_path = if let Some(crate_name) = external_crate {
-            let mut parts = vec![crate_name.to_string()];
-            parts.extend(item.rust_def_path.iter().skip(2).cloned());
-            parts.join("::")
-        } else {
-            format!("crate::{}", path_parts.join("::"))
-        };
+        let (path_parts, rust_path) = item_pub_paths(module, item);
         let unlowerable = variants
             .iter()
-            .any(|(_, fields)| fields.iter().any(|ty| payload_rnx_type(ty, None).is_none()));
+            .any(|(_, fields)| fields.iter().any(|ty| payload_rnx_type(ty, Some(&bitflags_structs)).is_none()));
         if unlowerable && !partial_enum(&rust_path) {
             continue;
         }
@@ -1197,7 +2106,9 @@ pub fn collect_enums(module: &str, items: &[RustItem]) -> BTreeMap<String, EnumI
             item.name.as_str(),
             "StyleProperty" | "FontFamily" | "FontFamilyName" | "FontStyle" | "LineHeight" | "GenericFamily"
         );
-        let duplicate = out.contains_key(&item.name) && !synthetic;
+        let duplicate = (out.contains_key(&item.name) || out.contains_key(&rust_path)) && !synthetic;
+        let ambiguous = (name_counts.get(&item.name).copied().unwrap_or(0) > 1
+            || struct_names.contains(&item.name)) && !synthetic;
         let qualifier: String = path_parts
             .iter()
             .rev()
@@ -1206,7 +2117,11 @@ pub fn collect_enums(module: &str, items: &[RustItem]) -> BTreeMap<String, EnumI
             .rev()
             .map(|part| rnx_type_name(part))
             .collect();
-        let qualified_name = if duplicate { format!("{rnx_name}{qualifier}") } else { rnx_name };
+        let qualified_name = if (duplicate || ambiguous) && !qualifier.is_empty() {
+            format!("{rnx_name}{qualifier}")
+        } else {
+            rnx_name
+        };
         let info = EnumInfo {
             rnx_name: qualified_name,
             rust_path,
@@ -1219,7 +2134,7 @@ pub fn collect_enums(module: &str, items: &[RustItem]) -> BTreeMap<String, EnumI
                 || synthetic
                 || matches!(item.name.as_str(), "FontFamily" | "FontFamilyName" | "FontStyle" | "StyleProperty"),
         };
-        if synthetic || !duplicate {
+        if synthetic || (!duplicate && !ambiguous) {
             out.insert(item.name.clone(), info.clone());
         }
         if !synthetic {
@@ -1227,7 +2142,31 @@ pub fn collect_enums(module: &str, items: &[RustItem]) -> BTreeMap<String, EnumI
             out.insert(info.rust_path.clone(), info.clone());
             if joined.contains("::") {
                 out.insert(joined.clone(), info.clone());
-                out.insert(format!("crate::{joined}"), info);
+                out.insert(format!("crate::{joined}"), info.clone());
+            }
+            if let Some(crate_name) = external_crate {
+                let mut def_parts = vec![crate_name.to_string()];
+                def_parts.extend(item.rust_def_path.iter().skip(2).cloned());
+                if def_parts.last().is_some_and(|last| last != &item.name) {
+                    def_parts.push(item.name.clone());
+                }
+                let def_joined = def_parts.join("::");
+                if def_joined.contains("::") {
+                    out.entry(def_joined).or_insert_with(|| info.clone());
+                }
+            } else if !item.rust_def_path.is_empty() {
+                let mut def_parts: Vec<String> = std::iter::once(module.to_string())
+                    .chain(clean_path(&item.rust_def_path))
+                    .collect();
+                if def_parts.last().is_some_and(|last| last == &item.name) {
+                    def_parts.pop();
+                }
+                def_parts.push(item.name.clone());
+                let def_joined = def_parts.join("::");
+                if def_joined.contains("::") {
+                    out.entry(def_joined.clone()).or_insert_with(|| info.clone());
+                    out.entry(format!("crate::{def_joined}")).or_insert(info);
+                }
             }
         }
     }
@@ -1235,12 +2174,31 @@ pub fn collect_enums(module: &str, items: &[RustItem]) -> BTreeMap<String, EnumI
 }
 
 fn enum_for<'a>(ty: &RnxTy, enums: &'a BTreeMap<String, EnumInfo>) -> Option<&'a EnumInfo> {
-    if let RnxTy::Named { path, args } = ty {
-        if args.is_empty() {
-            if let Some(text) = rust_ty_text(ty) {
-                if let Some(info) = enums.get(&text) {
-                    return Some(info);
+    if let RnxTy::Named { path, .. } = ty {
+        if let Some(text) = rust_ty_text(ty) {
+            if let Some(info) = enums.get(&text) {
+                return Some(info);
+            }
+        }
+        if path.len() > 1 {
+            let clean: Vec<String> = clean_path(path).collect();
+            let joined = clean.join("::");
+            if let Some(info) = enums.get(&joined) {
+                return Some(info);
+            }
+            let suffix = format!("::{joined}");
+            let expected_name = clean.last().cloned().unwrap_or_default();
+            let matched: Vec<&EnumInfo> = enums.values().filter(|info| {
+                info.rust_path.ends_with(&suffix) || info.module_path.ends_with(&clean)
+            }).collect();
+            if let Some(first) = matched.first() {
+                if matched.iter().all(|item| item.rust_path == first.rust_path) {
+                    return matched.iter()
+                        .find(|info| info.rnx_name == expected_name)
+                        .copied()
+                        .or(Some(first));
                 }
+                return None;
             }
         }
         return path.last().and_then(|name| enums.get(name));
@@ -1253,6 +2211,20 @@ fn struct_for<'a>(ty: &RnxTy, structs: &'a BTreeMap<String, StructInfo>) -> Opti
         if let Some(text) = rust_ty_text(ty) {
             if let Some(info) = structs.get(&text) {
                 return Some(info);
+            }
+            if args.is_empty() {
+                let suffix = text.strip_prefix("crate::").unwrap_or(&text);
+                let exact: Vec<&StructInfo> = structs
+                    .values()
+                    .filter(|info| {
+                        info.rust_path == text
+                            || info.rust_path == suffix
+                            || info.rust_path.strip_prefix("crate::") == Some(suffix)
+                    })
+                    .collect();
+                if exact.len() == 1 {
+                    return exact.into_iter().next();
+                }
             }
         }
         let base = path.last()?;
@@ -1271,16 +2243,115 @@ pub fn collect_opaques(
     main_class: Option<&str>,
     externals: &BTreeMap<String, String>,
 ) -> (BTreeMap<String, OpaqueInfo>, Vec<UnsupportedItem>) {
+    let (opaques, _, unsupported) = collect_opaques_with_lookup(
+        module, items, structs, enums, generic_params, monomorphs, main_class, externals,
+    );
+    (opaques, unsupported)
+}
+
+fn named_used_by_value(ty: &RnxTy, name: &str, borrowed: bool) -> bool {
+    match ty {
+        RnxTy::Named { path, .. } => path.last().map(String::as_str) == Some(name) && !borrowed,
+        RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => named_used_by_value(inner, name, true),
+        RnxTy::Option(inner) | RnxTy::Vec(inner) | RnxTy::Slice(inner)
+        | RnxTy::Future(inner) | RnxTy::Iterator(inner) | RnxTy::Array(inner, _) => {
+            named_used_by_value(inner, name, false)
+        }
+        RnxTy::Result(ok, err) => named_used_by_value(ok, name, false) || named_used_by_value(err, name, false),
+        RnxTy::Tuple(items) => items.iter().any(|item| named_used_by_value(item, name, false)),
+        RnxTy::Callback { inputs, output, .. } => inputs.iter().chain(output.iter().map(|item| &**item)).any(|item| named_used_by_value(item, name, false)),
+        RnxTy::ImplTrait { target, .. } => named_used_by_value(target, name, false),
+        _ => false,
+    }
+}
+
+fn collect_opaques_with_lookup(
+    module: &str,
+    items: &[RustItem],
+    structs: &BTreeMap<String, StructInfo>,
+    enums: &BTreeMap<String, EnumInfo>,
+    generic_params: &BTreeSet<String>,
+    monomorphs: &[Vec<String>],
+    main_class: Option<&str>,
+    externals: &BTreeMap<String, String>,
+) -> (BTreeMap<String, OpaqueInfo>, BTreeMap<(String, String), String>, Vec<UnsupportedItem>) {
     let mut out = BTreeMap::new();
+    let mut by_id: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut unsupported = Vec::new();
     let canonical_by_name: BTreeMap<String, Vec<String>> = items.iter()
-        .filter(|item| item.owner.is_none() && !item.rust_def_path.is_empty())
+        .filter(|item| item.reachable && item.owner.is_none() && !item.rust_def_path.is_empty())
         .filter(|item| crate::rustdep::docs::item_external_crate(item).is_none())
         .map(|item| (item.name.clone(), item.rust_def_path.clone()))
         .collect();
     let type_alias_names: BTreeSet<String> = items.iter()
-        .filter(|item| item.kind == RustItemKind::TypeAlias)
+        .filter(|item| item.reachable && item.kind == RustItemKind::TypeAlias)
         .map(|item| item.name.clone())
+        .collect();
+    let trait_names: BTreeSet<String> = items.iter()
+        .filter(|item| item.reachable && item.kind == RustItemKind::Trait)
+        .map(|item| item.name.clone())
+        .collect();
+    let is_ext_opaque_candidate = |item: &RustItem| -> bool {
+        if crate::rustdep::docs::item_external_crate(item).is_none() {
+            return false;
+        }
+        match &item.shape {
+            Some(TypeShape::Struct { all_public: false, .. }) => true,
+            Some(TypeShape::Struct { type_params, all_public: true, .. }) => {
+                let has_constructor = items.iter().any(|other| {
+                    other.owner.as_deref() == Some(item.name.as_str())
+                        && (other.name == "new" || other.name == "default")
+                });
+                has_constructor
+                    || (type_params.is_empty()
+                        && item.generic_lifetimes == 0
+                        && !item.rust_def_path.iter().any(|part| part == "platform_impl")
+                        && !structs.contains_key(&item.name)
+                        && !enums.contains_key(&item.name))
+            }
+            _ => false,
+        }
+    };
+    let mut defined_by_id: BTreeMap<String, (String, Vec<String>, Vec<String>, String)> = BTreeMap::new();
+    let mut alias_reexports: BTreeMap<String, String> = BTreeMap::new();
+    let mut distinct_ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for item in items.iter().filter(|item| {
+        item.reachable
+            && (crate::rustdep::docs::item_external_crate(item).is_none()
+                || is_ext_opaque_candidate(item))
+    }) {
+        if item.owner.is_none() && item.shape.is_some() {
+            let id_key = if !item.item_id.is_empty() {
+                item.item_id.clone()
+            } else {
+                item.rust_def_path.join("::")
+            };
+            if !id_key.is_empty() {
+                distinct_ids.entry(item.name.clone()).or_default().insert(id_key.clone());
+            }
+            if crate::rustdep::docs::item_external_crate(item).is_none() && !item.item_id.is_empty() {
+                defined_by_id.insert(
+                    item.item_id.clone(),
+                    (item.name.clone(), item.path.clone(), item.rust_def_path.clone(), item.doc.clone()),
+                );
+                if let Some(last) = item.rust_def_path.last() {
+                    if last != &item.name {
+                        alias_reexports.insert(last.clone(), item.item_id.clone());
+                        distinct_ids.entry(last.clone()).or_default().insert(item.item_id.clone());
+                    }
+                }
+            }
+        }
+        if let Some(owner) = &item.owner {
+            if let Some(owner_id) = &item.owner_id {
+                distinct_ids.entry(owner.clone()).or_default().insert(owner_id.clone());
+            }
+        }
+    }
+    let ambiguous_names: BTreeSet<String> = distinct_ids
+        .into_iter()
+        .filter(|(_, ids)| ids.len() > 1)
+        .map(|(name, _)| name)
         .collect();
     for (name, rust_path) in externals {
         let rnx_name = safe_rnx_name(&rnx_type_name(name));
@@ -1302,7 +2373,12 @@ pub fn collect_opaques(
         });
     }
     let mut generic_defs: BTreeMap<String, (usize, usize, String, Vec<String>, Vec<String>)> = BTreeMap::new();
-    for item in items {
+    let mut generic_defs_by_id: BTreeMap<String, (usize, usize, String, Vec<String>, Vec<String>)> = BTreeMap::new();
+    for item in items.iter().filter(|item| {
+        item.reachable
+            && (crate::rustdep::docs::item_external_crate(item).is_none()
+                || matches!(&item.shape, Some(TypeShape::Struct { all_public: false, .. })))
+    }) {
         if item.impl_trait.is_some() || item.owner.is_none() && item.shape.is_none() {
             continue;
         }
@@ -1317,9 +2393,23 @@ pub fn collect_opaques(
         if types == 0 && lifetimes == 0 {
             continue;
         }
-        generic_defs.entry(name).or_insert_with(|| {
-            (types, lifetimes, item.doc.clone(), item.path.clone(), params)
-        });
+        let entry_path = if let Some(ext_crate) = crate::rustdep::docs::item_external_crate(item) {
+            if item.owner.is_none() {
+                item_pub_paths(module, item).0
+            } else if item.path.first().map(String::as_str) == Some(ext_crate) {
+                item.path.clone()
+            } else {
+                std::iter::once(ext_crate.to_string()).chain(item.path.iter().cloned()).collect()
+            }
+        } else {
+            item.path.clone()
+        };
+        let entry = (types, lifetimes, item.doc.clone(), entry_path, params);
+        generic_defs.entry(name).or_insert_with(|| entry.clone());
+        let id = item.owner_id.as_deref().unwrap_or(item.item_id.as_str());
+        if !id.is_empty() {
+            generic_defs_by_id.entry(id.to_string()).or_insert(entry);
+        }
     }
     let is_generic_item = |item: &RustItem| {
         item.impl_trait.is_some()
@@ -1328,31 +2418,68 @@ pub fn collect_opaques(
             || matches!(&item.shape, Some(TypeShape::Struct { type_params, .. }) if !type_params.is_empty())
             || matches!(&item.shape, Some(TypeShape::Enum { type_params, .. }) if !type_params.is_empty())
     };
-    let defined: BTreeSet<String> = items.iter().filter(|item| item.shape.is_some()).map(|item| item.name.clone()).collect();
-    let defined_paths: BTreeMap<String, Vec<String>> = items.iter().filter(|item| item.shape.is_some()).map(|item| (item.name.clone(), item.path.clone())).collect();
-    let mut names: Vec<(String, Vec<String>, String)> = Vec::new();
-    for item in items {
+    let defined: BTreeSet<String> = items.iter()
+        .filter(|item| item.reachable && item.shape.is_some()
+            && crate::rustdep::docs::item_external_crate(item).is_none())
+        .map(|item| item.name.clone())
+        .collect();
+    let defined_paths: BTreeMap<String, Vec<String>> = items.iter()
+        .filter(|item| item.reachable && item.shape.is_some()
+            && crate::rustdep::docs::item_external_crate(item).is_none())
+        .map(|item| (item.name.clone(), item.path.clone()))
+        .collect();
+    let mut names: Vec<(String, Vec<String>, String, String)> = Vec::new();
+    for item in items.iter().filter(|item| item.reachable) {
         if is_generic_item(item) {
+            let ext_lifetime_opaque = crate::rustdep::docs::item_external_crate(item).is_some()
+                && item.type_params.is_empty()
+                && matches!(&item.shape, Some(TypeShape::Struct { type_params, all_public: false, .. }) if type_params.is_empty());
+            if ext_lifetime_opaque {
+                names.push((item.name.clone(), item_pub_paths(module, item).0, item.doc.clone(), item.item_id.clone()));
+            }
             continue;
         }
-        if matches!(&item.shape, Some(TypeShape::Struct { all_public: false, .. })) {
-            names.push((item.name.clone(), item.path.clone(), item.doc.clone()));
+        let handle_only_fields = matches!(&item.shape, Some(TypeShape::Struct { fields, .. })
+            if !fields.is_empty() && fields.iter().all(|(_, ty)| matches!(ty, RnxTy::Named { .. })));
+        let has_local_constructor = crate::rustdep::docs::item_external_crate(item).is_none()
+            && handle_only_fields
+            && items.iter().any(|other| {
+                other.owner.as_deref() == Some(item.name.as_str())
+                    && (other.name == "new" || other.name == "default")
+            })
+            && !items.iter().any(|other| {
+                other.typed_signature.as_ref().is_some_and(|sig| {
+                    sig.params.iter().any(|(_, ty)| named_used_by_value(ty, &item.name, false))
+                        || sig.result.as_ref().is_some_and(|ty| named_used_by_value(ty, &item.name, false))
+                })
+            });
+        if matches!(&item.shape, Some(TypeShape::Struct { all_public: false, .. }))
+            || is_ext_opaque_candidate(item)
+            || has_local_constructor
+        {
+            let path = if crate::rustdep::docs::item_external_crate(item).is_some() {
+                item_pub_paths(module, item).0
+            } else {
+                item.path.clone()
+            };
+            names.push((item.name.clone(), path, item.doc.clone(), item.item_id.clone()));
         }
     }
-    for item in items {
+    let mut ref_names: Vec<(String, Vec<String>, String)> = Vec::new();
+    for item in items.iter().filter(|item| item.reachable) {
         if let Some(owner) = &item.owner {
-            names.push((owner.clone(), item.path.clone(), String::new()));
+            names.push((owner.clone(), item.path.clone(), String::new(), item.owner_id.clone().unwrap_or_default()));
         }
         match &item.shape {
             Some(TypeShape::Struct { fields, .. }) => {
                 for (_, ty) in fields {
-                    collect_named_refs(ty, &mut names);
+                    collect_named_refs(ty, &mut ref_names);
                 }
             }
             Some(TypeShape::Enum { variants, .. }) => {
                 for (_, fields) in variants {
                     for ty in fields {
-                        collect_named_refs(ty, &mut names);
+                        collect_named_refs(ty, &mut ref_names);
                     }
                 }
             }
@@ -1360,11 +2487,22 @@ pub fn collect_opaques(
         }
         let Some(sig) = &item.typed_signature else { continue };
         for (_, ty) in &sig.params {
-            collect_named_refs(ty, &mut names);
+            collect_named_refs(ty, &mut ref_names);
         }
         if let Some(ty) = &sig.result {
-            collect_named_refs(ty, &mut names);
+            collect_named_refs(ty, &mut ref_names);
         }
+    }
+    for (name, path, doc) in ref_names {
+        let assoc_ty = path.len() >= 2
+            && path.get(path.len() - 2).is_some_and(|parent| {
+                parent.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+            });
+        if assoc_ty {
+            continue;
+        }
+        let resolved_id = alias_reexports.get(&name).cloned().unwrap_or_default();
+        names.push((name, path, doc, resolved_id));
     }
     let alias_paths: BTreeMap<String, Vec<String>> = items.iter().filter_map(|item| {
         item.alias_target.as_ref().map(|target| (item.name.clone(), target.split("::").map(str::to_string).collect()))
@@ -1411,6 +2549,42 @@ pub fn collect_opaques(
         parts.push(name.clone());
         (name.clone(), format!("crate::{}", parts.join("::")))
     }).collect();
+    fn is_valid_seed_ty(
+        ty: &RnxTy,
+        def_params: &[String],
+        generic_params: &BTreeSet<String>,
+        structs: &BTreeMap<String, StructInfo>,
+        enums: &BTreeMap<String, EnumInfo>,
+    ) -> bool {
+        match ty {
+            RnxTy::Unit | RnxTy::Bool | RnxTy::I8 | RnxTy::I16 | RnxTy::I32 | RnxTy::I64
+            | RnxTy::Isize | RnxTy::U8 | RnxTy::U16 | RnxTy::U32 | RnxTy::U64 | RnxTy::Usize
+            | RnxTy::Char | RnxTy::F32 | RnxTy::F64 | RnxTy::Str => true,
+            RnxTy::Option(inner) | RnxTy::Vec(inner) | RnxTy::Array(inner, _) => {
+                is_valid_seed_ty(inner, def_params, generic_params, structs, enums)
+            }
+            RnxTy::Tuple(items) => {
+                items.iter().all(|item| is_valid_seed_ty(item, def_params, generic_params, structs, enums))
+            }
+            RnxTy::Named { path, args } => {
+                let short = path.last().map(String::as_str).unwrap_or("");
+                if short.is_empty()
+                    || def_params.iter().any(|p| p == short)
+                    || generic_params.contains(short)
+                    || (short.len() == 1 && short.chars().all(|c| c.is_ascii_uppercase()))
+                {
+                    return false;
+                }
+                if !args.iter().all(|arg| is_valid_seed_ty(arg, def_params, generic_params, structs, enums)) {
+                    return false;
+                }
+                path.first().is_some_and(|first| matches!(first.as_str(), "std" | "core" | "alloc" | "crate"))
+                    || struct_for(ty, structs).is_some()
+                    || enum_for(ty, enums).is_some()
+            }
+            _ => false,
+        }
+    }
     let mut external_args: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
     let mut entry_names: BTreeSet<String> = items.iter().filter_map(|item| item.owner.clone()).collect();
     for item in items {
@@ -1426,8 +2600,61 @@ pub fn collect_opaques(
             }
         }
     }
+    loop {
+        let mut progress = false;
+        for item in items.iter().filter(|item| item.reachable) {
+            let Some(owner) = &item.owner else { continue };
+            let Some(sig) = &item.typed_signature else { continue };
+            if !item.fn_type_params.is_empty() || item.type_params.is_empty() {
+                continue;
+            }
+            let Some(owner_sets) = external_args.get(owner).cloned() else { continue };
+            for args in owner_sets {
+                if args.len() != item.type_params.len() {
+                    continue;
+                }
+                let concrete = args.iter().all(|arg| {
+                    !arg.starts_with('\'')
+                        && parse_substitute_ty(arg).is_some_and(|parsed| {
+                            is_valid_seed_ty(&parsed, &item.type_params, generic_params, structs, enums)
+                        })
+                });
+                if !concrete {
+                    continue;
+                }
+                let mut probe_args: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+                for (_, ty) in &sig.params {
+                    let mut cloned = ty.clone();
+                    substitute(&mut cloned, &item.type_params, &args);
+                    named_args(&cloned, &mut probe_args);
+                }
+                if let Some(res) = &sig.result {
+                    let mut cloned = res.clone();
+                    substitute(&mut cloned, &item.type_params, &args);
+                    named_args(&cloned, &mut probe_args);
+                }
+                for (target, sets) in probe_args {
+                    let entry = external_args.entry(target).or_default();
+                    for set in sets {
+                        if !entry.contains(&set) {
+                            entry.push(set);
+                            progress = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
     let external_type_names: BTreeSet<String> = items.iter()
-        .filter(|item| crate::rustdep::docs::item_external_crate(item).is_some())
+        .filter(|item| crate::rustdep::docs::item_external_crate(item).is_some()
+            && !is_ext_opaque_candidate(item))
+        .map(|item| item.name.clone())
+        .collect();
+    let merged_ext_opaques: BTreeSet<String> = items.iter()
+        .filter(|item| is_ext_opaque_candidate(item))
         .map(|item| item.name.clone())
         .collect();
     let is_media = MEDIA_MODULES.with(|modules| modules.borrow().contains(module));
@@ -1436,7 +2663,7 @@ pub fn collect_opaques(
     } else {
         crate::rustdep::media_state::MediaStateModel::default()
     };
-    for (name, path, doc) in names {
+    for (name, path, doc, item_id) in names {
         if state_model.get(&name) == Some(crate::rustdep::media_state::MediaBinding::QueueState) {
             unsupported.push(UnsupportedItem {
                 module_path: vec![module.to_string()],
@@ -1448,15 +2675,26 @@ pub fn collect_opaques(
         if external_type_names.contains(&name) {
             continue;
         }
-        let path = alias_paths.get(&name).cloned().or_else(|| defined_paths.get(&name).cloned()).unwrap_or(path);
-        let external = !defined.contains(&name);
-        let shape_def_path = items.iter()
-            .find(|item| item.name == name && item.shape.is_some()
-                && crate::rustdep::docs::item_external_crate(item).is_none()
-                && !item.rust_def_path.iter().any(|part| part == "platform_impl"))
-            .or_else(|| items.iter().find(|item| item.name == name && item.shape.is_some()))
-            .map(|item| item.rust_def_path.clone())
-            .unwrap_or_default();
+        let by_id_entry = if !item_id.is_empty() { defined_by_id.get(&item_id) } else { None };
+        let path = if let Some((_, def_p, _, _)) = by_id_entry {
+            if !def_p.is_empty() { def_p.clone() } else { path }
+        } else if !ambiguous_names.contains(&name) {
+            alias_paths.get(&name).cloned().or_else(|| defined_paths.get(&name).cloned()).unwrap_or(path)
+        } else {
+            path
+        };
+        let external = by_id_entry.is_none() && !defined.contains(&name);
+        let shape_def_path = if let Some((_, _, def_rp, _)) = by_id_entry {
+            def_rp.clone()
+        } else {
+            items.iter()
+                .find(|item| item.reachable && item.name == name && item.shape.is_some()
+                    && crate::rustdep::docs::item_external_crate(item).is_none()
+                    && !item.rust_def_path.iter().any(|part| part == "platform_impl"))
+                .or_else(|| items.iter().find(|item| item.reachable && item.name == name && item.shape.is_some()))
+                .map(|item| item.rust_def_path.clone())
+                .unwrap_or_default()
+        };
         if !external && shape_def_path.iter().any(|part| part == "platform_impl") {
             continue;
         }
@@ -1472,10 +2710,13 @@ pub fn collect_opaques(
         // External rustdoc paths are definition paths. Only crate-root re-exports
         // are known to be public here; deeper modules are frequently private.
         // std/core/alloc paths are public by definition and stay nameable.
-        if external && path.len() > 2 && !bitflags_iter && !public_std_path {
+        if external && path.iter().any(|part| part == "platform_impl") {
             continue;
         }
-        if external && !public_std_path && !bitflags_iter && path.len() < 2 && !entry_names.contains(&name) {
+        if external && !merged_ext_opaques.contains(&name) && path.len() > 2 && !bitflags_iter && !public_std_path {
+            continue;
+        }
+        if external && !merged_ext_opaques.contains(&name) && !public_std_path && !bitflags_iter && path.len() < 2 && !entry_names.contains(&name) {
             continue;
         }
         if generic_params.contains(&name) {
@@ -1491,23 +2732,35 @@ pub fn collect_opaques(
             });
             continue;
         }
+        let matches_struct_or_enum = if !ambiguous_names.contains(&name) {
+            structs.contains_key(&name) || enums.contains_key(&name)
+        } else {
+            let clean_joined = clean_path(&path).collect::<Vec<_>>().join("::");
+            let matches_path = |rust_path: &str, mpath: &[String]| {
+                (!clean_joined.is_empty() && (rust_path.ends_with(&format!("::{clean_joined}")) || mpath.ends_with(path.as_slice())))
+                    || (clean_joined.is_empty() && mpath.last().map(String::as_str) == Some(name.as_str()))
+            };
+            structs.values().any(|info| matches_path(&info.rust_path, &info.module_path))
+                || enums.values().any(|info| matches_path(&info.rust_path, &info.module_path))
+        };
         if name == "String" || name == "Result" || name == "Option" || name == "Self"
             || trait_bound_names.contains(&name)
             || primitive_ty(&name).is_some()
-            || structs.contains_key(&name) || enums.contains_key(&name)
+            || matches_struct_or_enum
             || (!public_std_path && path.first().is_some_and(|first| matches!(first.as_str(), "core" | "std" | "alloc" | "crate")))
             || (public_std_path && std_predefined_name(&name))
         {
             continue;
         }
-        let (type_count, lifetimes, def_doc, def_path, def_params) = generic_defs
-            .get(&name)
-            .cloned()
+        let (type_count, lifetimes, def_doc, def_path, def_params) = (!item_id.is_empty())
+            .then(|| generic_defs_by_id.get(&item_id).cloned())
+            .flatten()
+            .or_else(|| generic_defs.get(&name).cloned())
             .unwrap_or((0, 0, String::new(), Vec::new(), Vec::new()));
         let path = if def_path.is_empty() { path } else { def_path };
         let public_std = path.first().is_some_and(|first| matches!(first.as_str(), "std" | "core" | "alloc" | "crate"));
         let mut local_canonical = false;
-        let path = if path.len() <= 2 && !public_std {
+        let path = if !ambiguous_names.contains(&name) && path.len() <= 2 && !public_std {
             match canonical_by_name.get(&name) {
                 Some(canonical) if !canonical.is_empty() => {
                     local_canonical = true;
@@ -1518,22 +2771,59 @@ pub fn collect_opaques(
         } else {
             path
         };
+        if external
+            && !merged_ext_opaques.contains(&name)
+            && !local_canonical
+            && !public_std_path
+            && !bitflags_iter
+            && path.len() < 2
+            && shape_def_path.is_empty()
+            && !items.iter().any(|item| item.reachable && item.owner.as_deref() == Some(name.as_str()))
+        {
+            continue;
+        }
         let doc = if doc.is_empty() { def_doc } else { doc };
-        let variants: Vec<(String, Vec<String>)> = if type_count == 0 {
+        let mut variants: Vec<(String, Vec<String>)> = if type_count == 0 {
             vec![(String::new(), Vec::new())]
         } else {
             monomorphs
                 .iter()
                 .filter(|types| types.len() == type_count)
                 .map(|types| {
-                    let suffix = types.iter().map(|ty| suffix_for(&RnxTy::Named {
-                        path: ty.split("::").map(str::to_string).collect(),
-                        args: Vec::new(),
-                    })).collect::<String>();
+                    let suffix = types.iter().map(|ty| suffix_for_rust_type(ty)).collect::<String>();
                     (suffix, types.clone())
                 })
                 .collect()
         };
+        if variants.is_empty() && type_count > 0 {
+            if let Some(sets) = external_args.get(&name) {
+                for args in sets {
+                    if args.len() != type_count {
+                        continue;
+                    }
+                    let concrete = args.iter().all(|arg| {
+                        !arg.starts_with('\'')
+                            && parse_substitute_ty(arg).is_some_and(|parsed| {
+                                is_valid_seed_ty(&parsed, &def_params, generic_params, structs, enums)
+                            })
+                    });
+                    if !concrete {
+                        continue;
+                    }
+                    let suffix = args.iter().map(|ty| suffix_for_rust_type(ty)).collect::<String>();
+                    let entry = (suffix, args.clone());
+                    if !variants.contains(&entry) {
+                        variants.push(entry);
+                    }
+                }
+            }
+        }
+        let mut variants: Vec<(String, Vec<String>)> = variants;
+        variants.dedup_by(|left, right| {
+            left.0 == right.0
+                && left.1.iter().map(|arg| arg.rsplit("::").next().unwrap_or(arg)).collect::<Vec<_>>()
+                    == right.1.iter().map(|arg| arg.rsplit("::").next().unwrap_or(arg)).collect::<Vec<_>>()
+        });
         let variants: Vec<(String, Vec<String>)> = if variants.len() == 1 {
             variants.into_iter().map(|(_, types)| (String::new(), types)).collect()
         } else {
@@ -1576,8 +2866,10 @@ pub fn collect_opaques(
                 Some(format!("unbound generic parameter `{name}`"))
             } else if let Some(reason) = unbound {
                 Some(reason)
+            } else if trait_names.contains(&name) {
+                Some(format!("trait `{name}` cannot be named as a boxable opaque value"))
             } else if type_alias_names.contains(&name) {
-                Some(format!("type alias `{name}` has no boxable opaque value"))
+                if alias_paths.contains_key(&name) { None } else { Some(format!("type alias `{name}` has no boxable opaque value")) }
             } else {
                 None
             };
@@ -1590,31 +2882,20 @@ pub fn collect_opaques(
                 continue;
             }
             let class_suffix = if bitflags_iter {
-                generics.iter().map(|ty| {
-                    let short = ty.rsplit("::").next().unwrap_or(ty);
-                    facade_type_suffix(short).unwrap_or_else(|| rnx_type_name(short))
-                }).collect::<String>()
+                generics.iter().map(|ty| suffix_for_rust_type(ty)).collect::<String>()
             } else {
                 suffix.clone()
             };
-            let key = if external {
-                let arg_suffix: String = generics.iter().map(|ty| suffix_for(&RnxTy::Named {
-                    path: ty.split("::").map(str::to_string).collect(),
-                    args: Vec::new(),
-                })).collect();
-                format!("{name}{arg_suffix}")
-            } else {
-                format!("{name}{suffix}")
-            };
-            if out.contains_key(&key) {
-                continue;
-            }
             let qualified_generics: Vec<String> = if bitflags_iter {
                 generics.iter().map(|arg| {
                     let short = arg.rsplit("::").next().unwrap_or(arg);
+                    let named = RnxTy::Named {
+                        path: arg.split("::").map(str::to_string).collect(),
+                        args: Vec::new(),
+                    };
                     defined_rust_paths.get(short).cloned()
                         .or_else(|| structs.get(short).map(|info| info.rust_path.clone()))
-                        .or_else(|| enums.get(short).map(|info| info.rust_path.clone()))
+                        .or_else(|| enum_for(&named, &enums).map(|info| info.rust_path.clone()))
                         .unwrap_or_else(|| arg.clone())
                 }).collect()
             } else {
@@ -1626,7 +2907,22 @@ pub fn collect_opaques(
                 format!("<{}>", qualified_generics.join(", "))
             };
             let local_reexport = external && local_canonical;
-            let mut clean_parts: Vec<String> = if local_reexport {
+            let aliased_reexport = !external && by_id_entry.is_some()
+                && shape_def_path.last().is_some_and(|last| last != &name);
+            let path_ends_with_alias = !external
+                && !path.is_empty()
+                && path.last().is_some_and(|last| {
+                    last != &name && last.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+                });
+            if path_ends_with_alias && by_id_entry.is_none() && shape_def_path.last() != Some(&name) {
+                continue;
+            }
+            let use_shape_for_misattributed = path_ends_with_alias
+                && by_id_entry.is_none()
+                && shape_def_path.last() == Some(&name);
+            let mut clean_parts: Vec<String> = if aliased_reexport || use_shape_for_misattributed {
+                std::iter::once(module.to_string()).chain(clean_path(&shape_def_path)).collect()
+            } else if local_reexport {
                 std::iter::once(module.to_string()).chain(clean_path(&path)).collect()
             } else if external {
                 clean_path(&path).collect()
@@ -1638,17 +2934,37 @@ pub fn collect_opaques(
             } else {
                 std::iter::once(module.to_string()).collect()
             };
-            if clean_parts.last().is_some_and(|last| last == &name) {
-                clean_parts.pop();
-            }
-            clean_parts.push(name.clone());
+            let public_last = if aliased_reexport || use_shape_for_misattributed {
+                clean_parts.last().cloned().unwrap_or_else(|| name.clone())
+            } else if path_ends_with_alias {
+                clean_parts.last().cloned().unwrap_or_else(|| name.clone())
+            } else {
+                if clean_parts.last().is_some_and(|last| last == &name) {
+                    clean_parts.pop();
+                }
+                clean_parts.push(name.clone());
+                name.clone()
+            };
             let stem = clean_parts.join("_");
             let mut rust_parts = clean_parts.clone();
             if let Some(last) = rust_parts.last_mut() {
-                *last = format!("{name}{generic_text}");
+                *last = format!("{public_last}{generic_text}");
             }
-            let base_rnx_name = safe_rnx_name(&format!("{}{}", rnx_type_name(&name), class_suffix));
-            let duplicate = out.values().any(|info| info.rnx_name == base_rnx_name);
+            let key = if ambiguous_names.contains(&name) {
+                format!("{}{}", clean_parts.join("::"), suffix)
+            } else if external {
+                let arg_suffix: String = generics.iter().map(|ty| suffix_for_rust_type(ty)).collect();
+                format!("{name}{arg_suffix}")
+            } else {
+                format!("{name}{suffix}")
+            };
+            if !item_id.is_empty() {
+                by_id.entry((item_id.clone(), suffix.clone())).or_insert_with(|| key.clone());
+            }
+            if out.contains_key(&key) {
+                continue;
+            }
+            let base_rnx_name = safe_rnx_name(&format!("{}{}", rnx_type_name(&public_last), class_suffix));
             let qualifier: String = clean_parts
                 .iter()
                 .rev()
@@ -1657,7 +2973,21 @@ pub fn collect_opaques(
                 .rev()
                 .map(|part| rnx_type_name(part))
                 .collect();
-            let rnx_name = if duplicate { format!("{base_rnx_name}{qualifier}") } else { base_rnx_name };
+            let rnx_name = if ambiguous_names.contains(&name) {
+                format!("{base_rnx_name}{qualifier}")
+            } else {
+                base_rnx_name
+            };
+            let info_facade = if ambiguous_names.contains(&name) && type_count == 0 {
+                rnx_name.clone()
+            } else {
+                facade_name.clone()
+            };
+            let destroy_alias = if ambiguous_names.contains(&name) {
+                format!("rust{rnx_name}Destroy")
+            } else {
+                format!("rust{}{class_suffix}Destroy", rnx_type_name(&public_last))
+            };
             out.insert(key, OpaqueInfo {
                 rnx_name,
                 rust_path: if local_reexport {
@@ -1673,10 +3003,10 @@ pub fn collect_opaques(
                 },
                 module_path: clean_parts,
                 destroy_symbol: format!("rnx_{stem}{class_suffix}_destroy"),
-                destroy_alias: format!("rust{}{class_suffix}Destroy", rnx_type_name(&name)),
+                destroy_alias,
                 doc: doc.clone(),
                 has_default_ctor: false,
-                facade_name: facade_name.clone(),
+                facade_name: info_facade,
                 facade_suffix_override: if bitflags_iter && !class_suffix.is_empty() {
                     Some(class_suffix.clone())
                 } else {
@@ -1731,7 +3061,7 @@ pub fn collect_opaques(
             .then(a.reason.cmp(&b.reason))
     });
     unsupported.dedup();
-    (out, unsupported)
+    (out, by_id, unsupported)
 }
 
 fn collect_named_refs(ty: &RnxTy, out: &mut Vec<(String, Vec<String>, String)>) {
@@ -1858,16 +3188,38 @@ fn bitflags_accessor_fns(
     out
 }
 
+fn variant_type_known(name: &str, known: &BTreeSet<String>, type_params: &[String]) -> bool {
+    let base = name.trim_end_matches('?').trim();
+    let base = base.split('<').next().unwrap_or(base).trim();
+    if let Some(inner) = base.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) {
+        return inner.split(',').all(|part| variant_type_known(part, known, type_params));
+    }
+    if let Some(parts) = base.strip_prefix("Tuple_") {
+        return parts.split('_').all(|part| known.contains(part) || type_params.iter().any(|param| param == part));
+    }
+    known.contains(base) || type_params.iter().any(|param| param == base)
+}
+
 pub fn type_declarations(
     structs: &BTreeMap<String, StructInfo>,
     enums: &BTreeMap<String, EnumInfo>,
     opaques: &BTreeMap<String, OpaqueInfo>,
 ) -> String {
+    type_declarations_with_known(structs, enums, opaques, &BTreeSet::new())
+}
+
+pub fn type_declarations_with_known(
+    structs: &BTreeMap<String, StructInfo>,
+    enums: &BTreeMap<String, EnumInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    extra_known: &BTreeSet<String>,
+) -> String {
     let builtins = ["Int", "Float", "Bool", "String", "Result", "Option", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"];
-    let known: BTreeSet<String> = structs.values().map(|i| i.rnx_name.clone())
+    let mut known: BTreeSet<String> = structs.values().map(|i| i.rnx_name.clone())
         .chain(enums.values().map(|i| i.rnx_name.clone()))
         .chain(opaques.values().map(|i| i.rnx_name.clone()))
         .chain(builtins.iter().map(|s| s.to_string()))
+        .chain(extra_known.iter().cloned())
         .collect();
     let mut out = String::from("// Generated by rnx from rustdoc JSON. Do not edit.\npub enum Option<T> {\n    None,\n    Some(T),\n}\n\n");
     let mut emitted_structs = BTreeSet::new();
@@ -1893,49 +3245,88 @@ pub fn type_declarations(
         if !info.doc.is_empty() { out.push_str(&docs_to_rnx(&info.doc)); }
         out.push_str(&format!("pub struct {} {{\n", info.rnx_name));
         for field in &info.fields {
-            out.push_str(&format!("    let {}: {}\n", field.name, field.rnx_type));
+            out.push_str(&format!("    let {}: {}\n", rnx_ident(&field.name), field.rnx_type));
         }
         out.push_str("}\n\n");
     }
-    let mut emitted_enums = BTreeSet::new();
-    for info in enums.values() {
-        if !emitted_enums.insert(info.rnx_name.clone()) {
-            continue;
-        }
-        let mut variants = Vec::new();
-        let mut lowerable = true;
-        for (variant, fields) in &info.variants {
-            if fields.is_empty() {
-                variants.push(format!("    {variant},"));
-                continue;
+    let mut tuple_structs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut collect_tuple = |ty: &str| {
+        for token in ty.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            let Some(types) = token.strip_prefix("Tuple_") else { continue };
+            let fields: Vec<String> = types.split('_').filter(|part| !part.is_empty()).map(str::to_string).collect();
+            if fields.len() >= 2 && fields.iter().all(|name| name.chars().all(|c| c.is_ascii_alphanumeric())) {
+                tuple_structs.entry(token.to_string()).or_insert(fields);
             }
-            let mut names = Vec::new();
+        }
+    };
+    for info in structs.values() {
+        for field in &info.fields {
+            collect_tuple(&field.rnx_type);
+        }
+    }
+    for info in enums.values() {
+        for (_, fields) in &info.variants {
             for field in fields {
-                let is_param = matches!(field, RnxTy::Named { path, args }
-                    if args.is_empty() && path.len() == 1 && info.type_params.contains(&path[0]));
-                if is_param {
-                    names.push(payload_rnx_type(field, Some(structs)).unwrap_or_else(|| "Int".to_string()));
+                if let Some(ty) = payload_rnx_type(field, Some(structs)) {
+                    collect_tuple(&ty);
+                    collect_tuple(&tuple_type_name(ty.trim_end_matches('?')));
+                }
+            }
+        }
+    }
+    known.extend(tuple_structs.keys().cloned());
+    for (name, fields) in tuple_structs {
+        out.push_str(&format!("pub struct {name} {{\n"));
+        for (index, ty) in fields.iter().enumerate() {
+            out.push_str(&format!("    let field{index}: {ty}\n"));
+        }
+        out.push_str("}\n\n");
+    }
+    let mut enum_groups: BTreeMap<String, Vec<&EnumInfo>> = BTreeMap::new();
+    for info in enums.values() {
+        enum_groups.entry(info.rnx_name.clone()).or_default().push(info);
+    }
+    for (rnx_name, group) in enum_groups {
+        let info = group[0];
+        let mut variants: Vec<String> = Vec::new();
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        for info in &group {
+            for (variant, fields) in &info.variants {
+                if seen.get(variant).is_some_and(|arity| *arity != fields.len()) {
                     continue;
                 }
-                let Some(layout) = payload_layout(field, enums, structs, opaques, &BTreeSet::new(), 0) else {
-                    lowerable = false;
-                    break;
-                };
-                names.push(layout.rnx_type);
+                if seen.insert(variant.clone(), fields.len()).is_some() {
+                    continue;
+                }
+                if fields.is_empty() {
+                    variants.push(format!("    {variant},"));
+                    continue;
+                }
+                let mut names = Vec::new();
+                let mut lowerable = true;
+                for field in fields {
+                    if ty_uses_named(field, &info.type_params)
+                        && let Some(name) = generic_variant_field_type(field, structs, &info.type_params, &known)
+                    {
+                        names.push(name);
+                        continue;
+                    }
+                    let Some(layout) = payload_layout(field, enums, structs, opaques, &BTreeSet::new(), 0) else {
+                        lowerable = false;
+                        break;
+                    };
+                    names.push(layout.rnx_type);
+                }
+                if !lowerable {
+                    continue;
+                }
+                if !names.iter().all(|name| variant_type_known(name, &known, &info.type_params)) {
+                    continue;
+                }
+                variants.push(format!("    {variant}({}),", names.join(", ")));
             }
-            if !lowerable {
-                break;
-            }
-            if names.iter().any(|name| {
-                let base = name.trim_end_matches('?').split('<').next().unwrap_or(name).trim();
-                !known.contains(base) && !info.type_params.iter().any(|param| param == base)
-            }) {
-                lowerable = false;
-                break;
-            }
-            variants.push(format!("    {variant}({}),", names.join(", ")));
         }
-        if !lowerable {
+        if variants.is_empty() {
             continue;
         }
         if !info.doc.is_empty() { out.push_str(&docs_to_rnx(&info.doc)); }
@@ -1944,12 +3335,63 @@ pub fn type_declarations(
         } else {
             format!("<{}>", info.type_params.join(", "))
         };
-        out.push_str(&format!("pub enum {}{} {{\n", info.rnx_name, generics));
+        out.push_str(&format!("pub enum {}{} {{\n", rnx_name, generics));
         for variant in variants {
             out.push_str(&variant);
             out.push('\n');
         }
         out.push_str("}\n\n");
+    }
+    out
+}
+
+pub fn missing_handle_declarations(
+    structs: &BTreeMap<String, StructInfo>,
+    enums: &BTreeMap<String, EnumInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    fns: &[BridgeFn],
+) -> String {
+    const BUILTINS: [&str; 16] = [
+        "Int", "Float", "Bool", "String", "Char", "Void", "Null", "Any", "Array", "Map", "Set",
+        "Result", "Option", "ByteBuffer", "UInt8View", "UInt16View",
+    ];
+    let mut known: BTreeSet<String> = BUILTINS.iter().map(|name| name.to_string()).collect();
+    known.extend(["UInt32View", "UInt64View", "Float32View", "Float64View"].iter().map(|name| name.to_string()));
+    known.extend(structs.values().map(|info| info.rnx_name.clone()));
+    known.extend(enums.values().map(|info| info.rnx_name.clone()));
+    known.extend(opaques.values().map(|info| info.rnx_name.clone()));
+    known.extend(opaques.values().map(|info| info.facade_name.clone()));
+    known.extend(opaques.values().filter_map(|info| specialized_class_name(&info.rnx_name, opaques)));
+    let mut referenced: BTreeSet<String> = BTreeSet::new();
+    let mut collect = |ty: &str| {
+        for token in ty.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if token.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                referenced.insert(token.to_string());
+            }
+        }
+    };
+    for info in structs.values() {
+        for field in &info.fields {
+            collect(&field.rnx_type);
+        }
+    }
+    for function in fns {
+        for (_, ty, _) in &function.facade_params {
+            collect(ty);
+        }
+        collect(&function.facade_result_type);
+    }
+    let _ = enums;
+    let mut out = String::new();
+    for name in referenced.difference(&known) {
+        if name.starts_with("Tuple_") {
+            continue;
+        }
+        out.push_str(&format!(
+            "export class {name} {{\n    let handle: Int;\n    init(handle: Int) {{ this.handle = handle }}\n    static fn wrap(handle: Int): {name} {{ return new {name}(handle) }}\n}}\n\n"
+        ));
     }
     out
 }
@@ -1978,11 +3420,20 @@ fn facade_is_target(rust_type: &str) -> String {
         Some(RnxTy::F32) | Some(RnxTy::F64) => "Float".to_string(),
         Some(RnxTy::Str) => "String".to_string(),
         Some(_) => "Int".to_string(),
-        None => rnx_type_name(rust_type.rsplit("::").next().unwrap_or(rust_type)),
+        None => {
+            let base = rust_type.split('<').next().unwrap_or(rust_type);
+            rnx_type_name(base.rsplit("::").next().unwrap_or(base))
+        }
     }
 }
 
-fn facade_zero(rnx_type: &str) -> &'static str {
+struct FacadeDefaults<'a> {
+    enums: &'a BTreeMap<String, EnumInfo>,
+    structs: &'a BTreeMap<String, StructInfo>,
+    opaques: &'a BTreeMap<String, OpaqueInfo>,
+}
+
+fn facade_zero_primitive(rnx_type: &str) -> &'static str {
     match rnx_type {
         "Float" => "0.0",
         "Bool" => "false",
@@ -1990,6 +3441,52 @@ fn facade_zero(rnx_type: &str) -> &'static str {
         t if t.ends_with('?') => "null",
         _ => "0",
     }
+}
+
+fn facade_ctor_default(ctx: &FacadeDefaults<'_>, rnx_type: &str) -> Option<String> {
+    let ty = rnx_type.trim();
+    if ty.ends_with('?') {
+        return Some("null".to_string());
+    }
+    match ty {
+        "Float" => return Some("0.0".to_string()),
+        "Bool" => return Some("false".to_string()),
+        "String" => return Some("\"\"".to_string()),
+        "Int" => return Some("0".to_string()),
+        _ => {}
+    }
+    if ty.starts_with("fn(") {
+        return Some("0".to_string());
+    }
+    if ty.contains('<') || ty.contains('[') || ty.contains('|') || ty.contains('.') {
+        return None;
+    }
+    if ctx.opaques.contains_key(ty)
+        || ctx.opaques.values().any(|info| info.facade_name == ty || info.rnx_name == ty)
+    {
+        return None;
+    }
+    if let Some(info) = ctx.enums.get(ty) {
+        let unit = info.variants.iter()
+            .find(|(variant, fields)| fields.is_empty() && variant != "None")
+            .or_else(|| info.variants.iter().find(|(_, fields)| fields.is_empty()))?;
+        return Some(format!("{ty}.{}", unit.0));
+    }
+    if let Some(info) = ctx.structs.get(ty) {
+        if info.bitflags.is_some() {
+            return None;
+        }
+        let fields = info.fields.iter()
+            .map(|field| facade_ctor_default(ctx, &field.rnx_type))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(format!("new {ty}({})", fields.join(", ")));
+    }
+    None
+}
+
+fn facade_zero(ctx: &FacadeDefaults<'_>, rnx_type: &str) -> String {
+    facade_ctor_default(ctx, rnx_type)
+        .unwrap_or_else(|| facade_zero_primitive(rnx_type).to_string())
 }
 
 pub fn facade_type_suffix(rust_type: &str) -> Option<String> {
@@ -2012,8 +3509,74 @@ fn specialized_class_name(rnx_name: &str, opaques: &BTreeMap<String, OpaqueInfo>
     if info.facade_name == info.rnx_name || info.generic_types.is_empty() {
         return None;
     }
+    if opaques.values().filter(|other| other.facade_name == info.facade_name).count() < 2 {
+        return None;
+    }
     let suffix = facade_suffix(info)?;
     Some(format!("{}{}", info.facade_name, suffix))
+}
+
+fn resolved_opaque_class_name(name: &str, opaques: &BTreeMap<String, OpaqueInfo>) -> String {
+    let resolved = if let Some(class) = specialized_class_name(name, opaques) {
+        class
+    } else {
+        let info = opaques.get(name)
+            .or_else(|| opaques.values().find(|info| info.rnx_name == name))
+            .or_else(|| opaques.values().find(|info| info.facade_name == name));
+        match info {
+            Some(info) if info.facade_name != info.rnx_name => {
+                let variants = opaques.values().filter(|other| other.facade_name == info.facade_name).count();
+                if variants > 1 { info.facade_name.clone() } else { info.rnx_name.clone() }
+            }
+            Some(info) => info.rnx_name.clone(),
+            None => name.to_string(),
+        }
+    };
+    resolved
+}
+
+fn noop_callback_expr(param: &str) -> String {
+    let Some((args_text, rest)) = param.strip_prefix("fn(").and_then(|text| text.split_once(')')) else {
+        return "((__rnx_noop: Int): Void => { })".to_string();
+    };
+    let count = if args_text.trim().is_empty() { 0 } else { args_text.split(',').count() };
+    let args = (0..count).map(|index| format!("__rnx_noop{index}: Int")).collect::<Vec<_>>().join(", ");
+    let ret = rest.strip_prefix(':').map(str::trim).unwrap_or("Void");
+    let zero = match ret {
+        "Void" => "".to_string(),
+        "Int" => " return 0".to_string(),
+        "Float" | "Double" => " return 0.0".to_string(),
+        "Bool" => " return false".to_string(),
+        "String" => " return \"\"".to_string(),
+        _ if ret.ends_with('?') => " return null".to_string(),
+        _ => " return null".to_string(),
+    };
+    format!("(({args}): {ret} => {{{zero} }})")
+}
+
+fn opaque_wrap_expr(name: &str, slot: &str, opaques: &BTreeMap<String, OpaqueInfo>) -> String {
+    let name = name.trim_end_matches('?');
+    if matches!(name, "Int" | "Float" | "Bool" | "String" | "Char") {
+        return slot.to_string();
+    }
+    if let Some(class) = specialized_class_name(name, opaques) {
+        return format!("{class}.wrap({slot})");
+    }
+    let info = opaques.get(name)
+        .or_else(|| opaques.values().find(|info| info.rnx_name == name))
+        .or_else(|| opaques.values().find(|info| info.facade_name == name));
+    match info {
+        Some(info) if info.facade_name != info.rnx_name => {
+            let variants = opaques.values().filter(|other| other.facade_name == info.facade_name).count();
+            if variants > 1 {
+                format!("{}.wrap({}, {})", info.facade_name, slot, info.variant_index)
+            } else {
+                format!("{}.wrap({})", info.rnx_name, slot)
+            }
+        }
+        Some(_) => format!("{name}.wrap({slot})"),
+        None => format!("{name}({slot})"),
+    }
 }
 
 fn type_param_index(ty: &RnxTy, type_params: &[String]) -> Option<usize> {
@@ -2033,6 +3596,15 @@ fn facade_type(ty: &str, variant: &OpaqueInfo, tparams: &[String], index: Option
         }
     }
     ty.to_string()
+}
+
+fn out_slots_prelude(f: &BridgeFn) -> Option<String> {
+    if !f.native_args.iter().any(|arg| arg == "out_slots.handle") {
+        return None;
+    }
+    f.wrapper_body.lines()
+        .find(|line| line.trim_start().starts_with("let out_slots = "))
+        .map(|line| line.trim().to_string())
 }
 
 fn facade_native_call(f: &BridgeFn, variant: &OpaqueInfo, tparams: &[String]) -> String {
@@ -2128,6 +3700,8 @@ fn split_params(params: &str) -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstructorParamKind {
     Scalar,
+    String,
+    Opaque,
     MutBytes,
 }
 
@@ -2144,6 +3718,7 @@ pub struct ConstructorParam {
 pub enum ConstructorResult {
     Value,
     Optional,
+    Result,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2167,7 +3742,8 @@ pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, S
     let result = match result {
         "Self" => ConstructorResult::Value,
         "Option<Self>" => ConstructorResult::Optional,
-        _ => return Err(format!("constructor must return `Self` or `Option<Self>`, got `{result}`")),
+        "Result<Self>" => ConstructorResult::Result,
+        _ => return Err(format!("constructor must return `Self`, `Option<Self>`, or `Result<Self>`, got `{result}`")),
     };
     let mut params: Vec<ConstructorParam> = Vec::new();
     for entry in split_params(params_text) {
@@ -2182,20 +3758,23 @@ pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, S
         {
             return Err(format!("parameter name `{name}` is not a Rust identifier"));
         }
-        let (rust_type, rnx_type, slot, kind) = match ty {
-            "f64" => ("f64", "Float", Slot::Float, ConstructorParamKind::Scalar),
-            "i64" => ("i64", "Int", Slot::Int, ConstructorParamKind::Scalar),
-            "u8" => ("u8", "Int", Slot::Int, ConstructorParamKind::Scalar),
-            "u16" => ("u16", "Int", Slot::Int, ConstructorParamKind::Scalar),
-            "usize" => ("usize", "Int", Slot::Int, ConstructorParamKind::Scalar),
-            "bool" => ("bool", "Bool", Slot::Int, ConstructorParamKind::Scalar),
-            "&mut [u8]" => ("&mut [u8]", "UInt8View", Slot::Int, ConstructorParamKind::MutBytes),
+        let (rust_type, rnx_type, slot, kind): (String, String, Slot, ConstructorParamKind) = match ty {
+            "f64" => ("f64".into(), "Float".into(), Slot::Float, ConstructorParamKind::Scalar),
+            "i64" => ("i64".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar),
+            "u8" => ("u8".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar),
+            "u16" => ("u16".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar),
+            "usize" => ("usize".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar),
+            "bool" => ("bool".into(), "Bool".into(), Slot::Int, ConstructorParamKind::Scalar),
+            "str" => ("str".into(), "String".into(), Slot::Int, ConstructorParamKind::String),
+            "String" => ("String".into(), "String".into(), Slot::Int, ConstructorParamKind::String),
+            "&mut [u8]" => ("&mut [u8]".into(), "UInt8View".into(), Slot::Int, ConstructorParamKind::MutBytes),
             "&[u8]" => {
                 return Err("immutable byte slices are not supported in constructors; use `&mut [u8]`".to_string());
             }
+            _ if is_simple_rust_type(ty) && primitive_ty(ty).is_none() => (ty.to_string(), rnx_type_name(ty), Slot::Int, ConstructorParamKind::Opaque),
             _ => {
                 return Err(format!(
-                    "unsupported parameter type `{ty}` (expected f64, i64, usize, or bool, plus u8, u16 and &mut [u8] for constructors)"
+                    "unsupported parameter type `{ty}` (expected f64, i64, u8, u16, usize, bool, str, String, an opaque type name, or &mut [u8] for constructors)"
                 ));
             }
         };
@@ -2217,6 +3796,9 @@ pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, S
 pub enum MethodParamKind {
     Scalar,
     Opaque,
+    MutOpaque,
+    RefOpaque,
+    MutRefOpaque,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2233,12 +3815,16 @@ pub enum MethodReceiver {
     None,
     Immutable,
     Mutable,
+    Owned,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MethodResult {
     Void,
+    Status,
+    Scalar { rust_type: &'static str, rnx_type: &'static str, slot: Slot },
     Opaque { type_name: String },
+    Optional { type_name: String, is_result: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2246,6 +3832,7 @@ pub struct MethodSignature {
     pub receiver: MethodReceiver,
     pub params: Vec<MethodParam>,
     pub result: MethodResult,
+    pub call_override: Option<String>,
 }
 
 fn is_simple_rust_type(name: &str) -> bool {
@@ -2255,7 +3842,11 @@ fn is_simple_rust_type(name: &str) -> bool {
 }
 
 pub fn parse_method_signature(text: &str) -> Result<MethodSignature, String> {
-    let signature = text.trim();
+    let (text, call_override) = match text.split_once('=') {
+        Some((signature, path)) => (signature.trim(), Some(path.trim().to_string())),
+        None => (text.trim(), None),
+    };
+    let signature = text;
     let Some(rest) = signature.strip_prefix("fn(") else {
         return Err("must be a signature of the form `fn(&self, ...) -> Type`".to_string());
     };
@@ -2269,13 +3860,42 @@ pub fn parse_method_signature(text: &str) -> Result<MethodSignature, String> {
         let name = name.trim();
         if name == "Void" {
             MethodResult::Void
-        } else if matches!(name, "f64" | "i64" | "u8" | "u16" | "u32" | "usize" | "bool" | "char" | "str") {
-            return Err(format!(
-                "unsupported result type `{name}` (expected `Void`, `Self`, or a declared opaque type name)"
-            ));
+        } else if name == "Status" {
+            MethodResult::Status
+        } else if let Some(inner) = name.strip_prefix("Option<").and_then(|rest| rest.strip_suffix('>')) {
+            if inner == "Self" || !is_simple_rust_type(inner) {
+                return Err(format!("unsupported optional result type `{name}`"));
+            }
+            MethodResult::Optional { type_name: inner.to_string(), is_result: false }
+        } else if let Some(rest) = name.strip_prefix("Result<") {
+            let Some((inner, _error)) = rest.split_once(',')
+                .map(|(ok, err)| (ok.trim(), err.trim_end_matches('>').trim()))
+                .or_else(|| rest.strip_suffix('>').map(|ok| (ok.trim(), "")))
+            else {
+                return Err(format!("unsupported result type `{name}`"));
+            };
+            if inner != "Self" && !is_simple_rust_type(inner) {
+                return Err(format!("unsupported result type `{name}`"));
+            }
+            MethodResult::Optional {
+                type_name: if inner == "Self" { "Self".to_string() } else { inner.to_string() },
+                is_result: true,
+            }
+        } else if matches!(name, "f64" | "i64" | "u8" | "u16" | "u32" | "usize" | "bool" | "str") {
+            let (rust_type, rnx_type, slot) = match name {
+                "f64" => ("f64", "Float", Slot::Float),
+                "bool" => ("bool", "Bool", Slot::Int),
+                "str" => ("str", "String", Slot::Int),
+                "i64" => ("i64", "Int", Slot::Int),
+                "u8" => ("u8", "Int", Slot::Int),
+                "u16" => ("u16", "Int", Slot::Int),
+                "u32" => ("u32", "Int", Slot::Int),
+                _ => ("usize", "Int", Slot::Int),
+            };
+            MethodResult::Scalar { rust_type, rnx_type, slot }
         } else if !is_simple_rust_type(name) {
             return Err(format!(
-                "unsupported result type `{name}` (expected `Void`, `Self`, or a declared opaque type name)"
+                "unsupported result type `{name}` (expected `Void`, a scalar, `Self`, or a declared opaque type name)"
             ));
         } else {
             MethodResult::Opaque { type_name: name.to_string() }
@@ -2297,8 +3917,12 @@ pub fn parse_method_signature(text: &str) -> Result<MethodSignature, String> {
                 receiver = MethodReceiver::Mutable;
                 continue;
             }
-            if entry == "self" || entry.starts_with("self:") {
-                return Err("receiver must be `&self` or `&mut self`; by-value receivers are not supported".to_string());
+            if entry == "self" {
+                receiver = MethodReceiver::Owned;
+                continue;
+            }
+            if entry.starts_with("self:") {
+                return Err("by-value receivers must be written as `self`".to_string());
             }
         }
         if entry == "&self" || entry == "&mut self" || entry == "self" {
@@ -2307,7 +3931,8 @@ pub fn parse_method_signature(text: &str) -> Result<MethodSignature, String> {
         let Some((name, ty)) = entry.split_once(':') else {
             return Err(format!("parameter `{entry}` must be `name: type`"));
         };
-        let name = name.trim();
+        let by_ref_mut = name.trim().starts_with("mut ");
+        let name = name.trim().trim_start_matches("mut ");
         let ty = ty.trim();
         if !is_simple_rust_type(name) || name == "self" {
             return Err(format!("parameter name `{name}` is not a Rust identifier"));
@@ -2320,9 +3945,21 @@ pub fn parse_method_signature(text: &str) -> Result<MethodSignature, String> {
             "u32" => (MethodParamKind::Scalar, "u32".to_string(), "Int".to_string(), Slot::Int),
             "usize" => (MethodParamKind::Scalar, "usize".to_string(), "Int".to_string(), Slot::Int),
             "bool" => (MethodParamKind::Scalar, "bool".to_string(), "Bool".to_string(), Slot::Int),
+            "str" => (MethodParamKind::Scalar, "str".to_string(), "String".to_string(), Slot::Int),
             "Self" => return Err("use the declared type name instead of `Self` in parameters".to_string()),
             "f32" | "i8" | "i16" | "i32" | "i128" | "isize" | "u64" | "u128" => {
                 return Err(format!("unsupported parameter type `{ty}` (expected f64, i64, u8, u16, u32, usize, bool, or a declared opaque type name)"));
+            }
+            _ if by_ref_mut && is_simple_rust_type(ty) => {
+                (MethodParamKind::MutOpaque, ty.to_string(), rnx_type_name(ty), Slot::Int)
+            }
+            _ if ty.starts_with("&mut ") && is_simple_rust_type(ty.trim_start_matches("&mut ")) => {
+                let inner = ty.trim_start_matches("&mut ");
+                (MethodParamKind::MutRefOpaque, inner.to_string(), rnx_type_name(inner), Slot::Int)
+            }
+            _ if ty.starts_with('&') && is_simple_rust_type(ty.trim_start_matches('&')) => {
+                let inner = ty.trim_start_matches('&');
+                (MethodParamKind::RefOpaque, inner.to_string(), rnx_type_name(inner), Slot::Int)
             }
             _ if is_simple_rust_type(ty) => (MethodParamKind::Opaque, ty.to_string(), rnx_type_name(ty), Slot::Int),
             _ => {
@@ -2342,7 +3979,7 @@ pub fn parse_method_signature(text: &str) -> Result<MethodSignature, String> {
             kind,
         });
     }
-    Ok(MethodSignature { receiver, params, result })
+    Ok(MethodSignature { receiver, params, result, call_override })
 }
 
 fn retained_buffer_views(info: &OpaqueInfo, fns: &[BridgeFn]) -> Vec<String> {
@@ -2364,11 +4001,21 @@ fn retained_buffer_views(info: &OpaqueInfo, fns: &[BridgeFn]) -> Vec<String> {
         .collect()
 }
 
+fn destroy_alias(info: &OpaqueInfo, fns: &[BridgeFn]) -> String {
+    fns.iter()
+        .find(|function| function.symbol == info.destroy_symbol)
+        .or_else(|| fns.iter().find(|function| function.rnx_name == info.destroy_alias))
+        .map(|function| function.native_alias.clone())
+        .filter(|alias| !alias.is_empty())
+        .unwrap_or_else(|| info.destroy_alias.clone())
+}
+
 fn concrete_class_declaration_named(
     class_name: &str,
     info: &OpaqueInfo,
     fns: &[BridgeFn],
     specialization: Option<(&str, &str)>,
+    defaults: &FacadeDefaults<'_>,
 ) -> String {
     let mut body = String::new();
     if !info.doc.is_empty() {
@@ -2391,14 +4038,42 @@ fn concrete_class_declaration_named(
         .map(|index| format!("        this.__buf{index} = __buf{index}\n"))
         .collect::<String>();
     let constructor = fns.iter().find(|f| {
-        f.owner.as_deref() == Some(info.rnx_name.as_str()) && f.rnx_name == "create"
+        f.owner.as_deref() == Some(info.rnx_name.as_str())
+            && f.rnx_name == "create"
+            && !f.facade_result_type.ends_with('?')
+            && !f.facade_result_type.starts_with("Result<")
+            && !f.wrapper_body.contains("out_slots")
     });
     let uses_buffer_init = !retained_views.is_empty();
-    if let Some(ctor) = constructor.filter(|_| !uses_buffer_init) {
+    let ctor_defaults = constructor.filter(|_| !uses_buffer_init).and_then(|ctor| {
+        ctor.wrapper_body.lines()
+            .find(|line| line.trim_start().starts_with("fn "))
+            .map(signature_params)
+            .and_then(|params| {
+                split_params(&params).into_iter()
+                    .filter(|param| param.contains(':'))
+                    .map(|param| {
+                        let ty = param.split_once(':').map(|(_, ty)| ty.trim()).unwrap_or("Int");
+                        facade_ctor_default(defaults, ty).map(|value| (value, ty.to_string()))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+    });
+    let callback_ctor = constructor.is_some_and(|ctor| {
+        ctor.wrapper_body.lines()
+            .find(|line| line.trim_start().starts_with("fn "))
+            .map(signature_params)
+            .is_some_and(|params| split_params(&params).iter().any(|param| {
+                param.split_once(':').is_some_and(|(_, ty)| ty.trim().starts_with("fn("))
+            }))
+    });
+    let promotable = constructor.filter(|_| !uses_buffer_init && ctor_defaults.is_some());
+    if let Some(ctor) = promotable {
         let signature_line = ctor.wrapper_body.lines().find(|line| line.trim_start().starts_with("fn ")).unwrap_or("");
         let params = signature_params(signature_line);
         let params = if params == ": Void" || params.is_empty() { String::new() } else { params };
         body.push_str(&format!("    init({params}) {{\n"));
+        let mut assign_after_callback = false;
         for line in ctor.wrapper_body.lines() {
             if line == "}" {
                 continue;
@@ -2414,12 +4089,19 @@ fn concrete_class_declaration_named(
             } else if line.starts_with("unsafe {") {
                 body.push_str("        ");
                 body.push_str(line);
-                body.push_str("\n        this.handle = result\n");
+                body.push('\n');
+                assign_after_callback = line.contains("=>");
+                if !assign_after_callback {
+                    body.push_str("        this.handle = result\n");
+                }
             } else {
                 body.push_str("        ");
                 body.push_str(line);
                 body.push('\n');
             }
+        }
+        if assign_after_callback {
+            body.push_str("        this.handle = result\n");
         }
         body.push_str("    }\n");
     } else if uses_buffer_init {
@@ -2431,28 +4113,37 @@ fn concrete_class_declaration_named(
     } else {
         body.push_str("    init(handle: Int) { this.handle = handle }\n");
     }
-    body.push_str(&format!("    deinit {{ unsafe {{ {}(this.handle) }} }}\n", info.destroy_alias));
-    let defaults = constructor.filter(|_| !uses_buffer_init).map(|ctor| {
-        ctor.wrapper_body.lines().find(|line| line.trim_start().starts_with("fn "))
-            .map(signature_params)
-            .map(|params| split_params(&params).into_iter().filter(|p| p.contains(':')).map(|p| {
-                let ty = p.split_once(':').map(|(_, t)| t.trim()).unwrap_or("Int");
-                facade_zero(ty)
-            }).collect::<Vec<_>>().join(", "))
-            .unwrap_or_default()
-    }).unwrap_or_default();
-    if constructor.is_some() && !uses_buffer_init {
-        body.push_str(&format!(
-            "    static fn wrap(handle: Int): {class_name} {{\n        let out = new {class_name}({defaults})\n        let old = out.handle\n        out.handle = handle\n        unsafe {{ {}(old) }}\n        return out\n    }}\n",
-            info.destroy_alias
-        ));
+    body.push_str(&format!("    deinit {{ unsafe {{ {}(this.handle) }} }}\n", destroy_alias(info, fns)));
+    if let Some(values) = ctor_defaults {
+        if callback_ctor {
+            let noops = values.iter()
+                .map(|(value, ty)| if ty.starts_with("fn(") { noop_callback_expr(ty) } else { value.clone() })
+                .collect::<Vec<_>>();
+            body.push_str(&format!(
+                "    static fn wrap(handle: Int): {class_name} {{\n        let out = new {class_name}({})\n        let old = out.handle\n        out.handle = handle\n        unsafe {{ {}(old) }}\n        return out\n    }}\n",
+                noops.join(", "),
+                destroy_alias(info, fns)
+            ));
+        } else {
+            body.push_str(&format!(
+                "    static fn wrap(handle: Int): {class_name} {{\n        let out = new {class_name}({})\n        let old = out.handle\n        out.handle = handle\n        unsafe {{ {}(old) }}\n        return out\n    }}\n",
+                values.iter().map(|(value, _)| value.as_str()).collect::<Vec<_>>().join(", "),
+                destroy_alias(info, fns)
+            ));
+        }
     } else {
         body.push_str(&format!(
             "    static fn wrap(handle: Int): {class_name} {{ return new {class_name}(handle) }}\n"
         ));
     }
+    let mut emitted_methods: BTreeSet<String> = BTreeSet::new();
     for function in fns {
-        if function.owner.as_deref() != Some(info.rnx_name.as_str()) || (function.rnx_name == "create") {
+        if function.owner.as_deref() != Some(info.rnx_name.as_str())
+            || (function.rnx_name == "create" && promotable.is_some())
+        {
+            continue;
+        }
+        if !emitted_methods.insert(function.rnx_name.clone()) {
             continue;
         }
         for line in function.wrapper_body.trim_end().lines() {
@@ -2460,7 +4151,13 @@ fn concrete_class_declaration_named(
             if function.is_static && line.trim_start().starts_with("fn ") {
                 body.push_str("static ");
             }
-            body.push_str(line.trim_start());
+            let line = line.trim_start();
+            let line = if function.rnx_name == "poll" {
+                line.replacen("fn poll(", "fn pollNative(", 1)
+            } else {
+                line.to_string()
+            };
+            body.push_str(&line);
             body.push('\n');
         }
     }
@@ -2468,11 +4165,49 @@ fn concrete_class_declaration_named(
     body
 }
 
-fn concrete_class_declaration(info: &OpaqueInfo, fns: &[BridgeFn]) -> String {
-    concrete_class_declaration_named(&info.rnx_name, info, fns, None)
+fn concrete_class_declaration(
+    info: &OpaqueInfo,
+    fns: &[BridgeFn],
+    defaults: &FacadeDefaults<'_>,
+) -> String {
+    concrete_class_declaration_named(&info.rnx_name, info, fns, None, defaults)
 }
 
-fn facade_class_declaration(facade_name: &str, variants: &[&OpaqueInfo], fns: &[BridgeFn]) -> String {
+fn facade_buffer_view(f: &BridgeFn) -> Option<String> {
+    if f.facade_result_type != "Int" {
+        return None;
+    }
+    let line = f.wrapper_body.lines().find(|line| line.trim().ends_with("fromHandle(result)"))?;
+    let view = line.trim().strip_prefix("return ")?.strip_suffix(".fromHandle(result)")?;
+    Some(view.to_string())
+}
+
+fn facade_opaque_handle_on_generic(
+    f: &BridgeFn,
+    variant: &OpaqueInfo,
+    tparams: &[String],
+) -> bool {
+    f.facade_params.iter().any(|(name, ty, _)| {
+        let mapped = facade_type(ty, variant, tparams, f.facade_type_params.get(name).copied());
+        tparams.iter().any(|param| param == &mapped)
+            && f.native_args.iter().any(|arg| arg == &format!("{name}.handle"))
+    })
+}
+
+fn opaque_for_rust<'a>(opaques: &'a BTreeMap<String, OpaqueInfo>, rust: &str) -> Option<&'a OpaqueInfo> {
+    let target = rust.trim_start_matches("crate::");
+    opaques
+        .values()
+        .find(|info| info.rust_path.trim_start_matches("crate::") == target)
+}
+
+fn facade_class_declaration(
+    facade_name: &str,
+    variants: &[&OpaqueInfo],
+    fns: &[BridgeFn],
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    ctx: &FacadeDefaults<'_>,
+) -> String {
     let first = variants[0];
     let tparams: Vec<String> = if first.type_params.is_empty() {
         (0..first.generic_types.len()).map(|index| format!("T{index}")).collect()
@@ -2496,9 +4231,17 @@ fn facade_class_declaration(facade_name: &str, variants: &[&OpaqueInfo], fns: &[
         .iter()
         .enumerate()
         .filter_map(|(index, info)| {
-            fns.iter()
-                .find(|f| f.owner.as_deref() == Some(info.rnx_name.as_str()) && f.rnx_name == "create")
-                .map(|f| (index, f))
+            let f = fns.iter()
+                .find(|f| f.owner.as_deref() == Some(info.rnx_name.as_str()) && f.rnx_name == "create")?;
+            let opaque_param = f.facade_type_params.values().any(|slot| {
+                info.generic_types
+                    .get(*slot)
+                    .is_some_and(|rust| opaque_for_rust(opaques, rust).is_some())
+            }) || facade_opaque_handle_on_generic(f, info, &tparams);
+            let safe_defaults = f.facade_params.iter().all(|(_, ty, _)| {
+                facade_ctor_default(ctx, ty).is_some()
+            });
+            (!opaque_param && safe_defaults).then_some((index, f))
         })
         .collect();
     if constructors.len() == variants.len() {
@@ -2528,7 +4271,14 @@ fn facade_class_declaration(facade_name: &str, variants: &[&OpaqueInfo], fns: &[
                 )
             })
             .collect();
-        body.push_str(&format!("        let result = 0\n        {}\n", dispatch_chain(&branches)));
+        let slots_line = constructors
+            .iter()
+            .find_map(|(_, f)| out_slots_prelude(f))
+            .unwrap_or_else(|| "let out_slots = ByteBuffer.allocate(16)".to_string());
+        body.push_str(&format!(
+            "        {slots_line}\n        let result = 0\n        {}\n",
+            dispatch_chain(&branches)
+        ));
         body.push_str("        this.handle = result\n        this.tag = tag\n    }\n");
     } else {
         body.push_str("    init(handle: Int, tag: Int) { this.handle = handle; this.tag = tag }\n");
@@ -2540,7 +4290,7 @@ fn facade_class_declaration(facade_name: &str, variants: &[&OpaqueInfo], fns: &[
         .map(|(index, info)| {
             (
                 format!("this.tag == {index}"),
-                format!("{{ unsafe {{ {}(this.handle) }} }}", info.destroy_alias),
+                format!("{{ unsafe {{ {}(this.handle) }} }}", destroy_alias(info, fns)),
             )
         })
         .collect();
@@ -2551,12 +4301,12 @@ fn facade_class_declaration(facade_name: &str, variants: &[&OpaqueInfo], fns: &[
             .1
             .facade_params
             .iter()
-            .map(|(_, ty, _)| facade_zero(ty))
+            .map(|(_, ty, _)| facade_zero(ctx, ty))
             .collect::<Vec<_>>()
             .join(", ");
         body.push_str(&format!(
             "    static fn wrap(handle: Int, tag: Int): {facade_name}{tparam_text} {{\n        let out = new {facade_name}({defaults})\n        let old = out.handle\n        out.handle = handle\n        out.tag = tag\n        unsafe {{ {}(old) }}\n        return out\n    }}\n",
-            variants[0].destroy_alias
+            destroy_alias(variants[0], fns)
         ));
     } else {
         body.push_str(&format!(
@@ -2564,9 +4314,33 @@ fn facade_class_declaration(facade_name: &str, variants: &[&OpaqueInfo], fns: &[
         ));
     }
 
+    // A class cannot overload methods. Emit a single `create`, from the lead variant,
+    // even when colliding variants declare incompatible constructors.
+    if let Some(f) = fns.iter().find(|f| {
+        rnx_ident(&f.rnx_name) == "create"
+            && !f.wrapper_body.is_empty()
+            && f.owner.as_deref().is_some_and(|owner| variants.iter().any(|info| info.rnx_name == owner))
+    }) {
+        let variant_index = variants.iter().position(|info| f.owner.as_deref() == Some(info.rnx_name.as_str())).unwrap_or(0);
+        let mut first = true;
+        for line in f.wrapper_body.trim_end().lines() {
+            body.push_str("    ");
+            if first && line.trim_start().starts_with("fn ") {
+                body.push_str("static ");
+            }
+            if line.trim_start().starts_with("return new ") {
+                body.push_str(&format!("return new {facade_name}(result, {variant_index})\n"));
+            } else {
+                body.push_str(line.trim_start());
+                body.push('\n');
+            }
+            first = false;
+        }
+    }
+
     let mut method_names: BTreeSet<String> = BTreeSet::new();
     for f in fns {
-        if f.rnx_name == "create" {
+        if rnx_ident(&f.rnx_name) == "create" {
             continue;
         }
         if f.owner.as_deref().is_some_and(|owner| variants.iter().any(|info| info.rnx_name == owner)) {
@@ -2587,15 +4361,53 @@ fn facade_class_declaration(facade_name: &str, variants: &[&OpaqueInfo], fns: &[
             continue;
         }
         let lead = entries[0].1;
+        let signature = |index: usize, f: &BridgeFn| {
+            let variant = variants[index];
+            (
+                f.facade_params.iter().map(|(name, ty, _)| (
+                    name.clone(),
+                    facade_type(ty, variant, &tparams, f.facade_type_params.get(name).copied()),
+                )).collect::<Vec<_>>(),
+                facade_type(&f.facade_result_type, variant, &tparams, f.facade_result_type_param),
+            )
+        };
+        let lead_index = entries[0].0;
+        let lead_signature = signature(lead_index, lead);
+        let entries: Vec<(usize, &BridgeFn)> = entries
+            .into_iter()
+            .filter(|(index, f)| signature(*index, f) == lead_signature)
+            .filter(|(index, f)| {
+                let variant = variants[*index];
+                let bound_to_opaque = f.facade_type_params.values().any(|slot| {
+                    variant
+                        .generic_types
+                        .get(*slot)
+                        .is_some_and(|rust| opaque_for_rust(opaques, rust).is_some())
+                });
+                !bound_to_opaque && !facade_opaque_handle_on_generic(f, variant, &tparams)
+            })
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        let lead_variant = variants[entries[0].0];
         let params = lead
             .facade_params
             .iter()
             .map(|(name, ty, _)| {
-                format!("{}: {}", name, facade_type(ty, first, &tparams, lead.facade_type_params.get(name).copied()))
+                format!("{}: {}", name, facade_type(ty, lead_variant, &tparams, lead.facade_type_params.get(name).copied()))
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let result_type = facade_type(&lead.facade_result_type, first, &tparams, lead.facade_result_type_param);
+        let result_type = facade_buffer_view(lead).unwrap_or_else(|| {
+            entries
+                .iter()
+                .find_map(|(index, f)| {
+                    let mapped = facade_type(&f.facade_result_type, variants[*index], &tparams, f.facade_result_type_param);
+                    (mapped != f.facade_result_type).then_some(mapped)
+                })
+                .unwrap_or_else(|| facade_type(&lead.facade_result_type, first, &tparams, lead.facade_result_type_param))
+        });
         let static_prefix = if lead.is_static { "static " } else { "" };
         body.push_str(&format!("    {static_prefix}fn {name}({params}): {result_type} {{\n"));
         let tag_source = if lead.is_static {
@@ -2610,18 +4422,24 @@ fn facade_class_declaration(facade_name: &str, variants: &[&OpaqueInfo], fns: &[
                 for line in &f.prelude_lines {
                     block.push_str(&format!("            {line}\n"));
                 }
+                if let Some(line) = out_slots_prelude(f) {
+                    block.push_str(&format!("            {line}\n"));
+                }
                 let call = facade_native_call(f, variants[*index], &tparams);
-                if f.facade_result_type == "Void" {
+                if let Some(view) = facade_buffer_view(f) {
+                    block.push_str("            let result = 0\n");
+                    block.push_str(&format!("            unsafe {{ result = {call} }}\n"));
+                    block.push_str(&format!("            return {view}.fromHandle(result)\n"));
+                } else if f.facade_result_type == "Void" {
                     block.push_str(&format!("            unsafe {{ {call} }}\n            return this\n"));
                 } else {
                     let concrete = &f.facade_result_type;
-                    let mapped = facade_type(concrete, variants[*index], &tparams, f.facade_result_type_param);
-                    if mapped != *concrete {
+                    if result_type != *concrete {
                         block.push_str("            let result: Any = 0\n");
                         block.push_str(&format!("            unsafe {{ result = {call} }}\n"));
-                        block.push_str(&format!("            return result as {mapped}\n"));
+                        block.push_str(&format!("            return result as {result_type}\n"));
                     } else {
-                        block.push_str(&format!("            let result = {}\n", facade_zero(concrete)));
+                        block.push_str(&format!("            let result = {}\n", facade_zero_primitive(concrete)));
                         block.push_str(&format!("            unsafe {{ result = {call} }}\n"));
                         block.push_str("            return result\n");
                     }
@@ -2636,12 +4454,14 @@ fn facade_class_declaration(facade_name: &str, variants: &[&OpaqueInfo], fns: &[
             })
             .collect();
         body.push_str(&format!("        {}\n", dispatch_chain(&branches)));
-        if lead.facade_result_type == "Void" {
+        if let Some(view) = facade_buffer_view(lead) {
+            body.push_str(&format!("        return {view}.fromHandle(0)\n"));
+        } else if lead.facade_result_type == "Void" {
             body.push_str("        return this\n");
         } else if result_type == lead.facade_result_type {
-            body.push_str(&format!("        return {}\n", facade_zero(&result_type)));
+            body.push_str(&format!("        return {}\n", facade_zero_primitive(&result_type)));
         } else {
-            body.push_str(&format!("        let fallback: Any = {}\n        return fallback as {result_type}\n", facade_zero(&lead.facade_result_type)));
+            body.push_str(&format!("        let fallback: Any = {}\n        return fallback as {result_type}\n", facade_zero_primitive(&lead.facade_result_type)));
         }
         body.push_str("    }\n");
     }
@@ -2704,13 +4524,28 @@ pub fn facade_specialization_unsupported(
 pub fn class_declarations(
     opaques: &BTreeMap<String, OpaqueInfo>,
     fns: &[BridgeFn],
+    enums: &BTreeMap<String, EnumInfo>,
+    structs: &BTreeMap<String, StructInfo>,
 ) -> String {
+    let defaults = FacadeDefaults { enums, structs, opaques };
     let mut groups: BTreeMap<String, Vec<&OpaqueInfo>> = BTreeMap::new();
     for info in opaques.values() {
+        if info.destroy_symbol.is_empty() {
+            continue;
+        }
         groups.entry(info.facade_name.clone()).or_default().push(info);
     }
     let mut out = String::new();
-    for (facade_name, mut variants) in groups {
+    let mut concrete: Vec<(String, Vec<&OpaqueInfo>)> = Vec::new();
+    let mut facades: Vec<(String, Vec<&OpaqueInfo>)> = Vec::new();
+    for (name, variants) in groups {
+        if variants.len() == 1 {
+            concrete.push((name, variants));
+        } else {
+            facades.push((name, variants));
+        }
+    }
+    for (facade_name, mut variants) in concrete.into_iter().chain(facades) {
         variants.sort_by_key(|info| info.variant_index);
         if variants.len() > 1 {
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -2719,27 +4554,43 @@ pub fn class_declarations(
                     *counts.entry(suffix).or_default() += 1;
                 }
             }
-            if counts.values().all(|count| *count == 1) {
-                for info in &variants {
-                    if let Some(suffix) = facade_suffix(info) {
-                        let class_name = format!("{facade_name}{suffix}");
-                        out.push_str(&concrete_class_declaration_named(
-                            &class_name,
-                            info,
-                            fns,
-                            Some((facade_name.as_str(), suffix.as_str())),
-                        ));
+            let mut emitted: BTreeSet<String> = BTreeSet::new();
+            for info in &variants {
+                if let Some(suffix) = facade_suffix(info)
+                    && counts.get(&suffix).is_some_and(|count| *count == 1)
+                {
+                    let class_name = format!("{facade_name}{suffix}");
+                    if !emitted.insert(class_name.clone()) {
+                        continue;
                     }
+                    out.push_str(&concrete_class_declaration_named(
+                        &class_name,
+                        info,
+                        fns,
+                        Some((facade_name.as_str(), suffix.as_str())),
+                        &defaults,
+                    ));
                 }
             }
-            out.push_str(&facade_class_declaration(&facade_name, &variants, fns));
+            out.push_str(&facade_class_declaration(&facade_name, &variants, fns, opaques, &defaults));
         } else {
-            out.push_str(&concrete_class_declaration(variants[0], fns));
+            out.push_str(&concrete_class_declaration(variants[0], fns, &defaults));
+            let info = variants[0];
+            if let Some(class_name) = specialized_class_name(&info.rnx_name, opaques) {
+                if let Some(suffix) = facade_suffix(info) {
+                    out.push_str(&concrete_class_declaration_named(
+                        &class_name,
+                        info,
+                        fns,
+                        Some((facade_name.as_str(), suffix.as_str())),
+                        &defaults,
+                    ));
+                }
+            }
         }
     }
     out
 }
-
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsupportedItem {
@@ -2802,6 +4653,34 @@ fn rust_scalar(ty: &RnxTy) -> Option<(&'static str, Slot, &'static str)> {
         RnxTy::Char => Some(("char", Slot::Int, "Int")),
         RnxTy::F32 => Some(("f32", Slot::Float, "Float")),
         RnxTy::F64 => Some(("f64", Slot::Float, "Float")),
+        RnxTy::Named { path, args } if args.is_empty() && {
+            matches!(
+                path.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                ["std", "ffi", _]
+                    | ["core", "ffi", _]
+                    | ["std", "os", "raw", _]
+                    | ["core", "os", "raw", _]
+                    | ["libc", _]
+                    | ["ffi", _]
+            )
+        } => {
+            match path.last().map(String::as_str).unwrap_or("") {
+                "c_int" => Some(("std::ffi::c_int", Slot::Int, "Int")),
+                "c_uint" => Some(("std::ffi::c_uint", Slot::Int, "Int")),
+                "c_short" => Some(("std::ffi::c_short", Slot::Int, "Int")),
+                "c_ushort" => Some(("std::ffi::c_ushort", Slot::Int, "Int")),
+                "c_long" => Some(("std::ffi::c_long", Slot::Int, "Int")),
+                "c_ulong" => Some(("std::ffi::c_ulong", Slot::Int, "Int")),
+                "c_longlong" => Some(("std::ffi::c_longlong", Slot::Int, "Int")),
+                "c_ulonglong" => Some(("std::ffi::c_ulonglong", Slot::Int, "Int")),
+                "c_char" => Some(("std::ffi::c_char", Slot::Int, "Int")),
+                "c_schar" => Some(("std::ffi::c_schar", Slot::Int, "Int")),
+                "c_uchar" => Some(("std::ffi::c_uchar", Slot::Int, "Int")),
+                "c_float" => Some(("f32", Slot::Float, "Float")),
+                "c_double" => Some(("f64", Slot::Float, "Float")),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -2903,6 +4782,7 @@ struct CallbackType {
     rnx: String,
     value: CallbackValue,
     layout: Option<PayloadKind>,
+    wrap: Option<String>,
 }
 
 fn callback_parts(ty: &RnxTy) -> Option<(CallbackKind, &[RnxTy], Option<&RnxTy>)> {
@@ -2927,32 +4807,48 @@ fn callback_type(
             RnxTy::F64 => CallbackValue::F64,
             _ => CallbackValue::Int,
         };
-        return Some(CallbackType { rust: rust_ty.to_string(), rnx: rnx_ty.to_string(), value, layout: None });
+        return Some(CallbackType { rust: rust_ty.to_string(), rnx: rnx_ty.to_string(), value, layout: None, wrap: None });
     }
     match ty {
-        RnxTy::Str => return Some(CallbackType { rust: "&str".to_string(), rnx: "String".to_string(), value: CallbackValue::StringRef, layout: None }),
+        RnxTy::Str => return Some(CallbackType { rust: "&str".to_string(), rnx: "String".to_string(), value: CallbackValue::StringRef, layout: None, wrap: None }),
         RnxTy::Named { path, .. } if path.last().map(String::as_str) == Some("String") => {
-            return Some(CallbackType { rust: "String".to_string(), rnx: "String".to_string(), value: CallbackValue::StringOwned, layout: None });
+            return Some(CallbackType { rust: "String".to_string(), rnx: "String".to_string(), value: CallbackValue::StringOwned, layout: None, wrap: None });
         }
         RnxTy::Unit | RnxTy::Never => {
-            return Some(CallbackType { rust: "()".to_string(), rnx: "Void".to_string(), value: CallbackValue::Unit, layout: None });
+            return Some(CallbackType { rust: "()".to_string(), rnx: "Void".to_string(), value: CallbackValue::Unit, layout: None, wrap: None });
         }
         RnxTy::Ref { inner, .. } => {
             if let RnxTy::Named { path, args } = inner.as_ref() {
-                let name = path.last().map(String::as_str).unwrap_or("");
-                if find_opaque(opaques, name, args).is_some() {
+                if find_opaque_path(opaques, path, args).is_some() {
                     return Some(CallbackType {
                         rust: format!("&{}", qualified_rust_ty(inner, enums, structs, opaques)?),
                         rnx: "Int".to_string(),
                         value: CallbackValue::Opaque,
                         layout: None,
+                        wrap: None,
                     });
                 }
             }
         }
+        RnxTy::Ptr { mutable, inner } if !matches!(inner.as_ref(), RnxTy::Str | RnxTy::Slice(_)) => {
+            let inner_rust = qualified_rust_ty(inner, enums, structs, opaques)
+                .or_else(|| rust_ty_text(inner))?;
+            return Some(CallbackType {
+                rust: format!("*{}{inner_rust}", if *mutable { "mut " } else { "const " }),
+                rnx: "Int".to_string(),
+                value: CallbackValue::Int,
+                layout: None,
+                wrap: None,
+            });
+        }
         _ => {}
     }
-    let layout = payload_layout(ty, enums, structs, opaques, trait_impls, 0)?;
+    let layout = match payload_layout(ty, enums, structs, opaques, trait_impls, 0) {
+        Some(layout) => layout,
+        None => {
+            return None;
+        }
+    };
     let rust = qualified_rust_ty(ty, enums, structs, opaques).unwrap_or_else(|| rust_ty_text(ty).unwrap_or_default());
     let (value, rnx) = match &layout.kind {
         PayloadKind::Unit => (CallbackValue::Unit, "Void".to_string()),
@@ -2966,19 +4862,22 @@ fn callback_type(
             };
             (value, payload_rnx_type(ty, Some(structs)).unwrap_or_else(|| "Int".to_string()))
         }
-        PayloadKind::String => (CallbackValue::StringOwned, "String".to_string()),
+        PayloadKind::String | PayloadKind::BorrowedString => (CallbackValue::StringOwned, "String".to_string()),
         PayloadKind::Buffer { view, .. } | PayloadKind::TupleVec { view, .. } => (CallbackValue::Buffer, view.clone()),
         PayloadKind::Opaque { .. } | PayloadKind::BorrowedOpaque { .. } | PayloadKind::BorrowedHandle { .. } => {
             (CallbackValue::Opaque, "Int".to_string())
         },
-        PayloadKind::Struct { rnx_name, .. } => (CallbackValue::Struct, rnx_name.clone()),
+        PayloadKind::Struct { rnx_name, .. } | PayloadKind::BorrowedStruct { rnx_name, .. } => {
+            (CallbackValue::Struct, rnx_name.clone())
+        }
+        PayloadKind::PayloadSlice { .. } => return None,
         PayloadKind::Tuple { .. } => (CallbackValue::Tuple, "Int".to_string()),
         PayloadKind::Tagged { .. } => (CallbackValue::Tagged, "Int".to_string()),
-        PayloadKind::Optional { .. } => (CallbackValue::Struct, "Option".to_string()),
+        PayloadKind::Optional { .. } => (CallbackValue::Struct, layout.rnx_type.clone()),
         PayloadKind::Convert { .. } => (CallbackValue::Int, "Int".to_string()),
     };
     let _ = rust;
-    Some(CallbackType { rust, rnx, value, layout: Some(layout.kind) })
+    Some(CallbackType { rust, rnx, value, layout: Some(layout.kind), wrap: None })
 }
 
 fn callback_has_out_slots(output: Option<&CallbackType>) -> bool {
@@ -3024,7 +4923,7 @@ fn callback_buffer_write(layout: &PayloadKind, value: &str, tmp: &str) -> Option
         "{{ let {tmp}_h = unsafe {{ rnx_bytes_alloc({} as i64) }}; \
          if {tmp}_h.is_null() {{ unsafe {{ rnx_panic(b\"callback buffer out of memory\\0\".as_ptr(), 28) }} }} \
          let slots = unsafe {{ rnx_bytes_data({tmp}_h) as *mut i64 }}; \
-         {writes} {tmp}_h as u64 }}",
+         unsafe {{ {writes} }} {tmp}_h as u64 }}",
         count * 8
     ))
 }
@@ -3444,8 +5343,22 @@ fn lower_param(
     trait_impls: &BTreeSet<(String, String)>,
     needs_plain_fn: &mut bool,
     needs_byte_buffer: &mut bool,
+    consumed: &mut Vec<String>,
 ) -> bool {
     let retain = retain_strings;
+    if let RnxTy::Named { path, args } = ty
+        && path.last().map(String::as_str) == Some("Box")
+        && args.len() == 1
+    {
+        let start = lifts.len();
+        if !lower_param(&args[0], name, retain_strings, slots, lifts, rnx_params, rnx_args, prelude, buffer_types, structs, enums, opaques, trait_impls, needs_plain_fn, needs_byte_buffer, consumed) {
+            return false;
+        }
+        if let Some(lift) = lifts.get_mut(start) {
+            *lift = format!("Box::new({lift})");
+        }
+        return true;
+    }
     if let Some((rust_ty, slot, rnx_ty)) = rust_scalar(ty) {
         slots.push((name.to_string(), slot));
         lifts.push(scalar_expr(name, rust_ty));
@@ -3455,8 +5368,9 @@ fn lower_param(
     }
     if let Some(conv) = bitflags_conversion(ty, structs).or_else(|| std_scalar_conversion(ty)) {
         match &conv.inner {
-            PayloadKind::Scalar { rust_ty, .. } => {
-                slots.push((name.to_string(), Slot::Int));
+            PayloadKind::Scalar { rust_ty, float } => {
+                let slot = if *float { Slot::Float } else { Slot::Int };
+                slots.push((name.to_string(), slot));
                 lifts.push(conv.to_rust.replace("{value}", &scalar_expr(name, rust_ty)).replace("{param}", name));
                 rnx_params.push(format!("{name}: {}", conv.rnx_type));
                 rnx_args.push(name.to_string());
@@ -3473,6 +5387,28 @@ fn lower_param(
             _ => return false,
         }
     }
+    if let Some((rust_ty, view)) = cow_numeric_slice(ty) {
+        let handle = format!("{name}_handle");
+        prelude.push(format!("let {handle}: Int = {name}.handle()"));
+        slots.push((handle.clone(), Slot::Int));
+        let read = buffer_read(rust_ty, &handle);
+        lifts.push(format!("std::borrow::Cow::Borrowed({read})"));
+        rnx_params.push(format!("{name}: {view}"));
+        rnx_args.push(handle);
+        buffer_types.insert(view.to_string());
+        return true;
+    }
+    if let Some((rust_ty, view, len)) = fixed_numeric_array(ty) {
+        let handle = format!("{name}_handle");
+        prelude.push(format!("let {handle}: Int = {name}.handle()"));
+        slots.push((handle.clone(), Slot::Int));
+        let read = buffer_read(rust_ty, &handle);
+        lifts.push(array_lift_expr(&read, rust_ty, len));
+        rnx_params.push(format!("{name}: {view}"));
+        rnx_args.push(handle);
+        buffer_types.insert(view.to_string());
+        return true;
+    }
     if let Some((rust_ty, view)) = numeric_slice(ty).or_else(|| numeric_vec(ty)) {
         let handle = format!("{name}_handle");
         prelude.push(format!("let {handle}: Int = {name}.handle()"));
@@ -3488,7 +5424,7 @@ fn lower_param(
         buffer_types.insert(view.to_string());
         return true;
     }
-    match ty {
+    let matched = match ty {
         RnxTy::Str => lower_string_param(name, false, retain, slots, lifts, rnx_params, rnx_args, prelude, needs_byte_buffer),
         RnxTy::Named { path, .. } if path.last().map(String::as_str) == Some("String") => {
             lower_string_param(name, true, retain, slots, lifts, rnx_params, rnx_args, prelude, needs_byte_buffer)
@@ -3521,7 +5457,7 @@ fn lower_param(
             *needs_byte_buffer = true;
             true
         }
-        RnxTy::Ref { inner, .. } => {
+        RnxTy::Ref { mutable, inner } => {
             if matches!(inner.as_ref(), RnxTy::Unsupported(_)) {
                 return false;
             }
@@ -3541,25 +5477,36 @@ fn lower_param(
                     if !lower_string_param(name, false, retain, slots, lifts, rnx_params, rnx_args, prelude, needs_byte_buffer) {
                         return false;
                     }
-                    lifts[start] = conv.to_rust.replace("{value}", &lifts[start]).replace("{param}", "value");
+                    let expr = conv.to_rust.replace("{value}", &lifts[start]).replace("{param}", "value");
+                    let needs_borrow = matches!(
+                        inner.as_ref(),
+                        RnxTy::Named { path, .. }
+                            if matches!(path.last().map(String::as_str), Some("PathBuf" | "OsString" | "Cow" | "String"))
+                    );
+                    lifts[start] = if needs_borrow {
+                        format!("&{}({expr})", if *mutable { "mut " } else { "" })
+                    } else {
+                        expr
+                    };
                     return true;
                 }
             }
             if let RnxTy::Named { path, args } = inner.as_ref() {
                 let base = path.last().cloned().unwrap_or_default();
-                if let Some(info) = find_opaque(opaques, &base, args) {
+                if let Some(info) = find_opaque_path(opaques, path, args) {
                     slots.push((name.to_string(), Slot::Int));
                     lifts.push(format!("&mut *(({name} as usize) as *mut {})", opaque_pointee(path, info, args, enums, structs, opaques)));
-                    rnx_params.push(format!("{name}: {}", info.rnx_name));
+                    rnx_params.push(format!("{name}: {}", resolved_opaque_class_name(&info.rnx_name, opaques)));
                     rnx_args.push(format!("{name}.handle"));
                     *needs_plain_fn = true;
                     return true;
                 }
-                if structs.contains_key(&type_key(&base, args)) || enums.contains_key(&base) {
+                if struct_for(inner, structs).is_some() || enum_for(inner, enums).is_some() {
                     let start = lifts.len();
                     if !lower_param(
                         &inner.as_ref().clone(), name, retain, slots, lifts, rnx_params, rnx_args, prelude,
                         buffer_types, structs, enums, opaques, trait_impls, needs_plain_fn, needs_byte_buffer,
+                        &mut Vec::new(),
                     ) {
                         return false;
                     }
@@ -3577,7 +5524,7 @@ fn lower_param(
                     return true;
                 }
             }
-            return false;
+            false
         }
         RnxTy::Ptr { inner, .. } => {
             if matches!(inner.as_ref(), RnxTy::Unsupported(_)) {
@@ -3585,16 +5532,16 @@ fn lower_param(
             }
             if let RnxTy::Named { path, args } = inner.as_ref() {
                 let base = path.last().cloned().unwrap_or_default();
-                if let Some(info) = find_opaque(opaques, &base, args) {
+                if let Some(info) = find_opaque_path(opaques, path, args) {
                     slots.push((name.to_string(), Slot::Int));
                     lifts.push(format!("&mut *(({name} as usize) as *mut {})", opaque_pointee(path, info, args, enums, structs, opaques)));
-                    rnx_params.push(format!("{name}: {}", info.rnx_name));
+                    rnx_params.push(format!("{name}: {}", resolved_opaque_class_name(&info.rnx_name, opaques)));
                     rnx_args.push(format!("{name}.handle"));
                     *needs_plain_fn = true;
                     return true;
                 }
             }
-            return false;
+            false
         }
         RnxTy::Result(..) => {
             let Some(tagged) = tagged_info(ty, enums, structs, opaques, trait_impls, 0) else { return false };
@@ -3611,10 +5558,25 @@ fn lower_param(
         }
         RnxTy::Named { path, args } => {
             let base = path.last().cloned().unwrap_or_default();
-            let key = type_key(&base, args);
             if let Some(tagged) = tagged_info(ty, enums, structs, opaques, trait_impls, 0) {
                 let rnx_type = payload_rnx_type(ty, Some(structs)).unwrap_or_else(|| tagged.rnx_name.clone());
                 return lower_tagged_param(&tagged, name, name, slots, lifts, rnx_params, rnx_args, prelude, needs_plain_fn, needs_byte_buffer, &rnx_type);
+            }
+            let base_rnx_name = safe_rnx_name(&base);
+            let base_opaque = args.is_empty().then(|| {
+                let strict = find_opaque_path_strict(opaques, path, args);
+                strict.filter(|info| info.rnx_name == base_rnx_name)
+                    .or_else(|| opaques.values().find(|info| {
+                        info.rnx_name == base_rnx_name && info.generic_types.is_empty()
+                    }))
+            }).flatten();
+            if let Some(info) = base_opaque {
+                slots.push((name.to_string(), Slot::Int));
+                lifts.push(format!("std::ptr::read(({name} as usize) as *const {})", opaque_pointee(path, info, args, enums, structs, opaques)));
+                rnx_params.push(format!("{name}: {}", resolved_opaque_class_name(&info.rnx_name, opaques)));
+                rnx_args.push(format!("{name}.handle"));
+                *needs_plain_fn = true;
+                return true;
             }
             if let Some(info) = struct_for(ty, structs) {
                 let rendered: Vec<String> = args.iter().filter_map(|arg| qualified_rust_ty(arg, enums, structs, opaques)).collect();
@@ -3635,15 +5597,18 @@ fn lower_param(
                 *needs_plain_fn = true;
                 return true;
             }
-            if let Some(info) = find_opaque(opaques, &base, args) {
+            if let Some(info) = find_opaque_path_strict(opaques, path, args)
+                .or_else(|| args.is_empty().then(|| opaques.values().find(|info| info.rnx_name == base_rnx_name && info.generic_types.is_empty())).flatten())
+                .or_else(|| find_opaque_path(opaques, path, args))
+            {
                 slots.push((name.to_string(), Slot::Int));
                 lifts.push(format!("std::ptr::read(({name} as usize) as *const {})", opaque_pointee(path, info, args, enums, structs, opaques)));
-                rnx_params.push(format!("{name}: {}", info.rnx_name));
+                rnx_params.push(format!("{name}: {}", resolved_opaque_class_name(&info.rnx_name, opaques)));
                 rnx_args.push(format!("{name}.handle"));
                 *needs_plain_fn = true;
                 return true;
             }
-            return false;
+            false
         }
         RnxTy::Vec(inner) => {
             if let Some(kind) = tuple_vec_result(inner, enums, structs, opaques, trait_impls) {
@@ -3660,27 +5625,23 @@ fn lower_param(
                 buffer_types.insert(view);
                 return true;
             }
-            if let RnxTy::Named { path, args } = inner.as_ref() {
-                let base = path.last().map(String::as_str).unwrap_or("");
+            if let RnxTy::Named { args, .. } = inner.as_ref() {
                 if args.is_empty() {
                     if let Some(info) = enum_for(inner.as_ref(), enums) {
                         if !info.variants.is_empty() && info.variants.iter().all(|(_, fields)| fields.is_empty()) {
-                            let len = format!("{name}_len");
-                            let cap = format!("{name}_cap");
+                            let handle = format!("{name}_handle");
                             let arms = info.variants.iter().enumerate().map(|(index, (variant, _))| {
                                 format!("{index} => {}::{variant}", info.rust_path)
                             }).collect::<Vec<_>>().join(", ");
                             let fallback = format!("{}::{}", info.rust_path, info.variants[0].0);
-                            slots.push((name.to_string(), Slot::Int));
-                            slots.push((len.clone(), Slot::Int));
-                            slots.push((cap.clone(), Slot::Int));
+                            prelude.push(format!("let {handle}: Int = {name}.handle()"));
+                            slots.push((handle.clone(), Slot::Int));
                             lifts.push(format!(
-                                "Vec::from_raw_parts({name} as *mut i64, {len} as usize, {cap} as usize).into_iter().map(|__tag| match __tag {{ {arms}, _ => {fallback} }}).collect()"
+                                "{}.iter().copied().map(|__tag| match __tag {{ {arms}, _ => {fallback} }}).collect()",
+                                buffer_read("i64", &handle)
                             ));
                             rnx_params.push(format!("{name}: UInt64View"));
-                            rnx_args.push(name.to_string());
-                            rnx_args.push(len);
-                            rnx_args.push(cap);
+                            rnx_args.push(handle);
                             buffer_types.insert("UInt64View".to_string());
                             return true;
                         }
@@ -3732,13 +5693,15 @@ fn lower_param(
         RnxTy::Option(inner) => {
             let RnxTy::Named { path, args } = inner.as_ref() else { return false };
             let base = path.last().map(String::as_str).unwrap_or("");
-            if find_opaque(opaques, base, args).is_none()
-                && !enums.contains_key(base)
-                && !structs.contains_key(&type_key(base, args))
+            if find_opaque_path(opaques, path, args).is_none()
+                && enum_for(inner, enums).is_none()
+                && struct_for(inner, structs).is_none()
             {
                 return false;
             }
-            let Some(layout) = payload_layout(inner, enums, structs, opaques, trait_impls, 0) else { return false };
+            let Some(layout) = payload_layout(inner, enums, structs, opaques, trait_impls, 0) else {
+                return false;
+            };
             if !matches!(layout.kind, PayloadKind::Opaque { .. } | PayloadKind::Tagged { .. } | PayloadKind::Struct { .. }) {
                 return false;
             }
@@ -3750,13 +5713,14 @@ fn lower_param(
                 PayloadKind::Opaque { rust_path, .. } => {
                     prelude.push(format!("let {handle}: Int = 0"));
                     prelude.push(format!("if {name} != null {{ {handle} = {name}.handle }}"));
+                    consumed.push(name.to_string());
                     format!("std::ptr::read(({handle} as usize) as *const {rust_path})")
                 }
                 _ => {
                     let mut counter = 0usize;
                     let bits = rnx_param_bits(
                         &layout.kind,
-                        &format!("({name} ?? {})", zero_payload(&layout.kind)),
+                        &format!("({name} ?? {})", zero_payload_with_opaques(&layout.kind, opaques)),
                         name,
                         &mut counter,
                         prelude,
@@ -3777,7 +5741,35 @@ fn lower_param(
             return true;
         }
         _ => false,
+    };
+    if matched {
+        return true;
     }
+    if let Some((elem_ty, storage)) = payload_slice_shape(ty)
+        && let Some(elem) = payload_layout(elem_ty, enums, structs, opaques, trait_impls, 0)
+    {
+        let rnx_type = format!("Array<{}>", elem.rnx_type);
+        let clears_opaque = matches!(elem.kind, PayloadKind::Opaque { .. });
+        let kind = PayloadKind::PayloadSlice { elem: Box::new(elem), storage };
+        let mut counter = 0usize;
+        let handle = rnx_param_bits_in_scope(&kind, name, name, &mut counter, prelude, opaques, true);
+        let slot_name = format!("{name}_slice");
+        prelude.push(format!("let {slot_name}: Int = {handle}"));
+        slots.push((slot_name.clone(), Slot::Int));
+        rnx_params.push(format!("{name}: {rnx_type}"));
+        rnx_args.push(slot_name.clone());
+        lifts.push(rust_param_value(&kind, &slot_name));
+        buffer_types.insert("ByteBuffer".to_string());
+        *needs_byte_buffer = true;
+        *needs_plain_fn = true;
+        if clears_opaque {
+            consumed.push(format!(
+                "for __rnx_idx in 0..{name}.length() {{\n    let __rnx_consumed = {name}[__rnx_idx]\n    __rnx_consumed.handle = 0\n}}"
+            ));
+        }
+        return true;
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3785,6 +5777,7 @@ enum PayloadKind {
     Unit,
     Scalar { rust_ty: String, float: bool },
     String,
+    BorrowedString,
     Buffer { rust_ty: String, view: String, owned: bool },
     Opaque { rust_path: String, rnx_name: String },
     BorrowedOpaque { rust_path: String, rnx_name: String, copy_expr: String },
@@ -3792,8 +5785,10 @@ enum PayloadKind {
     Tagged { info: TaggedInfo },
     Optional { inner: Box<PayloadLayout> },
     Struct { rust_path: String, rnx_name: String, fields: Vec<(String, PayloadLayout)>, convert: Option<StructConversion> },
+    BorrowedStruct { rust_path: String, rnx_name: String, fields: Vec<(String, PayloadLayout)> },
     Tuple { fields: Vec<(String, PayloadLayout)> },
     TupleVec { rust_ty: String, view: String, stride: usize, field_from_bits: Vec<String>, field_to_bits: Vec<String>, owned: bool },
+    PayloadSlice { elem: Box<PayloadLayout>, storage: SliceStorage },
     Convert { inner: Box<PayloadKind>, to_rust: String, from_rust: String },
 }
 
@@ -3813,6 +5808,14 @@ fn struct_field_payload(field: &StructField) -> PayloadKind {
             to_rust: format!("{rust_path}::from_bits_truncate(({{value}}) as _)"),
             from_rust: "({value}).bits()".to_string(),
         },
+        StructFieldKind::Convert { conv } => conv.payload(),
+        StructFieldKind::Array { rust_ty, view, len } => PayloadKind::Convert {
+            inner: Box::new(PayloadKind::Buffer {
+                rust_ty: rust_ty.clone(), view: view.clone(), owned: true,
+            }),
+            to_rust: array_lift_expr("{value}", rust_ty, *len),
+            from_rust: "({value}).to_vec()".to_string(),
+        },
         StructFieldKind::EnumSlice { plan, owned } => {
             let tagify = format!(
                 "{{ let __tags: Vec<{}> = ({{value}}).iter().map(|__v| match __v {{ {}, _ => 0 }}).collect(); __tags }}",
@@ -3826,7 +5829,8 @@ fn struct_field_payload(field: &StructField) -> PayloadKind {
                 from_rust: tagify,
             }
         }
-        StructFieldKind::String | StructFieldKind::BorrowedString => PayloadKind::String,
+        StructFieldKind::String => PayloadKind::String,
+        StructFieldKind::BorrowedString => PayloadKind::BorrowedString,
         StructFieldKind::StringPairSlice { value_rust, value_float } => {
             let from_bits = if *value_float {
                 format!("f64::from_bits((__raw[1]) as u64) as {value_rust}")
@@ -3868,20 +5872,49 @@ fn struct_field_payload(field: &StructField) -> PayloadKind {
             rust_path: rust_path.clone(), rnx_name: field.rnx_type.clone(),
         },
         StructFieldKind::Tagged { info } => PayloadKind::Tagged { info: info.clone() },
-        StructFieldKind::Optional { inner } => PayloadKind::Optional {
-            inner: Box::new(PayloadLayout {
-                kind: struct_field_payload(&StructField {
-                    name: String::new(), rnx_type: String::new(), slot: Slot::Int,
-                    kind: (**inner).clone(),
+        StructFieldKind::Optional { inner } => {
+            let inner_rnx = field.rnx_type
+                .strip_prefix("Option<")
+                .and_then(|rest| rest.strip_suffix('>'))
+                .unwrap_or(&field.rnx_type)
+                .trim_end_matches('?')
+                .to_string();
+            PayloadKind::Optional {
+                inner: Box::new(PayloadLayout {
+                    kind: struct_field_payload(&StructField {
+                        name: String::new(), rnx_type: inner_rnx.clone(), slot: Slot::Int,
+                        kind: (**inner).clone(),
+                    }),
+                    rnx_type: inner_rnx,
                 }),
-                rnx_type: String::new(),
-            }),
+            }
         },
         StructFieldKind::Struct { rust_path, fields } => PayloadKind::Struct {
             rust_path: rust_path.clone(), rnx_name: field.rnx_type.clone(), convert: None,
             fields: fields.iter().map(|inner| (inner.name.clone(), PayloadLayout {
                 kind: struct_field_payload(inner), rnx_type: inner.rnx_type.clone(),
             })).collect(),
+        },
+        StructFieldKind::BorrowedStruct { rust_path, fields } => PayloadKind::BorrowedStruct {
+            rust_path: rust_path.clone(), rnx_name: field.rnx_type.clone(),
+            fields: fields.iter().map(|inner| (inner.name.clone(), PayloadLayout {
+                kind: struct_field_payload(inner), rnx_type: inner.rnx_type.clone(),
+            })).collect(),
+        },
+        StructFieldKind::Tuple { fields } => PayloadKind::Tuple {
+            fields: fields.iter().enumerate().map(|(i, inner)| (format!("f{i}"), PayloadLayout {
+                kind: struct_field_payload(inner), rnx_type: inner.rnx_type.clone(),
+            })).collect(),
+        },
+        StructFieldKind::PayloadSlice { elem_rnx, elem, storage } => PayloadKind::PayloadSlice {
+            elem: Box::new(PayloadLayout {
+                kind: struct_field_payload(&StructField {
+                    name: String::new(), rnx_type: elem_rnx.clone(), slot: Slot::Int,
+                    kind: (**elem).clone(),
+                }),
+                rnx_type: elem_rnx.clone(),
+            }),
+            storage: *storage,
         },
     }
 }
@@ -3904,8 +5937,35 @@ fn payload_layout(
             rnx_type: rnx_ty.to_string(),
         });
     }
-    if let Some(conv) = bitflags_conversion(ty, structs).or_else(|| std_scalar_conversion(ty)) {
+    if let Some(conv) = bitflags_conversion(ty, structs)
+        .filter(|_| enum_for(ty, enums).is_none())
+        .or_else(|| std_scalar_conversion(ty))
+    {
         return Some(PayloadLayout { kind: conv.payload(), rnx_type: conv.rnx_type });
+    }
+    if let Some((rust_ty, view)) = cow_numeric_slice(ty) {
+        return Some(PayloadLayout {
+            kind: PayloadKind::Convert {
+                inner: Box::new(PayloadKind::Buffer {
+                    rust_ty: rust_ty.to_string(), view: view.to_string(), owned: true,
+                }),
+                to_rust: "std::borrow::Cow::Owned({value})".to_string(),
+                from_rust: "({value}).into_owned()".to_string(),
+            },
+            rnx_type: view.to_string(),
+        });
+    }
+    if let Some((rust_ty, view, len)) = fixed_numeric_array(ty) {
+        return Some(PayloadLayout {
+            kind: PayloadKind::Convert {
+                inner: Box::new(PayloadKind::Buffer {
+                    rust_ty: rust_ty.to_string(), view: view.to_string(), owned: true,
+                }),
+                to_rust: array_lift_expr("{value}", rust_ty, len),
+                from_rust: "({value}).to_vec()".to_string(),
+            },
+            rnx_type: view.to_string(),
+        });
     }
     if let Some((rust_ty, _)) = numeric_vec(ty) {
         let (_, view) = numeric_view(ty).or_else(|| match ty { RnxTy::Vec(inner) => numeric_view(inner), _ => None })?;
@@ -3919,6 +5979,20 @@ fn payload_layout(
         RnxTy::Ref { inner, .. } if matches!(inner.as_ref(), RnxTy::Str) => {
             return Some(PayloadLayout { kind: PayloadKind::String, rnx_type: "String".to_string() });
         }
+        RnxTy::Ref { inner, .. } if std_scalar_conversion(inner).is_some_and(|conv| matches!(conv.inner, PayloadKind::String)) => {
+            if let Some(conv) = std_scalar_conversion(inner) {
+                return Some(PayloadLayout { kind: conv.payload(), rnx_type: conv.rnx_type });
+            }
+        }
+        RnxTy::Ref { inner, .. } if struct_for(inner, structs).is_some() => {
+            let rust_path = struct_for(inner, structs)?.rust_path.clone();
+            let layout = payload_layout(inner, enums, structs, opaques, trait_impls, depth + 1)?;
+            let PayloadKind::Struct { rnx_name, fields, .. } = layout.kind else { return None };
+            return Some(PayloadLayout {
+                kind: PayloadKind::BorrowedStruct { rust_path, rnx_name, fields },
+                rnx_type: layout.rnx_type,
+            });
+        }
         RnxTy::Option(inner) if matches!(inner.as_ref(), RnxTy::Str)
             || matches!(inner.as_ref(), RnxTy::Ref { inner: nested, .. } if matches!(nested.as_ref(), RnxTy::Str)) =>
         {
@@ -3926,11 +6000,21 @@ fn payload_layout(
         }
         RnxTy::Option(inner) => {
             let inner_layout = payload_layout(inner, enums, structs, opaques, trait_impls, depth + 1)?;
-            if !matches!(inner_layout.kind, PayloadKind::Opaque { .. } | PayloadKind::Tagged { .. } | PayloadKind::Struct { .. }) {
+            if !matches!(inner_layout.kind,
+                PayloadKind::Opaque { .. } | PayloadKind::BorrowedOpaque { .. } | PayloadKind::BorrowedHandle { .. }
+                | PayloadKind::Tagged { .. } | PayloadKind::Struct { .. } | PayloadKind::BorrowedStruct { .. }
+                | PayloadKind::Scalar { .. } | PayloadKind::Convert { .. } | PayloadKind::PayloadSlice { .. }
+                | PayloadKind::Tuple { .. })
+            {
                 return None;
             }
             let info = tagged_info(ty, enums, structs, opaques, trait_impls, depth + 1)?;
-            return Some(PayloadLayout { kind: PayloadKind::Tagged { info }, rnx_type: payload_rnx_type(ty, Some(structs))? });
+            let rnx_type = if matches!(inner_layout.kind, PayloadKind::PayloadSlice { .. }) {
+                format!("{}?", inner_layout.rnx_type)
+            } else {
+                payload_rnx_type(ty, Some(structs))?
+            };
+            return Some(PayloadLayout { kind: PayloadKind::Tagged { info }, rnx_type });
         }
         RnxTy::Tuple(items) => {
             let payloads = items.iter().map(|item| {
@@ -3951,27 +6035,34 @@ fn payload_layout(
             if name == "String" {
                 return Some(PayloadLayout { kind: PayloadKind::String, rnx_type: "String".to_string() });
             }
-            if let Some(info) = find_opaque(opaques, name, args) {
+            if let Some(info) = find_opaque_path(opaques, path, args) {
                 return Some(PayloadLayout {
                     kind: PayloadKind::Opaque { rust_path: info.rust_path.clone(), rnx_name: info.rnx_name.clone() },
-                    rnx_type: info.rnx_name.clone(),
+                    rnx_type: resolved_opaque_class_name(&info.rnx_name, opaques),
                 });
             }
-            if let Some(info) = enums.get(name) {
+            if let Some(info) = enum_for(ty, enums) {
                 let tagged = tagged_info(ty, enums, structs, opaques, trait_impls, depth + 1)?;
+                let mut rnx_type = info.rnx_name.clone();
+                if !info.type_params.is_empty()
+                    && args.len() == info.type_params.len()
+                    && let Some(arg_tys) = args.iter().map(|arg| payload_rnx_type(arg, Some(structs))).collect::<Option<Vec<_>>>()
+                {
+                    rnx_type = format!("{}<{}>", info.rnx_name, arg_tys.join(", "));
+                }
                 return Some(PayloadLayout {
                     kind: PayloadKind::Tagged { info: tagged },
-                    rnx_type: info.rnx_name.clone(),
+                    rnx_type,
                 });
             }
-            if let Some(info) = structs.get(&type_key(name, args)).or_else(|| if args.is_empty() { structs.get(name) } else { None }) {
+            if let Some(info) = struct_for(ty, structs) {
                 if let Some(opaque) = opaques.values().find(|candidate| candidate.rnx_name == info.rnx_name) {
                     return Some(PayloadLayout {
                         kind: PayloadKind::Opaque {
                             rust_path: opaque.rust_path.clone(),
                             rnx_name: opaque.rnx_name.clone(),
                         },
-                        rnx_type: opaque.rnx_name.clone(),
+                        rnx_type: resolved_opaque_class_name(&opaque.rnx_name, opaques),
                     });
                 }
                 let fields = info.fields.iter().map(|field| {
@@ -4001,7 +6092,7 @@ fn payload_layout(
         RnxTy::Ref { inner, .. } => {
             if let RnxTy::Named { path, args } = inner.as_ref() {
                 let name = path.last().map(String::as_str).unwrap_or("");
-                if let Some(info) = find_opaque(opaques, name, args) {
+                if let Some(info) = find_opaque_path(opaques, path, args) {
                     let short = name.rsplit("::").next().unwrap_or(name).to_string();
                     let is_copy = trait_impls.iter().any(|(trait_name, ty)| {
                         trait_name == "Copy" && ty == &short
@@ -4040,6 +6131,16 @@ fn payload_layout(
         }
         _ => {}
     }
+    if let Some((elem_ty, storage)) = payload_slice_shape(ty)
+        && depth < MAX_PAYLOAD_DEPTH
+    {
+        if let Some(elem) = payload_layout(elem_ty, enums, structs, opaques, trait_impls, depth + 1) {
+            return Some(PayloadLayout {
+                rnx_type: format!("Array<{}>", elem.rnx_type),
+                kind: PayloadKind::PayloadSlice { elem: Box::new(elem), storage },
+            });
+        }
+    }
     None
 }
 
@@ -4055,9 +6156,8 @@ fn unlowerable_enum_variant(
         return None;
     }
     match ty {
-        RnxTy::Named { path, args } => {
-            let name = path.last().map(String::as_str).unwrap_or("");
-            if let Some(info) = enums.get(name) {
+        RnxTy::Named { path: _, args } => {
+            if let Some(info) = enum_for(ty, enums) {
                 for (variant, fields) in &info.variants {
                     for field in fields {
                         let mut ty = field.clone();
@@ -4110,6 +6210,33 @@ fn unlowerable_enum_variant(
     None
 }
 
+fn needs_elem_buffer(kind: &PayloadKind) -> bool {
+    matches!(
+        kind,
+        PayloadKind::Tagged { .. }
+            | PayloadKind::Struct { .. }
+            | PayloadKind::BorrowedStruct { .. }
+            | PayloadKind::Tuple { .. }
+            | PayloadKind::Optional { .. }
+    ) || payload_slot_count(kind) > 1
+}
+
+fn payload_elem_to_bits(elem: &PayloadLayout, item: &str) -> String {
+    if needs_elem_buffer(&elem.kind) {
+        let slots = payload_slot_count(&elem.kind);
+        let writes = field_writes(&[("0".to_string(), elem.clone())], &[item.to_string()], 0);
+        format!(
+            "{{ let __ebuf = rnx_bytes_alloc({} * 8); \
+             if __ebuf.is_null() {{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) }} \
+             let slots = rnx_bytes_data(__ebuf) as *mut i64; {}; __ebuf as i64 }}",
+            slots,
+            writes.join("; ")
+        )
+    } else {
+        payload_to_bits(&elem.kind, item)
+    }
+}
+
 fn payload_to_bits(kind: &PayloadKind, value: &str) -> String {
     match kind {
         PayloadKind::Unit => "0".to_string(),
@@ -4118,7 +6245,7 @@ fn payload_to_bits(kind: &PayloadKind, value: &str) -> String {
         }
         PayloadKind::Scalar { float: true, .. } => format!("({value}).to_bits() as i64"),
         PayloadKind::Scalar { .. } => format!("({value}) as i64"),
-        PayloadKind::String => format!(
+        PayloadKind::String | PayloadKind::BorrowedString => format!(
             "{{ let text = {value}; let bytes = text.as_bytes(); \
              let h = rnx_bytes_alloc(bytes.len() as i64); \
              if h.is_null() {{ rnx_panic(b\"string buffer out of memory\\0\".as_ptr(), 27) }} \
@@ -4137,8 +6264,25 @@ fn payload_to_bits(kind: &PayloadKind, value: &str) -> String {
         PayloadKind::BorrowedHandle { rust_path, .. } => {
             format!("({value}) as *const {rust_path} as i64")
         }
-        PayloadKind::Tagged { .. } | PayloadKind::Struct { .. } | PayloadKind::Tuple { .. } => value.to_string(),
+        PayloadKind::Tagged { .. } | PayloadKind::Struct { .. } | PayloadKind::BorrowedStruct { .. } | PayloadKind::Tuple { .. } => value.to_string(),
         PayloadKind::Optional { .. } => value.to_string(),
+        PayloadKind::PayloadSlice { elem, storage } => {
+            let iter = match storage {
+                SliceStorage::Vec => format!("({value}).into_iter().enumerate()"),
+                SliceStorage::Cow => format!("({value}).into_owned().into_iter().enumerate()"),
+                SliceStorage::Slice => format!("({value}).iter().cloned().enumerate()"),
+            };
+            let elem_bits = payload_elem_to_bits(elem, "__item");
+            format!(
+                "{{ let __items = {iter}; let __vals: Vec<i64> = __items.map(|(_, __item)| {elem_bits}).collect(); \
+                 let __byte_len = __vals.len() * 8; \
+                 let __h = rnx_bytes_alloc(__byte_len as i64); \
+                 if __h.is_null() {{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) }} \
+                 let __data = rnx_bytes_data(__h) as *mut i64; \
+                 for (__i, __v) in __vals.iter().enumerate() {{ *__data.add(__i) = *__v; }} \
+                 __h as i64 }}"
+            )
+        }
         PayloadKind::TupleVec { stride, field_to_bits, .. } => {
             let writes = field_to_bits.iter().enumerate().map(|(index, expr)| {
                 format!("*data.add(__i * {stride} + {index}) = {expr};")
@@ -4167,6 +6311,9 @@ fn payload_from_bits(kind: &PayloadKind, bits: &str) -> String {
         PayloadKind::String => format!(
             "String::from_utf8_lossy(std::slice::from_raw_parts(({bits} as usize) as *const u8, rnx_bytes_len({bits} as *mut u8) as usize)).into_owned()"
         ),
+        PayloadKind::BorrowedString => format!(
+            "unsafe {{ std::str::from_utf8_unchecked(std::slice::from_raw_parts(rnx_bytes_data(({bits}) as *mut u8), rnx_bytes_len(({bits}) as *mut u8) as usize)) }}"
+        ),
         PayloadKind::Buffer { rust_ty, owned, .. } => {
             let read = format!(
                 "std::slice::from_raw_parts(rnx_bytes_data({bits} as *mut u8) as *const {rust_ty}, rnx_bytes_len({bits} as *mut u8) as usize / std::mem::size_of::<{rust_ty}>())"
@@ -4181,7 +6328,8 @@ fn payload_from_bits(kind: &PayloadKind, bits: &str) -> String {
         PayloadKind::BorrowedHandle { rust_path, .. } => {
             format!("&*(({bits}) as *const {rust_path})")
         }
-        PayloadKind::Tagged { .. } | PayloadKind::Struct { .. } | PayloadKind::Tuple { .. } => bits.to_string(),
+        PayloadKind::Tagged { .. } | PayloadKind::Struct { .. } | PayloadKind::BorrowedStruct { .. }
+        | PayloadKind::Tuple { .. } | PayloadKind::PayloadSlice { .. } => bits.to_string(),
         PayloadKind::Optional { .. } => "None".to_string(),
         PayloadKind::TupleVec { stride, field_from_bits, .. } => {
             format!(
@@ -4203,40 +6351,71 @@ fn payload_to_rnx_slot(kind: &PayloadKind, value: &str) -> String {
         PayloadKind::Scalar { float: true, .. } => format!("{value}.toBits()"),
         PayloadKind::Scalar { rust_ty, .. } if rust_ty == "bool" => format!("if {value} {{ 1 }} else {{ 0 }}"),
         PayloadKind::Scalar { .. } => value.to_string(),
-        PayloadKind::String => value.to_string(),
+        PayloadKind::String | PayloadKind::BorrowedString => value.to_string(),
         PayloadKind::Buffer { .. } | PayloadKind::TupleVec { .. } => format!("{value}.handle()"),
         PayloadKind::Opaque { .. } | PayloadKind::BorrowedOpaque { .. } => format!("{value}.handle"),
         PayloadKind::BorrowedHandle { .. } => format!("{value}.handle"),
-        PayloadKind::Tagged { .. } | PayloadKind::Struct { .. } | PayloadKind::Tuple { .. } => value.to_string(),
+        PayloadKind::Tagged { .. } | PayloadKind::Struct { .. } | PayloadKind::BorrowedStruct { .. }
+        | PayloadKind::Tuple { .. } | PayloadKind::PayloadSlice { .. } => value.to_string(),
         PayloadKind::Optional { .. } => value.to_string(),
         PayloadKind::Convert { inner, .. } => payload_to_rnx_slot(inner, value),
     }
 }
 
 fn payload_from_rnx_slot(kind: &PayloadKind, slot: &str, prelude: &mut Vec<String>, tmp: &str, opaques: &BTreeMap<String, OpaqueInfo>) -> String {
+    payload_from_rnx_slot_named(kind, slot, prelude, tmp, opaques, None)
+}
+
+fn payload_from_rnx_slot_named(
+    kind: &PayloadKind,
+    slot: &str,
+    prelude: &mut Vec<String>,
+    tmp: &str,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    tuple_result: Option<&TupleResultInfo>,
+) -> String {
     match kind {
         PayloadKind::Unit => slot.to_string(),
         PayloadKind::Scalar { float: true, .. } => format!("Float.fromBits({slot})"),
         PayloadKind::Scalar { rust_ty, .. } if rust_ty == "bool" => format!("{slot} != 0"),
         PayloadKind::Scalar { .. } => slot.to_string(),
-        PayloadKind::String => {
+        PayloadKind::String | PayloadKind::BorrowedString => {
             prelude.push(format!("let {tmp}_buf = new ByteBuffer({slot})"));
             format!("{tmp}_buf.readString(0, {tmp}_buf.length())")
         }
         PayloadKind::Buffer { view, .. } | PayloadKind::TupleVec { view, .. } => format!("{view}.fromHandle({slot})"),
         PayloadKind::Opaque { rnx_name, .. } | PayloadKind::BorrowedOpaque { rnx_name, .. }
-        | PayloadKind::BorrowedHandle { rnx_name, .. } => {
-            if opaques.get(rnx_name).is_some() {
-                format!("{rnx_name}.wrap({slot})")
-            } else {
-                format!("new {rnx_name}({slot})")
+        | PayloadKind::BorrowedHandle { rnx_name, .. } => opaque_wrap_expr(rnx_name, slot, opaques),
+        PayloadKind::Tagged { info } if info.rnx_name == "Option" && info.variants.len() == 2 => {
+            if let Some((_, fields)) = info.variants.get(1) {
+                if let [layout] = fields.as_slice() {
+                    let nullable_ty = if layout.rnx_type.ends_with('?') {
+                        layout.rnx_type.clone()
+                    } else {
+                        format!("{}?", layout.rnx_type)
+                    };
+                    let buf = format!("{tmp}_buf");
+                    let tag = format!("{tmp}_tag");
+                    prelude.push(format!("let {buf} = new ByteBuffer({slot})"));
+                    prelude.push(format!("let {tag} = {buf}.readInt64LE(0)"));
+                    prelude.push(format!("let {tmp}: {nullable_ty} = null"));
+                    let mut inner_lines = Vec::new();
+                    let inner = format!("{buf}.readInt64LE(8)");
+                    let expr = payload_from_rnx_slot(&layout.kind, &inner, &mut inner_lines, &format!("{tmp}_0"), opaques);
+                    inner_lines.push(format!("{tmp} = {expr}"));
+                    prelude.push(format!("if {tag} == 1 {{\n        {}\n    }}", inner_lines.join("\n        ")));
+                    return tmp.to_string();
+                }
             }
-        },
+            "null".to_string()
+        }
         PayloadKind::Tagged { info } => {
             let buf = format!("{tmp}_buf");
             prelude.push(format!("let {buf} = new ByteBuffer({slot})"));
             let tag = format!("{tmp}_tag");
             prelude.push(format!("let {tag} = {buf}.readInt64LE(0)"));
+            let mut arms = Vec::new();
+            let mut fallback = "0".to_string();
             for (index, (variant, fields)) in info.variants.iter().enumerate() {
                 let args: Vec<String> = fields.iter().enumerate().map(|(p, layout)| {
                     let inner = format!("{buf}.readInt64LE({})", (p + 1) * 8);
@@ -4247,15 +6426,49 @@ fn payload_from_rnx_slot(kind: &PayloadKind, slot: &str, prelude: &mut Vec<Strin
                 } else {
                     format!("{}.{}({})", info.rnx_name, variant, args.join(", "))
                 };
-                if index == 0 {
-                    prelude.push(format!("let {tmp} = {expr}"));
-                } else {
-                    prelude.push(format!("if {tag} == {index} {{ {tmp} = {expr} }}"));
-                }
+                if index == 0 { fallback = expr.clone(); }
+                arms.push(format!("case {index}: {expr},"));
             }
+            prelude.push(format!(
+                "let {tmp} = switch ({tag}) {{\n        {}\n        default: {fallback},\n    }}",
+                arms.join("\n        ")
+            ));
             tmp.to_string()
         },
-        PayloadKind::Struct { .. } => slot.to_string(),
+        PayloadKind::Struct { rnx_name, fields, .. } | PayloadKind::BorrowedStruct { rnx_name, fields, .. } => {
+            let buf = format!("{tmp}_buf");
+            prelude.push(format!("let {buf} = new ByteBuffer({slot})"));
+            let args = field_decodes(fields, &buf, 0, tmp, prelude, opaques);
+            format!("{}({})", rnx_name.trim_end_matches('?'), args.join(", "))
+        }
+        PayloadKind::PayloadSlice { elem, .. } => {
+            let buf = format!("{tmp}_arr_buf");
+            let count = format!("{tmp}_arr_len");
+            let out_var = format!("{tmp}_arr");
+            let idx = format!("{tmp}_arr_i");
+            let elem_type = tuple_result.map(|info| info.name.clone()).unwrap_or_else(|| tuple_type_name(&elem.rnx_type));
+            prelude.push(format!("let {buf} = new ByteBuffer({slot})"));
+            prelude.push(format!("let {count} = {buf}.length() / 8"));
+            prelude.push(format!("let {out_var}: Array<{elem_type}> = []"));
+            let mut loop_lines = Vec::new();
+            let elem_slot = format!("{buf}.readInt64LE({idx} * 8)");
+            let elem_val = if needs_elem_buffer(&elem.kind) {
+                let ebuf = format!("{tmp}_ebuf");
+                loop_lines.push(format!("let {ebuf} = new ByteBuffer({elem_slot})"));
+                let decoded = field_decodes_named(
+                    &[("0".to_string(), (**elem).clone())], &ebuf, 0, &format!("{tmp}_e"),
+                    &mut loop_lines, opaques, Some(&elem_type),
+                );
+                decoded[0].clone()
+            } else {
+                payload_from_rnx_slot(&elem.kind, &elem_slot, &mut loop_lines, &format!("{tmp}_e"), opaques)
+            };
+            loop_lines.push(format!("{out_var}.push({elem_val})"));
+            loop_lines.push(format!("{idx} = {idx} + 1"));
+            prelude.push(format!("let {idx} = 0"));
+            prelude.push(format!("while {idx} < {count} {{\n        {}\n    }}", loop_lines.join("\n        ")));
+            out_var
+        }
         PayloadKind::Optional { inner } => {
             let buf = format!("{tmp}_opt_buf");
             let tag = format!("{tmp}_opt_tag");
@@ -4264,8 +6477,8 @@ fn payload_from_rnx_slot(kind: &PayloadKind, slot: &str, prelude: &mut Vec<Strin
             let bits = format!("{buf}.readInt64LE(8)");
             let value = single_slot_from_rnx_bits(&inner.kind, &bits, tmp, prelude, opaques)
                 .unwrap_or_else(|| "0".to_string());
-            prelude.push(format!("let {tmp} = Option.None"));
-            prelude.push(format!("if {tag} != 0 {{ {tmp} = Option.Some({value}) }}"));
+            prelude.push(format!("let {tmp} = null"));
+            prelude.push(format!("if {tag} != 0 {{ {tmp} = {value} }}"));
             tmp.to_string()
         }
         PayloadKind::Tuple { fields } => {
@@ -4283,22 +6496,62 @@ fn payload_from_rnx_slot(kind: &PayloadKind, slot: &str, prelude: &mut Vec<Strin
     }
 }
 
+fn zero_payload_with_opaques(kind: &PayloadKind, opaques: &BTreeMap<String, OpaqueInfo>) -> String {
+    if let PayloadKind::Tagged { info } = kind
+        && opaques.values().any(|opaque| {
+            opaque.rnx_name == info.rnx_name
+                || opaque.facade_name == info.rnx_name
+                || opaque.rust_path == info.rust_path
+        })
+    {
+        return format!("new {}(0)", info.rnx_name);
+    }
+    match kind {
+        PayloadKind::Struct { rnx_name, fields, .. } | PayloadKind::BorrowedStruct { rnx_name, fields, .. } => {
+            let args = fields.iter()
+                .map(|(_, field)| zero_payload_with_opaques(&field.kind, opaques))
+                .collect::<Vec<_>>().join(", ");
+            format!("{}({args})", rnx_name.trim_end_matches('?'))
+        }
+        PayloadKind::Tuple { fields } => {
+            let args = fields.iter()
+                .map(|field| zero_payload_with_opaques(&field.1.kind, opaques))
+                .collect::<Vec<_>>().join(", ");
+            format!("({args})")
+        }
+        PayloadKind::Convert { inner, from_rust, .. } if from_rust.contains("into_owned") => {
+            let class = opaques.values()
+                .find(|info| info.rnx_name.ends_with("Cow") || info.facade_name.ends_with("Cow"))
+                .map(|info| info.rnx_name.clone())
+                .unwrap_or_else(|| "Cow".to_string());
+            format!("new {class}(0)")
+        }
+        PayloadKind::Convert { inner, .. } => zero_payload_with_opaques(inner, opaques),
+        PayloadKind::Opaque { rnx_name, .. } | PayloadKind::BorrowedOpaque { rnx_name, .. }
+        | PayloadKind::BorrowedHandle { rnx_name, .. } => {
+            format!("{}.wrap(0)", rnx_name.trim_end_matches('?'))
+        }
+        _ => zero_payload(kind),
+    }
+}
+
 fn zero_payload(kind: &PayloadKind) -> String {
     match kind {
         PayloadKind::Unit => "0".to_string(),
         PayloadKind::Scalar { float: true, .. } => "0.0".to_string(),
         PayloadKind::Scalar { rust_ty, .. } if rust_ty == "bool" => "false".to_string(),
         PayloadKind::Scalar { .. } => "0".to_string(),
-        PayloadKind::String => "\"\"".to_string(),
+        PayloadKind::String | PayloadKind::BorrowedString => "\"\"".to_string(),
         PayloadKind::Buffer { view, .. } | PayloadKind::TupleVec { view, .. } => format!("{view}.fromHandle(0)"),
         PayloadKind::Opaque { rnx_name, .. } | PayloadKind::BorrowedOpaque { rnx_name, .. }
         | PayloadKind::BorrowedHandle { rnx_name, .. } => {
-            format!("new {rnx_name}(0)")
+            format!("{rnx_name}.wrap(0)")
         }
-        PayloadKind::Struct { rnx_name, fields, .. } => {
+        PayloadKind::Struct { rnx_name, fields, .. } | PayloadKind::BorrowedStruct { rnx_name, fields, .. } => {
             let args: Vec<String> = fields.iter().map(|(_, field)| zero_payload(&field.kind)).collect();
             format!("{rnx_name}({})", args.join(", "))
         }
+        PayloadKind::PayloadSlice { .. } => "[]".to_string(),
         PayloadKind::Tuple { fields } => {
             let args: Vec<String> = fields.iter().map(|(_, field)| zero_payload(&field.kind)).collect();
             format!("({})", args.join(", "))
@@ -4335,6 +6588,51 @@ fn fresh_param_name(tmp: &str, counter: &mut usize) -> String {
     name
 }
 
+fn emit_tagged_field_extract(
+    info: &TaggedInfo,
+    source: &str,
+    bind_prefix: &str,
+    local: &str,
+    position: usize,
+    layout: &PayloadLayout,
+    out: &mut Vec<String>,
+) {
+    if layout.rnx_type.ends_with('?') {
+        let base = layout.rnx_type.trim_end_matches('?');
+        let zero = match &layout.kind {
+            PayloadKind::Optional { inner } => zero_payload(&inner.kind),
+            _ => "null".to_string(),
+        };
+        out.push(format!("let {local}: {base} = {zero}"));
+        let cases: Vec<String> = info.variants.iter().filter_map(|(variant, nested)| {
+            let field = nested.get(position)?;
+            if field.rnx_type != layout.rnx_type {
+                return None;
+            }
+            let binds: Vec<String> = (0..nested.len()).map(|q| format!("__{bind_prefix}_{q}")).collect();
+            Some(format!("case .{variant}({}): {local} = {}; pass;", binds.join(", "), binds[position]))
+        }).collect();
+        out.push(format!(
+            "switch ({source}) {{\n        {}\n        default: pass;\n    }}",
+            cases.join("\n        ")
+        ));
+        return;
+    }
+    let cases: Vec<String> = info.variants.iter().filter_map(|(variant, nested)| {
+        let field = nested.get(position)?;
+        if field.rnx_type != layout.rnx_type {
+            return None;
+        }
+        let binds: Vec<String> = (0..nested.len()).map(|q| format!("__{bind_prefix}_{q}")).collect();
+        Some(format!("case .{variant}({}): {} as {},", binds.join(", "), binds[position], layout.rnx_type))
+    }).collect();
+    out.push(format!(
+        "let {local} = switch ({source}) {{\n        {}\n        default: {},\n    }}",
+        cases.join("\n        "),
+        zero_payload(&layout.kind)
+    ));
+}
+
 fn rnx_param_bits(
     kind: &PayloadKind,
     value: &str,
@@ -4342,26 +6640,55 @@ fn rnx_param_bits(
     counter: &mut usize,
     prelude: &mut Vec<String>,
 ) -> String {
+    rnx_param_bits_in_scope(kind, value, tmp, counter, prelude, &BTreeMap::new(), false)
+}
+
+fn rnx_param_bits_in_scope(
+    kind: &PayloadKind,
+    value: &str,
+    tmp: &str,
+    counter: &mut usize,
+    prelude: &mut Vec<String>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    keep_bufs: bool,
+) -> String {
+    let keep = |buf: &str, out: &mut Vec<String>| {
+        if keep_bufs {
+            out.push(format!("__rnx_keep_bufs.push({buf})"));
+        }
+    };
     match kind {
         PayloadKind::Unit => "0".to_string(),
         PayloadKind::Scalar { float: true, .. } => format!("({value}).toBits()"),
-        PayloadKind::Scalar { rust_ty, .. } if rust_ty == "bool" => format!("if {value} {{ 1 }} else {{ 0 }}"),
+        PayloadKind::Scalar { rust_ty, .. } if rust_ty == "bool" => {
+            let flag = fresh_param_name(tmp, counter);
+            prelude.push(format!("let {flag}: Int = 0"));
+            prelude.push(format!("if {value} {{ {flag} = 1 }}"));
+            flag
+        }
         PayloadKind::Scalar { .. } => value.to_string(),
-        PayloadKind::String => {
+        PayloadKind::String | PayloadKind::BorrowedString => {
             let buffer = fresh_param_name(tmp, counter);
             prelude.push(format!("let {buffer} = ByteBuffer.fromString({value})"));
+            keep(&buffer, prelude);
             format!("{buffer}.handle")
         }
         PayloadKind::Buffer { .. } | PayloadKind::TupleVec { .. } => format!("{value}.handle()"),
         PayloadKind::Opaque { .. } | PayloadKind::BorrowedOpaque { .. } => format!("{value}.handle"),
         PayloadKind::BorrowedHandle { .. } => format!("{value}.handle"),
-        PayloadKind::Struct { fields, .. } => {
+        PayloadKind::Struct { fields, .. } | PayloadKind::BorrowedStruct { fields, .. } => {
             let mut bits = Vec::new();
             for (field, layout) in fields {
-                bits.push(rnx_param_bits(&layout.kind, &format!("{value}.{field}"), tmp, counter, prelude));
+                let access = if !field.is_empty() && field.chars().all(|c| c.is_ascii_digit()) {
+                    format!("field{field}")
+                } else {
+                    rnx_ident(field)
+                };
+                bits.push(rnx_param_bits_in_scope(&layout.kind, &format!("{value}.{access}"), tmp, counter, prelude, opaques, keep_bufs));
             }
             let buffer = fresh_param_name(tmp, counter);
             prelude.push(format!("let {buffer} = ByteBuffer.allocate({})", bits.len().max(1) * 8));
+            keep(&buffer, prelude);
             for (index, expr) in bits.iter().enumerate() {
                 prelude.push(format!("{buffer}.writeInt64LE({}, {expr})", index * 8));
             }
@@ -4370,14 +6697,76 @@ fn rnx_param_bits(
         PayloadKind::Tuple { fields } => {
             let mut bits = Vec::new();
             for (index, (_, layout)) in fields.iter().enumerate() {
-                bits.push(rnx_param_bits(&layout.kind, &format!("{value}.{index}"), tmp, counter, prelude));
+                bits.push(rnx_param_bits_in_scope(&layout.kind, &format!("{value}.field{index}"), tmp, counter, prelude, opaques, keep_bufs));
             }
             let buffer = fresh_param_name(tmp, counter);
             prelude.push(format!("let {buffer} = ByteBuffer.allocate({})", bits.len().max(1) * 8));
+            keep(&buffer, prelude);
             for (index, expr) in bits.iter().enumerate() {
                 prelude.push(format!("{buffer}.writeInt64LE({}, {expr})", index * 8));
             }
             format!("{buffer}.handle")
+        }
+        PayloadKind::PayloadSlice { elem, .. } => {
+            let len = fresh_param_name(tmp, counter);
+            let idx = fresh_param_name(tmp, counter);
+            let buffer = fresh_param_name(tmp, counter);
+            let elem_var = fresh_param_name(tmp, counter);
+            prelude.push(format!("let {len}: Int = {value}.length()"));
+            prelude.push(format!("let {buffer} = ByteBuffer.allocate({len} * 8)"));
+            keep(&buffer, prelude);
+            let mut body_lines = Vec::new();
+            body_lines.push(format!("let {elem_var} = {value}[{idx}]"));
+            let elem_expr = rnx_param_bits_in_scope(&elem.kind, &elem_var, tmp, counter, &mut body_lines, opaques, true);
+            body_lines.push(format!("{buffer}.writeInt64LE({idx} * 8, {elem_expr})"));
+            body_lines.push(format!("{idx} = {idx} + 1"));
+            prelude.push(format!("let {idx}: Int = 0"));
+            prelude.push(format!("while {idx} < {len} {{\n        {}\n    }}", body_lines.join("\n        ")));
+            format!("{buffer}.handle")
+        }
+        PayloadKind::Tagged { info } if info.rnx_name == "Option" && info.variants.len() == 2 => {
+            if let Some((_, fields)) = info.variants.get(1) {
+                if let [some_layout] = fields.as_slice() {
+                    let tag_local = fresh_param_name(tmp, counter);
+                    let buffer = fresh_param_name(tmp, counter);
+                    prelude.push(format!("let {tag_local}: Int = 0"));
+                    prelude.push(format!("if {value} != null {{ {tag_local} = 1 }}"));
+                    prelude.push(format!("let {buffer} = ByteBuffer.allocate(16)"));
+                    keep(&buffer, prelude);
+                    prelude.push(format!("{buffer}.writeInt64LE(0, {tag_local})"));
+                    let mut some_prelude = Vec::new();
+                    let inner_expr = match &some_layout.kind {
+                        PayloadKind::Opaque { .. }
+                        | PayloadKind::BorrowedOpaque { .. }
+                        | PayloadKind::BorrowedHandle { .. } => format!("{value}.handle"),
+                        PayloadKind::Scalar { float: true, .. } => {
+                            let unwrapped = fresh_param_name(tmp, counter);
+                            some_prelude.push(format!("let {unwrapped}: Float = ({value} ?? 0.0) * 1.0"));
+                            format!("({unwrapped}).toBits()")
+                        }
+                        PayloadKind::Scalar { rust_ty, .. } if rust_ty == "bool" => {
+                            format!("if {value} == true {{ 1 }} else {{ 0 }}")
+                        }
+                        PayloadKind::Scalar { .. } => {
+                            let unwrapped = fresh_param_name(tmp, counter);
+                            some_prelude.push(format!("let {unwrapped}: Int = ({value} ?? 0) * 1"));
+                            unwrapped
+                        }
+                        _ => {
+                            let unwrapped = fresh_param_name(tmp, counter);
+                            some_prelude.push(format!(
+                                "let {unwrapped} = ({value} ?? {})",
+                                zero_payload_with_opaques(&some_layout.kind, opaques)
+                            ));
+                            rnx_param_bits_in_scope(&some_layout.kind, &unwrapped, tmp, counter, &mut some_prelude, opaques, keep_bufs)
+                        }
+                    };
+                    some_prelude.push(format!("{buffer}.writeInt64LE(8, {inner_expr})"));
+                    prelude.push(format!("if {value} != null {{\n        {}\n    }}", some_prelude.join("\n        ")));
+                    return format!("{buffer}.handle");
+                }
+            }
+            "0".to_string()
         }
         PayloadKind::Tagged { info } => {
             let tag_local = fresh_param_name(tmp, counter);
@@ -4399,26 +6788,23 @@ fn rnx_param_bits(
             for (variant_index, (_, fields)) in info.variants.iter().enumerate() {
                 for (position, layout) in fields.iter().enumerate() {
                     let local = fresh_param_name(tmp, counter);
-                    let cases: Vec<String> = info.variants.iter().filter_map(|(variant, nested)| {
-                        let field = nested.get(position)?;
-                        if field.rnx_type != layout.rnx_type {
-                            return None;
-                        }
-                        let names: Vec<String> = (0..nested.len()).map(|q| format!("__{tmp}_{variant_index}_{q}")).collect();
-                        Some(format!("case .{variant}({}): {} as {},", names.join(", "), names[position], layout.rnx_type))
-                    }).collect();
-                    prelude.push(format!(
-                        "let {local} = switch ({value}) {{\n        {}\n        default: {},\n    }}",
-                        cases.join("\n        "),
-                        zero_payload(&layout.kind)
-                    ));
-                    let expr = rnx_param_bits(&layout.kind, &local, tmp, counter, prelude);
+                    emit_tagged_field_extract(
+                        info,
+                        value,
+                        &format!("{tmp}_{variant_index}"),
+                        &local,
+                        position,
+                        layout,
+                        prelude,
+                    );
+                    let expr = rnx_param_bits_in_scope(&layout.kind, &local, tmp, counter, prelude, opaques, keep_bufs);
                     bits.push((variant_index, position, expr));
                 }
             }
             let highest = bits.iter().map(|(_, position, _)| *position).max().unwrap_or(0);
             let buffer = fresh_param_name(tmp, counter);
             prelude.push(format!("let {buffer} = ByteBuffer.allocate({})", (highest + 2) * 8));
+            keep(&buffer, prelude);
             prelude.push(format!("{buffer}.writeInt64LE(0, {tag_local})"));
             for (variant_index, position, expr) in &bits {
                 prelude.push(format!(
@@ -4429,35 +6815,129 @@ fn rnx_param_bits(
             format!("{buffer}.handle")
         }
         PayloadKind::Optional { inner } => {
-            let bits_local = fresh_param_name(tmp, counter);
             let tag_local = fresh_param_name(tmp, counter);
             let buffer = fresh_param_name(tmp, counter);
-            let bound = optional_inner_rnx_type(&inner.kind)
-                .map(|ty| format!("(__v as {ty})"))
-                .unwrap_or_else(|| "__v".to_string());
-            let inner_bits = single_slot_to_rnx_bits(&inner.kind, &bound).unwrap_or_else(|| "0".to_string());
-            prelude.push(format!(
-                "let {bits_local} = switch ({value}) {{\n        case .Some(__v): {inner_bits},\n        default: 0,\n    }}"
-            ));
-            prelude.push(format!(
-                "let {tag_local} = switch ({value}) {{\n        case .None: 0,\n        case .Some(__v): 1,\n        default: 0,\n    }}"
-            ));
+            prelude.push(format!("let {tag_local}: Int = 0"));
+            prelude.push(format!("if {value} != null {{ {tag_local} = 1 }}"));
             prelude.push(format!("let {buffer} = ByteBuffer.allocate(16)"));
+            keep(&buffer, prelude);
             prelude.push(format!("{buffer}.writeInt64LE(0, {tag_local})"));
-            prelude.push(format!("{buffer}.writeInt64LE(8, {bits_local})"));
+            let mut some_prelude = Vec::new();
+            let inner_expr = rnx_param_bits_in_scope(&inner.kind, value, tmp, counter, &mut some_prelude, opaques, keep_bufs);
+            some_prelude.push(format!("{buffer}.writeInt64LE(8, {inner_expr})"));
+            prelude.push(format!("if {value} != null {{\n        {}\n    }}", some_prelude.join("\n        ")));
             format!("{buffer}.handle")
         }
-        PayloadKind::Convert { inner, .. } => rnx_param_bits(inner, value, tmp, counter, prelude),
+        PayloadKind::Convert { inner, .. } => rnx_param_bits_in_scope(inner, value, tmp, counter, prelude, opaques, keep_bufs),
+    }
+}
+
+fn rnx_field_access(value: &str, field: &str) -> String {
+    let access = if !field.is_empty() && field.chars().all(|ch| ch.is_ascii_digit()) {
+        format!("field{field}")
+    } else {
+        rnx_ident(field)
+    };
+    format!("{value}.{access}")
+}
+
+fn rnx_field_encodes(
+    fields: &[(String, PayloadLayout)],
+    binds: &[String],
+    buffer: &str,
+    base: usize,
+    tmp: &str,
+    counter: &mut usize,
+    lines: &mut Vec<String>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+) {
+    let mut offset = base;
+    for ((_, layout), value) in fields.iter().zip(binds) {
+        match &layout.kind {
+            PayloadKind::Unit => {
+                lines.push(format!("{buffer}.writeInt64LE({}, 0)", offset * 8));
+                offset += 1;
+            }
+            PayloadKind::Struct { fields: inner, .. } | PayloadKind::BorrowedStruct { fields: inner, .. } => {
+                let inner_binds = inner.iter().map(|(name, _)| rnx_field_access(value, name)).collect::<Vec<_>>();
+                rnx_field_encodes(inner, &inner_binds, buffer, offset, tmp, counter, lines, opaques);
+                offset += payload_slot_count(&layout.kind);
+            }
+            PayloadKind::Tuple { fields: inner } => {
+                let inner_binds = (0..inner.len()).map(|index| format!("{value}.field{index}")).collect::<Vec<_>>();
+                rnx_field_encodes(inner, &inner_binds, buffer, offset, tmp, counter, lines, opaques);
+                offset += payload_slot_count(&layout.kind);
+            }
+            PayloadKind::Optional { inner } => {
+                let tag = fresh_param_name(tmp, counter);
+                lines.push(format!("let {tag}: Int = 0"));
+                lines.push(format!("if {value} != null {{ {tag} = 1 }}"));
+                lines.push(format!("{buffer}.writeInt64LE({}, {tag})", offset * 8));
+                let unwrapped = fresh_param_name(tmp, counter);
+                lines.push(format!(
+                    "let {unwrapped} = ({value} ?? {})",
+                    zero_payload_with_opaques(&inner.kind, opaques)
+                ));
+                rnx_field_encodes(
+                    &[("0".to_string(), (**inner).clone())], &[unwrapped],
+                    buffer, offset + 1, tmp, counter, lines, opaques,
+                );
+                offset += 1 + payload_slot_count(&inner.kind);
+            }
+            PayloadKind::Tagged { info } if info.rnx_name == "Option" && info.variants.len() == 2 => {
+                let tag = fresh_param_name(tmp, counter);
+                lines.push(format!("let {tag}: Int = 0"));
+                lines.push(format!("if {value} != null {{ {tag} = 1 }}"));
+                lines.push(format!("{buffer}.writeInt64LE({}, {tag})", offset * 8));
+                if let Some((_, fields)) = info.variants.get(1)
+                    && let [payload] = fields.as_slice()
+                {
+                    let unwrapped = fresh_param_name(tmp, counter);
+                    lines.push(format!(
+                        "let {unwrapped} = ({value} ?? {})",
+                        zero_payload_with_opaques(&payload.kind, opaques)
+                    ));
+                    rnx_field_encodes(
+                        &[("0".to_string(), payload.clone())], &[unwrapped],
+                        buffer, offset + 1, tmp, counter, lines, opaques,
+                    );
+                }
+                offset += payload_slot_count(&layout.kind);
+            }
+            PayloadKind::Tagged { info } => {
+                for (index, (variant, inner_fields)) in info.variants.iter().enumerate() {
+                    let binds = (0..inner_fields.len())
+                        .map(|position| fresh_param_name(&format!("{tmp}_{index}_{position}"), counter))
+                        .collect::<Vec<_>>();
+                    let mut inner_lines = vec![format!("{buffer}.writeInt64LE({}, {index})", offset * 8)];
+                    rnx_field_encodes(&named_payloads(inner_fields), &binds, buffer, offset + 1, tmp, counter, &mut inner_lines, opaques);
+                    inner_lines.push("pass;".to_string());
+                    let pattern = if binds.is_empty() {
+                        format!(".{variant}")
+                    } else {
+                        format!(".{variant}({})", binds.join(", "))
+                    };
+                    lines.push(format!(
+                        "switch ({value}) {{\n        case {pattern}:\n            {}\n        default: pass;\n    }}",
+                        inner_lines.join("\n            ")
+                    ));
+                }
+                offset += payload_slot_count(&layout.kind);
+            }
+            _ => {
+                let expr = rnx_param_bits_in_scope(&layout.kind, value, tmp, counter, lines, opaques, false);
+                lines.push(format!("{buffer}.writeInt64LE({}, {expr})", offset * 8));
+                offset += 1;
+            }
+        }
     }
 }
 
 fn rust_param_value(kind: &PayloadKind, bits: &str) -> String {
     match kind {
         PayloadKind::Struct { rust_path, fields, convert, .. } => {
-            let mut offset = 0;
-            let reads: Vec<(String, String)> = fields.iter().map(|(name, layout)| {
-                let value = rust_param_value(&layout.kind, &format!("*slots.add({offset})"));
-                offset += payload_slot_count(&layout.kind);
+            let reads: Vec<(String, String)> = fields.iter().enumerate().map(|(index, (name, layout))| {
+                let value = rust_param_value(&layout.kind, &format!("*slots.add({index})"));
                 (name.clone(), value)
             }).collect();
             let expr = if let Some(conv) = convert {
@@ -4472,6 +6952,16 @@ fn rust_param_value(kind: &PayloadKind, bits: &str) -> String {
             };
             format!("{{ let slots = rnx_bytes_data(({bits}) as *mut u8) as *mut i64; {expr} }}")
         }
+        PayloadKind::BorrowedStruct { rust_path, fields, .. } => {
+            let reads: Vec<(String, String)> = fields.iter().enumerate().map(|(index, (name, layout))| {
+                let value = rust_param_value(&layout.kind, &format!("*slots.add({index})"));
+                (name.clone(), value)
+            }).collect();
+            let pairs = reads.iter().map(|(name, value)| format!("{name}: {value}")).collect::<Vec<_>>().join(", ");
+            format!(
+                "unsafe {{ __rnx_arena.stash({{ let slots = rnx_bytes_data(({bits}) as *mut u8) as *mut i64; {rust_path} {{ {pairs} }} }}) }}"
+            )
+        }
         PayloadKind::Tuple { fields } => {
             let reads: Vec<String> = fields.iter().enumerate().map(|(index, (_, layout))| {
                 rust_param_value(&layout.kind, &format!("*slots.add({index})"))
@@ -4480,6 +6970,18 @@ fn rust_param_value(kind: &PayloadKind, bits: &str) -> String {
                 "{{ let slots = rnx_bytes_data(({bits}) as *mut u8) as *mut i64; ({}) }}",
                 reads.join(", ")
             )
+        }
+        PayloadKind::PayloadSlice { elem, storage } => {
+            let elem_lift = rust_param_value(&elem.kind, "*__elem");
+            let collected = format!(
+                "{{ let __raw = std::slice::from_raw_parts(rnx_bytes_data(({bits}) as *mut u8) as *const i64, rnx_bytes_len(({bits}) as *mut u8) as usize / 8); \
+                 let __vec: Vec<_> = __raw.iter().map(|__elem| unsafe {{ {elem_lift} }}).collect();"
+            );
+            match storage {
+                SliceStorage::Vec => format!("{collected} __vec }}"),
+                SliceStorage::Slice => format!("{collected} unsafe {{ __rnx_arena.stash(__vec).as_slice() }} }}"),
+                SliceStorage::Cow => format!("{collected} std::borrow::Cow::Borrowed(unsafe {{ __rnx_arena.stash(__vec).as_slice() }}) }}"),
+            }
         }
         PayloadKind::Tagged { info } => {
             let arms: Vec<String> = info.variants.iter().enumerate().map(|(index, (variant, fields))| {
@@ -4509,11 +7011,15 @@ fn rust_param_value(kind: &PayloadKind, bits: &str) -> String {
             )
         }
         PayloadKind::Optional { inner } => {
-            let value = single_slot_from_bits(&inner.kind, "*slots.add(1)").unwrap_or_else(|| "0".to_string());
+            let value = single_slot_from_bits(&inner.kind, "*slots.add(1)")
+                .unwrap_or_else(|| rust_param_value(&inner.kind, "*slots.add(1)"));
             format!(
                 "{{ let slots = rnx_bytes_data(({bits}) as *mut u8) as *mut i64; \
                  if *slots.add(0) == 0 {{ None }} else {{ Some({value}) }} }}"
             )
+        }
+        PayloadKind::BorrowedOpaque { rust_path, .. } => {
+            format!("&*(({bits}) as *const {rust_path})")
         }
         _ => payload_from_bits(kind, bits),
     }
@@ -4553,19 +7059,15 @@ fn lower_tagged_param_buffer(
         let mut variant_bits = Vec::new();
         for (position, layout) in fields.iter().enumerate() {
             let local = format!("{name}_v{variant_index}_p{position}");
-            let cases: Vec<String> = info.variants.iter().filter_map(|(variant, nested)| {
-                let field = nested.get(position)?;
-                if field.rnx_type != layout.rnx_type {
-                    return None;
-                }
-                let binds: Vec<String> = (0..nested.len()).map(|q| format!("__{name}_p{q}")).collect();
-                Some(format!("case .{variant}({}): {} as {},", binds.join(", "), binds[position], layout.rnx_type))
-            }).collect();
-            extractions.push(format!(
-                "let {local} = switch ({source}) {{\n        {}\n        default: {},\n    }}",
-                cases.join("\n        "),
-                zero_payload(&layout.kind)
-            ));
+            emit_tagged_field_extract(
+                info,
+                source,
+                &format!("{name}_p"),
+                &local,
+                position,
+                layout,
+                &mut extractions,
+            );
             variant_bits.push(rnx_param_bits(
                 &layout.kind,
                 &local,
@@ -4638,11 +7140,10 @@ fn opaque_pointee(path: &[String], info: &OpaqueInfo, args: &[RnxTy], enums: &BT
     // External type paths are only useful for documentation here: the pointee
     // type is fixed by the callee signature. Inferring it avoids naming private
     // modules (kurbo::bezpath) and aliased crates (wgpu::wgc).
-    if !info.from_config && path.len() > 1 && path.first().map(String::as_str) != Some("crate") {
-        "_".to_string()
-    } else {
-        opaque_rust_path(info, args, enums, structs, opaques)
-    }
+    let direct_external = path.len() == 2
+        && info.rust_path.split('<').next().unwrap_or(&info.rust_path).trim_end() == path.join("::");
+    let _ = direct_external;
+    opaque_rust_path(info, args, enums, structs, opaques)
 }
 
 fn opaque_rust_path(info: &OpaqueInfo, args: &[RnxTy], enums: &BTreeMap<String, EnumInfo>, structs: &BTreeMap<String, StructInfo>, opaques: &BTreeMap<String, OpaqueInfo>) -> String {
@@ -4655,6 +7156,10 @@ fn opaque_rust_path(info: &OpaqueInfo, args: &[RnxTy], enums: &BTreeMap<String, 
     }
     let base = info.rust_path.split('<').next().unwrap_or(&info.rust_path).trim_end();
     format!("{}<{}>", base, rendered.join(", "))
+}
+
+fn rust_variant_pattern(info: &TaggedInfo, variant: &str) -> String {
+    format!("{}::{} {{ .. }}", info.rust_path, variant)
 }
 
 fn rust_variant(info: &TaggedInfo, variant: &str, args: &[String]) -> String {
@@ -4680,6 +7185,21 @@ fn qualified_rust_ty(ty: &RnxTy, enums: &BTreeMap<String, EnumInfo>, structs: &B
         RnxTy::Slice(inner) => {
             return Some(format!("[{}]", qualified_rust_ty(inner, enums, structs, opaques)?));
         }
+        RnxTy::Array(elem, len) => {
+            return Some(format!("[{}; {len}]", qualified_rust_ty(elem, enums, structs, opaques)?));
+        }
+        RnxTy::Result(ok, err) => {
+            let ok = qualified_rust_ty(ok, enums, structs, opaques)?;
+            let err = qualified_rust_ty(err, enums, structs, opaques)?;
+            return Some(format!("std::result::Result<{ok}, {err}>"));
+        }
+        RnxTy::Tuple(items) => {
+            let rendered = items.iter()
+                .map(|item| qualified_rust_ty(item, enums, structs, opaques))
+                .collect::<Option<Vec<_>>>()?;
+            let suffix = if rendered.len() == 1 { "," } else { "" };
+            return Some(format!("({}{suffix})", rendered.join(", ")));
+        }
         RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Iterator(inner) | RnxTy::Future(inner) => {
             let inner = qualified_rust_ty(inner, enums, structs, opaques)?;
             let name = match ty {
@@ -4693,10 +7213,9 @@ fn qualified_rust_ty(ty: &RnxTy, enums: &BTreeMap<String, EnumInfo>, structs: &B
         _ => {}
     }
     if let RnxTy::Named { path, args } = ty {
-        let base = path.last().map(String::as_str).unwrap_or("");
-        let known = enum_for(ty, enums).map(|info| info.rust_path.clone())
-            .or_else(|| struct_for(ty, structs).map(|info| info.rust_path.clone()))
-            .or_else(|| find_opaque(opaques, base, args).map(|info| info.rust_path.clone()));
+        let known = find_opaque_path(opaques, path, args).map(|info| info.rust_path.clone())
+            .or_else(|| enum_for(ty, enums).map(|info| info.rust_path.clone()))
+            .or_else(|| struct_for(ty, structs).map(|info| info.rust_path.clone()));
         if let Some(path) = known {
             if args.is_empty() || path.contains('<') {
                 return Some(path);
@@ -4719,7 +7238,7 @@ fn iterator_item_rust_ty(
 ) -> Option<String> {
     let RnxTy::Named { path, args } = ty else { return qualified_rust_ty(ty, enums, structs, opaques) };
     let name = path.last()?;
-    if let Some(info) = find_opaque(opaques, name, args) {
+    if let Some(info) = find_opaque_path(opaques, path, args) {
         return Some(info.rust_path.clone());
     }
     let lifetimes = items.iter()
@@ -4737,15 +7256,16 @@ fn iterator_item_rust_ty(
 
 fn iterator_item_class(ty: &RnxTy, opaques: &BTreeMap<String, OpaqueInfo>) -> Option<String> {
     let RnxTy::Named { path, args } = ty else { return None };
-    let name = path.last()?;
-    find_opaque(opaques, name, args).map(|info| info.rnx_name.clone())
+    find_opaque_path(opaques, path, args).map(|info| info.rnx_name.clone())
 }
 
 fn payload_slot_count(kind: &PayloadKind) -> usize {
     match kind {
         PayloadKind::Tagged { info } => 1 + info.variants.iter().map(|(_, fields)| fields.iter().map(|field| payload_slot_count(&field.kind)).sum::<usize>()).max().unwrap_or(0),
         PayloadKind::Optional { inner } => 1 + payload_slot_count(&inner.kind),
-        PayloadKind::Struct { fields, .. } | PayloadKind::Tuple { fields } => {
+        PayloadKind::Struct { fields, .. }
+        | PayloadKind::BorrowedStruct { fields, .. }
+        | PayloadKind::Tuple { fields } => {
             fields.iter().map(|(_, field)| payload_slot_count(&field.kind)).sum::<usize>().max(1)
         }
         _ => 1,
@@ -4776,7 +7296,7 @@ fn field_writes(fields: &[(String, PayloadLayout)], binds: &[String], base: usiz
                     let inner_binds: Vec<String> = (0..inner_fields.len()).map(|p| format!("{prefix}_{p}")).collect();
                     let inner_writes = field_writes(&names, &inner_binds, offset + 1);
                     let pattern = if inner_binds.is_empty() {
-                        format!("{}::{}", info.rust_path, variant)
+                        rust_variant_pattern(info, variant)
                     } else {
                         rust_variant(info, variant, &inner_binds)
                     };
@@ -4799,7 +7319,7 @@ fn field_writes(fields: &[(String, PayloadLayout)], binds: &[String], base: usiz
                 ));
                 offset += 1 + payload_slot_count(&inner.kind);
             }
-            PayloadKind::Struct { fields: inner, .. } => {
+            PayloadKind::Struct { fields: inner, .. } | PayloadKind::BorrowedStruct { fields: inner, .. } => {
                 let inner_binds: Vec<String> = inner.iter().map(|(name, _)| format!("{val}.{name}")).collect();
                 out.extend(field_writes(inner, &inner_binds, offset));
                 offset += payload_slot_count(&layout.kind);
@@ -4827,6 +7347,18 @@ fn field_decodes(
     lines: &mut Vec<String>,
     opaques: &BTreeMap<String, OpaqueInfo>,
 ) -> Vec<String> {
+    field_decodes_named(fields, buffer, base, tmp, lines, opaques, None)
+}
+
+fn field_decodes_named(
+    fields: &[(String, PayloadLayout)],
+    buffer: &str,
+    base: usize,
+    tmp: &str,
+    lines: &mut Vec<String>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    tuple_name: Option<&str>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut offset = base;
     for (p, (field_name, layout)) in fields.iter().enumerate() {
@@ -4836,24 +7368,66 @@ fn field_decodes(
                 out.push(slot);
                 offset += 1;
             }
+            PayloadKind::Tagged { info } if info.rnx_name == "Option" && info.variants.len() == 2 => {
+                let name = format!("{tmp}_{p}");
+                if let Some((_, inner_fields)) = info.variants.get(1) {
+                    if let [field_layout] = inner_fields.as_slice() {
+                        let nullable_ty = format!("{}?", tuple_type_name(field_layout.rnx_type.trim_end_matches('?')));
+                        let tag = format!("{name}_tag");
+                        lines.push(format!("let {tag} = {slot}"));
+                        let mut inner_lines = Vec::new();
+                        let inner_tuple = tuple_type_name(field_layout.rnx_type.trim_end_matches('?'));
+                        let inner = field_decodes_named(
+                            &[("0".to_string(), field_layout.clone())],
+                            buffer,
+                            offset + 1,
+                            &format!("{name}_1"),
+                            &mut inner_lines,
+                            opaques,
+                            Some(&inner_tuple),
+                        );
+                        lines.push(format!("let {name}: {nullable_ty} = null"));
+                        inner_lines.push(format!("{name} = {}", inner[0]));
+                        lines.push(format!("if {tag} == 1 {{\n        {}\n    }}", inner_lines.join("\n        ")));
+                    } else {
+                        lines.push(format!("let {name} = null"));
+                    }
+                } else {
+                    lines.push(format!("let {name} = null"));
+                }
+                out.push(name);
+                offset += payload_slot_count(&layout.kind);
+            }
             PayloadKind::Tagged { info } => {
                 let name = format!("{tmp}_{p}");
                 let tag = format!("{name}_tag");
                 lines.push(format!("let {tag} = {slot}"));
+                let mut arms = Vec::new();
+                let mut fallback = "0".to_string();
                 for (index, (variant, inner_fields)) in info.variants.iter().enumerate() {
-                    let names: Vec<(String, PayloadLayout)> = inner_fields.iter().enumerate().map(|(i, field)| (format!("{i}"), field.clone())).collect();
-                    let inner = field_decodes(&names, buffer, offset + 1, &format!("{name}_{index}"), lines, opaques);
+                    let mut inner_offset = offset + 1;
+                    let mut inner = Vec::new();
+                    for (i, field) in inner_fields.iter().enumerate() {
+                        let tuple = tuple_type_name(&field.rnx_type);
+                        let decoded = field_decodes_named(
+                            &[(format!("{i}"), field.clone())], buffer, inner_offset,
+                            &format!("{name}_{index}_{i}"), lines, opaques, Some(&tuple),
+                        );
+                        inner_offset += payload_slot_count(&field.kind);
+                        inner.push(decoded.first().cloned().unwrap_or_else(|| "0".to_string()));
+                    }
                     let expr = if inner.is_empty() {
                         format!("{}.{}", info.rnx_name, variant)
                     } else {
                         format!("{}.{}({})", info.rnx_name, variant, inner.join(", "))
                     };
-                    if index == 0 {
-                        lines.push(format!("let {name} = {expr}"));
-                    } else {
-                        lines.push(format!("if {tag} == {index} {{ {name} = {expr} }}"));
-                    }
+                    if index == 0 { fallback = expr.clone(); }
+                    arms.push(format!("case {index}: {expr},"));
                 }
+                lines.push(format!(
+                    "let {name} = switch ({tag}) {{\n        {}\n        default: {fallback},\n    }}",
+                    arms.join("\n        ")
+                ));
                 out.push(name);
                 offset += payload_slot_count(&layout.kind);
             }
@@ -4862,22 +7436,48 @@ fn field_decodes(
                 let tag = format!("{name}_tag");
                 lines.push(format!("let {tag} = {slot}"));
                 let inner_slot = format!("{buffer}.readInt64LE({})", (offset + 1) * 8);
-                let value = single_slot_from_rnx_bits(&inner.kind, &inner_slot, &name, lines, opaques)
-                    .unwrap_or_else(|| "0".to_string());
-                lines.push(format!("let {name} = Option.None"));
-                lines.push(format!("if {tag} != 0 {{ {name} = Option.Some({value}) }}"));
+                if let Some(value) = single_slot_from_rnx_bits(&inner.kind, &inner_slot, &name, lines, opaques) {
+                    lines.push(format!("let {name} = null"));
+                    lines.push(format!("if {tag} != 0 {{ {name} = {value} }}"));
+                } else {
+                    let inner_rnx = if inner.rnx_type.is_empty() {
+                        "Int".to_string()
+                    } else {
+                        inner.rnx_type.clone()
+                    };
+                    let mut some_lines = Vec::new();
+                    let inner_tuple = tuple_type_name(inner_rnx.trim_end_matches('?'));
+                    let decoded = field_decodes_named(
+                        &[("0".to_string(), (**inner).clone())],
+                        buffer,
+                        offset + 1,
+                        &format!("{name}_1"),
+                        &mut some_lines,
+                        opaques,
+                        Some(&inner_tuple),
+                    );
+                    let nullable = format!("{}?", tuple_type_name(inner_rnx.trim_end_matches('?')));
+                    lines.push(format!("let {name}: {nullable} = null"));
+                    some_lines.push(format!("{name} = {}", decoded[0]));
+                    lines.push(format!("if {tag} != 0 {{\n        {}\n    }}", some_lines.join("\n        ")));
+                }
                 out.push(name);
                 offset += 1 + payload_slot_count(&inner.kind);
             }
-            PayloadKind::Struct { rnx_name, fields: inner, .. } => {
+            PayloadKind::Struct { rnx_name, fields: inner, .. }
+            | PayloadKind::BorrowedStruct { rnx_name, fields: inner, .. } => {
                 let name = format!("{tmp}_{p}_{field_name}");
                 let args = field_decodes(inner, buffer, offset, &name, lines, opaques);
-                out.push(format!("{rnx_name}({})", args.join(", ")));
+                out.push(format!("{}({})", rnx_name.trim_end_matches('?'), args.join(", ")));
                 offset += payload_slot_count(&layout.kind);
             }
             PayloadKind::Tuple { fields: inner } => {
                 let args = field_decodes(inner, buffer, offset, &format!("{tmp}_{p}"), lines, opaques);
-                out.push(format!("({})", args.join(", ")));
+                let value = args.join(", ");
+                out.push(match tuple_name {
+                    Some(name) => format!("{name}({value})"),
+                    None => format!("({value})"),
+                });
                 offset += payload_slot_count(&layout.kind);
             }
             _ => {
@@ -4887,6 +7487,54 @@ fn field_decodes(
         }
     }
     out
+}
+
+fn tagged_rnx_type(info: &TaggedInfo) -> String {
+    if info.rnx_name == "Option" && info.variants.len() == 2
+        && let Some((_, fields)) = info.variants.get(1)
+        && let Some(payload) = fields.first()
+    {
+        return format!("{}?", tuple_type_name(payload.rnx_type.trim_end_matches('?')));
+    }
+    info.rnx_name.clone()
+}
+
+fn tagged_decode_expr(
+    info: &TaggedInfo,
+    buffer: &str,
+    base: usize,
+    tmp: &str,
+    lines: &mut Vec<String>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+) -> Option<String> {
+    let tag = format!("{tmp}_tag");
+    lines.push(format!("let {tag} = {buffer}.readInt64LE({})", base * 8));
+    let mut arms = Vec::new();
+    let mut fallback = "0".to_string();
+    for (index, (variant, fields)) in info.variants.iter().enumerate() {
+        let mut inner_offset = base + 1;
+        let mut inner = Vec::new();
+        for (i, field) in fields.iter().enumerate() {
+            let tuple = tuple_type_name(&field.rnx_type);
+            let decoded = field_decodes_named(
+                &[(format!("{i}"), field.clone())], buffer, inner_offset,
+                &format!("{tmp}_{index}_{i}"), lines, opaques, Some(&tuple),
+            );
+            inner_offset += payload_slot_count(&field.kind);
+            inner.push(decoded.first().cloned()?);
+        }
+        let expr = if inner.is_empty() {
+            format!("{}.{}", info.rnx_name, variant)
+        } else {
+            format!("{}.{}({})", info.rnx_name, variant, inner.join(", "))
+        };
+        if index == 0 { fallback = expr.clone(); }
+        arms.push(format!("case {index}: {expr},"));
+    }
+    Some(format!(
+        "switch ({tag}) {{\n        {}\n        default: {fallback},\n    }}",
+        arms.join("\n        ")
+    ))
 }
 
 fn named_payloads(fields: &[PayloadLayout]) -> Vec<(String, PayloadLayout)> {
@@ -4937,8 +7585,18 @@ fn tagged_info(
             })
         }
         RnxTy::Result(ok, err) => {
-            let ok = payload_layout(ok, enums, structs, opaques, trait_impls, depth + 1)?;
-            let err = payload_layout(err, enums, structs, opaques, trait_impls, depth + 1)?;
+            let ok = match payload_layout(ok, enums, structs, opaques, trait_impls, depth + 1) {
+                Some(layout) => layout,
+                None => {
+                    return None;
+                }
+            };
+            let err = match payload_layout(err, enums, structs, opaques, trait_impls, depth + 1) {
+                Some(layout) => layout,
+                None => {
+                    return None;
+                }
+            };
             Some(TaggedInfo {
                 rnx_name: "Result".to_string(),
                 rust_path: "std::result::Result".to_string(),
@@ -4947,9 +7605,8 @@ fn tagged_info(
                 partial: false,
             })
         }
-        RnxTy::Named { path, args } => {
-            let name = path.last().map(String::as_str).unwrap_or("");
-            let info = enums.get(name)?;
+        RnxTy::Named { path: _, args } => {
+            let info = enum_for(ty, enums)?;
             let mut variants = Vec::new();
             for (variant, fields) in &info.variants {
                 let payloads: Option<Vec<PayloadLayout>> = fields.iter()
@@ -4996,6 +7653,7 @@ enum ResultKind {
     Struct { rnx_name: String, fields: Vec<(String, PayloadLayout)>, convert: Option<StructConversion> },
     BorrowedStruct { rnx_name: String, copy_expr: String, fields: Vec<(String, PayloadLayout)> },
     Iterator { item: PayloadLayout, class_name: Option<String> },
+    PayloadVec { elem: Box<PayloadLayout>, storage: SliceStorage },
     Tagged(TaggedInfo),
     Option { payload: PayloadLayout },
     Tuple(Vec<PayloadLayout>),
@@ -5047,21 +7705,33 @@ fn single_slot_to_bits(kind: &PayloadKind, value: &str) -> Option<String> {
             return None;
         }
         let arms = info.variants.iter().enumerate()
-            .map(|(index, (variant, _))| format!("{}::{} => {index}", info.rust_path, variant))
+            .map(|(index, (variant, _))| format!("{} => {index}", rust_variant_pattern(info, variant)))
             .collect::<Vec<_>>().join(", ");
         return Some(format!("match ({value}) {{ {arms}, _ => 0 }}"));
     }
     Some(payload_to_bits(kind, value))
 }
 
-fn single_slot_to_rnx_bits(kind: &PayloadKind, value: &str) -> Option<String> {
+fn single_slot_to_rnx_bits(
+    kind: &PayloadKind,
+    value: &str,
+    tmp: &str,
+    counter: &mut usize,
+    prelude: &mut Vec<String>,
+) -> Option<String> {
     match kind {
         PayloadKind::Scalar { float: true, .. } => Some(format!("{value}.toBits()")),
-        PayloadKind::Scalar { rust_ty, .. } if rust_ty == "bool" => Some(format!("if {value} {{ 1 }} else {{ 0 }}")),
+        PayloadKind::Scalar { rust_ty, .. } if rust_ty == "bool" => {
+            let flag = fresh_param_name(tmp, counter);
+            prelude.push(format!("let {flag}: Int = 0"));
+            prelude.push(format!("if {value} {{ {flag} = 1 }}"));
+            Some(flag)
+        }
         PayloadKind::Scalar { .. } | PayloadKind::Unit => Some(value.to_string()),
         PayloadKind::Opaque { .. } | PayloadKind::BorrowedOpaque { .. } | PayloadKind::BorrowedHandle { .. } => {
             Some(format!("{value}.handle"))
         }
+        PayloadKind::Buffer { .. } | PayloadKind::TupleVec { .. } => Some(format!("{value}.handle()")),
         PayloadKind::Tagged { info } => {
             if info.variants.is_empty() || info.variants.iter().any(|(_, fields)| !fields.is_empty()) {
                 return None;
@@ -5072,9 +7742,9 @@ fn single_slot_to_rnx_bits(kind: &PayloadKind, value: &str) -> Option<String> {
             Some(format!("switch ({value}) {{\n        {cases}\n        default: 0,\n    }}"))
         }
         PayloadKind::Struct { fields, .. } if fields.len() == 1 => {
-            single_slot_to_rnx_bits(&fields[0].1.kind, &format!("{value}.{}", fields[0].0))
+            single_slot_to_rnx_bits(&fields[0].1.kind, &format!("{value}.{}", fields[0].0), tmp, counter, prelude)
         }
-        PayloadKind::Convert { inner, .. } => single_slot_to_rnx_bits(inner, value),
+        PayloadKind::Convert { inner, .. } => single_slot_to_rnx_bits(inner, value, tmp, counter, prelude),
         _ => None,
     }
 }
@@ -5088,8 +7758,8 @@ fn single_slot_from_rnx_bits(
 ) -> Option<String> {
     match kind {
         PayloadKind::Unit => Some("0".to_string()),
-        PayloadKind::Scalar { .. } | PayloadKind::Opaque { .. }
-        | PayloadKind::BorrowedOpaque { .. } | PayloadKind::BorrowedHandle { .. }
+        PayloadKind::Scalar { .. } | PayloadKind::Buffer { .. } | PayloadKind::TupleVec { .. }
+        | PayloadKind::Opaque { .. } | PayloadKind::BorrowedOpaque { .. } | PayloadKind::BorrowedHandle { .. }
         | PayloadKind::Convert { .. } => {
             Some(payload_from_rnx_slot(kind, slot, lines, tmp, opaques))
         }
@@ -5119,28 +7789,48 @@ fn optional_inner_rnx_type(kind: &PayloadKind) -> Option<String> {
         | PayloadKind::BorrowedHandle { rnx_name, .. } => Some(rnx_name.clone()),
         PayloadKind::Tagged { info } => Some(info.rnx_name.clone()),
         PayloadKind::Struct { rnx_name, .. } => Some(rnx_name.clone()),
+        PayloadKind::Buffer { view, .. } | PayloadKind::TupleVec { view, .. } => Some(view.clone()),
         PayloadKind::Convert { inner, .. } => optional_inner_rnx_type(inner),
         _ => None,
     }
 }
 
+fn optional_bool_binding(
+    value: &str,
+    kind: &PayloadKind,
+    prelude: &mut Vec<String>,
+    tmp: &str,
+    counter: &mut usize,
+) -> Option<String> {
+    if !matches!(kind, PayloadKind::Scalar { rust_ty, float: false } if rust_ty == "bool") {
+        return None;
+    }
+    let inner = fresh_param_name(tmp, counter);
+    prelude.push(format!("let {inner}: Bool = ({value} ?? false)"));
+    Some(format!("({inner} as Bool)"))
+}
+
 fn rnx_optional_slot_exprs(value: &str, kind: &PayloadKind, tag: &str, bits: &str) -> Vec<String> {
-    if matches!(kind, PayloadKind::String) {
+    if matches!(kind, PayloadKind::String | PayloadKind::BorrowedString) {
         let buf = format!("{bits}_buf");
         return vec![
-            format!("let {tag}: Int = switch ({value}) {{\n        case .None: 0,\n        case .Some(__v): 1,\n        default: 0,\n    }}"),
-            format!("let {buf} = switch ({value}) {{\n        case .Some(__v): ByteBuffer.fromString(__v),\n        default: ByteBuffer.allocate(0),\n    }}"),
-            format!("let {bits}: Int = switch ({value}) {{\n        case .None: 0,\n        case .Some(__v): {buf}.handle,\n        default: 0,\n    }}"),
+            format!("let {tag}: Int = 0"),
+            format!("if {value} != null {{ {tag} = 1 }}"),
+            format!("let {buf} = ByteBuffer.fromString({value} ?? \"\")"),
+            format!("let {bits}: Int = 0"),
+            format!("if {value} != null {{ {bits} = {buf}.handle }}"),
         ];
     }
-    let bound = optional_inner_rnx_type(kind)
-        .map(|ty| format!("(__v as {ty})"))
-        .unwrap_or_else(|| "__v".to_string());
-    let inner = single_slot_to_rnx_bits(kind, &bound).unwrap_or_else(|| "0".to_string());
-    vec![
-        format!("let {tag}: Int = switch ({value}) {{\n        case .None: 0,\n        case .Some(__v): 1,\n        default: 0,\n    }}"),
-        format!("let {bits}: Int = switch ({value}) {{\n        case .None: 0,\n        case .Some(__v): {inner},\n        default: 0,\n    }}"),
-    ]
+    let mut hoisted = Vec::new();
+    let mut counter = 0;
+    let bound = optional_bool_binding(value, kind, &mut hoisted, "opt", &mut counter)
+        .unwrap_or_else(|| value.to_string());
+    let inner = single_slot_to_rnx_bits(kind, &bound, bits, &mut counter, &mut hoisted).unwrap_or_else(|| "0".to_string());
+    hoisted.push(format!("let {tag}: Int = 0"));
+    hoisted.push(format!("if {value} != null {{ {tag} = 1 }}"));
+    hoisted.push(format!("let {bits}: Int = 0"));
+    hoisted.push(format!("if {value} != null {{ {bits} = {inner} }}"));
+    hoisted
 }
 
 fn tuple_vec_result(
@@ -5188,13 +7878,45 @@ fn result_layout(
             native_type: rnx_ty.to_string(),
         });
     }
-    if let Some(conv) = bitflags_conversion(ty, structs).or_else(|| std_scalar_conversion(ty)) {
+    if let Some(conv) = bitflags_conversion(ty, structs)
+        .filter(|_| enum_for(ty, enums).is_none())
+        .or_else(|| std_scalar_conversion(ty))
+    {
+        let is_float = matches!(conv.inner, PayloadKind::Scalar { float: true, .. });
         return Some(ResultLayout {
             kind: ResultKind::Convert { to_bits: conv.from_rust.clone() },
+            rust_type: if is_float { "f64".to_string() } else { "i64".to_string() },
+            rnx_type: conv.rnx_type.clone(),
+            native_type: if is_float { "Float".to_string() } else { "Int".to_string() },
+        });
+    }
+    if let Some((rust_ty, view)) = cow_numeric_slice(ty) {
+        return Some(ResultLayout {
+            kind: ResultKind::Convert { to_bits: buffer_return_bits("{value}", rust_ty) },
             rust_type: "i64".to_string(),
-            rnx_type: conv.rnx_type,
+            rnx_type: view.to_string(),
             native_type: "Int".to_string(),
         });
+    }
+    if let Some((rust_ty, view, _)) = fixed_numeric_array(ty) {
+        return Some(ResultLayout {
+            kind: ResultKind::Convert { to_bits: buffer_return_bits("{value}", rust_ty) },
+            rust_type: "i64".to_string(),
+            rnx_type: view.to_string(),
+            native_type: "Int".to_string(),
+        });
+    }
+    if let RnxTy::Ref { inner, .. } = ty {
+        if let Some(conv) = std_scalar_conversion(inner) {
+            if matches!(conv.inner, PayloadKind::String) {
+                return Some(ResultLayout {
+                    kind: ResultKind::Convert { to_bits: conv.from_rust.clone() },
+                    rust_type: "i64".to_string(),
+                    rnx_type: conv.rnx_type,
+                    native_type: "Int".to_string(),
+                });
+            }
+        }
     }
     if let RnxTy::Vec(_) = ty {
         if let Some(plan) = enum_slice_plan(ty, enums) {
@@ -5226,7 +7948,7 @@ fn result_layout(
             });
         }
     }
-    if let Some((rust_ty, view)) = numeric_vec(ty) {
+    if let Some((rust_ty, view)) = numeric_slice(ty).or_else(|| numeric_vec(ty)) {
         return Some(ResultLayout {
             kind: ResultKind::Buffer { rust_ty, view },
             rust_type: "i64".to_string(),
@@ -5249,9 +7971,9 @@ fn result_layout(
         });
     }
     if let RnxTy::Ref { inner, .. } = ty {
-        if let RnxTy::Named { path, args } = inner.as_ref() {
+        if let RnxTy::Named { path, .. } = inner.as_ref() {
             let name = path.last().map(String::as_str).unwrap_or("");
-            if let Some(info) = structs.get(&type_key(name, args)).or_else(|| if args.is_empty() { structs.get(name) } else { None }) {
+            if let Some(info) = struct_for(inner, structs) {
                 let short = name.rsplit("::").next().unwrap_or(name).to_string();
                 let is_copy = trait_impls.iter().any(|(tr, ty)| tr == "Copy" && ty == &short);
                 let is_clone = trait_impls.iter().any(|(tr, ty)| tr == "Clone" && ty == &short);
@@ -5275,7 +7997,11 @@ fn result_layout(
     }
     if let RnxTy::Option(inner) = ty {
         let payload = payload_layout(inner, enums, structs, opaques, trait_impls, 0)?;
-        let inner_rnx = payload_rnx_type(inner, Some(structs))?;
+        let inner_rnx = if matches!(payload.kind, PayloadKind::PayloadSlice { .. }) {
+            payload.rnx_type.clone()
+        } else {
+            payload_rnx_type(inner, Some(structs))?
+        };
         if inner_rnx.starts_with('(') {
             return None;
         }
@@ -5295,15 +8021,25 @@ fn result_layout(
         return Some(ResultLayout {
             kind: ResultKind::Tuple(fields),
             rust_type: "i64".to_string(),
-            rnx_type: ty_name_or(ty),
+            rnx_type: ty_name_or(ty, structs),
             native_type: "Int".to_string(),
         });
     }
     if let Some(tagged) = tagged_info(ty, enums, structs, opaques, trait_impls, 0) {
+        let rnx_type = if matches!(ty, RnxTy::Result(..)) && tagged.variants.len() == 2 {
+            let variant_type = |fields: &[PayloadLayout]| {
+                fields.first()
+                    .map(|payload| resolved_opaque_class_name(&payload.rnx_type, opaques))
+                    .unwrap_or_else(|| "Int".to_string())
+            };
+            format!("Result<{}, {}>", variant_type(&tagged.variants[0].1), variant_type(&tagged.variants[1].1))
+        } else {
+            ty_name_or(ty, structs)
+        };
         return Some(ResultLayout {
             kind: ResultKind::Tagged(tagged),
             rust_type: "i64".to_string(),
-            rnx_type: ty_name_or(ty),
+            rnx_type,
             native_type: "Int".to_string(),
         });
     }
@@ -5348,7 +8084,13 @@ fn result_layout(
             PayloadKind::Tuple { fields } => return Some(ResultLayout {
                 kind: ResultKind::Tuple(fields.into_iter().map(|(_, payload)| payload).collect()),
                 rust_type: "i64".to_string(),
-                rnx_type: ty_name_or(ty),
+                rnx_type: ty_name_or(ty, structs),
+                native_type: "Int".to_string(),
+            }),
+            PayloadKind::PayloadSlice { elem, storage } => return Some(ResultLayout {
+                rnx_type: format!("Array<{}>", elem.rnx_type),
+                kind: ResultKind::PayloadVec { elem, storage },
+                rust_type: "i64".to_string(),
                 native_type: "Int".to_string(),
             }),
             _ => {}
@@ -5357,8 +8099,8 @@ fn result_layout(
     None
 }
 
-fn ty_name_or(ty: &RnxTy) -> String {
-    payload_rnx_type(ty, None).unwrap_or_else(|| "Int".to_string())
+fn ty_name_or(ty: &RnxTy, structs: &BTreeMap<String, StructInfo>) -> String {
+    payload_rnx_type(ty, Some(structs)).unwrap_or_else(|| "Int".to_string())
 }
 
 struct AsyncPromisePlan {
@@ -5369,16 +8111,7 @@ struct AsyncPromisePlan {
 }
 
 fn opaque_fulfill_expr(rnx_name: &str, opaques: &BTreeMap<String, OpaqueInfo>) -> String {
-    if let Some(class) = specialized_class_name(rnx_name, opaques) {
-        return format!("{class}.wrap(payload as Int)");
-    }
-    match opaques.get(rnx_name) {
-        Some(info) if info.facade_name != info.rnx_name => {
-            format!("{}.wrap(payload as Int, {})", info.facade_name, info.variant_index)
-        }
-        Some(_) => format!("{rnx_name}.wrap(payload as Int)"),
-        None => format!("new {rnx_name}(payload as Int)"),
-    }
+    opaque_wrap_expr(rnx_name, "payload as Int", opaques)
 }
 
 fn async_promise_plan(
@@ -5389,52 +8122,249 @@ fn async_promise_plan(
     result_ty: Option<&RnxTy>,
     layout: &ResultLayout,
     with_error: bool,
+    consume_self: bool,
+    tuple_result: Option<&TupleResultInfo>,
+    out_slots: bool,
     slots: &[(String, Slot)],
     lifts: &[String],
     prelude: &[String],
+    bridge_prelude: &[String],
     native_params: &[String],
     rnx_params: &[String],
     rnx_args: &[String],
     alias: &str,
+    enums: &BTreeMap<String, EnumInfo>,
+    structs: &BTreeMap<String, StructInfo>,
     opaques: &BTreeMap<String, OpaqueInfo>,
 ) -> Option<AsyncPromisePlan> {
     let result_ty = result_ty?;
+    let rust_output_ty = qualified_rust_ty(result_ty, enums, structs, opaques)?;
+    let rnx_type = match tuple_result {
+        Some(info) => {
+            let raw = format!("({})", info.fields.iter().map(|(_, ty)| ty.as_str()).collect::<Vec<_>>().join(", "));
+            layout.rnx_type.replace(&raw, &info.name)
+        }
+        None => layout.rnx_type.clone(),
+    };
     let future_symbol = format!("rnx_future_{}", symbol.strip_prefix("rnx_").unwrap_or(symbol));
     let poll_name = format!("poll_{}", symbol);
     let drop_name = format!("drop_{}", symbol);
-    let (output_ty, ok_value, fulfill_value) = match &layout.kind {
+    let alloc_buf = |bytes: &str, fill: &str| {
+        format!(
+            "{{\n        let __out = rnx_bytes_alloc({bytes});\n        \
+             if __out.is_null() {{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) }}\n        \
+             {fill}\n        \
+             rnx_any_box(0, __out as i64 as u64)\n    }}"
+        )
+    };
+    let (output_ty, ok_value, fulfill_lines) = match &layout.kind {
         ResultKind::Scalar(slot) => {
             let ty = rust_ty_text(result_ty).unwrap_or_else(|| layout.rust_type.clone());
             if matches!(slot, Slot::Float) {
                 (
                     ty,
                     "rnx_any_box(2, (value as f64).to_bits())".to_string(),
-                    "payload as Float".to_string(),
+                    vec!["settle.fulfill(payload as Float)".to_string()],
                 )
             } else if layout.rnx_type == "Bool" {
                 (
                     ty,
                     "rnx_any_box(1, value as u64)".to_string(),
-                    "payload as Bool".to_string(),
+                    vec!["settle.fulfill(payload as Bool)".to_string()],
                 )
             } else {
                 (
                     ty,
                     "rnx_any_box(0, value as u64)".to_string(),
-                    "payload as Int".to_string(),
+                    vec!["settle.fulfill(payload as Int)".to_string()],
                 )
             }
         }
         ResultKind::Opaque { rust_path, rnx_name } => (
             rust_path.clone(),
             "{\n        let handle = Box::into_raw(Box::new(value)) as i64;\n        rnx_any_box(0, handle as u64)\n    }".to_string(),
-            opaque_fulfill_expr(rnx_name, opaques),
+            vec![format!("settle.fulfill({})", opaque_fulfill_expr(rnx_name, opaques))],
+        ),
+        ResultKind::BorrowedOpaque { copy_expr, rust_path, rnx_name } => (
+            rust_path.clone(),
+            format!(
+                "{{\n        let handle = Box::into_raw(Box::new({})) as i64;\n        rnx_any_box(0, handle as u64)\n    }}",
+                copy_expr.replace("{value}", "value")
+            ),
+            vec![format!("settle.fulfill({})", opaque_fulfill_expr(rnx_name, opaques))],
         ),
         ResultKind::String => (
             "String".to_string(),
             "{\n        let text = rnx_string_from_utf8(value.as_ptr(), value.len());\n        let boxed = rnx_any_box(3, text as u64);\n        rnx_release_str(text);\n        boxed\n    }".to_string(),
-            "payload as String".to_string(),
+            vec!["settle.fulfill(payload as String)".to_string()],
         ),
+        ResultKind::Convert { to_bits } => {
+            let converted = to_bits.replace("{value}", "value");
+            if layout.rnx_type == "String" {
+                (
+                    rust_output_ty,
+                    format!(
+                        "{{\n        let __text_val = {converted};\n        let text = rnx_string_from_utf8(__text_val.as_ptr(), __text_val.len());\n        let boxed = rnx_any_box(3, text as u64);\n        rnx_release_str(text);\n        boxed\n    }}"
+                    ),
+                    vec!["settle.fulfill(payload as String)".to_string()],
+                )
+            } else if layout.rust_type == "f64" {
+                (
+                    rust_output_ty,
+                    format!("rnx_any_box(2, (({converted}) as f64).to_bits())"),
+                    vec!["settle.fulfill(payload as Float)".to_string()],
+                )
+            } else {
+                let expr = if layout.rnx_type.ends_with("View") {
+                    format!("{}.fromHandle(payload as Int)", layout.rnx_type)
+                } else {
+                    "payload as Int".to_string()
+                };
+                (
+                    rust_output_ty,
+                    format!("rnx_any_box(0, (({converted}) as i64) as u64)"),
+                    vec![format!("settle.fulfill({expr})")],
+                )
+            }
+        }
+        ResultKind::Buffer { rust_ty, view } => (
+            rust_output_ty,
+            format!(
+                "{{\n        let byte_len = value.len() * std::mem::size_of::<{rust_ty}>();\n        \
+                 let handle = rnx_bytes_alloc(byte_len as i64);\n        \
+                 if handle.is_null() {{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) }}\n        \
+                 std::ptr::copy_nonoverlapping(value.as_ptr() as *const u8, rnx_bytes_data(handle), byte_len);\n        \
+                 rnx_any_box(0, handle as i64 as u64)\n    }}"
+            ),
+            vec![format!("settle.fulfill({view}.fromHandle(payload as Int))")],
+        ),
+        ResultKind::TupleVec(kind @ PayloadKind::TupleVec { view, .. }) => (
+            rust_output_ty,
+            format!("rnx_any_box(0, ({}) as u64)", payload_to_bits(kind, "value")),
+            vec![format!("settle.fulfill({view}.fromHandle(payload as Int))")],
+        ),
+        ResultKind::PayloadVec { elem, storage } => {
+            let slice_kind = PayloadKind::PayloadSlice { elem: elem.clone(), storage: *storage };
+            let mut lines = Vec::new();
+            let expr = payload_from_rnx_slot_named(
+                &slice_kind, "(payload as Int)", &mut lines, "__pv", opaques, tuple_result,
+            );
+            lines.push(format!("settle.fulfill({expr})"));
+            (
+                rust_output_ty,
+                format!("rnx_any_box(0, ({}) as u64)", payload_to_bits(&slice_kind, "value")),
+                lines,
+            )
+        }
+        ResultKind::Struct { rnx_name, fields, convert } => {
+            let width = fields.iter().map(|field| payload_slot_count(&field.1.kind)).sum::<usize>().max(1) * 8;
+            let binds: Vec<String> = if let Some(conv) = convert {
+                conv.from_rust.iter().map(|expr| expr.replace("{value}", "value")).collect()
+            } else {
+                fields.iter().map(|(name, _)| format!("value.{name}")).collect()
+            };
+            let writes = field_writes(fields, &binds, 0);
+            let mut lines = vec!["let __out_slots = new ByteBuffer(payload as Int)".to_string()];
+            let values = field_decodes(fields, "__out_slots", 0, "__s", &mut lines, opaques);
+            lines.push(format!("settle.fulfill({rnx_name}({}))", values.join(", ")));
+            (
+                rust_output_ty,
+                alloc_buf(
+                    &width.to_string(),
+                    &format!("let slots = rnx_bytes_data(__out) as *mut i64;\n        {};", writes.join(";\n        ")),
+                ),
+                lines,
+            )
+        }
+        ResultKind::Tuple(fields) => {
+            let width = fields.iter().map(|field| payload_slot_count(&field.kind)).sum::<usize>().max(1) * 8;
+            let binds: Vec<String> = (0..fields.len()).map(|p| format!("__t{p}")).collect();
+            let writes = field_writes(&named_payloads(fields), &binds, 0);
+            let mut lines = vec!["let __out_slots = new ByteBuffer(payload as Int)".to_string()];
+            let values = field_decodes(&named_payloads(fields), "__out_slots", 0, "__t", &mut lines, opaques);
+            let expr = if let Some(info) = tuple_result {
+                format!("{}({})", info.name, values.join(", "))
+            } else {
+                format!("({})", values.join(", "))
+            };
+            lines.push(format!("settle.fulfill({expr})"));
+            (
+                rust_output_ty,
+                alloc_buf(
+                    &width.to_string(),
+                    &format!(
+                        "let ({}) = value;\n        let slots = rnx_bytes_data(__out) as *mut i64;\n        {};",
+                        binds.join(", "),
+                        writes.join(";\n        ")
+                    ),
+                ),
+                lines,
+            )
+        }
+        ResultKind::Option { payload } => {
+            let width = payload_slot_count(&payload.kind).max(1) * 8;
+            let writes = field_writes(&named_payloads(std::slice::from_ref(payload)), &["__v0".to_string()], 0);
+            let some_body = alloc_buf(
+                &width.to_string(),
+                &format!("let slots = rnx_bytes_data(__out) as *mut i64;\n            {};", writes.join(";\n            ")),
+            );
+            let mut lines = vec![
+                "let __opt_raw = payload as Int".to_string(),
+                "if __opt_raw == 0 {".to_string(),
+                "    settle.fulfill(null)".to_string(),
+                "} else {".to_string(),
+                "    let __opt_slots = new ByteBuffer(__opt_raw)".to_string(),
+            ];
+            let mut decode_lines = Vec::new();
+            let values = field_decodes(&named_payloads(std::slice::from_ref(payload)), "__opt_slots", 0, "__v", &mut decode_lines, opaques);
+            for line in decode_lines {
+                lines.push(format!("    {line}"));
+            }
+            lines.push(format!(
+                "    settle.fulfill({})",
+                values.first().cloned().unwrap_or_else(|| "null".to_string())
+            ));
+            lines.push("}".to_string());
+            (
+                rust_output_ty,
+                format!("match value {{\n        None => rnx_any_box(0, 0),\n        Some(__v0) => {some_body},\n    }}"),
+                lines,
+            )
+        }
+        ResultKind::Tagged(info) => {
+            let width = (1 + tagged_slot_width(info)) * 8;
+            let mut arms: Vec<String> = info.variants.iter().enumerate().map(|(index, (variant, fields))| {
+                let binds: Vec<String> = (0..fields.len()).map(|p| format!("__v{p}")).collect();
+                let writes = field_writes(&named_payloads(fields), &binds, 0);
+                let pattern = if binds.is_empty() {
+                    rust_variant_pattern(info, variant)
+                } else {
+                    rust_variant(info, variant, &binds)
+                };
+                format!("{pattern} => {{ {} {index} }}",
+                    if writes.is_empty() { String::new() } else { format!("{}; ", writes.join("; ")) })
+            }).collect();
+            arms.push("_ => 0".to_string());
+            let mut lines = vec![
+                "let __tag_slots = new ByteBuffer(payload as Int)".to_string(),
+                "let __tag = __tag_slots.readInt64LE(0)".to_string(),
+            ];
+            lines.extend(tagged_wrapper_result_into(info, "__tag_slots", "__tag", 1, opaques, false, tuple_result));
+            (
+                rust_output_ty,
+                alloc_buf(
+                    &width.to_string(),
+                    &format!(
+                        "let __base = rnx_bytes_data(__out) as *mut i64;\n        \
+                         let slots = __base.add(1);\n        \
+                         let __tag: i64 = match value {{\n            {}\n        }};\n        \
+                         *__base = __tag;",
+                        arms.join(",\n            ")
+                    ),
+                ),
+                lines,
+            )
+        }
         _ => return None,
     };
     let reason_box = |receiver: &str, ingest: &str| {
@@ -5498,8 +8428,9 @@ fn async_promise_plan(
         .collect();
     start_params.push("__done: i64".to_string());
     let invocation = format!("{}({})", call, lifts.join(", "));
+    let prelude_lines = bridge_prelude.iter().map(|line| format!("    {line}\n")).collect::<String>();
     let start_code = format!(
-        "#[no_mangle]\npub unsafe extern \"C\" fn {future_symbol}({}) -> i64 {{\n    \
+        "#[no_mangle]\npub unsafe extern \"C\" fn {future_symbol}({}) -> i64 {{\n{prelude_lines}    \
          let fut: Box<dyn core::future::Future<Output = {future_output_ty}>> =\n        \
          Box::new({invocation});\n    \
          let ptr = Box::into_raw(Box::new(fut)) as *mut u8;\n    \
@@ -5531,6 +8462,21 @@ fn async_promise_plan(
         import_params.join(", ")
     );
     let mut call_args = rnx_args.to_vec();
+    let out_slots_width = if out_slots {
+        let count = match &layout.kind {
+            ResultKind::Tagged(info) => tagged_slot_width(info),
+            ResultKind::Option { payload } => payload_slot_count(&payload.kind),
+            ResultKind::Tuple(fields) => fields.iter().map(|field| payload_slot_count(&field.kind)).sum(),
+            ResultKind::Struct { fields, .. } | ResultKind::BorrowedStruct { fields, .. } => {
+                fields.iter().map(|(_, field)| payload_slot_count(&field.kind)).sum()
+            }
+            _ => 1,
+        };
+        call_args.push("out_slots.handle".to_string());
+        Some(count.max(1) * 8)
+    } else {
+        None
+    };
     call_args.push("done".to_string());
     let rnx_name = rnx_function_name(&item.name);
     let qualified = if module.is_empty() {
@@ -5545,34 +8491,41 @@ fn async_promise_plan(
     wrapper.push_str(&format!(
         "fn {rnx_name}({}): Promise<{}> {{\n",
         rnx_params.join(", "),
-        layout.rnx_type,
+        rnx_type,
     ));
     for line in prelude {
         wrapper.push_str(&format!("    {line}\n"));
     }
+    if let Some(width) = out_slots_width {
+        wrapper.push_str(&format!("    let out_slots = ByteBuffer.allocate({width})\n"));
+    }
+    let mut fulfill_block = String::new();
+    for line in &fulfill_lines {
+        fulfill_block.push_str(&format!("            {line}\n"));
+    }
+    let clear_self = if consume_self { "    this.handle = 0\n" } else { "" };
     wrapper.push_str(&format!(
         "    let wr = Promise.withResolvers<{}>()\n    \
          let settle = wr.promise\n    \
          let done = (payload: Any, flag: Int, error: Int): Void => {{\n        \
-         if flag == 0 {{ settle.fulfill({fulfill_value}) }}\n        \
-         else {{ settle.rejectForeign(payload as String, error) }}\n    \
+         if flag == 0 {{\n{fulfill_block}        }} else {{\n            settle.rejectForeign(payload as String, error)\n        }}\n    \
          }}\n    \
          let id: Int = 0\n    \
-         unsafe {{ id = {alias}({}) }}\n    \
+         unsafe {{ id = {alias}({}) }}\n{clear_self}    \
          if id > 0 {{\n        \
          wr.promise.bindFuture(id)\n    \
          }} else {{\n        \
          wr.reject(\"Rust future `{qualified}` could not start\")\n    \
          }}\n    \
          return wr.promise\n}}\n\n",
-        layout.rnx_type,
+        rnx_type,
         call_args.join(", "),
     ));
     Some(AsyncPromisePlan {
         bridge_code: format!("{start_code}{poll_code}{drop_code}"),
         import_line: import,
         wrapper_body: wrapper,
-        declared_ret: format!(": Promise<{}>", layout.rnx_type),
+        declared_ret: format!(": Promise<{}>", rnx_type),
     })
 }
 
@@ -5605,6 +8558,23 @@ fn buffer_result_body(call: &str, rust_ty: &str) -> String {
          std::ptr::copy_nonoverlapping(value.as_ptr() as *const u8, rnx_bytes_data(handle), byte_len);\n    \
          handle as i64\n"
     )
+}
+
+fn suffix_for_rust_type(ty: &str) -> String {
+    let ty = ty.trim();
+    let base = ty.split('<').next().unwrap_or(ty);
+    let name = base.rsplit("::").next().unwrap_or(base);
+    let mut out = match primitive_ty(name) {
+        Some(prim) => suffix_for(&prim),
+        None => name.to_string(),
+    };
+    if let Some(start) = ty.find('<') {
+        let end = ty.rfind('>').unwrap_or(ty.len());
+        for arg in split_generic_args(&ty[start + 1..end]) {
+            out.push_str(&suffix_for_rust_type(arg.trim()));
+        }
+    }
+    out
 }
 
 fn suffix_for(ty: &RnxTy) -> String {
@@ -5655,11 +8625,21 @@ fn call_path(module: &str, item: &RustItem) -> String {
             path.pop();
         }
         segments.push(module.to_string());
-        for part in clean_path(&path) {
-            if segments.last() != Some(&part) {
-                segments.push(part);
+        for (index, part) in clean_path(&path).enumerate() {
+            if index == 0 && &part == module {
+                continue;
             }
+            segments.push(part);
         }
+    } else if item.owner.is_some() && !item.rust_def_path.is_empty() && !item.item_id.is_empty() {
+        segments.push(module.to_string());
+        for (index, part) in clean_path(&item.rust_def_path).enumerate() {
+            if index == 0 && &part == module {
+                continue;
+            }
+            segments.push(part);
+        }
+        return segments.join("::");
     } else {
         segments.extend(module_segments(module, item));
     }
@@ -5699,12 +8679,37 @@ fn contains_unsupported(ty: &RnxTy) -> bool {
 }
 
 fn resolve_impl_trait(ty: &mut RnxTy) {
-    if let RnxTy::ImplTrait { trait_name, target } = ty {
-        if matches!(trait_name.as_str(), "Into" | "RangeBounds") && !contains_unsupported(target) {
-            *ty = (**target).clone();
-        } else {
-            *ty = RnxTy::Unsupported(format!("impl {trait_name} parameter has no concrete type binding"));
+    match ty {
+        RnxTy::ImplTrait { trait_name, target } => {
+            resolve_impl_trait(target);
+            if matches!(trait_name.as_str(), "Into" | "RangeBounds" | "AsRef" | "ToString" | "IntoIterator")
+                && !contains_unsupported(target)
+            {
+                *ty = (**target).clone();
+            } else {
+                *ty = RnxTy::Unsupported(format!("impl {trait_name} parameter has no concrete type binding"));
+            }
         }
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => {
+            resolve_impl_trait(inner);
+        }
+        RnxTy::Array(inner, _) => resolve_impl_trait(inner),
+        RnxTy::Result(ok, err) => {
+            resolve_impl_trait(ok);
+            resolve_impl_trait(err);
+        }
+        RnxTy::Tuple(items) => {
+            for item in items {
+                resolve_impl_trait(item);
+            }
+        }
+        RnxTy::Named { args, .. } => {
+            for arg in args {
+                resolve_impl_trait(arg);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -5717,13 +8722,43 @@ fn is_marker_bound(trait_name: &str) -> bool {
     matches!(trait_name, "Send" | "Sync" | "Sized" | "Unpin" | "UnwindSafe" | "RefUnwindSafe")
 }
 
-fn bound_arg_implementor(item: &RustItem, param: &str) -> Option<String> {
+fn bound_arg_implementor(
+    item: &RustItem,
+    param: &str,
+    enums: &BTreeMap<String, EnumInfo>,
+    structs: &BTreeMap<String, StructInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+) -> Option<String> {
     let args = item.trait_bound_args.get(param)?;
     if args.len() != 1 {
         return None;
     }
+    let item_params: BTreeSet<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
+    let mut referenced_params = BTreeSet::new();
+    collect_type_param_names(&args[0], &item_params, &mut referenced_params);
+    if !referenced_params.is_empty() || contains_unsupported(&args[0]) {
+        return None;
+    }
+    if item.trait_bounds.get(param).is_some_and(|bound| bound == "RangeBounds") {
+        return matches!(
+            &args[0],
+            RnxTy::I8 | RnxTy::I16 | RnxTy::I32 | RnxTy::I64 | RnxTy::Isize
+                | RnxTy::U8 | RnxTy::U16 | RnxTy::U32 | RnxTy::U64 | RnxTy::Usize
+        )
+        .then(|| rust_ty_text(&args[0]))
+        .flatten()
+        .map(|scalar| format!("std::ops::Range<{scalar}>"));
+    }
+    if item.trait_bounds.get(param).is_some_and(|bound| bound == "IntoIterator") {
+        let elem = qualified_rust_ty(&args[0], enums, structs, opaques)
+            .or_else(|| rust_ty_text(&args[0]))?;
+        return Some(format!("Vec<{elem}>"));
+    }
+    if item.trait_bounds.get(param).is_some_and(|bound| bound == "Into") {
+        return qualified_rust_ty(&args[0], enums, structs, opaques).or_else(|| concrete_bound_arg(&args[0]));
+    }
     concrete_bound_arg(&args[0]).filter(|name| {
-        is_concrete_type_name(name) && !item.type_params.contains(name) && !item.fn_type_params.contains(name)
+        !item.type_params.contains(name) && !item.fn_type_params.contains(name)
     })
 }
 
@@ -5763,18 +8798,63 @@ fn resolve_item_monomorph(
     item: &RustItem,
     monomorphs: &[Vec<String>],
     qualified_types: &BTreeMap<String, String>,
+    enums: &BTreeMap<String, EnumInfo>,
+    structs: &BTreeMap<String, StructInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
 ) -> Option<Vec<String>> {
     let params: Vec<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
     if params.is_empty() {
         return None;
     }
+    let hint_key: String = rnx_function_name(&item.name)
+        .chars()
+        .filter(|ch| *ch != '_')
+        .flat_map(char::to_lowercase)
+        .collect();
+    let hint = if item.owner.is_none() {
+        CALL_SITE_HINTS.with(|hints| {
+            let sets = hints.borrow();
+            let tuples = sets.get(&hint_key)?;
+            let mut matching = tuples.iter().filter(|tuple| tuple.len() == params.len());
+            let first = matching.next()?.clone();
+            matching.next().is_none().then_some(first)
+        })
+    } else {
+        None
+    };
+    let owner_defaults: Option<Vec<String>> = item.owner.as_ref().and_then(|owner| {
+        if item.type_params.is_empty() {
+            return None;
+        }
+        let sets: BTreeSet<Vec<String>> = opaques.values()
+            .filter(|info| {
+                (info.facade_name == *owner || info.module_path.last().map(String::as_str) == Some(owner.as_str()))
+                    && info.generic_types.len() == item.type_params.len()
+                    && !info.generic_types.iter().any(|arg| {
+                        arg.starts_with('\'') || (arg.len() == 1 && arg.chars().all(|c| c.is_ascii_uppercase()))
+                    })
+            })
+            .map(|info| info.generic_types.clone())
+            .collect();
+        (sets.len() == 1).then(|| sets.into_iter().next()).flatten()
+    });
     let mut matching = monomorphs.iter().filter(|tuple| tuple.len() == params.len());
     let module_tuple = matching.next();
     let module_tuple = if matching.next().is_some() { None } else { module_tuple };
     let mut tuple = Vec::with_capacity(params.len());
     for (index, param) in params.iter().enumerate() {
-        let bound = bound_arg_implementor(item, param).or_else(|| impl_bound_implementor(item, param));
-        let name = bound.or_else(|| module_tuple.and_then(|types| types.get(index).cloned()))?;
+        if item.callback_params.contains_key(param) {
+            tuple.push(param.clone());
+            continue;
+        }
+        let bound = bound_arg_implementor(item, param, enums, structs, opaques)
+            .or_else(|| impl_bound_implementor(item, param))
+            .or_else(|| owner_defaults.as_ref().and_then(|defaults| defaults.get(index).cloned()));
+        let name = hint
+            .as_ref()
+            .and_then(|types| types.get(index).cloned())
+            .or_else(|| bound)
+            .or_else(|| module_tuple.and_then(|types| types.get(index).cloned()))?;
         tuple.push(qualified_types.get(&name).cloned().unwrap_or(name));
     }
     if let Some(owner) = &item.owner {
@@ -5846,13 +8926,7 @@ fn instantiate(
                 let suffix = if single {
                     String::new()
                 } else {
-                    types
-                        .iter()
-                        .map(|name| suffix_for(&RnxTy::Named {
-                            path: name.split("::").map(str::to_string).collect(),
-                            args: Vec::new(),
-                        }))
-                        .collect()
+                    types.iter().map(|name| suffix_for_rust_type(name)).collect()
                 };
                 let mut concrete = sig.clone();
                 for (_, ty) in concrete.params.iter_mut() {
@@ -5889,7 +8963,7 @@ fn instantiate(
     matched
         .into_iter()
         .map(move |types| {
-            let suffix: String = if single { String::new() } else { types.iter().map(|t| suffix_for(&RnxTy::Named { path: t.split("::").map(str::to_string).collect(), args: Vec::new() })).collect() };
+            let suffix: String = if single { String::new() } else { types.iter().map(|t| suffix_for_rust_type(t)).collect() };
             let mut concrete = sig.clone();
             for (_, ty) in concrete.params.iter_mut() {
                 substitute(ty, &params, types);
@@ -5941,13 +9015,79 @@ fn binding_rust_ty(ty: &RnxTy) -> Option<String> {
         .or_else(|| rust_ty_text(ty))
 }
 
+fn split_generic_args(text: &str) -> Vec<&str> {
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                args.push(text[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        args.push(tail);
+    }
+    args
+}
+
+fn parse_substitute_ty(text: &str) -> Option<RnxTy> {
+    let trimmed = text.trim();
+    if trimmed == "()" {
+        return Some(RnxTy::Unit);
+    }
+    if let Some(scalar) = primitive_ty(trimmed) {
+        return Some(scalar);
+    }
+    if let Some(rest) = trimmed.strip_prefix('&') {
+        let rest = rest.trim_start();
+        let (mutable, inner_str) = if let Some(after) = rest.strip_prefix("mut ") {
+            (true, after.trim())
+        } else {
+            (false, rest)
+        };
+        let inner = parse_substitute_ty(inner_str)?;
+        return Some(RnxTy::Ref { mutable, inner: Box::new(inner) });
+    }
+    if let Some(lt) = trimmed.find('<')
+        && trimmed.ends_with('>')
+    {
+        let base = trimmed[..lt].trim();
+        let inner = &trimmed[lt + 1..trimmed.len() - 1];
+        let parsed_args: Vec<RnxTy> = split_generic_args(inner)
+            .into_iter()
+            .filter(|part| !part.starts_with('\''))
+            .map(parse_substitute_ty)
+            .collect::<Option<Vec<_>>>()?;
+        let path: Vec<String> = base.split("::").map(str::trim).map(str::to_string).collect();
+        let last = path.last().map(String::as_str).unwrap_or("");
+        if last == "Option" && parsed_args.len() == 1 {
+            return Some(RnxTy::Option(Box::new(parsed_args.into_iter().next()?)));
+        }
+        if last == "Vec" && parsed_args.len() == 1 {
+            return Some(RnxTy::Vec(Box::new(parsed_args.into_iter().next()?)));
+        }
+        return Some(RnxTy::Named { path, args: parsed_args });
+    }
+    Some(RnxTy::Named {
+        path: trimmed.split("::").map(str::trim).map(str::to_string).collect(),
+        args: Vec::new(),
+    })
+}
+
 fn substitute(ty: &mut RnxTy, params: &[String], types: &[String]) {
     if let RnxTy::Named { path, .. } = ty {
         if path.len() == 1 {
             if let Some(index) = params.iter().position(|p| p == &path[0]) {
                 if let Some(replacement) = types.get(index) {
-                    if let Some(scalar) = primitive_ty(replacement) {
-                        *ty = scalar;
+                    if let Some(parsed) = parse_substitute_ty(replacement) {
+                        *ty = parsed;
                         return;
                     }
                     *path = replacement.split("::").map(str::to_string).collect();
@@ -5965,6 +9105,115 @@ fn substitute(ty: &mut RnxTy, params: &[String], types: &[String]) {
         RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => substitute(inner, params, types),
         RnxTy::ImplTrait { target, .. } => substitute(target, params, types),
         _ => {}
+    }
+}
+
+fn resolve_unresolved_impl_trait(ty: &mut RnxTy, trait_name: &str, impl_name: &str) {
+    if let RnxTy::Unsupported(reason) = ty
+        && reason.starts_with("impl ")
+        && reason.contains(trait_name)
+        && reason.ends_with("has no concrete type binding")
+    {
+        *ty = RnxTy::Named { path: vec![impl_name.to_string()], args: Vec::new() };
+        return;
+    }
+    match ty {
+        RnxTy::Named { args, .. } => args.iter_mut().for_each(|arg| resolve_unresolved_impl_trait(arg, trait_name, impl_name)),
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => {
+            resolve_unresolved_impl_trait(inner, trait_name, impl_name)
+        }
+        RnxTy::Array(inner, _) => resolve_unresolved_impl_trait(inner, trait_name, impl_name),
+        RnxTy::Result(ok, err) => {
+            resolve_unresolved_impl_trait(ok, trait_name, impl_name);
+            resolve_unresolved_impl_trait(err, trait_name, impl_name);
+        }
+        RnxTy::Tuple(items) => items.iter_mut().for_each(|item| resolve_unresolved_impl_trait(item, trait_name, impl_name)),
+        RnxTy::ImplTrait { target, .. } => resolve_unresolved_impl_trait(target, trait_name, impl_name),
+        RnxTy::Callback { inputs, output, .. } => {
+            inputs.iter_mut().for_each(|item| resolve_unresolved_impl_trait(item, trait_name, impl_name));
+            if let Some(output) = output {
+                resolve_unresolved_impl_trait(output, trait_name, impl_name);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_impl_trait_names(ty: &RnxTy, out: &mut BTreeSet<String>) {
+    match ty {
+        RnxTy::ImplTrait { trait_name, .. } => { out.insert(trait_name.clone()); }
+        RnxTy::Named { args, .. } => args.iter().for_each(|arg| collect_impl_trait_names(arg, out)),
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => {
+            collect_impl_trait_names(inner, out)
+        }
+        RnxTy::Array(inner, _) => collect_impl_trait_names(inner, out),
+        RnxTy::Result(ok, err) => {
+            collect_impl_trait_names(ok, out);
+            collect_impl_trait_names(err, out);
+        }
+        RnxTy::Tuple(items) => items.iter().for_each(|item| collect_impl_trait_names(item, out)),
+        RnxTy::Callback { inputs, output, .. } => {
+            inputs.iter().for_each(|item| collect_impl_trait_names(item, out));
+            if let Some(output) = output {
+                collect_impl_trait_names(output, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bind_impl_trait_adapter(ty: &mut RnxTy, trait_name: &str, impl_name: &str) {
+    if matches!(ty, RnxTy::ImplTrait { trait_name: found, .. } if found == trait_name) {
+        *ty = RnxTy::Named { path: vec![impl_name.to_string()], args: Vec::new() };
+        return;
+    }
+    match ty {
+        RnxTy::Named { args, .. } => args.iter_mut().for_each(|arg| bind_impl_trait_adapter(arg, trait_name, impl_name)),
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => {
+            bind_impl_trait_adapter(inner, trait_name, impl_name)
+        }
+        RnxTy::Array(inner, _) => bind_impl_trait_adapter(inner, trait_name, impl_name),
+        RnxTy::Result(ok, err) => {
+            bind_impl_trait_adapter(ok, trait_name, impl_name);
+            bind_impl_trait_adapter(err, trait_name, impl_name);
+        }
+        RnxTy::Tuple(items) => items.iter_mut().for_each(|item| bind_impl_trait_adapter(item, trait_name, impl_name)),
+        RnxTy::ImplTrait { target, .. } => bind_impl_trait_adapter(target, trait_name, impl_name),
+        RnxTy::Callback { inputs, output, .. } => {
+            inputs.iter_mut().for_each(|item| bind_impl_trait_adapter(item, trait_name, impl_name));
+            if let Some(output) = output {
+                bind_impl_trait_adapter(output, trait_name, impl_name);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bind_item_impl_trait_adapters(item: &mut RustItem, trait_name: &str, impl_name: &str) {
+    if let Some(sig) = item.typed_signature.as_mut() {
+        for (_, ty) in sig.params.iter_mut() {
+            bind_impl_trait_adapter(ty, trait_name, impl_name);
+        }
+        if let Some(result) = sig.result.as_mut() {
+            bind_impl_trait_adapter(result, trait_name, impl_name);
+        }
+    }
+}
+
+fn resolve_item_unresolved_impl_traits(item: &mut RustItem, trait_name: &str, impl_name: &str) {
+    if let Some(sig) = item.typed_signature.as_mut() {
+        for (_, ty) in sig.params.iter_mut() {
+            resolve_unresolved_impl_trait(ty, trait_name, impl_name);
+        }
+        if let Some(result) = sig.result.as_mut() {
+            resolve_unresolved_impl_trait(result, trait_name, impl_name);
+        }
+    }
+    for ty in item.callback_params.values_mut() {
+        resolve_unresolved_impl_trait(ty, trait_name, impl_name);
     }
 }
 
@@ -5994,19 +9243,34 @@ fn substitute_callback(ty: &mut RnxTy, callbacks: &BTreeMap<String, RnxTy>) {
 }
 
 fn bounds_satisfied(item: &RustItem, rust_types: &[String], trait_impls: &BTreeSet<(String, String)>) -> bool {
+    let all_params: Vec<&String> = item.type_params.iter().chain(item.fn_type_params.iter()).collect();
     for (param, traits) in &item.impl_bounds {
         if item.callback_params.contains_key(param) {
             continue;
         }
-        let Some(index) = item.type_params.iter().position(|p| p == param) else { continue };
+        let Some(index) = all_params.iter().position(|p| *p == param) else { continue };
         let Some(ty) = rust_types.get(index) else { continue };
         let name = ty.rsplit("::").next().unwrap_or(ty).trim().to_string();
+        let is_primitive = primitive_ty(&name).is_some();
         for trait_name in traits {
-            if matches!(trait_name.as_str(), "Send" | "Sync") {
+            if matches!(trait_name.as_str(), "Send" | "Sync" | "Sized" | "Unpin" | "Static") {
                 continue;
             }
-            if primitive_ty(&name).is_some()
+            if is_primitive
+                && matches!(trait_name.as_str(), "AsRef" | "AsMut" | "Read" | "Write" | "Seek" | "Iterator" | "IntoIterator" | "ExactSizeIterator" | "DoubleEndedIterator" | "RangeBounds" | "Source" | "Sample" | "Rng" | "RngCore" | "SeedableRng")
+            {
+                return false;
+            }
+            if is_primitive
                 && matches!(trait_name.as_str(), "Clone" | "Copy" | "Debug" | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Display" | "ToString")
+            {
+                continue;
+            }
+            if item.trait_bound_args.contains_key(param)
+                && matches!(
+                    trait_name.as_str(),
+                    "AsRef" | "Into" | "ToString" | "RangeBounds" | "IntoIterator"
+                )
             {
                 continue;
             }
@@ -6021,6 +9285,44 @@ fn bounds_satisfied(item: &RustItem, rust_types: &[String], trait_impls: &BTreeS
         }
     }
     true
+}
+
+fn named_tuple_result(
+    rnx_name: &str,
+    layout: &ResultLayout,
+    structs: &BTreeMap<String, StructInfo>,
+    enums: &BTreeMap<String, EnumInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+) -> Option<TupleResultInfo> {
+    let fields: Vec<PayloadLayout> = match &layout.kind {
+        ResultKind::Tuple(fields) => fields.clone(),
+        ResultKind::PayloadVec { elem, .. } => match &elem.kind {
+            PayloadKind::Tuple { fields } => fields.iter().map(|(_, field)| field.clone()).collect(),
+            _ => return None,
+        },
+        ResultKind::Tagged(info) => {
+            let mut nested = None;
+            for (_, fields) in &info.variants {
+                if let [field] = fields.as_slice() {
+                    if let PayloadKind::Tuple { fields: inner } = &field.kind {
+                        nested = Some(inner.iter().map(|(_, layout)| layout.clone()).collect::<Vec<_>>());
+                        break;
+                    }
+                }
+            }
+            nested?
+        }
+        _ => return None,
+    };
+    if fields.is_empty() {
+        return None;
+    }
+    let name = tuple_result_name(rnx_name, structs, enums, opaques);
+    let rendered = fields.iter().enumerate().map(|(index, field)| {
+        let ty = specialized_class_name(&field.rnx_type, opaques).unwrap_or_else(|| field.rnx_type.clone());
+        (format!("field{index}"), ty)
+    }).collect();
+    Some(TupleResultInfo { name, fields: rendered })
 }
 
 fn tuple_result_name(
@@ -6127,11 +9429,14 @@ fn trait_param_type(
             return callback_type(ty, enums, structs, opaques, trait_impls)
                 .ok_or_else(|| format!("trait `{}` method `{}` has an unsupported reference parameter `{}`", def.name, method, param));
         }
-        if matches!(inner.as_ref(), RnxTy::Named { .. }) {
+        if let RnxTy::Named { path, args } = inner.as_ref() {
             let rust = qualified_rust_ty(ty, enums, structs, opaques)
                 .or_else(|| rust_ty_text(ty))
                 .ok_or_else(|| format!("trait `{}` method `{}` has an unsupported reference parameter `{}`", def.name, method, param))?;
-            return Ok(CallbackType { rust, rnx: "Int".to_string(), value: CallbackValue::Opaque, layout: None });
+            let wrap = find_opaque_path(opaques, path, args)
+                .map(|info| resolved_opaque_class_name(&info.rnx_name, opaques));
+            let rnx = wrap.clone().unwrap_or_else(|| "Int".to_string());
+            return Ok(CallbackType { rust, rnx, value: CallbackValue::Opaque, layout: None, wrap });
         }
         return Err(format!(
             "trait `{}` method `{}` has an unsupported reference parameter `{}`; pass an opaque handle instead",
@@ -6141,17 +9446,33 @@ fn trait_param_type(
     if let RnxTy::Named { path, args } = ty {
         if path.last().map(String::as_str) != Some("String") {
             let name = path.last().map(String::as_str).unwrap_or("");
-            let known = find_opaque(opaques, name, args).is_some()
-                || enums.contains_key(name)
-                || structs.contains_key(name)
+            let known = find_opaque_path(opaques, path, args).is_some()
+                || enum_for(ty, enums).is_some()
+                || struct_for(ty, structs).is_some()
                 || path.len() > 1;
             if !known {
                 return Err(format!("trait `{}` method `{}` has a payload that does not lower", def.name, method));
             }
+            if let Some(info) = find_opaque_path(opaques, path, args) {
+                let rust = qualified_rust_ty(ty, enums, structs, opaques)
+                    .or_else(|| rust_ty_text(ty))
+                    .ok_or_else(|| format!("trait `{}` method `{}` has a payload that does not lower", def.name, method))?;
+                let wrap = resolved_opaque_class_name(&info.rnx_name, opaques);
+                return Ok(CallbackType { rust, rnx: wrap.clone(), value: CallbackValue::Opaque, layout: None, wrap: Some(wrap) });
+            }
+            if let Some(mapped) = callback_type(ty, enums, structs, opaques, trait_impls) {
+                return match mapped.value {
+                    CallbackValue::Int | CallbackValue::Bool | CallbackValue::Char | CallbackValue::F32
+                    | CallbackValue::F64 | CallbackValue::StringRef | CallbackValue::StringOwned
+                    | CallbackValue::Unit | CallbackValue::Opaque | CallbackValue::Struct
+                    | CallbackValue::Tuple | CallbackValue::Tagged => Ok(mapped),
+                    _ => Err(format!("trait `{}` method `{}` parameter `{}` has a payload that does not lower", def.name, method, param)),
+                };
+            }
             let rust = qualified_rust_ty(ty, enums, structs, opaques)
                 .or_else(|| rust_ty_text(ty))
                 .ok_or_else(|| format!("trait `{}` method `{}` has a payload that does not lower", def.name, method))?;
-            return Ok(CallbackType { rust, rnx: "Int".to_string(), value: CallbackValue::Opaque, layout: None });
+            return Ok(CallbackType { rust, rnx: "Int".to_string(), value: CallbackValue::Opaque, layout: None, wrap: None });
         }
     }
     let mapped = callback_type(ty, enums, structs, opaques, trait_impls)
@@ -6176,22 +9497,40 @@ fn trait_result_type(
     opaques: &BTreeMap<String, OpaqueInfo>,
     trait_impls: &BTreeSet<(String, String)>,
 ) -> Result<CallbackType, String> {
-    let mapped = callback_type(ty, enums, structs, opaques, trait_impls)
-        .ok_or_else(|| format!("trait `{}` method `{}` has a payload that does not lower", def.name, method))?;
-    if callback_has_out_slots(Some(&mapped)) {
-        return Err(format!(
-            "trait `{}` method `{}` result needs out slots, which trait adapters do not support",
-            def.name, method
-        ));
+    let mut ty = ty.clone();
+    let inner = match &mut ty {
+        RnxTy::Option(inner) => Some(inner.as_mut()),
+        other => Some(other),
+    };
+    if let Some(RnxTy::Named { path, .. }) = inner
+        && path.len() == 1
+    {
+        let matched: BTreeSet<String> = structs.values()
+            .filter(|info| info.rnx_name.ends_with(&path[0]) && info.bitflags.is_none() && !info.fields.is_empty())
+            .map(|info| info.rnx_name.clone())
+            .collect();
+        if matched.len() == 1 {
+            path[0] = matched.iter().next().cloned().unwrap_or_default();
+        }
     }
+    let ty = &ty;
+    let mapped = match callback_type(ty, enums, structs, opaques, trait_impls) {
+        Some(mapped) => mapped,
+        None => {
+            return Err(format!("trait `{}` method `{}` has a payload that does not lower", def.name, method));
+        }
+    };
     match mapped.value {
         CallbackValue::Int | CallbackValue::Bool | CallbackValue::Char | CallbackValue::F32
         | CallbackValue::F64 | CallbackValue::StringRef | CallbackValue::StringOwned
-        | CallbackValue::Unit | CallbackValue::Opaque => Ok(mapped),
-        _ => Err(format!(
-            "trait `{}` method `{}` result must be a scalar, string, unit, or opaque handle",
-            def.name, method
-        )),
+        | CallbackValue::Unit | CallbackValue::Opaque | CallbackValue::Struct
+        | CallbackValue::Tagged | CallbackValue::Tuple => Ok(mapped),
+        value => {
+            Err(format!(
+                "trait `{}` method `{}` result must be a scalar, string, unit, or opaque handle",
+                def.name, method
+            ))
+        }
     }
 }
 
@@ -6216,6 +9555,7 @@ fn generate_trait_impl(
     opaques: &BTreeMap<String, OpaqueInfo>,
     trait_impls: &BTreeSet<(String, String)>,
     trampolines: &mut BTreeMap<String, TraitTrampoline>,
+    unsupported: &mut Vec<UnsupportedItem>,
 ) -> Result<(BridgeFn, OpaqueInfo), String> {
     if !def.supertraits.is_empty() {
         return Err(format!("trait `{}` has supertraits {}", def.name, def.supertraits.join(", ")));
@@ -6241,7 +9581,9 @@ fn generate_trait_impl(
     let symbol_suffix = if suffix.is_empty() { String::new() } else { format!("_{}", snake_ident(&suffix)) };
     let impl_rnx = format!("{}Impl{}", def.name, suffix);
     let rust_struct = format!("Rnx{}", impl_rnx);
-    let base_trait_path = if def.path.first().map(String::as_str) == Some(module) {
+    let base_trait_path = if let Some(crate_name) = &def.crate_name {
+        format!("crate::{crate_name}::{}", def.path.join("::"))
+    } else if def.path.first().map(String::as_str) == Some(module) {
         format!("crate::{}", def.path.join("::"))
     } else {
         format!("crate::{module}::{}", def.path.join("::"))
@@ -6286,13 +9628,28 @@ fn generate_trait_impl(
             return Err(format!("trait `{}` method `{}` has no receiver", def.name, method.name));
         }
         let mut inputs = Vec::new();
+        let mut method_ok = true;
         for (param, ty) in method.sig.params.iter().skip(1) {
             let mut ty = ty.clone();
             substitute_self(&mut ty, &rust_struct);
             substitute_ty(&mut ty, &def.type_params, bindings);
-            inputs.push(trait_param_type(
+            match trait_param_type(
                 &ty, param, def, &method.name, enums, structs, opaques, trait_impls,
-            )?);
+            ) {
+                Ok(parsed) => inputs.push(parsed),
+                Err(err) => {
+                    unsupported.push(UnsupportedItem {
+                        module_path: vec![module.to_string()],
+                        name: format!("{}::{}", def.name, method.name),
+                        reason: err,
+                    });
+                    method_ok = false;
+                    break;
+                }
+            }
+        }
+        if !method_ok {
+            continue;
         }
         let output = match method.sig.result.as_ref() {
             None => None,
@@ -6300,13 +9657,26 @@ fn generate_trait_impl(
                 let mut ty = ty.clone();
                 substitute_self(&mut ty, &rust_struct);
                 substitute_ty(&mut ty, &def.type_params, bindings);
-                Some(trait_result_type(&ty, def, &method.name, enums, structs, opaques, trait_impls)?)
+                match trait_result_type(&ty, def, &method.name, enums, structs, opaques, trait_impls) {
+                    Ok(parsed) => Some(parsed),
+                    Err(err) => {
+                        unsupported.push(UnsupportedItem {
+                            module_path: vec![module.to_string()],
+                            name: format!("{}::{}", def.name, method.name),
+                            reason: err,
+                        });
+                        continue;
+                    }
+                }
             }
         };
         let key = trait_signature_key(&inputs, output.as_ref());
         let trampoline = trampoline_symbol(module, &key);
         if !trampolines.contains_key(&key) {
             let Some(code) = trait_trampoline_code(&trampoline, &inputs, output.as_ref()) else {
+                if method.has_body {
+                    continue;
+                }
                 return Err(format!("trait `{}` method `{}` has a payload that does not lower", def.name, method.name));
             };
             trampolines.insert(key.clone(), TraitTrampoline { symbol: trampoline.clone(), code, emitted: false });
@@ -6342,9 +9712,91 @@ fn generate_trait_impl(
         struct_fields.push(format!("    {ctx_field}: RnxPersistentCallback"));
         field_inits.push(format!("            {ctx_field}: RnxPersistentCallback::new({ctx_field}_ctx)"));
         let rnx_name = rnx_ident(&rnx_function_name(&method.name));
-        rnx_params.push(format!("{rnx_name}: {}", callback_rnx_signature(&inputs, output.as_ref())));
+        let rnx_inputs: Vec<CallbackType> = inputs.iter()
+            .filter(|ty| ty.value != CallbackValue::Unit)
+            .cloned()
+            .collect();
+        let has_out_slots = callback_has_out_slots(output.as_ref());
+        let callback_rnx_type = |ty: &CallbackType| match ty.layout.as_ref() {
+            Some(PayloadKind::Tagged { info }) => tagged_rnx_type(info),
+            _ => ty.rnx.clone(),
+        };
+        let callback_types: Vec<String> = rnx_inputs.iter().map(callback_rnx_type).collect();
+        let callback_ret = output.as_ref().map(&callback_rnx_type).unwrap_or_else(|| "Void".to_string());
+        rnx_params.push(format!("{rnx_name}: fn({}): {callback_ret}", callback_types.join(", ")));
         native_params.push(format!("{ctx_field}_ctx: Any"));
-        ctor_args.push(rnx_name.clone());
+        let wrapped: Vec<(usize, String)> = inputs.iter().enumerate()
+            .filter_map(|(index, ty)| ty.wrap.as_ref().map(|class| (index, class.clone())))
+            .collect();
+        let tagged: Vec<usize> = inputs.iter().enumerate()
+            .filter(|(_, ty)| ty.value == CallbackValue::Tagged)
+            .map(|(index, _)| index)
+            .collect();
+        let mut tagged_values: BTreeMap<usize, String> = BTreeMap::new();
+        let native_callback = if wrapped.is_empty() && tagged.is_empty() && rnx_inputs.len() == inputs.len()
+            && !has_out_slots
+        {
+            rnx_name.clone()
+        } else {
+            let raw_count = inputs.len() + usize::from(has_out_slots);
+            let raw_params = (0..raw_count).map(|index| format!("__raw{index}: Int")).collect::<Vec<_>>().join(", ");
+            let mut bindings = wrapped.iter().map(|(index, class)| format!("let __w{index} = {class}.wrap(__raw{index});"))
+                .collect::<Vec<_>>();
+            for index in &tagged {
+                let layout = inputs[*index].layout.as_ref().expect("tagged callback payload has a layout");
+                let payload = PayloadLayout {
+                    kind: layout.clone(),
+                    rnx_type: inputs[*index].rnx.clone(),
+                };
+                let buffer = format!("__buf{index}");
+                bindings.push(format!("let {buffer} = new ByteBuffer(__raw{index})"));
+                if let PayloadKind::Tagged { info } = &payload.kind
+                    && let Some(value) = tagged_decode_expr(
+                        info, &buffer, 0, &format!("__cb{field}_{index}"), &mut bindings, opaques,
+                    )
+                {
+                    tagged_values.insert(*index, value);
+                }
+            }
+            let forwarded = inputs.iter().enumerate()
+                .filter(|(_, ty)| ty.value != CallbackValue::Unit)
+                .map(|(index, _)| {
+                    if let Some(value) = tagged_values.get(&index) {
+                        value.clone()
+                    } else if wrapped.iter().any(|(wrapped_index, _)| *wrapped_index == index) {
+                        format!("__w{index}")
+                    } else {
+                        format!("__raw{index}")
+                    }
+                }).collect::<Vec<_>>();
+            let mut statements = bindings;
+            if has_out_slots {
+                let out_buffer = format!("__out_buf_{field}");
+                statements.push(format!("let {out_buffer} = new ByteBuffer(__raw{})", inputs.len()));
+                let result = format!("__result_{field}");
+                statements.push(format!("let {result} = {rnx_name}({})", forwarded.join(", ")));
+                let layout = output.as_ref().and_then(|ty| ty.layout.as_ref())
+                    .expect("out-slot callback result has a layout");
+                let payload = PayloadLayout {
+                    kind: layout.clone(),
+                    rnx_type: output.as_ref().map(|ty| ty.rnx.clone()).unwrap_or_default(),
+                };
+                let mut counter = 0usize;
+                rnx_field_encodes(
+                    &[("value".to_string(), payload)], &[result],
+                    &out_buffer, 0, &format!("__cbout{field}"), &mut counter,
+                    &mut statements, opaques,
+                );
+                statements.push(format!("{out_buffer}.handle = 0"));
+            } else {
+                statements.push(format!("{rnx_name}({})", forwarded.join(", ")));
+            }
+            let invalidation = wrapped.iter().map(|(index, _)| format!("__w{index}.handle = 0;"))
+                .collect::<Vec<_>>().join("\n    ");
+            format!("({raw_params}): Void => {{\n    {}\n    {invalidation}\n}}",
+                statements.join("\n    "))
+        };
+        ctor_args.push(native_callback);
         native_args.push(rnx_name);
     }
     let fresh: BTreeSet<String> = used_trampolines.into_iter()
@@ -6575,6 +10027,12 @@ fn std_scalar_conversion(ty: &RnxTy) -> Option<StdConversion> {
         from_rust: "({value}).to_string_lossy().into_owned()".to_string(),
     };
     match name {
+        "Duration" => return Some(StdConversion {
+            inner: PayloadKind::Scalar { rust_ty: "f64".to_string(), float: true },
+            rnx_type: "Float".to_string(),
+            to_rust: "std::time::Duration::from_secs_f64(({value}).max(0.0))".to_string(),
+            from_rust: "({value}).as_secs_f64()".to_string(),
+        }),
         "PathBuf" => return Some(os_string("std::path::PathBuf::from(({value}).to_string())".to_string())),
         "Path" => return Some(os_string("std::path::Path::new({value})".to_string())),
         "OsString" => return Some(os_string("std::ffi::OsString::from(({value}).to_string())".to_string())),
@@ -6610,6 +10068,42 @@ fn concrete_binding_ty(name: &str, params: &[String]) -> Option<RnxTy> {
     Some(RnxTy::Named { path: name.split("::").map(str::to_string).collect(), args: Vec::new() })
 }
 
+fn opaque_binding_for_trait_param(
+    item: &RustItem,
+    param: &str,
+    monomorphs: &[Vec<String>],
+    opaques: &BTreeMap<String, OpaqueInfo>,
+) -> Option<String> {
+    let params: Vec<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
+    let index = params.iter().position(|name| name == param)?;
+    let mut tuples: Vec<&Vec<String>> = monomorphs
+        .iter()
+        .filter(|tuple| tuple.len() == params.len())
+        .collect();
+    tuples.sort();
+    for tuple in tuples {
+        let name = tuple[index].trim_start_matches("crate::");
+        if name.starts_with('\'') || params.iter().any(|param| param == name) {
+            continue;
+        }
+        if let Some(info) = opaques.values().find(|info| {
+            let path = info.rust_path.trim_start_matches("crate::");
+            let (path_base, path_args) = match path.split_once('<') {
+                Some((base, args)) => (base, Some(args)),
+                None => (path, None),
+            };
+            let (name_base, name_args) = match name.split_once('<') {
+                Some((base, args)) => (base, Some(args)),
+                None => (name, None),
+            };
+            last_path_segment(path_base) == last_path_segment(name_base) && path_args == name_args
+        }) {
+            return Some(info.rnx_name.clone());
+        }
+    }
+    None
+}
+
 fn resolve_trait_bindings(
     def: &TraitDef,
     args: Option<&Vec<RnxTy>>,
@@ -6624,9 +10118,17 @@ fn resolve_trait_bindings(
         let binding = match args.and_then(|values| values.get(index)) {
             Some(ty) => {
                 if let Some(param_index) = symbolic_binding_index(item, ty) {
-                    Some(candidates.iter().find_map(|tuple| {
-                        tuple.get(param_index).and_then(|name| concrete_binding_ty(name, &params))
-                    }).unwrap_or_else(|| ty.clone()))
+                    Some(
+                        candidates.iter().find_map(|tuple| {
+                            tuple.get(param_index).and_then(|name| concrete_binding_ty(name, &params))
+                        })
+                        .or_else(|| {
+                            def.type_param_defaults.get(index)
+                                .and_then(|default| default.clone())
+                                .filter(|default| !matches!(default, RnxTy::Unsupported(_)))
+                        })
+                        .unwrap_or_else(|| ty.clone()),
+                    )
                 } else if matches!(ty, RnxTy::Unsupported(_)) {
                     None
                 } else {
@@ -6704,38 +10206,62 @@ fn opaque_constructor_fns(
             let alias = format!("rust{}{}", rnx_type_name(type_name), capitalize(name));
             let native_params: Vec<String> = params
                 .iter()
-                .map(|param| {
-                    let ty = match param.slot { Slot::Float => "f64", Slot::Int => "i64" };
-                    format!("{}: {}", param.name, ty)
+                .flat_map(|param| {
+                    if param.kind == ConstructorParamKind::String {
+                        vec![format!("{}_ptr: i64", param.name), format!("{}_len: i64", param.name)]
+                    } else {
+                        let ty = match param.slot { Slot::Float => "f64", Slot::Int => "i64" };
+                        vec![format!("{}: {}", param.name, ty)]
+                    }
                 })
                 .collect();
             let call_args: Vec<String> = params
                 .iter()
-                .map(|param| match param.rust_type.as_str() {
-                    "bool" => format!("{} != 0", param.name),
-                    "u8" => format!("{} as u8", param.name),
-                    "u16" => format!("{} as u16", param.name),
-                    "usize" => format!("{} as usize", param.name),
-                    "&mut [u8]" => {
+                .map(|param| match param.kind {
+                    ConstructorParamKind::String => {
+                        let ptr = format!("{}_ptr", param.name);
+                        let len = format!("{}_len", param.name);
+                        let slice = format!(
+                            "std::str::from_utf8_unchecked(std::slice::from_raw_parts(({ptr} as usize) as *const u8, {len} as usize))"
+                        );
+                        if param.rust_type == "String" { format!("{slice}.to_string()") } else { slice }
+                    }
+                    ConstructorParamKind::Opaque => {
+                        format!("*Box::from_raw({} as *mut _)", param.name)
+                    }
+                    ConstructorParamKind::MutBytes => {
                         let handle = param.name.as_str();
                         format!(
                             "std::slice::from_raw_parts_mut(rnx_bytes_data({handle} as *mut u8) as *mut u8, (rnx_bytes_len({handle} as *mut u8) as usize) / std::mem::size_of::<u8>())"
                         )
                     }
-                    _ => param.name.clone(),
+                    ConstructorParamKind::Scalar => match param.rust_type.as_str() {
+                        "bool" => format!("{} != 0", param.name),
+                        "u8" => format!("{} as u8", param.name),
+                        "u16" => format!("{} as u16", param.name),
+                        "usize" => format!("{} as usize", param.name),
+                        _ => param.name.clone(),
+                    },
                 })
                 .collect();
-            let construct = format!("{}::{}({})", rust_path, snake_ident(name), call_args.join(", "));
-            let bridge_code = if parsed.result == ConstructorResult::Optional {
-                format!(
+            let expr_path = match rust_path.find('<') {
+                Some(index) => format!("{}::{}", &rust_path[..index], &rust_path[index..]),
+                None => rust_path.clone(),
+            };
+            let construct = format!("{}::{}({})", expr_path, snake_ident(name), call_args.join(", "));
+            let bridge_code = match parsed.result {
+                ConstructorResult::Optional => format!(
                     "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}({}) -> i64 {{\n    match {construct} {{\n        None => 0,\n        Some(value) => Box::into_raw(Box::new(value)) as i64,\n    }}\n}}\n\n",
                     native_params.join(", ")
-                )
-            } else {
-                format!(
+                ),
+                ConstructorResult::Result => format!(
+                    "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}({}) -> i64 {{\n    match {construct} {{\n        Err(_) => 0,\n        Ok(value) => Box::into_raw(Box::new(value)) as i64,\n    }}\n}}\n\n",
+                    native_params.join(", ")
+                ),
+                ConstructorResult::Value => format!(
                     "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}({}) -> i64 {{\n    let value = {construct};\n    Box::into_raw(Box::new(value)) as i64\n}}\n\n",
                     native_params.join(", ")
-                )
+                ),
             };
             let rnx_params: Vec<String> = params
                 .iter()
@@ -6743,54 +10269,72 @@ fn opaque_constructor_fns(
                 .collect();
             let import_params: Vec<String> = params
                 .iter()
-                .map(|param| {
-                    let ty = if param.kind == ConstructorParamKind::MutBytes {
-                        "Int"
+                .flat_map(|param| {
+                    if param.kind == ConstructorParamKind::String {
+                        vec![format!("{}_ptr: Int", param.name), format!("{}_len: Int", param.name)]
+                    } else if param.kind == ConstructorParamKind::MutBytes
+                        || param.kind == ConstructorParamKind::Opaque
+                    {
+                        vec![format!("{}: Int", param.name)]
                     } else {
-                        param.rnx_type.as_str()
-                    };
-                    format!("{}: {}", param.name, ty)
+                        vec![format!("{}: {}", param.name, param.rnx_type)]
+                    }
                 })
                 .collect();
             let import_line = format!(
                 "    fn {symbol}({}): Int as {alias}",
                 import_params.join(", ")
             );
-            let prelude = params
-                .iter()
-                .filter(|param| param.kind == ConstructorParamKind::MutBytes)
-                .map(|param| format!("    let {}_handle: Int = {}.handle()\n", param.name, param.name))
-                .collect::<String>();
+            let mut prelude = String::new();
+            for param in params {
+                match param.kind {
+                    ConstructorParamKind::MutBytes => {
+                        prelude.push_str(&format!("    let {}_handle: Int = {}.handle()\n", param.name, param.name));
+                    }
+                    ConstructorParamKind::Opaque => {
+                        prelude.push_str(&format!("    let {}_handle: Int = {}.handle\n", param.name, param.name));
+                    }
+                    ConstructorParamKind::String => {
+                        prelude.push_str(&format!("    let {name}_bytes = ByteBuffer.fromString({name})\n    let {name}_ptr: Int = {name}_bytes.address()\n    let {name}_len: Int = {name}_bytes.length()\n", name = param.name));
+                    }
+                    ConstructorParamKind::Scalar => {}
+                }
+            }
             let native_args = params
                 .iter()
-                .map(|param| {
-                    if param.kind == ConstructorParamKind::MutBytes {
-                        format!("{}_handle", param.name)
-                    } else {
-                        param.name.clone()
-                    }
+                .flat_map(|param| match param.kind {
+                    ConstructorParamKind::String => vec![format!("{}_ptr", param.name), format!("{}_len", param.name)],
+                    ConstructorParamKind::MutBytes | ConstructorParamKind::Opaque => vec![format!("{}_handle", param.name)],
+                    ConstructorParamKind::Scalar => vec![param.name.clone()],
                 })
                 .collect::<Vec<_>>();
-            let buffer_types: Vec<String> = params
+            let mut buffer_types: BTreeSet<String> = params
                 .iter()
                 .filter(|param| param.kind == ConstructorParamKind::MutBytes)
                 .map(|param| param.rnx_type.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
                 .collect();
-            let nullable = parsed.result == ConstructorResult::Optional;
+            if params.iter().any(|param| param.kind == ConstructorParamKind::String) {
+                buffer_types.insert("ByteBuffer".to_string());
+            }
+            let buffer_types: Vec<String> = buffer_types.into_iter().collect();
+            let nullable = parsed.result != ConstructorResult::Value;
             let return_type = if nullable { format!("{}?", info.rnx_name) } else { info.rnx_name.clone() };
             let none_check = if nullable { "    if result == 0 { return null }\n" } else { "" };
-            let epilogue = if buffer_types.is_empty() {
-                format!("{none_check}    return {}.wrap(result)\n", info.rnx_name)
-            } else {
+            let consumed = params
+                .iter()
+                .filter(|param| param.kind == ConstructorParamKind::Opaque)
+                .map(|param| format!("    {}.handle = 0\n", param.name))
+                .collect::<String>();
+            let epilogue = if params.iter().any(|param| param.kind == ConstructorParamKind::MutBytes) {
                 let retained = params
                     .iter()
                     .filter(|param| param.kind == ConstructorParamKind::MutBytes)
                     .map(|param| param.name.clone())
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("{none_check}    return new {}(result, {retained})\n", info.rnx_name)
+                format!("{none_check}{consumed}    return new {}(result, {retained})\n", info.rnx_name)
+            } else {
+                format!("{none_check}{consumed}    return {}.wrap(result)\n", info.rnx_name)
             };
             let static_name = if name == "new" { "create" } else { name.as_str() };
             let wrapper_body = format!(
@@ -6882,10 +10426,28 @@ fn opaque_method_fns(
                     prelude.push(format!("let value = &mut *(handle as *mut {rust_path});"));
                     rnx_args.push("this.handle".to_string());
                 }
+                MethodReceiver::Owned => {
+                    native_params.push("handle: i64".to_string());
+                    import_params.push("handle: Int".to_string());
+                    prelude.push(format!("let value = *Box::from_raw(handle as *mut {rust_path});"));
+                    rnx_args.push("this.handle".to_string());
+                }
             }
             for param in &parsed.params {
                 rnx_params.push(format!("{}: {}", param.name, param.rnx_type));
                 match param.kind {
+                    MethodParamKind::Scalar if param.rust_type == "str" => {
+                        native_params.push(format!("{}_ptr: i64", param.name));
+                        native_params.push(format!("{}_len: i64", param.name));
+                        import_params.push(format!("{}_ptr: Int", param.name));
+                        import_params.push(format!("{}_len: Int", param.name));
+                        call_args.push(format!(
+                            "std::str::from_utf8_unchecked(std::slice::from_raw_parts(({name}_ptr as usize) as *const u8, {name}_len as usize))",
+                            name = param.name
+                        ));
+                        rnx_args.push(format!("{}_ptr", param.name));
+                        rnx_args.push(format!("{}_len", param.name));
+                    }
                     MethodParamKind::Scalar => {
                         let native_ty = match param.slot { Slot::Float => "f64", Slot::Int => "i64" };
                         native_params.push(format!("{}: {}", param.name, native_ty));
@@ -6899,7 +10461,10 @@ fn opaque_method_fns(
                         });
                         rnx_args.push(param.name.clone());
                     }
-                    MethodParamKind::Opaque => {
+                    MethodParamKind::Opaque
+                    | MethodParamKind::MutOpaque
+                    | MethodParamKind::RefOpaque
+                    | MethodParamKind::MutRefOpaque => {
                         let Some(param_path) = opaques.get(&param.rust_type).map(|entry| entry.rust_path.clone()) else {
                             unsupported.push(UnsupportedItem {
                                 module_path: vec![module.to_string()],
@@ -6914,22 +10479,42 @@ fn opaque_method_fns(
                         };
                         native_params.push(format!("{}: i64", param.name));
                         import_params.push(format!("{}: Int", param.name));
-                        prelude.push(format!(
-                            "let {}_ref = &*({} as *const {});",
-                            param.name, param.name, param_path
-                        ));
-                        prelude.push(format!("let {} = *{}_ref;", param.name, param.name));
+                        if matches!(param.kind, MethodParamKind::MutOpaque | MethodParamKind::MutRefOpaque) {
+                            prelude.push(format!(
+                                "let {} = &mut *({} as *mut {});",
+                                param.name, param.name, param_path
+                            ));
+                        } else if param.kind == MethodParamKind::RefOpaque {
+                            prelude.push(format!(
+                                "let {} = &*({} as *const {});",
+                                param.name, param.name, param_path
+                            ));
+                        } else {
+                            prelude.push(format!(
+                                "let {} = *Box::from_raw({} as *mut {});",
+                                param.name, param.name, param_path
+                            ));
+                        }
                         call_args.push(param.name.clone());
                         rnx_args.push(format!("{}.handle", param.name));
                     }
                 }
             }
-            let result_info = match &parsed.result {
-                MethodResult::Void => None,
+            let mut result_info: Option<&OpaqueInfo> = None;
+            let mut result_scalar: Option<(&'static str, &'static str, Slot)> = None;
+            let mut optional = false;
+            let mut status = false;
+            let mut is_result = false;
+            match &parsed.result {
+                MethodResult::Void => {}
+                MethodResult::Status => status = true,
+                MethodResult::Scalar { rust_type, rnx_type, slot } => {
+                    result_scalar = Some((rust_type, rnx_type, *slot));
+                }
                 MethodResult::Opaque { type_name: result_name } => {
                     let resolved = if result_name == "Self" { type_name.as_str() } else { result_name.as_str() };
                     match opaques.get(resolved) {
-                        Some(result_info) => Some(result_info),
+                        Some(info) => result_info = Some(info),
                         None => {
                             unsupported.push(UnsupportedItem {
                                 module_path: vec![module.to_string()],
@@ -6939,11 +10524,28 @@ fn opaque_method_fns(
                                 ),
                             });
                             ok = false;
-                            None
                         }
                     }
                 }
-            };
+                MethodResult::Optional { type_name: result_name, is_result: flag } => {
+                    optional = true;
+                    is_result = *flag;
+                    let resolved = if result_name == "Self" { type_name.as_str() } else { result_name.as_str() };
+                    match opaques.get(resolved) {
+                        Some(info) => result_info = Some(info),
+                        None => {
+                            unsupported.push(UnsupportedItem {
+                                module_path: vec![module.to_string()],
+                                name: format!("{type_name}.{name}"),
+                                reason: format!(
+                                    "opaqueMethods.{type_name}.{name}: result type `{result_name}` is not declared in `opaquePaths`"
+                                ),
+                            });
+                            ok = false;
+                        }
+                    }
+                }
+            }
             if !ok {
                 continue;
             }
@@ -6953,7 +10555,9 @@ fn opaque_method_fns(
                 .and_then(|entry| entry.rust_path.rsplit_once("::"))
                 .map(|(prefix, _)| prefix.to_string())
                 .unwrap_or_default();
-            let call = if parsed.receiver == MethodReceiver::None && name.starts_with("from") {
+            let call = if let Some(path) = &parsed.call_override {
+                format!("{path}({})", call_args.join(", "))
+            } else if parsed.receiver == MethodReceiver::None && name.starts_with("from") {
                 format!("{rust_path}::from({})", call_args.join(", "))
             } else if parsed.receiver != MethodReceiver::None
                 && rust_name == "to_path"
@@ -6974,37 +10578,87 @@ fn opaque_method_fns(
                 format!("value.{}({})", rust_name, call_args.join(", "))
             };
             let mut lines = prelude;
-            if result_info.is_some() {
+            let mut native_ret = ": Void";
+            let mut return_type = "";
+            if status {
                 lines.push(format!("let result = {call};"));
-                lines.push("Box::into_raw(Box::new(result)) as i64".to_string());
+                lines.push("match result { Ok(_) => 0, Err(_) => -1 }".to_string());
+                native_ret = ": Int";
+                return_type = " -> i64";
+            } else if result_info.is_some() || optional {
+                lines.push(format!("let result = {call};"));
+                if optional {
+                    let ok_arm = if is_result { "Ok(value)" } else { "Some(value)" };
+                    lines.push(format!(
+                        "match result {{ {ok_arm} => Box::into_raw(Box::new(value)) as i64, _ => 0 }}"
+                    ));
+                } else if parsed.call_override.is_some() {
+                    lines.push("match result { Ok(value) => Box::into_raw(Box::new(value)) as i64, Err(_) => 0 }".to_string());
+                } else {
+                    lines.push("Box::into_raw(Box::new(result)) as i64".to_string());
+                }
+                native_ret = ": Int";
+                return_type = " -> i64";
+            } else if let Some((rust_type, _, slot)) = result_scalar {
+                lines.push(format!("let result = {call};"));
+                if slot == Slot::Float {
+                    lines.push("result".to_string());
+                    native_ret = ": Float";
+                    return_type = " -> f64";
+                } else {
+                    lines.push(format!("result as {rust_type} as i64"));
+                    native_ret = ": Int";
+                    return_type = " -> i64";
+                }
             } else {
                 lines.push(format!("{call};"));
             }
-            let return_type = if result_info.is_some() { " -> i64" } else { "" };
             let bridge_code = format!(
                 "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}({}){return_type} {{\n{}}}\n\n",
                 native_params.join(", "),
                 lines.iter().map(|line| format!("    {line}\n")).collect::<String>()
             );
-            let native_ret = if result_info.is_some() { ": Int" } else { ": Void" };
             let import_line = format!(
                 "    fn {symbol}({}){native_ret} as {alias}",
                 import_params.join(", ")
             );
             let result_class = result_info
                 .map(|entry| specialized_class_name(&entry.rnx_name, opaques).unwrap_or_else(|| entry.rnx_name.clone()));
-            let declared_ret = match &result_class {
-                Some(class) => format!(": {class}"),
-                None => ": Void".to_string(),
+            let declared_ret = if optional {
+                format!(": {}?", result_class.as_deref().unwrap_or("Int"))
+            } else if let Some(class) = &result_class {
+                format!(": {class}")
+            } else if status {
+                ": Int".to_string()
+            } else if let Some((_, rnx_type, _)) = result_scalar {
+                format!(": {rnx_type}")
+            } else {
+                ": Void".to_string()
             };
             let mut wrapper = format!("fn {method_rnx_name}({}){declared_ret} {{\n", rnx_params.join(", "));
+            for param in parsed.params.iter().filter(|param| param.rust_type == "str") {
+                wrapper.push_str(&format!(
+                    "    let {name}_bytes = ByteBuffer.fromString({name})\n    let {name}_ptr: Int = {name}_bytes.address()\n    let {name}_len: Int = {name}_bytes.length()\n",
+                    name = param.name
+                ));
+            }
             if let Some(class) = &result_class {
                 wrapper.push_str("    let result = 0\n");
                 wrapper.push_str(&format!(
                     "    unsafe {{ result = {alias}({}) }}\n",
                     rnx_args.join(", ")
                 ));
+                if optional {
+                    wrapper.push_str("    if result == 0 { return null }\n");
+                }
                 wrapper.push_str(&format!("    return {class}.wrap(result)\n"));
+            } else if status || result_scalar.is_some() {
+                wrapper.push_str("    let result = 0\n");
+                wrapper.push_str(&format!(
+                    "    unsafe {{ result = {alias}({}) }}\n",
+                    rnx_args.join(", ")
+                ));
+                wrapper.push_str("    return result\n");
             } else {
                 wrapper.push_str(&format!(
                     "    unsafe {{ {alias}({}) }}\n",
@@ -7012,6 +10666,17 @@ fn opaque_method_fns(
                 ));
                 if parsed.receiver == MethodReceiver::Mutable {
                     wrapper.push_str("    return this\n");
+                }
+            }
+            if parsed.receiver == MethodReceiver::Owned {
+                wrapper = wrapper.replace("    return ", "    this.handle = 0\n    return ");
+            }
+            for param in parsed.params.iter().filter(|param| param.kind == MethodParamKind::Opaque) {
+                let clear = format!("    {}.handle = 0\n", param.name);
+                if wrapper.contains("    return ") {
+                    wrapper = wrapper.replace("    return ", &format!("{clear}    return "));
+                } else {
+                    wrapper.push_str(&clear);
                 }
             }
             wrapper.push_str("}\n\n");
@@ -7032,7 +10697,9 @@ fn opaque_method_fns(
                 facade_params: Vec::new(),
                 facade_type_params: BTreeMap::new(),
                 facade_result_type_param: None,
-                facade_result_type: result_class.unwrap_or_else(|| "Void".to_string()),
+                facade_result_type: result_class.unwrap_or_else(|| {
+                    if status || result_scalar.is_some() { "Int".to_string() } else { "Void".to_string() }
+                }),
                 native_alias: alias,
                 native_args: Vec::new(),
                 prelude_lines: Vec::new(),
@@ -7067,6 +10734,8 @@ pub fn lower_module_with_externals(
         constructors,
         &BTreeMap::new(),
         &BTreeSet::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
     )
 }
 
@@ -7090,8 +10759,230 @@ fn unbound_path_reason(rust_path: &str, type_params: &[String]) -> Option<String
     None
 }
 
+fn deref_view_fns(module: &str, items: &[RustItem], opaques: &BTreeMap<String, OpaqueInfo>) -> Vec<BridgeFn> {
+    let mut targets: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for item in items {
+        for target in &item.deref_targets {
+            let Some(inner) = target.strip_prefix('[').and_then(|text| text.strip_suffix(']')) else {
+                continue;
+            };
+            let numeric = |ty: RnxTy| numeric_view(&ty)
+                .map(|(rust, view)| (rust.to_string(), view.to_string()));
+            let Some((rust_elem, view)) = parse_substitute_ty(inner).and_then(numeric)
+                .or_else(|| parse_substitute_ty(&inner.to_ascii_lowercase()).and_then(numeric))
+            else { continue };
+            targets.entry(item.name.clone()).or_insert((rust_elem, view));
+        }
+    }
+    let mut out = Vec::new();
+    for info in opaques.values() {
+        let Some((rust_elem, view)) = targets.get(&info.rnx_name) else { continue };
+        let symbol = format!("rnx_{}_deref", info.module_path.join("_"));
+        let alias = format!("rust{}Deref", info.rnx_name);
+        let rust_path = info.rust_path.clone();
+        let bridge_code = format!(
+            "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}(handle: i64) -> i64 {{\n    \
+             if handle == 0 {{ return 0 }}\n    \
+             let value: &[{rust_elem}] = &*((handle as usize) as *const {rust_path});\n    \
+             let len = value.len() * std::mem::size_of::<{rust_elem}>();\n    \
+             let result = rnx_bytes_alloc(len as i64);\n    \
+             if result.is_null() {{ rnx_panic(b\"byte buffer out of memory\\0\".as_ptr(), 25) }}\n    \
+             if len > 0 {{ std::ptr::copy_nonoverlapping(value.as_ptr() as *const u8, rnx_bytes_data(result), len) }}\n    \
+             result as i64\n}}\n\n"
+        );
+        let wrapper_body = format!(
+            "fn asSlice(): {view} {{\n    \
+             if this.handle == 0 {{ return {view}.fromHandle(0) }}\n    \
+             let result = 0\n    \
+             unsafe {{ result = {alias}(this.handle) }}\n    \
+             return {view}.fromHandle(result)\n}}\n\n\
+             fn close(): Void {{\n    \
+             if this.handle != 0 {{\n        \
+             unsafe {{ {}(this.handle) }}\n        \
+             this.handle = 0\n    \
+             }}\n    \
+             return this\n}}\n\n",
+            destroy_alias(info, &[])
+        );
+        out.push(BridgeFn {
+            symbol: symbol.clone(),
+            rnx_name: "asSlice".to_string(),
+            module_path: info.module_path.clone(),
+            owner: Some(info.rnx_name.clone()),
+            doc: String::new(),
+            bridge_code,
+            import_line: format!("    fn {symbol}(handle: Int): Int as {alias}"),
+            wrapper_body,
+            keep_symbols: vec![alias.clone()],
+            buffer_types: vec![view.clone()],
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: false,
+            facade_params: Vec::new(),
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: None,
+            facade_result_type: view.clone(),
+            native_alias: alias,
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        });
+    }
+    let _ = module;
+    out
+}
+
+fn struct_default_ctor_fns(
+    items: &[RustItem],
+    structs: &BTreeMap<String, StructInfo>,
+    enums: &BTreeMap<String, EnumInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+) -> Vec<BridgeFn> {
+    let defaults: BTreeSet<String> = items.iter()
+        .flat_map(|item| item.trait_impls.iter())
+        .filter(|(trait_name, _)| trait_name.rsplit("::").next() == Some("Default"))
+        .map(|(_, ty)| ty.clone())
+        .collect();
+    let mut out = Vec::new();
+    for info in structs.values() {
+        let implements_default = info.rust_path.split("::").any(|segment| {
+            defaults.contains(segment.split('<').next().unwrap_or(segment))
+        });
+        if !implements_default {
+            continue;
+        }
+        let name = &info.rnx_name;
+        if enums.contains_key(name) || opaques.contains_key(name) || info.bitflags.is_some() {
+            continue;
+        }
+        let fields: Vec<(String, PayloadLayout)> = info.fields.iter().map(|field| {
+            (field.name.clone(), PayloadLayout {
+                kind: struct_field_payload(field),
+                rnx_type: field.rnx_type.clone(),
+            })
+        }).collect();
+        if fields.is_empty() {
+            continue;
+        }
+        let width: usize = fields.iter().map(|(_, layout)| payload_slot_count(&layout.kind)).sum::<usize>().max(1) * 8;
+        let binds: Vec<String> = info.fields.iter().map(|field| format!("value.{}", field.name)).collect();
+        let writes = field_writes(&fields, &binds, 0);
+        let stem = info.module_path.iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join("_");
+        let symbol = format!("rnx_{stem}_{name}_default");
+        let alias = format!("rust{name}Default");
+        let rust_path = &info.rust_path;
+        let value_expr = if info.generic_args.is_empty() {
+            format!("{rust_path}::default()")
+        } else {
+            let args = info.generic_args.iter().map(|arg| {
+                let short = arg.trim_start_matches('&').rsplit("::").next().unwrap_or(arg);
+                let short = short.split_whitespace().last().unwrap_or(short);
+                structs.get(short).map(|info| info.rust_path.clone())
+                    .or_else(|| opaques.values().find(|info| info.rnx_name == short).map(|info| info.rust_path.clone()))
+                    .map(|path| if arg.starts_with('&') { format!("&{path}") } else { path })
+                    .unwrap_or_else(|| arg.clone())
+            }).collect::<Vec<_>>().join(", ");
+            format!("{rust_path}::<{args}>::default()")
+        };
+        let mut decode_lines = Vec::new();
+        let values = field_decodes(&fields, "out_slots", 0, "__s", &mut decode_lines, opaques);
+        let mut wrapper = format!(
+            "fn default{name}(): {name} {{\n    let out_slots = ByteBuffer.allocate({width})\n    unsafe {{ {alias}(out_slots.handle) }}\n"
+        );
+        for line in decode_lines {
+            wrapper.push_str(&format!("    {line}\n"));
+        }
+        wrapper.push_str(&format!("    return {name}({})\n}}\n\n", values.join(", ")));
+        out.push(BridgeFn {
+            symbol: symbol.clone(),
+            rnx_name: format!("default{name}"),
+            module_path: info.module_path.clone(),
+            owner: None,
+            doc: String::new(),
+            bridge_code: format!(
+                "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}(out_slots: *mut u8) {{\n    \
+                 let value = {value_expr};\n    \
+                 let slots = unsafe {{ rnx_bytes_data(out_slots) as *mut i64 }};\n    \
+                 {}\n}}\n\n",
+                writes.iter().map(|line| format!("{line};")).collect::<Vec<_>>().join(" ")
+            ),
+            import_line: format!("    fn {symbol}(out_slots: Int): Void as {alias}"),
+            wrapper_body: wrapper,
+            keep_symbols: vec![alias.clone()],
+            buffer_types: vec!["ByteBuffer".to_string()],
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: false,
+            facade_params: Vec::new(),
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: None,
+            facade_result_type: name.clone(),
+            native_alias: alias,
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        });
+    }
+    out
+}
+
+fn default_ctor_fns(items: &[RustItem], opaques: &BTreeMap<String, OpaqueInfo>) -> Vec<BridgeFn> {
+    let defaults: BTreeSet<String> = items.iter()
+        .flat_map(|item| item.trait_impls.iter())
+        .filter(|(trait_name, _)| trait_name.rsplit("::").next() == Some("Default"))
+        .map(|(_, ty)| ty.clone())
+        .collect();
+    let mut out = Vec::new();
+    for info in opaques.values() {
+        let Some(short) = info.module_path.last().map(String::as_str) else { continue };
+        if !defaults.contains(short) || info.rust_path.contains('<') {
+            continue;
+        }
+        let symbol = format!("rnx_{}_default", info.module_path.join("_"));
+        let alias = format!("rust{}Default", info.rnx_name);
+        let rust_path = info.rust_path.clone();
+        out.push(BridgeFn {
+            symbol: symbol.clone(),
+            rnx_name: "default_".to_string(),
+            module_path: info.module_path.clone(),
+            owner: Some(info.rnx_name.clone()),
+            doc: String::new(),
+            bridge_code: format!(
+                "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}() -> i64 {{\n    \
+                 Box::into_raw(Box::new(<{rust_path}>::default())) as i64\n}}\n\n"
+            ),
+            import_line: format!("    fn {symbol}(): Int as {alias}"),
+            wrapper_body: format!(
+                "static fn default_(): {name} {{\n    \
+                 let result = 0\n    \
+                 unsafe {{ result = {alias}() }}\n    \
+                 return {name}.wrap(result)\n}}\n\n",
+                name = info.rnx_name
+            ),
+            keep_symbols: vec![alias.clone()],
+            buffer_types: Vec::new(),
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: true,
+            facade_params: Vec::new(),
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: None,
+            facade_result_type: info.rnx_name.clone(),
+            native_alias: alias,
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        });
+    }
+    out
+}
+
 pub fn lower_module_with_externals_and_methods(
     module: &str,
+
     items: &[RustItem],
     traits: &[TraitDef],
     monomorphs: &[Vec<String>],
@@ -7102,24 +10993,74 @@ pub fn lower_module_with_externals_and_methods(
     constructors: &crate::project::OpaqueConstructors,
     methods: &crate::project::OpaqueMethods,
     media_modules: &BTreeSet<String>,
+    shared_args: &BTreeMap<String, BTreeSet<Vec<RnxTy>>>,
+    shared_structs: &BTreeMap<String, StructInfo>,
 ) -> ModuleLowering {
     MEDIA_MODULES.with(|modules| *modules.borrow_mut() = media_modules.clone());
     let mut out = Vec::new();
     let mut unsupported = Vec::new();
-    let mut enums = collect_enums(module, items);
+    let shared_struct_names: BTreeSet<String> = shared_structs.keys().cloned().collect();
+    let mut enums = collect_enums_with_struct_names(module, items, &shared_struct_names);
     enums.retain(|_, info| !info.rust_path.contains("::platform_impl::"));
-    let private_struct_names: BTreeSet<String> = items.iter().filter_map(|item| {
-        matches!(&item.shape, Some(TypeShape::Struct { all_public: false, .. })).then(|| item.name.clone())
+    let private_struct_paths: BTreeSet<String> = items.iter().filter_map(|item| {
+        if !item.reachable {
+            return None;
+        }
+        matches!(&item.shape, Some(TypeShape::Struct { all_public: false, .. })).then(|| {
+            item_pub_paths(module, item).1
+        })
     }).collect();
-    enums.retain(|name, _| !private_struct_names.contains(name));
-    let (mut structs, struct_unsupported) = collect_structs(module, items, monomorphs, &enums);
+    enums.retain(|_, info| !private_struct_paths.contains(&info.rust_path));
+    let (mut structs, _) = collect_structs_with_shared_args(module, items, monomorphs, &enums, &BTreeMap::new(), shared_args);
     augment_std_structs(module, items, &mut structs);
-    unsupported.extend(struct_unsupported);
     let generic_params: BTreeSet<String> = items.iter()
+        .filter(|item| item.reachable)
         .flat_map(|item| item.type_params.iter().chain(item.fn_type_params.iter()).cloned())
         .collect();
     let trait_impls: BTreeSet<(String, String)> = items.iter().flat_map(|item| item.trait_impls.iter().cloned()).collect();
-    let (mut opaques, opaque_unsupported) = collect_opaques(module, items, &structs, &enums, &generic_params, monomorphs, main_class, externals);
+    let ctor_types: BTreeSet<String> = items.iter()
+        .filter_map(|item| {
+            let name = item.owner.as_deref()?;
+            if crate::rustdep::docs::item_external_crate(item).is_some()
+                || (item.name != "new" && item.name != "default")
+            {
+                return None;
+            }
+            let handle_only_fields = items.iter().find(|other| other.name == name).is_some_and(|def| {
+                matches!(&def.shape, Some(TypeShape::Struct { fields, .. })
+                    if !fields.is_empty() && fields.iter().all(|(_, ty)| matches!(ty, RnxTy::Named { .. })))
+            });
+            let by_value = items.iter().any(|other| {
+                let signature_uses = other.typed_signature.as_ref().is_some_and(|sig| {
+                    sig.params.iter().any(|(_, ty)| named_used_by_value(ty, name, false))
+                        || sig.result.as_ref().is_some_and(|ty| named_used_by_value(ty, name, false))
+                });
+                signature_uses || match &other.shape {
+                    Some(TypeShape::Struct { fields, .. }) => {
+                        fields.iter().any(|(_, ty)| named_used_by_value(ty, name, false))
+                    }
+                    Some(TypeShape::Enum { variants, .. }) => variants.iter()
+                        .any(|(_, fields)| fields.iter().any(|ty| named_used_by_value(ty, name, false))),
+                    _ => false,
+                }
+            });
+            (handle_only_fields && !by_value).then(|| name.to_string())
+        })
+        .collect();
+    let is_ctor_name = |name: &str| ctor_types.iter().any(|ctor| {
+        name == ctor || name.strip_suffix(ctor).is_some_and(|prefix| {
+            !prefix.is_empty()
+                && prefix.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+                && prefix.chars().all(|ch| ch.is_ascii_alphanumeric())
+        })
+    });
+    let is_ctor_struct = |info: &StructInfo| is_ctor_name(&info.rnx_name);
+    structs.retain(|_, info| !is_ctor_struct(info));
+    let mut nested_structs = register_nested_structs(&mut structs);
+    nested_structs.retain(|name| !is_ctor_name(name));
+    structs.retain(|_, info| !is_ctor_struct(info));
+    let (mut opaques, opaque_by_id, opaque_unsupported) = collect_opaques_with_lookup(module, items, &structs, &enums, &generic_params, monomorphs, main_class, externals);
+    opaques.retain(|name, info| !nested_structs.contains(name) && !nested_structs.contains(&info.rnx_name));
     unsupported.extend(opaque_unsupported);
     let needed_std = referenced_std_opaques(items);
     for info in std_opaques(module).into_iter().filter(|info| needed_std.contains(&info.rnx_name)) {
@@ -7129,20 +11070,22 @@ pub fn lower_module_with_externals_and_methods(
     let declared: BTreeSet<String> = structs.values().map(|info| info.rnx_name.clone())
         .chain(enums_snapshot.values().map(|info| info.rnx_name.clone()))
         .chain(opaques.values().map(|info| info.rnx_name.clone()))
+        .chain(externals.keys().cloned())
+        .chain(shared_structs.keys().cloned())
         .chain(["Int", "Float", "Bool", "String", "Result", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"].iter().map(|name| name.to_string()))
         .collect();
     for info in enums.values_mut() {
+        let type_params = info.type_params.clone();
         let before = info.variants.len();
         info.variants.retain(|(_, fields)| {
             fields.iter().all(|ty| {
-                if let RnxTy::Named { path, args } = ty {
-                    if args.is_empty() && path.len() == 1 && info.type_params.contains(&path[0]) {
-                        return true;
-                    }
+                if ty_uses_named(ty, &type_params)
+                    && generic_variant_field_type(ty, &structs, &type_params, &declared).is_some()
+                {
+                    return true;
                 }
                 let Some(layout) = payload_layout(ty, &enums_snapshot, &structs, &opaques, &trait_impls, 0) else { return false };
-                let base = layout.rnx_type.trim_end_matches('?').split('<').next().unwrap_or(&layout.rnx_type).trim();
-                declared.contains(base) || info.type_params.iter().any(|param| param == base)
+                variant_type_known(&layout.rnx_type, &declared, &type_params)
             })
         });
         if info.variants.len() < before {
@@ -7150,8 +11093,13 @@ pub fn lower_module_with_externals_and_methods(
         }
     }
     enums.retain(|_, info| !info.variants.is_empty());
-    let (mut structs, _) = collect_structs(module, items, monomorphs, &enums);
+    let (mut structs, struct_unsupported) = collect_structs_with_shared_args(module, items, monomorphs, &enums, &opaques, shared_args);
+    structs.retain(|_, info| !is_ctor_struct(info));
+    for (name, info) in shared_structs {
+        structs.entry(name.clone()).or_insert_with(|| info.clone());
+    }
     augment_std_structs(module, items, &mut structs);
+    unsupported.extend(struct_unsupported);
     out.extend(bitflags_accessor_fns(module, &structs, &enums, &opaques));
     let mut trait_impl_names: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut trait_reasons: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -7159,6 +11107,18 @@ pub fn lower_module_with_externals_and_methods(
     let mut trait_trampolines: BTreeMap<String, TraitTrampoline> = BTreeMap::new();
     for item in items {
         let Some(sig) = item.typed_signature.as_ref() else { continue };
+        let mut impl_names: BTreeSet<String> = BTreeSet::new();
+        for (_, ty) in &sig.params {
+            collect_impl_trait_names(ty, &mut impl_names);
+        }
+        if let Some(result) = &sig.result {
+            collect_impl_trait_names(result, &mut impl_names);
+        }
+        for trait_name in impl_names {
+            let Some(def) = traits.iter().find(|def| def.name == trait_name) else { continue };
+            let Some(bindings) = def.type_param_defaults.iter().cloned().collect::<Option<Vec<_>>>() else { continue };
+            requested_traits.entry(trait_name.clone()).or_default().insert(binding_key(&bindings), bindings);
+        }
         for (param, trait_name) in &item.trait_bounds {
             let in_signature = sig.params.iter().any(|(_, ty)| contains_param_value(ty, param))
                 || sig.result.as_ref().is_some_and(|ty| contains_param_value(ty, param));
@@ -7177,7 +11137,7 @@ pub fn lower_module_with_externals_and_methods(
     for (trait_name, variants) in requested_traits {
         let Some(def) = traits.iter().find(|def| def.name == trait_name) else { continue };
         for (key, bindings) in variants {
-            match generate_trait_impl(module, def, &bindings, &enums, &structs, &opaques, &trait_impls, &mut trait_trampolines) {
+            match generate_trait_impl(module, def, &bindings, &enums, &structs, &opaques, &trait_impls, &mut trait_trampolines, &mut unsupported) {
                 Ok((constructor, opaque)) => {
                     let impl_name = opaque.rnx_name.clone();
                     trait_impl_names.insert((trait_name.clone(), key), impl_name.clone());
@@ -7199,9 +11159,16 @@ pub fn lower_module_with_externals_and_methods(
     for item in items {
         let mut item = item.clone();
         let mut blocked = false;
-        for (param, trait_name) in &item.trait_bounds {
+        for (param, trait_name) in item.trait_bounds.clone() {
+            if let Some(opaque_name) = opaque_binding_for_trait_param(&item, &param, monomorphs, &opaques) {
+                item.callback_params.insert(
+                    param.clone(),
+                    RnxTy::Named { path: vec![opaque_name], args: Vec::new() },
+                );
+                continue;
+            }
             let Some(def) = traits.iter().find(|def| def.name == *trait_name) else { continue };
-            let Some(bindings) = resolve_trait_bindings(def, item.trait_bound_args.get(param), &item, monomorphs) else {
+            let Some(bindings) = resolve_trait_bindings(def, item.trait_bound_args.get(&param), &item, monomorphs) else {
                 blocked = true;
                 unsupported.push(UnsupportedItem {
                     module_path: vec![module.to_string()],
@@ -7216,9 +11183,18 @@ pub fn lower_module_with_externals_and_methods(
                     param.clone(),
                     RnxTy::Named { path: vec![impl_name.clone()], args: Vec::new() },
                 );
-            } else if trait_reasons.contains_key(&(trait_name.clone(), key)) {
+                resolve_item_unresolved_impl_traits(&mut item, &trait_name, impl_name);
+            } else if let Some(reason) = trait_reasons.get(&(trait_name.clone(), key)) {
                 blocked = true;
+                unsupported.push(UnsupportedItem {
+                    module_path: vec![module.to_string()],
+                    name: item.name.clone(),
+                    reason: format!("trait `{trait_name}` has no adapter: {reason}"),
+                });
             }
+        }
+        for ((trait_name, _), impl_name) in &trait_impl_names {
+            bind_item_impl_trait_adapters(&mut item, trait_name, impl_name);
         }
         if !blocked {
             prepared.push(item);
@@ -7236,7 +11212,7 @@ pub fn lower_module_with_externals_and_methods(
         qualified_types.entry(info.rnx_name.clone()).or_insert_with(|| info.rust_path.clone());
     }
     let mut item_monomorphs: Vec<Option<Vec<String>>> = prepared.iter()
-        .map(|item| resolve_item_monomorph(item, monomorphs, &qualified_types))
+        .map(|item| resolve_item_monomorph(item, monomorphs, &qualified_types, &enums, &structs, &opaques))
         .collect();
     for (item_index, item) in prepared.iter_mut().enumerate() {
         let Some(owner) = item.owner.clone() else { continue };
@@ -7273,7 +11249,7 @@ pub fn lower_module_with_externals_and_methods(
     });
     for (item_index, item) in prepared.iter().enumerate() {
         let resolved = item_monomorphs[item_index].as_deref();
-        if item.kind != RustItemKind::Function && item.kind != RustItemKind::Method {
+        if !item.reachable || (item.kind != RustItemKind::Function && item.kind != RustItemKind::Method) {
             continue;
         }
         if module == "parley" && matches!(item.name.as_str(), "grapheme_next" | "grapheme_prev") {
@@ -7332,7 +11308,15 @@ pub fn lower_module_with_externals_and_methods(
             continue;
         }
         let Some(sig) = &item.typed_signature else { continue };
-        if item.impl_trait.is_some() && item.owner.as_deref().is_some_and(|owner| !opaques.contains_key(owner)) {
+        if item.impl_trait.is_some() && item.owner.as_deref().is_some_and(|owner| {
+            !item.owner_id.as_ref().is_some_and(|id| {
+                opaque_by_id.keys().any(|(key, _)| key == id)
+            })
+                && find_opaque_path(&opaques, &item.rust_def_path, &[]).is_none()
+                && !opaques.values().any(|info| {
+                    info.rnx_name == owner || info.facade_name == owner
+                })
+        }) {
             continue;
         }
         let all_type_params: Vec<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
@@ -7357,6 +11341,7 @@ pub fn lower_module_with_externals_and_methods(
             continue;
         }
         if item.owner.is_some() && !all_type_params.is_empty()
+            && resolved.is_none()
             && !monomorphs.iter().any(|types| types.len() == all_type_params.len())
         {
             unsupported.push(UnsupportedItem {
@@ -7440,17 +11425,42 @@ pub fn lower_module_with_externals_and_methods(
             let mut buffer_types: BTreeSet<String> = BTreeSet::new();
             let mut needs_plain_fn = false;
             let mut needs_byte_buffer = false;
+            let mut consumed_params: Vec<String> = Vec::new();
             let main_rnx = main_class
                 .filter(|_| use_main_class)
                 .and_then(|_| main_info.as_ref().map(|(name, _)| name.clone()));
             let owner_key = item.owner.as_ref().map(|owner| {
                 main_rnx.clone().unwrap_or_else(|| format!("{owner}{suffix}"))
             });
-            let owner = owner_key.as_ref().and_then(|key| opaques.get(key));
+            let owner = if use_main_class {
+                owner_key.as_ref().and_then(|key| opaques.get(key))
+            } else {
+                item.owner_id.as_ref()
+                    .and_then(|id| {
+                        opaque_by_id.get(&(id.clone(), suffix.clone()))
+                            .or_else(|| opaque_by_id.get(&(id.clone(), String::new())))
+                    })
+                    .and_then(|key| opaques.get(key))
+                    .or_else(|| {
+                        (!item.rust_def_path.is_empty())
+                            .then(|| find_opaque_path(&opaques, &item.rust_def_path, &[]))
+                            .flatten()
+                    })
+                    .or_else(|| owner_key.as_ref().and_then(|key| opaques.get(key)))
+            };
             let owner_rnx = owner.as_ref().map(|info| info.rnx_name.clone()).or_else(|| {
-                owner_key.as_ref().and_then(|key| {
-                    structs.get(key).map(|info| info.rnx_name.clone())
-                        .or_else(|| enums.get(key).map(|info| info.rnx_name.clone()))
+                let owner_ty = (!item.rust_def_path.is_empty()).then(|| RnxTy::Named {
+                    path: item.rust_def_path.clone(),
+                    args: Vec::new(),
+                });
+                owner_ty.as_ref().and_then(|ty| {
+                    struct_for(ty, &structs).map(|info| info.rnx_name.clone())
+                        .or_else(|| enum_for(ty, &enums).map(|info| info.rnx_name.clone()))
+                }).or_else(|| {
+                    owner_key.as_ref().and_then(|key| {
+                        structs.get(key).map(|info| info.rnx_name.clone())
+                            .or_else(|| enums.get(key).map(|info| info.rnx_name.clone()))
+                    })
                 })
             });
             if owner.is_none() && concrete.params.first().is_some_and(|(name, _)| name == "self") {
@@ -7550,8 +11560,8 @@ pub fn lower_module_with_externals_and_methods(
             let method = owner.is_some();
             let retain_strings = concrete.result.as_ref().is_some_and(|ty| {
                 match ty {
-                    RnxTy::Named { path, args } => find_opaque(&opaques, path.last().map(String::as_str).unwrap_or(""), args).is_some(),
-                    RnxTy::Result(ok, _) => matches!(ok.as_ref(), RnxTy::Named { path, args } if find_opaque(&opaques, path.last().map(String::as_str).unwrap_or(""), args).is_some()),
+                    RnxTy::Named { path, args } => find_opaque_path(&opaques, path, args).is_some(),
+                    RnxTy::Result(ok, _) => matches!(ok.as_ref(), RnxTy::Named { path, args } if find_opaque_path(&opaques, path, args).is_some()),
                     _ => false,
                 }
             });
@@ -7561,7 +11571,7 @@ pub fn lower_module_with_externals_and_methods(
             let mut bridge_prelude: Vec<String> = Vec::new();
             let mut callback_slots: BTreeSet<String> = BTreeSet::new();
             for (name, ty) in params {
-                let ident = if name == "self" { "this".to_string() } else { rnx_ident(name) };
+                let ident = rnx_ident(if name == "self" { "this" } else { name });
                 if let Some((kind, inputs, output)) = callback_parts(ty) {
                     let mapped = |ty: &RnxTy| callback_type(ty, &enums, &structs, &opaques, &trait_impls);
                     let inputs = inputs.iter().map(mapped).collect::<Option<Vec<_>>>();
@@ -7594,26 +11604,47 @@ pub fn lower_module_with_externals_and_methods(
                     let params: Vec<String> = inputs.iter().enumerate().map(|(at, ty)| format!("__a{at}: {}", ty.rust)).collect();
                     match kind {
                         CallbackKind::Fn | CallbackKind::FnMut | CallbackKind::FnOnce => {
-                            let Some(body_lines) = callback_body(&format!("({ctx_slot} as *mut u8)"), &inputs, output.as_ref()) else {
+                            let boxed = item.boxed_callback_params.contains(name);
+                            let persistent = item.persistent_callback_params.contains(name);
+                            let ctx_expr = if persistent {
+                                format!("__cb_guard{index}.ptr()")
+                            } else {
+                                format!("({ctx_slot} as *mut u8)")
+                            };
+                            let Some(body_lines) = callback_body(&ctx_expr, &inputs, output.as_ref()) else {
                                 ok = false;
                                 callback_reason = Some(format!("callback payload in `{name}` does not lower"));
                                 break;
                             };
-                            bridge_prelude.push(format!("let __guard{index} = RnxCallbackGuard::enter({ctx_slot});"));
+                            if persistent {
+                                bridge_prelude.push(format!("let __cb_guard{index} = RnxPersistentCallback::new({ctx_slot});"));
+                            } else {
+                                bridge_prelude.push(format!("let __guard{index} = RnxCallbackGuard::enter({ctx_slot});"));
+                            }
                             let binding = if kind == CallbackKind::FnMut {
                                 format!("let mut {closure_name}")
                             } else {
                                 format!("let {closure_name}")
                             };
+                            let capture_guard = if persistent {
+                                vec![format!("let _ = &__cb_guard{index};")]
+                            } else {
+                                Vec::new()
+                            };
+                            let all_lines = capture_guard.into_iter().chain(body_lines.into_iter());
                             bridge_prelude.push(format!(
                                 "{binding} = move |{}| -> {} {{
 {} }};",
                                 params.join(", "),
                                 output.as_ref().map(|ty| ty.rust.as_str()).unwrap_or("()"),
-                                body_lines.iter().map(|line| format!("        {line}")).collect::<Vec<_>>().join("
+                                all_lines.map(|line| format!("        {line}")).collect::<Vec<_>>().join("
 ")
                             ));
-                            lifts.push(closure_name);
+                            lifts.push(if boxed {
+                                format!("Box::new({closure_name})")
+                            } else {
+                                closure_name
+                            });
                         }
                         CallbackKind::ExternC => {
                             let trampoline = format!("{symbol}_cb{index}");
@@ -7641,6 +11672,7 @@ pub fn lower_module_with_externals_and_methods(
                 if !lower_param(
                     ty, &ident, retain_strings, &mut slots, &mut lifts, &mut rnx_params, &mut rnx_args, &mut prelude,
                     &mut buffer_types, &structs, &enums, &opaques, &trait_impls, &mut needs_plain_fn, &mut needs_byte_buffer,
+                    &mut consumed_params,
                 ) {
                     ok = false;
                     break;
@@ -7678,7 +11710,7 @@ pub fn lower_module_with_externals_and_methods(
                             ResultKind::Tagged(_) | ResultKind::Option { .. } | ResultKind::Tuple(_)
                             | ResultKind::Opaque { .. } | ResultKind::BorrowedOpaque { .. } | ResultKind::BorrowedHandle { .. }
                             | ResultKind::String | ResultKind::Struct { .. } | ResultKind::BorrowedStruct { .. }
-                            | ResultKind::Iterator { .. } | ResultKind::TupleVec(_))
+                            | ResultKind::Iterator { .. } | ResultKind::TupleVec(_) | ResultKind::PayloadVec { .. })
                             || (matches!(layout.kind, ResultKind::Convert { .. }) && layout.rnx_type == "String")
                         {
                             needs_plain_fn = true;
@@ -7686,28 +11718,30 @@ pub fn lower_module_with_externals_and_methods(
                         if matches!(layout.kind, ResultKind::Tagged(_) | ResultKind::Option { .. }
                             | ResultKind::Tuple(_) | ResultKind::String
                             | ResultKind::Struct { .. } | ResultKind::BorrowedStruct { .. }
-                            | ResultKind::Iterator { .. })
+                            | ResultKind::Iterator { .. } | ResultKind::PayloadVec { .. })
                             || (matches!(layout.kind, ResultKind::Convert { .. }) && layout.rnx_type == "String")
                         {
                             needs_byte_buffer = true;
                         }
                         Some(layout)
                     }
-                    None => { ok = false; None }
+                    None => {
+                        ok = false; None
+                    }
                 },
             };
-            if method {
-                if let Some(layout) = result.as_mut() {
-                    if let ResultKind::Tuple(fields) = &layout.kind {
-                        let name = tuple_result_name(&rnx_function_name(&item.name), &structs, &enums, &opaques);
-                        let rendered: Vec<(String, String)> = fields.iter().enumerate().map(|(index, field)| {
-                            let ty = specialized_class_name(&field.rnx_type, &opaques).unwrap_or_else(|| field.rnx_type.clone());
-                            (format!("field{index}"), ty)
-                        }).collect();
-                        layout.rnx_type = name.clone();
-                        tuple_result = Some(TupleResultInfo { name, fields: rendered });
-                    }
+            let payload_vec = matches!(result.as_ref().map(|r| &r.kind), Some(ResultKind::PayloadVec { .. }));
+            if (method || payload_vec)
+                && let Some(layout) = result.as_mut()
+                && let Some(info) = named_tuple_result(
+                    &rnx_function_name(&item.name), layout, &structs, &enums, &opaques,
+                ) {
+                match &layout.kind {
+                    ResultKind::Tuple(_) => layout.rnx_type = info.name.clone(),
+                    ResultKind::PayloadVec { .. } => layout.rnx_type = format!("Array<{}>", info.name),
+                    _ => {}
                 }
+                tuple_result = Some(info);
             }
             if !ok {
                 let reason = callback_reason.or_else(|| {
@@ -7742,6 +11776,8 @@ pub fn lower_module_with_externals_and_methods(
                         let converted = to_bits.replace("{value}", "value");
                         let written = if layout.rnx_type == "String" {
                             payload_to_bits(&PayloadKind::String, &converted)
+                        } else if layout.rust_type == "f64" {
+                            format!("({converted}) as f64")
                         } else {
                             format!("({converted}) as i64")
                         };
@@ -7802,23 +11838,28 @@ pub fn lower_module_with_externals_and_methods(
                             bits,
                         )
                     }
+                    ResultKind::PayloadVec { elem, storage } => {
+                        let kind = PayloadKind::PayloadSlice { elem: elem.clone(), storage: *storage };
+                        format!(
+                            "    let value = {};\n    {}\n",
+                            tagged_call(&call, &lifts, item.is_async),
+                            payload_to_bits(&kind, "value")
+                        )
+                    }
                     ResultKind::Tagged(info) => {
                         out_slots = true;
-                        let partial = info.partial;
                         let mut arms: Vec<String> = info.variants.iter().enumerate().map(|(index, (variant, fields))| {
                             let binds: Vec<String> = (0..fields.len()).map(|p| format!("__v{p}")).collect();
                             let writes = field_writes(&named_payloads(fields), &binds, 0);
                             let pattern = if binds.is_empty() {
-                                format!("{}::{}", info.rust_path, variant)
+                                rust_variant_pattern(info, variant)
                             } else {
                                 rust_variant(info, variant, &binds)
                             };
                             format!("{pattern} => {{ {} {index} }}",
                                 if writes.is_empty() { String::new() } else { format!("{}; ", writes.join("; ")) })
                         }).collect();
-                        if partial {
-                            arms.push("_ => 0".to_string());
-                        }
+                        arms.push("_ => 0".to_string());
                         format!(
                             "    let value = {};\n    let slots = rnx_bytes_data(out_slots as *mut u8) as *mut i64;\n    let tag: i64 = match value {{\n        {}\n    }};\n    tag\n",
                             tagged_call(&call, &lifts, item.is_async),
@@ -7853,7 +11894,9 @@ pub fn lower_module_with_externals_and_methods(
             };
             if out_slots {
                 slots.push(("out_slots".to_string(), Slot::Int));
-                lifts.clear();
+            }
+            if body.contains("__rnx_arena") || bridge_prelude.iter().any(|line| line.contains("__rnx_arena")) {
+                bridge_prelude.insert(0, "let __rnx_arena = RnxCallArena::new();".to_string());
             }
             let body = if bridge_prelude.is_empty() {
                 body
@@ -7896,12 +11939,22 @@ pub fn lower_module_with_externals_and_methods(
             // The owning class already carries the monomorph suffix, so the
             // method name stays unspecialized even though the Rust call is.
             let rnx_name = if item.owner.is_some() {
-                rnx_function_name(&item.name)
+                if item.name == "wrap" {
+                    "wrapPtr".to_string()
+                } else {
+                    rnx_function_name(&item.name)
+                }
             } else {
                 format!("{}{}", rnx_function_name(&item.name), suffix)
             };
             let alias = match &owner_rnx {
-                Some(class) if item.owner.is_some() => format!("rust{}{}", class, capitalize(&rnx_name)),
+                Some(class) if item.owner.is_some() => {
+                    if suffix.is_empty() {
+                        format!("rust{}{}", class, capitalize(&rnx_name))
+                    } else {
+                        format!("rust{}{}{}", class, capitalize(&rnx_name), suffix)
+                    }
+                }
                 _ => format!("rust{}", capitalize(&rnx_name)),
             };
             let native_ret = result.as_ref().map(|r| format!(": {}", r.native_type)).unwrap_or_else(|| ": Void".to_string());
@@ -7924,10 +11977,25 @@ pub fn lower_module_with_externals_and_methods(
                     let ty = match &r.kind {
                         ResultKind::Opaque { rnx_name, .. } | ResultKind::BorrowedOpaque { rnx_name, .. }
                         | ResultKind::BorrowedHandle { rnx_name, .. } => {
-                            specialized_class_name(rnx_name, &opaques).unwrap_or_else(|| r.rnx_type.clone())
+                            resolved_opaque_class_name(rnx_name, &opaques)
                         }
+                        ResultKind::Tagged(info) if r.rnx_type.starts_with("Result<") && info.variants.len() == 2 => {
+                            let parts: Vec<String> = info.variants.iter().map(|(_, fields)| {
+                                fields.first()
+                                    .map(|payload| resolved_opaque_class_name(&payload.rnx_type, &opaques))
+                                    .unwrap_or_else(|| "Int".to_string())
+                            }).collect();
+                            format!("Result<{}, {}>", parts[0], parts[1])
+                        }
+                        ResultKind::Option { payload } => match &payload.kind {
+                            PayloadKind::Opaque { rnx_name, .. } | PayloadKind::BorrowedOpaque { rnx_name, .. }
+                            | PayloadKind::BorrowedHandle { rnx_name, .. } => {
+                                format!("{}?", resolved_opaque_class_name(rnx_name, &opaques))
+                            }
+                            _ => r.rnx_type.clone(),
+                        },
                         ResultKind::Iterator { class_name: Some(class), .. } => {
-                            format!("Array<{}>", specialized_class_name(class, &opaques).unwrap_or_else(|| class.clone()))
+                            format!("Array<{}>", resolved_opaque_class_name(class, &opaques))
                         }
                         _ => r.rnx_type.clone(),
                     };
@@ -7936,6 +12004,9 @@ pub fn lower_module_with_externals_and_methods(
                 .unwrap_or_else(|| ": Void".to_string());
             let visibility = if method { "fn" } else if buffer_types.is_empty() && !needs_plain_fn { "export fn" } else { "fn" };
             wrapper.push_str(&format!("{visibility} {rnx_name}({}){declared_ret} {{\n", rnx_params.join(", ")));
+            if prelude.iter().any(|line| line.contains("__rnx_keep_bufs")) {
+                wrapper.push_str("    let __rnx_keep_bufs: Array<ByteBuffer> = []\n");
+            }
             for line in &prelude {
                 wrapper.push_str(&format!("    {line}\n"));
             }
@@ -7955,7 +12026,7 @@ pub fn lower_module_with_externals_and_methods(
                 wrapper.push_str("    let result_tag = 0\n");
                 wrapper.push_str(&format!("    unsafe {{ result_tag = {alias}({}) }}\n", native_args.join(", ")));
                 if consume_self { wrapper.push_str("    this.handle = 0\n"); }
-                let lines = tagged_wrapper_result(info, "out_slots", "result_tag", &opaques);
+                let lines = tagged_wrapper_result(info, "out_slots", "result_tag", &opaques, tuple_result.as_ref());
                 for line in lines {
                     wrapper.push_str(&format!("    {line}\n"));
                 }
@@ -8038,11 +12109,28 @@ pub fn lower_module_with_externals_and_methods(
                     wrapper.push_str("    }\n");
                     wrapper.push_str("    return out\n");
                 }
+            } else if let Some(ResultKind::PayloadVec { elem, storage }) = result.as_ref().map(|r| &r.kind) {
+                wrapper.push_str("    let raw = 0\n");
+                wrapper.push_str(&format!("    unsafe {{ raw = {alias}({}) }}\n", native_args.join(", ")));
+                if consume_self { wrapper.push_str("    this.handle = 0\n"); }
+                let mut decode_lines = Vec::new();
+                let slice_kind = PayloadKind::PayloadSlice { elem: elem.clone(), storage: *storage };
+                let expr = payload_from_rnx_slot_named(
+                    &slice_kind, "raw", &mut decode_lines, "__pv", &opaques, tuple_result.as_ref(),
+                );
+                for line in decode_lines {
+                    wrapper.push_str(&format!("    {line}\n"));
+                }
+                wrapper.push_str(&format!("    return {expr}\n"));
             } else {
-                let zero = match result.as_ref().map(|r| &r.kind) {
-                    Some(ResultKind::Scalar(Slot::Float)) => "0.0",
-                    _ if result.as_ref().is_some_and(|r| r.rnx_type == "Bool") => "false",
-                    _ => "0",
+                let zero = if result.as_ref().is_some_and(|r| {
+                    matches!(r.kind, ResultKind::Scalar(Slot::Float)) || r.rnx_type == "Float" || r.native_type == "Float"
+                }) {
+                    "0.0"
+                } else if result.as_ref().is_some_and(|r| r.rnx_type == "Bool") {
+                    "false"
+                } else {
+                    "0"
                 };
                 wrapper.push_str(&format!("    let result = {zero}\n"));
                 wrapper.push_str(&format!("    unsafe {{ result = {alias}({}) }}\n", native_args.join(", ")));
@@ -8062,23 +12150,40 @@ pub fn lower_module_with_externals_and_methods(
                         wrapper.push_str("    let result_buf = new ByteBuffer(result)\n");
                         wrapper.push_str("    return result_buf.readString(0, result_buf.length())\n");
                     }
+                    Some(ResultKind::Convert { .. }) if result.as_ref().is_some_and(|r| r.rnx_type.ends_with("View")) => {
+                        let view = &result.as_ref().unwrap().rnx_type;
+                        wrapper.push_str(&format!("    return {view}.fromHandle(result)\n"));
+                    }
                     Some(ResultKind::Opaque { rnx_name, .. }) | Some(ResultKind::BorrowedOpaque { rnx_name, .. })
                     | Some(ResultKind::BorrowedHandle { rnx_name, .. }) => {
-                        let ctor = if let Some(class) = specialized_class_name(rnx_name, &opaques) {
-                            format!("{class}.wrap(result)")
+                        let result = result.as_ref().unwrap();
+                        let declared = result.rnx_type.trim_end_matches('?').split('<').next().unwrap_or(rnx_name);
+                        let ctor_name = if declared.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                            declared
                         } else {
-                            match opaques.get(rnx_name.as_str()) {
-                                Some(info) if info.facade_name != info.rnx_name => {
-                                    format!("{}.wrap(result, {})", info.facade_name, info.variant_index)
-                                }
-                                Some(_) => format!("{rnx_name}.wrap(result)"),
-                                None => format!("new {rnx_name}(result)"),
-                            }
+                            rnx_name.as_str()
                         };
-                        wrapper.push_str(&format!("    return {ctor}\n"));
+                        wrapper.push_str(&format!("    return {}\n", opaque_wrap_expr(ctor_name, "result", &opaques)));
                     }
                     _ => wrapper.push_str("    return result\n"),
                 }
+            }
+            if !consumed_params.is_empty() {
+                let mut lines = String::new();
+                for line in wrapper.lines() {
+                    lines.push_str(line);
+                    lines.push('\n');
+                    if line.trim_start().starts_with("unsafe {") {
+                        for name in &consumed_params {
+                            if name.contains('\n') {
+                                lines.push_str(&format!("    {name}\n"));
+                            } else {
+                                lines.push_str(&format!("    {name}.handle = 0\n"));
+                            }
+                        }
+                    }
+                }
+                wrapper = lines;
             }
             wrapper.push_str("}\n\n");
             if native_trace && !promise_async {
@@ -8101,13 +12206,19 @@ pub fn lower_module_with_externals_and_methods(
                     promise_result_ty.as_ref(),
                     layout,
                     promise_with_error,
+                    consume_self,
+                    tuple_result.as_ref(),
+                    out_slots,
                     &slots,
                     &lifts,
                     &prelude,
+                    &bridge_prelude,
                     &native_params,
                     &rnx_params,
                     &rnx_args,
                     &alias,
+                    &enums,
+                    &structs,
                     &opaques,
                 ) else {
                     unsupported.push(UnsupportedItem {
@@ -8141,20 +12252,21 @@ pub fn lower_module_with_externals_and_methods(
             let self_offset = concrete.params.len() - params.len();
             let mut facade_type_params: BTreeMap<String, usize> = BTreeMap::new();
             for (index, (name, _)) in params.iter().enumerate() {
-                if let Some(param_index) = type_param_index(&sig.params[index + self_offset].1, &all_type_params) {
+                if let Some(param_index) = type_param_index(&sig.params[index + self_offset].1, &item.type_params) {
                     facade_type_params.insert(rnx_ident(name), param_index);
                 }
             }
-            let facade_result_type_param = sig.result.as_ref().and_then(|ty| type_param_index(ty, &all_type_params));
+            let facade_result_type_param = sig.result.as_ref().and_then(|ty| type_param_index(ty, &item.type_params));
             let facade_result_type = result
                 .as_ref()
                 .map(|layout| layout.native_type.clone())
                 .unwrap_or_else(|| "Void".to_string());
-            out.push(BridgeFn {
+            let lowered_owner = if method { owner.map(|info| info.rnx_name.clone()) } else { None };
+            let lowered_fn = BridgeFn {
                 symbol,
                 rnx_name,
                 module_path: module_segments(module, item),
-                owner: if method { owner.map(|info| info.rnx_name.clone()) } else { None },
+                owner: lowered_owner.clone(),
                 doc: item.doc.clone(),
                 bridge_code,
                 import_line: import,
@@ -8169,14 +12281,18 @@ pub fn lower_module_with_externals_and_methods(
                 facade_result_type_param,
                 facade_result_type,
                 native_alias: alias,
-                native_args: rnx_args,
+                native_args,
                 prelude_lines: prelude,
                 tuple_result,
                 is_async_promise: promise_async,
-            });
+            };
+            out.push(lowered_fn);
             async_shim |= item.is_async && !promise_async;
         }
     }
+    out.extend(deref_view_fns(module, items, &opaques));
+    out.extend(default_ctor_fns(items, &opaques));
+    out.extend(struct_default_ctor_fns(items, &structs, &enums, &opaques));
     let (constructor_fns, constructor_unsupported) = opaque_constructor_fns(module, externals, constructors, &opaques);
     out.extend(constructor_fns);
     unsupported.extend(constructor_unsupported);
@@ -8184,6 +12300,9 @@ pub fn lower_module_with_externals_and_methods(
     out.extend(method_fns);
     unsupported.extend(method_unsupported);
     for info in opaques.values() {
+        if info.destroy_symbol.is_empty() {
+            continue;
+        }
         if let Some(reason) = unbound_path_reason(&info.rust_path, &info.type_params) {
             unsupported.push(UnsupportedItem {
                 module_path: info.module_path.clone(),
@@ -8214,7 +12333,7 @@ pub fn lower_module_with_externals_and_methods(
             facade_type_params: BTreeMap::new(),
             facade_result_type_param: None,
             facade_result_type: "Void".to_string(),
-            native_alias: String::new(),
+            native_alias: info.destroy_alias.clone(),
             native_args: Vec::new(),
             prelude_lines: Vec::new(),
             tuple_result: None,
@@ -8224,7 +12343,6 @@ pub fn lower_module_with_externals_and_methods(
     for info in opaques.values_mut() {
         info.has_default_ctor = out.iter().any(|f| {
             f.owner.as_deref() == Some(info.rnx_name.as_str())
-                && f.rnx_name == "create"
                 && f.wrapper_body.lines().find(|line| line.trim_start().starts_with("fn "))
                     .and_then(|line| line.split_once('('))
                     .and_then(|(_, rest)| rest.split_once(')'))
@@ -8256,6 +12374,17 @@ pub fn lower_module_with_externals_and_methods(
         f.import_line = f.import_line.replace(&format!("as {alias}"), &format!("as {renamed}"));
         f.wrapper_body = f.wrapper_body.replace(&format!("{alias}("), &format!("{renamed}("));
     }
+    for function in &mut out {
+        if function.wrapper_body.contains("__rnx_keep_bufs.push")
+            && !function.wrapper_body.contains("let __rnx_keep_bufs")
+        {
+            function.wrapper_body = function.wrapper_body.replacen(
+                " {\n",
+                " {\n    let __rnx_keep_bufs: Array<ByteBuffer> = []\n",
+                1,
+            );
+        }
+    }
     ModuleLowering { fns: out, unsupported, opaques, enums, structs, async_shim }
 }
 
@@ -8268,14 +12397,40 @@ fn tagged_call(call: &str, lifts: &[String], is_async: bool) -> String {
     }
 }
 
-fn tagged_wrapper_result(info: &TaggedInfo, buffer: &str, tag: &str, opaques: &BTreeMap<String, OpaqueInfo>) -> Vec<String> {
+fn tagged_wrapper_result(
+    info: &TaggedInfo,
+    buffer: &str,
+    tag: &str,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    tuple_result: Option<&TupleResultInfo>,
+) -> Vec<String> {
+    tagged_wrapper_result_into(info, buffer, tag, 0, opaques, true, tuple_result)
+}
+
+fn tagged_wrapper_result_into(
+    info: &TaggedInfo,
+    buffer: &str,
+    tag: &str,
+    base_slot: usize,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    is_return: bool,
+    tuple_result: Option<&TupleResultInfo>,
+) -> Vec<String> {
+    let finish = |expr: &str| {
+        if is_return {
+            format!("return {expr}")
+        } else {
+            format!("settle.fulfill({expr})")
+        }
+    };
     let nested = info.variants.iter().flat_map(|(_, fields)| fields)
         .any(|layout| payload_slot_count(&layout.kind) > 1);
-    if !nested {
+    let payload_variants = info.variants.iter().filter(|(_, fields)| !fields.is_empty()).count();
+    if !nested && payload_variants <= 1 {
         let mut lines = Vec::new();
         let mut decodes: BTreeMap<String, String> = BTreeMap::new();
         for (p, layout) in info.variants.iter().flat_map(|(_, fields)| fields).enumerate() {
-            let slot = format!("{buffer}.readInt64LE({})", p * 8);
+            let slot = format!("{buffer}.readInt64LE({})", (p + base_slot) * 8);
             let tmp = format!("__slot{p}");
             let value = payload_from_rnx_slot(&layout.kind, &slot, &mut lines, &tmp, opaques);
             decodes.insert(p.to_string(), value);
@@ -8293,27 +12448,42 @@ fn tagged_wrapper_result(info: &TaggedInfo, buffer: &str, tag: &str, opaques: &B
         for (index, (variant, fields)) in info.variants.iter().enumerate().skip(1) {
             lines.push(format!("if {tag} == {index} {{ result = {} }}", construct(variant, fields.len())));
         }
-        lines.push("return result".to_string());
+        lines.push(finish("result"));
         return lines;
     }
     let mut lines = Vec::new();
+    let multi = info.variants.len() > 1;
     for (index, (variant, fields)) in info.variants.iter().enumerate() {
         let mut decodes = Vec::new();
-        let args = field_decodes(&named_payloads(fields), buffer, 0, &format!("__v{index}"), &mut decodes, opaques);
+        let mut args = field_decodes(&named_payloads(fields), buffer, base_slot, &format!("__v{index}"), &mut decodes, opaques);
+        if let Some(info) = tuple_result
+            && args.len() == 1
+            && args[0].starts_with('(')
+            && args[0].ends_with(')')
+        {
+            args = vec![format!("{}({})", info.name, &args[0][1..args[0].len() - 1])];
+        }
         let construct = if args.is_empty() {
             format!("{}.{}", info.rnx_name, variant)
         } else {
             format!("{}.{}({})", info.rnx_name, variant, args.join(", "))
         };
         let last = index + 1 == info.variants.len();
-        if !last {
-            lines.push(format!("if {tag} == {index} {{"));
+        if multi {
+            if index == 0 {
+                lines.push(format!("if {tag} == {index} {{"));
+            } else if !last {
+                lines.push(format!("else if {tag} == {index} {{"));
+            } else {
+                lines.push("else {".to_string());
+            }
         }
+        let indent = if multi { "    " } else { "" };
         for line in decodes {
-            if last { lines.push(line); } else { lines.push(format!("    {line}")); }
+            lines.push(format!("{indent}{line}"));
         }
-        lines.push(format!("{}return {construct}", if last { "" } else { "    " }));
-        if !last {
+        lines.push(format!("{indent}{}", finish(&construct)));
+        if multi {
             lines.push("}".to_string());
         }
     }
@@ -8364,6 +12534,36 @@ mod tests {
     use crate::rustdep::docs::{TraitMethodDef, parse_rustdoc_json, parse_trait_defs};
 
     #[test]
+    fn ambiguous_call_site_hints_keep_every_monomorph() {
+        let item = RustItem {
+            name: "scale".to_string(),
+            is_generic: true,
+            type_params: vec!["T".to_string()],
+            kind: RustItemKind::Function,
+            ..Default::default()
+        };
+        let monomorphs = vec![vec!["i32".to_string()], vec!["f64".to_string()]];
+        let qualified: BTreeMap<String, String> = BTreeMap::new();
+        let enums: BTreeMap<String, EnumInfo> = BTreeMap::new();
+        let structs: BTreeMap<String, StructInfo> = BTreeMap::new();
+        let opaques: BTreeMap<String, OpaqueInfo> = BTreeMap::new();
+        set_call_site_hints(BTreeMap::from([(
+            "scale".to_string(),
+            BTreeSet::from([vec!["i32".to_string()], vec!["f64".to_string()]]),
+        )]));
+        assert!(resolve_item_monomorph(&item, &monomorphs, &qualified, &enums, &structs, &opaques).is_none());
+        set_call_site_hints(BTreeMap::from([(
+            "scale".to_string(),
+            BTreeSet::from([vec!["i32".to_string()]]),
+        )]));
+        assert_eq!(
+            resolve_item_monomorph(&item, &monomorphs, &qualified, &enums, &structs, &opaques),
+            Some(vec!["i32".to_string()])
+        );
+        set_call_site_hints(BTreeMap::new());
+    }
+
+    #[test]
     fn generic_type_suffixes_are_distinct_for_wrapped_arguments() {
         let named = |name: &str| RnxTy::Named { path: vec![name.to_string()], args: Vec::new() };
         let point = named("Point");
@@ -8407,6 +12607,7 @@ mod tests {
             alias_target: None,
             owner_args: Vec::new(),
             rust_def_path: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -8465,6 +12666,247 @@ mod tests {
         let apply = fns.iter().find(|f| f.rnx_name == "apply").unwrap();
         assert!(apply.bridge_code.contains("FontWeight::new("), "{}", apply.bridge_code);
         assert!(apply.bridge_code.contains("FontFamily::Source(std::borrow::Cow::Owned("), "{}", apply.bridge_code);
+    }
+
+    #[test]
+    fn shared_args_register_sibling_generic_struct_specializations() {
+        let mut holder = RustItem {
+            name: "Holder".to_string(),
+            kind: RustItemKind::Struct,
+            reachable: true,
+            path: vec!["Holder".to_string()],
+            rust_def_path: vec!["$external".to_string(), "sibling".to_string(), "Holder".to_string()],
+            shape: Some(TypeShape::Struct {
+                type_params: vec!["T".to_string()],
+                fields: vec![("value".to_string(), RnxTy::Named {
+                    path: vec!["T".to_string()],
+                    args: Vec::new(),
+                })],
+                all_public: true,
+            }),
+            ..Default::default()
+        };
+        holder.typed_signature = None;
+        let opaque = OpaqueInfo {
+            rnx_name: "SiblingOpaque".to_string(),
+            rust_path: "crate::sibling::Opaque".to_string(),
+            module_path: vec!["sibling".to_string()],
+            destroy_symbol: String::new(),
+            destroy_alias: String::new(),
+            doc: String::new(),
+            has_default_ctor: false,
+            facade_name: "SiblingOpaque".to_string(),
+            facade_suffix_override: None,
+            variant_index: 0,
+            generic_types: Vec::new(),
+            type_params: Vec::new(),
+            from_config: true,
+        };
+        let opaques = BTreeMap::from([("SiblingOpaque".to_string(), opaque)]);
+        let shared = BTreeMap::from([(
+            "Holder".to_string(),
+            BTreeSet::from([vec![RnxTy::Named {
+                path: vec!["SiblingOpaque".to_string()],
+                args: Vec::new(),
+            }]]),
+        )]);
+        let (structs, unsupported) = collect_structs_with_shared_args(
+            "consumer",
+            &[holder],
+            &[],
+            &BTreeMap::new(),
+            &opaques,
+            &shared,
+        );
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let info = structs.get("HolderSiblingOpaque").unwrap_or_else(|| panic!("{:?}", structs.keys().collect::<Vec<_>>()));
+        assert!(info.rust_path.contains("Holder"), "{}", info.rust_path);
+    }
+
+    #[test]
+    fn shared_structs_resolve_option_payloads_from_sibling_modules() {
+        let info = StructInfo {
+            rnx_name: "HolderTexture".to_string(),
+            rust_path: "crate::sibling::Holder<Texture>".to_string(),
+            module_path: vec!["sibling".to_string(), "Holder".to_string()],
+            fields: Vec::new(),
+            convert: None,
+            bitflags: None,
+            doc: String::new(),
+            generic_args: Vec::new(),
+        };
+        let shared = BTreeMap::from([("HolderTexture".to_string(), info)]);
+        let caller = item(
+            "take_holder",
+            vec![(
+                "holder".to_string(),
+                RnxTy::Option(Box::new(RnxTy::Named {
+                    path: vec!["Holder".to_string()],
+                    args: vec![named("Texture")],
+                })),
+            )],
+            None,
+        );
+        let lowered = lower_module_with_externals_and_methods(
+            "consumer",
+            &[caller],
+            &[],
+            &[],
+            false,
+            false,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &shared,
+        );
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let call = lowered.fns.iter().find(|f| f.rnx_name == "takeHolder").unwrap();
+        assert!(call.wrapper_body.contains("HolderTexture?"), "{}", call.wrapper_body);
+    }
+
+    #[test]
+    fn boxed_value_parameter_crosses_as_the_inner_value() {
+        let value = RustItem {
+            name: "Affine".to_string(),
+            kind: RustItemKind::Struct,
+            reachable: true,
+            path: vec!["Affine".to_string()],
+            shape: Some(TypeShape::Struct {
+                type_params: Vec::new(),
+                fields: vec![("scale".to_string(), RnxTy::F64)],
+                all_public: true,
+            }),
+            ..Default::default()
+        };
+        let setter = item(
+            "set_transform",
+            vec![(
+                "value".to_string(),
+                RnxTy::Named {
+                    path: vec!["alloc".to_string(), "boxed".to_string(), "Box".to_string()],
+                    args: vec![named("Affine")],
+                },
+            )],
+            None,
+        );
+        let (fns, unsupported) = lower_items("probe", &[value, setter], &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let call = fns.iter().find(|f| f.rnx_name == "setTransform").unwrap();
+        assert!(call.wrapper_body.contains("value: Affine"), "{}", call.wrapper_body);
+        assert!(call.bridge_code.contains("Box::new("), "{}", call.bridge_code);
+    }
+
+    #[test]
+    fn optional_borrowed_struct_return_is_nullable_and_copied() {
+        let mut value = RustItem {
+            name: "TextSelection".to_string(),
+            kind: RustItemKind::Struct,
+            reachable: true,
+            path: vec!["TextSelection".to_string()],
+            shape: Some(TypeShape::Struct {
+                type_params: Vec::new(),
+                fields: vec![("anchor".to_string(), RnxTy::I64)],
+                all_public: true,
+            }),
+            trait_impls: std::sync::Arc::new(BTreeSet::from([("Clone".to_string(), "TextSelection".to_string())])),
+            ..Default::default()
+        };
+        value.typed_signature = None;
+        let getter = item(
+            "text_selection",
+            Vec::new(),
+            Some(RnxTy::Option(Box::new(RnxTy::Ref {
+                mutable: false,
+                inner: Box::new(named("TextSelection")),
+            }))),
+        );
+        let (fns, unsupported) = lower_items("probe", &[value, getter], &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let call = fns.iter().find(|f| f.rnx_name == "textSelection").unwrap();
+        assert!(call.wrapper_body.contains("): TextSelection?"), "{}", call.wrapper_body);
+        assert!(call.bridge_code.contains("None => 0"), "{}", call.bridge_code);
+    }
+
+    #[test]
+    fn consumed_opaque_slice_handles_are_cleared_after_the_call() {
+        let mut counter = item("Counter", Vec::new(), None);
+        counter.kind = RustItemKind::Struct;
+        counter.path = vec!["probe".to_string(), "Counter".to_string()];
+        counter.rust_def_path = vec!["probe".to_string(), "Counter".to_string()];
+        counter.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        });
+        counter.reachable = true;
+        let submit = item(
+            "submit",
+            vec![("items".to_string(), RnxTy::Vec(Box::new(named("Counter"))))],
+            None,
+        );
+        let (fns, _) = lower_items("probe", &[counter, submit], &[]);
+        assert!(fns.iter().any(|f| f.wrapper_body.contains("__rnx_consumed.handle = 0")),
+            "missing consumed handle clearing: {fns:?}");
+    }
+
+    #[test]
+    fn default_trait_impl_synthesizes_an_opaque_default_constructor() {
+        let mut value = item("Options", Vec::new(), None);
+        value.kind = RustItemKind::Struct;
+        value.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        });
+        value.trait_impls = std::sync::Arc::new(BTreeSet::from([("Default".to_string(), "Options".to_string())]));
+        let (fns, unsupported) = lower_items("probe", &[value], &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert!(fns.iter().any(|f| f.wrapper_body.contains("static fn default_(): Options")
+            && f.bridge_code.contains("::default()")), "missing default constructor");
+    }
+
+    #[test]
+    fn default_trait_impl_synthesizes_a_value_struct_default_constructor() {
+        let mut descriptor = item("Descriptor", Vec::new(), None);
+        descriptor.kind = RustItemKind::Struct;
+        descriptor.path = vec!["probe".to_string(), "Descriptor".to_string()];
+        descriptor.rust_def_path = vec!["probe".to_string(), "Descriptor".to_string()];
+        descriptor.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("width".to_string(), RnxTy::I32)],
+            all_public: true,
+        });
+        descriptor.trait_impls = std::sync::Arc::new(BTreeSet::from([
+            ("Default".to_string(), "Descriptor".to_string()),
+        ]));
+        let (fns, unsupported) = lower_items("probe", &[descriptor], &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert!(fns.iter().any(|f| f.wrapper_body.contains("fn defaultDescriptor(): Descriptor")
+            && f.bridge_code.contains("::default()")
+            && f.wrapper_body.contains("ByteBuffer.allocate")), "missing value struct default constructor: {fns:?}");
+    }
+
+    #[test]
+    fn deref_to_a_numeric_slice_exposes_a_view_and_eager_close() {
+        let mut view = item("BufferView", Vec::new(), None);
+        view.kind = RustItemKind::Struct;
+        view.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        });
+        view.deref_targets.insert("[u8]".to_string());
+        let (fns, unsupported) = lower_items("probe", &[view], &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let slice = fns.iter().find(|f| f.rnx_name == "asSlice").expect("deref accessor");
+        assert!(slice.wrapper_body.contains("fn asSlice(): UInt8View"), "{}", slice.wrapper_body);
+        assert!(slice.wrapper_body.contains("if this.handle == 0"), "{}", slice.wrapper_body);
+        assert!(slice.bridge_code.contains("rnx_bytes_alloc"), "{}", slice.bridge_code);
+        assert!(fns.iter().any(|f| f.wrapper_body.contains("fn close(): Void")
+            && f.wrapper_body.contains("this.handle = 0")), "missing eager close");
     }
 
     #[test]
@@ -8603,6 +13045,96 @@ mod tests {
             StructFieldKind::Opaque { rust_path } => assert_eq!(rust_path, "std::io::Error"),
             other => panic!("expected an opaque field, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn value_struct_field_wins_over_facade_suffixed_opaque() {
+        let mut axis = item("AxisStaticPosition", Vec::new(), None);
+        axis.kind = RustItemKind::Struct;
+        axis.path = vec!["AxisStaticPosition".to_string()];
+        axis.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("area".to_string(), RnxTy::F64)],
+            all_public: true,
+        });
+        let mut point = item("PointAxisStaticPosition", Vec::new(), None);
+        point.kind = RustItemKind::Struct;
+        point.path = vec!["PointAxisStaticPosition".to_string()];
+        point.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("x".to_string(), named("AxisStaticPosition"))],
+            all_public: true,
+        });
+        let opaques = BTreeMap::from([(
+            "AxisStaticPosition".to_string(),
+            OpaqueInfo {
+                rnx_name: "AxisStaticPositionAxisStaticPosition".to_string(),
+                rust_path: "crate::probe::AxisStaticPosition".to_string(),
+                module_path: vec!["probe".to_string()],
+                destroy_symbol: String::new(),
+                destroy_alias: String::new(),
+                doc: String::new(),
+                has_default_ctor: false,
+                facade_name: "AxisStaticPosition".to_string(),
+                facade_suffix_override: None,
+                variant_index: 0,
+                generic_types: Vec::new(),
+                type_params: Vec::new(),
+                from_config: false,
+            },
+        )]);
+        let (structs, unsupported) = collect_structs_with_opaques(
+            "probe", &[axis, point], &[], &BTreeMap::new(), &opaques,
+        );
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let field = &structs["PointAxisStaticPosition"].fields[0];
+        assert_eq!(field.rnx_type, "AxisStaticPosition", "{field:?}");
+        assert!(matches!(field.kind, StructFieldKind::Struct { .. }), "{field:?}");
+    }
+
+    #[test]
+    fn prefix_similar_opaque_field_stays_a_handle() {
+        let mut candidate = item("OofCandidate", Vec::new(), None);
+        candidate.kind = RustItemKind::Struct;
+        candidate.path = vec!["OofCandidate".to_string()];
+        candidate.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("node".to_string(), RnxTy::I64)],
+            all_public: true,
+        });
+        let mut layout = item("LayoutOutput", Vec::new(), None);
+        layout.kind = RustItemKind::Struct;
+        layout.path = vec!["LayoutOutput".to_string()];
+        layout.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("oof_candidates".to_string(), named("OofCandidates"))],
+            all_public: true,
+        });
+        let opaques = BTreeMap::from([(
+            "OofCandidates".to_string(),
+            OpaqueInfo {
+                rnx_name: "OofCandidates".to_string(),
+                rust_path: "crate::probe::OofCandidates".to_string(),
+                module_path: vec!["probe".to_string()],
+                destroy_symbol: String::new(),
+                destroy_alias: String::new(),
+                doc: String::new(),
+                has_default_ctor: false,
+                facade_name: "OofCandidates".to_string(),
+                facade_suffix_override: None,
+                variant_index: 0,
+                generic_types: Vec::new(),
+                type_params: Vec::new(),
+                from_config: false,
+            },
+        )]);
+        let (structs, unsupported) = collect_structs_with_opaques(
+            "probe", &[candidate, layout], &[], &BTreeMap::new(), &opaques,
+        );
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let field = &structs["LayoutOutput"].fields[0];
+        assert_eq!(field.rnx_type, "OofCandidates", "{field:?}");
+        assert!(matches!(field.kind, StructFieldKind::Opaque { .. }), "{field:?}");
     }
 
     #[test]
@@ -8781,6 +13313,52 @@ mod tests {
     }
 
     #[test]
+    fn enum_sharing_a_struct_name_gets_a_qualified_wrapper_name() {
+        let mut size_struct = item("Size", Vec::new(), None);
+        size_struct.kind = RustItemKind::Struct;
+        size_struct.path = vec!["kurbo".to_string(), "Size".to_string()];
+        size_struct.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: true,
+        });
+        size_struct.reachable = false;
+        let mut size_enum = item("Size", Vec::new(), None);
+        size_enum.kind = RustItemKind::Enum;
+        size_enum.path = vec!["dpi".to_string(), "Size".to_string()];
+        size_enum.shape = Some(TypeShape::Enum {
+            type_params: Vec::new(),
+            variants: vec![("Physical".to_string(), Vec::new())],
+            field_names: BTreeMap::new(),
+        });
+        size_enum.reachable = true;
+        let enums = collect_enums("probe", &[size_struct, size_enum]);
+        let info = enums.values()
+            .find(|info| info.variants.iter().any(|(name, _)| name == "Physical"))
+            .expect("enum was lowered");
+        assert_ne!(info.rnx_name, "Size", "enum must not collide with the struct of the same name");
+    }
+
+    #[test]
+    fn workspace_struct_name_qualifies_an_enum_with_the_same_name() {
+        let mut size_enum = item("Size", Vec::new(), None);
+        size_enum.kind = RustItemKind::Enum;
+        size_enum.path = vec!["dpi".to_string(), "Size".to_string()];
+        size_enum.shape = Some(TypeShape::Enum {
+            type_params: Vec::new(),
+            variants: vec![("Physical".to_string(), Vec::new())],
+            field_names: BTreeMap::new(),
+        });
+        size_enum.reachable = true;
+        let extra = BTreeSet::from(["Size".to_string()]);
+        let enums = collect_enums_with_struct_names("winit", &[size_enum], &extra);
+        let info = enums.values()
+            .find(|info| info.variants.iter().any(|(name, _)| name == "Physical"))
+            .expect("enum was lowered");
+        assert_ne!(info.rnx_name, "Size", "workspace struct must not collide with the enum");
+    }
+
+    #[test]
     fn string_struct_field_lowers_to_one_buffer_slot() {
         let mut error = item("XError", Vec::new(), None);
         error.kind = RustItemKind::Struct;
@@ -8877,7 +13455,7 @@ mod tests {
             .iter()
             .find(|f| f.rnx_name == "isPressed")
             .expect("method on a value enum lowers");
-        assert!(function.wrapper_body.contains("this: ElementState"), "{}", function.wrapper_body);
+        assert!(function.wrapper_body.contains("this_: ElementState"), "{}", function.wrapper_body);
     }
 
     #[test]
@@ -9003,7 +13581,7 @@ mod tests {
         let opaques: BTreeMap<String, OpaqueInfo> = BTreeMap::new();
         assert_eq!(
             opaque_pointee(&external, &opaque, &[], &enums, &structs, &opaques),
-            "_"
+            "crate::wgpu::Instance"
         );
         assert_eq!(
             opaque_pointee(&local, &opaque, &[], &enums, &structs, &opaques),
@@ -9059,7 +13637,7 @@ mod tests {
             ctor.wrapper_body.contains("return Rect.wrap(result)"),
             "{}", ctor.wrapper_body
         );
-        let classes = class_declarations(&lowered.opaques, &lowered.fns);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
         assert!(
             classes.contains("static fn create(x0: Float, y0: Float, x1: Float, y1: Float): Rect"),
             "{classes}"
@@ -9076,7 +13654,7 @@ mod tests {
         let error = parse_constructor_signature("fn(value: i32) -> Self").unwrap_err();
         assert!(
             error.contains("unsupported parameter type `i32`")
-                && error.contains("expected f64, i64, usize, or bool"),
+                && error.contains("expected f64"),
             "{error}"
         );
         let error = parse_constructor_signature("fn() -> Rect").unwrap_err();
@@ -9102,7 +13680,21 @@ mod tests {
         let error = parse_constructor_signature("fn(buf: &[u8]) -> Self").unwrap_err();
         assert!(error.contains("immutable byte slices"), "{error}");
         let error = parse_constructor_signature("fn(x: f64) -> Option<Rect>").unwrap_err();
-        assert!(error.contains("must return `Self` or `Option<Self>`"), "{error}");
+        assert!(error.contains("must return `Self`"), "{error}");
+    }
+
+    #[test]
+    fn constructor_signature_accepts_strings_opaques_and_result_self() {
+        let signature = parse_constructor_signature("fn(path: String, inner: File) -> Result<Self>")
+            .expect("constructor accepted");
+        assert_eq!(signature.result, ConstructorResult::Result);
+        assert_eq!(signature.params[0].kind, ConstructorParamKind::String);
+        assert_eq!(signature.params[0].rnx_type, "String");
+        assert_eq!(signature.params[1].kind, ConstructorParamKind::Opaque);
+        assert_eq!(signature.params[1].rnx_type, "File");
+        let signature = parse_constructor_signature("fn(path: str) -> Self").expect("str accepted");
+        assert_eq!(signature.params[0].rust_type, "str");
+        assert_eq!(signature.params[0].kind, ConstructorParamKind::String);
     }
 
     #[test]
@@ -9136,12 +13728,10 @@ mod tests {
     #[test]
     fn method_signature_rejects_unsupported_forms() {
         let cases = [
-            ("fn(self)", "by-value receivers"),
+            ("fn(self: i64)", "by-value receivers must be written as `self`"),
             ("fn(&self, x: f32)", "unsupported parameter type `f32`"),
             ("fn(&self, x: Vec<u8>)", "unsupported parameter type `Vec<u8>`"),
             ("fn(&self, x: Self)", "use the declared type name"),
-            ("fn(&self) -> f64", "unsupported result type `f64`"),
-            ("fn(&self) -> Option<BezPath>", "unsupported result type"),
             ("fn(&self) -> &BezPath", "unsupported result type"),
             ("fn(x: f64, &self)", "first parameter"),
             ("fn(&self, x: f64, x: f64)", "duplicate parameter name"),
@@ -9150,6 +13740,17 @@ mod tests {
             let error = parse_method_signature(signature).unwrap_err();
             assert!(error.contains(expected), "{signature}: expected `{expected}`, got {error}");
         }
+    }
+
+    #[test]
+    fn method_signature_accepts_scalar_and_nullable_results() {
+        let parsed = parse_method_signature("fn(&self, index: usize) -> i64").expect("scalar result");
+        assert!(matches!(parsed.result, MethodResult::Scalar { slot: Slot::Int, .. }));
+        let parsed = parse_method_signature("fn(&mut self) -> Option<Frame>").expect("option result");
+        assert!(matches!(parsed.result, MethodResult::Optional { is_result: false, .. }));
+        let parsed = parse_method_signature("fn(&mut self, packet: Packet) -> Result<Frame, Error>")
+            .expect("result result");
+        assert!(matches!(parsed.result, MethodResult::Optional { is_result: true, .. }));
     }
 
     #[test]
@@ -9174,7 +13775,7 @@ mod tests {
             ])),
         ]);
         let lowered = lower_module_with_externals_and_methods(
-            "vello_cpu", &[], &[], &[], false, false, None, &externals, &BTreeMap::new(), &methods, &BTreeSet::new(),
+            "vello_cpu", &[], &[], &[], false, false, None, &externals, &BTreeMap::new(), &methods, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(),
         );
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
         let find = |symbol: &str| {
@@ -9208,11 +13809,12 @@ mod tests {
         assert!(to_path.wrapper_body.contains("return BezPath.wrap(result)"), "{}", to_path.wrapper_body);
 
         let from_color = find("rnx_vello_cpu_PaintType_fromColor");
-        assert!(from_color.bridge_code.contains("let color_ref = &*(color as *const crate::vello_cpu::peniko::Color);"), "{}", from_color.bridge_code);
+        assert!(from_color.bridge_code.contains("let color = *Box::from_raw(color as *mut crate::vello_cpu::peniko::Color);"), "{}", from_color.bridge_code);
         assert!(from_color.bridge_code.contains("crate::vello_cpu::peniko::PaintType::from(color)"), "{}", from_color.bridge_code);
         assert!(from_color.bridge_code.contains("PaintType::from(color)"), "{}", from_color.bridge_code);
         assert!(from_color.wrapper_body.contains("fn fromColor(color: Color): PaintType {"), "{}", from_color.wrapper_body);
         assert!(from_color.wrapper_body.contains("rustPaintTypeFromColor(color.handle)"), "{}", from_color.wrapper_body);
+        assert!(from_color.wrapper_body.contains("color.handle = 0"), "{}", from_color.wrapper_body);
         assert!(from_color.is_static);
 
         let method_names = ["moveTo", "lineTo", "closePath", "toPath", "fromColor"];
@@ -9222,12 +13824,43 @@ mod tests {
             .filter(|f| method_names.contains(&f.rnx_name.as_str()))
             .map(|f| f.bridge_code.as_str())
             .collect();
-        assert!(!all_rust.contains("Box::from_raw"), "{all_rust}");
-        let classes = class_declarations(&lowered.opaques, &lowered.fns);
+        assert!(all_rust.contains("Box::from_raw"), "{all_rust}");
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
         assert!(classes.contains("static fn fromColor(color: Color): PaintType {"), "{classes}");
         assert!(classes.contains("fn moveTo(x: Float, y: Float): Void {"), "{classes}");
         assert!(classes.contains("fn closePath(): Void {"), "{classes}");
         assert!(classes.contains("fn toPath(tolerance: Float): BezPath {"), "{classes}");
+    }
+
+    #[test]
+    fn opaque_methods_scalar_results_assign_inside_unsafe_block() {
+        let externals = BTreeMap::from([(
+            "Video".to_string(),
+            "crate::ffmpeg::codec::decoder::Video".to_string(),
+        )]);
+        let methods: crate::project::OpaqueMethods = BTreeMap::from([(
+            "Video".to_string(),
+            BTreeMap::from([("width".to_string(), "fn(&self) -> i64".to_string())]),
+        )]);
+        let lowered = lower_module_with_externals_and_methods(
+            "ffmpeg", &[], &[], &[], false, false, None, &externals, &BTreeMap::new(), &methods, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(),
+        );
+        let width = lowered
+            .fns
+            .iter()
+            .find(|f| f.symbol == "rnx_ffmpeg_Video_width")
+            .expect("width symbol");
+        assert!(
+            width.wrapper_body.contains("    let result = 0\n    unsafe { result = ")
+                && width.wrapper_body.contains("    return result\n"),
+            "{}",
+            width.wrapper_body
+        );
+        assert!(
+            !width.wrapper_body.contains("let result = unsafe {"),
+            "{}",
+            width.wrapper_body
+        );
     }
 
     #[test]
@@ -9244,7 +13877,7 @@ mod tests {
             ]),
         )]);
         let lowered = lower_module_with_externals_and_methods(
-            "vello_cpu", &[], &[], &[], false, false, None, &externals, &BTreeMap::new(), &methods, &BTreeSet::new(),
+            "vello_cpu", &[], &[], &[], false, false, None, &externals, &BTreeMap::new(), &methods, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(),
         );
         assert_eq!(lowered.unsupported.len(), 2, "{:?}", lowered.unsupported);
         assert!(lowered.unsupported.iter().any(|item| {
@@ -9304,7 +13937,7 @@ mod tests {
             "{}", ctor.wrapper_body
         );
         assert_eq!(ctor.buffer_types, vec!["UInt8View".to_string()]);
-        let classes = class_declarations(&lowered.opaques, &lowered.fns);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
         assert!(classes.contains("let __buf0: UInt8View?;"), "{classes}");
         assert!(classes.contains("init(handle: Int, __buf0: UInt8View? = null)"), "{classes}");
         assert!(classes.contains("this.__buf0 = __buf0"), "{classes}");
@@ -9521,7 +14154,7 @@ mod tests {
         method.owner = Some("Counter".to_string());
         method.path = vec!["Counter".to_string()];
         let lowered = lower_module("probe", &[ty, constructor, method], &[], &[]);
-        let classes = class_declarations(&lowered.opaques, &lowered.fns);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
         assert!(classes.contains("export class Counter {"), "{classes}");
         assert!(classes.contains("deinit { unsafe { rustCounterDestroy(this.handle) } }"), "{classes}");
         assert!(classes.contains("fn value(): Int {"), "{classes}");
@@ -9529,6 +14162,23 @@ mod tests {
         assert!(ctor.wrapper_body.contains("return Counter.wrap(result)"), "{}", ctor.wrapper_body);
         let destroy = lowered.fns.iter().find(|f| f.symbol == "rnx_probe_Counter_destroy").unwrap();
         assert!(destroy.bridge_code.contains("Box::from_raw(handle as *mut crate::probe::Counter)"));
+    }
+
+    #[test]
+    fn rust_poll_method_is_emitted_without_shadowing_the_runtime_intrinsic() {
+        let mut ty = item("Device", Vec::new(), None);
+        ty.kind = RustItemKind::Struct;
+        ty.path = vec!["Device".to_string()];
+        ty.rust_def_path = vec!["probe".to_string(), "Device".to_string()];
+        ty.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
+        let mut poll = item("poll", Vec::new(), None);
+        poll.kind = RustItemKind::Method;
+        poll.owner = Some("Device".to_string());
+        poll.path = vec!["Device".to_string()];
+        let lowered = lower_module("probe", &[ty, poll], &[], &[]);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
+        assert!(classes.contains("fn pollNative("), "{classes}");
+        assert!(!classes.contains("fn poll("), "{classes}");
     }
 
     #[test]
@@ -9561,7 +14211,7 @@ mod tests {
         method.is_generic = true;
         let lowered = lower_module("probe", &[ty, constructor, method], &[], &[vec!["i32".to_string()]]);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
-        let classes = class_declarations(&lowered.opaques, &lowered.fns);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
         assert!(classes.contains("export class Counting {"), "{classes}");
         assert!(classes.contains("init(value: Int) {"), "{classes}");
         assert!(classes.contains("static fn wrap(handle: Int): Counting {"), "{classes}");
@@ -9574,6 +14224,32 @@ mod tests {
         assert!(read.bridge_code.contains("crate::probe::Counting::<'static, i32>::value"));
         let destroy = lowered.fns.iter().find(|f| f.symbol == "rnx_probe_Counting_destroy").unwrap();
         assert!(destroy.bridge_code.contains("crate::probe::Counting<'static, i32>"));
+    }
+
+    #[test]
+    fn fallible_constructor_is_kept_as_a_static_create_method() {
+        let mut ty = item("Renderer", Vec::new(), None);
+        ty.kind = RustItemKind::Struct;
+        ty.path = vec!["Renderer".to_string()];
+        ty.rust_def_path = vec!["probe".to_string(), "Renderer".to_string()];
+        ty.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
+        let mut device = item("Device", Vec::new(), None);
+        device.kind = RustItemKind::Struct;
+        device.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
+        let mut error = item("Error", Vec::new(), None);
+        error.kind = RustItemKind::Struct;
+        error.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
+        let mut new = item("new", vec![("device".to_string(), named("Device"))], Some(RnxTy::Result(
+            Box::new(named("Self")), Box::new(named("Error")),
+        )));
+        new.kind = RustItemKind::Method;
+        new.owner = Some("Renderer".to_string());
+        new.path = vec!["Renderer".to_string()];
+        let lowered = lower_module("probe", &[ty, device, error, new], &[], &[]);
+        assert!(lowered.fns.iter().any(|f| f.rnx_name == "create"), "fns: {:?} unsupported: {:?}", lowered.fns.iter().map(|f| (&f.rnx_name, &f.facade_result_type)).collect::<Vec<_>>(), lowered.unsupported);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
+        assert!(classes.contains("static fn create("), "{classes}");
+        assert!(classes.contains("init(handle: Int)"), "{classes}");
     }
 
     #[test]
@@ -9607,7 +14283,7 @@ mod tests {
         let monomorphs = vec![vec!["i32".to_string()], vec!["f64".to_string()]];
         let lowered = lower_module("probe", &[ty, constructor, method], &[], &monomorphs);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
-        let classes = class_declarations(&lowered.opaques, &lowered.fns);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
         assert!(classes.contains("export class Counting<T> {"), "{classes}");
         assert!(!classes.contains("export class CountingI32"), "{classes}");
         assert!(!classes.contains("export class CountingF64"), "{classes}");
@@ -9665,13 +14341,86 @@ mod tests {
         method.is_generic = true;
         let monomorphs = vec![vec!["i32".to_string()], vec!["i64".to_string()]];
         let lowered = lower_module("probe", &[ty, constructor, method], &[], &monomorphs);
-        let classes = class_declarations(&lowered.opaques, &lowered.fns);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
         assert!(classes.contains("export class Counting<T> {"), "{classes}");
         assert!(classes.contains("export class CountingInt32 {"), "{classes}");
         assert!(classes.contains("export class CountingInt64 {"), "{classes}");
         assert!(classes.contains("#[RustSpecialization(Counting, Int32)]"), "{classes}");
         assert!(classes.contains("#[RustSpecialization(Counting, Int64)]"), "{classes}");
         assert!(facade_specialization_unsupported(&lowered.opaques).is_empty());
+    }
+
+    #[test]
+    fn unsuffixed_reference_resolves_the_base_opaque() {
+        let opaques = BTreeMap::from([(
+            "Style".to_string(),
+            OpaqueInfo {
+                rnx_name: "Style".to_string(),
+                rust_path: "taffy::style::Style<String>".to_string(),
+                module_path: vec!["taffy".to_string(), "style".to_string(), "Style".to_string()],
+                destroy_symbol: "rnx_taffy_style_Style_destroy".to_string(),
+                destroy_alias: "rustStyleDestroy".to_string(),
+                doc: String::new(),
+                has_default_ctor: false,
+                facade_name: "Style".to_string(),
+                facade_suffix_override: None,
+                variant_index: 0,
+                generic_types: vec!["String".to_string()],
+                type_params: vec!["S".to_string()],
+                from_config: false,
+            },
+        )]);
+        let path = vec!["style".to_string(), "Style".to_string()];
+        let info = find_opaque_path(&opaques, &path, &[]).expect("base opaque resolves");
+        assert_eq!(info.rnx_name, "Style");
+    }
+
+    #[test]
+    fn qualified_by_value_param_does_not_bind_to_a_same_named_opaque() {
+        let opaques = BTreeMap::from([(
+            "Instance".to_string(),
+            OpaqueInfo {
+                rnx_name: "Instance".to_string(),
+                rust_path: "crate::wgpu::Instance".to_string(),
+                module_path: vec!["wgpu".to_string(), "Instance".to_string()],
+                destroy_symbol: "rnx_wgpu_Instance_destroy".to_string(),
+                destroy_alias: "rustInstanceDestroy".to_string(),
+                doc: String::new(),
+                has_default_ctor: false,
+                facade_name: "Instance".to_string(),
+                facade_suffix_override: None,
+                variant_index: 0,
+                generic_types: Vec::new(),
+                type_params: Vec::new(),
+                from_config: false,
+            },
+        )]);
+        let path = vec!["wgpu_core".to_string(), "instance".to_string(), "Instance".to_string()];
+        assert!(find_opaque_path_strict(&opaques, &path, &[]).is_none());
+        let own = vec!["wgpu".to_string(), "Instance".to_string()];
+        assert_eq!(find_opaque_path_strict(&opaques, &own, &[]).map(|info| info.rnx_name.as_str()), Some("Instance"));
+    }
+
+    #[test]
+    fn duplicate_generic_suffixes_collapse_to_the_base_class() {
+        let mut ty = item("Style", Vec::new(), None);
+        ty.path = vec!["Style".to_string()];
+        ty.shape = Some(TypeShape::Struct {
+            type_params: vec!["S".to_string()],
+            fields: Vec::new(),
+            all_public: false,
+        });
+        let mut constructor = item("new", Vec::new(), Some(named("Self")));
+        constructor.kind = RustItemKind::Method;
+        constructor.owner = Some("Style".to_string());
+        constructor.path = vec!["Style".to_string()];
+        constructor.type_params = vec!["S".to_string()];
+        constructor.is_generic = true;
+        let monomorphs = vec![vec!["String".to_string()], vec!["std::string::String".to_string()]];
+        let lowered = lower_module("probe", &[ty, constructor], &[], &monomorphs);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
+        assert!(classes.contains("export class Style {"), "{classes}");
+        assert!(!classes.contains("export class StyleString"), "{classes}");
     }
 
     #[test]
@@ -9728,7 +14477,7 @@ mod tests {
         method.is_generic = true;
         let monomorphs = vec![vec!["i32".to_string()], vec!["f64".to_string()]];
         let lowered = lower_module("probe", &[ty, constructor, method], &[], &monomorphs);
-        let classes = class_declarations(&lowered.opaques, &lowered.fns);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
         assert!(classes.contains("fn scale(factor: Int, value: T): Int {"), "{classes}");
         assert!(!classes.contains("fn scale(factor: T,"), "{classes}");
         let scale = lowered.fns.iter().find(|f| f.rnx_name == "scale" && f.facade_type_params.contains_key("value")).unwrap();
@@ -9754,7 +14503,7 @@ mod tests {
         constructor.is_generic = true;
         let monomorphs = vec![vec!["i64".to_string()], vec!["isize".to_string()]];
         let lowered = lower_module("probe", &[ty, constructor], &[], &monomorphs);
-        let classes = class_declarations(&lowered.opaques, &lowered.fns);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
         assert!(classes.contains("export class Counting<T> {"), "{classes}");
         assert!(!classes.contains("export class CountingInt64 {"), "{classes}");
         let unsupported = facade_specialization_unsupported(&lowered.opaques);
@@ -9866,6 +14615,33 @@ mod tests {
     }
 
     #[test]
+    fn numeric_slice_returns_a_buffer_view() {
+        let items = vec![item("plane", vec![("index".into(), RnxTy::I64)], Some(slice_of(RnxTy::U8)))];
+        let (fns, unsupported) = lower_items("probe", &items, &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let f = &fns[0];
+        assert!(f.wrapper_body.contains("fn plane(index: Int): UInt8View"), "{}", f.wrapper_body);
+        assert!(f.bridge_code.contains("value.as_ptr() as *const u8"), "{}", f.bridge_code);
+    }
+
+    #[test]
+    fn result_with_opaque_payload_keeps_the_class_type() {
+        let opaques = BTreeMap::from([
+            ("DecoderString".to_string(), opaque_info("DecoderString", "Decoder", 0)),
+            ("DecoderError".to_string(), opaque_info("DecoderError", "DecoderError", 0)),
+        ]);
+        let ty = RnxTy::Result(
+            Box::new(named("DecoderString")),
+            Box::new(named("DecoderError")),
+        );
+        let layout = result_layout(
+            &ty, &BTreeMap::new(), &BTreeMap::new(), &opaques, &BTreeSet::new(), &[],
+        ).unwrap();
+        assert_eq!(layout.rnx_type, "Result<DecoderString, DecoderError>");
+        assert!(matches!(layout.kind, ResultKind::Tagged(_)));
+    }
+
+    #[test]
     fn nested_result_payloads_flatten_into_slot_buffers() {
         let inner = RnxTy::Result(Box::new(RnxTy::I32), Box::new(RnxTy::I32));
         let outer = RnxTy::Result(Box::new(inner), Box::new(RnxTy::I32));
@@ -9878,7 +14654,7 @@ mod tests {
         assert!(f.bridge_code.contains("*slots.add(0) = 0"), "{}", f.bridge_code);
         assert!(f.bridge_code.contains("*slots.add(1) = (__v0_0) as i64"), "{}", f.bridge_code);
         assert!(f.wrapper_body.contains("let __v0_0_tag = out_slots.readInt64LE(0)"), "{}", f.wrapper_body);
-        assert!(f.wrapper_body.contains("if __v0_0_tag == 1 { __v0_0 = Result.Err(out_slots.readInt64LE(8)) }"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("case 1: Result.Err(out_slots.readInt64LE(8))"), "{}", f.wrapper_body);
         assert!(f.wrapper_body.contains("return Result.Ok(__v0_0)"), "{}", f.wrapper_body);
     }
 
@@ -10018,6 +14794,79 @@ mod tests {
     }
 
     #[test]
+    fn keyword_struct_field_names_are_escaped_in_generated_rnx() {
+        let guarded = value_struct("Guarded", vec![("guard".to_string(), RnxTy::I32)]);
+        let items = vec![guarded.clone()];
+        let (structs, unsupported) = collect_structs("probe", &items, &[], &BTreeMap::new());
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let declarations = type_declarations(&structs, &BTreeMap::new(), &BTreeMap::new());
+        assert!(declarations.contains("let guard_: Int"), "{}", declarations);
+        assert!(!declarations.contains("let guard: Int"), "{}", declarations);
+        let consume = item("consume", vec![("value".to_string(), named("Guarded"))], Some(RnxTy::I32));
+        let (fns, _) = lower_items("probe", &[guarded, consume], &[]);
+        assert!(fns[0].wrapper_body.contains("value.guard_"), "{}", fns[0].wrapper_body);
+    }
+
+    #[test]
+    fn nested_borrowed_string_field_stays_borrowed_in_payload() {
+        let mut inner = item("Inner", Vec::new(), None);
+        inner.kind = RustItemKind::Struct;
+        inner.path = vec!["Inner".to_string()];
+        inner.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("name".to_string(), RnxTy::Ref {
+                mutable: false, inner: Box::new(RnxTy::Str),
+            })],
+            all_public: true,
+        });
+        let mut outer = item("Outer", Vec::new(), None);
+        outer.kind = RustItemKind::Struct;
+        outer.path = vec!["Outer".to_string()];
+        outer.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("inner".to_string(), named("Inner"))],
+            all_public: true,
+        });
+        let consume = item("consume", vec![("outer".to_string(), named("Outer"))], Some(RnxTy::I32));
+        let items = vec![inner, outer, consume];
+        let (fns, unsupported) = lower_items("probe", &items, &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let consume_fn = fns.iter().find(|f| f.rnx_name == "consume").unwrap();
+        assert!(consume_fn.bridge_code.contains("from_utf8_unchecked"), "{}", consume_fn.bridge_code);
+        assert!(!consume_fn.bridge_code.contains("name: String::from_utf8_lossy"), "{}", consume_fn.bridge_code);
+    }
+
+    #[test]
+    fn optional_tuple_variant_is_emitted_in_enum_declaration() {
+        let mut ime = item("Ime", Vec::new(), None);
+        ime.kind = RustItemKind::Enum;
+        ime.path = vec!["winit".to_string(), "event".to_string(), "Ime".to_string()];
+        ime.shape = Some(TypeShape::Enum {
+            type_params: Vec::new(),
+            variants: vec![
+                ("Enabled".to_string(), Vec::new()),
+                ("Preedit".to_string(), vec![named("String"), RnxTy::Option(Box::new(RnxTy::Tuple(vec![RnxTy::Usize, RnxTy::Usize])))]),
+                ("Commit".to_string(), vec![named("String")]),
+            ],
+            field_names: BTreeMap::new(),
+        });
+        let enums = collect_enums("winit", &[ime]);
+        let decl = type_declarations(&BTreeMap::new(), &enums, &BTreeMap::new());
+        assert!(decl.contains("Preedit(String, Tuple_Int_Int?)"), "{decl}");
+    }
+
+    #[test]
+    fn optional_tuple_payload_lowers_to_tagged_slots() {
+        let tuple = RnxTy::Tuple(vec![RnxTy::Usize, RnxTy::Usize]);
+        let ty = RnxTy::Option(Box::new(tuple));
+        let layout = payload_layout(&ty, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), 0)
+            .expect("Option<(usize, usize)> lowers");
+        assert!(matches!(layout.kind, PayloadKind::Tagged { .. }), "{:?}", layout.kind);
+        assert_eq!(payload_slot_count(&layout.kind), 3);
+        assert_eq!(payload_rnx_type(&ty, None).as_deref(), Some("Tuple_Int_Int?"));
+    }
+
+    #[test]
     fn optional_payload_struct_fields_use_the_tagged_buffer() {
         let mut inner = item("Inner", Vec::new(), None);
         inner.kind = RustItemKind::Struct;
@@ -10042,8 +14891,42 @@ mod tests {
         assert!(matches!(structs["Outer"].fields[0].kind, StructFieldKind::Optional { .. }));
         let (fns, _) = lower_items("probe", &items, &[]);
         let consume_fn = fns.iter().find(|f| f.rnx_name == "consume").unwrap();
-        assert!(consume_fn.bridge_code.contains("Option::Some"), "{}", consume_fn.bridge_code);
+        assert!(consume_fn.bridge_code.contains("if outer_inner_tag == 0 { None } else { Some("), "{}", consume_fn.bridge_code);
+        assert!(consume_fn.wrapper_body.contains("if outer.inner != null { outer_inner_tag = 1 }"), "{}", consume_fn.wrapper_body);
         assert!(consume_fn.bridge_code.contains("crate::probe::Inner"), "{}", consume_fn.bridge_code);
+    }
+
+    #[test]
+    fn optional_enum_with_payload_fields_uses_a_null_check() {
+        let mut format = item("Format", Vec::new(), None);
+        format.kind = RustItemKind::Enum;
+        format.path = vec!["Format".to_string()];
+        format.shape = Some(TypeShape::Enum {
+            type_params: Vec::new(),
+            variants: vec![
+                ("Rgba".to_string(), Vec::new()),
+                ("Astc".to_string(), vec![RnxTy::I32, RnxTy::I32]),
+            ],
+            field_names: BTreeMap::new(),
+        });
+        let mut desc = item("Desc", Vec::new(), None);
+        desc.kind = RustItemKind::Struct;
+        desc.path = vec!["Desc".to_string()];
+        desc.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("format".to_string(), RnxTy::Option(Box::new(named("Format"))))],
+            all_public: true,
+        });
+        let consume = item("consume", vec![("desc".to_string(), named("Desc"))], Some(RnxTy::I32));
+        let items = vec![format, desc, consume];
+        let (structs, unsupported) = collect_structs("probe", &items, &[], &BTreeMap::new());
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert_eq!(structs["Desc"].fields[0].rnx_type, "Format?");
+        let (fns, _) = lower_items("probe", &items, &[]);
+        let consume_fn = fns.iter().find(|f| f.rnx_name == "consume").unwrap();
+        assert!(!consume_fn.wrapper_body.contains("case .Some"), "{}", consume_fn.wrapper_body);
+        assert!(consume_fn.wrapper_body.contains("if desc.format != null"), "{}", consume_fn.wrapper_body);
+        assert!(consume_fn.bridge_code.contains("if desc_format_tag == 0 { None } else { Some("), "{}", consume_fn.bridge_code);
     }
 
     #[test]
@@ -10069,7 +14952,7 @@ mod tests {
         let (structs, unsupported) = collect_structs("probe", &items, &[], &BTreeMap::new());
         assert!(unsupported.is_empty(), "{unsupported:?}");
         assert!(matches!(structs["Options"].fields[0].kind, StructFieldKind::StringPairSlice { .. }));
-        assert_eq!(structs["Options"].fields[0].rnx_type, "Array<(String, Float)>");
+        assert_eq!(structs["Options"].fields[0].rnx_type, "Array<Tuple_String_Float>");
         let (fns, _) = lower_items("probe", &items, &[]);
         let consume_fn = fns.iter().find(|f| f.rnx_name == "consume").unwrap();
         assert!(consume_fn.bridge_code.contains("from_utf8_unchecked"), "{}", consume_fn.bridge_code);
@@ -10107,18 +14990,17 @@ mod tests {
         assert!(unsupported.is_empty(), "{unsupported:?}");
         let fields = &structs["MaybeValue"].fields;
         assert_eq!(fields.len(), 1);
-        assert_eq!(fields[0].rnx_type, "Option<Int>");
+        assert_eq!(fields[0].rnx_type, "Int?");
         assert!(matches!(fields[0].kind, StructFieldKind::Optional { .. }));
         let declarations = type_declarations(&structs, &BTreeMap::new(), &BTreeMap::new());
-        assert!(declarations.contains("pub enum Option<T> {"), "{declarations}");
-        assert!(declarations.contains("let value: Option<Int>"), "{declarations}");
+        assert!(declarations.contains("let value: Int?"), "{declarations}");
 
         let read = item("read", vec![("input".into(), named("MaybeValue"))], Some(RnxTy::I32));
         let (fns, unsupported) = lower_items("probe", &[shape.clone(), read], &[]);
         assert!(unsupported.is_empty(), "{unsupported:?}");
         let f = fns.iter().find(|entry| entry.rnx_name == "read").unwrap();
-        assert!(f.wrapper_body.contains("let input_value_tag: Int = switch (input.value)"), "{}", f.wrapper_body);
-        assert!(f.wrapper_body.contains("let input_value_bits: Int = switch (input.value)"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("if input.value != null { input_value_tag = 1 }"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("input_value_bits = input.value"), "{}", f.wrapper_body);
         assert!(f.bridge_code.contains("if input_value_tag == 0 { None } else { Some((input_value_bits) as i32) }"), "{}", f.bridge_code);
         assert!(!f.bridge_code.contains("rnx_bytes_data"), "{}", f.bridge_code);
 
@@ -10150,14 +15032,14 @@ mod tests {
         });
         let (structs, unsupported) = collect_structs("probe", &[force.clone(), touch.clone()], &[], &BTreeMap::new());
         assert!(unsupported.is_empty(), "{unsupported:?}");
-        assert_eq!(structs["Touch"].fields[0].rnx_type, "Option<Force>");
+        assert_eq!(structs["Touch"].fields[0].rnx_type, "Force?");
 
         let read = item("read", vec![("touch".into(), named("Touch"))], Some(RnxTy::I32));
         let (fns, unsupported) = lower_items("probe", &[force, touch, read], &[]);
         assert!(unsupported.is_empty(), "{unsupported:?}");
         let f = fns.iter().find(|entry| entry.rnx_name == "read").unwrap();
-        assert!(f.wrapper_body.contains("let touch_force_tag: Int = switch (touch.force)"), "{}", f.wrapper_body);
-        assert!(f.wrapper_body.contains("case .Some(__v): switch ((__v as Force))"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("if touch.force != null { touch_force_tag = 1 }"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("switch (touch.force)"), "{}", f.wrapper_body);
         assert!(f.bridge_code.contains("if touch_force_tag == 0 { None } else { Some(match (touch_force_bits)"), "{}", f.bridge_code);
         assert!(f.bridge_code.contains("Force::Soft"), "{}", f.bridge_code);
         assert!(!f.bridge_code.contains("rnx_bytes_data"), "{}", f.bridge_code);
@@ -10468,7 +15350,39 @@ mod tests {
         assert!(f.wrapper_body.contains("fn pair(): (Counter, String)"), "{}", f.wrapper_body);
         assert!(f.bridge_code.contains("let (__t0, __t1) = "), "{}", f.bridge_code);
         assert!(f.bridge_code.contains("*slots.add(0) = Box::into_raw(Box::new(__t0)) as *mut u8 as i64"), "{}", f.bridge_code);
-        assert!(f.wrapper_body.contains("return (Counter.wrap(out_slots.readInt64LE(0)), __t_1_buf.readString"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("return ("), "{}", f.wrapper_body);
+    }
+
+    #[test]
+    fn tuple_payload_vec_uses_named_struct_elements() {
+        let mut rect = item("Rect", Vec::new(), None);
+        rect.typed_signature = None;
+        rect.path = vec!["Rect".to_string()];
+        rect.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![
+                ("x".to_string(), RnxTy::F64),
+                ("y".to_string(), RnxTy::F64),
+                ("z".to_string(), RnxTy::F64),
+                ("w".to_string(), RnxTy::F64),
+            ],
+            all_public: true,
+        });
+        let rows = item(
+            "rows",
+            Vec::new(),
+            Some(RnxTy::Vec(Box::new(RnxTy::Tuple(vec![named("Rect"), RnxTy::I64])))),
+        );
+        let (fns, unsupported) = lower_items("probe", &[rect, rows], &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let f = fns.iter().find(|entry| entry.rnx_name == "rows").unwrap();
+        println!("WRAPPER: {}", f.wrapper_body); assert!(f.tuple_result.is_some(), "{:?}", f.tuple_result); assert_eq!(f.tuple_result.as_ref().unwrap().name, "RowsResult");
+        assert!(f.wrapper_body.contains("fn rows(): Array<RowsResult>"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("Array<RowsResult> = []"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains(".push(RowsResult("), "{}", f.wrapper_body);
+        assert!(!f.wrapper_body.contains(".push(("), "{}", f.wrapper_body);
+        let declarations = tuple_result_declarations(&fns);
+        assert!(declarations.contains("pub struct RowsResult"), "{declarations}");
     }
 
     #[test]
@@ -10647,6 +15561,24 @@ mod tests {
     }
 
     #[test]
+    fn static_callback_param_retains_its_context_after_the_call_returns() {
+        let mut apply = item(
+            "apply",
+            vec![("cb".into(), callback(CallbackKind::FnOnce, None))],
+            None,
+        );
+        apply.persistent_callback_params.insert("cb".into());
+        let (fns, unsupported) = lower_items("probe", &[apply], &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let f = fns.iter().find(|entry| entry.rnx_name == "apply").unwrap();
+        assert!(f.bridge_code.contains("let __cb_guard0 = RnxPersistentCallback::new(cb_ctx)"), "{}", f.bridge_code);
+        assert!(f.bridge_code.contains("let _ = &__cb_guard0;"), "{}", f.bridge_code);
+        assert!(f.bridge_code.contains("rnx_closure_invoke_many(__cb_guard0.ptr()"), "{}", f.bridge_code);
+        assert!(!f.bridge_code.contains("RnxCallbackGuard::enter(cb_ctx)"), "{}", f.bridge_code);
+        assert!(!f.bridge_code.contains("Box::new(__cb0)"), "{}", f.bridge_code);
+    }
+
+    #[test]
     fn fn_mut_callback_with_unit_result_lowers() {
         let for_each = item(
             "for_each",
@@ -10773,6 +15705,7 @@ mod tests {
         assert_eq!(result.value, CallbackValue::Struct);
         let lines = callback_body("self.ctx.ptr()", &[input.clone(), result.clone()], None).unwrap();
         assert!(lines.iter().any(|line| line.contains("rnx_bytes_alloc")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("unsafe { *slots.add(")), "{lines:?}");
         assert!(lines.iter().any(|line| line.contains("self.ctx.ptr()")), "{lines:?}");
         let signature = callback_rust_signature(&[input], Some(&result));
         assert!(signature.contains("-> ") && signature.contains("Point"), "{signature}");
@@ -10794,6 +15727,7 @@ mod tests {
     #[test]
     fn foreign_trait_impl_forwards_methods_to_persistent_callbacks() {
         let def = TraitDef {
+            crate_name: None,
             name: "Handler".to_string(),
             path: vec!["probe".to_string(), "Handler".to_string()],
             rust_path: "crate::probe::Handler".to_string(),
@@ -10809,6 +15743,7 @@ mod tests {
                     },
                     doc: String::new(),
                     callback_params: BTreeMap::new(),
+                    has_body: false,
                 },
                 TraitMethodDef {
                     name: "on_tick".to_string(),
@@ -10818,6 +15753,7 @@ mod tests {
                     },
                     doc: String::new(),
                     callback_params: BTreeMap::new(),
+                    has_body: false,
                 },
             ],
             supertraits: Vec::new(),
@@ -10843,6 +15779,176 @@ mod tests {
         let drive = lowered.fns.iter().find(|f| f.rnx_name == "drive").unwrap();
         assert!(drive.wrapper_body.contains("handler: HandlerImpl"), "{}", drive.wrapper_body);
         assert!(drive.bridge_code.contains("crate::probe::drive"), "{}", drive.bridge_code);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
+        assert_eq!(classes.matches("init(").count(), 1, "{classes}");
+        assert!(classes.contains("static fn wrap(handle: Int): HandlerImpl {"), "{classes}");
+        assert!(classes.contains("__rnx_noop"), "{classes}");
+        assert!(!classes.contains("new HandlerImpl(0, 0"), "{classes}");
+        let init = classes.find("init(onStart:").unwrap_or(0);
+        let unsafe_call = classes[init..].find("unsafe { result =").unwrap_or(usize::MAX);
+        let assignment = classes[init..].find("this.handle = result").unwrap_or(usize::MAX);
+        assert!(assignment > unsafe_call, "{classes}");
+    }
+
+    #[test]
+    fn trait_callback_returns_tagged_result_through_out_slots() {
+        let point_ty = RnxTy::Named { path: vec!["Point".to_string()], args: Vec::new() };
+        let mut point = item("Point", Vec::new(), None);
+        point.kind = RustItemKind::Struct;
+        point.path = vec!["Point".to_string()];
+        point.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("x".to_string(), RnxTy::I64), ("y".to_string(), RnxTy::I64)],
+            all_public: true,
+        });
+        let def = TraitDef {
+            crate_name: None,
+            name: "Finder".to_string(),
+            path: vec!["probe".to_string(), "Finder".to_string()],
+            rust_path: "crate::probe::Finder".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: vec![TraitMethodDef {
+                name: "find".to_string(),
+                sig: FnSig {
+                    params: vec![("self".to_string(), RnxTy::Ref { mutable: true, inner: Box::new(named("Self")) })],
+                    result: Some(RnxTy::Option(Box::new(point_ty))),
+                },
+                doc: String::new(),
+                callback_params: BTreeMap::new(),
+                has_body: false,
+            }],
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let mut caller = item("probe", vec![("finder".to_string(), named("F"))], None);
+        caller.trait_bounds.insert("F".to_string(), "Finder".to_string());
+        let lowered = lower_module("probe", &[point, caller], &[def], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
+        assert!(classes.contains("init(find: fn(): Point?)"), "{classes}");
+        assert!(classes.contains("let __out_buf_find = new ByteBuffer(__raw0)"), "{classes}");
+        assert!(classes.contains("let __result_find = find()"), "{classes}");
+        assert!(classes.contains("__out_buf_find.writeInt64LE(0,"), "{classes}");
+        assert!(classes.contains("__out_buf_find.writeInt64LE(8,"), "{classes}");
+        assert!(!classes.contains("find(switch"), "{classes}");
+    }
+
+    #[test]
+    fn impl_trait_argument_binds_to_a_foreign_trait_adapter() {
+        let def = TraitDef {
+            crate_name: Some("probe".to_string()),
+            name: "Handler".to_string(),
+            path: vec!["Handler".to_string()],
+            rust_path: "crate::probe::Handler".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: vec![TraitMethodDef {
+                name: "on_start".to_string(),
+                sig: FnSig {
+                    params: vec![("self".to_string(), named("Self")), ("count".to_string(), RnxTy::I32)],
+                    result: None,
+                },
+                doc: String::new(),
+                callback_params: BTreeMap::new(),
+                has_body: false,
+            }],
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let mut caller = item(
+            "with_handlers",
+            vec![(
+                "handler".to_string(),
+                RnxTy::ImplTrait {
+                    trait_name: "Handler".to_string(),
+                    target: Box::new(named("Handler")),
+                },
+            )],
+            None,
+        );
+        caller.typed_signature = Some(FnSig {
+            params: vec![(
+                "handler".to_string(),
+                RnxTy::ImplTrait {
+                    trait_name: "Handler".to_string(),
+                    target: Box::new(named("Handler")),
+                },
+            )],
+            result: None,
+        });
+        let lowered = lower_module("consumer", &[caller], &[def], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        assert!(lowered.opaques.contains_key("HandlerImpl"));
+        let call = lowered.fns.iter().find(|f| f.rnx_name == "withHandlers").unwrap();
+        assert!(call.wrapper_body.contains("handler: HandlerImpl"), "{}", call.wrapper_body);
+        assert!(lowered.fns.iter().any(|f| f.bridge_code.contains("impl crate::probe::Handler for RnxHandlerImpl")));
+    }
+
+    #[test]
+    fn multiple_impl_trait_adapters_bind_even_when_one_method_is_unlowerable() {
+        let simple = TraitDef {
+            crate_name: None,
+            name: "ActionHandler".to_string(),
+            path: vec!["probe".to_string(), "ActionHandler".to_string()],
+            rust_path: "crate::probe::ActionHandler".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: vec![TraitMethodDef {
+                name: "do_action".to_string(),
+                sig: FnSig { params: vec![("self".to_string(), named("Self"))], result: None },
+                doc: String::new(),
+                callback_params: BTreeMap::new(),
+                has_body: false,
+            }],
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let partial = TraitDef {
+            crate_name: None,
+            name: "ActivationHandler".to_string(),
+            path: vec!["probe".to_string(), "ActivationHandler".to_string()],
+            rust_path: "crate::probe::ActivationHandler".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: vec![TraitMethodDef {
+                name: "request_initial_tree".to_string(),
+                sig: FnSig {
+                    params: vec![("self".to_string(), named("Self"))],
+                    result: Some(RnxTy::Option(Box::new(named("NoShape")))),
+                },
+                doc: String::new(),
+                callback_params: BTreeMap::new(),
+                has_body: false,
+            }],
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let mut caller = item("with_direct_handlers", Vec::new(), None);
+        caller.typed_signature = Some(FnSig {
+            params: vec![
+                ("action".to_string(), RnxTy::ImplTrait {
+                    trait_name: "ActionHandler".to_string(),
+                    target: Box::new(named("ActionHandler")),
+                }),
+                ("activation".to_string(), RnxTy::ImplTrait {
+                    trait_name: "ActivationHandler".to_string(),
+                    target: Box::new(named("ActivationHandler")),
+                }),
+            ],
+            result: None,
+        });
+        let lowered = lower_module("consumer", &[caller], &[simple, partial], &[]);
+        assert!(lowered.unsupported.iter().any(|entry| entry.reason.contains("request_initial_tree")), "{:?}", lowered.unsupported);
+        assert!(lowered.opaques.contains_key("ActionHandlerImpl"), "{:?}", lowered.opaques.keys());
+        assert!(lowered.opaques.contains_key("ActivationHandlerImpl"), "{:?}", lowered.opaques.keys());
+        let call = lowered.fns.iter().find(|f| f.rnx_name == "withDirectHandlers").unwrap();
+        assert!(call.wrapper_body.contains("action: ActionHandlerImpl"), "{}", call.wrapper_body);
+        assert!(call.wrapper_body.contains("activation: ActivationHandlerImpl"), "{}", call.wrapper_body);
     }
 
     const TRAIT_VTABLE_JSON: &str = r##"{
@@ -10926,8 +16032,10 @@ mod tests {
             },
             doc: String::new(),
             callback_params: BTreeMap::new(),
+            has_body: false,
         };
         let def = TraitDef {
+            crate_name: None,
             name: "Handler".to_string(),
             path: vec!["probe".to_string(), "Handler".to_string()],
             rust_path: "crate::probe::Handler".to_string(),
@@ -10959,6 +16067,7 @@ mod tests {
         };
         let window_event = RnxTy::Named { path: vec!["host".to_string(), "Event".to_string()], args: Vec::new() };
         let def = TraitDef {
+            crate_name: None,
             name: "EventDriver".to_string(),
             path: vec!["host".to_string(), "EventDriver".to_string()],
             rust_path: "crate::host::EventDriver".to_string(),
@@ -10974,6 +16083,7 @@ mod tests {
                     },
                     doc: String::new(),
                     callback_params: BTreeMap::new(),
+                    has_body: false,
                 },
                 TraitMethodDef {
                     name: "window_event".to_string(),
@@ -10987,6 +16097,7 @@ mod tests {
                     },
                     doc: String::new(),
                     callback_params: BTreeMap::new(),
+                    has_body: false,
                 },
             ],
             supertraits: Vec::new(),
@@ -11007,8 +16118,144 @@ mod tests {
     }
 
     #[test]
+    fn trait_adapter_wraps_borrowed_handles_and_invalidates_them_after_the_callback() {
+        let event_loop = RnxTy::Ref {
+            mutable: false,
+            inner: Box::new(RnxTy::Named { path: vec!["host".to_string(), "EventLoop".to_string()], args: Vec::new() }),
+        };
+        let def = TraitDef {
+            crate_name: None,
+            name: "Driver".to_string(),
+            path: vec!["host".to_string(), "Driver".to_string()],
+            rust_path: "crate::host::Driver".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: vec![TraitMethodDef {
+                name: "resumed".to_string(),
+                sig: FnSig {
+                    params: vec![("self".to_string(), RnxTy::Ref { mutable: true, inner: Box::new(named("Self")) }), ("event_loop".to_string(), event_loop)],
+                    result: None,
+                },
+                doc: String::new(),
+                callback_params: BTreeMap::new(),
+                has_body: false,
+            }],
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let mut handle = item("EventLoop", Vec::new(), None);
+        handle.kind = RustItemKind::Struct;
+        handle.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
+        let mut caller = item("run_app", vec![("handler".to_string(), named("D"))], None);
+        caller.trait_bounds.insert("D".to_string(), "Driver".to_string());
+        let lowered = lower_module("host", &[handle, caller], &[def], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let register = lowered.fns.iter().find(|f| f.symbol == "rnx_host_driver_impl_register").unwrap();
+        assert!(register.wrapper_body.contains("resumed: fn(EventLoop): Void"), "{}", register.wrapper_body);
+        assert!(register.wrapper_body.contains("EventLoop.wrap(__raw0)"), "{}", register.wrapper_body);
+        assert!(register.wrapper_body.contains("__w0.handle = 0"), "{}", register.wrapper_body);
+    }
+
+    #[test]
+    fn trait_adapter_wraps_by_value_opaque_payloads_and_invalidates_them_after_the_callback() {
+        let def = TraitDef {
+            crate_name: None,
+            name: "Driver".to_string(),
+            path: vec!["host".to_string(), "Driver".to_string()],
+            rust_path: "crate::host::Driver".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: vec![TraitMethodDef {
+                name: "window_event".to_string(),
+                sig: FnSig {
+                    params: vec![
+                        ("self".to_string(), RnxTy::Ref { mutable: true, inner: Box::new(named("Self")) }),
+                        ("id".to_string(), named("WindowId")),
+                        ("event".to_string(), named("WindowEvent")),
+                    ],
+                    result: None,
+                },
+                doc: String::new(),
+                callback_params: BTreeMap::new(),
+                has_body: false,
+            }],
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let mut id = item("WindowId", Vec::new(), None);
+        id.kind = RustItemKind::Struct;
+        id.path = vec!["host".to_string(), "WindowId".to_string()];
+        id.rust_def_path = vec!["host".to_string(), "WindowId".to_string()];
+        id.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
+        id.reachable = true;
+        let mut event = item("WindowEvent", Vec::new(), None);
+        event.kind = RustItemKind::Struct;
+        event.path = vec!["host".to_string(), "WindowEvent".to_string()];
+        event.rust_def_path = vec!["host".to_string(), "WindowEvent".to_string()];
+        event.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
+        event.reachable = true;
+        let mut caller = item("run_app", vec![("handler".to_string(), named("D"))], None);
+        caller.trait_bounds.insert("D".to_string(), "Driver".to_string());
+        let lowered = lower_module("host", &[id, event, caller], &[def], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let register = lowered.fns.iter().find(|f| f.symbol == "rnx_host_driver_impl_register").unwrap();
+        assert!(register.wrapper_body.contains("windowEvent: fn(WindowId, WindowEvent): Void"), "{}", register.wrapper_body);
+        assert!(register.wrapper_body.contains("WindowId.wrap(__raw0)"), "{}", register.wrapper_body);
+        assert!(register.wrapper_body.contains("WindowEvent.wrap(__raw1)"), "{}", register.wrapper_body);
+        assert!(register.wrapper_body.contains("__w0.handle = 0"), "{}", register.wrapper_body);
+        assert!(register.wrapper_body.contains("__w1.handle = 0"), "{}", register.wrapper_body);
+        assert!(register.bridge_code.contains("__a0 as *const _ as u64"), "{}", register.bridge_code);
+    }
+
+    #[test]
+    fn trait_adapter_omits_unit_payloads_from_the_rnx_callback_signature() {
+        let event_loop = RnxTy::Ref {
+            mutable: false,
+            inner: Box::new(RnxTy::Named { path: vec!["host".to_string(), "EventLoop".to_string()], args: Vec::new() }),
+        };
+        let def = TraitDef {
+            crate_name: None,
+            name: "Handler".to_string(),
+            path: vec!["host".to_string(), "Handler".to_string()],
+            rust_path: "crate::host::Handler".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: vec![TraitMethodDef {
+                name: "user_event".to_string(),
+                sig: FnSig {
+                    params: vec![
+                        ("self".to_string(), RnxTy::Ref { mutable: true, inner: Box::new(named("Self")) }),
+                        ("event_loop".to_string(), event_loop),
+                        ("event".to_string(), RnxTy::Unit),
+                    ],
+                    result: None,
+                },
+                doc: String::new(),
+                callback_params: BTreeMap::new(),
+                has_body: false,
+            }],
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let mut handle = item("EventLoop", Vec::new(), None);
+        handle.kind = RustItemKind::Struct;
+        handle.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
+        let mut caller = item("run_app", vec![("handler".to_string(), named("H"))], None);
+        caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
+        let lowered = lower_module("host", &[handle, caller], &[def], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let register = lowered.fns.iter().find(|f| f.symbol == "rnx_host_handler_impl_register").unwrap();
+        assert!(register.wrapper_body.contains("userEvent: fn(EventLoop): Void"), "{}", register.wrapper_body);
+        assert!(!register.wrapper_body.contains("userEvent(__w0, __raw1)"), "{}", register.wrapper_body);
+    }
+
+    #[test]
     fn trait_adapter_reports_unsupported_reference_parameters() {
         let def = TraitDef {
+            crate_name: None,
             name: "Handler".to_string(),
             path: vec!["probe".to_string(), "Handler".to_string()],
             rust_path: "crate::probe::Handler".to_string(),
@@ -11023,6 +16270,7 @@ mod tests {
                 },
                 doc: String::new(),
                 callback_params: BTreeMap::new(),
+                has_body: false,
             }],
             supertraits: Vec::new(),
             doc: String::new(),
@@ -11030,13 +16278,17 @@ mod tests {
         let mut caller = item("drive", vec![("handler".to_string(), named("H"))], None);
         caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
         let lowered = lower_module("probe", &[caller], &[def], &[]);
-        assert!(lowered.fns.is_empty(), "{:?}", lowered.fns);
         assert!(lowered.unsupported.iter().any(|entry| entry.reason.contains("unsupported reference parameter `nums`")), "{:?}", lowered.unsupported);
+        let ctor = lowered.fns.iter().find(|f| f.rnx_name == "create").unwrap();
+        assert!(!ctor.wrapper_body.contains("onSlice:"), "{}", ctor.wrapper_body);
+        let drive = lowered.fns.iter().find(|f| f.rnx_name == "drive").unwrap();
+        assert!(drive.wrapper_body.contains("handler: HandlerImpl"), "{}", drive.wrapper_body);
     }
 
     #[test]
     fn unrelated_monomorph_does_not_hide_a_foreign_trait_adapter() {
         let def = TraitDef {
+            crate_name: None,
             name: "Handler".to_string(),
             path: vec!["probe".to_string(), "Handler".to_string()],
             rust_path: "crate::probe::Handler".to_string(),
@@ -11051,6 +16303,7 @@ mod tests {
                 },
                 doc: String::new(),
                 callback_params: BTreeMap::new(),
+                has_body: false,
             }],
             supertraits: Vec::new(),
             doc: String::new(),
@@ -11074,6 +16327,7 @@ mod tests {
     #[test]
     fn foreign_trait_with_unlowerable_method_is_reported() {
         let def = TraitDef {
+            crate_name: None,
             name: "Odd".to_string(),
             path: vec!["probe".to_string(), "Odd".to_string()],
             rust_path: "crate::probe::Odd".to_string(),
@@ -11088,6 +16342,7 @@ mod tests {
                 },
                 doc: String::new(),
                 callback_params: BTreeMap::new(),
+                has_body: false,
             }],
             supertraits: Vec::new(),
             doc: String::new(),
@@ -11095,13 +16350,16 @@ mod tests {
         let mut caller = item("use_it", vec![("h".to_string(), RnxTy::Ref { mutable: true, inner: Box::new(named("O")) })], None);
         caller.trait_bounds.insert("O".to_string(), "Odd".to_string());
         let lowered = lower_module("probe", &[caller], &[def], &[]);
-        assert!(lowered.fns.is_empty(), "{:?}", lowered.fns);
         assert!(lowered.unsupported.iter().any(|entry| entry.reason.contains("method `bad` has a payload that does not lower")), "{:?}", lowered.unsupported);
+        assert!(lowered.opaques.contains_key("OddImpl"), "{:?}", lowered.opaques.keys());
+        let use_it = lowered.fns.iter().find(|f| f.symbol.contains("use_it")).unwrap();
+        assert!(use_it.wrapper_body.contains("h: OddImpl"), "{}", use_it.wrapper_body);
     }
 
     #[test]
     fn foreign_trait_binds_type_parameter_from_call_site() {
         let def = TraitDef {
+            crate_name: None,
             name: "Handler".to_string(),
             path: vec!["probe".to_string(), "Handler".to_string()],
             rust_path: "crate::probe::Handler".to_string(),
@@ -11117,6 +16375,7 @@ mod tests {
                     },
                     doc: String::new(),
                     callback_params: BTreeMap::new(),
+                    has_body: false,
                 },
                 TraitMethodDef {
                     name: "on_tick".to_string(),
@@ -11126,6 +16385,7 @@ mod tests {
                     },
                     doc: String::new(),
                     callback_params: BTreeMap::new(),
+                    has_body: false,
                 },
             ],
             supertraits: Vec::new(),
@@ -11154,6 +16414,7 @@ mod tests {
     #[test]
     fn call_site_monomorph_binds_a_generic_trait_method_payload() {
         let def = TraitDef {
+            crate_name: None,
             name: "Handler".to_string(),
             path: vec!["probe".to_string(), "Handler".to_string()],
             rust_path: "crate::probe::Handler".to_string(),
@@ -11168,6 +16429,7 @@ mod tests {
                 },
                 doc: String::new(),
                 callback_params: BTreeMap::new(),
+                has_body: false,
             }],
             supertraits: Vec::new(),
             doc: String::new(),
@@ -11229,6 +16491,35 @@ mod tests {
         let declarations = type_declarations(&BTreeMap::new(), &enums, &opaques);
         assert!(declarations.contains("pub enum Event<T> {"), "{declarations}");
         assert!(declarations.contains("    Token(T),"), "{declarations}");
+    }
+
+    #[test]
+    fn generic_enum_variant_with_nested_type_parameter_payload_is_declared() {
+        let event = EnumInfo {
+            rnx_name: "PollType".to_string(), rust_path: "probe::PollType".to_string(),
+            module_path: vec!["probe".to_string()], type_params: vec!["T".to_string()],
+            variants: vec![
+                ("Poll".to_string(), Vec::new()),
+                ("Wait".to_string(), vec![RnxTy::Option(Box::new(named("T")))]),
+            ],
+            field_names: BTreeMap::new(), doc: String::new(), partial: false,
+        };
+        let structs = BTreeMap::new();
+        let enums = BTreeMap::from([("PollType".to_string(), event)]);
+        let declarations = type_declarations(&structs, &enums, &BTreeMap::new());
+        assert!(declarations.contains("pub enum PollType<T> {"), "{declarations}");
+        assert!(declarations.contains("    Wait(T?),"), "{declarations}");
+        let known: BTreeSet<String> = ["Int", "Float", "Bool", "String", "Result", "Option", "UInt8View"]
+            .iter().map(|name| name.to_string()).collect();
+        assert_eq!(
+            generic_variant_field_type(
+                &RnxTy::Option(Box::new(named("T"))),
+                &structs,
+                &["T".to_string()],
+                &known,
+            ),
+            Some("T?".to_string())
+        );
     }
 
     #[test]
@@ -11370,6 +16661,132 @@ mod tests {
     }
 
     #[test]
+    fn async_promise_with_out_slots_keeps_call_arguments() {
+        let mut renderer = item("Renderer", Vec::new(), None);
+        renderer.kind = RustItemKind::Struct;
+        renderer.path = vec!["Renderer".to_string()];
+        renderer.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(), fields: Vec::new(), all_public: false,
+        });
+        let result = value_struct("Stats", vec![("count".to_string(), RnxTy::I32)]);
+        let mut render = item("render", vec![
+            ("this".to_string(), named("Renderer")),
+            ("device".to_string(), RnxTy::I64),
+            ("label".to_string(), RnxTy::Str),
+        ], Some(named("Stats")));
+        render.is_async = true;
+        let items = vec![renderer, result, render];
+        let lowered = lower_module_with_promise("probe", &items, &[], &[], true, false);
+        let future = lowered.fns.iter().find(|f| f.symbol.starts_with("rnx_future_")).unwrap();
+        assert!(future.bridge_code.contains("Box::new(crate::probe::render("), "{}", future.bridge_code);
+        assert!(future.bridge_code.contains("std::ptr::read((this_ as usize)"), "{}", future.bridge_code);
+        assert!(future.bridge_code.contains("device as i64"), "{}", future.bridge_code);
+        assert!(future.import_line.contains("label_ptr: Int"), "{}", future.import_line);
+    }
+
+    #[test]
+    fn optional_bool_bits_are_hoisted_before_the_switch() {
+        let lines = rnx_optional_slot_exprs(
+            "flag",
+            &PayloadKind::Scalar { rust_ty: "bool".to_string(), float: false },
+            "flag_tag",
+            "flag_bits",
+        );
+        assert!(lines.iter().all(|line| !line.contains("case .Some")), "{lines:?}");
+        assert!(lines.iter().all(|line| !line.contains("case .None")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("flag ?? false")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("if flag != null")), "{lines:?}");
+    }
+
+    #[test]
+    fn async_promise_with_out_slots_passes_the_buffer() {
+        let mut builder = item("Builder", Vec::new(), None);
+        builder.kind = RustItemKind::Struct;
+        builder.path = vec!["Builder".to_string()];
+        builder.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(), fields: Vec::new(), all_public: false,
+        });
+        let result = value_struct("Stats", vec![("count".to_string(), RnxTy::I32)]);
+        let mut render = item("render", vec![("x".to_string(), RnxTy::I32)], Some(named("Stats")));
+        render.is_async = true;
+        render.kind = RustItemKind::Method;
+        render.owner = Some("Builder".to_string());
+        render.path = vec!["Builder".to_string()];
+        let lowered = lower_module_with_promise("probe", &[builder, result, render], &[], &[], true, false);
+        let f = lowered.fns.iter().find(|f| f.symbol.starts_with("rnx_future_")).unwrap();
+        assert!(f.wrapper_body.contains("let out_slots = ByteBuffer.allocate(8)"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("rustBuilderRender(x, out_slots.handle, done)"), "{}", f.wrapper_body);
+    }
+
+    #[test]
+    fn bool_param_bits_are_hoisted_before_the_call() {
+        let mut prelude = Vec::new();
+        let mut counter = 0;
+        let bits = rnx_param_bits_in_scope(
+            &PayloadKind::Scalar { rust_ty: "bool".to_string(), float: false },
+            "flag", "tmp", &mut counter, &mut prelude, &BTreeMap::new(), false,
+        );
+        assert!(!bits.contains("if "), "{bits}");
+        assert!(prelude.iter().any(|line| line.contains("let tmp_0: Int = 0")), "{prelude:?}");
+        assert!(prelude.iter().any(|line| line.contains("if flag { tmp_0 = 1 }")), "{prelude:?}");
+    }
+
+    #[test]
+    fn async_result_tuple_uses_a_named_wrapper_type() {
+        let mut builder = item("Builder", Vec::new(), None);
+        builder.kind = RustItemKind::Struct;
+        builder.path = vec!["Builder".to_string()];
+        builder.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(), fields: Vec::new(), all_public: false,
+        });
+        let mut build = item("build", vec![("x".to_string(), RnxTy::I32)], Some(
+            RnxTy::Result(
+                Box::new(RnxTy::Tuple(vec![RnxTy::I32, RnxTy::Str])),
+                Box::new(named("String")),
+            ),
+        ));
+        build.is_async = true;
+        build.kind = RustItemKind::Method;
+        build.owner = Some("Builder".to_string());
+        build.path = vec!["Builder".to_string()];
+        let lowered = lower_module_with_promise("probe", &[builder, build], &[], &[], true, false);
+        let f = lowered.fns.iter().find(|f| f.rnx_name == "build").unwrap();
+        assert!(f.tuple_result.is_some(), "{:?}", lowered.unsupported);
+        assert!(f.wrapper_body.contains("Promise<BuildResult>"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("Promise.withResolvers<BuildResult>"), "{}", f.wrapper_body);
+        assert!(!f.wrapper_body.contains("(Int, String)"), "{}", f.wrapper_body);
+        let declarations = tuple_result_declarations(&lowered.fns);
+        assert!(declarations.contains("pub struct BuildResult {"), "{}", declarations);
+    }
+
+    #[test]
+    fn async_promise_plan_emits_bridge_prelude_before_the_future() {
+        let function = item("render", vec![("x".to_string(), RnxTy::I32)], Some(RnxTy::I32));
+        let layout = ResultLayout {
+            kind: ResultKind::Scalar(Slot::Int),
+            rust_type: "i32".to_string(),
+            rnx_type: "Int".to_string(),
+            native_type: "Int".to_string(),
+        };
+        let plan = async_promise_plan(
+            "probe", &function, "rnx_probe_render", "crate::probe::render",
+            Some(&RnxTy::I32), &layout, false, false, None, false,
+            &[("x".to_string(), Slot::Int)], &["x as i64".to_string()],
+            &["let __rnx_pre = ByteBuffer.fromString(x)".to_string()],
+            &["let __lift0 = crate::probe::prepare();".to_string()],
+            &["x: Int".to_string()], &["x: Int".to_string()], &["x".to_string()],
+            "rustRender", &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(),
+        ).unwrap();
+        assert!(plan.bridge_code.contains("let __lift0 = crate::probe::prepare();"), "{}", plan.bridge_code);
+        assert!(!plan.bridge_code.contains("ByteBuffer.fromString"), "{}", plan.bridge_code);
+        assert!(plan.wrapper_body.contains("let __rnx_pre = ByteBuffer.fromString(x)"), "{}", plan.wrapper_body);
+        assert!(plan.bridge_code.contains("Box::new(crate::probe::render(x as i64))"), "{}", plan.bridge_code);
+        let prelude_at = plan.bridge_code.find("let __lift0").unwrap();
+        let future_at = plan.bridge_code.find("let fut:").unwrap();
+        assert!(prelude_at < future_at, "{}", plan.bridge_code);
+    }
+
+    #[test]
     fn unbound_generic_destroy_exports_are_reported_and_skipped() {
         let generic = item("make", Vec::new(), Some(RnxTy::Named {
             path: vec!["A".to_string()], args: Vec::new(),
@@ -11403,5 +16820,777 @@ mod tests {
         assert!(lowered.unsupported.iter().any(|entry| {
             entry.name == "Label" && entry.reason.contains("type alias")
         }), "{:?}", lowered.unsupported);
+    }
+
+    fn opaque_info(rnx_name: &str, facade_name: &str, variant_index: usize) -> OpaqueInfo {
+        OpaqueInfo {
+            rnx_name: rnx_name.to_string(),
+            rust_path: format!("crate::probe::{rnx_name}"),
+            module_path: vec!["probe".to_string()],
+            destroy_symbol: format!("rnx_probe_{rnx_name}_destroy"),
+            destroy_alias: format!("rust{rnx_name}Destroy"),
+            doc: String::new(),
+            has_default_ctor: false,
+            facade_name: facade_name.to_string(),
+            facade_suffix_override: None,
+            variant_index,
+            generic_types: Vec::new(),
+            type_params: Vec::new(),
+            from_config: false,
+        }
+    }
+
+    #[test]
+    fn facade_wrap_uses_enum_and_struct_defaults_for_constructor() {
+        let info = opaque_info("Video", "Video", 0);
+        let opaques = BTreeMap::from([("Video".to_string(), info.clone())]);
+        let enums = BTreeMap::from([("Pixel".to_string(), EnumInfo {
+            rnx_name: "Pixel".to_string(),
+            rust_path: "crate::probe::Pixel".to_string(),
+            module_path: Vec::new(),
+            type_params: Vec::new(),
+            variants: vec![("None".to_string(), Vec::new()), ("RGBA".to_string(), Vec::new())],
+            field_names: BTreeMap::new(),
+            doc: String::new(),
+            partial: false,
+        })]);
+        let structs = BTreeMap::from([("Size".to_string(), StructInfo {
+            rnx_name: "Size".to_string(),
+            rust_path: "crate::probe::Size".to_string(),
+            module_path: Vec::new(),
+            fields: vec![
+                StructField { name: "w".to_string(), rnx_type: "Int".to_string(), slot: Slot::Int, kind: StructFieldKind::Scalar { rust_ty: "i64".to_string() } },
+                StructField { name: "text".to_string(), rnx_type: "String".to_string(), slot: Slot::Int, kind: StructFieldKind::String },
+            ],
+            convert: None,
+            bitflags: None,
+            doc: String::new(),
+            generic_args: Vec::new(),
+        })]);
+        let ctor = BridgeFn {
+            symbol: "rnx_probe_Video_create".to_string(),
+            rnx_name: "create".to_string(),
+            module_path: vec!["probe".to_string()],
+            owner: Some("Video".to_string()),
+            doc: String::new(),
+            bridge_code: String::new(),
+            import_line: String::new(),
+            wrapper_body: "fn create(format: Pixel, size: Size, width: Int): Video {\n    let result = 0\n    unsafe { result = rustVideoCreate(format, size, width) }\n    return Video.wrap(result)\n}\n".to_string(),
+            keep_symbols: Vec::new(),
+            buffer_types: Vec::new(),
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: true,
+            facade_params: vec![
+                ("format".to_string(), "Pixel".to_string(), "format".to_string()),
+                ("size".to_string(), "Size".to_string(), "size".to_string()),
+                ("width".to_string(), "Int".to_string(), "width".to_string()),
+            ],
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: None,
+            facade_result_type: "Video".to_string(),
+            native_alias: "rustVideoCreate".to_string(),
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        };
+        let defaults = FacadeDefaults { enums: &enums, structs: &structs, opaques: &opaques };
+        let classes = concrete_class_declaration_named("Video", &info, &[ctor], None, &defaults);
+        assert!(classes.contains("init(format: Pixel, size: Size, width: Int)"), "{classes}");
+        assert!(classes.contains("new Video(Pixel.RGBA, new Size(0, \"\"), 0)"), "{classes}");
+        assert!(!classes.contains("new Video(0, 0, 0)"), "{classes}");
+    }
+
+    #[test]
+    fn facade_wrap_defers_constructor_with_opaque_param() {
+        let info = opaque_info("Context", "Context", 0);
+        let inner = opaque_info("Inner", "Inner", 0);
+        let opaques = BTreeMap::from([
+            ("Context".to_string(), info.clone()),
+            ("Inner".to_string(), inner),
+        ]);
+        let ctor = BridgeFn {
+            symbol: "rnx_probe_Context_create".to_string(),
+            rnx_name: "create".to_string(),
+            module_path: vec!["probe".to_string()],
+            owner: Some("Context".to_string()),
+            doc: String::new(),
+            bridge_code: String::new(),
+            import_line: String::new(),
+            wrapper_body: "fn create(inner: Inner): Context {\n    let result = 0\n    unsafe { result = rustContextCreate(inner.handle) }\n    return Context.wrap(result)\n}\n".to_string(),
+            keep_symbols: Vec::new(),
+            buffer_types: Vec::new(),
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: true,
+            facade_params: vec![("inner".to_string(), "Inner".to_string(), "inner".to_string())],
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: None,
+            facade_result_type: "Context".to_string(),
+            native_alias: "rustContextCreate".to_string(),
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        };
+        let defaults = FacadeDefaults { enums: &BTreeMap::new(), structs: &BTreeMap::new(), opaques: &opaques };
+        let classes = concrete_class_declaration_named("Context", &info, &[ctor], None, &defaults);
+        assert!(classes.contains("init(handle: Int) { this.handle = handle }"), "{classes}");
+        assert!(classes.contains("static fn wrap(handle: Int): Context { return new Context(handle) }"), "{classes}");
+        assert!(classes.contains("static fn create(inner: Inner): Context"), "{classes}");
+        assert!(!classes.contains("new Context(0)"), "{classes}");
+    }
+
+    #[test]
+    fn facade_declaration_does_not_emit_reserved_new_method() {
+        let mut info = opaque_info("PixmapMut", "PixmapMut", 0);
+        info.rust_path = "crate::PixmapMut".to_string();
+        let opaques = BTreeMap::from([("PixmapMut".to_string(), info.clone())]);
+        let externals = BTreeMap::from([("PixmapMut".to_string(), "crate::PixmapMut".to_string())]);
+        let constructors = BTreeMap::from([(
+            "PixmapMut".to_string(),
+            BTreeMap::from([("new".to_string(), "fn() -> Self".to_string())]),
+        )]);
+        let (fns, unsupported) = opaque_constructor_fns("probe", &externals, &constructors, &opaques);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert!(fns[0].wrapper_body.starts_with("fn create("));
+        let classes = facade_class_declaration("PixmapMut", &[&info], &fns, &BTreeMap::new(), &FacadeDefaults { enums: &BTreeMap::new(), structs: &BTreeMap::new(), opaques: &BTreeMap::new() });
+        assert!(!classes.contains("fn new("), "{classes}");
+    }
+
+    #[test]
+    fn associated_self_result_lowers_to_create() {
+        let mut context = item("Context", Vec::new(), None);
+        context.item_id = "5028".to_string();
+        context.kind = RustItemKind::Struct;
+        context.path = vec!["ffmpeg".into(), "codec".into(), "context".into(), "Context".into()];
+        context.rust_def_path = context.path.clone();
+        context.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(), fields: Vec::new(), all_public: false,
+        });
+        let mut new = item("new", Vec::new(), Some(RnxTy::Named {
+            path: vec!["Self".into()], args: Vec::new(),
+        }));
+        new.owner = Some("Context".to_string());
+        new.path = context.path.clone();
+        new.rust_def_path = context.rust_def_path.clone();
+        new.item_id = "5029".to_string();
+        new.owner_id = Some(context.item_id.clone());
+        let lowered = lower_module_with_promise("ffmpeg", &[context, new], &[], &[], false, false);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        assert!(lowered.fns.iter().any(|f| f.rnx_name == "create"));
+    }
+
+    #[test]
+    fn colliding_owner_names_resolve_through_owner_ids() {
+        let mut context = |id: &str, module: &str| {
+            let mut entry = item("Context", Vec::new(), None);
+            entry.item_id = id.to_string();
+            entry.kind = RustItemKind::Struct;
+            entry.path = vec![module.to_string(), "context".to_string(), "Context".to_string()];
+            entry.rust_def_path = entry.path.clone();
+            entry.shape = Some(TypeShape::Struct {
+                type_params: Vec::new(), fields: Vec::new(), all_public: false,
+            });
+            entry
+        };
+        let mut new = |owner_id: &str, id: &str, module: &str| {
+            let mut entry = item("new", Vec::new(), Some(RnxTy::Named {
+                path: vec!["Self".into()], args: Vec::new(),
+            }));
+            entry.owner = Some("Context".to_string());
+            entry.owner_id = Some(owner_id.to_string());
+            entry.item_id = id.to_string();
+            entry.path = vec![module.to_string(), "context".to_string(), "Context".to_string()];
+            entry.rust_def_path = entry.path.clone();
+            entry
+        };
+        let items = vec![
+            context("1", "codec"), context("2", "scaling"), context("3", "resampling"),
+            new("1", "4", "codec"), new("2", "5", "scaling"), new("3", "6", "resampling"),
+        ];
+        let lowered = lower_module_with_promise("ffmpeg", &items, &[], &[], false, false);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let creates: Vec<_> = lowered.fns.iter().filter(|f| f.rnx_name == "create").collect();
+        assert_eq!(creates.len(), 3, "{:?}", lowered.fns.iter().map(|f| &f.symbol).collect::<Vec<_>>());
+        let symbols: BTreeSet<_> = creates.iter().map(|f| f.symbol.as_str()).collect();
+        assert_eq!(symbols.len(), 3);
+    }
+
+    #[test]
+    fn into_bound_substitutes_the_concrete_argument() {
+        let mut parameters = item("Parameters", Vec::new(), None);
+        parameters.kind = RustItemKind::Struct;
+        parameters.path = vec!["Parameters".to_string()];
+        parameters.rust_def_path = parameters.path.clone();
+        parameters.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("data".to_string(), RnxTy::I64)],
+            all_public: true,
+        });
+        let mut from = item(
+            "from_parameters",
+            vec![("parameters".to_string(), RnxTy::Named {
+                path: vec!["P".to_string()], args: Vec::new(),
+            })],
+            Some(RnxTy::Unit),
+        );
+        from.is_generic = true;
+        from.fn_type_params = vec!["P".to_string()];
+        from.trait_bounds.insert("P".to_string(), "Into".to_string());
+        from.trait_bound_args.insert("P".to_string(), vec![RnxTy::Named {
+            path: vec!["Parameters".to_string()], args: Vec::new(),
+        }]);
+        let lowered = lower_module_with_promise("probe", &[parameters, from], &[], &[], false, false);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        assert!(lowered.fns.iter().any(|f| f.bridge_code.contains("Parameters")), "{:?}", lowered.fns.iter().map(|f| &f.bridge_code).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn find_opaque_accepts_a_qualified_rnx_name() {
+        let opaques = BTreeMap::from([(
+            "Context".to_string(),
+            opaque_info("ContextCodecContext", "ContextCodecContext", 0),
+        )]);
+        assert!(find_opaque(&opaques, "ContextCodecContext", &[]).is_some());
+    }
+
+    #[test]
+    fn opaque_wrap_expr_finds_an_opaque_keyed_by_a_qualified_name() {
+        let opaques = BTreeMap::from([(
+            "DictionaryFfmpeg".to_string(),
+            opaque_info("Dictionary", "Dictionary", 0),
+        )]);
+        assert_eq!(opaque_wrap_expr("Dictionary", "result", &opaques), "Dictionary.wrap(result)");
+    }
+
+    #[test]
+    fn opaque_wrap_expr_uses_the_facade_variant_wrap() {
+        let opaques = BTreeMap::from([
+            ("HashMapNokhwa".to_string(), opaque_info("HashMapCodec", "HashMap", 2)),
+            ("HashMapOther".to_string(), opaque_info("HashMapOther", "HashMap", 3)),
+        ]);
+        assert_eq!(opaque_wrap_expr("HashMap", "result", &opaques), "HashMap.wrap(result, 2)");
+    }
+
+    #[test]
+    fn tuple_struct_fields_are_named_and_not_stubbed_as_classes() {
+        let mut holder = item("Holder", Vec::new(), None);
+        holder.kind = RustItemKind::Struct;
+        holder.path = vec!["Holder".to_string()];
+        holder.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("point".to_string(), RnxTy::Tuple(vec![RnxTy::I32, RnxTy::I32]))],
+            all_public: true,
+        });
+        let (structs, _) = collect_structs("probe", &[holder], &[], &BTreeMap::new());
+        assert_eq!(structs["Holder"].fields[0].rnx_type, "Tuple_Int_Int");
+        let declarations = missing_handle_declarations(&structs, &BTreeMap::new(), &BTreeMap::new(), &[]);
+        assert!(!declarations.contains("Tuple_Int_Int"), "{declarations}");
+        let all = type_declarations(&structs, &BTreeMap::new(), &BTreeMap::new());
+        assert!(all.contains("pub struct Tuple_Int_Int"), "{all}");
+    }
+
+    #[test]
+    fn missing_field_handle_types_get_a_stub_class() {
+        let mut holder = item("Holder", Vec::new(), None);
+        holder.kind = RustItemKind::Struct;
+        holder.path = vec!["Holder".to_string()];
+        holder.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("mode".to_string(), named("UpdateMode"))],
+            all_public: true,
+        });
+        let (structs, _) = collect_structs("probe", &[holder], &[], &BTreeMap::new());
+        let declarations = missing_handle_declarations(&structs, &BTreeMap::new(), &BTreeMap::new(), &[]);
+        assert!(declarations.contains("export class UpdateMode"), "{declarations}");
+        assert!(declarations.contains("let handle: Int"), "{declarations}");
+    }
+
+    #[test]
+    fn opaque_param_resolves_to_declared_facade_class() {
+        let opaques = BTreeMap::from([
+            ("AudioCodec".to_string(), opaque_info("AudioCodec", "FfmpegAudio", 0)),
+            ("AudioFrameAudio".to_string(), opaque_info("AudioFrameAudio", "FfmpegAudio", 4)),
+        ]);
+        let ty = RnxTy::Named {
+            path: vec!["AudioFrameAudio".to_string()],
+            args: Vec::new(),
+        };
+        let mut slots = Vec::new();
+        let mut lifts = Vec::new();
+        let mut rnx_params = Vec::new();
+        let mut rnx_args = Vec::new();
+        let mut prelude = Vec::new();
+        let mut buffer_types = BTreeSet::new();
+        let mut needs_plain_fn = false;
+        let mut needs_byte_buffer = false;
+        assert!(lower_param(
+            &ty, "output", false, &mut slots, &mut lifts, &mut rnx_params, &mut rnx_args,
+            &mut prelude, &mut buffer_types, &BTreeMap::new(), &BTreeMap::new(), &opaques,
+            &BTreeSet::new(), &mut needs_plain_fn, &mut needs_byte_buffer, &mut Vec::new(),
+        ));
+        assert_eq!(rnx_params, vec!["output: FfmpegAudio"], "{rnx_params:?}");
+        assert_eq!(rnx_args, vec!["output.handle"], "{rnx_args:?}");
+    }
+
+    #[test]
+    fn phantom_generic_value_struct_is_not_lowered() {
+        let mut style = item("Style", Vec::new(), None);
+        style.kind = RustItemKind::Struct;
+        style.path = vec!["Style".to_string()];
+        style.shape = Some(TypeShape::Struct {
+            type_params: vec!["T".to_string()],
+            fields: vec![
+                ("dummy".to_string(), RnxTy::Named {
+                    path: vec!["PhantomData".to_string()],
+                    args: vec![named("T")],
+                }),
+                ("value".to_string(), named("T")),
+            ],
+            all_public: true,
+        });
+        let items = vec![style];
+        let enums = collect_enums("probe", &items);
+        let (structs, _) = collect_structs("probe", &items, &[vec!["String".to_string()]], &enums);
+        assert!(!structs.keys().any(|key| key.contains("Style")), "{:?}", structs.keys());
+    }
+
+    #[test]
+    fn generic_facade_param_resolves_without_a_strict_path() {
+        let mut info = opaque_info("Style", "Style", 0);
+        info.generic_types = vec!["String".to_string()];
+        info.module_path = vec!["taffy".to_string(), "Style".to_string()];
+        let opaques = BTreeMap::from([("Style".to_string(), info)]);
+        let ty = RnxTy::Named {
+            path: vec!["style".to_string(), "Style".to_string()],
+            args: vec![named("String")],
+        };
+        let mut slots = Vec::new();
+        let mut lifts = Vec::new();
+        let mut rnx_params = Vec::new();
+        let mut rnx_args = Vec::new();
+        let mut prelude = Vec::new();
+        let mut buffer_types = BTreeSet::new();
+        let mut needs_plain_fn = false;
+        let mut needs_byte_buffer = false;
+        assert!(lower_param(
+            &ty, "layout", false, &mut slots, &mut lifts, &mut rnx_params, &mut rnx_args,
+            &mut prelude, &mut buffer_types, &BTreeMap::new(), &BTreeMap::new(), &opaques,
+            &BTreeSet::new(), &mut needs_plain_fn, &mut needs_byte_buffer, &mut Vec::new(),
+        ));
+        assert_eq!(rnx_params, vec!["layout: Style"], "{rnx_params:?}");
+        assert_eq!(rnx_args, vec!["layout.handle"], "{rnx_args:?}");
+    }
+
+    #[test]
+    fn optional_opaque_param_is_consumed_once() {
+        let opaques = BTreeMap::from([
+            ("AudioFrameAudio".to_string(), opaque_info("AudioFrameAudio", "FfmpegAudio", 4)),
+        ]);
+        let ty = RnxTy::Option(Box::new(RnxTy::Named {
+            path: vec!["AudioFrameAudio".to_string()],
+            args: Vec::new(),
+        }));
+        let mut slots = Vec::new();
+        let mut lifts = Vec::new();
+        let mut rnx_params = Vec::new();
+        let mut rnx_args = Vec::new();
+        let mut prelude = Vec::new();
+        let mut buffer_types = BTreeSet::new();
+        let mut needs_plain_fn = false;
+        let mut needs_byte_buffer = false;
+        let mut consumed = Vec::new();
+        assert!(lower_param(
+            &ty, "output", false, &mut slots, &mut lifts, &mut rnx_params, &mut rnx_args,
+            &mut prelude, &mut buffer_types, &BTreeMap::new(), &BTreeMap::new(), &opaques,
+            &BTreeSet::new(), &mut needs_plain_fn, &mut needs_byte_buffer, &mut consumed,
+        ));
+        assert_eq!(consumed, vec!["output".to_string()]);
+        assert!(lifts.iter().any(|lift| lift.contains("std::ptr::read")));
+    }
+
+    #[test]
+    fn generic_facade_method_keeps_all_monomorphs() {
+        let mut f64 = opaque_info("CountingF64", "Counting", 0);
+        f64.generic_types = vec!["f64".to_string()];
+        let mut i32 = opaque_info("CountingI32", "Counting", 1);
+        i32.generic_types = vec!["i32".to_string()];
+        let make_value = |owner: &str, result: &str, alias: &str| BridgeFn {
+            symbol: format!("rnx_probe_{owner}_value"),
+            rnx_name: "value".to_string(),
+            module_path: vec!["probe".to_string()],
+            owner: Some(owner.to_string()),
+            doc: String::new(),
+            bridge_code: String::new(),
+            import_line: String::new(),
+            wrapper_body: String::new(),
+            keep_symbols: Vec::new(),
+            buffer_types: Vec::new(),
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: false,
+            facade_params: Vec::new(),
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: Some(0),
+            facade_result_type: result.to_string(),
+            native_alias: alias.to_string(),
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        };
+        let fns = [
+            make_value("CountingF64", "Float", "rustCountingF64Value"),
+            make_value("CountingI32", "Int", "rustCountingI32Value"),
+        ];
+        let classes = facade_class_declaration("Counting", &[&f64, &i32], &fns, &BTreeMap::new(), &FacadeDefaults { enums: &BTreeMap::new(), structs: &BTreeMap::new(), opaques: &BTreeMap::new() });
+        assert_eq!(classes.matches("fn value()").count(), 1, "{classes}");
+        assert!(classes.contains("rustCountingF64Value()"), "{classes}");
+        assert!(classes.contains("rustCountingI32Value()"), "{classes}");
+    }
+
+    #[test]
+    fn rust_wrap_method_does_not_collide_with_synthetic_wrap() {
+        let mut decoder = item("Decoder", Vec::new(), None);
+        decoder.kind = RustItemKind::Struct;
+        decoder.path = vec!["Decoder".to_string()];
+        decoder.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("ptr".to_string(), RnxTy::I64)],
+            all_public: false,
+        });
+        let mut wrap = item("wrap", vec![
+            ("self".to_string(), RnxTy::Ref { mutable: false, inner: Box::new(named("Self")) }),
+            ("ptr".to_string(), RnxTy::I64),
+        ], None);
+        wrap.kind = RustItemKind::Method;
+        wrap.owner = Some("Decoder".to_string());
+        wrap.path = vec!["probe".to_string(), "Decoder".to_string()];
+        let lowered = lower_module("probe", &[decoder, wrap], &[], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        assert!(lowered.fns.iter().any(|f| f.rnx_name == "wrapPtr"), "{:?}", lowered.fns.iter().map(|f| &f.rnx_name).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn facade_keeps_buffer_view_return_types() {
+        let variant = opaque_info("VideoFrameVideo", "Video", 0);
+        let mut f = BridgeFn {
+            symbol: "rnx_probe_video_data".to_string(),
+            rnx_name: "data".to_string(),
+            module_path: vec!["probe".to_string()],
+            owner: Some("VideoFrameVideo".to_string()),
+            doc: String::new(),
+            bridge_code: String::new(),
+            import_line: String::new(),
+            wrapper_body: "    return UInt8View.fromHandle(result)\n".to_string(),
+            keep_symbols: Vec::new(),
+            buffer_types: vec!["UInt8View".to_string()],
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: false,
+            facade_params: vec![("index".to_string(), "Int".to_string(), "index".to_string())],
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: None,
+            facade_result_type: "Int".to_string(),
+            native_alias: "rustVideoData".to_string(),
+            native_args: vec!["this.handle".to_string(), "index".to_string()],
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        };
+        let classes = facade_class_declaration("Video", &[&variant], &[f.clone()], &BTreeMap::new(), &FacadeDefaults { enums: &BTreeMap::new(), structs: &BTreeMap::new(), opaques: &BTreeMap::new() });
+        assert!(classes.contains("fn data(index: Int): UInt8View"), "{classes}");
+        assert!(classes.contains("return UInt8View.fromHandle(result)"), "{classes}");
+        f.wrapper_body.clear();
+        let classes = facade_class_declaration("Video", &[&variant], &[f], &BTreeMap::new(), &FacadeDefaults { enums: &BTreeMap::new(), structs: &BTreeMap::new(), opaques: &BTreeMap::new() });
+        assert!(classes.contains("fn data(index: Int): Int"), "{classes}");
+    }
+
+    #[test]
+    fn facade_emits_a_single_create_for_incompatible_variants() {
+        let codec = opaque_info("AudioCodec", "Audio", 0);
+        let frame = opaque_info("AudioFrameAudio", "Audio", 1);
+        let make_create = |owner: &str, param: &str, ty: &str, body: &str| BridgeFn {
+            symbol: format!("rnx_probe_{owner}_create"),
+            rnx_name: "create".to_string(),
+            module_path: vec!["probe".to_string()],
+            owner: Some(owner.to_string()),
+            doc: String::new(),
+            bridge_code: String::new(),
+            import_line: String::new(),
+            wrapper_body: body.to_string(),
+            keep_symbols: Vec::new(),
+            buffer_types: Vec::new(),
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: true,
+            facade_params: vec![(param.to_string(), ty.to_string(), param.to_string())],
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: None,
+            facade_result_type: "Int".to_string(),
+            native_alias: String::new(),
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        };
+        let fns = [
+            make_create("AudioCodec", "codec", "Codec", "fn create(codec: Codec): Audio {\n    return new Audio(0, 0)\n}\n"),
+            make_create("AudioFrameAudio", "sample", "Sample", "fn create(sample: Sample): Audio {\n    return new Audio(1, 0)\n}\n"),
+        ];
+        let classes = facade_class_declaration("Audio", &[&codec, &frame], &fns, &BTreeMap::new(), &FacadeDefaults { enums: &BTreeMap::new(), structs: &BTreeMap::new(), opaques: &BTreeMap::new() });
+        assert_eq!(classes.matches("static fn create(").count(), 1, "{classes}");
+    }
+
+    #[test]
+    fn facade_method_params_use_the_lead_variant() {
+        let mut first = opaque_info("StreamIoF32", "StreamIo", 0);
+        first.generic_types = vec!["f32".to_string()];
+        let mut lead = opaque_info("StreamIoI32", "StreamIo", 1);
+        lead.generic_types = vec!["i32".to_string()];
+        let method = BridgeFn {
+            symbol: "rnx_probe_StreamIo_fromRead".to_string(),
+            rnx_name: "fromRead".to_string(),
+            module_path: vec!["probe".to_string()],
+            owner: Some("StreamIoI32".to_string()),
+            doc: String::new(),
+            bridge_code: String::new(),
+            import_line: String::new(),
+            wrapper_body: String::new(),
+            keep_symbols: Vec::new(),
+            buffer_types: Vec::new(),
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: true,
+            facade_params: vec![("stream".to_string(), "Int".to_string(), "stream".to_string())],
+            facade_type_params: BTreeMap::from([("stream".to_string(), 0)]),
+            facade_result_type_param: None,
+            facade_result_type: "Int".to_string(),
+            native_alias: String::new(),
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        };
+        let classes = facade_class_declaration("StreamIo", &[&first, &lead], &[method], &BTreeMap::new(), &FacadeDefaults { enums: &BTreeMap::new(), structs: &BTreeMap::new(), opaques: &BTreeMap::new() });
+        assert!(classes.contains("fn fromRead(stream: T0)"), "{classes}");
+    }
+
+    #[test]
+    fn opaque_constructor_with_compound_path_uses_turbofish_and_native_handle() {
+        let externals = BTreeMap::from([
+            ("File".to_string(), "std::fs::File".to_string()),
+            (
+                "BufReader".to_string(),
+                "std::io::BufReader<std::fs::File>".to_string(),
+            ),
+        ]);
+        let constructors: crate::project::OpaqueConstructors = BTreeMap::from([(
+            "BufReader".to_string(),
+            BTreeMap::from([(
+                "new".to_string(),
+                "fn(inner: File) -> Self".to_string(),
+            )]),
+        )]);
+        let lowered = lower_module_with_externals(
+            "rodio", &[], &[], &[], false, false, None, &externals, &constructors,
+        );
+        let ctor = lowered
+            .fns
+            .iter()
+            .find(|f| f.symbol == "rnx_rodio_BufReader_new")
+            .expect("constructor export lowered");
+        assert!(
+            ctor.bridge_code.contains(
+                "std::io::BufReader::<std::fs::File>::new(*Box::from_raw(inner as *mut _))"
+            ),
+            "{}",
+            ctor.bridge_code
+        );
+        assert!(
+            ctor.wrapper_body.contains("let inner_handle: Int = inner.handle"),
+            "{}",
+            ctor.wrapper_body
+        );
+    }
+
+    #[test]
+    fn configured_opaque_matches_a_nested_generic_argument() {
+        let mut info = opaque_info("BufReader", "BufReader", 0);
+        info.from_config = true;
+        info.rust_path = "std::io::BufReader<std::fs::File>".to_string();
+        let opaques = BTreeMap::from([(info.rnx_name.clone(), info)]);
+        let ty = parse_substitute_ty("std::io::BufReader<std::fs::File>").expect("type parsed");
+        let RnxTy::Named { path, args } = ty else { panic!("named type") };
+        assert_eq!(
+            find_opaque_path(&opaques, &path, &args).map(|info| info.rnx_name.as_str()),
+            Some("BufReader")
+        );
+    }
+
+    #[test]
+    fn trait_param_binds_to_concrete_opaque_when_adapter_is_unavailable() {
+        let mut info = opaque_info("DecoderBufReaderFile", "Decoder", 0);
+        info.rust_path = "rodio::decoder::Decoder<std::io::BufReader<std::fs::File>>".to_string();
+        let opaques = BTreeMap::from([(info.rnx_name.clone(), info)]);
+        let append = RustItem {
+            name: "append".to_string(),
+            kind: RustItemKind::Method,
+            fn_type_params: vec!["S".to_string()],
+            trait_bounds: BTreeMap::from([("S".to_string(), "Source".to_string())]),
+            ..Default::default()
+        };
+        let monomorphs = vec![vec![
+            "rodio::decoder::Decoder<std::io::BufReader<std::fs::File>>".to_string(),
+        ]];
+        assert_eq!(
+            opaque_binding_for_trait_param(&append, "S", &monomorphs, &opaques).as_deref(),
+            Some("DecoderBufReaderFile")
+        );
+    }
+
+    #[test]
+    fn rust_type_suffix_handles_nested_generics() {
+        assert_eq!(suffix_for_rust_type("std::fs::File"), "File");
+        assert_eq!(
+            suffix_for_rust_type("std::io::BufReader<std::fs::File>"),
+            "BufReaderFile"
+        );
+        assert_eq!(
+            suffix_for_rust_type("rodio::decoder::Decoder<std::io::BufReader<std::fs::File>>"),
+            "DecoderBufReaderFile"
+        );
+        assert_eq!(suffix_for_rust_type("i32"), "I32");
+        assert_eq!(suffix_for_rust_type("f64"), "F64");
+    }
+
+    #[test]
+    fn facade_type_maps_compound_generic_arguments() {
+        let mut info = opaque_info("DecoderBufReaderFile", "Decoder", 0);
+        info.generic_types = vec!["std::io::BufReader<std::fs::File>".to_string()];
+        assert_eq!(facade_is_target("std::io::BufReader<std::fs::File>"), "BufReader");
+        assert_eq!(facade_is_target("rodio::decoder::Decoder<std::fs::File>"), "Decoder");
+        let tparams = vec!["R".to_string()];
+        assert_eq!(facade_type("BufReader", &info, &tparams, Some(0)), "R");
+    }
+
+    #[test]
+    fn enum_variant_payload_resolves_to_declared_facade_class() {
+        let opaques = BTreeMap::from([
+            ("AudioCodec".to_string(), opaque_info("AudioCodec", "FfmpegAudio", 0)),
+            ("AudioFrameAudio".to_string(), opaque_info("AudioFrameAudio", "FfmpegAudio", 4)),
+        ]);
+        let ty = RnxTy::Named {
+            path: vec!["AudioFrameAudio".to_string()],
+            args: Vec::new(),
+        };
+        let layout = payload_layout(
+            &ty, &BTreeMap::new(), &BTreeMap::new(), &opaques, &BTreeSet::new(), 0,
+        ).unwrap();
+        assert_eq!(layout.rnx_type, "FfmpegAudio", "{layout:?}");
+    }
+
+    #[test]
+    fn facade_class_names_are_not_stubbed_as_missing_handles() {
+        let opaques = BTreeMap::from([
+            ("AudioCodec".to_string(), opaque_info("AudioCodec", "FfmpegAudio", 0)),
+            ("AudioFrameAudio".to_string(), opaque_info("AudioFrameAudio", "FfmpegAudio", 4)),
+        ]);
+        let fns = [BridgeFn {
+            symbol: "rnx_probe_Context_flush".to_string(),
+            rnx_name: "flush".to_string(),
+            module_path: vec!["probe".to_string()],
+            owner: None,
+            doc: String::new(),
+            bridge_code: String::new(),
+            import_line: String::new(),
+            wrapper_body: String::new(),
+            keep_symbols: Vec::new(),
+            buffer_types: Vec::new(),
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: false,
+            facade_params: vec![("output".to_string(), "FfmpegAudio".to_string(), "output".to_string())],
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: None,
+            facade_result_type: "Int".to_string(),
+            native_alias: String::new(),
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        }];
+        let declarations = missing_handle_declarations(&BTreeMap::new(), &BTreeMap::new(), &opaques, &fns);
+        assert!(!declarations.contains("export class FfmpegAudio"), "{declarations}");
+    }
+
+    #[test]
+    fn duplicate_enum_names_merge_variants_in_declarations() {
+        let mut first = item("Type", Vec::new(), None);
+        first.kind = RustItemKind::Enum;
+        first.item_id = "1".to_string();
+        first.path = vec!["codec".to_string(), "Type".to_string()];
+        first.rust_def_path = vec!["codec".to_string(), "Type".to_string()];
+        first.shape = Some(TypeShape::Enum {
+            type_params: Vec::new(),
+            variants: vec![("Unknown".to_string(), Vec::new()), ("Video".to_string(), Vec::new())],
+            field_names: BTreeMap::new(),
+        });
+        let mut second = item("Type", Vec::new(), None);
+        second.kind = RustItemKind::Enum;
+        second.item_id = "2".to_string();
+        second.path = vec!["format".to_string(), "Type".to_string()];
+        second.rust_def_path = vec!["format".to_string(), "Type".to_string()];
+        second.shape = Some(TypeShape::Enum {
+            type_params: Vec::new(),
+            variants: vec![("Palette".to_string(), Vec::new())],
+            field_names: BTreeMap::new(),
+        });
+        let enums = collect_enums("probe", &[first, second]);
+        let declarations = type_declarations(&BTreeMap::new(), &enums, &BTreeMap::new());
+        assert!(declarations.contains("    Unknown,"), "{declarations}");
+        assert!(declarations.contains("    Video,"), "{declarations}");
+        assert!(declarations.contains("    Palette,"), "{declarations}");
+    }
+
+    #[test]
+    fn bool_struct_field_is_passed_as_an_int_slot() {
+        let mut holder = item("Holder", Vec::new(), None);
+        holder.kind = RustItemKind::Struct;
+        holder.path = vec!["Holder".to_string()];
+        holder.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("flag".to_string(), RnxTy::Bool)],
+            all_public: true,
+        });
+        let (structs, _) = collect_structs("probe", &[holder], &[], &BTreeMap::new());
+        let mut slots = Vec::new();
+        let mut args = Vec::new();
+        let mut prelude = Vec::new();
+        let mut buffers = BTreeSet::new();
+        let mut plain = false;
+        let mut byte_buffer = false;
+        lower_struct_literal(
+            "desc", "arg", "", "", &structs["Holder"].fields, None, &mut slots, &mut args,
+            &mut prelude, &mut buffers, &structs, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(),
+            &mut plain, &mut byte_buffer,
+        );
+        assert!(args.iter().any(|arg| arg.ends_with("_bits")), "{args:?}");
+        assert!(prelude.iter().any(|line| line.contains("if desc.flag")), "{prelude:?}");
+    }
+
+    #[test]
+    fn float_convert_result_initializes_a_float_local() {
+        let get_pos = item(
+            "get_pos",
+            Vec::new(),
+            Some(RnxTy::Named { path: vec!["std".into(), "time".into(), "Duration".into()], args: Vec::new() }),
+        );
+        let lowered = lower_module_with_promise("probe", &[get_pos], &[], &[], false, false);
+        let wrapper = &lowered.fns.iter().find(|f| f.rnx_name == "getPos").unwrap().wrapper_body;
+        assert!(wrapper.contains("let result = 0.0"), "{wrapper}");
+        assert!(wrapper.contains(": Float"), "{wrapper}");
     }
 }

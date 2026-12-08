@@ -6,12 +6,12 @@ export default {
             name: "@std/app",
             version: "0.4.0",
             source: "path:app",
-            checksum: "222f5e5de690789a809e18c110df188a097f7ae1c50f3e58bbb56655ffd6354d",
+            checksum: "25f7b2fbf86142a487b28e4a41d0b4fe109ddaa15d7ad6b7ef2a5cf8f371f270",
             license: "unknown",
             link: "static",
             dependencies: ["asound", "avcodec", "avformat", "avutil", "fontconfig", "swresample", "swscale"],
             tier: "hazard",
-            capabilities: ["env:read:RNX_DEV_SHOT", "env:read:RNX_INSPECT", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "net:http:*", "term:write", "unsafe:ffi", "unsafe:raw_memory"]
+            capabilities: ["env:read:*", "env:read:RNX_CAMERA", "env:read:RNX_DEV_SHOT", "env:read:RNX_HEADLESS", "env:read:RNX_INSPECT", "env:read:RNX_PICK_FILE", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "net:http:*", "term:write", "unsafe:ffi", "unsafe:raw_memory"]
         },
         {
             name: "@std/async",
@@ -237,7 +237,7 @@ export default {
             name: "@std/ui",
             version: "0.4.0",
             source: "path:ui",
-            checksum: "c1968ea25f47a6dcdebc04159a74a76a6d94a3635d6da80b6ab4f77ef2919693",
+            checksum: "80960efcbd8b1f3c8efea63262f8c9e4f6bd8753f05789bf9bb82c2d2c1c5612",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -344,43 +344,43 @@ export default {
             },
             {
                 name: "accesskit_atspi_common",
-                version: "0.21.1",
+                version: "0.21.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
             {
                 name: "accesskit_consumer",
-                version: "0.39.2",
+                version: "0.39.3",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
             {
                 name: "accesskit_ios",
-                version: "0.2.2",
+                version: "0.3.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
             {
                 name: "accesskit_macos",
-                version: "0.27.2",
+                version: "0.27.3",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
             {
                 name: "accesskit_unix",
-                version: "0.24.1",
+                version: "0.24.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["async-io"]
             },
             {
                 name: "accesskit_windows",
-                version: "0.35.2",
+                version: "0.35.3",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
             {
                 name: "accesskit_winit",
-                version: "0.34.2",
+                version: "0.34.3",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["accesskit_unix", "async-io", "default", "rwh_06"]
             },
@@ -392,7 +392,7 @@ export default {
             },
             {
                 name: "ahash",
-                version: "0.8.15",
+                version: "0.8.16",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "getrandom", "no-rng", "runtime-rng", "std"]
             },
@@ -434,7 +434,7 @@ export default {
             },
             {
                 name: "android_system_properties",
-                version: "0.1.6",
+                version: "0.1.7",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -494,7 +494,7 @@ export default {
             },
             {
                 name: "async-process",
-                version: "2.5.0",
+                version: "2.6.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -506,13 +506,13 @@ export default {
             },
             {
                 name: "async-signal",
-                version: "0.2.14",
+                version: "0.2.15",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
             {
                 name: "async-task",
-                version: "4.7.1",
+                version: "4.8.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "std"]
             },
@@ -650,7 +650,7 @@ export default {
             },
             {
                 name: "cc",
-                version: "1.12.0",
+                version: "1.13.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["parallel"]
             },
@@ -749,12 +749,6 @@ export default {
                 version: "0.18.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default"]
-            },
-            {
-                name: "cpu-cabi",
-                version: "0.1.0",
-                source: "path:wrappers/cpu",
-                features: []
             },
             {
                 name: "cpufeatures",
@@ -950,7 +944,7 @@ export default {
             },
             {
                 name: "find-msvc-tools",
-                version: "0.1.16",
+                version: "0.1.17",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -1028,7 +1022,7 @@ export default {
             },
             {
                 name: "futures-lite",
-                version: "2.6.1",
+                version: "2.7.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["alloc", "default", "fastrand", "futures-io", "parking", "race", "std"]
             },
@@ -1070,7 +1064,7 @@ export default {
             },
             {
                 name: "getrandom",
-                version: "0.4.3",
+                version: "0.4.4",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["std", "sys_rng", "wasm_js"]
             },
@@ -1220,7 +1214,7 @@ export default {
             },
             {
                 name: "image-webp",
-                version: "0.2.4",
+                version: "0.2.5",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -1369,14 +1363,8 @@ export default {
                 features: ["default"]
             },
             {
-                name: "media-rust",
-                version: "0.1.0",
-                source: "path:wrappers/media_rust",
-                features: []
-            },
-            {
                 name: "memchr",
-                version: "2.8.3",
+                version: "2.8.4",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["alloc", "default", "std"]
             },
@@ -1702,7 +1690,7 @@ export default {
                 name: "objc2-ui-kit",
                 version: "0.2.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["UIAccessibility", "UIAccessibilityConstants", "UIAccessibilityContainer", "UIAccessibilityElement", "UIAccessibilityIdentification", "UIApplication", "UIDevice", "UIEvent", "UIGeometry", "UIGestureRecognizer", "UIOrientation", "UIPanGestureRecognizer", "UIPinchGestureRecognizer", "UIResponder", "UIRotationGestureRecognizer", "UIScreen", "UIScreenMode", "UITapGestureRecognizer", "UITextInput", "UITextInputTraits", "UITouch", "UITraitCollection", "UIView", "UIViewController", "UIWindow", "alloc", "bitflags", "default", "std"]
+                features: ["NSText", "UIAccessibility", "UIAccessibilityConstants", "UIAccessibilityContainer", "UIAccessibilityElement", "UIAccessibilityIdentification", "UIApplication", "UIDevice", "UIEvent", "UIGeometry", "UIGestureRecognizer", "UIOrientation", "UIPanGestureRecognizer", "UIPinchGestureRecognizer", "UIResponder", "UIRotationGestureRecognizer", "UIScreen", "UIScreenMode", "UITapGestureRecognizer", "UITextInput", "UITextInputTraits", "UITouch", "UITraitCollection", "UIView", "UIViewController", "UIWindow", "alloc", "bitflags", "default", "std"]
             },
             {
                 name: "objc2-uniform-type-identifiers",
@@ -1766,7 +1754,7 @@ export default {
             },
             {
                 name: "parlance",
-                version: "0.1.1",
+                version: "0.1.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["std"]
             },
@@ -1862,7 +1850,7 @@ export default {
             },
             {
                 name: "pin-project-lite",
-                version: "0.2.18",
+                version: "0.2.19",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -1892,7 +1880,7 @@ export default {
             },
             {
                 name: "polling",
-                version: "3.11.0",
+                version: "3.12.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -1988,7 +1976,7 @@ export default {
             },
             {
                 name: "r-efi",
-                version: "6.0.0",
+                version: "7.2.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -2120,7 +2108,7 @@ export default {
             },
             {
                 name: "rustc-hash",
-                version: "2.1.3",
+                version: "2.1.4",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "std"]
             },
@@ -2216,7 +2204,7 @@ export default {
             },
             {
                 name: "signal-hook-registry",
-                version: "1.4.8",
+                version: "1.4.9",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -2804,6 +2792,12 @@ export default {
             },
             {
                 name: "windows-link",
+                version: "0.101.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows-link",
                 version: "0.2.1",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
@@ -2828,6 +2822,12 @@ export default {
             },
             {
                 name: "windows-sys",
+                version: "0.101.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["Wdk", "Wdk_Foundation", "Wdk_Storage", "Wdk_Storage_FileSystem", "Win32", "Win32_Foundation", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Console", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WindowsProgramming", "default"]
+            },
+            {
+                name: "windows-sys",
                 version: "0.52.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["Win32", "Win32_Devices", "Win32_Devices_HumanInterfaceDevice", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Media", "Win32_Security", "Win32_System", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Input_Touch", "Win32_UI_Shell", "Win32_UI_TextServices", "Win32_UI_WindowsAndMessaging", "default"]
@@ -2842,7 +2842,7 @@ export default {
                 name: "windows-sys",
                 version: "0.61.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["Wdk", "Wdk_Foundation", "Wdk_Storage", "Wdk_Storage_FileSystem", "Win32", "Win32_Foundation", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "default"]
+                features: ["Win32", "Win32_Foundation", "Win32_NetworkManagement", "Win32_NetworkManagement_IpHelper", "Win32_Networking", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage", "Win32_Storage_FileSystem", "Win32_System", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "default"]
             },
             {
                 name: "windows-targets",
@@ -2942,7 +2942,7 @@ export default {
             },
             {
                 name: "xcursor",
-                version: "0.3.11",
+                version: "0.3.12",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -3097,16 +3097,18 @@ export default {
                 features: ["default"]
             }
         ],
-        cargoLockDigest: "sha256:e84854bbc2d81b82318e1b4acd86105c621c6058be317e911c199830e04d41e3",
+        cargoLockDigest: "sha256:3c2765f827368d5fb387ce919cac1be78f8fc0216e86bcbcba069419cbacf2f3",
         rustcVersion: "1.100.1",
         llvmVersion: "23.1",
-        bridgeAbi: 5,
+        bridgeAbi: 7,
         surfaceDigests: {
-            "cpu": "849270eb21fbc8ec90cb51579133315bdd6a3e7d7f4d21b02db9b8dd4b53402f",
-            "host_rust": "849270eb21fbc8ec90cb51579133315bdd6a3e7d7f4d21b02db9b8dd4b53402f",
-            "media": "849270eb21fbc8ec90cb51579133315bdd6a3e7d7f4d21b02db9b8dd4b53402f",
-            "parley": "849270eb21fbc8ec90cb51579133315bdd6a3e7d7f4d21b02db9b8dd4b53402f",
-            "vello_cpu": "849270eb21fbc8ec90cb51579133315bdd6a3e7d7f4d21b02db9b8dd4b53402f",
+            "ffmpeg": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
+            "host_rust": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
+            "nokhwa": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
+            "parley": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
+            "rfd": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
+            "rodio": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
+            "vello_cpu": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
         },
     },
     sysroots: {}

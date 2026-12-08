@@ -153,7 +153,7 @@ pub(crate) fn target_address(
     }
     match layout.sec_addr.get(&id).copied().map(|a| a + t.value) {
         Some(a) => Ok(a),
-        None if for_debug => Ok(0),
+        None if for_debug || class == SecClass::Skip => Ok(0),
         None => Err(LinkError::Native(format!(
             "reference to discarded section in `{}`",
             t.name

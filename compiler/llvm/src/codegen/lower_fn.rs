@@ -1744,7 +1744,9 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                         | (Some(LirType::Enum(_)), Some(LirType::Any))
                         | (Some(LirType::Any), Some(LirType::Enum(_)))
                         | (Some(LirType::Obj(_)), Some(LirType::Null))
-                        | (Some(LirType::Array(_)), Some(LirType::Null)) => {}
+                        | (Some(LirType::Array(_)), Some(LirType::Null))
+                        | (Some(LirType::Enum(_)), Some(LirType::Null))
+                        | (Some(LirType::Null), Some(LirType::Enum(_))) => {}
                         (Some(LirType::Obj(_)), _) | (_, Some(LirType::Obj(_))) => {
                             return Err(bad("mixed object copy"));
                         }

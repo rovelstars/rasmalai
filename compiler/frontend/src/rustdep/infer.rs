@@ -43,15 +43,25 @@ fn is_concrete_rust_type(name: &str) -> bool {
     !matches!(name, "T" | "U" | "P" | "S" | "F" | "G" | "R" | "K" | "V" | "E")
 }
 
+const SUFFIX_TYPES: [(&str, &str); 8] = [
+    ("I32", "i32"), ("I64", "i64"), ("U32", "u32"), ("U64", "u64"),
+    ("F64", "f64"), ("F32", "f32"), ("String", "String"), ("Bool", "bool"),
+];
+
 fn suffix_type(name: &str) -> Option<String> {
-    let suffixes = [
-        ("I32", "i32"), ("I64", "i64"), ("U32", "u32"), ("U64", "u64"),
-        ("F64", "f64"), ("F32", "f32"), ("String", "String"), ("Bool", "bool"),
-    ];
-    suffixes
+    SUFFIX_TYPES
         .iter()
         .find(|(suffix, _)| name.ends_with(suffix))
         .map(|(_, ty)| ty.to_string())
+}
+
+fn unsuffixed_name(name: &str) -> &str {
+    for (suffix, _) in SUFFIX_TYPES {
+        if name.len() > suffix.len() && name.ends_with(suffix) {
+            return &name[..name.len() - suffix.len()];
+        }
+    }
+    name
 }
 
 /// Monomorph tuples for the Rust dependencies, inferred from rustdoc JSON.
@@ -59,6 +69,16 @@ fn suffix_type(name: &str) -> Option<String> {
 /// Defaults and trait bounds with named implementors contribute to the same
 /// sorted set. Scalar parameters without a default are filled in from rnx call
 /// sites by `infer_from_rnx_sources`.
+fn is_nameable_default(name: &str) -> bool {
+    if !is_concrete_rust_type(name) {
+        return false;
+    }
+    !name.contains("::")
+        || name.starts_with("std::")
+        || name.starts_with("core::")
+        || name.starts_with("alloc::")
+}
+
 pub fn infer_monomorphs(
     defaults: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
     items: &BTreeMap<String, Vec<RustItem>>,
@@ -69,12 +89,25 @@ pub fn infer_monomorphs(
         let mut tuples: BTreeSet<Vec<String>> = BTreeSet::new();
         if let Some(entry) = defaults.get(&module) {
             for tuple in entry.values() {
-                if tuple.iter().all(|name| is_concrete_rust_type(name)) {
+                if tuple.iter().all(|name| is_nameable_default(name)) {
                     tuples.insert(tuple.clone());
                 }
             }
         }
         let module_items = items.get(&module).map(Vec::as_slice).unwrap_or(&[]);
+        let public_types: BTreeSet<String> = module_items
+            .iter()
+            .filter(|item| {
+                item.owner.is_none()
+                    && item.reachable
+                    && matches!(
+                        item.kind,
+                        crate::rustdep::docs::RustItemKind::Struct
+                            | crate::rustdep::docs::RustItemKind::Enum
+                    )
+            })
+            .map(|item| item.name.clone())
+            .collect();
         let impls: BTreeSet<(String, String)> = module_items
             .iter()
             .flat_map(|item| item.trait_impls.iter().cloned())
@@ -97,14 +130,24 @@ pub fn infer_monomorphs(
             continue;
         }
         for traits in bound_sets {
-            let named: Vec<String> = impls
+            let candidates: BTreeSet<String> = impls
                 .iter()
-                .filter(|(trait_name, _)| traits.contains(trait_name))
+                .filter(|(trait_name, ty)| {
+                    traits.contains(trait_name)
+                        && *ty != "*"
+                        && public_types.contains(ty)
+                        && !matches!(
+                            ty.as_str(),
+                            "i32" | "i64" | "u32" | "u64" | "f32" | "f64" | "bool" | "String"
+                        )
+                        && traits.iter().all(|req| impls.contains(&(req.clone(), ty.clone())))
+                })
                 .map(|(_, ty)| ty.clone())
-                .filter(|ty| ty != "*" && !matches!(ty.as_str(), "i32" | "i64" | "u32" | "u64" | "f32" | "f64" | "bool" | "String"))
                 .collect();
-            if let Some(ty) = named.first() {
-                tuples.insert(vec![ty.clone()]);
+            if candidates.len() == 1 {
+                if let Some(ty) = candidates.into_iter().next() {
+                    tuples.insert(vec![ty]);
+                }
             }
         }
         out.insert(module, tuples.into_iter().collect());
@@ -112,7 +155,28 @@ pub fn infer_monomorphs(
     out
 }
 
-fn rnx_type_arg(ty: &Type, named: &BTreeSet<String>) -> Option<String> {
+struct CallSiteContext<'a> {
+    named: &'a BTreeSet<String>,
+    opaque_paths: &'a BTreeMap<String, String>,
+    owner_paths: BTreeMap<(String, String), String>,
+    imports: BTreeMap<String, String>,
+    items: &'a BTreeMap<String, Vec<RustItem>>,
+}
+
+type Bindings = BTreeMap<String, String>;
+
+fn owner_path(ctx: &CallSiteContext<'_>, module: &str, name: &str) -> Option<String> {
+    ctx.owner_paths.get(&(module.to_string(), name.to_string())).cloned()
+}
+
+fn any_owner_path(ctx: &CallSiteContext<'_>, name: &str) -> Option<String> {
+    ctx.owner_paths
+        .iter()
+        .find(|((_, item_name), _)| item_name == name)
+        .map(|(_, path)| path.clone())
+}
+
+fn rnx_type_arg(ty: &Type, ctx: &CallSiteContext<'_>) -> Option<String> {
     let name = ty.path.last()?;
     match name.as_str() {
         "Int" | "Int32" => Some("i32".to_string()),
@@ -128,9 +192,24 @@ fn rnx_type_arg(ty: &Type, named: &BTreeSet<String>) -> Option<String> {
         "String" => Some("String".to_string()),
         "Bool" => Some("bool".to_string()),
         "Char" => Some("char".to_string()),
-        other if named.contains(other) => Some(other.to_string()),
+        other if ctx.opaque_paths.contains_key(other) => Some(ctx.opaque_paths[other].clone()),
+        other if ctx.named.contains(other) => Some(other.to_string()),
         _ => None,
     }
+}
+
+fn rnx_type_to_rust(ty: &Type, ctx: &CallSiteContext<'_>) -> Option<String> {
+    let name = ty.path.last()?;
+    let base = ctx
+        .opaque_paths
+        .get(name)
+        .cloned()
+        .or_else(|| any_owner_path(ctx, name))?;
+    if ty.args.is_empty() {
+        return Some(base);
+    }
+    let args: Vec<String> = ty.args.iter().filter_map(|arg| rnx_type_arg(arg, ctx)).collect();
+    (args.len() == ty.args.len()).then(|| format!("{base}<{}>", args.join(", ")))
 }
 
 fn literal_type(expr: &Expr) -> Option<String> {
@@ -146,28 +225,138 @@ fn literal_type(expr: &Expr) -> Option<String> {
 type Observed = BTreeMap<String, BTreeSet<Vec<String>>>;
 type Annotations = BTreeMap<String, Vec<String>>;
 
-fn call_arg_types(type_args: &[Type], args: &[crate::ast::CallArg], named: &BTreeSet<String>) -> Vec<String> {
-    let mut types: Vec<String> = type_args.iter().filter_map(|ty| rnx_type_arg(ty, named)).collect();
+fn call_arg_types(
+    type_args: &[Type],
+    args: &[crate::ast::CallArg],
+    ctx: &CallSiteContext<'_>,
+    bindings: &Bindings,
+) -> Vec<String> {
+    let mut types: Vec<String> = type_args.iter().filter_map(|ty| rnx_type_arg(ty, ctx)).collect();
     for arg in args.iter().skip(types.len()) {
-        if let Some(ty) = literal_type(&arg.value.node) {
+        let ty = match &arg.value.node {
+            Expr::Ident(name) => bindings.get(name).cloned(),
+            other => literal_type(other),
+        };
+        if let Some(ty) = ty {
             types.push(ty);
         }
     }
     types
 }
 
-fn collect_expr(expr: &Expr, named: &BTreeSet<String>, annotations: &mut Annotations, out: &mut Observed) {
+fn call_result_type(
+    expr: &Expr,
+    ctx: &CallSiteContext<'_>,
+    bindings: &Bindings,
+) -> Option<String> {
     match expr {
         Expr::New { target, type_args, args } => {
-            let mut types = call_arg_types(type_args, args, named);
+            let base = ctx.opaque_paths.get(target).cloned()
+                .or_else(|| any_owner_path(ctx, target))?;
+            let types = call_arg_types(type_args, args, ctx, bindings);
+            Some(if types.is_empty() { base } else { format!("{base}<{}>", types.join(", ")) })
+        }
+        Expr::Call { callee, type_args, args, .. } => {
+            if let Expr::Member { base, field } = &callee.node {
+                if matches!(field.as_str(), "unwrap" | "expect") {
+                    return call_result_type(&base.node, ctx, bindings);
+                }
+            }
+            let (target, owner) = match &callee.node {
+                Expr::Ident(name) => (Some(name.as_str()), None),
+                Expr::Member { base, field } => (
+                    Some(field.as_str()),
+                    match &base.node {
+                        Expr::Ident(name) => Some(name.as_str()),
+                        _ => None,
+                    },
+                ),
+                _ => (None, None),
+            };
+            let target = target?;
+            if let Some(owner) = owner {
+                if let Some(path) = ctx.opaque_paths.get(owner) {
+                    return Some(path.clone());
+                }
+            }
+            let key = call_key(target);
+            let preferred = owner
+                .and_then(|name| ctx.imports.get(name))
+                .or_else(|| ctx.imports.get(target));
+            let found = preferred
+                .and_then(|module| {
+                    ctx.items.get(module).and_then(|items| {
+                        items
+                            .iter()
+                            .find(|item| {
+                                call_key(&rnx_function_name(&item.name)) == key
+                                    && owner.is_none_or(|owner| {
+                                        item.owner
+                                            .as_deref()
+                                            .is_some_and(|o| call_key(o) == call_key(owner))
+                                    })
+                            })
+                            .map(|item| (module.as_str(), item))
+                    })
+                })
+                .or_else(|| {
+                    ctx.items.iter().find_map(|(module, module_items)| {
+                        module_items
+                            .iter()
+                            .find(|item| {
+                                call_key(&rnx_function_name(&item.name)) == key
+                                    && owner.is_none_or(|owner| {
+                                        item.owner
+                                            .as_deref()
+                                            .is_some_and(|o| call_key(o) == call_key(owner))
+                                    })
+                            })
+                            .map(|item| (module.as_str(), item))
+                    })
+                })
+            .or_else(|| {
+                ctx.items.iter().find_map(|(module, module_items)| {
+                    module_items
+                        .iter()
+                        .find(|item| call_key(&rnx_function_name(&item.name)) == key)
+                        .map(|item| (module.as_str(), item))
+                })
+            })?;
+            let (module, found) = found;
+            let base = found
+                .owner
+                .as_deref()
+                .and_then(|owner| owner_path(ctx, module, owner))
+                .or_else(|| owner_path(ctx, module, target))?;
+            let types = call_arg_types(type_args, args, ctx, bindings);
+            if types.is_empty() {
+                return None;
+            }
+            Some(format!("{base}<{}>", types.join(", ")))
+        }
+        _ => None,
+    }
+}
+
+fn collect_expr(
+    expr: &Expr,
+    ctx: &CallSiteContext<'_>,
+    annotations: &mut Annotations,
+    bindings: &mut Bindings,
+    out: &mut Observed,
+) {
+    match expr {
+        Expr::New { target, type_args, args } => {
+            let mut types = call_arg_types(type_args, args, ctx, bindings);
             if let Some(ty) = suffix_type(target) {
-                types.push(ty);
+                types.push(ty.clone());
+                out.entry(unsuffixed_name(target).to_string()).or_default().insert(vec![ty]);
             }
             if !types.is_empty() {
                 out.entry(target.clone()).or_default().insert(types);
             }
             for arg in args {
-                collect_expr(&arg.value.node, named, annotations, out);
+                collect_expr(&arg.value.node, ctx, annotations, bindings, out);
             }
         }
         Expr::Call { callee, type_args, args, .. } => {
@@ -184,9 +373,9 @@ fn collect_expr(expr: &Expr, named: &BTreeSet<String>, annotations: &mut Annotat
             };
             if let Some(target) = target {
                 if let Some(ty) = suffix_type(&target) {
-                    out.entry(String::new()).or_default().insert(vec![ty]);
+                    out.entry(unsuffixed_name(&target).to_string()).or_default().insert(vec![ty]);
                 }
-                let types = call_arg_types(type_args, args, named);
+                let types = call_arg_types(type_args, args, ctx, bindings);
                 if !types.is_empty() {
                     out.entry(target.clone()).or_default().insert(types.clone());
                     if let Some(prefix) = receiver.and_then(|name| annotations.get(&name).cloned()) {
@@ -196,133 +385,167 @@ fn collect_expr(expr: &Expr, named: &BTreeSet<String>, annotations: &mut Annotat
                     }
                 }
             }
-            collect_expr(&callee.node, named, annotations, out);
+            collect_expr(&callee.node, ctx, annotations, bindings, out);
             for arg in args {
-                collect_expr(&arg.value.node, named, annotations, out);
+                collect_expr(&arg.value.node, ctx, annotations, bindings, out);
             }
         }
-        Expr::Cast { expr, .. } => collect_expr(&expr.node, named, annotations, out),
+        Expr::Cast { expr, .. } => collect_expr(&expr.node, ctx, annotations, bindings, out),
         Expr::Binary { lhs, rhs, .. } => {
-            collect_expr(&lhs.node, named, annotations, out);
-            collect_expr(&rhs.node, named, annotations, out);
+            collect_expr(&lhs.node, ctx, annotations, bindings, out);
+            collect_expr(&rhs.node, ctx, annotations, bindings, out);
         }
-        Expr::Unary { rhs, .. } | Expr::Postfix { expr: rhs, .. } => collect_expr(&rhs.node, named, annotations, out),
+        Expr::Unary { rhs, .. } | Expr::Postfix { expr: rhs, .. } => {
+            collect_expr(&rhs.node, ctx, annotations, bindings, out)
+        }
         Expr::Ternary { cond, then, otherwise } => {
-            collect_expr(&cond.node, named, annotations, out);
-            collect_expr(&then.node, named, annotations, out);
-            collect_expr(&otherwise.node, named, annotations, out);
+            collect_expr(&cond.node, ctx, annotations, bindings, out);
+            collect_expr(&then.node, ctx, annotations, bindings, out);
+            collect_expr(&otherwise.node, ctx, annotations, bindings, out);
         }
         Expr::Coalesce { lhs, rhs } => {
-            collect_expr(&lhs.node, named, annotations, out);
-            collect_expr(&rhs.node, named, annotations, out);
+            collect_expr(&lhs.node, ctx, annotations, bindings, out);
+            collect_expr(&rhs.node, ctx, annotations, bindings, out);
         }
         Expr::Array(items) => {
             for item in items {
-                collect_expr(&item.expr.node, named, annotations, out);
+                collect_expr(&item.expr.node, ctx, annotations, bindings, out);
             }
         }
         Expr::Record(items) => {
             for item in items {
-                collect_expr(&item.value().node, named, annotations, out);
+                collect_expr(&item.value().node, ctx, annotations, bindings, out);
             }
         }
         Expr::MapLiteral(items) => {
             for item in items {
-                collect_expr(&item.value().node, named, annotations, out);
+                collect_expr(&item.value().node, ctx, annotations, bindings, out);
             }
         }
         Expr::Index { base, index } => {
-            collect_expr(&base.node, named, annotations, out);
-            collect_expr(&index.node, named, annotations, out);
+            collect_expr(&base.node, ctx, annotations, bindings, out);
+            collect_expr(&index.node, ctx, annotations, bindings, out);
         }
-        Expr::Member { base, .. } | Expr::OptChain { base, .. } => collect_expr(&base.node, named, annotations, out),
+        Expr::Member { base, .. } | Expr::OptChain { base, .. } => {
+            collect_expr(&base.node, ctx, annotations, bindings, out)
+        }
         Expr::OptCall { base, args, .. } => {
-            collect_expr(&base.node, named, annotations, out);
+            collect_expr(&base.node, ctx, annotations, bindings, out);
             for arg in args {
-                collect_expr(&arg.value.node, named, annotations, out);
+                collect_expr(&arg.value.node, ctx, annotations, bindings, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_stmt(stmt: &Stmt, named: &BTreeSet<String>, annotations: &mut Annotations, out: &mut Observed) {
+fn collect_stmt(
+    stmt: &Stmt,
+    ctx: &CallSiteContext<'_>,
+    annotations: &mut Annotations,
+    bindings: &mut Bindings,
+    out: &mut Observed,
+) {
     match stmt {
-        Stmt::Expr(expr) => collect_expr(&expr.node, named, annotations, out),
+        Stmt::Expr(expr) => collect_expr(&expr.node, ctx, annotations, bindings, out),
         Stmt::Var { name, ty, value, .. } => {
             if let Some(args) = ty.as_ref().map(|ty| {
-                ty.args.iter().filter_map(|arg| rnx_type_arg(arg, named)).collect::<Vec<_>>()
+                ty.args.iter().filter_map(|arg| rnx_type_arg(arg, ctx)).collect::<Vec<_>>()
             }) {
                 if !args.is_empty() {
                     annotations.insert(name.clone(), args);
                 }
             }
-            collect_expr(&value.node, named, annotations, out);
+            if let Some(ty) = ty.as_ref().and_then(|ty| rnx_type_to_rust(ty, ctx)) {
+                bindings.insert(name.clone(), ty);
+            }
+            if let Some(ty) = call_result_type(&value.node, ctx, bindings) {
+                bindings.insert(name.clone(), ty);
+            }
+            collect_expr(&value.node, ctx, annotations, bindings, out);
         }
         Stmt::Assign { target, value, .. } => {
-            collect_expr(&target.node, named, annotations, out);
-            collect_expr(&value.node, named, annotations, out);
+            collect_expr(&target.node, ctx, annotations, bindings, out);
+            collect_expr(&value.node, ctx, annotations, bindings, out);
         }
         Stmt::If { cond, then, otherwise } => {
             if let crate::ast::IfCond::Expr(expr) = cond {
-                collect_expr(&expr.node, named, annotations, out);
+                collect_expr(&expr.node, ctx, annotations, bindings, out);
             }
-            collect_stmts(&then.stmts, named, annotations, out);
+            collect_stmts(&then.stmts, ctx, annotations, bindings, out);
             if let Some(otherwise) = otherwise {
                 match otherwise {
-                    crate::ast::Else::Block(block) => collect_stmts(&block.stmts, named, annotations, out),
-                    crate::ast::Else::If(stmt) => collect_stmt(&stmt.node, named, annotations, out),
+                    crate::ast::Else::Block(block) => {
+                        collect_stmts(&block.stmts, ctx, annotations, bindings, out)
+                    }
+                    crate::ast::Else::If(stmt) => {
+                        collect_stmt(&stmt.node, ctx, annotations, bindings, out)
+                    }
                 }
             }
         }
         Stmt::While { cond, body } | Stmt::DoWhile { cond, body } => {
-            collect_expr(&cond.node, named, annotations, out);
-            collect_stmts(&body.stmts, named, annotations, out);
+            collect_expr(&cond.node, ctx, annotations, bindings, out);
+            collect_stmts(&body.stmts, ctx, annotations, bindings, out);
         }
         Stmt::For { iter, body, .. } => {
-            collect_expr(&iter.node, named, annotations, out);
-            collect_stmts(&body.stmts, named, annotations, out);
+            collect_expr(&iter.node, ctx, annotations, bindings, out);
+            collect_stmts(&body.stmts, ctx, annotations, bindings, out);
         }
         Stmt::Return(value) => {
             if let Some(value) = value {
-                collect_expr(&value.node, named, annotations, out);
+                collect_expr(&value.node, ctx, annotations, bindings, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_stmts(stmts: &[crate::ast::Spanned<Stmt>], named: &BTreeSet<String>, annotations: &mut Annotations, out: &mut Observed) {
+fn collect_stmts(
+    stmts: &[crate::ast::Spanned<Stmt>],
+    ctx: &CallSiteContext<'_>,
+    annotations: &mut Annotations,
+    bindings: &mut Bindings,
+    out: &mut Observed,
+) {
     for stmt in stmts {
-        collect_stmt(&stmt.node, named, annotations, out);
+        collect_stmt(&stmt.node, ctx, annotations, bindings, out);
     }
 }
 
-fn collect_module(module: &Module, named: &BTreeSet<String>, annotations: &mut Annotations, out: &mut Observed) {
+fn collect_module(
+    module: &Module,
+    ctx: &CallSiteContext<'_>,
+    annotations: &mut Annotations,
+    bindings: &mut Bindings,
+    out: &mut Observed,
+) {
     for decl in &module.decls {
         match &decl.node {
-            Decl::Fn(f) => {
-                match &f.body {
-                    FnBody::Block(block) => collect_stmts(&block.stmts, named, annotations, out),
-                    FnBody::Expr(expr) => collect_expr(&expr.node, named, annotations, out),
-                }
-            }
+            Decl::Fn(f) => match &f.body {
+                FnBody::Block(block) => collect_stmts(&block.stmts, ctx, annotations, bindings, out),
+                FnBody::Expr(expr) => collect_expr(&expr.node, ctx, annotations, bindings, out),
+            },
             Decl::Class { members, .. } | Decl::Struct { members, .. } | Decl::Trait { members, .. } => {
                 for member in members {
                     match &member.node {
                         ClassMember::Method(f) => match &f.body {
-                            FnBody::Block(block) => collect_stmts(&block.stmts, named, annotations, out),
-                            FnBody::Expr(expr) => collect_expr(&expr.node, named, annotations, out),
+                            FnBody::Block(block) => {
+                                collect_stmts(&block.stmts, ctx, annotations, bindings, out)
+                            }
+                            FnBody::Expr(expr) => {
+                                collect_expr(&expr.node, ctx, annotations, bindings, out)
+                            }
                         },
                         ClassMember::Init { body, .. } | ClassMember::OnReload { body, .. } => {
-                            collect_stmts(&body.stmts, named, annotations, out)
+                            collect_stmts(&body.stmts, ctx, annotations, bindings, out)
                         }
                         _ => {}
                     }
                 }
             }
-            Decl::Const { value, .. } => collect_expr(&value.node, named, annotations, out),
-            Decl::Stmt(stmt) => collect_stmt(&stmt.node, named, annotations, out),
+            Decl::Const { value, .. } => collect_expr(&value.node, ctx, annotations, bindings, out),
+            Decl::Stmt(stmt) => collect_stmt(&stmt.node, ctx, annotations, bindings, out),
             _ => {}
         }
     }
@@ -740,9 +963,17 @@ pub fn check_call_site_bindings(
     root: &Path,
     items: &BTreeMap<String, Vec<RustItem>>,
 ) -> Vec<Diagnostic> {
+    check_call_site_bindings_with_opaques(root, items, &BTreeMap::new())
+}
+
+pub fn check_call_site_bindings_with_opaques(
+    root: &Path,
+    items: &BTreeMap<String, Vec<RustItem>>,
+    opaque_paths: &BTreeMap<String, String>,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let mut generics: BTreeMap<String, GenericBounds> = BTreeMap::new();
-    let mut named = BTreeSet::new();
+    let mut named: BTreeSet<String> = opaque_paths.keys().cloned().collect();
     for module_items in items.values() {
         for item in module_items {
             named.insert(item.name.clone());
@@ -822,25 +1053,92 @@ fn trait_keyed_call_site_tuples(
 pub fn infer_from_rnx_sources(
     root: &Path,
     items: &BTreeMap<String, Vec<RustItem>>,
-    mut result: BTreeMap<String, Vec<Vec<String>>>,
+    result: BTreeMap<String, Vec<Vec<String>>>,
 ) -> BTreeMap<String, Vec<Vec<String>>> {
-    let named: BTreeSet<String> = items.values().flatten().map(|item| item.name.clone()).collect();
-    let mut raw_observed: Observed = BTreeMap::new();
-    let mut annotations = BTreeMap::new();
+    infer_from_rnx_sources_with_opaques(root, items, result, &BTreeMap::new())
+}
+
+/// Like `infer_from_rnx_sources`, but also treats configured `opaquePaths` as
+/// concrete Rust types. This lets a local binding such as
+/// `let reader = BufReader.create(file)` bind a generic parameter at a later
+/// call site (`Decoder.newWav(reader)`).
+pub fn infer_from_rnx_sources_with_opaques(
+    root: &Path,
+    items: &BTreeMap<String, Vec<RustItem>>,
+    mut result: BTreeMap<String, Vec<Vec<String>>>,
+    opaque_paths: &BTreeMap<String, String>,
+) -> BTreeMap<String, Vec<Vec<String>>> {
+    let mut named: BTreeSet<String> = items.values().flatten().map(|item| item.name.clone()).collect();
+    named.extend(opaque_paths.keys().cloned());
+    let mut owner_paths = BTreeMap::new();
+    for (module, module_items) in items {
+        for item in module_items {
+            if !matches!(
+                item.kind,
+                crate::rustdep::docs::RustItemKind::Struct | crate::rustdep::docs::RustItemKind::Enum
+            ) {
+                continue;
+            }
+            let path = if !item.path.is_empty() { &item.path } else { &item.rust_def_path };
+            if !path.is_empty() {
+                owner_paths
+                    .entry((module.clone(), item.name.clone()))
+                    .or_insert_with(|| path.join("::"));
+            }
+        }
+    }
+    let mut imports = BTreeMap::new();
     let mut files = Vec::new();
     let mut visited = BTreeSet::new();
     rnx_files(root, &mut files, &mut visited);
+    for file in &files {
+        let Ok(source) = std::fs::read_to_string(file) else { continue };
+        if let Ok(module) = Parser::parse_module_all(&source) {
+            for decl in &module.decls {
+                if let crate::ast::Decl::Import(import) = &decl.node
+                    && let crate::ast::ImportSource::Module(source) = &import.source
+                {
+                    match &import.clause {
+                        crate::ast::ImportClause::Named(specs) | crate::ast::ImportClause::DefaultAndNamed(_, specs) => {
+                            for spec in specs {
+                                imports.insert(spec.alias.clone().unwrap_or_else(|| spec.name.clone()), source.clone());
+                            }
+                        }
+                        crate::ast::ImportClause::Default(name) => {
+                            imports.insert(name.clone(), source.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let ctx = CallSiteContext {
+        named: &named,
+        opaque_paths,
+        owner_paths,
+        imports,
+        items,
+    };
+    let mut raw_observed: Observed = BTreeMap::new();
+    let mut annotations = BTreeMap::new();
+    let mut bindings = BTreeMap::new();
     for file in files {
         let Ok(source) = std::fs::read_to_string(&file) else { continue };
         if let Ok(module) = Parser::parse_module_all(&source) {
-            collect_module(&module, &named, &mut annotations, &mut raw_observed);
+            collect_module(&module, &ctx, &mut annotations, &mut bindings, &mut raw_observed);
         }
     }
     let observed: Observed = raw_observed
         .into_iter()
         .map(|(name, tuples)| (call_key(&name), tuples))
         .collect();
-    let globals: BTreeSet<Vec<String>> = observed.get("").cloned().unwrap_or_default();
+    let hints: BTreeMap<String, BTreeSet<Vec<String>>> = observed
+        .iter()
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, tuples)| (name.clone(), tuples.clone()))
+        .collect();
+    crate::rustdep::abi::set_call_site_hints(hints);
     let trait_call_sites = trait_keyed_call_site_tuples(items, &observed);
     for (module, module_items) in items {
         let mut tuples: BTreeSet<Vec<String>> = result
@@ -850,9 +1148,6 @@ pub fn infer_from_rnx_sources(
             .into_iter()
             .collect();
         let had_defaults = !tuples.is_empty();
-        if !had_defaults {
-            tuples.extend(globals.iter().cloned());
-        }
         for item in module_items.iter().filter(|item| is_generic_source(item)) {
             let params = all_type_params(item);
             let arity = params.len();
@@ -961,6 +1256,7 @@ mod tests {
             alias_target: None,
             owner_args: Vec::new(),
             rust_def_path: Vec::new(),
+            ..Default::default()
         };
         let items = BTreeMap::from([("parley".to_string(), vec![item])]);
         let mut defaults = BTreeMap::new();
@@ -1005,6 +1301,7 @@ mod tests {
                 alias_target: None,
                 owner_args: Vec::new(),
                 rust_def_path: Vec::new(),
+                ..Default::default()
             }],
         );
         let diagnostics = check_call_site_bindings(&dir, &items);
@@ -1049,10 +1346,189 @@ mod tests {
                 alias_target: None,
                 owner_args: Vec::new(),
                 rust_def_path: Vec::new(),
+                ..Default::default()
             }],
         );
         let inferred = infer_from_rnx_sources(&dir, &module_items, BTreeMap::new());
         assert_eq!(inferred["probe"], vec![vec!["f64".to_string()], vec!["i32".to_string()]]);
+    }
+
+    #[test]
+    fn suffixed_call_names_bind_their_monomorph_to_the_base_item() {
+        let dir = crate::scratch::dir("infer-suffixed-call");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "export fn main(): Int {\n    let a = scaleI32(6, 7)\n    let b = scaleF64(1.5, 2.0)\n    return a\n}\n",
+        )
+        .unwrap();
+        let items = BTreeMap::from([(
+            "probe".to_string(),
+            vec![crate::rustdep::docs::RustItem {
+                name: "scale".to_string(),
+                is_generic: true,
+                type_params: vec!["T".to_string()],
+                kind: crate::rustdep::docs::RustItemKind::Function,
+                ..Default::default()
+            }],
+        )]);
+        let inferred = infer_from_rnx_sources(&dir, &items, BTreeMap::new());
+        let tuples = inferred.get("probe").map(Vec::as_slice).unwrap_or(&[]);
+        assert!(tuples.contains(&vec!["i32".to_string()]), "missing i32: {tuples:?}");
+        assert!(tuples.contains(&vec!["f64".to_string()]), "missing f64: {tuples:?}");
+    }
+
+    #[test]
+    fn literal_globals_do_not_bind_unrelated_trait_bounds() {
+        let dir = crate::scratch::dir("infer-literal-bound-gap");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "export fn main(): Int {\n    let value = 2.5\n    let count = 7\n    return 0\n}\n",
+        )
+        .unwrap();
+        let items = BTreeMap::from([(
+            "probe".to_string(),
+            vec![crate::rustdep::docs::RustItem {
+                name: "from_read".to_string(),
+                is_generic: true,
+                type_params: vec!["T".to_string()],
+                impl_bounds: vec![("T".to_string(), vec!["Read".to_string()])],
+                kind: crate::rustdep::docs::RustItemKind::Function,
+                ..Default::default()
+            }],
+        )]);
+        let inferred = infer_from_rnx_sources(&dir, &items, BTreeMap::new());
+        let tuples = inferred.get("probe").map(Vec::as_slice).unwrap_or(&[]);
+        assert!(
+            !tuples.iter().any(|tuple| tuple.iter().any(|ty| ty == "f64" || ty == "f32" || ty == "i64" || ty == "i32")),
+            "literal types leaked into a Read-bound generic: {tuples:?}"
+        );
+    }
+
+    fn decoder_like_items() -> BTreeMap<String, Vec<crate::rustdep::docs::RustItem>> {
+        use crate::rustdep::docs::RustItemKind;
+        let decoder = crate::rustdep::docs::RustItem {
+            name: "Decoder".to_string(),
+            shape: Some(crate::rustdep::docs::TypeShape::Struct {
+                type_params: vec!["R".to_string()],
+                fields: Vec::new(),
+                all_public: true,
+            }),
+            path: vec!["rodio".into(), "decoder".into(), "Decoder".into()],
+            kind: RustItemKind::Struct,
+            is_generic: true,
+            type_params: vec!["R".to_string()],
+            ..Default::default()
+        };
+        let new_wav = crate::rustdep::docs::RustItem {
+            name: "new_wav".to_string(),
+            path: vec!["rodio".into(), "decoder".into(), "Decoder".into()],
+            owner: Some("Decoder".to_string()),
+            kind: RustItemKind::Method,
+            type_params: vec!["R".to_string()],
+            ..Default::default()
+        };
+        let player = crate::rustdep::docs::RustItem {
+            name: "Player".to_string(),
+            path: vec!["rodio".into(), "player".into(), "Player".into()],
+            kind: RustItemKind::Struct,
+            ..Default::default()
+        };
+        let append = crate::rustdep::docs::RustItem {
+            name: "append".to_string(),
+            path: vec!["rodio".into(), "player".into(), "Player".into()],
+            owner: Some("Player".to_string()),
+            kind: RustItemKind::Method,
+            fn_type_params: vec!["S".to_string()],
+            trait_bounds: BTreeMap::from([("S".to_string(), "Source".to_string())]),
+            ..Default::default()
+        };
+        BTreeMap::from([(
+            "rodio".to_string(),
+            vec![decoder, new_wav, player, append],
+        )])
+    }
+
+    fn decoder_opaque_paths() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("File".to_string(), "std::fs::File".to_string()),
+            (
+                "BufReader".to_string(),
+                "std::io::BufReader<std::fs::File>".to_string(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn local_bindings_and_opaque_paths_bind_generic_call_sites() {
+        let dir = crate::scratch::dir("infer-opaque-bindings");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "import { File, BufReader, Decoder, Player } from \"rodio\"\n\
+             fn Main(): Int {\n\
+                 let file = File.open(\"tone.wav\").unwrap()\n\
+                 let reader = BufReader.create(file)\n\
+                 let d = Decoder.newWav(reader)\n\
+                 let p = Player.connectNew(0)\n\
+                 p.append(d)\n\
+                 return 0\n\
+             }\n",
+        )
+        .unwrap();
+        let inferred = infer_from_rnx_sources_with_opaques(
+            &dir,
+            &decoder_like_items(),
+            BTreeMap::new(),
+            &decoder_opaque_paths(),
+        );
+        let decoder = "rodio::decoder::Decoder<std::io::BufReader<std::fs::File>>".to_string();
+        let reader = "std::io::BufReader<std::fs::File>".to_string();
+        assert_eq!(inferred["rodio"], vec![vec![decoder], vec![reader]]);
+    }
+
+    #[test]
+    fn specialized_constructor_binding_feeds_trait_method_monomorph() {
+        let dir = crate::scratch::dir("infer-specialized-binding");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "import { BufReader, DecoderBufReaderFile, Player } from \"rodio\"\n\
+             fn Main(): Int {\n\
+                 let reader = BufReader.create(0)\n\
+                 let d = DecoderBufReaderFile.newWav(reader).unwrap()\n\
+                 let p = Player.connectNew(0)\n\
+                 p.append(d)\n\
+                 return 0\n\
+             }\n",
+        )
+        .unwrap();
+        let inferred = infer_from_rnx_sources_with_opaques(
+            &dir,
+            &decoder_like_items(),
+            BTreeMap::new(),
+            &decoder_opaque_paths(),
+        );
+        let decoder = "rodio::decoder::Decoder<std::io::BufReader<std::fs::File>>".to_string();
+        let reader = "std::io::BufReader<std::fs::File>".to_string();
+        assert_eq!(inferred["rodio"], vec![vec![decoder], vec![reader]]);
+    }
+
+    #[test]
+    fn opaque_names_are_accepted_as_explicit_type_arguments() {
+        let dir = crate::scratch::dir("infer-opaque-type-arg");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "import { BufReader, Decoder } from \"rodio\"\n\
+             fn Main(): Int {\n\
+                 let d = new Decoder<BufReader>(0)\n\
+                 return 0\n\
+             }\n",
+        )
+        .unwrap();
+        let diagnostics = check_call_site_bindings_with_opaques(
+            &dir,
+            &decoder_like_items(),
+            &decoder_opaque_paths(),
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     fn counting_item() -> crate::rustdep::docs::RustItem {
@@ -1083,6 +1559,7 @@ mod tests {
             alias_target: None,
             owner_args: Vec::new(),
             rust_def_path: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1172,6 +1649,7 @@ mod tests {
             alias_target: None,
             owner_args: Vec::new(),
             rust_def_path: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1232,6 +1710,7 @@ mod tests {
             alias_target: None,
             owner_args: Vec::new(),
             rust_def_path: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1259,6 +1738,7 @@ mod tests {
             alias_target: None,
             owner_args: Vec::new(),
             rust_def_path: Vec::new(),
+            ..Default::default()
         }
     }
 

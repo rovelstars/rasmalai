@@ -2368,7 +2368,12 @@ impl<'a> Builder<'a> {
                 let vname = path.last().ok_or_else(|| {
                     self.err(Code::E108, "empty enum pattern", Span { start: 0, end: 0 })
                 })?;
-                let (enu, vi) = self.variant_of_path_typed(path, scrut_ty).ok_or_else(|| {
+                let typed = self.variant_of_path_typed(path, scrut_ty);
+                let resolved = typed
+                    .filter(|(enu, vi)| self.module.enums[*enu].variants[*vi].payload.len() == args.len())
+                    .or_else(|| self.variant_of_path_with_arity(path, args.len()))
+                    .or(typed);
+                let (enu, vi) = resolved.ok_or_else(|| {
                     if path.len() > 1 {
                         if let Some((oenu, _)) = self.variant_of(vname) {
                             let owner = short_name(&self.module.enums[oenu].name).to_string();

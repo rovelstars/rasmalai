@@ -388,9 +388,26 @@ pub fn resolve_rust_graph_with_requests(
     toolchain::check_msrv(msrv.as_deref(), &toolchain.rustc)
         .map_err(|e| Diagnostic::new(Code::E108, e))?;
     let (doc_items, doc_traits, defaults) = crate::rustdep::rustdoc::generate_rustdoc_json(root, &key, &inputs, toolchain)?;
+    let opaque_paths: std::collections::BTreeMap<String, String> = inputs
+        .opaque_paths_by_module()
+        .into_values()
+        .flatten()
+        .collect();
     let monomorphs = crate::rustdep::infer::infer_monomorphs(&defaults, &doc_items);
-    let monomorphs = crate::rustdep::infer::infer_from_rnx_sources(root, &doc_items, monomorphs);
-    if let Some(diagnostic) = crate::rustdep::infer::check_call_site_bindings(root, &doc_items).into_iter().next() {
+    let monomorphs = crate::rustdep::infer::infer_from_rnx_sources_with_opaques(
+        root,
+        &doc_items,
+        monomorphs,
+        &opaque_paths,
+    );
+    if let Some(diagnostic) = crate::rustdep::infer::check_call_site_bindings_with_opaques(
+        root,
+        &doc_items,
+        &opaque_paths,
+    )
+    .into_iter()
+    .next()
+    {
         return Err(diagnostic);
     }
     let surface_digests = crate::rustdep::surface::generate_surfaces(&key, &doc_items, &doc_traits)?;

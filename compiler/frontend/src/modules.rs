@@ -4927,10 +4927,12 @@ impl Rewriter<'_> {
             }
             A::Pattern::Is(t) => self.ty(t),
             A::Pattern::Enum { path, args } => {
-                if let Some(first) = path.first() {
-                    let key = first.clone();
-                    if let Some(m) = self.own.get(&key).or_else(|| self.aliases.get(&key)) {
-                        path[0] = m.clone();
+                if path.len() > 1 {
+                    if let Some(first) = path.first() {
+                        let key = first.clone();
+                        if let Some(m) = self.own.get(&key).or_else(|| self.aliases.get(&key)) {
+                            path[0] = m.clone();
+                        }
                     }
                 }
                 for a in args.iter_mut() {
@@ -5146,6 +5148,39 @@ mod tests {
             kind: ModuleKind::Imported,
             module: crate::parser::Parser::parse_module(src).unwrap(),
         }
+    }
+
+    #[test]
+    fn implicit_variant_patterns_ignore_import_aliases() {
+        let own = BTreeMap::new();
+        let aliases = BTreeMap::from([
+            ("Date".to_string(), "std.time.Date".to_string()),
+            ("AriaCurrent".to_string(), "AccesskitAriaCurrent".to_string()),
+        ]);
+        let namespaces = BTreeMap::new();
+        let macros = BTreeMap::new();
+        let mut rw = Rewriter {
+            own: &own,
+            aliases: &aliases,
+            namespaces: &namespaces,
+            macros: &macros,
+            locals: Vec::new(),
+        };
+        let mut implicit = A::Pattern::Enum {
+            path: vec!["Date".to_string()],
+            args: Vec::new(),
+        };
+        rw.pattern(&mut implicit);
+        let A::Pattern::Enum { path, .. } = implicit else { panic!("enum pattern expected") };
+        assert_eq!(path, vec!["Date".to_string()]);
+
+        let mut qualified = A::Pattern::Enum {
+            path: vec!["AriaCurrent".to_string(), "Date".to_string()],
+            args: Vec::new(),
+        };
+        rw.pattern(&mut qualified);
+        let A::Pattern::Enum { path, .. } = qualified else { panic!("enum pattern expected") };
+        assert_eq!(path, vec!["AccesskitAriaCurrent".to_string(), "Date".to_string()]);
     }
 
     #[test]

@@ -2,8 +2,9 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RustItemKind {
+    #[default]
     Function,
     Method,
     Struct,
@@ -240,12 +241,14 @@ fn associated_const_names(
         let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
         let target = imp.get("for").unwrap_or(&Value::Null);
         let target = target.get("resolved_path").unwrap_or(target);
-        let owner = target.get("id").and_then(id_of).as_deref() == Some(id)
-            || target
+        let owner = match target.get("id").and_then(id_of) {
+            Some(target_id) => target_id == id,
+            None => target
                 .get("path")
                 .and_then(Value::as_str)
                 .is_some_and(|path| path.rsplit("::").next() == Some(name))
-            || target.get("name").and_then(Value::as_str) == Some(name);
+                || target.get("name").and_then(Value::as_str) == Some(name),
+        };
         if !owner {
             continue;
         }
@@ -276,9 +279,160 @@ fn associated_const_names(
     out
 }
 
+fn is_c_integer_name(name: &str) -> bool {
+    matches!(
+        name,
+        "c_int" | "c_uint" | "c_short" | "c_ushort" | "c_long" | "c_ulong"
+            | "c_longlong" | "c_ulonglong" | "c_char" | "c_schar" | "c_uchar"
+    )
+}
+
 fn is_integer_ty(ty: &RnxTy) -> bool {
-    matches!(ty, RnxTy::I8 | RnxTy::I16 | RnxTy::I32 | RnxTy::I64 | RnxTy::Isize
-        | RnxTy::U8 | RnxTy::U16 | RnxTy::U32 | RnxTy::U64 | RnxTy::Usize)
+    if matches!(
+        ty,
+        RnxTy::I8 | RnxTy::I16 | RnxTy::I32 | RnxTy::I64 | RnxTy::Isize
+            | RnxTy::U8 | RnxTy::U16 | RnxTy::U32 | RnxTy::U64 | RnxTy::Usize
+    ) {
+        return true;
+    }
+    let RnxTy::Named { path, args } = ty else { return false };
+    if !args.is_empty() {
+        return false;
+    }
+    let Some(last) = path.last().map(String::as_str) else { return false };
+    if !is_c_integer_name(last) {
+        return false;
+    }
+    match path.len() {
+        1 => true,
+        2 => path[0] == "libc" || path[0] == "ffi",
+        3 => (path[0] == "std" || path[0] == "core") && path[1] == "ffi",
+        4 => (path[0] == "std" || path[0] == "core") && path[1] == "os" && path[2] == "raw",
+        _ => false,
+    }
+}
+
+fn has_bitflags_methods(
+    index: &serde_json::Map<String, Value>,
+    id: &str,
+    name: &str,
+) -> bool {
+    let mut impl_keys = BTreeSet::new();
+    for candidate in index.values() {
+        let Some(imp) = candidate.get("inner").and_then(|i| i.get("impl")) else { continue };
+        if !imp.get("trait").is_none_or(Value::is_null) {
+            continue;
+        }
+        let target = imp.get("for").unwrap_or(&Value::Null);
+        let target = target.get("resolved_path").unwrap_or(target);
+        let owner = match target.get("id").and_then(id_of) {
+            Some(target_id) => target_id == id,
+            None => target.get("path").and_then(Value::as_str).is_some_and(|path| path.rsplit("::").next() == Some(name))
+                || target.get("name").and_then(Value::as_str) == Some(name),
+        };
+        if owner && let Some(key) = candidate.get("id").and_then(id_of) {
+            impl_keys.insert(key);
+        }
+    }
+    let mut bits = false;
+    let mut truncate = false;
+    for key in impl_keys {
+        let Some(imp) = index.get(&key).and_then(|v| v.get("inner")).and_then(|i| i.get("impl")) else { continue };
+        for item_id in imp.get("items").and_then(Value::as_array).into_iter().flatten() {
+            let Some(item) = item_id.as_str().and_then(|key| index.get(key)).or_else(|| id_of(item_id).and_then(|key| index.get(&key))) else { continue };
+            if item.get("visibility").and_then(Value::as_str) != Some("public") {
+                continue;
+            }
+            match item.get("name").and_then(Value::as_str) {
+                Some("bits") => bits = true,
+                Some("from_bits_truncate") => truncate = true,
+                _ => {}
+            }
+        }
+    }
+    bits && truncate
+}
+
+fn behavioral_bitflags(
+    index: &serde_json::Map<String, Value>,
+    id: &str,
+    value: &Value,
+    defaults: &BTreeMap<String, RnxTy>,
+) -> Option<TypeShape> {
+    let name = value.get("name").and_then(Value::as_str)?;
+    let flags = associated_const_names(index, id, name);
+    if flags.is_empty() {
+        return None;
+    }
+    let mut impl_keys = BTreeSet::new();
+    for candidate in index.values() {
+        let Some(imp) = candidate.get("inner").and_then(|i| i.get("impl")) else { continue };
+        if !imp.get("trait").is_none_or(Value::is_null) {
+            continue;
+        }
+        let target = imp.get("for").unwrap_or(&Value::Null);
+        let target = target.get("resolved_path").unwrap_or(target);
+        let owner = match target.get("id").and_then(id_of) {
+            Some(target_id) => target_id == id,
+            None => target.get("path").and_then(Value::as_str).is_some_and(|path| path.rsplit("::").next() == Some(name))
+                || target.get("name").and_then(Value::as_str) == Some(name),
+        };
+        if owner && let Some(key) = candidate.get("id").and_then(id_of) {
+            impl_keys.insert(key);
+        }
+    }
+    let mut bits_ty = None;
+    let mut has_truncate = false;
+    for imp_key in impl_keys {
+        let Some(imp) = index.get(&imp_key).and_then(|v| v.get("inner")).and_then(|i| i.get("impl")) else {
+            continue;
+        };
+        for mid in imp.get("items").and_then(Value::as_array).into_iter().flatten() {
+            let Some(mkey) = id_of(mid) else { continue };
+            let Some(mitem) = index.get(&mkey) else { continue };
+            if mitem.get("visibility").and_then(Value::as_str) != Some("public") {
+                continue;
+            }
+            let Some(mname) = mitem.get("name").and_then(Value::as_str) else { continue };
+            let Some(sig) = mitem.get("inner").and_then(|i| i.get("function")).and_then(|f| f.get("sig")) else {
+                continue;
+            };
+            if mname == "bits" {
+                let inputs = sig.get("inputs").and_then(Value::as_array);
+                if inputs.is_some_and(|ins| ins.len() == 1) {
+                    if let Some(out) = sig.get("output").map(parse_ty) {
+                        let mut out = out;
+                        apply_type_param_defaults(&mut out, defaults);
+                        if is_integer_ty(&out) {
+                            bits_ty = Some(out);
+                        }
+                    }
+                }
+            } else if mname == "from_bits_truncate" {
+                let inputs = sig.get("inputs").and_then(Value::as_array);
+                if inputs.is_some_and(|ins| ins.len() == 1) {
+                    let returns_self = sig.get("output").is_some_and(|out| {
+                        let parsed = parse_ty(out);
+                        matches!(&parsed, RnxTy::Named { path, .. }
+                            if path.last().map(String::as_str) == Some("Self")
+                                || path.last().map(String::as_str) == Some(name))
+                    });
+                    if returns_self {
+                        has_truncate = true;
+                    }
+                }
+            }
+        }
+    }
+    let bits = bits_ty?;
+    if !has_truncate {
+        return None;
+    }
+    Some(TypeShape::BitFlags {
+        type_params: shape_generic_params(value).0,
+        bits,
+        flags,
+    })
 }
 
 fn shape_of(
@@ -294,27 +448,31 @@ fn shape_of(
         if plain.is_none() {
             if let Some(tuple) = def.get("kind").and_then(|k| k.get("tuple")).and_then(Value::as_array) {
                 if let [field] = &tuple[..] {
-                    if let Some(field_id) = id_of(&field) {
+                    if let Some(field_id) = id_of(field) {
                         let mut bits = index
                             .get(&field_id)
                             .and_then(|item| item.get("inner")?.get("struct_field").map(parse_ty));
                         if let Some(bits) = bits.as_mut() {
                             apply_type_param_defaults(bits, &defaults);
-                            if is_integer_ty(bits) {
-                                if let Some(name) = value.get("name").and_then(Value::as_str) {
-                                    let flags = associated_const_names(index, id, name);
-                                    if !flags.is_empty() {
-                                        return Some(TypeShape::BitFlags {
-                                            type_params: shape_generic_params(value).0,
-                                            bits: bits.clone(),
-                                            flags,
-                                        });
-                                    }
+                            if is_integer_ty(bits)
+                                && let Some(name) = value.get("name").and_then(Value::as_str)
+                                && has_bitflags_methods(index, id, name)
+                            {
+                                let flags = associated_const_names(index, id, name);
+                                if !flags.is_empty() {
+                                    return Some(TypeShape::BitFlags {
+                                        type_params: shape_generic_params(value).0,
+                                        bits: bits.clone(),
+                                        flags,
+                                    });
                                 }
                             }
                         }
                     }
                 }
+            }
+            if let Some(bitflags) = behavioral_bitflags(index, id, value, &defaults) {
+                return Some(bitflags);
             }
             return Some(TypeShape::Struct {
                 type_params: shape_generic_params(value).0,
@@ -339,7 +497,18 @@ fn shape_of(
                 Some((name, ty, public))
             })
             .collect::<Vec<_>>();
-        let all_public = !stripped && fields.iter().all(|(_, _, public)| *public);
+        let non_exhaustive = value.get("attrs").and_then(Value::as_array).is_some_and(|attrs| {
+            attrs.iter().any(|attr| {
+                attr.as_str().is_some_and(|s| s == "non_exhaustive" || s.contains("non_exhaustive"))
+                    || attr.get("other").and_then(Value::as_str).is_some_and(|s| s.contains("non_exhaustive"))
+            })
+        });
+        let all_public = !stripped && !non_exhaustive && fields.iter().all(|(_, _, public)| *public);
+        if !all_public {
+            if let Some(bitflags) = behavioral_bitflags(index, id, value, &defaults) {
+                return Some(bitflags);
+            }
+        }
         return Some(TypeShape::Struct {
             type_params: shape_generic_params(value).0,
             fields: fields.into_iter().map(|(name, ty, _)| (name, ty)).collect(),
@@ -402,9 +571,18 @@ fn path_args(value: &Value) -> Vec<RnxTy> {
 
 fn concrete_range_bounds(args: &[RnxTy]) -> Option<RnxTy> {
     match args {
-        [RnxTy::Usize] => Some(RnxTy::Named {
+        [arg @ (RnxTy::I8
+        | RnxTy::I16
+        | RnxTy::I32
+        | RnxTy::I64
+        | RnxTy::Isize
+        | RnxTy::U8
+        | RnxTy::U16
+        | RnxTy::U32
+        | RnxTy::U64
+        | RnxTy::Usize)] => Some(RnxTy::Named {
             path: vec!["std".to_string(), "ops".to_string(), "Range".to_string()],
-            args: vec![RnxTy::Usize],
+            args: vec![arg.clone()],
         }),
         _ => None,
     }
@@ -594,7 +772,10 @@ fn is_auto_trait_bound(bound: &Value) -> bool {
     bound_trait(bound)
         .and_then(|t| t.get("path"))
         .and_then(Value::as_str)
-        .is_some_and(|path| matches!(path.rsplit("::").next(), Some("Send" | "Sync")))
+        .is_some_and(|path| matches!(
+            path.rsplit("::").next(),
+            Some("Send" | "Sync" | "Unpin" | "RefUnwindSafe" | "UnwindSafe" | "WasmNotSend" | "WasmNotSendSync" | "MaybeSend" | "MaybeSync")
+        ))
 }
 
 fn well_known_std_ty(full_path: &str, args: &[RnxTy]) -> Option<RnxTy> {
@@ -602,6 +783,33 @@ fn well_known_std_ty(full_path: &str, args: &[RnxTy]) -> Option<RnxTy> {
         return None;
     }
     let name = full_path.rsplit("::").next().unwrap_or(full_path);
+    if full_path.starts_with("core::ffi::primitives::") || full_path.starts_with("std::ffi::primitives::") {
+        return Some(RnxTy::Named {
+            path: vec!["std".to_string(), "ffi".to_string(), name.to_string()],
+            args: Vec::new(),
+        });
+    }
+    if name == "NonZero" {
+        if let [arg] = args {
+            let mapped = match arg {
+                RnxTy::U8 => "NonZeroU8",
+                RnxTy::U16 => "NonZeroU16",
+                RnxTy::U32 => "NonZeroU32",
+                RnxTy::U64 => "NonZeroU64",
+                RnxTy::Usize => "NonZeroUsize",
+                RnxTy::I8 => "NonZeroI8",
+                RnxTy::I16 => "NonZeroI16",
+                RnxTy::I32 => "NonZeroI32",
+                RnxTy::I64 => "NonZeroI64",
+                RnxTy::Isize => "NonZeroIsize",
+                _ => return None,
+            };
+            return Some(RnxTy::Named {
+                path: vec!["std".to_string(), "num".to_string(), mapped.to_string()],
+                args: Vec::new(),
+            });
+        }
+    }
     let path: &[&str] = match name {
         "Instant" => &["std", "time", "Instant"],
         "NonZeroU32" => &["std", "num", "NonZeroU32"],
@@ -641,7 +849,12 @@ fn parse_ty(value: &Value) -> RnxTy {
         return RnxTy::Named { path: vec![generic.to_string()], args: Vec::new() };
     }
     if let Some(path) = value.get("resolved_path") {
-        let name = path.get("path").and_then(Value::as_str).unwrap_or("_");
+        let raw_name = path.get("path").and_then(Value::as_str).unwrap_or("_");
+        let name = match raw_name {
+            "std::collections::hash::map::HashMap" => "std::collections::HashMap",
+            "std::collections::hash::set::HashSet" => "std::collections::HashSet",
+            other => other,
+        };
         let args = path_args(path);
         let last = name.rsplit("::").next().unwrap_or(name);
         if let Some(callback) = boxed_callable_ty(path) {
@@ -655,6 +868,12 @@ fn parse_ty(value: &Value) -> RnxTy {
             ("Vec", [inner]) => RnxTy::Vec(Box::new(inner.clone())),
             ("Option", [inner]) => RnxTy::Option(Box::new(inner.clone())),
             ("Result", [ok, err]) => RnxTy::Result(Box::new(ok.clone()), Box::new(err.clone())),
+            ("Result", [ok]) if name.ends_with("::io::Result") || name.ends_with("::io::error::Result") => {
+                RnxTy::Result(
+                    Box::new(ok.clone()),
+                    Box::new(RnxTy::Named { path: vec!["std".into(), "io".into(), "Error".into()], args: Vec::new() }),
+                )
+            }
             _ => RnxTy::Named { path: name.split("::").map(str::to_string).collect(), args },
         };
     }
@@ -666,9 +885,19 @@ fn parse_ty(value: &Value) -> RnxTy {
         }
         return RnxTy::Ref { mutable, inner: Box::new(inner) };
     }
+    if let Some(qualified) = value.get("qualified_path") {
+        let name = qualified.get("name").and_then(Value::as_str).unwrap_or("?");
+        let self_ty = qualified.get("self_type").map(parse_ty);
+        if matches!(self_ty, Some(RnxTy::Named { ref path, .. }) if path.last().map(String::as_str) == Some("Self"))
+            || matches!(&self_ty, Some(RnxTy::Unsupported(text)) if text == "Self")
+        {
+            return RnxTy::Named { path: vec!["Self".to_string(), name.to_string()], args: Vec::new() };
+        }
+    }
     if let Some(pointer) = value.get("raw_pointer") {
         let inner = pointer.get("type").map(parse_ty).unwrap_or(RnxTy::Unsupported("ptr".to_string()));
-        let mutable = pointer.get("mutability").and_then(Value::as_str) == Some("mut");
+        let mutable = pointer.get("is_mutable").and_then(Value::as_bool)
+            .unwrap_or_else(|| pointer.get("mutability").and_then(Value::as_str) == Some("mut"));
         return RnxTy::Ptr { mutable, inner: Box::new(inner) };
     }
     if let Some(inner) = value.get("slice") {
@@ -743,6 +972,27 @@ fn parse_ty(value: &Value) -> RnxTy {
         if let Some(item) = iterator_item {
             return RnxTy::Iterator(Box::new(item));
         }
+        let into_iterator_item = bounds.iter().find_map(|bound| {
+            let tr = bound.get("trait_bound").and_then(|b| b.get("trait"))?;
+            let path = tr.get("path").and_then(Value::as_str).unwrap_or("");
+            if path.rsplit("::").next() != Some("IntoIterator") {
+                return None;
+            }
+            let constraints = tr.get("args")
+                .and_then(|a| a.get("angle_bracketed"))
+                .and_then(|a| a.get("constraints"))
+                .and_then(Value::as_array)?;
+            let item = constraints.iter().find(|c| c.get("name").and_then(Value::as_str) == Some("Item"))?;
+            let ty = item.get("binding")?.get("equality")?.get("type").map(parse_ty)?;
+            if matches!(ty, RnxTy::Unsupported(_)) { return None; }
+            Some(ty)
+        });
+        if let Some(item) = into_iterator_item {
+            return RnxTy::ImplTrait {
+                trait_name: "IntoIterator".to_string(),
+                target: Box::new(RnxTy::Vec(Box::new(item))),
+            };
+        }
         if bounds.len() == 1 {
             let bound = &bounds[0];
             let path = bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str).unwrap_or("");
@@ -762,8 +1012,42 @@ fn parse_ty(value: &Value) -> RnxTy {
                 if let Some(target) = concrete_range_bounds(&arg_tys) {
                     return RnxTy::ImplTrait { trait_name, target: Box::new(target) };
                 }
+            } else if trait_name == "ToString" {
+                return RnxTy::ImplTrait {
+                    trait_name,
+                    target: Box::new(RnxTy::Named {
+                        path: vec!["std".to_string(), "string".to_string(), "String".to_string()],
+                        args: Vec::new(),
+                    }),
+                };
+            } else if trait_name == "AsRef" {
+                if let Some(arg) = arg_tys.into_iter().next() {
+                    let concrete = match &arg {
+                        RnxTy::Str => Some(RnxTy::Named {
+                            path: vec!["std".to_string(), "string".to_string(), "String".to_string()],
+                            args: Vec::new(),
+                        }),
+                        RnxTy::Named { path, args } if args.is_empty() && path.last().map(String::as_str) == Some("Path") => {
+                            Some(RnxTy::Named {
+                                path: vec!["std".to_string(), "path".to_string(), "PathBuf".to_string()],
+                                args: Vec::new(),
+                            })
+                        }
+                        RnxTy::Slice(inner) if matches!(inner.as_ref(), RnxTy::U8) => Some(RnxTy::Vec(Box::new(RnxTy::U8))),
+                        _ => None,
+                    };
+                    if let Some(target) = concrete {
+                        return RnxTy::ImplTrait { trait_name, target: Box::new(target) };
+                    }
+                }
             }
-            return RnxTy::Unsupported(format!("impl {path} has no concrete type binding"));
+            if trait_name == "RangeBounds" || trait_name == "Into" || trait_name == "AsRef" {
+                return RnxTy::Unsupported(format!("impl {path} has no concrete type binding"));
+            }
+            return RnxTy::ImplTrait {
+                trait_name: trait_name.clone(),
+                target: Box::new(RnxTy::Named { path: vec![trait_name], args: Vec::new() }),
+            };
         }
         let names: Vec<String> = bounds.iter().map(|bound| {
             bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str).unwrap_or("?").to_string()
@@ -776,18 +1060,183 @@ fn parse_ty(value: &Value) -> RnxTy {
     RnxTy::Unsupported("unknown type".to_string())
 }
 
+fn valid_rust_param_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else { return false; };
+    if name == "_" {
+        return false;
+    }
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn boxed_callback_params(value: &Value) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Some(inputs) = value
+        .get("inner")
+        .and_then(|inner| inner.get("function"))
+        .and_then(|function| function.get("sig"))
+        .and_then(|sig| sig.get("inputs"))
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    for (index, input) in inputs.iter().enumerate() {
+        let Some(pair) = input.as_array() else { continue };
+        let Some(raw) = pair.first().and_then(Value::as_str) else { continue };
+        let Some(ty) = pair.get(1) else { continue };
+        let is_boxed = ty
+            .get("resolved_path")
+            .and_then(boxed_callable_ty)
+            .is_some_and(|parsed| matches!(parsed, RnxTy::Callback { .. }));
+        if !is_boxed {
+            continue;
+        }
+        let name = if raw == "self" || valid_rust_param_ident(raw) {
+            raw.to_string()
+        } else {
+            format!("arg_{index}")
+        };
+        out.insert(name);
+    }
+    out
+}
+
+fn static_callback_params(value: &Value) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let function = value.get("inner").and_then(|inner| inner.get("function"));
+    let Some(inputs) = function
+        .and_then(|function| function.get("sig"))
+        .and_then(|sig| sig.get("inputs"))
+        .and_then(Value::as_array)
+    else {
+        return out;
+    };
+    let generics = function.and_then(|function| function.get("generics"));
+    let generic_callbacks = callback_bounds(generics);
+    for (index, input) in inputs.iter().enumerate() {
+        let Some(pair) = input.as_array() else { continue };
+        let Some(raw) = pair.first().and_then(Value::as_str) else { continue };
+        let Some(ty) = pair.get(1) else { continue };
+        let name = if raw == "self" || valid_rust_param_ident(raw) {
+            raw.to_string()
+        } else {
+            format!("arg_{index}")
+        };
+        let generic_name = ty.get("generic").and_then(Value::as_str);
+        let is_callback = matches!(
+            parse_ty(ty),
+            RnxTy::Callback { kind: CallbackKind::Fn | CallbackKind::FnMut | CallbackKind::FnOnce, .. }
+        ) || generic_callbacks.contains_key(raw)
+            || generic_name.is_some_and(|name| generic_callbacks.contains_key(name));
+        if !is_callback {
+            continue;
+        }
+        let bound_name = generic_name.unwrap_or(raw);
+        let mut is_static = false;
+        if let Some(bounds) = ty.get("impl_trait").and_then(Value::as_array) {
+            is_static |= bounds.iter().any(|bound| {
+                bound.get("outlives").and_then(Value::as_str) == Some("'static")
+            });
+        }
+        if let Some(dyn_trait) = ty.get("dyn_trait") {
+            is_static |= dyn_trait.get("lifetime").and_then(Value::as_str) == Some("'static");
+        }
+        if let Some(params) = generics
+            .and_then(|generics| generics.get("params"))
+            .and_then(Value::as_array)
+        {
+            for param in params {
+                if param.get("name").and_then(Value::as_str) != Some(bound_name) {
+                    continue;
+                }
+                let bounds = param
+                    .get("kind")
+                    .and_then(|kind| kind.get("type"))
+                    .and_then(|ty| ty.get("bounds"))
+                    .and_then(Value::as_array);
+                is_static |= bounds.into_iter().flatten().any(|bound| {
+                    bound.get("outlives").and_then(Value::as_str) == Some("'static")
+                });
+            }
+        }
+        if let Some(predicates) = generics
+            .and_then(|generics| generics.get("where_predicates"))
+            .and_then(Value::as_array)
+        {
+            for predicate in predicates {
+                let target = predicate
+                    .get("bound_predicate")
+                    .and_then(|bound| bound.get("type"))
+                    .and_then(|ty| ty.get("generic"))
+                    .and_then(Value::as_str);
+                if target != Some(bound_name) {
+                    continue;
+                }
+                let bounds = predicate
+                    .get("bound_predicate")
+                    .and_then(|bound| bound.get("bounds"))
+                    .and_then(Value::as_array);
+                is_static |= bounds.into_iter().flatten().any(|bound| {
+                    bound.get("outlives").and_then(Value::as_str) == Some("'static")
+                });
+            }
+        }
+        if is_static {
+            out.insert(name);
+        }
+    }
+    out
+}
+
+fn callback_retention(value: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let boxed = boxed_callback_params(value);
+    let mut persistent = boxed.clone();
+    persistent.extend(static_callback_params(value));
+    (boxed, persistent)
+}
+
+fn parse_impl_future_output(value: &Value) -> Option<&Value> {
+    let bounds = value.get("impl_trait").and_then(Value::as_array)?;
+    let mut output: Option<&Value> = None;
+    for bound in bounds {
+        if bound.get("outlives").is_some() || is_auto_trait_bound(bound) {
+            continue;
+        }
+        let tr = bound.get("trait_bound").and_then(|b| b.get("trait"))?;
+        let path = tr.get("path").and_then(Value::as_str).unwrap_or("");
+        let name = path.rsplit("::").next().unwrap_or(path);
+        if name == "Future" {
+            let constraints = tr.get("args")
+                .and_then(|a| a.get("angle_bracketed"))
+                .and_then(|a| a.get("constraints"))
+                .and_then(Value::as_array)?;
+            let out = constraints.iter().find(|c| c.get("name").and_then(Value::as_str) == Some("Output"))?;
+            output = out.get("binding")?.get("equality")?.get("type");
+        } else if !matches!(name, "Send" | "Sync" | "WasmNotSend" | "WasmNotSendSync") {
+            return None;
+        }
+    }
+    output
+}
+
 fn typed_signature(value: &Value) -> Option<FnSig> {
     let function = value.get("inner")?.get("function")?;
     let sig = function.get("sig")?;
-    let params = sig.get("inputs").and_then(Value::as_array)?.iter().filter_map(|input| {
+    let params = sig.get("inputs").and_then(Value::as_array)?.iter().enumerate().filter_map(|(index, input)| {
         let pair = input.as_array()?;
-        let name = pair.first()?.as_str()?.to_string();
+        let raw = pair.first()?.as_str()?;
+        let name = if raw == "self" || valid_rust_param_ident(raw) {
+            raw.to_string()
+        } else {
+            format!("arg_{index}")
+        };
         let ty = pair.get(1).map(parse_ty)?;
         Some((name, ty))
     }).collect();
     let result = match sig.get("output") {
         Some(Value::Null) | None => None,
-        Some(ty) => Some(parse_ty(ty)),
+        Some(ty) => Some(parse_ty(parse_impl_future_output(ty).unwrap_or(ty))),
     };
     Some(FnSig { params, result })
 }
@@ -810,12 +1259,55 @@ pub struct RustItem {
     pub generic_lifetimes: usize,
     pub impl_bounds: Vec<(String, Vec<String>)>,
     pub callback_params: BTreeMap<String, RnxTy>,
+    pub boxed_callback_params: BTreeSet<String>,
+    pub persistent_callback_params: BTreeSet<String>,
     pub trait_bounds: BTreeMap<String, String>,
     pub trait_bound_args: BTreeMap<String, Vec<RnxTy>>,
     pub trait_impls: Arc<BTreeSet<(String, String)>>,
+    pub deref_targets: BTreeSet<String>,
+    pub forwarded_owner: Option<String>,
     pub alias_target: Option<String>,
     pub owner_args: Vec<String>,
     pub rust_def_path: Vec<String>,
+    pub item_id: String,
+    pub owner_id: Option<String>,
+    pub reachable: bool,
+}
+
+impl Default for RustItem {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            typed_signature: None,
+            shape: None,
+            path: Vec::new(),
+            owner: None,
+            impl_trait: None,
+            kind: RustItemKind::Function,
+            doc: String::new(),
+            signature: None,
+            is_generic: false,
+            is_async: false,
+            type_params: Vec::new(),
+            fn_type_params: Vec::new(),
+            generic_lifetimes: 0,
+            impl_bounds: Vec::new(),
+            callback_params: BTreeMap::new(),
+            boxed_callback_params: BTreeSet::new(),
+            persistent_callback_params: BTreeSet::new(),
+            trait_bounds: BTreeMap::new(),
+            trait_bound_args: BTreeMap::new(),
+            trait_impls: Arc::new(BTreeSet::new()),
+            deref_targets: BTreeSet::new(),
+            forwarded_owner: None,
+            alias_target: None,
+            owner_args: Vec::new(),
+            rust_def_path: Vec::new(),
+            item_id: String::new(),
+            owner_id: None,
+            reachable: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -878,13 +1370,66 @@ pub fn promote_declared_bitflags(text: &str, names: &BTreeSet<String>, items: &m
 pub fn resolve_aliases_from_json(items: &mut [RustItem], declared_text: &str) {
     let Ok(root) = serde_json::from_str::<Value>(declared_text) else { return; };
     let Some(index) = root.get("index").and_then(Value::as_object) else { return; };
-    let aliases = type_aliases(index);
+    let root_value = root.get("root").unwrap_or(&Value::Null);
+    let paths = collect_public_paths(index, root_value);
+    let canonical = collect_canonical_paths(index, root_value, root.get("paths").and_then(Value::as_object));
+    let mut aliases = type_aliases_with_paths(index, Some(&paths), Some(&canonical));
+    let crate_name = root.get("root")
+        .and_then(id_of)
+        .and_then(|id| index.get(&id))
+        .and_then(|item| item.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !crate_name.is_empty() {
+        let mut extra = BTreeMap::new();
+        for (id, value) in index {
+            if value.get("inner").and_then(|inner| inner.get("type_alias")).is_none() {
+                continue;
+            }
+            let Some(name) = value.get("name").and_then(Value::as_str) else { continue };
+            let Some(entry) = aliases.get(name).cloned() else { continue };
+            extra.insert(format!("{crate_name}::{name}"), entry.clone());
+            if let Some(parts) = canonical.get(id).filter(|p| !p.is_empty()) {
+                extra.insert(format!("{crate_name}::{}", parts.join("::")), entry.clone());
+            }
+            if let Some(parts) = root.get("paths")
+                .and_then(Value::as_object)
+                .and_then(|map| map.get(id))
+                .and_then(|entry| entry.get("path"))
+                .and_then(Value::as_array)
+            {
+                let full: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
+                if !full.is_empty() {
+                    extra.insert(full.join("::"), entry);
+                }
+            }
+        }
+        aliases.extend(extra);
+    }
     for item in items {
         if let Some(sig) = item.typed_signature.as_mut() {
-            for (_, ty) in &mut sig.params {
+            for (param_name, ty) in &mut sig.params {
+                let was_cb = matches!(ty, RnxTy::Callback { .. });
                 resolve_alias(ty, &aliases);
+                if !was_cb
+                    && matches!(
+                        ty,
+                        RnxTy::Callback {
+                            kind: CallbackKind::Fn | CallbackKind::FnMut | CallbackKind::FnOnce,
+                            ..
+                        }
+                    )
+                {
+                    item.boxed_callback_params.insert(param_name.clone());
+                    item.persistent_callback_params.insert(param_name.clone());
+                }
             }
             if let Some(ty) = sig.result.as_mut() {
+                resolve_alias(ty, &aliases);
+            }
+        }
+        for args in item.trait_bound_args.values_mut() {
+            for ty in args {
                 resolve_alias(ty, &aliases);
             }
         }
@@ -926,6 +1471,15 @@ pub const EXTERNAL_PREFIX: &str = "$external";
 
 pub fn mark_external_items(items: &mut [RustItem], crate_name: &str) {
     for item in items {
+        if !item.item_id.is_empty() && !item.item_id.contains(':') {
+            item.item_id = format!("{crate_name}:{}", item.item_id);
+        }
+        if let Some(oid) = item.owner_id.as_mut()
+            && !oid.is_empty()
+            && !oid.contains(':')
+        {
+            *oid = format!("{crate_name}:{oid}");
+        }
         if item.rust_def_path.first().map(String::as_str) == Some(EXTERNAL_PREFIX) {
             continue;
         }
@@ -946,7 +1500,7 @@ pub fn referenced_external_values(text: &str) -> BTreeMap<String, BTreeMap<Strin
     let Some(paths) = root.get("paths").and_then(Value::as_object) else { return BTreeMap::new(); };
     let Some(external) = root.get("external_crates").and_then(Value::as_object) else { return BTreeMap::new(); };
     let Some(index) = root.get("index").and_then(Value::as_object) else { return BTreeMap::new(); };
-    let mut info_by_id: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    let mut info_by_id: BTreeMap<String, (String, String, String, Vec<String>)> = BTreeMap::new();
     for (id, entry) in paths {
         let Some(crate_id) = entry.get("crate_id").and_then(Value::as_u64) else { continue; };
         if crate_id == 0 {
@@ -960,15 +1514,18 @@ pub fn referenced_external_values(text: &str) -> BTreeMap<String, BTreeMap<Strin
         else {
             continue;
         };
-        let Some(short) = entry
+        let segments: Vec<String> = entry
             .get("path")
             .and_then(Value::as_array)
-            .and_then(|path| path.last())
-            .and_then(Value::as_str)
-        else {
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let Some(short) = segments.last().cloned() else {
             continue;
         };
-        info_by_id.insert(id.clone(), (kind.to_string(), name.to_string(), short.to_string()));
+        info_by_id.insert(id.clone(), (kind.to_string(), name.to_string(), short, segments));
     }
     fn collect(value: &Value, ids: &mut BTreeSet<String>) {
         match value {
@@ -994,12 +1551,25 @@ pub fn referenced_external_values(text: &str) -> BTreeMap<String, BTreeMap<Strin
     }
     let mut referenced = BTreeSet::new();
     for item in index.values() {
-        if item.get("visibility").and_then(Value::as_str) != Some("public") {
+        let visibility = item.get("visibility").and_then(Value::as_str);
+        let handle_method = visibility == Some("default")
+            && item.get("inner").and_then(|inner| inner.get("function")).is_some()
+            && item.get("inner")
+                .and_then(|inner| inner.get("function"))
+                .and_then(|function| function.get("sig"))
+                .and_then(|sig| sig.get("output"))
+                .is_some_and(|output| {
+                    let mut ids = BTreeSet::new();
+                    collect(output, &mut ids);
+                    ids.iter().any(|id| info_by_id.get(id).is_some_and(|(kind, _, _, _)| kind == "struct"))
+                });
+        if visibility != Some("public") && !handle_method {
             continue;
         }
         collect(item, &mut referenced);
     }
     let mut reexported: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut reexported_modules: Vec<Vec<String>> = Vec::new();
     let mut glob_crates: BTreeSet<String> = BTreeSet::new();
     for item in index.values() {
         if item.get("visibility").and_then(Value::as_str) != Some("public") {
@@ -1028,13 +1598,17 @@ pub fn referenced_external_values(text: &str) -> BTreeMap<String, BTreeMap<Strin
             }
             continue;
         }
-        if let Some((_, crate_name, short)) = info_by_id.get(&target) {
-            reexported.insert((crate_name.clone(), short.clone()));
+        if let Some((kind, crate_name, short, segments)) = info_by_id.get(&target) {
+            if kind == "module" && !segments.is_empty() {
+                reexported_modules.push(segments.clone());
+            } else {
+                reexported.insert((crate_name.clone(), short.clone()));
+            }
         }
     }
     let mut kinds_by_short: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for id in &referenced {
-        if let Some((kind, _, short)) = info_by_id.get(id) {
+        if let Some((kind, _, short, _)) = info_by_id.get(id) {
             if kind == "enum" || kind == "struct" {
                 kinds_by_short.entry(short.clone()).or_default().insert(kind.clone());
             }
@@ -1042,14 +1616,20 @@ pub fn referenced_external_values(text: &str) -> BTreeMap<String, BTreeMap<Strin
     }
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for id in &referenced {
-        let Some((kind, crate_name, short)) = info_by_id.get(id) else { continue; };
+        let Some((kind, crate_name, short, segments)) = info_by_id.get(id) else { continue; };
         if kind != "enum" && kind != "struct" {
             continue;
         }
         if kinds_by_short.get(short).map(|kinds| kinds.len() != 1).unwrap_or(true) {
             continue;
         }
-        if !reexported.contains(&(crate_name.clone(), short.clone())) && !glob_crates.contains(crate_name) {
+        let via_module = reexported_modules.iter().any(|prefix| {
+            segments.len() >= prefix.len() && segments[..prefix.len()] == prefix[..]
+        });
+        if !reexported.contains(&(crate_name.clone(), short.clone()))
+            && !glob_crates.contains(crate_name)
+            && !via_module
+        {
             continue;
         }
         out.entry(crate_name.clone()).or_default().insert(short.clone(), kind.clone());
@@ -1105,27 +1685,10 @@ impl RustItem {
 fn enum_value_item(name: &str, variants: Vec<(String, Vec<RnxTy>)>) -> RustItem {
     RustItem {
         name: name.to_string(),
-        typed_signature: None,
         shape: Some(TypeShape::Enum { type_params: Vec::new(), variants, field_names: BTreeMap::new() }),
         path: vec!["style".to_string()],
-        owner: None,
-        impl_trait: None,
         kind: RustItemKind::Enum,
-        doc: String::new(),
-        signature: None,
-        is_generic: false,
-        is_async: false,
-        type_params: Vec::new(),
-        fn_type_params: Vec::new(),
-        generic_lifetimes: 0,
-        impl_bounds: Vec::new(),
-        callback_params: BTreeMap::new(),
-        trait_bounds: BTreeMap::new(),
-        trait_bound_args: BTreeMap::new(),
-        trait_impls: Arc::new(BTreeSet::new()),
-        alias_target: None,
-        owner_args: Vec::new(),
-        rust_def_path: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -1183,26 +1746,9 @@ pub fn grapheme_value_items() -> Vec<RustItem> {
     ["grapheme_next", "grapheme_prev"].into_iter().map(|name| RustItem {
         name: name.to_string(),
         typed_signature: Some(signature.clone()),
-        shape: None,
         path: vec!["parley".to_string()],
-        owner: None,
-        impl_trait: None,
         kind: RustItemKind::Function,
-        doc: String::new(),
-        signature: None,
-        is_generic: false,
-        is_async: false,
-        type_params: Vec::new(),
-        fn_type_params: Vec::new(),
-        generic_lifetimes: 0,
-        impl_bounds: Vec::new(),
-        callback_params: BTreeMap::new(),
-        trait_bounds: BTreeMap::new(),
-        trait_bound_args: BTreeMap::new(),
-        trait_impls: Arc::new(BTreeSet::new()),
-        alias_target: None,
-        owner_args: Vec::new(),
-        rust_def_path: Vec::new(),
+        ..Default::default()
     }).collect()
 }
 
@@ -1210,31 +1756,17 @@ pub fn range_value_item() -> RustItem {
     let idx = RnxTy::Named { path: vec!["Idx".to_string()], args: Vec::new() };
     RustItem {
         name: "Range".to_string(),
-        typed_signature: None,
         shape: Some(TypeShape::Struct {
             type_params: vec!["Idx".to_string()],
             fields: vec![("start".to_string(), idx.clone()), ("end".to_string(), idx)],
             all_public: true,
         }),
         path: vec!["std".to_string(), "ops".to_string()],
-        owner: None,
-        impl_trait: None,
         kind: RustItemKind::Struct,
-        doc: String::new(),
-        signature: None,
         is_generic: true,
-        is_async: false,
         type_params: vec!["Idx".to_string()],
-        fn_type_params: Vec::new(),
-        generic_lifetimes: 0,
-        impl_bounds: Vec::new(),
-        callback_params: BTreeMap::new(),
-        trait_bounds: BTreeMap::new(),
-        trait_bound_args: BTreeMap::new(),
-        trait_impls: Arc::new(BTreeSet::new()),
-        alias_target: None,
-        owner_args: Vec::new(),
         rust_def_path: vec!["std".to_string(), "ops".to_string(), "Range".to_string()],
+        ..Default::default()
     }
 }
 
@@ -1320,7 +1852,7 @@ fn collect_canonical_paths(
                     push_path(&path, name)
                 };
                 let entry = paths.entry(id.clone()).or_default();
-                if entry.len() < candidate.len() {
+                if entry.is_empty() || candidate.len() < entry.len() {
                     *entry = candidate;
                 }
             }
@@ -1341,7 +1873,9 @@ fn collect_canonical_paths(
             let cinner = citem.get("inner").and_then(Value::as_object);
             if cinner.and_then(|i| i.get("module")).is_some() {
                 if let Some(name) = citem.get("name").and_then(Value::as_str) {
-                    queue.push_back((cid, push_path(&path, name), false, false));
+                    let mut next = path.clone();
+                    next.push(name.to_string());
+                    queue.push_back((cid, next, false, false));
                 }
             } else if let Some(use_item) = cinner.and_then(|i| i.get("use")).and_then(Value::as_object) {
                 let Some(target) = use_item.get("id").and_then(id_of) else { continue };
@@ -1358,9 +1892,10 @@ fn collect_canonical_paths(
                 }
                 queue.push_back((target, next, false, true));
             } else if let Some(name) = citem.get("name").and_then(Value::as_str) {
-                let candidate = push_path(&path, name);
+                let mut candidate = path.clone();
+                candidate.push(name.to_string());
                 let entry = paths.entry(cid).or_default();
-                if entry.len() < candidate.len() {
+                if entry.is_empty() || candidate.len() < entry.len() {
                     *entry = candidate;
                 }
             }
@@ -1373,11 +1908,11 @@ fn collect_public_paths(index: &serde_json::Map<String, Value>, root: &Value) ->
     let mut paths = BTreeMap::new();
     let mut queue = std::collections::VecDeque::new();
     if let Some(id) = id_of(root) {
-        queue.push_back((id, Vec::new(), false));
+        queue.push_back((id, Vec::new(), false, false));
     }
     let mut seen = BTreeSet::new();
-    while let Some((id, path, via_glob)) = queue.pop_front() {
-        if path.len() > 24 || !seen.insert((id.clone(), path.clone(), via_glob)) {
+    while let Some((id, path, via_glob, via_use)) = queue.pop_front() {
+        if path.len() > 24 || !seen.insert((id.clone(), path.clone(), via_glob, via_use)) {
             continue;
         }
         let Some(item) = index.get(&id) else { continue };
@@ -1387,7 +1922,11 @@ fn collect_public_paths(index: &serde_json::Map<String, Value>, root: &Value) ->
         let inner = item.get("inner").and_then(Value::as_object);
         let is_module = inner.is_some_and(|i| i.get("module").is_some());
         if let Some(name) = item.get("name").and_then(Value::as_str) {
-            let candidate = if via_glob && is_module { path.clone() } else { push_path(&path, name) };
+            let candidate = if via_use && (via_glob && is_module || !via_glob) {
+                path.clone()
+            } else {
+                push_path(&path, name)
+            };
             let entry: &mut Vec<String> = paths.entry(id.clone()).or_default();
             if entry.len() < candidate.len() { *entry = candidate; }
         }
@@ -1404,21 +1943,24 @@ fn collect_public_paths(index: &serde_json::Map<String, Value>, root: &Value) ->
             let cinner = citem.get("inner").and_then(Value::as_object);
             if cinner.and_then(|i| i.get("module")).is_some() {
                 if let Some(name) = citem.get("name").and_then(Value::as_str) {
-                    queue.push_back((cid, push_path(&path, name), false));
+                    let mut next = path.clone();
+                    next.push(name.to_string());
+                    queue.push_back((cid, next, false, false));
                 }
             } else if let Some(use_item) = cinner.and_then(|i| i.get("use")).and_then(Value::as_object) {
                 let Some(target) = use_item.get("id").and_then(id_of) else { continue };
                 if use_item.get("is_glob").and_then(Value::as_bool).unwrap_or(false) {
-                    queue.push_back((target, path.clone(), true));
+                    queue.push_back((target, path.clone(), true, true));
                     continue;
                 }
                 let mut next = path.clone();
                 if let Some(alias) = use_item.get("name").and_then(Value::as_str) {
                     next.push(alias.to_string());
                 }
-                queue.push_back((target, next, false));
+                queue.push_back((target, next, false, true));
             } else if let Some(name) = citem.get("name").and_then(Value::as_str) {
-                let candidate = push_path(&path, name);
+                let mut candidate = path.clone();
+                candidate.push(name.to_string());
                 let entry: &mut Vec<String> = paths.entry(cid).or_default();
                 if entry.len() < candidate.len() { *entry = candidate; }
             }
@@ -1428,8 +1970,10 @@ fn collect_public_paths(index: &serde_json::Map<String, Value>, root: &Value) ->
 }
 
 struct ImplInfo {
+    owner_id: String,
     owner: String,
     path: Vec<String>,
+    canonical_path: Vec<String>,
     type_params: Vec<String>,
     lifetimes: usize,
     owner_args: Vec<String>,
@@ -1528,7 +2072,24 @@ fn foreign_trait_bound_args(generics: Option<&Value>) -> BTreeMap<String, Vec<Rn
                 if matches!(short, "Fn" | "FnMut" | "FnOnce") {
                     continue;
                 }
-                let args = path_args(trait_value);
+                let args = if short == "IntoIterator" {
+                    let direct = path_args(trait_value);
+                    if !direct.is_empty() {
+                        direct
+                    } else {
+                        trait_value
+                            .get("args")
+                            .and_then(|a| a.get("angle_bracketed"))
+                            .and_then(|a| a.get("constraints"))
+                            .and_then(Value::as_array)
+                            .and_then(|list| list.iter().find(|c| c.get("name").and_then(Value::as_str) == Some("Item")))
+                            .and_then(|item| item.get("binding")?.get("equality")?.get("type").map(parse_ty))
+                            .map(|ty| vec![ty])
+                            .unwrap_or_default()
+                    }
+                } else {
+                    path_args(trait_value)
+                };
                 if !args.is_empty() && !args.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
                     out.insert(name.to_string(), args);
                 }
@@ -1558,10 +2119,12 @@ pub struct TraitMethodDef {
     pub sig: FnSig,
     pub doc: String,
     pub callback_params: BTreeMap<String, RnxTy>,
+    pub has_body: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TraitDef {
+    pub crate_name: Option<String>,
     pub name: String,
     pub path: Vec<String>,
     pub rust_path: String,
@@ -1634,11 +2197,18 @@ pub fn parse_trait_defs(text: &str) -> Result<Vec<TraitDef>, String> {
             if let Some(ty) = sig.result.as_mut() {
                 resolve_alias(ty, &aliases);
             }
+            let has_body = method
+                .get("inner")
+                .and_then(|inner| inner.get("function"))
+                .and_then(|function| function.get("has_body"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             methods.push(TraitMethodDef {
                 name: method_name.to_string(),
                 sig,
                 doc: method.get("docs").and_then(Value::as_str).unwrap_or("").to_string(),
                 callback_params: callback_bounds(generics),
+                has_body,
             });
         }
         let path = paths.get(id).cloned().unwrap_or_else(|| vec![name.to_string()]);
@@ -1647,6 +2217,7 @@ pub fn parse_trait_defs(text: &str) -> Result<Vec<TraitDef>, String> {
             continue;
         }
         out.push(TraitDef {
+            crate_name: None,
             name: name.to_string(),
             path,
             rust_path,
@@ -1669,6 +2240,8 @@ pub fn parse_trait_defs(text: &str) -> Result<Vec<TraitDef>, String> {
 fn impl_info(
     index: &serde_json::Map<String, Value>,
     paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
     imp: &Value,
 ) -> Option<ImplInfo> {
     if imp.get("trait").is_some_and(|value| !value.is_null()) {
@@ -1710,9 +2283,17 @@ fn impl_info(
     }
     let id = id_of(ty.get("id")?)?;
     let _ = index.get(&id)?;
+    let path = paths.get(&id).cloned().unwrap_or_default();
+    let canonical_path = canonical.get(&id).cloned().unwrap_or_default();
+    if has_root && path.is_empty() && canonical_path.is_empty() {
+        return None;
+    }
+    let effective_path = if path.is_empty() { canonical_path.clone() } else { path };
     Some(ImplInfo {
+        owner_id: id,
         owner,
-        path: paths.get(&id).cloned().unwrap_or_default(),
+        path: effective_path,
+        canonical_path,
         type_params,
         lifetimes,
         owner_args,
@@ -1723,13 +2304,15 @@ fn impl_info(
 fn method_item_ids(
     index: &serde_json::Map<String, Value>,
     paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for value in index.values() {
         let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else {
             continue;
         };
-        if impl_info(index, paths, imp).is_none() {
+        if impl_info(index, paths, canonical, has_root, imp).is_none() {
             continue;
         }
         let Some(methods) = imp.get("items").and_then(Value::as_array) else { continue };
@@ -1742,13 +2325,18 @@ fn method_item_ids(
     out
 }
 
-fn method_items(index: &serde_json::Map<String, Value>, paths: &BTreeMap<String, Vec<String>>) -> Vec<RustItem> {
+fn method_items(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
+) -> Vec<RustItem> {
     let mut out = Vec::new();
     for value in index.values() {
         let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else {
             continue;
         };
-        let Some(info) = impl_info(index, paths, imp) else { continue };
+        let Some(info) = impl_info(index, paths, canonical, has_root, imp) else { continue };
         let Some(methods) = imp.get("items").and_then(Value::as_array) else { continue };
         for mid in methods {
             let Some(id) = id_of(mid) else { continue };
@@ -1770,6 +2358,14 @@ fn method_items(index: &serde_json::Map<String, Value>, paths: &BTreeMap<String,
                 .and_then(|generics| generics.get("params"))
                 .and_then(Value::as_array);
             let (fn_type_params, _, _) = generic_params(fn_generics);
+            let def_path = if !info.path.is_empty() {
+                info.path.clone()
+            } else if !info.canonical_path.is_empty() {
+                info.canonical_path.clone()
+            } else {
+                rust_def_path(item)
+            };
+            let (boxed, persistent) = callback_retention(item);
             out.push(RustItem {
                 name: fname.to_string(),
                 path: info.path.clone(),
@@ -1788,11 +2384,18 @@ fn method_items(index: &serde_json::Map<String, Value>, paths: &BTreeMap<String,
                 generic_lifetimes: info.lifetimes,
                 impl_bounds: info.bounds.clone(),
                 callback_params: callback_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                boxed_callback_params: boxed,
+                persistent_callback_params: persistent,
                 trait_bounds: foreign_trait_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 trait_impls: Arc::new(BTreeSet::new()),
+            deref_targets: BTreeSet::new(),
+            forwarded_owner: None,
                 alias_target: None,
-                rust_def_path: rust_def_path(item),
+                rust_def_path: def_path,
+                item_id: id,
+                owner_id: Some(info.owner_id.clone()),
+                reachable: true,
             });
         }
     }
@@ -1800,17 +2403,100 @@ fn method_items(index: &serde_json::Map<String, Value>, paths: &BTreeMap<String,
 }
 
 struct TraitImplInfo {
+    owner_id: String,
     owner: String,
     path: Vec<String>,
     trait_path: String,
     type_params: Vec<String>,
     lifetimes: usize,
     bounds: Vec<(String, Vec<String>)>,
+    associated_types: BTreeMap<String, RnxTy>,
+}
+
+fn impl_associated_types(index: &serde_json::Map<String, Value>, imp: &Value) -> BTreeMap<String, RnxTy> {
+    let mut out = BTreeMap::new();
+    if let Some(params) = imp.get("generics").and_then(|g| g.get("params")).and_then(Value::as_array) {
+        for param in params {
+            let Some(name) = param.get("name").and_then(Value::as_str) else { continue };
+            let Some(binding) = param.get("kind").and_then(|k| k.get("type")).and_then(|t| t.get("binding"))
+                .and_then(|b| b.get("equality")).and_then(|e| e.get("type")) else { continue };
+            out.insert(name.to_string(), parse_ty(binding));
+        }
+    }
+    if let Some(items) = imp.get("items").and_then(Value::as_array) {
+        for id in items {
+            let Some(id) = id_of(id) else { continue };
+            let Some(item) = index.get(&id) else { continue };
+            let Some(name) = item.get("name").and_then(Value::as_str) else { continue };
+            let Some(ty) = item.get("inner").and_then(|i| i.get("assoc_type")).and_then(|a| a.get("type")) else { continue };
+            out.insert(name.to_string(), parse_ty(ty));
+        }
+    }
+    out
+}
+
+fn substitute_associated_types(ty: &mut RnxTy, bindings: &BTreeMap<String, RnxTy>) {
+    if let RnxTy::Named { path, .. } = ty
+        && path.first().map(String::as_str) == Some("Self")
+        && path.len() > 1
+        && let Some(replacement) = bindings.get(&path[1..].join("::"))
+    {
+        *ty = replacement.clone();
+        return;
+    }
+    match ty {
+        RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } | RnxTy::Slice(inner)
+        | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner) | RnxTy::Iterator(inner)
+        | RnxTy::Array(inner, _) => substitute_associated_types(inner, bindings),
+        RnxTy::Result(ok, err) => {
+            substitute_associated_types(ok, bindings);
+            substitute_associated_types(err, bindings);
+        }
+        RnxTy::Tuple(items) => for item in items { substitute_associated_types(item, bindings); },
+        RnxTy::Named { args, .. } => for arg in args { substitute_associated_types(arg, bindings); },
+        RnxTy::ImplTrait { target, .. } => substitute_associated_types(target, bindings),
+        _ => {}
+    }
+}
+
+fn handle_shaped_trait_impl(
+    index: &serde_json::Map<String, Value>,
+    imp: &Value,
+) -> bool {
+    let Some(owner_value) = imp.get("for") else { return false; };
+    let owner_value = owner_value.get("resolved_path").unwrap_or(owner_value);
+    let Some(owner_name) = owner_value.get("path").and_then(Value::as_str)
+        .or_else(|| owner_value.get("name").and_then(Value::as_str)) else { return false; };
+    let owner_name = owner_name.rsplit("::").next().unwrap_or(owner_name).replace(['<', '>'], "");
+    let opaque_owner = index.values().any(|value| {
+        value.get("name").and_then(Value::as_str) == Some(owner_name.as_str())
+            && value.get("inner").and_then(|inner| inner.get("struct"))
+                .and_then(|structure| structure.get("kind"))
+                .and_then(|kind| kind.get("plain"))
+                .and_then(|plain| plain.get("has_stripped_fields"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    });
+    if !opaque_owner {
+        return false;
+    }
+    let Some(methods) = imp.get("items").and_then(Value::as_array) else { return false; };
+    methods.iter().any(|method_id| {
+        let Some(id) = id_of(method_id) else { return false; };
+        let Some(method) = index.get(&id) else { return false; };
+        let Some(output) = method.get("inner")
+            .and_then(|inner| inner.get("function"))
+            .and_then(|function| function.get("sig"))
+            .and_then(|sig| sig.get("output")) else { return false; };
+        matches!(parse_ty(output), RnxTy::Result(ok, _) if matches!(*ok, RnxTy::Named { ref path, .. } if path.len() > 1))
+    })
 }
 
 fn trait_impl_info(
     index: &serde_json::Map<String, Value>,
     paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
     imp: &Value,
 ) -> Option<TraitImplInfo> {
     let trait_value = imp.get("trait")?;
@@ -1822,17 +2508,27 @@ fn trait_impl_info(
         return None;
     }
     let is_default = trait_path.rsplit("::").next() == Some("Default");
-    let local = trait_value.get("id")
+    let local_trait = trait_value.get("id")
         .and_then(id_of)
-        .and_then(|id| paths.get(&id))
-        .is_some();
-    if !local && !is_default {
+        .and_then(|id| paths.get(&id).or_else(|| canonical.get(&id)));
+    let local = local_trait.is_some();
+    let iter_trait = matches!(trait_path.rsplit("::").next(), Some("Iterator" | "ExactSizeIterator" | "DoubleEndedIterator"));
+    let handle_trait = !local && handle_shaped_trait_impl(index, imp);
+    if !local && !is_default && !iter_trait && !handle_trait {
         return None;
     }
     let trait_path = if is_default {
         "std::default::Default".to_string()
+    } else if iter_trait && !local {
+        format!("core::iter::{}", trait_path.rsplit("::").next().unwrap_or(&trait_path))
+    } else if handle_trait {
+        let trait_id = trait_value.get("id").and_then(id_of);
+        trait_id.clone().and_then(|id| canonical.get(&id))
+            .or_else(|| trait_id.and_then(|id| paths.get(&id)))
+            .map(|path| path.join("::"))
+            .unwrap_or_else(|| trait_path.to_string())
     } else if local {
-        let full = trait_value.get("id").and_then(id_of).and_then(|id| paths.get(&id)).map(|path| path.join("::"));
+        let full = local_trait.map(|path| path.join("::"));
         full.filter(|path| path.contains("::")).map(|path| format!("crate::{path}")).unwrap_or_else(|| trait_path.to_string())
     } else {
         trait_path.to_string()
@@ -1862,28 +2558,39 @@ fn trait_impl_info(
         }
     }
     let (id, path) = match ty.get("id").and_then(id_of) {
-        Some(id) => (id.clone(), paths.get(&id).cloned().unwrap_or_default()),
+        Some(id) => {
+            let p = paths.get(&id).or_else(|| canonical.get(&id)).cloned().unwrap_or_default();
+            if has_root && p.is_empty() {
+                return None;
+            }
+            (id, p)
+        }
         None if ty.get("generic").is_some() => (String::new(), Vec::new()),
         None => return None,
     };
+    let _ = index;
     Some(TraitImplInfo {
+        owner_id: id,
         owner,
         path,
         trait_path: trait_path.to_string(),
         type_params,
         lifetimes,
         bounds: generic_bounds(imp.get("generics")),
+        associated_types: impl_associated_types(index, imp),
     })
 }
 
 fn trait_method_ids(
     index: &serde_json::Map<String, Value>,
     paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for value in index.values() {
         let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
-        if trait_impl_info(index, paths, imp).is_none() {
+        if trait_impl_info(index, paths, canonical, has_root, imp).is_none() {
             continue;
         }
         let Some(methods) = imp.get("items").and_then(Value::as_array) else { continue };
@@ -1899,10 +2606,12 @@ fn trait_method_ids(
 fn impl_owner_names(
     index: &serde_json::Map<String, Value>,
     paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
 ) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = index.values().filter_map(|value| {
         let imp = value.get("inner")?.get("impl")?;
-        impl_info(index, paths, imp).map(|info| info.owner)
+        impl_info(index, paths, canonical, has_root, imp).map(|info| info.owner)
     }).collect();
     for value in index.values() {
         let Some(def) = value.get("inner").and_then(|inner| inner.get("struct")) else { continue };
@@ -1930,13 +2639,15 @@ fn impl_owner_names(
 fn trait_method_items(
     index: &serde_json::Map<String, Value>,
     paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
     class_owners: &BTreeSet<String>,
 ) -> Vec<RustItem> {
     let mut out = Vec::new();
-    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut seen: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     for value in index.values() {
         let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
-        let Some(info) = trait_impl_info(index, paths, imp) else { continue };
+        let Some(info) = trait_impl_info(index, paths, canonical, has_root, imp) else { continue };
         if !class_owners.contains(&info.owner) {
             continue;
         }
@@ -1952,7 +2663,7 @@ fn trait_method_items(
             if kind != RustItemKind::Function && kind != RustItemKind::Method {
                 continue;
             }
-            let key = (info.owner.clone(), info.trait_path.clone(), name.to_string());
+            let key = (info.owner_id.clone(), info.owner.clone(), info.trait_path.clone(), name.to_string());
             if !seen.insert(key) {
                 continue;
             }
@@ -1963,9 +2674,19 @@ fn trait_method_items(
                 .and_then(|generics| generics.get("params"))
                 .and_then(Value::as_array);
             let (fn_type_params, _, _) = generic_params(fn_generics);
+            let mut sig = typed_signature(item);
+            if let Some(sig) = sig.as_mut() {
+                for (_, ty) in &mut sig.params {
+                    substitute_associated_types(ty, &info.associated_types);
+                }
+                if let Some(result) = sig.result.as_mut() {
+                    substitute_associated_types(result, &info.associated_types);
+                }
+            }
+            let (boxed, persistent) = callback_retention(item);
             out.push(RustItem {
                 name: name.to_string(),
-                typed_signature: typed_signature(item),
+                typed_signature: sig,
                 shape: None,
                 path: info.path.clone(),
                 owner: Some(info.owner.clone()),
@@ -1980,12 +2701,19 @@ fn trait_method_items(
                 generic_lifetimes: info.lifetimes,
                 impl_bounds: info.bounds.clone(),
                 callback_params: callback_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                boxed_callback_params: boxed,
+                persistent_callback_params: persistent,
                 trait_bounds: foreign_trait_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 trait_impls: Arc::new(BTreeSet::new()),
+            deref_targets: BTreeSet::new(),
+            forwarded_owner: None,
                 alias_target: None,
                 owner_args: Vec::new(),
-                rust_def_path: rust_def_path(item),
+                rust_def_path: if info.path.is_empty() { rust_def_path(item) } else { info.path.clone() },
+                item_id: id,
+                owner_id: (!info.owner_id.is_empty()).then_some(info.owner_id.clone()),
+                reachable: true,
             });
         }
     }
@@ -2089,7 +2817,8 @@ fn render_type(value: &Value) -> String {
     }
     if let Some(pointer) = value.get("raw_pointer") {
         let inner = pointer.get("type").map(render_type).unwrap_or_default();
-        let mutable = pointer.get("mutability").and_then(Value::as_str) == Some("mut");
+        let mutable = pointer.get("is_mutable").and_then(Value::as_bool)
+            .unwrap_or_else(|| pointer.get("mutability").and_then(Value::as_str) == Some("mut"));
         return format!("*{} {inner}", if mutable { "mut" } else { "const" });
     }
     "_".to_string()
@@ -2104,13 +2833,20 @@ fn render_type_checked(value: &Value) -> Option<String> {
 }
 
 fn is_async_fn(value: &Value) -> bool {
-    value
-        .get("inner")
-        .and_then(|i| i.get("function"))
+    let function = value.get("inner").and_then(|i| i.get("function"));
+    if function
         .and_then(|f| f.get("header"))
         .and_then(|h| h.get("is_async"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
+    {
+        return true;
+    }
+    function
+        .and_then(|f| f.get("sig"))
+        .and_then(|s| s.get("output"))
+        .and_then(parse_impl_future_output)
+        .is_some()
 }
 
 fn signature_of(value: &Value, name: &str, kind: RustItemKind) -> Option<String> {
@@ -2148,8 +2884,16 @@ fn rust_def_path(value: &Value) -> Vec<String> {
 }
 
 fn type_aliases(index: &serde_json::Map<String, Value>) -> BTreeMap<String, (Vec<String>, RnxTy)> {
+    type_aliases_with_paths(index, None, None)
+}
+
+fn type_aliases_with_paths(
+    index: &serde_json::Map<String, Value>,
+    paths: Option<&BTreeMap<String, Vec<String>>>,
+    canonical: Option<&BTreeMap<String, Vec<String>>>,
+) -> BTreeMap<String, (Vec<String>, RnxTy)> {
     let mut out = BTreeMap::new();
-    for value in index.values() {
+    for (id, value) in index {
         let Some(alias) = value.get("inner").and_then(|inner| inner.get("type_alias")) else { continue };
         let Some(name) = value.get("name").and_then(Value::as_str) else { continue };
         let (params, _, _) = generic_params(alias.get("generics").and_then(|g| g.get("params")).and_then(Value::as_array));
@@ -2162,7 +2906,22 @@ fn type_aliases(index: &serde_json::Map<String, Value>) -> BTreeMap<String, (Vec
                 out.insert(name.to_string(), (params.clone(), ty.clone()));
             }
             if qualified != name {
-                out.insert(qualified, (params, ty));
+                out.insert(qualified, (params.clone(), ty.clone()));
+            }
+            for map in [paths, canonical].into_iter().flatten() {
+                if let Some(parts) = map.get(id) {
+                    if !parts.is_empty() {
+                        let full = parts.join("::");
+                        out.entry(full.clone()).or_insert_with(|| (params.clone(), ty.clone()));
+                        out.entry(format!("crate::{full}")).or_insert_with(|| (params.clone(), ty.clone()));
+                    }
+                }
+            }
+            let def_parts = rust_def_path(value);
+            if def_parts.len() > 1 {
+                let full = def_parts.join("::");
+                out.entry(full.clone()).or_insert_with(|| (params.clone(), ty.clone()));
+                out.entry(format!("crate::{full}")).or_insert_with(|| (params, ty));
             }
         }
     }
@@ -2263,11 +3022,32 @@ fn collect_trait_impls(index: &serde_json::Map<String, Value>) -> BTreeSet<(Stri
     out
 }
 
+fn collect_deref_targets(index: &serde_json::Map<String, Value>) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for value in index.values() {
+        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
+        let Some(trait_path) = imp.get("trait").and_then(|t| t.get("path")).and_then(Value::as_str) else { continue };
+        if !matches!(trait_path.rsplit("::").next(), Some("Deref" | "DerefMut")) {
+            continue;
+        }
+        let ty = imp.get("for").unwrap_or(&Value::Null);
+        let ty = ty.get("resolved_path").unwrap_or(ty);
+        let Some(owner) = ty.get("path").and_then(Value::as_str)
+            .or_else(|| ty.get("name").and_then(Value::as_str))
+            .map(|path| path.rsplit("::").next().unwrap_or(path).replace(['<', '>'], ""))
+        else { continue };
+        let targets = impl_associated_types(index, imp);
+        let Some(target) = targets.get("Target") else { continue };
+        out.entry(owner).or_default().insert(target.ty_text());
+    }
+    out
+}
+
 fn rewrite_resolved_paths(value: &mut Value, qualified: &BTreeMap<String, String>) {
     match value {
         Value::Object(map) => {
             if let Some(path) = map.get_mut("resolved_path").and_then(Value::as_object_mut) {
-                if let Some(id) = path.get("id").and_then(Value::as_u64).map(|id| id.to_string()) {
+                if let Some(id) = path.get("id").and_then(id_of) {
                     if let Some(full) = qualified.get(&id) {
                         path.insert("path".to_string(), Value::String(full.clone()));
                     }
@@ -2318,16 +3098,35 @@ fn resolve_external_type_paths(root: &mut Value) {
 pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
     let mut root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
     resolve_external_type_paths(&mut root);
+    let (paths, canonical, has_root) = {
+        let Some(index) = root.get("index").and_then(Value::as_object) else {
+            return Err("rustdoc JSON has no `index` object".to_string());
+        };
+        let root_value = root.get("root").unwrap_or(&Value::Null);
+        let has_root = !root_value.is_null();
+        let paths = collect_public_paths(index, root_value);
+        let canonical = collect_canonical_paths(index, root_value, root.get("paths").and_then(Value::as_object));
+        (paths, canonical, has_root)
+    };
+    let root_id = root.get("root").and_then(id_of);
+    let local_qualified: BTreeMap<String, String> = canonical
+        .iter()
+        .filter(|(id, _)| root_id.as_deref() != Some(id.as_str()))
+        .filter_map(|(id, cparts)| {
+            let parts = paths.get(id).filter(|p| !p.is_empty()).unwrap_or(cparts);
+            (!parts.is_empty()).then(|| (id.clone(), parts.join("::")))
+        })
+        .collect();
+    if !local_qualified.is_empty() {
+        rewrite_resolved_paths(&mut root, &local_qualified);
+    }
     let Some(index) = root.get("index").and_then(Value::as_object) else {
         return Err("rustdoc JSON has no `index` object".to_string());
     };
-    let root_value = root.get("root").unwrap_or(&Value::Null);
-    let paths = collect_public_paths(index, root_value);
-    let canonical = collect_canonical_paths(index, root_value, root.get("paths").and_then(Value::as_object));
-    let class_owners = impl_owner_names(index, &paths);
-    let mut method_ids = method_item_ids(index, &paths);
-    method_ids.extend(trait_method_ids(index, &paths));
-    let aliases = type_aliases(index);
+    let class_owners = impl_owner_names(index, &paths, &canonical, has_root);
+    let mut method_ids = method_item_ids(index, &paths, &canonical, has_root);
+    method_ids.extend(trait_method_ids(index, &paths, &canonical, has_root));
+    let aliases = type_aliases_with_paths(index, Some(&paths), Some(&canonical));
     let mut items = Vec::new();
     for (id, value) in index {
         if !is_visible(value) || method_ids.contains(id) {
@@ -2362,6 +3161,8 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
         let (type_params, _, _) = generic_params(params);
         let is_generic = !type_params.is_empty();
         let (_, shape_lifetimes) = shape_generic_params(value);
+        let reachable = !has_root || paths.contains_key(id) || canonical.contains_key(id);
+        let (boxed, persistent) = callback_retention(value);
         items.push(RustItem {
             name: name.to_string(),
             path: paths.get(id).cloned().unwrap_or_default(),
@@ -2379,24 +3180,58 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
             generic_lifetimes: shape_lifetimes,
             impl_bounds: generic_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
             callback_params: callback_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+            boxed_callback_params: boxed,
+            persistent_callback_params: persistent,
             trait_bounds: foreign_trait_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
             trait_bound_args: foreign_trait_bound_args(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
             trait_impls: Arc::new(BTreeSet::new()),
+            deref_targets: BTreeSet::new(),
+            forwarded_owner: None,
             alias_target: None,
             owner_args: Vec::new(),
             rust_def_path: canonical.get(id).cloned().unwrap_or_else(|| rust_def_path(value)),
+            item_id: id.clone(),
+            owner_id: None,
+            reachable,
         });
     }
-    items.extend(method_items(index, &paths));
-    items.extend(trait_method_items(index, &paths, &class_owners));
+    items.extend(method_items(index, &paths, &canonical, has_root));
+    items.extend(trait_method_items(index, &paths, &canonical, has_root, &class_owners));
     let trait_impls = Arc::new(collect_trait_impls(index));
+    let deref_targets = collect_deref_targets(index);
     for item in &mut items {
         item.trait_impls = trait_impls.clone();
+        if let Some(targets) = deref_targets.get(&item.name) {
+            item.deref_targets = targets.clone();
+        }
+        if item.kind == RustItemKind::TypeAlias
+            && let Some((_, target)) = aliases.get(&item.name)
+        {
+            item.alias_target = Some(target.ty_text());
+        }
         if let Some(sig) = item.typed_signature.as_mut() {
-            for (_, ty) in &mut sig.params {
+            for (param_name, ty) in &mut sig.params {
+                let was_cb = matches!(ty, RnxTy::Callback { .. });
                 resolve_alias(ty, &aliases);
+                if !was_cb
+                    && matches!(
+                        ty,
+                        RnxTy::Callback {
+                            kind: CallbackKind::Fn | CallbackKind::FnMut | CallbackKind::FnOnce,
+                            ..
+                        }
+                    )
+                {
+                    item.boxed_callback_params.insert(param_name.clone());
+                    item.persistent_callback_params.insert(param_name.clone());
+                }
             }
             if let Some(ty) = sig.result.as_mut() {
+                resolve_alias(ty, &aliases);
+            }
+        }
+        for args in item.trait_bound_args.values_mut() {
+            for ty in args {
                 resolve_alias(ty, &aliases);
             }
         }
@@ -2574,8 +3409,19 @@ pub fn monomorph_suffix(base: &str, type_names: &[&str]) -> String {
     out
 }
 
+fn pascal_ident(name: &str) -> Option<String> {
+    let first = name.chars().next()?;
+    if !first.is_ascii_alphabetic()
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(format!("{}{}", first.to_ascii_uppercase(), &name[first.len_utf8()..]))
+}
+
 pub fn specialization_type_name(rust: &str) -> Option<String> {
-    let name = match rust.trim() {
+    let rust = rust.trim();
+    let primitive = match rust {
         "i8" => "Int8",
         "i16" => "Int16",
         "i32" => "Int32",
@@ -2589,9 +3435,38 @@ pub fn specialization_type_name(rust: &str) -> Option<String> {
         "bool" => "Bool",
         "char" => "Int",
         "str" | "String" => "String",
-        _ => return None,
+        _ => "",
     };
-    Some(name.to_string())
+    if !primitive.is_empty() {
+        return Some(primitive.to_string());
+    }
+    let (base, args) = match rust.find('<') {
+        Some(start) => {
+            let end = rust.rfind('>')?;
+            (&rust[..start], Some(&rust[start + 1..end]))
+        }
+        None => (rust, None),
+    };
+    let mut out = pascal_ident(base.rsplit("::").next().unwrap_or(base))?;
+    if let Some(args) = args {
+        let mut depth = 0usize;
+        let mut current = String::new();
+        let mut parts = Vec::new();
+        for ch in args.chars() {
+            match ch {
+                '<' => { depth += 1; current.push(ch); }
+                '>' => { depth = depth.saturating_sub(1); current.push(ch); }
+                ',' if depth == 0 => { parts.push(std::mem::take(&mut current)); }
+                _ => current.push(ch),
+            }
+        }
+        if !current.trim().is_empty() { parts.push(current); }
+        if parts.is_empty() { return None; }
+        for part in parts {
+            out.push_str(&specialization_type_name(part.trim())?);
+        }
+    }
+    Some(out)
 }
 
 pub fn canonical_specialization_name(name: &str) -> String {
@@ -2621,6 +3496,26 @@ pub fn dedupe_names(names: Vec<String>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deref_targets_come_from_the_associated_type() {
+        let json = r##"{
+          "format_version": 60,
+          "index": {
+            "0:1": {"id": "0:1", "name": "BufferView", "visibility": "public",
+                    "inner": {"struct": {"kind": {"plain": {}}, "generics": {"params": []}, "fields": [], "fields_stripped": true}}},
+            "0:2": {"id": "0:2", "name": "Target", "visibility": "default",
+                    "inner": {"assoc_type": {"generics": {"params": []}, "type": {"slice": {"primitive": "u8"}}}}},
+            "0:3": {"id": "0:3", "name": "impl", "visibility": "public",
+                    "inner": {"impl": {"trait": {"path": "core::ops::deref::Deref"},
+                                       "for": {"resolved_path": {"path": "BufferView", "id": "0:1"}},
+                                       "items": ["0:2"], "generics": {"params": []}}}}
+          }
+        }"##;
+        let items = parse_rustdoc_json(json).unwrap();
+        let view = items.iter().find(|item| item.name == "BufferView").unwrap();
+        assert!(view.deref_targets.contains("[U8]"), "{:?}", view.deref_targets);
+    }
+
     #[test]
     fn declared_bitflags_promotes_stripped_tuple_struct() {
         let json = r##"{
@@ -2690,17 +3585,23 @@ mod tests {
             "0:1": {{ "id": "0:1", "name": "probe", "visibility": "public", "kind": {{"module": null}},
               "inner": {{"module": {{"items": ["0:2"]}}}} }},
             "0:2": {{ "id": "0:2", "name": "Perm", "visibility": "public", "kind": {{"struct": null}},
-              "inner": {{"struct": {{"kind": {{"tuple": ["0:3"]}}, "generics": {{"params": []}}}}}} }},
+              "inner": {{"struct": {{"kind": {{"tuple": ["0:3"]}}, "generics": {{"params": []}}, "impls": ["0:4"]}}}} }},
             "0:3": {{ "id": "0:3", "name": null, "visibility": "default",
               "inner": {{"struct_field": {{"primitive": "{bits}"}}}} }},
             "0:4": {{ "id": "0:4", "name": null, "visibility": "default",
               "inner": {{"impl": {{"trait": null, "generics": {{"params": []}},
                 "for": {{"resolved_path": {{"path": "Perm", "id": "0:2"}}}},
-                "items": ["0:5", "0:6"]}}}} }},
+                "items": ["0:5", "0:6", "0:7", "0:8"]}}}} }},
             "0:5": {{ "id": "0:5", "name": "READ", "visibility": "public",
               "inner": {{"constant": {{"type": {{"primitive": "{bits}"}}, "const": {{"expression": "_", "value": null}}}}}} }},
             "0:6": {{ "id": "0:6", "name": "WRITE", "visibility": "public",
-              "inner": {{"constant": {{"type": {{"primitive": "{bits}"}}, "const": {{"expression": "_", "value": null}}}}}} }}
+              "inner": {{"constant": {{"type": {{"primitive": "{bits}"}}, "const": {{"expression": "_", "value": null}}}}}} }},
+            "0:7": {{ "id": "0:7", "name": "bits", "visibility": "public",
+              "inner": {{"function": {{"sig": {{"inputs": [{{"name": "self"}}],
+                "output": {{"primitive": "{bits}"}}}}}}}} }},
+            "0:8": {{ "id": "0:8", "name": "from_bits_truncate", "visibility": "public",
+              "inner": {{"function": {{"sig": {{"inputs": [{{"name": "bits"}}],
+                "output": {{"resolved_path": {{"path": "Perm", "id": "0:2"}}}}}}}}}} }}
           }}
         }}"##)
     }
@@ -2719,8 +3620,36 @@ mod tests {
     }
 
     #[test]
+    fn associated_consts_do_not_bleed_between_same_named_types() {
+        let json = r##"{
+          "index": {
+            "0:1": {"id":"0:1","name":"Flags","inner":{"struct":{"kind":{"tuple":["0:2"]}}}},
+            "0:2": {"id":"0:2","inner":{"struct_field":{"primitive":"u32"}}},
+            "0:3": {"id":"0:3","inner":{"impl":{"trait":null,"for":{"resolved_path":{"path":"Flags","id":"0:1"}},"items":["0:4"]}}},
+            "0:4": {"id":"0:4","name":"UNALIGNED","visibility":"public","inner":{"assoc_const":{}}},
+            "0:5": {"id":"0:5","name":"Flags","inner":{"struct":{"kind":{"tuple":["0:6"]}}}},
+            "0:6": {"id":"0:6","inner":{"struct_field":{"primitive":"u32"}}},
+            "0:7": {"id":"0:7","inner":{"impl":{"trait":null,"for":{"resolved_path":{"path":"Flags","id":"0:5"}},"items":["0:8"]}}},
+            "0:8": {"id":"0:8","name":"BILINEAR","visibility":"public","inner":{"assoc_const":{}}}
+          }
+        }"##;
+        let parsed: Value = serde_json::from_str(json).unwrap();
+        let index = parsed.get("index").and_then(Value::as_object).unwrap();
+        assert_eq!(associated_const_names(index, "0:1", "Flags"), vec!["UNALIGNED".to_string()]);
+        assert_eq!(associated_const_names(index, "0:5", "Flags"), vec!["BILINEAR".to_string()]);
+    }
+
+    #[test]
+    fn constant_carrier_tuple_struct_is_not_bitflags() {
+        let json = bitflags_doc("u8").replace(r#""items": ["0:5", "0:6", "0:7", "0:8"]"#, r#""items": ["0:5", "0:6"]"#);
+        let items = parse_rustdoc_json(&json).unwrap();
+        let shape = items.iter().find(|item| item.name == "Perm").unwrap().shape.as_ref().unwrap();
+        assert!(matches!(shape, TypeShape::Struct { .. }), "{shape:?}");
+    }
+
+    #[test]
     fn tuple_struct_without_associated_consts_stays_a_struct() {
-        let json = bitflags_doc("u8").replace(r#""items": ["0:5", "0:6"]"#, r#""items": []"#);
+        let json = bitflags_doc("u8").replace(r#""items": ["0:5", "0:6", "0:7", "0:8"]"#, r#""items": []"#);
         let items = parse_rustdoc_json(&json).unwrap();
         let shape = items.iter().find(|item| item.name == "Perm").unwrap().shape.as_ref().unwrap();
         assert!(matches!(shape, TypeShape::Struct { .. }), "{shape:?}");
@@ -2845,7 +3774,8 @@ mod tests {
         assert_eq!(specialization_type_name("i64").as_deref(), Some("Int64"));
         assert_eq!(specialization_type_name("u32").as_deref(), Some("UInt32"));
         assert_eq!(specialization_type_name("f64").as_deref(), Some("Float"));
-        assert_eq!(specialization_type_name("Vec<u8>"), None);
+        assert_eq!(specialization_type_name("Vec<u8>").as_deref(), Some("VecUInt8"));
+        assert_eq!(specialization_type_name("std::io::BufReader<std::fs::File>").as_deref(), Some("BufReaderFile"));
         assert_eq!(canonical_specialization_name("Int"), "Int64");
         assert_eq!(canonical_specialization_name("Int64"), "Int64");
         assert_eq!(canonical_specialization_name("UInt"), "UInt64");
@@ -2954,6 +3884,35 @@ mod tests {
     }
 
     #[test]
+    fn foreign_handle_trait_impl_is_recognized_by_its_result_shape() {
+        let index: serde_json::Map<String, serde_json::Value> = serde_json::from_str(r##"{
+          "0:1": {"id": "0:1", "name": "Window", "visibility": "public",
+                  "inner": {"struct": {"kind": {"plain": {"has_stripped_fields": true}}, "generics": {"params": []}}}},
+          "0:2": {"id": "0:2", "name": "window_handle", "visibility": "default",
+                  "inner": {"function": {"sig": {"output": {"resolved_path": {
+                    "path": "Result", "name": "Result", "id": 0,
+                    "args": {"angle_bracketed": {"args": [
+                      {"type": {"resolved_path": {"path": "rwh_06::WindowHandle", "name": "WindowHandle", "id": 7,
+                        "args": {"angle_bracketed": {"args": [{"lifetime": "'_"}]}}}}},
+                      {"type": {"resolved_path": {"path": "rwh_06::HandleError", "name": "HandleError", "id": 8}}}
+                    ]}}
+                  }}}}}}
+        }"##).unwrap();
+        let imp: serde_json::Value = serde_json::from_str(r##"{
+          "trait": {"path": "rwh_06::HasWindowHandle", "id": "0:3"},
+          "for": {"resolved_path": {"path": "Window", "id": "0:1"}},
+          "items": ["0:2"], "generics": {"params": []}
+        }"##).unwrap();
+        assert!(handle_shaped_trait_impl(&index, &imp));
+        let non_handle: serde_json::Value = serde_json::from_str(r##"{
+          "trait": {"path": "rwh_06::HasWindowHandle", "id": "0:3"},
+          "for": {"resolved_path": {"path": "Window", "id": "0:1"}},
+          "items": [], "generics": {"params": []}
+        }"##).unwrap();
+        assert!(!handle_shaped_trait_impl(&index, &non_handle));
+    }
+
+    #[test]
     fn referenced_external_enums_map_ids_to_crate_names() {
         let json = r##"{
           "paths": {
@@ -2983,6 +3942,29 @@ mod tests {
         assert!(names.contains_key("TextureFormat"));
         assert!(names.contains_key("TextureViewDimension"));
         assert!(!names.contains_key("TextureDescriptor"));
+    }
+
+    #[test]
+    fn referenced_external_values_finds_handle_types_in_trait_impl_methods() {
+        let json = r##"{
+          "paths": {
+            "2": {"crate_id": 5, "path": ["raw_window_handle", "WindowHandle"], "kind": "struct"},
+            "3": {"crate_id": 5, "path": ["raw_window_handle", "HandleError"], "kind": "struct"}
+          },
+          "external_crates": {"5": {"name": "raw_window_handle"}},
+          "index": {
+            "0:9": {"id": "0:9", "name": null, "visibility": "public",
+                    "inner": {"use": {"id": 2, "source": "rwh_06 as raw_window_handle", "is_glob": false}}},
+            "0:1": {"id": "0:1", "name": "window_handle", "visibility": "default",
+                    "inner": {"function": {"sig": {
+                      "inputs": [],
+                      "output": {"resolved_path": {"id": 2, "path": "WindowHandle",
+                        "args": {"angle_bracketed": {"args": [{"lifetime": "'_"}]}}}}
+                    }}}}
+          }
+        }"##;
+        let map = referenced_external_values(json);
+        assert!(map.get("raw_window_handle").map(|names| names.contains_key("WindowHandle")).unwrap_or(false), "{map:?}");
     }
 
     #[test]
@@ -3116,6 +4098,45 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn callback_params_with_static_outlives_are_detected() {
+        let callable = |output: serde_json::Value| parenthesized(
+            "FnOnce", serde_json::json!([{ "primitive": "i32" }]), output,
+        );
+        let function = |inputs: serde_json::Value, generics: serde_json::Value| serde_json::json!({
+            "inner": { "function": {
+                "sig": { "inputs": inputs },
+                "generics": generics,
+            } }
+        });
+
+        let deferred = function(
+            serde_json::json!([["cb", { "impl_trait": [callable(serde_json::Value::Null), { "outlives": "'static" }] }]]),
+            serde_json::Value::Null,
+        );
+        assert_eq!(static_callback_params(&deferred), BTreeSet::from(["cb".to_string()]));
+
+        let scoped = function(
+            serde_json::json!([["cb", { "impl_trait": [callable(serde_json::Value::Null)] }]]),
+            serde_json::Value::Null,
+        );
+        assert!(static_callback_params(&scoped).is_empty());
+
+        let deferred_generic = function(
+            serde_json::json!([["callback", { "generic": "F" }]]),
+            serde_json::json!({
+                "params": [],
+                "where_predicates": [{
+                    "bound_predicate": {
+                        "type": { "generic": "F" },
+                        "bounds": [callable(serde_json::Value::Null), { "outlives": "'static" }],
+                    }
+                }]
+            }),
+        );
+        assert_eq!(static_callback_params(&deferred_generic), BTreeSet::from(["callback".to_string()]));
     }
 
     #[test]
@@ -3429,6 +4450,55 @@ mod tests {
         let drive = items.iter().find(|item| item.name == "drive").unwrap();
         assert_eq!(drive.trait_bounds.get("H").map(String::as_str), Some("Handler"));
         assert!(drive.callback_params.is_empty());
+    }
+
+    #[test]
+    fn trait_impl_associated_type_substitutes_self_item() {
+        let json = serde_json::json!({
+            "format_version": 60,
+            "root": "0",
+            "index": {
+                "0": {
+                    "id": "0", "crate_id": 0, "name": "", "kind": "module", "visibility": "public",
+                    "inner": { "module": { "is_crate": true, "items": ["1", "2", "3"] } }
+                },
+                "1": {
+                    "id": "1", "crate_id": 0, "name": "Decoder", "kind": "struct", "visibility": "public",
+                    "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": true } }, "generics": { "params": [], "where_predicates": [] }, "impls": ["3"] } }
+                },
+                "2": {
+                    "id": "2", "crate_id": 0, "name": "Iterator", "kind": "trait", "visibility": "public",
+                    "inner": { "trait": { "generics": { "params": [], "where_predicates": [] }, "bounds": [], "items": [] } }
+                },
+                "3": {
+                    "id": "3", "crate_id": 0, "kind": "impl", "visibility": "public",
+                    "inner": { "impl": {
+                        "trait": { "path": "Iterator", "id": "2", "args": null },
+                        "for": { "resolved_path": { "path": "Decoder", "id": "1", "args": null } },
+                        "generics": { "params": [
+                            { "name": "Item", "kind": { "type": { "binding": { "equality": { "type": { "primitive": "f32" } } }, "bounds": [], "default": null } } }
+                        ], "where_predicates": [] },
+                        "items": ["4"], "is_synthetic": false
+                    } }
+                },
+                "4": {
+                    "id": "4", "crate_id": 0, "name": "next", "kind": "function", "visibility": "public",
+                    "inner": { "function": {
+                        "header": {}, "generics": { "params": [], "where_predicates": [] },
+                        "sig": { "inputs": [["self", {"borrowed_ref": {"type": {"generic": "Self"}, "is_mutable": true}}]], "output": {
+                            "resolved_path": { "path": "Option", "args": { "angle_bracketed": { "args": [
+                                { "type": { "qualified_path": { "name": "Item", "self_type": { "generic": "Self" }, "trait": { "path": "Iterator", "id": "2" } } } }
+                            ], "constraints": [] } } }
+                        }, "is_c_variadic": false }
+                    } }
+                }
+            },
+            "external_crates": {}, "paths": {}
+        });
+        let items = parse_rustdoc_json(&json.to_string()).unwrap();
+        let next = items.iter().find(|item| item.name == "next").unwrap();
+        assert_eq!(next.impl_trait.as_deref(), Some("Iterator"));
+        assert_eq!(next.typed_signature.as_ref().and_then(|sig| sig.result.clone()), Some(RnxTy::Option(Box::new(RnxTy::F32))));
     }
 
     #[test]
