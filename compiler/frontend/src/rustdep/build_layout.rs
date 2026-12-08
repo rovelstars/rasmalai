@@ -202,29 +202,6 @@ pub(crate) fn declared_type_names(source: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn declared_kinds(source: &str) -> BTreeMap<String, BTreeSet<String>> {
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for line in source.lines() {
-        let trimmed = line.trim();
-        let unqualified = trimmed
-            .strip_prefix("export ")
-            .or_else(|| trimmed.strip_prefix("pub "))
-            .unwrap_or(trimmed);
-        for (keyword, kind) in [("class ", "class"), ("struct ", "struct"), ("enum ", "enum")] {
-            if let Some(rest) = unqualified.strip_prefix(keyword) {
-                let name: String = rest
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                if !name.is_empty() {
-                    out.entry(name).or_default().insert(kind.to_string());
-                }
-            }
-        }
-    }
-    out
-}
-
 fn exported_fn_names(source: &str) -> BTreeSet<String> {
     source
         .lines()
@@ -540,64 +517,6 @@ fn replace_doubled_classes_with_structs(body: &str) -> String {
     out
 }
 
-fn disambiguate_colliding_enums(
-    body: &str,
-    colliding: &BTreeMap<String, BTreeSet<String>>,
-) -> String {
-    let mut out = body.to_string();
-    for (canonical, variants) in colliding {
-        let enum_name = format!("{canonical}Enum");
-        out = out.replace(
-            &format!("pub enum {canonical} {{"),
-            &format!("pub enum {enum_name} {{"),
-        );
-        out = out.replace(
-            &format!("export enum {canonical} {{"),
-            &format!("export enum {enum_name} {{"),
-        );
-        for variant in variants {
-            out = out.replace(
-                &format!("{canonical}.{variant}"),
-                &format!("{enum_name}.{variant}"),
-            );
-        }
-    }
-    out
-}
-
-fn variants_of_enum(source: &str, name: &str) -> BTreeSet<String> {
-    let header = format!("enum {name} {{");
-    let mut out = BTreeSet::new();
-    let mut in_enum = false;
-    for line in source.lines() {
-        let trimmed = line.trim();
-        let unqualified = trimmed
-            .strip_prefix("pub ")
-            .or_else(|| trimmed.strip_prefix("export "))
-            .unwrap_or(trimmed);
-        if unqualified.starts_with(&header) {
-            in_enum = true;
-            continue;
-        }
-        if !in_enum {
-            continue;
-        }
-        if trimmed == "}" {
-            in_enum = false;
-            continue;
-        }
-        let variant = trimmed
-            .trim_end_matches(',')
-            .split(|c: char| c == '(' || c == ',' || c.is_whitespace())
-            .next()
-            .unwrap_or("");
-        if variant.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-            out.insert(variant.to_string());
-        }
-    }
-    out
-}
-
 fn enum_variant_names(source: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut in_enum = false;
@@ -814,7 +733,14 @@ pub fn generate_build_layout(
         }
         let prefix = tag(&owner);
         for name in names {
-            let canonical = format!("{prefix}{name}");
+            if name.starts_with("Tuple_") {
+                continue;
+            }
+            let canonical = if preserved.contains(&name) {
+                name.clone()
+            } else {
+                format!("{prefix}{name}")
+            };
             global_names.entry(name).or_default().insert(canonical);
         }
     }
@@ -841,24 +767,6 @@ pub fn generate_build_layout(
             .map(|(owner, _)| owner.clone())
             .unwrap_or_else(|| module.split('/').next().unwrap_or(module).to_string())
     };
-    let mut canonical_kinds: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut variants_by_canonical: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (module, source) in &sources {
-        let prefix = tag(&owner_of(module));
-        for (name, kinds) in declared_kinds(source) {
-            let canonical = format!("{prefix}{name}");
-            canonical_kinds.entry(canonical.clone()).or_default().extend(kinds.iter().cloned());
-            if kinds.contains("enum") {
-                variants_by_canonical.entry(canonical).or_default().extend(variants_of_enum(source, &name));
-            }
-        }
-    }
-    let colliding_enums: BTreeMap<String, BTreeSet<String>> = canonical_kinds.iter()
-        .filter(|(_, kinds)| kinds.contains("enum") && kinds.contains("class"))
-        .map(|(canonical, _)| {
-            (canonical.clone(), variants_by_canonical.get(canonical).cloned().unwrap_or_default())
-        })
-        .collect();
     let mut alias_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (module, source) in &sources {
         let (module_imports, _) = split_imports(source);
@@ -872,7 +780,7 @@ pub fn generate_build_layout(
     }
     let mut imports: Vec<String> = Vec::new();
     let mut seen_imports: BTreeSet<String> = BTreeSet::new();
-    let mut bodies: Vec<(String, bool)> = Vec::new();
+    let mut bodies: Vec<(String, String, bool)> = Vec::new();
     let mut emitted_types: BTreeSet<String> = BTreeSet::new();
     let mut shims: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for (module, source) in &sources {
@@ -902,7 +810,9 @@ pub fn generate_build_layout(
         let prefix = tag(&owner);
         let mut rename: BTreeMap<String, String> = global_names.iter()
             .filter_map(|(name, canonical)| {
-                if canonical.len() == 1 {
+                if preserved.contains(name) {
+                    None
+                } else if canonical.len() == 1 {
                     canonical.iter().next().map(|value| (name.clone(), value.clone()))
                 } else {
                     let own = format!("{prefix}{name}");
@@ -922,18 +832,12 @@ pub fn generate_build_layout(
             .chain(fn_rename.iter())
             .map(|(local, canonical)| (canonical.clone(), local.clone()))
             .collect();
-        for canonical in colliding_enums.keys() {
-            if let Some(local) = canonical.strip_prefix(&prefix) {
-                reverse.insert(format!("{canonical}Enum"), local.to_string());
-            }
-        }
         let enum_variants = enum_variant_names(source);
         let renamed = rename_identifiers(&body, &rename, &fn_rename, &enum_variants, preserved);
-        let renamed = disambiguate_colliding_enums(&renamed, &colliding_enums);
         let renamed = replace_doubled_classes_with_structs(&renamed);
         let has_facade = renamed.contains("export class ") && renamed.contains("let tag: Int;");
         let mut shim_names: BTreeSet<String> = exported_names(&renamed);
-        bodies.push((renamed, has_facade));
+        bodies.push((module.clone(), renamed, has_facade));
         if let Some((_, types)) = manifest.get(module) {
             for name in types {
                 shim_names.insert(rename.get(name).cloned().unwrap_or_else(|| name.clone()));
@@ -941,7 +845,10 @@ pub fn generate_build_layout(
         }
         for name in shim_names {
             let original = reverse.get(&name).cloned().unwrap_or_else(|| name.clone());
-            shims.entry(module.clone()).or_default().push((name, original));
+            shims.entry(module.clone()).or_default().push((name.clone(), original.clone()));
+            if preserved.contains(&name) && original != name {
+                shims.entry(module.clone()).or_default().push((name.clone(), name));
+            }
         }
     }
     let mut bridge = String::from("// Generated by rnx. One namespace for all Rust wrappers.\n");
@@ -949,8 +856,12 @@ pub fn generate_build_layout(
         bridge.push_str(&line);
         bridge.push('\n');
     }
-    bodies.sort_by_key(|(body, has_facade)| (!*has_facade, std::cmp::Reverse(body.len())));
-    for (body, _) in bodies {
+    bodies.sort_by_key(|(module, body, has_facade)| {
+        let owner = owner_of(module);
+        let is_owner = module.as_str() == owner.as_str() || module.starts_with(&format!("{owner}/"));
+        (!is_owner, !*has_facade, std::cmp::Reverse(body.len()))
+    });
+    for (_, body, _) in bodies {
         let deduped = dedupe_named_declarations(&body, &mut emitted_types);
         bridge.push_str(&deduped);
         bridge.push('\n');
@@ -1010,11 +921,10 @@ pub fn ensure_layout(
             )
         })
         .collect();
-    let (_, wrapper_digest) = rustdoc::generate_wrappers_with_digest_promise_methods(root, key, items, traits, monomorphs, inputs.async_promise(), inputs.native_trace_enabled(), inputs.main_class(), &externals, &constructors, &methods, &rustdoc::declared_media_modules(&inputs.requests), &module_crates)?;
+    let (_, wrapper_digest, preserved) = rustdoc::generate_wrappers_with_digest_promise_methods(root, key, items, traits, monomorphs, inputs.async_promise(), inputs.native_trace_enabled(), inputs.main_class(), &externals, &constructors, &methods, &rustdoc::declared_media_modules(&inputs.requests), &module_crates)?;
     let used = layout_used_paths(root, items, inputs.requests.iter().map(|request| request.name.as_str()));
     let digest = build_digest(&wrapper_digest, surface_digests, monomorphs, &used, inputs);
-    let registry = crate::rustdep::registry::WorkspaceRegistry::build(items, traits, &module_crates);
-    generate_build_layout(&rustdoc::wrappers_root().join(&wrapper_digest), &digest, Some(&used), registry.preserved_names())?;
+    generate_build_layout(&rustdoc::wrappers_root().join(&wrapper_digest), &digest, Some(&used), &preserved)?;
     let marker = crate::rustdep::bridge::bridge_dir(root, key).join("wrapper-layout");
     std::fs::write(marker, &digest).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot write wrapper layout marker: {e}"))
@@ -1078,17 +988,16 @@ mod tests {
     }
 
     #[test]
-    fn colliding_enum_and_class_get_distinct_names() {
-        let colliding = BTreeMap::from([(
+    fn qualified_enum_renames_declaration_fallback_and_annotation_together() {
+        let body = "pub enum FfmpegContext {\n    Input(Int),\n}\n\nfn make(value: FfmpegContext?): FfmpegContext {\n    return (value ?? FfmpegContext.Input(0))\n}\n";
+        let rename = BTreeMap::from([(
             "FfmpegContext".to_string(),
-            BTreeSet::from(["Input".to_string(), "Output".to_string()]),
+            "FfmpegContextEnum".to_string(),
         )]);
-        let body = "pub enum FfmpegContext {\n    Input(Int),\n    Output(Int),\n}\n\nexport class FfmpegContext {\n    let handle: Int\n}\n\nfn make(): FfmpegContext {\n    return FfmpegContext.Input(0)\n}\n";
-        let out = disambiguate_colliding_enums(body, &colliding);
+        let out = rename_identifiers(body, &rename, &BTreeMap::new(), &BTreeSet::new(), &BTreeSet::new());
         assert!(out.contains("pub enum FfmpegContextEnum {"), "{out}");
-        assert!(out.contains("export class FfmpegContext {"), "{out}");
-        assert!(out.contains("return FfmpegContextEnum.Input(0)"), "{out}");
-        assert!(out.contains("fn make(): FfmpegContext {"), "{out}");
+        assert!(out.contains("value: FfmpegContextEnum?"), "{out}");
+        assert!(out.contains("FfmpegContextEnum.Input(0)"), "{out}");
     }
 
     #[test]

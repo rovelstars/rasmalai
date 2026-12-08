@@ -285,6 +285,10 @@ impl WorkspaceRegistry {
             .collect()
     }
 
+    pub fn borrowed(&self) -> &BTreeMap<String, BTreeMap<String, BorrowedType>> {
+        &self.borrowed
+    }
+
     /// Canonical names of value types imported from another declared crate.
     /// These are the only declarations that must keep their owner prefix in
     /// every module so a borrowed enum and its payload decoder agree.
@@ -833,6 +837,39 @@ mod tests {
         let externals = registry.borrowed_externals("beta");
         assert_eq!(externals.get("AlphaWidget").unwrap(), "crate::alpha::Widget");
         assert_eq!(registry.borrowed_info("beta", "AlphaWidget").unwrap().owner_module, "alpha");
+    }
+
+    #[test]
+    fn marked_value_enums_borrow_as_values_and_unmarked_stay_opaque() {
+        let enum_item = RustItem {
+            name: "Event".to_string(),
+            path: vec!["Event".to_string()],
+            kind: RustItemKind::Enum,
+            reachable: true,
+            shape: Some(TypeShape::Enum {
+                type_params: Vec::new(),
+                variants: vec![("Quit".to_string(), Vec::new())],
+                field_names: BTreeMap::new(),
+            }),
+            ..Default::default()
+        };
+        let items = BTreeMap::from([("alpha".to_string(), vec![enum_item])]);
+        let path = vec!["alpha".to_string(), "Event".to_string()];
+
+        let mut opaque = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map());
+        assert_eq!(opaque.borrow("beta", &path).as_deref(), Some("AlphaEvent"));
+        let entry = opaque.borrowed_entries("beta").into_iter()
+            .find(|entry| entry.name == "AlphaEvent").unwrap();
+        assert!(entry.is_enum && !entry.is_value, "{entry:?}");
+        assert!(opaque.borrowed_externals("beta").contains_key("AlphaEvent"));
+
+        let mut shared = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map());
+        shared.mark_value_enums("alpha", &BTreeSet::from(["Event".to_string()]));
+        assert_eq!(shared.borrow("beta", &path).as_deref(), Some("AlphaEvent"));
+        let entry = shared.borrowed_entries("beta").into_iter()
+            .find(|entry| entry.name == "AlphaEvent").unwrap();
+        assert!(entry.is_enum && entry.is_value, "{entry:?}");
+        assert!(shared.borrowed_externals("beta").is_empty());
     }
 
     #[test]

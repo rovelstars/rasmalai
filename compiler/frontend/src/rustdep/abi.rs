@@ -2043,6 +2043,19 @@ pub fn collect_enums_with_struct_names(
     items: &[RustItem],
     extra_struct_names: &BTreeSet<String>,
 ) -> BTreeMap<String, EnumInfo> {
+    collect_enums_with_class_paths(module, items, extra_struct_names, &BTreeSet::new())
+}
+
+/// Collects enums while qualifying any enum whose Rust path is also emitted
+/// as an opaque class in this module. The qualification happens here, before
+/// any declaration, annotation, fallback, or decoder is generated, so every
+/// emission site derives the same name from `EnumInfo.rnx_name`.
+fn collect_enums_with_class_paths(
+    module: &str,
+    items: &[RustItem],
+    extra_struct_names: &BTreeSet<String>,
+    class_paths: &BTreeSet<String>,
+) -> BTreeMap<String, EnumInfo> {
     let bitflags_structs: BTreeMap<String, StructInfo> = collect_bitflags_map(module, items)
         .into_iter()
         .map(|(name, info)| (name.clone(), StructInfo {
@@ -2117,7 +2130,10 @@ pub fn collect_enums_with_struct_names(
             .rev()
             .map(|part| rnx_type_name(part))
             .collect();
-        let qualified_name = if (duplicate || ambiguous) && !qualifier.is_empty() {
+        let class_collision = class_paths.contains(&rust_path);
+        let qualified_name = if class_collision {
+            format!("{rnx_name}Enum")
+        } else if (duplicate || ambiguous) && !qualifier.is_empty() {
             format!("{rnx_name}{qualifier}")
         } else {
             rnx_name
@@ -2134,7 +2150,7 @@ pub fn collect_enums_with_struct_names(
                 || synthetic
                 || matches!(item.name.as_str(), "FontFamily" | "FontFamilyName" | "FontStyle" | "StyleProperty"),
         };
-        if synthetic || (!duplicate && !ambiguous) {
+        if synthetic || (!duplicate && !ambiguous) || class_collision {
             out.insert(item.name.clone(), info.clone());
         }
         if !synthetic {
@@ -10982,7 +10998,6 @@ fn default_ctor_fns(items: &[RustItem], opaques: &BTreeMap<String, OpaqueInfo>) 
 
 pub fn lower_module_with_externals_and_methods(
     module: &str,
-
     items: &[RustItem],
     traits: &[TraitDef],
     monomorphs: &[Vec<String>],
@@ -10996,11 +11011,41 @@ pub fn lower_module_with_externals_and_methods(
     shared_args: &BTreeMap<String, BTreeSet<Vec<RnxTy>>>,
     shared_structs: &BTreeMap<String, StructInfo>,
 ) -> ModuleLowering {
+    lower_module_with_shared_enums(
+        module, items, traits, monomorphs, async_promise, native_trace, main_class,
+        externals, constructors, methods, media_modules, shared_args, shared_structs,
+        &BTreeMap::new(),
+    )
+}
+
+pub fn lower_module_with_shared_enums(
+    module: &str,
+
+    items: &[RustItem],
+    traits: &[TraitDef],
+    monomorphs: &[Vec<String>],
+    async_promise: bool,
+    native_trace: bool,
+    main_class: Option<&str>,
+    externals: &BTreeMap<String, String>,
+    constructors: &crate::project::OpaqueConstructors,
+    methods: &crate::project::OpaqueMethods,
+    media_modules: &BTreeSet<String>,
+    shared_args: &BTreeMap<String, BTreeSet<Vec<RnxTy>>>,
+    shared_structs: &BTreeMap<String, StructInfo>,
+    shared_enums: &BTreeMap<String, EnumInfo>,
+) -> ModuleLowering {
     MEDIA_MODULES.with(|modules| *modules.borrow_mut() = media_modules.clone());
     let mut out = Vec::new();
     let mut unsupported = Vec::new();
     let shared_struct_names: BTreeSet<String> = shared_structs.keys().cloned().collect();
-    let mut enums = collect_enums_with_struct_names(module, items, &shared_struct_names);
+    let class_paths: BTreeSet<String> = externals.values().cloned()
+        .chain(items.iter().filter_map(|item| {
+            matches!(&item.shape, Some(TypeShape::Struct { all_public: false, .. }))
+                .then(|| item_pub_paths(module, item).1)
+        }))
+        .collect();
+    let mut enums = collect_enums_with_class_paths(module, items, &shared_struct_names, &class_paths);
     enums.retain(|_, info| !info.rust_path.contains("::platform_impl::"));
     let private_struct_paths: BTreeSet<String> = items.iter().filter_map(|item| {
         if !item.reachable {
@@ -11011,6 +11056,9 @@ pub fn lower_module_with_externals_and_methods(
         })
     }).collect();
     enums.retain(|_, info| !private_struct_paths.contains(&info.rust_path));
+    for (name, info) in shared_enums {
+        enums.entry(name.clone()).or_insert_with(|| info.clone());
+    }
     let (mut structs, _) = collect_structs_with_shared_args(module, items, monomorphs, &enums, &BTreeMap::new(), shared_args);
     augment_std_structs(module, items, &mut structs);
     let generic_params: BTreeSet<String> = items.iter()
@@ -11072,6 +11120,7 @@ pub fn lower_module_with_externals_and_methods(
         .chain(opaques.values().map(|info| info.rnx_name.clone()))
         .chain(externals.keys().cloned())
         .chain(shared_structs.keys().cloned())
+        .chain(shared_enums.keys().cloned())
         .chain(["Int", "Float", "Bool", "String", "Result", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"].iter().map(|name| name.to_string()))
         .collect();
     for info in enums.values_mut() {
@@ -14853,6 +14902,37 @@ mod tests {
         let enums = collect_enums("winit", &[ime]);
         let decl = type_declarations(&BTreeMap::new(), &enums, &BTreeMap::new());
         assert!(decl.contains("Preedit(String, Tuple_Int_Int?)"), "{decl}");
+    }
+
+    #[test]
+    fn borrowed_enum_keeps_canonical_name_and_structural_tuple_payload() {
+        let mut ime = item("Ime", Vec::new(), None);
+        ime.kind = RustItemKind::Enum;
+        ime.path = vec!["winit".to_string(), "event".to_string(), "Ime".to_string()];
+        ime.shape = Some(TypeShape::Enum {
+            type_params: Vec::new(),
+            variants: vec![
+                ("Enabled".to_string(), Vec::new()),
+                ("Preedit".to_string(), vec![named("String"), RnxTy::Option(Box::new(RnxTy::Tuple(vec![RnxTy::Usize, RnxTy::Usize])))]),
+            ],
+            field_names: BTreeMap::new(),
+        });
+        let mut info = collect_enums("winit", &[ime]).remove("Ime").unwrap();
+        info.rnx_name = "WinitIme".to_string();
+        let shared = BTreeMap::from([("WinitIme".to_string(), info)]);
+        let call = item("use_ime", vec![("event".to_string(), named("WinitIme"))], Some(RnxTy::I32));
+        let lowered = lower_module_with_shared_enums(
+            "accesskit_winit", &[call], &[], &[], false, false, None,
+            &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(),
+            &BTreeMap::new(), &BTreeMap::new(), &shared,
+        );
+        let declarations = type_declarations(&lowered.structs, &lowered.enums, &lowered.opaques);
+        assert!(declarations.contains("pub enum WinitIme"), "{declarations}");
+        assert!(declarations.contains("Preedit(String, Tuple_Int_Int?)"), "{declarations}");
+        assert!(!declarations.contains("AccesskitWinitTuple_Int_Int"), "{declarations}");
+        let body = lowered.fns.iter().map(|function| function.wrapper_body.as_str())
+            .collect::<Vec<_>>().join("\n");
+        assert!(body.contains("event: WinitIme"), "{body}");
     }
 
     #[test]

@@ -825,6 +825,58 @@ pub fn generate_wrappers_with_digest(
     generate_wrappers_with_digest_promise(root, key, items, traits, monomorphs, false, false, None, &BTreeMap::new(), &BTreeMap::new())
 }
 
+fn canonicalize_enum_ty(
+    ty: &mut crate::rustdep::docs::RnxTy,
+    names: &std::collections::BTreeMap<String, String>,
+    preserved: &mut std::collections::BTreeSet<String>,
+) {
+    use crate::rustdep::docs::RnxTy;
+    match ty {
+        RnxTy::Named { path, args } => {
+            if let Some(last) = path.last()
+                && !last.starts_with("Tuple_")
+                && let Some(canonical) = names.get(last)
+            {
+                preserved.insert(canonical.clone());
+                *path = vec![canonical.clone()];
+            }
+            for arg in args {
+                canonicalize_enum_ty(arg, names, preserved);
+            }
+        }
+        RnxTy::Slice(inner) | RnxTy::Array(inner, _) | RnxTy::Vec(inner) | RnxTy::Option(inner)
+        | RnxTy::Future(inner) | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. }
+        | RnxTy::Ptr { inner, .. } => canonicalize_enum_ty(inner, names, preserved),
+        RnxTy::Result(ok, err) => {
+            canonicalize_enum_ty(ok, names, preserved);
+            canonicalize_enum_ty(err, names, preserved);
+        }
+        RnxTy::Tuple(items) => items.iter_mut().for_each(|item| canonicalize_enum_ty(item, names, preserved)),
+        RnxTy::Callback { inputs, output, .. } => {
+            inputs.iter_mut().for_each(|item| canonicalize_enum_ty(item, names, preserved));
+            if let Some(output) = output {
+                canonicalize_enum_ty(output, names, preserved);
+            }
+        }
+        RnxTy::ImplTrait { target, .. } => canonicalize_enum_ty(target, names, preserved),
+        _ => {}
+    }
+}
+
+fn canonicalize_enum_variants(
+    info: &mut crate::rustdep::abi::EnumInfo,
+    canonical: &str,
+    names: &std::collections::BTreeMap<String, String>,
+    preserved: &mut std::collections::BTreeSet<String>,
+) {
+    for (_, fields) in info.variants.iter_mut() {
+        for ty in fields {
+            canonicalize_enum_ty(ty, names, preserved);
+        }
+    }
+    info.rnx_name = canonical.to_string();
+}
+
 pub fn generate_wrappers_with_digest_promise(
     root: &Path,
     key: &str,
@@ -837,7 +889,7 @@ pub fn generate_wrappers_with_digest_promise(
     externals: &BTreeMap<String, BTreeMap<String, String>>,
     constructors: &BTreeMap<String, crate::project::OpaqueConstructors>,
 ) -> Result<(BTreeMap<String, PathBuf>, String), Diagnostic> {
-    generate_wrappers_with_digest_promise_methods(
+    let (paths, digest, _) = generate_wrappers_with_digest_promise_methods(
         root,
         key,
         items,
@@ -851,7 +903,8 @@ pub fn generate_wrappers_with_digest_promise(
         &BTreeMap::new(),
         &BTreeSet::new(),
         &BTreeMap::new(),
-    )
+    )?;
+    Ok((paths, digest))
 }
 
 pub fn generate_wrappers_with_digest_promise_methods(
@@ -868,7 +921,7 @@ pub fn generate_wrappers_with_digest_promise_methods(
     methods: &BTreeMap<String, crate::project::OpaqueMethods>,
     media_modules: &BTreeSet<String>,
     module_crates: &BTreeMap<String, String>,
-) -> Result<(BTreeMap<String, PathBuf>, String), Diagnostic> {
+) -> Result<(BTreeMap<String, PathBuf>, String, BTreeSet<String>), Diagnostic> {
     let dir = bridge::bridge_dir(root, key).join("wrappers");
     let stable_dir = stable_wrappers_dir(root);
     for target in [&dir, &stable_dir] {
@@ -879,6 +932,39 @@ pub fn generate_wrappers_with_digest_promise_methods(
     let mut resolved_items: BTreeMap<String, Vec<RustItem>> = items.clone();
     let mut resolved_externals = externals.clone();
     let module_order = registry.module_order(items);
+    let local_names = registry.canonical_by_local();
+    let mut preserved: BTreeSet<String> = BTreeSet::new();
+    let mut workspace_enums: BTreeMap<String, crate::rustdep::abi::EnumInfo> = BTreeMap::new();
+    let mut value_names_by_module: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for module in &module_order {
+        let module_items = resolved_items.get(module).expect("module in registry order");
+        let name_counts: BTreeMap<String, usize> = module_items.iter()
+            .filter(|item| item.reachable && matches!(item.shape, Some(TypeShape::Enum { .. })))
+            .fold(BTreeMap::new(), |mut out, item| {
+                *out.entry(item.name.clone()).or_insert(0) += 1;
+                out
+            });
+        for item in module_items.iter().filter(|item| {
+            item.reachable && matches!(item.shape, Some(TypeShape::Enum { .. }))
+        }) {
+            let crate_name = crate::rustdep::docs::item_external_crate(item)
+                .map(|name| name.replace('-', "_"))
+                .unwrap_or_else(|| module_crates.get(module).cloned().unwrap_or_else(|| module.clone()).replace('-', "_"));
+            let prefix = crate::rustdep::registry::canonical_tag(&crate_name);
+            for info in abi::collect_enums(module, std::slice::from_ref(item)).into_values() {
+                let canonical = format!("{prefix}{}", info.rnx_name);
+                let mut canonicalized = info.clone();
+                canonicalize_enum_variants(&mut canonicalized, &canonical, &local_names, &mut preserved);
+                workspace_enums.entry(canonical).or_insert(canonicalized);
+                if name_counts.get(&item.name).copied().unwrap_or(0) == 1 {
+                    value_names_by_module.entry(module.clone()).or_default().insert(item.name.clone());
+                }
+            }
+        }
+    }
+    for (module, names) in value_names_by_module {
+        registry.mark_value_enums(&module, &names);
+    }
     let mut substitutions_by_module: BTreeMap<String, BTreeMap<Vec<String>, String>> = BTreeMap::new();
     for module in &module_order {
         let local_names: BTreeSet<String> = resolved_items
@@ -906,7 +992,9 @@ pub fn generate_wrappers_with_digest_promise_methods(
         let entries: Vec<crate::rustdep::registry::BorrowedType> = registry.borrowed_entries(module);
         let substitutions = substitutions_by_module.get(module).cloned().unwrap_or_default();
         let module_items = resolved_items.get_mut(module).expect("module in registry order");
-        for entry in entries.iter().filter(|entry| entry.is_value && entry.owner_module != *module) {
+        for entry in entries.iter().filter(|entry| {
+            entry.is_value && !entry.is_enum && entry.owner_module != *module
+        }) {
             module_items.retain(|item| {
                 !(crate::rustdep::docs::item_external_crate(item).is_some()
                     && item.name == entry.local_name)
@@ -968,7 +1056,12 @@ pub fn generate_wrappers_with_digest_promise_methods(
         let all_items: Vec<RustItem> = items.iter().cloned().collect();
         let abi_items = abi_items_for_module(module, &all_items);
         let module_traits = traits.get(module).map(Vec::as_slice).unwrap_or(&[]);
-        let mut lowered = abi::lower_module_with_externals_and_methods(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &shared_args, &workspace_structs);
+        let module_enums: BTreeMap<String, crate::rustdep::abi::EnumInfo> = registry.borrowed_entries(module)
+            .into_iter()
+            .filter(|entry| entry.is_enum && entry.is_value)
+            .filter_map(|entry| workspace_enums.get(&entry.name).cloned().map(|info| (entry.name.clone(), info)))
+            .collect();
+        let mut lowered = abi::lower_module_with_shared_enums(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &shared_args, &workspace_structs, &module_enums);
         let bridge_fns = std::mem::take(&mut lowered.fns);
         let mut unsupported = std::mem::take(&mut lowered.unsupported);
         unsupported.extend(style_exclusions_for_module(module));
@@ -1265,7 +1358,12 @@ pub fn generate_wrappers_with_digest_promise_methods(
     ));
     let digest = wrappers_digest(&generated);
     stage_generated(&generated, &digest, &[&dir, &stable_dir])?;
-    Ok((paths, digest))
+    for entries in registry.borrowed().values() {
+        for entry in entries.values().filter(|entry| entry.is_enum && entry.is_value) {
+            preserved.insert(entry.name.clone());
+        }
+    }
+    Ok((paths, digest, preserved))
 }
 
 pub fn c_exports(
