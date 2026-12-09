@@ -1163,6 +1163,31 @@ pub fn infer_from_rnx_sources_with_opaques(
             .collect();
         let had_defaults = !tuples.is_empty();
         let initial_tuples = tuples.clone();
+        let module_type_names: BTreeSet<String> = module_items
+            .iter()
+            .flat_map(|item| {
+                let mut names = vec![item.name.clone()];
+                if let Some(owner) = &item.owner {
+                    names.push(owner.clone());
+                }
+                names
+            })
+            .collect();
+        let plausible = |tuple: &[String]| {
+            tuple.iter().all(|elem| {
+                let base = elem.split('<').next().unwrap_or(elem);
+                let last = base.rsplit("::").next().unwrap_or(base);
+                module_type_names.contains(last)
+                    || elem.starts_with("std::")
+                    || elem.starts_with("core::")
+                    || elem.starts_with("alloc::")
+                    || matches!(
+                        elem.as_str(),
+                        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64"
+                            | "usize" | "f32" | "f64" | "bool" | "char" | "String" | "Unit" | "()"
+                    )
+            })
+        };
         for item in module_items.iter().filter(|item| is_generic_source(item)) {
             let params = all_type_params(item);
             let arity = params.len();
@@ -1198,10 +1223,11 @@ pub fn infer_from_rnx_sources_with_opaques(
                             item.type_params.iter().any(|param| ty_mentions_param(ty, param))
                         })
                     });
-                    if item.owner.is_none()
+                    if (item.owner.is_none()
                         || !item.fn_type_params.is_empty()
                         || item.typed_signature.is_none()
-                        || owner_bound_by_args
+                        || owner_bound_by_args)
+                        && plausible(&tuple)
                     {
                         tuples.insert(tuple);
                     }
@@ -1209,7 +1235,7 @@ pub fn infer_from_rnx_sources_with_opaques(
                     for owner in &owner_tuples {
                         let mut combined = owner.clone();
                         combined.extend(tuple.iter().cloned());
-                        if combined.len() == arity {
+                        if combined.len() == arity && plausible(&combined) {
                             tuples.insert(combined);
                         }
                     }

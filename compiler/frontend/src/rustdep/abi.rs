@@ -125,10 +125,27 @@ fn last_path_segment(value: &str) -> &str {
     value.rsplit("::").next().unwrap_or(value)
 }
 
+fn plain_segment(part: &str) -> String {
+    let base = part.split('<').next().unwrap_or(part);
+    base.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect()
+}
+
 fn clean_path(path: &[String]) -> impl Iterator<Item = String> + '_ {
     path.iter()
         .filter(|part| !matches!(part.as_str(), "crate" | "self" | "super"))
-        .cloned()
+        .map(|part| plain_segment(part))
+        .filter(|part| !part.is_empty())
+}
+
+fn symbol_stem(parts: &[String]) -> String {
+    parts
+        .iter()
+        .map(|part| plain_segment(part))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
 }
 
 fn safe_rnx_name(name: &str) -> String {
@@ -2376,7 +2393,7 @@ fn collect_opaques_with_lookup(
             rnx_name: rnx_name.clone(),
             rust_path: rust_path.clone(),
             module_path: vec![module.to_string()],
-            destroy_symbol: format!("rnx_{stem}_{name}_destroy"),
+            destroy_symbol: format!("rnx_{stem}_{}_destroy", symbol_stem(std::slice::from_ref(name))),
             destroy_alias: format!("rust{rnx_name}Destroy"),
             doc: String::new(),
             has_default_ctor: false,
@@ -2961,7 +2978,7 @@ fn collect_opaques_with_lookup(
                 clean_parts.push(name.clone());
                 name.clone()
             };
-            let stem = clean_parts.join("_");
+            let stem = symbol_stem(&clean_parts);
             let mut rust_parts = clean_parts.clone();
             if let Some(last) = rust_parts.last_mut() {
                 *last = format!("{public_last}{generic_text}");
@@ -3052,7 +3069,7 @@ fn collect_opaques_with_lookup(
                 parts.pop();
             }
             parts.push(owner.clone());
-            let stem = parts.join("_");
+            let stem = symbol_stem(&parts);
             out.insert(rnx_name.clone(), OpaqueInfo {
                 rnx_name: rnx_name.clone(),
                 rust_path: format!("crate::{}<{}>", parts.join("::"), item.owner_args.join(", ")),
@@ -4514,6 +4531,15 @@ fn facade_class_declaration(
                         block.push_str("            return result\n");
                     }
                 }
+                if f.prelude_lines.iter().any(|line| line.contains("__rnx_keep_bufs.push")) {
+                    let mut lines: Vec<String> = block.lines().map(str::to_string).collect();
+                    lines.insert(1, "            let __rnx_keep_bufs: Array<ByteBuffer> = []".to_string());
+                    if let Some(at) = lines.iter().position(|line| line.contains("unsafe {")) {
+                        lines.insert(at + 1, "            __rnx_keep_bufs.length()".to_string());
+                    }
+                    block = lines.join("\n");
+                    block.push('\n');
+                }
                 block.push_str("        }");
                 let condition = if tag_source.is_empty() {
                     format!("{index} == 0")
@@ -5566,7 +5592,11 @@ fn lower_param(
                 let base = path.last().cloned().unwrap_or_default();
                 if let Some(info) = find_opaque_path(opaques, path, args) {
                     slots.push((name.to_string(), Slot::Int));
-                    lifts.push(format!("&mut *(({name} as usize) as *mut {})", opaque_pointee(path, info, args, enums, structs, opaques)));
+                    lifts.push(if *mutable {
+                        format!("&mut *(({name} as usize) as *mut {})", opaque_pointee(path, info, args, enums, structs, opaques))
+                    } else {
+                        format!("&*(({name} as usize) as *const {})", opaque_pointee(path, info, args, enums, structs, opaques))
+                    });
                     rnx_params.push(format!("{name}: {}", resolved_opaque_class_name(&info.rnx_name, opaques)));
                     rnx_args.push(format!("{name}.handle"));
                     *needs_plain_fn = true;
@@ -5597,7 +5627,7 @@ fn lower_param(
             }
             false
         }
-        RnxTy::Ptr { inner, .. } => {
+        RnxTy::Ptr { mutable, inner } => {
             if matches!(inner.as_ref(), RnxTy::Unsupported(_)) {
                 return false;
             }
@@ -5605,7 +5635,11 @@ fn lower_param(
                 let base = path.last().cloned().unwrap_or_default();
                 if let Some(info) = find_opaque_path(opaques, path, args) {
                     slots.push((name.to_string(), Slot::Int));
-                    lifts.push(format!("&mut *(({name} as usize) as *mut {})", opaque_pointee(path, info, args, enums, structs, opaques)));
+                    lifts.push(if *mutable {
+                        format!("&mut *(({name} as usize) as *mut {})", opaque_pointee(path, info, args, enums, structs, opaques))
+                    } else {
+                        format!("&*(({name} as usize) as *const {})", opaque_pointee(path, info, args, enums, structs, opaques))
+                    });
                     rnx_params.push(format!("{name}: {}", resolved_opaque_class_name(&info.rnx_name, opaques)));
                     rnx_args.push(format!("{name}.handle"));
                     *needs_plain_fn = true;
@@ -6494,25 +6528,22 @@ fn payload_from_rnx_slot_named(
             prelude.push(format!("let {buf} = new ByteBuffer({slot})"));
             let tag = format!("{tmp}_tag");
             prelude.push(format!("let {tag} = {buf}.readInt64LE(0)"));
-            let mut arms = Vec::new();
-            let mut fallback = "0".to_string();
+            let zero = zero_payload(kind);
+            prelude.push(format!("let {tmp} = {zero}"));
             for (index, (variant, fields)) in info.variants.iter().enumerate() {
+                let mut variant_lines: Vec<String> = Vec::new();
                 let args: Vec<String> = fields.iter().enumerate().map(|(p, layout)| {
                     let inner = format!("{buf}.readInt64LE({})", (p + 1) * 8);
-                    payload_from_rnx_slot(&layout.kind, &inner, prelude, &format!("{tmp}_{p}"), opaques)
+                    payload_from_rnx_slot(&layout.kind, &inner, &mut variant_lines, &format!("{tmp}_{p}"), opaques)
                 }).collect();
                 let expr = if args.is_empty() {
                     format!("{}.{}", info.rnx_name, variant)
                 } else {
                     format!("{}.{}({})", info.rnx_name, variant, args.join(", "))
                 };
-                if index == 0 { fallback = expr.clone(); }
-                arms.push(format!("case {index}: {expr},"));
+                variant_lines.push(format!("{tmp} = {expr};"));
+                prelude.push(format!("if {tag} == {index} {{\n        {}\n    }}", variant_lines.join("\n        ")));
             }
-            prelude.push(format!(
-                "let {tmp} = switch ({tag}) {{\n        {}\n        default: {fallback},\n    }}",
-                arms.join("\n        ")
-            ));
             tmp.to_string()
         },
         PayloadKind::Struct { rnx_name, fields, .. } | PayloadKind::BorrowedStruct { rnx_name, fields, .. } => {
@@ -7524,16 +7555,17 @@ fn field_decodes_named(
                 let name = format!("{tmp}_{p}");
                 let tag = format!("{name}_tag");
                 lines.push(format!("let {tag} = {slot}"));
-                let mut arms = Vec::new();
-                let mut fallback = "0".to_string();
+                let zero = zero_payload(&PayloadKind::Tagged { info: info.clone() });
+                lines.push(format!("let {name} = {zero}"));
                 for (index, (variant, inner_fields)) in info.variants.iter().enumerate() {
                     let mut inner_offset = offset + 1;
                     let mut inner = Vec::new();
+                    let mut variant_lines: Vec<String> = Vec::new();
                     for (i, field) in inner_fields.iter().enumerate() {
                         let tuple = tuple_type_name(&field.rnx_type);
                         let decoded = field_decodes_named(
                             &[(format!("{i}"), field.clone())], buffer, inner_offset,
-                            &format!("{name}_{index}_{i}"), lines, opaques, Some(&tuple),
+                            &format!("{name}_{index}_{i}"), &mut variant_lines, opaques, Some(&tuple),
                         );
                         inner_offset += payload_slot_count(&field.kind);
                         inner.push(decoded.first().cloned().unwrap_or_else(|| "0".to_string()));
@@ -7543,13 +7575,9 @@ fn field_decodes_named(
                     } else {
                         format!("{}.{}({})", info.rnx_name, variant, inner.join(", "))
                     };
-                    if index == 0 { fallback = expr.clone(); }
-                    arms.push(format!("case {index}: {expr},"));
+                    variant_lines.push(format!("{name} = {expr};"));
+                    lines.push(format!("if {tag} == {index} {{\n        {}\n    }}", variant_lines.join("\n        ")));
                 }
-                lines.push(format!(
-                    "let {name} = switch ({tag}) {{\n        {}\n        default: {fallback},\n    }}",
-                    arms.join("\n        ")
-                ));
                 out.push(name);
                 offset += payload_slot_count(&layout.kind);
             }
@@ -7631,16 +7659,17 @@ fn tagged_decode_expr(
 ) -> Option<String> {
     let tag = format!("{tmp}_tag");
     lines.push(format!("let {tag} = {buffer}.readInt64LE({})", base * 8));
-    let mut arms = Vec::new();
-    let mut fallback = "0".to_string();
+    let zero = zero_payload(&PayloadKind::Tagged { info: info.clone() });
+    lines.push(format!("let {tmp} = {zero}"));
     for (index, (variant, fields)) in info.variants.iter().enumerate() {
         let mut inner_offset = base + 1;
         let mut inner = Vec::new();
+        let mut variant_lines: Vec<String> = Vec::new();
         for (i, field) in fields.iter().enumerate() {
             let tuple = tuple_type_name(&field.rnx_type);
             let decoded = field_decodes_named(
                 &[(format!("{i}"), field.clone())], buffer, inner_offset,
-                &format!("{tmp}_{index}_{i}"), lines, opaques, Some(&tuple),
+                &format!("{tmp}_{index}_{i}"), &mut variant_lines, opaques, Some(&tuple),
             );
             inner_offset += payload_slot_count(&field.kind);
             inner.push(decoded.first().cloned()?);
@@ -7650,13 +7679,10 @@ fn tagged_decode_expr(
         } else {
             format!("{}.{}({})", info.rnx_name, variant, inner.join(", "))
         };
-        if index == 0 { fallback = expr.clone(); }
-        arms.push(format!("case {index}: {expr},"));
+        variant_lines.push(format!("{tmp} = {expr};"));
+        lines.push(format!("if {tag} == {index} {{\n        {}\n    }}", variant_lines.join("\n        ")));
     }
-    Some(format!(
-        "switch ({tag}) {{\n        {}\n        default: {fallback},\n    }}",
-        arms.join("\n        ")
-    ))
+    Some(tmp.to_string())
 }
 
 fn named_payloads(fields: &[PayloadLayout]) -> Vec<(String, PayloadLayout)> {
@@ -8724,6 +8750,10 @@ fn module_segments(module: &str, item: &RustItem) -> Vec<String> {
         item_path.pop();
     }
     for part in item_path {
+        let part = plain_segment(&part);
+        if part.is_empty() {
+            continue;
+        }
         if segments.last() != Some(&part) {
             segments.push(part);
         }
@@ -8780,7 +8810,7 @@ fn symbol_for(module: &str, item: &RustItem, suffix: &str) -> String {
             segments.push(owner.clone());
         }
     }
-    format!("rnx_{}_{}{}", segments.join("_"), item.name, suffix)
+    format!("rnx_{}_{}{}", symbol_stem(&segments), item.name, suffix)
 }
 
 fn contains_unsupported(ty: &RnxTy) -> bool {
@@ -8958,7 +8988,18 @@ fn resolve_item_monomorph(
             })
             .map(|info| info.generic_types.clone())
             .collect();
-        (sets.len() == 1).then(|| sets.into_iter().next()).flatten()
+        if sets.len() == 1 {
+            return sets.into_iter().next();
+        }
+        let simple_sets: Vec<Vec<String>> = sets.into_iter()
+            .filter(|types| types.iter().all(|arg| {
+                arg == "()" || (!arg.contains("::") && !arg.contains('<') && !arg.contains(' '))
+            }))
+            .collect();
+        if simple_sets.len() == 1 {
+            return simple_sets.into_iter().next();
+        }
+        None
     });
     let mut matching = monomorphs.iter().filter(|tuple| tuple.len() == params.len());
     let module_tuple = matching.next();
@@ -11007,7 +11048,7 @@ fn deref_view_fns(module: &str, items: &[RustItem], opaques: &BTreeMap<String, O
     let mut out = Vec::new();
     for info in opaques.values() {
         let Some((rust_elem, view)) = targets.get(&info.rnx_name) else { continue };
-        let symbol = format!("rnx_{}_deref", info.module_path.join("_"));
+        let symbol = format!("rnx_{}_deref", symbol_stem(&info.module_path));
         let alias = format!("rust{}Deref", info.rnx_name);
         let rust_path = info.rust_path.clone();
         let bridge_code = format!(
@@ -11098,7 +11139,7 @@ fn struct_default_ctor_fns(
         let width: usize = fields.iter().map(|(_, layout)| payload_slot_count(&layout.kind)).sum::<usize>().max(1) * 8;
         let binds: Vec<String> = info.fields.iter().map(|field| format!("value.{}", field.name)).collect();
         let writes = field_writes(&fields, &binds, 0);
-        let stem = info.module_path.iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join("_");
+        let stem = symbol_stem(&info.module_path);
         let symbol = format!("rnx_{stem}_{name}_default");
         let alias = format!("rust{name}Default");
         let rust_path = &info.rust_path;
@@ -11170,7 +11211,7 @@ fn default_ctor_fns(items: &[RustItem], opaques: &BTreeMap<String, OpaqueInfo>) 
         if !defaults.contains(short) || info.rust_path.contains('<') {
             continue;
         }
-        let symbol = format!("rnx_{}_default", info.module_path.join("_"));
+        let symbol = format!("rnx_{}_default", symbol_stem(&info.module_path));
         let alias = format!("rust{}Default", info.rnx_name);
         let rust_path = info.rust_path.clone();
         out.push(BridgeFn {
@@ -11864,12 +11905,18 @@ pub fn lower_module_with_shared_enums(
                 is_static = !is_self;
                 if is_self {
                     let by_value = matches!(params.first().map(|entry| &entry.1), Some(RnxTy::Named { .. }));
+                    let mutable_receiver = match params.first().map(|entry| &entry.1) {
+                        Some(RnxTy::Ref { mutable, .. } | RnxTy::Ptr { mutable, .. }) => *mutable,
+                        _ => true,
+                    };
                     consume_self = by_value;
                     slots.push(("this".to_string(), Slot::Int));
                     lifts.push(if by_value {
                         format!("std::ptr::read((this as usize) as *const {})", info.rust_path)
-                    } else {
+                    } else if mutable_receiver {
                         format!("&mut *((this as usize) as *mut {})", info.rust_path)
+                    } else {
+                        format!("&*((this as usize) as *const {})", info.rust_path)
                     });
                     rnx_args.push("this.handle".to_string());
                     params = &params[1..];
@@ -15262,7 +15309,8 @@ mod tests {
         assert!(f.bridge_code.contains("*slots.add(0) = 0"), "{}", f.bridge_code);
         assert!(f.bridge_code.contains("*slots.add(1) = (__v0_0) as i64"), "{}", f.bridge_code);
         assert!(f.wrapper_body.contains("let __v0_0_tag = out_slots.readInt64LE(0)"), "{}", f.wrapper_body);
-        assert!(f.wrapper_body.contains("case 1: Result.Err(out_slots.readInt64LE(8))"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("if __v0_0_tag == 1"), "{}", f.wrapper_body);
+        assert!(f.wrapper_body.contains("__v0_0 = Result.Err(out_slots.readInt64LE(8))"), "{}", f.wrapper_body);
         assert!(f.wrapper_body.contains("return Result.Ok(__v0_0)"), "{}", f.wrapper_body);
     }
 
@@ -17749,6 +17797,82 @@ mod tests {
         let lowered = lower_module_with_promise("ffmpeg", &[context, new], &[], &[], false, false);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
         assert!(lowered.fns.iter().any(|f| f.rnx_name == "create"));
+    }
+
+    #[test]
+    fn receiver_and_ref_param_mutability_is_preserved() {
+        fn fixture(mutable: bool) -> Vec<RustItem> {
+            let mut owner = item("Loop", Vec::new(), None);
+            owner.item_id = "7001".to_string();
+            owner.kind = RustItemKind::Struct;
+            owner.path = vec!["probe".into(), "Loop".into()];
+            owner.rust_def_path = owner.path.clone();
+            owner.shape = Some(TypeShape::Struct {
+                type_params: Vec::new(), fields: Vec::new(), all_public: false,
+            });
+            let mut method = item("poll", vec![
+                ("self".to_string(), RnxTy::Ref { mutable, inner: Box::new(named("Self")) }),
+                ("target".to_string(), RnxTy::Ref { mutable, inner: Box::new(named("Loop")) }),
+            ], Some(RnxTy::I32));
+            method.kind = RustItemKind::Method;
+            method.owner = Some("Loop".to_string());
+            method.path = owner.path.clone();
+            method.rust_def_path = owner.path.clone();
+            method.item_id = "7002".to_string();
+            method.owner_id = Some(owner.item_id.clone());
+            vec![owner, method]
+        }
+        let lowered = lower_module_with_promise("probe", &fixture(false), &[], &[], false, false);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let f = lowered.fns.iter().find(|f| f.rnx_name == "poll").unwrap();
+        assert!(f.bridge_code.contains("&*((this as usize) as *const"), "{}", f.bridge_code);
+        assert!(!f.bridge_code.contains("&mut *((this as usize)"), "{}", f.bridge_code);
+        assert!(f.bridge_code.contains("&*((target as usize) as *const"), "{}", f.bridge_code);
+
+        let lowered = lower_module_with_promise("probe", &fixture(true), &[], &[], false, false);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let f = lowered.fns.iter().find(|f| f.rnx_name == "poll").unwrap();
+        assert!(f.bridge_code.contains("&mut *((this as usize) as *mut"), "{}", f.bridge_code);
+        assert!(f.bridge_code.contains("&mut *((target as usize) as *mut"), "{}", f.bridge_code);
+    }
+
+    #[test]
+    fn symbol_stem_strips_generic_rendering_from_path_segments() {
+        let parts = vec![
+            "wgpu_types".to_string(),
+            "device".to_string(),
+            "DeviceDescriptor<Label>".to_string(),
+        ];
+        assert_eq!(symbol_stem(&parts), "wgpu_types_device_DeviceDescriptor");
+    }
+
+    #[test]
+    fn tagged_callback_decode_guards_variant_buffers_by_tag() {
+        let info = TaggedInfo {
+            rnx_name: "Event".to_string(),
+            rust_path: "crate::probe::Event".to_string(),
+            variants: vec![
+                ("Text".to_string(), vec![PayloadLayout {
+                    kind: PayloadKind::String,
+                    rnx_type: "String".to_string(),
+                }]),
+                ("Number".to_string(), vec![PayloadLayout {
+                    kind: PayloadKind::Scalar { rust_ty: "i64".to_string(), float: false },
+                    rnx_type: "Int".to_string(),
+                }]),
+            ],
+            field_names: BTreeMap::new(),
+            partial: false,
+        };
+        let mut lines = Vec::new();
+        let value = tagged_decode_expr(&info, "__buf2", 0, "__cb_event", &mut lines, &BTreeMap::new()).unwrap();
+        assert_eq!(value, "__cb_event");
+        let joined = lines.join("\n        ");
+        let guard = joined.find("if __cb_event_tag == 0").expect("string variant decode must be tag-guarded");
+        let buf = joined.find("new ByteBuffer(__buf2.readInt64LE(8))").expect("string buf created");
+        assert!(guard < buf, "{joined}");
+        let source = format!("fn probe(): Int {{\n        {}\n        return 0\n    }}", joined);
+        assert!(crate::parser::Parser::parse_module(&source).is_ok(), "{source}");
     }
 
     #[test]

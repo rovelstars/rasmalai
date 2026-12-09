@@ -23,6 +23,7 @@ pub struct CParam {
     pub kind: ParamKind,
     pub rust_type: String,
     pub by_ref: bool,
+    pub mutable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +253,7 @@ fn parse_signature(signature: &str) -> Option<(Vec<CParam>, Option<ParamKind>)> 
                 kind: classify(ty)?,
                 rust_type: ty.to_string(),
                 by_ref: ty.starts_with('&'),
+                mutable: ty.starts_with("&mut") || ty.starts_with("*mut"),
             });
         }
     }
@@ -453,8 +455,10 @@ pub fn bridge_c_exports(exports: &[CExport]) -> String {
                     }
                 }
                 ParamKind::Handle(_) => {
-                    if param.by_ref {
+                    if param.by_ref && param.mutable {
                         call_args.push(format!("&mut *(({} as usize) as *mut _)", param.name))
+                    } else if param.by_ref {
+                        call_args.push(format!("&*(({} as usize) as *const _)", param.name))
                     } else {
                         call_args.push(format!("std::ptr::read(({} as usize) as *const _)", param.name))
                     }
@@ -733,6 +737,26 @@ mod tests {
         assert!(rnx.contains("fn writeBuffer(handle: Int, data: UInt8View): Int {"));
         assert!(rnx.contains("let data_handle: Int = data.handle()"));
         assert!(crate::parser::Parser::parse_module(&rnx).is_ok());
+    }
+
+    #[test]
+    fn receiver_mutability_is_preserved_in_c_exports() {
+        let mut shared = item("poll", "fn poll(self: &Self) -> i32", "");
+        shared.kind = RustItemKind::Method;
+        shared.owner = Some("Loop".to_string());
+        let (exports, unsupported) = exports_from_items("probe", &[shared], &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let rust = bridge_c_exports(&exports);
+        assert!(rust.contains("&*((handle as usize) as *const _)"), "{rust}");
+        assert!(!rust.contains("&mut *((handle as usize)"), "{rust}");
+
+        let mut exclusive = item("poll", "fn poll(self: &mut Self) -> i32", "");
+        exclusive.kind = RustItemKind::Method;
+        exclusive.owner = Some("Loop".to_string());
+        let (exports, unsupported) = exports_from_items("probe", &[exclusive], &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let rust = bridge_c_exports(&exports);
+        assert!(rust.contains("&mut *((handle as usize) as *mut _)"), "{rust}");
     }
 
     #[test]

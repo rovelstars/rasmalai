@@ -773,6 +773,17 @@ pub fn substitute_ty(ty: &mut RnxTy, substitutions: &BTreeMap<Vec<String>, Strin
 
 pub fn apply_substitutions(items: &mut [RustItem], substitutions: &BTreeMap<Vec<String>, String>) {
     for item in items {
+        if let Some(owner) = item.owner.clone() {
+            let mut candidates: BTreeSet<String> = BTreeSet::new();
+            for (path, canonical) in substitutions.iter() {
+                if path.last().map(String::as_str) == Some(owner.as_str()) {
+                    candidates.insert(canonical.clone());
+                }
+            }
+            if candidates.len() == 1 {
+                item.owner = candidates.into_iter().next();
+            }
+        }
         if let Some(sig) = item.typed_signature.as_mut() {
             for (_, ty) in sig.params.iter_mut() {
                 substitute_ty(ty, substitutions);
@@ -1033,5 +1044,31 @@ mod tests {
         }
         let sig = items["beta"][0].typed_signature.as_ref().unwrap();
         assert_eq!(sig.params[0].1.ty_text(), "AlphaWindow");
+    }
+
+    #[test]
+    fn owner_rewrites_to_the_unique_canonical_name() {
+        let mut method = RustItem {
+            name: "process".to_string(),
+            kind: RustItemKind::Method,
+            reachable: true,
+            owner: Some("Window".to_string()),
+            ..Default::default()
+        };
+        let substitutions = BTreeMap::from([(
+            vec!["alpha".to_string(), "window".to_string(), "Window".to_string()],
+            "AlphaWindow".to_string(),
+        )]);
+        apply_substitutions(std::slice::from_mut(&mut method), &substitutions);
+        assert_eq!(method.owner.as_deref(), Some("AlphaWindow"));
+
+        let mut ambiguous = method.clone();
+        ambiguous.owner = Some("Window".to_string());
+        let substitutions = BTreeMap::from([
+            (vec!["alpha".to_string(), "Window".to_string()], "AlphaWindow".to_string()),
+            (vec!["beta".to_string(), "Window".to_string()], "BetaWindow".to_string()),
+        ]);
+        apply_substitutions(std::slice::from_mut(&mut ambiguous), &substitutions);
+        assert_eq!(ambiguous.owner.as_deref(), Some("Window"));
     }
 }

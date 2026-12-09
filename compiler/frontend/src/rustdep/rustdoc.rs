@@ -738,6 +738,44 @@ fn abi_items_for_module(module: &str, items: &[RustItem]) -> Vec<RustItem> {
     out
 }
 
+fn reconcile_module_items(
+    module: &str,
+    items: &[RustItem],
+    fn_names: &[String],
+    unsupported: &mut Vec<abi::UnsupportedItem>,
+    legacy_unsupported: &[wrapper::UnsupportedItem],
+) {
+    for item in items {
+        if !item.reachable {
+            continue;
+        }
+        if !matches!(item.kind, RustItemKind::Function | RustItemKind::Method) {
+            continue;
+        }
+        if unsupported.iter().any(|entry| entry.name == item.name)
+            || legacy_unsupported.iter().any(|entry| entry.name == item.name)
+        {
+            continue;
+        }
+        let expected = docs::rnx_function_name(&item.name);
+        let found = fn_names.iter().any(|name| {
+            name == &expected
+                || name.starts_with(&expected)
+                || (item.name == "new" && name == "create")
+        });
+        if found {
+            continue;
+        }
+        let mut module_path = vec![module.to_string()];
+        module_path.extend(item.path.iter().cloned());
+        unsupported.push(abi::UnsupportedItem {
+            module_path,
+            name: item.name.clone(),
+            reason: "reachable item produced no generated fn (owner class missing, no monomorph binding, or signature does not lower)".to_string(),
+        });
+    }
+}
+
 fn style_exclusions_for_module(module: &str) -> Vec<abi::UnsupportedItem> {
     if module != "parley" {
         return Vec::new();
@@ -1248,6 +1286,8 @@ pub fn generate_wrappers_with_digest_promise_methods(
                 is_async_promise: false,
             });
         }
+        let fn_names: Vec<String> = all_fns.iter().map(|f| f.rnx_name.clone()).collect();
+        reconcile_module_items(module, items, &fn_names, &mut unsupported, &legacy_unsupported);
         prepared.insert(module.clone(), PreparedModule {
             lowered,
             all_fns,
@@ -1615,6 +1655,7 @@ pub fn c_exports_with_promise_methods(
         let extra_declared: BTreeSet<String> = local_aliases.values().cloned().collect();
         let lowered = abi::lower_module_with_shared_enums(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &prepared.shared_args, &prepared.workspace_structs, &module_enums, &extra_declared, &local_aliases, &prepared.canonical_structs);
         async_shim |= lowered.async_shim;
+        let mut fn_names: Vec<String> = lowered.fns.iter().map(|f| f.rnx_name.clone()).collect();
         for item in lowered.fns {
             if !wanted(&item.symbol) || !emitted_symbols.insert(item.symbol.clone()) {
                 continue;
@@ -1636,6 +1677,8 @@ pub fn c_exports_with_promise_methods(
             monomorphs,
             async_promise,
         );
+        fn_names.extend(legacy.iter().map(|export| export.rnx_name.clone()));
+        reconcile_module_items(module, items, &fn_names, &mut unsupported, &legacy_missing);
         if used_symbols.is_some() {
             legacy.retain(|export| wanted(&export.symbol));
         }
@@ -1726,6 +1769,29 @@ mod tests {
 
         let resolved = wrapper_path_in(&root, &builds, "probe").unwrap();
         assert_eq!(resolved, shim);
+    }
+
+    #[test]
+    fn reconcile_reports_reachable_items_without_a_generated_fn() {
+        let mut vanished = RustItem::default();
+        vanished.name = "vanished_fn".to_string();
+        vanished.kind = RustItemKind::Function;
+        vanished.reachable = true;
+        let mut lowered = RustItem::default();
+        lowered.name = "present_fn".to_string();
+        lowered.kind = RustItemKind::Method;
+        lowered.reachable = true;
+        let mut unreachable = RustItem::default();
+        unreachable.name = "hidden_fn".to_string();
+        unreachable.kind = RustItemKind::Function;
+        unreachable.reachable = false;
+        let items = vec![vanished, lowered, unreachable];
+        let fn_names = vec!["presentFn".to_string()];
+        let mut unsupported: Vec<abi::UnsupportedItem> = Vec::new();
+        reconcile_module_items("probe", &items, &fn_names, &mut unsupported, &[]);
+        assert_eq!(unsupported.len(), 1);
+        assert_eq!(unsupported[0].name, "vanished_fn");
+        assert!(unsupported[0].reason.contains("produced no generated fn"), "{}", unsupported[0].reason);
     }
 
     #[test]

@@ -145,7 +145,12 @@ fn tag(module: &str) -> String {
         .split(|c: char| c == '_' || c == '/')
         .filter(|part| !part.is_empty())
         .map(|part| {
-            let mut chars = part.chars();
+            let base = part.split('<').next().unwrap_or(part);
+            let cleaned: String = base
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let mut chars = cleaned.chars();
             match chars.next() {
                 Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
                 None => String::new(),

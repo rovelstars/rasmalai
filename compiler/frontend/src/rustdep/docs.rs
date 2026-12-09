@@ -3432,7 +3432,12 @@ pub fn rnx_function_name(rust: &str) -> String {
 }
 
 pub fn rnx_type_name(rust: &str) -> String {
-    let out: String = rust.split('_').filter(|p| !p.is_empty()).map(capitalize).collect();
+    let base = rust.split('<').next().unwrap_or(rust);
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let out: String = cleaned.split('_').filter(|p| !p.is_empty()).map(capitalize).collect();
     rnx_ident(&out)
 }
 
