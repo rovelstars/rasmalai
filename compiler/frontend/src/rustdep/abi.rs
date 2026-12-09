@@ -448,6 +448,45 @@ fn collect_type_param_names(ty: &RnxTy, params: &BTreeSet<String>, out: &mut BTr
     }
 }
 
+fn leftover_projection(ty: &RnxTy, generic_params: &BTreeSet<String>) -> Option<String> {
+    match ty {
+        RnxTy::Named { path, args } => {
+            let head = path.first().map(String::as_str).unwrap_or("");
+            if head == "Self" && !path.is_empty() {
+                let mut text = path.join("::");
+                if !args.is_empty() {
+                    text.push_str(&format!("<{}>", args.iter().map(RnxTy::ty_text).collect::<Vec<_>>().join(", ")));
+                }
+                return Some(text);
+            }
+            if path.len() > 1 && generic_params.contains(head) {
+                let mut text = path.join("::");
+                if !args.is_empty() {
+                    text.push_str(&format!("<{}>", args.iter().map(RnxTy::ty_text).collect::<Vec<_>>().join(", ")));
+                }
+                return Some(text);
+            }
+            for arg in args {
+                if let Some(found) = leftover_projection(arg, generic_params) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner) | RnxTy::Iterator(inner)
+        | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => leftover_projection(inner, generic_params),
+        RnxTy::Array(inner, _) => leftover_projection(inner, generic_params),
+        RnxTy::Result(ok, err) => leftover_projection(ok, generic_params).or_else(|| leftover_projection(err, generic_params)),
+        RnxTy::Tuple(items) => items.iter().find_map(|item| leftover_projection(item, generic_params)),
+        RnxTy::ImplTrait { target, .. } => leftover_projection(target, generic_params),
+        RnxTy::Callback { inputs, output, .. } => inputs
+            .iter()
+            .find_map(|input| leftover_projection(input, generic_params))
+            .or_else(|| output.as_ref().and_then(|ty| leftover_projection(ty, generic_params))),
+        _ => None,
+    }
+}
+
 fn cow_numeric_slice(ty: &RnxTy) -> Option<(&'static str, &'static str)> {
     let RnxTy::Named { path, args } = ty else { return None };
     if path.last().map(String::as_str) != Some("Cow") {
@@ -5689,7 +5728,10 @@ fn lower_param(
             }
             if let Some(info) = struct_for(ty, structs) {
                 let rendered: Vec<String> = args.iter().filter_map(|arg| qualified_rust_ty(arg, enums, structs, opaques)).collect();
-                let generics = if rendered.len() == args.len() && !args.is_empty() {
+                if rendered.len() != args.len() {
+                    return false;
+                }
+                let generics = if !args.is_empty() {
                     format!("::<{}>", rendered.join(", "))
                 } else {
                     String::new()
@@ -8106,10 +8148,18 @@ fn result_layout(
     }
     if let RnxTy::Iterator(item) = ty {
         let rust_path = iterator_item_rust_ty(item, enums, structs, opaques, items)?;
-        let payload = payload_layout(item, enums, structs, opaques, trait_impls, 0).unwrap_or_else(|| PayloadLayout {
-            kind: PayloadKind::Opaque { rust_path, rnx_name: "Int".to_string() },
-            rnx_type: "Int".to_string(),
-        });
+        let payload = match payload_layout(item, enums, structs, opaques, trait_impls, 0) {
+            Some(payload) => payload,
+            None => {
+                if matches!(item.as_ref(), RnxTy::Named { path, .. } if path.first().map(String::as_str) == Some("Self")) {
+                    return None;
+                }
+                PayloadLayout {
+                    kind: PayloadKind::Opaque { rust_path, rnx_name: "Int".to_string() },
+                    rnx_type: "Int".to_string(),
+                }
+            }
+        };
         let class_name = iterator_item_class(item, opaques);
         return Some(ResultLayout {
             kind: ResultKind::Iterator { item: payload, class_name },
@@ -9671,6 +9721,12 @@ fn trait_param_type(
                 .ok_or_else(|| format!("trait `{}` method `{}` has an unsupported reference parameter `{}`", def.name, method, param));
         }
         if let RnxTy::Named { path, args } = inner.as_ref() {
+            if path.first().map(String::as_str) == Some("Self") {
+                return Err(format!(
+                    "trait `{}` method `{}` parameter `{}` is an unresolved associated type projection",
+                    def.name, method, param
+                ));
+            }
             let rust = qualified_rust_ty(ty, enums, structs, opaques)
                 .or_else(|| rust_ty_text(ty))
                 .ok_or_else(|| format!("trait `{}` method `{}` has an unsupported reference parameter `{}`", def.name, method, param))?;
@@ -9690,7 +9746,7 @@ fn trait_param_type(
             let known = find_opaque_path(opaques, path, args).is_some()
                 || enum_for(ty, enums).is_some()
                 || struct_for(ty, structs).is_some()
-                || path.len() > 1;
+                || (path.len() > 1 && path.first().map(String::as_str) != Some("Self"));
             if !known {
                 return Err(format!("trait `{}` method `{}` has a payload that does not lower", def.name, method));
             }
@@ -11864,6 +11920,18 @@ pub fn lower_module_with_shared_enums(
                     module_path: module_segments(module, item),
                     name: item.name.clone(),
                     reason: format!("uninstantiated type parameters {} in signature", names.join(", ")),
+                });
+                continue;
+            }
+            let leftover = concrete.params
+                .iter()
+                .find_map(|(_, ty)| leftover_projection(ty, &generic_params))
+                .or_else(|| concrete.result.as_ref().and_then(|ty| leftover_projection(ty, &generic_params)));
+            if let Some(projection) = leftover {
+                unsupported.push(UnsupportedItem {
+                    module_path: module_segments(module, item),
+                    name: item.name.clone(),
+                    reason: format!("unresolved associated type projection `{projection}` in signature"),
                 });
                 continue;
             }
@@ -17844,6 +17912,19 @@ mod tests {
             "DeviceDescriptor<Label>".to_string(),
         ];
         assert_eq!(symbol_stem(&parts), "wgpu_types_device_DeviceDescriptor");
+    }
+
+    #[test]
+    fn leftover_projection_is_reported_not_emitted() {
+        let proj = item("get", vec![("x".into(), RnxTy::Named {
+            path: vec!["Self".into(), "Item".into()],
+            args: Vec::new(),
+        })], Some(RnxTy::I32));
+        let (fns, unsupported) = lower_items("probe", &[proj], &[]);
+        assert!(fns.is_empty(), "{fns:?}");
+        assert!(unsupported.iter().any(|e| {
+            e.name == "get" && e.reason.contains("unresolved associated type projection `Self::Item`")
+        }), "{unsupported:?}");
     }
 
     #[test]
