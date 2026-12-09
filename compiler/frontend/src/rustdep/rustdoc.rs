@@ -907,27 +907,26 @@ pub fn generate_wrappers_with_digest_promise(
     Ok((paths, digest))
 }
 
-pub fn generate_wrappers_with_digest_promise_methods(
-    root: &Path,
-    key: &str,
+struct PreparedWorkspace {
+    module_order: Vec<String>,
+    resolved_items: BTreeMap<String, Vec<RustItem>>,
+    resolved_externals: BTreeMap<String, BTreeMap<String, String>>,
+    shared_args: BTreeMap<String, BTreeSet<Vec<crate::rustdep::docs::RnxTy>>>,
+    workspace_structs: BTreeMap<String, crate::rustdep::abi::StructInfo>,
+    workspace_enums: BTreeMap<String, crate::rustdep::abi::EnumInfo>,
+    canonical_structs: BTreeMap<String, crate::rustdep::abi::StructInfo>,
+    needed: BTreeSet<String>,
+    local_canonical: BTreeMap<String, String>,
+    registry: crate::rustdep::registry::WorkspaceRegistry,
+    preserved: BTreeSet<String>,
+}
+
+fn prepare_workspace(
     items: &BTreeMap<String, Vec<RustItem>>,
     traits: &BTreeMap<String, Vec<TraitDef>>,
-    monomorphs: &BTreeMap<String, Vec<Vec<String>>>,
-    async_promise: bool,
-    native_trace: bool,
-    main_class: Option<&str>,
     externals: &BTreeMap<String, BTreeMap<String, String>>,
-    constructors: &BTreeMap<String, crate::project::OpaqueConstructors>,
-    methods: &BTreeMap<String, crate::project::OpaqueMethods>,
-    media_modules: &BTreeSet<String>,
     module_crates: &BTreeMap<String, String>,
-) -> Result<(BTreeMap<String, PathBuf>, String, BTreeSet<String>), Diagnostic> {
-    let dir = bridge::bridge_dir(root, key).join("wrappers");
-    let stable_dir = stable_wrappers_dir(root);
-    for target in [&dir, &stable_dir] {
-        std::fs::create_dir_all(target)
-            .map_err(|e| Diagnostic::new(Code::E108, format!("cannot create {}: {e}", target.display())))?;
-    }
+) -> PreparedWorkspace {
     let mut registry = crate::rustdep::registry::WorkspaceRegistry::build(items, traits, module_crates);
     let mut resolved_items: BTreeMap<String, Vec<RustItem>> = items.clone();
     let mut resolved_externals = externals.clone();
@@ -982,6 +981,32 @@ pub fn generate_wrappers_with_digest_promise_methods(
         }
         let mut substitutions = registry.collect_borrows(module, module_items);
         crate::rustdep::registry::apply_substitutions(module_items, &substitutions);
+        let mut visited_enums: BTreeSet<String> = BTreeSet::new();
+        loop {
+            let entries = registry.borrowed_entries(module);
+            let mut progressed = false;
+            for entry in entries.iter().filter(|entry| {
+                entry.is_enum && entry.is_value && entry.owner_module != *module
+            }) {
+                if !visited_enums.insert(entry.name.clone()) {
+                    continue;
+                }
+                progressed = true;
+                let Some(info) = workspace_enums.get(&entry.name) else { continue };
+                let mut names = BTreeSet::new();
+                for (_, fields) in &info.variants {
+                    for ty in fields {
+                        crate::rustdep::registry::collect_ty_local_names(ty, &mut names);
+                    }
+                }
+                for name in names {
+                    registry.borrow_payload_name(module, &name);
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
         let borrowed = registry.borrowed_externals(module);
         if !borrowed.is_empty() {
             resolved_externals.entry(module.clone()).or_default().extend(borrowed);
@@ -1072,6 +1097,56 @@ pub fn generate_wrappers_with_digest_promise_methods(
         .into_iter()
         .filter(|(name, _)| needed.contains(name))
         .collect();
+    PreparedWorkspace {
+        module_order,
+        resolved_items,
+        resolved_externals,
+        shared_args,
+        workspace_structs,
+        workspace_enums,
+        canonical_structs,
+        needed,
+        local_canonical: local_names,
+        registry,
+        preserved,
+    }
+}
+
+pub fn generate_wrappers_with_digest_promise_methods(
+    root: &Path,
+    key: &str,
+    items: &BTreeMap<String, Vec<RustItem>>,
+    traits: &BTreeMap<String, Vec<TraitDef>>,
+    monomorphs: &BTreeMap<String, Vec<Vec<String>>>,
+    async_promise: bool,
+    native_trace: bool,
+    main_class: Option<&str>,
+    externals: &BTreeMap<String, BTreeMap<String, String>>,
+    constructors: &BTreeMap<String, crate::project::OpaqueConstructors>,
+    methods: &BTreeMap<String, crate::project::OpaqueMethods>,
+    media_modules: &BTreeSet<String>,
+    module_crates: &BTreeMap<String, String>,
+) -> Result<(BTreeMap<String, PathBuf>, String, BTreeSet<String>), Diagnostic> {
+    let dir = bridge::bridge_dir(root, key).join("wrappers");
+    let stable_dir = stable_wrappers_dir(root);
+    for target in [&dir, &stable_dir] {
+        std::fs::create_dir_all(target)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("cannot create {}: {e}", target.display())))?;
+    }
+    let prepared_ws = prepare_workspace(items, traits, externals, module_crates);
+    let PreparedWorkspace {
+        module_order,
+        resolved_items,
+        resolved_externals,
+        shared_args,
+        workspace_structs,
+        workspace_enums,
+        canonical_structs,
+        needed,
+        local_canonical: local_names,
+        registry,
+        mut preserved,
+    } = prepared_ws;
     let items = &resolved_items;
     let externals = &resolved_externals;
     let mut prepared: BTreeMap<String, PreparedModule> = BTreeMap::new();
@@ -1453,6 +1528,7 @@ pub fn c_exports_with_promise(
         constructors,
         &BTreeMap::new(),
         media_modules,
+        &BTreeMap::new(),
     )
 }
 
@@ -1468,6 +1544,7 @@ pub fn c_exports_with_promise_methods(
     constructors: &BTreeMap<String, crate::project::OpaqueConstructors>,
     methods: &BTreeMap<String, crate::project::OpaqueMethods>,
     media_modules: &BTreeSet<String>,
+    module_crates: &BTreeMap<String, String>,
 ) -> (String, Vec<String>, Vec<abi::UnsupportedItem>) {
     let wanted = |symbol: &str| used_symbols.is_none_or(|symbols| symbols.contains(symbol));
     let mut out = String::new();
@@ -1476,17 +1553,35 @@ pub fn c_exports_with_promise_methods(
     let mut unsupported = Vec::new();
     let mut async_shim = false;
     let no_externals: BTreeMap<String, String> = BTreeMap::new();
-    for (module, items) in items {
+    let prepared = prepare_workspace(items, traits, externals, module_crates);
+    for module in &prepared.module_order {
+        let items = prepared.resolved_items.get(module).expect("module in registry order");
         let untyped: Vec<&RustItem> = items.iter().filter(|item| item.typed_signature.is_none()).collect();
         let monomorphs = monomorphs.get(module).map(Vec::as_slice).unwrap_or(&[]);
-        let module_externals = externals.get(module).unwrap_or(&no_externals);
+        let module_externals = prepared.resolved_externals.get(module).unwrap_or(&no_externals);
         let no_constructors: crate::project::OpaqueConstructors = BTreeMap::new();
         let module_constructors = constructors.get(module).unwrap_or(&no_constructors);
         let no_methods: crate::project::OpaqueMethods = BTreeMap::new();
         let module_methods = methods.get(module).unwrap_or(&no_methods);
         let abi_items = abi_items_for_module(module, items);
         let module_traits = traits.get(module).map(Vec::as_slice).unwrap_or(&[]);
-        let lowered = abi::lower_module_with_externals_and_methods(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &BTreeMap::new(), &BTreeMap::new());
+        let module_enums: BTreeMap<String, crate::rustdep::abi::EnumInfo> = prepared.registry.borrowed_entries(module)
+            .into_iter()
+            .filter(|entry| entry.is_enum && entry.is_value)
+            .filter_map(|entry| prepared.workspace_enums.get(&entry.name).cloned().map(|info| (entry.name.clone(), info)))
+            .collect();
+        let external_names: BTreeSet<String> = items.iter()
+            .filter(|item| crate::rustdep::docs::item_external_crate(item).is_some())
+            .map(|item| item.name.clone())
+            .collect();
+        let local_aliases: BTreeMap<String, String> = prepared.local_canonical.iter()
+            .filter(|(local, canonical)| {
+                !external_names.contains(*local) && prepared.needed.contains(*canonical)
+            })
+            .map(|(local, canonical)| (local.clone(), canonical.clone()))
+            .collect();
+        let extra_declared: BTreeSet<String> = local_aliases.values().cloned().collect();
+        let lowered = abi::lower_module_with_shared_enums(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &prepared.shared_args, &prepared.workspace_structs, &module_enums, &extra_declared, &local_aliases, &prepared.canonical_structs);
         async_shim |= lowered.async_shim;
         for item in lowered.fns {
             if !wanted(&item.symbol) || !emitted_symbols.insert(item.symbol.clone()) {
@@ -2151,5 +2246,98 @@ mod tests {
                 assert!(!text.contains("do_action"), "{module}: {text}");
             }
         }
+    }
+
+    #[test]
+    fn borrowed_raw_handle_enum_keeps_the_owner_value_identity_in_the_borrower() {
+        let root = crate::scratch::dir("raw-handle-borrow");
+        let mut items = BTreeMap::new();
+        items.insert("raw_window_handle".to_string(), vec![
+            opaque_struct("WaylandDisplayHandle", "raw_window_handle"),
+            opaque_struct("XlibDisplayHandle", "raw_window_handle"),
+            opaque_struct("WaylandWindowHandle", "raw_window_handle"),
+            value_enum("RawDisplayHandle", "raw_window_handle", vec![
+                ("Wayland", vec![named(&["raw_window_handle", "WaylandDisplayHandle"])]),
+                ("Xlib", vec![named(&["raw_window_handle", "XlibDisplayHandle"])]),
+            ]),
+            value_enum("RawWindowHandle", "raw_window_handle", vec![
+                ("Wayland", vec![named(&["raw_window_handle", "WaylandWindowHandle"])]),
+            ]),
+        ]);
+        items.insert("wgpu".to_string(), vec![
+            opaque_struct("Surface", "wgpu"),
+            value_enum("SurfaceTargetUnsafe", "wgpu", vec![
+                ("RawHandle", vec![
+                    RnxTy::Option(Box::new(named(&["raw_window_handle", "RawDisplayHandle"]))),
+                    named(&["raw_window_handle", "RawWindowHandle"]),
+                ]),
+            ]),
+            function(
+                "create_surface_unsafe",
+                vec![("target".to_string(), named(&["wgpu", "SurfaceTargetUnsafe"]))],
+                Some(named(&["wgpu", "Surface"])),
+            ),
+        ]);
+        let paths = generate_wrappers(&root, "raw-handle-borrow", &items, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let wgpu = std::fs::read_to_string(&paths["wgpu"]).unwrap();
+        assert!(
+            wgpu.contains("RawHandle(RawWindowHandleRawDisplayHandle?, RawWindowHandleRawWindowHandle)"),
+            "{wgpu}"
+        );
+        assert!(!wgpu.contains("class WgpuRawDisplayHandle"), "{wgpu}");
+        assert!(!wgpu.contains("class WgpuRawWindowHandle"), "{wgpu}");
+        assert!(!wgpu.contains("as RawWindowHandle,"), "{wgpu}");
+        assert!(!wgpu.contains("as RawDisplayHandle"), "{wgpu}");
+        let raw = std::fs::read_to_string(&paths["raw_window_handle"]).unwrap();
+        assert!(
+            raw.contains("pub enum RawDisplayHandle")
+                && raw.contains("Wayland(WaylandDisplayHandle)"),
+            "{raw}"
+        );
+        let unsupported = root.join(".rnx-cache/rust-bridge/wrappers/wgpu.unsupported.md");
+        if let Ok(text) = std::fs::read_to_string(&unsupported) {
+            assert!(!text.contains("create_surface_unsafe"), "{text}");
+        }
+    }
+
+    #[test]
+    fn c_exports_emit_destroy_for_borrowed_enum_payloads_in_the_borrower() {
+        let mut items = BTreeMap::new();
+        items.insert("raw_window_handle".to_string(), vec![
+            opaque_struct("WaylandDisplayHandle", "raw_window_handle"),
+            opaque_struct("XlibDisplayHandle", "raw_window_handle"),
+            opaque_struct("WaylandWindowHandle", "raw_window_handle"),
+            value_enum("RawDisplayHandle", "raw_window_handle", vec![
+                ("Wayland", vec![named(&["raw_window_handle", "WaylandDisplayHandle"])]),
+                ("Xlib", vec![named(&["raw_window_handle", "XlibDisplayHandle"])]),
+            ]),
+            value_enum("RawWindowHandle", "raw_window_handle", vec![
+                ("Wayland", vec![named(&["raw_window_handle", "WaylandWindowHandle"])]),
+            ]),
+        ]);
+        items.insert("wgpu".to_string(), vec![
+            opaque_struct("Surface", "wgpu"),
+            value_enum("SurfaceTargetUnsafe", "wgpu", vec![
+                ("RawHandle", vec![
+                    RnxTy::Option(Box::new(named(&["raw_window_handle", "RawDisplayHandle"]))),
+                    named(&["raw_window_handle", "RawWindowHandle"]),
+                ]),
+            ]),
+            function(
+                "create_surface_unsafe",
+                vec![("target".to_string(), named(&["wgpu", "SurfaceTargetUnsafe"]))],
+                Some(named(&["wgpu", "Surface"])),
+            ),
+        ]);
+        let (source, _, _) = c_exports(&items, &BTreeMap::new(), &BTreeMap::new(), None);
+        assert!(
+            source.contains("fn rnx_wgpu_RawWindowHandleWaylandDisplayHandle_destroy"),
+            "{source}"
+        );
+        assert!(
+            source.contains("fn rnx_wgpu_RawWindowHandleWaylandWindowHandle_destroy"),
+            "{source}"
+        );
+        assert!(source.contains("fn rnx_wgpu_create_surface_unsafe"), "{source}");
     }
 }

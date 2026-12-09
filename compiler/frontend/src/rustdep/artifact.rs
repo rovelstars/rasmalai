@@ -248,6 +248,16 @@ pub fn build_bridge(
     let externals = inputs.opaque_paths_by_module();
     let constructors = inputs.opaque_constructors_by_module();
     let methods = inputs.opaque_methods_by_module();
+    let module_crates: std::collections::BTreeMap<String, String> = inputs
+        .requests
+        .iter()
+        .map(|request| {
+            (
+                request.name.clone(),
+                request.cargo_name.replace('-', "_"),
+            )
+        })
+        .collect();
     let (exports, keep_symbols, unsupported) = crate::rustdep::rustdoc::c_exports_with_promise_methods(
         &items,
         &traits,
@@ -260,6 +270,7 @@ pub fn build_bridge(
         &constructors,
         &methods,
         &crate::rustdep::rustdoc::declared_media_modules(&inputs.requests),
+        &module_crates,
     );
     if !unsupported.is_empty() {
         let wrappers = files.dir.join("wrappers");

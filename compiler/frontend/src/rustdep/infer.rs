@@ -377,11 +377,12 @@ fn collect_expr(
                 }
                 let types = call_arg_types(type_args, args, ctx, bindings);
                 if !types.is_empty() {
-                    out.entry(target.clone()).or_default().insert(types.clone());
                     if let Some(prefix) = receiver.and_then(|name| annotations.get(&name).cloned()) {
                         let mut combined = prefix;
                         combined.extend(types.iter().cloned());
                         out.entry(target).or_default().insert(combined);
+                    } else {
+                        out.entry(target.clone()).or_default().insert(types.clone());
                     }
                 }
             }
@@ -1007,6 +1008,19 @@ fn observed_for_item(item: &RustItem, observed: &Observed) -> BTreeSet<Vec<Strin
     out
 }
 
+fn ty_mentions_param(ty: &RnxTy, param: &str) -> bool {
+    match ty {
+        RnxTy::Named { path, .. } => path.len() == 1 && path[0] == param,
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) | RnxTy::Array(inner, _) | RnxTy::Ref { inner, .. }
+        | RnxTy::Ptr { inner, .. } => ty_mentions_param(inner, param),
+        RnxTy::Result(ok, err) => ty_mentions_param(ok, param) || ty_mentions_param(err, param),
+        RnxTy::Tuple(items) => items.iter().any(|item| ty_mentions_param(item, param)),
+        RnxTy::ImplTrait { target, .. } => ty_mentions_param(target, param),
+        _ => false,
+    }
+}
+
 fn symbolic_bound_index(item: &RustItem, ty: &RnxTy) -> Option<usize> {
     let RnxTy::Named { path, args } = ty else { return None };
     if path.len() != 1 || !args.is_empty() {
@@ -1148,6 +1162,7 @@ pub fn infer_from_rnx_sources_with_opaques(
             .into_iter()
             .collect();
         let had_defaults = !tuples.is_empty();
+        let initial_tuples = tuples.clone();
         for item in module_items.iter().filter(|item| is_generic_source(item)) {
             let params = all_type_params(item);
             let arity = params.len();
@@ -1160,7 +1175,7 @@ pub fn infer_from_rnx_sources_with_opaques(
                 continue;
             }
             let candidates = observed_for_item(item, &observed);
-            let mut owner_tuples: BTreeSet<Vec<String>> = tuples
+            let mut owner_tuples: BTreeSet<Vec<String>> = initial_tuples
                 .iter()
                 .filter(|tuple| tuple.len() == item.type_params.len())
                 .cloned()
@@ -1178,7 +1193,18 @@ pub fn infer_from_rnx_sources_with_opaques(
             }
             for tuple in candidates {
                 if tuple.len() == arity {
-                    tuples.insert(tuple);
+                    let owner_bound_by_args = item.typed_signature.as_ref().is_some_and(|sig| {
+                        sig.params.iter().any(|(_, ty)| {
+                            item.type_params.iter().any(|param| ty_mentions_param(ty, param))
+                        })
+                    });
+                    if item.owner.is_none()
+                        || !item.fn_type_params.is_empty()
+                        || item.typed_signature.is_none()
+                        || owner_bound_by_args
+                    {
+                        tuples.insert(tuple);
+                    }
                 } else if !item.fn_type_params.is_empty() && tuple.len() == item.fn_type_params.len() {
                     for owner in &owner_tuples {
                         let mut combined = owner.clone();
@@ -1905,6 +1931,57 @@ mod tests {
         )]);
         let inferred = infer_from_rnx_sources(&dir, &items, defaults);
         assert!(inferred["winit"].contains(&vec!["MyEvent".to_string(), "MyHandler".to_string()]), "{inferred:?}");
+    }
+
+    #[test]
+    fn window_attributes_argument_does_not_bind_the_event_loop_user_event() {
+        let dir = crate::scratch::dir("infer-window-attributes-leak");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "import { EventLoop, ApplicationHandlerImpl, WindowAttributes } from \"winit\"\nfn Main(): Int {\n    let created = EventLoop.create()\n    let event_loop: EventLoop = created.unwrap()\n    let handler = new ApplicationHandlerImpl()\n    let result = event_loop.runApp(handler)\n    let attrs = new WindowAttributes()\n    let made = event_loop.createWindow(attrs)\n    return 0\n}\n",
+        )
+        .unwrap();
+        let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
+        run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
+        run_app.trait_bound_args.insert(
+            "A".to_string(),
+            vec![crate::rustdep::docs::RnxTy::Named {
+                path: vec!["T".to_string()],
+                args: Vec::new(),
+            }],
+        );
+        let mut create_window = impl_method_item("create_window", "EventLoop", &["T"], &[], Vec::new());
+        create_window.typed_signature = Some(FnSig {
+            params: vec![
+                ("self".to_string(), RnxTy::Ref { mutable: false, inner: Box::new(RnxTy::Named { path: vec!["Self".to_string()], args: Vec::new() }) }),
+                ("window_attributes".to_string(), RnxTy::Named { path: vec!["WindowAttributes".to_string()], args: Vec::new() }),
+            ],
+            result: None,
+        });
+        let mut window_attributes = named_type_item("WindowAttributes");
+        window_attributes.path = vec!["WindowAttributes".to_string()];
+        let mut handler_impl = named_type_item("ApplicationHandlerImpl");
+        handler_impl.path = vec!["ApplicationHandlerImpl".to_string()];
+        let items = BTreeMap::from([(
+            "winit".to_string(),
+            vec![
+                create_window,
+                run_app,
+                named_type_item("EventLoop"),
+                window_attributes,
+                handler_impl,
+            ],
+        )]);
+        let defaults = BTreeMap::from([("winit".to_string(), Vec::new())]);
+        let inferred = infer_from_rnx_sources(&dir, &items, defaults);
+        assert!(
+            !inferred["winit"].contains(&vec!["WindowAttributes".to_string(), "ApplicationHandlerImpl".to_string()]),
+            "{inferred:?}"
+        );
+        assert!(
+            !inferred["winit"].contains(&vec!["WindowAttributes".to_string()]),
+            "{inferred:?}"
+        );
     }
 
     #[test]

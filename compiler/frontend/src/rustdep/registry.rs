@@ -381,11 +381,7 @@ impl WorkspaceRegistry {
                         collect_ty_paths(ty, &mut paths);
                     }
                 }
-                if let Some(TypeShape::Struct { fields, .. }) = &item.shape {
-                    for (_, ty) in fields {
-                        collect_ty_paths(ty, &mut paths);
-                    }
-                }
+                collect_shape_paths(&item.shape, &mut paths);
             }
             for path in paths {
                 if let Some(owner) = self.resolve_named(module, &path)
@@ -480,6 +476,34 @@ impl WorkspaceRegistry {
         Some(resolved.canonical_name.clone())
     }
 
+    /// Borrows a payload type of a borrowed value enum by canonical or local
+    /// name. Value structs are skipped because the struct alias seeding
+    /// already carries them; opaque payloads and nested enums register here
+    /// so the borrower encodes them with the owner's identity.
+    pub fn borrow_payload_name(&mut self, from_module: &str, name: &str) -> Option<String> {
+        let matched: Vec<RegisteredType> = self
+            .types
+            .values()
+            .filter(|entry| entry.canonical_name == name || entry.rnx_name == name)
+            .cloned()
+            .collect();
+        let canonicals: BTreeSet<String> = matched
+            .iter()
+            .map(|entry| entry.canonical_name.clone())
+            .collect();
+        if canonicals.len() != 1 {
+            return None;
+        }
+        let canonical = canonicals.iter().next().cloned().unwrap_or_default();
+        let resolved = matched.iter().find(|entry| entry.canonical_name == canonical)?;
+        if resolved.is_value && !resolved.is_enum {
+            return None;
+        }
+        let mut path = vec![resolved.key.crate_name.clone()];
+        path.extend(resolved.key.path.iter().cloned());
+        self.borrow(from_module, &path)
+    }
+
     /// Promotes a non-value external struct reached through a public re-export
     /// into a registered opaque owned by the re-exporting module.
     pub fn promote_reexport(&mut self, module: &str, item: &RustItem) -> Option<RegisteredType> {
@@ -540,6 +564,24 @@ impl WorkspaceRegistry {
                 for (_, ty) in fields {
                     collect_ty_paths(ty, &mut found);
                 }
+            }
+        }
+        let mut enum_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        for item in items {
+            if let Some(TypeShape::Enum { variants, .. }) = &item.shape {
+                for (_, fields) in variants {
+                    for ty in fields {
+                        collect_ty_paths(ty, &mut enum_paths);
+                    }
+                }
+            }
+        }
+        for path in enum_paths {
+            if let Some(resolved) = self.resolve_named(module, &path)
+                && resolved.is_enum
+                && self.value_enums.contains(&(resolved.owner_module.clone(), resolved.rnx_name.clone()))
+            {
+                found.insert(path);
             }
         }
         let mut substitutions = BTreeMap::new();
@@ -721,6 +763,13 @@ pub fn apply_substitutions(items: &mut [RustItem], substitutions: &BTreeMap<Vec<
         if let Some(TypeShape::Struct { fields, .. }) = item.shape.as_mut() {
             for (_, ty) in fields.iter_mut() {
                 substitute_ty(ty, substitutions);
+            }
+        }
+        if let Some(TypeShape::Enum { variants, .. }) = item.shape.as_mut() {
+            for (_, fields) in variants.iter_mut() {
+                for ty in fields.iter_mut() {
+                    substitute_ty(ty, substitutions);
+                }
             }
         }
     }
