@@ -1192,10 +1192,19 @@ impl ModuleGraph {
         };
         let mut out = Vec::new();
         let mut traits = BTreeSet::new();
+        let mut variants = BTreeSet::new();
         for f in &self.files {
             for decl in &f.module.decls {
-                if let A::Decl::Trait { name, .. } = &decl.node {
-                    traits.insert(name.clone());
+                match &decl.node {
+                    A::Decl::Trait { name, .. } => {
+                        traits.insert(name.clone());
+                    }
+                    A::Decl::Enum { members, .. } => {
+                        for m in members {
+                            variants.insert(m.name.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1210,7 +1219,15 @@ impl ModuleGraph {
                     break;
                 }
             };
-            check_file_isolation(&self.files[i], &own, &aliases, &namespaces, &traits, &mut out);
+            check_file_isolation(
+                &self.files[i],
+                &own,
+                &aliases,
+                &namespaces,
+                &traits,
+                &variants,
+                &mut out,
+            );
         }
         out
     }
@@ -1274,9 +1291,11 @@ fn check_file_isolation(
     aliases: &BTreeMap<String, String>,
     namespaces: &BTreeMap<String, String>,
     traits: &BTreeSet<String>,
+    project_variants: &BTreeSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
     let mut variants = prelude_variants();
+    variants.extend(project_variants.iter().cloned());
     for decl in &file.module.decls {
         if let A::Decl::Enum { members, .. } = &decl.node {
             for m in members {

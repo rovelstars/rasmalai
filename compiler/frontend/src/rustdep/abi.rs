@@ -3571,6 +3571,15 @@ fn noop_callback_expr(param: &str) -> String {
 }
 
 fn opaque_wrap_expr(name: &str, slot: &str, opaques: &BTreeMap<String, OpaqueInfo>) -> String {
+    opaque_wrap_expr_for_rust(name, slot, opaques, None)
+}
+
+fn opaque_wrap_expr_for_rust(
+    name: &str,
+    slot: &str,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    rust_path: Option<&str>,
+) -> String {
     let name = name.trim_end_matches('?');
     if matches!(name, "Int" | "Float" | "Bool" | "String" | "Char") {
         return slot.to_string();
@@ -3582,15 +3591,21 @@ fn opaque_wrap_expr(name: &str, slot: &str, opaques: &BTreeMap<String, OpaqueInf
         .or_else(|| opaques.values().find(|info| info.rnx_name == name))
         .or_else(|| opaques.values().find(|info| info.facade_name == name));
     match info {
-        Some(info) if info.facade_name != info.rnx_name => {
-            let variants = opaques.values().filter(|other| other.facade_name == info.facade_name).count();
-            if variants > 1 {
-                format!("{}.wrap({}, {})", info.facade_name, slot, info.variant_index)
+        Some(info) => {
+            let variants: Vec<&OpaqueInfo> = opaques.values()
+                .filter(|other| other.facade_name == info.facade_name)
+                .collect();
+            if variants.len() > 1 {
+                let chosen = rust_path
+                    .and_then(|path| variants.iter().find(|other| other.rust_path == path).copied())
+                    .or_else(|| variants.iter().find(|other| other.rnx_name == info.facade_name).copied())
+                    .or_else(|| variants.iter().min_by_key(|other| other.variant_index).copied())
+                    .unwrap_or(info);
+                format!("{}.wrap({}, {})", info.facade_name, slot, chosen.variant_index)
             } else {
                 format!("{}.wrap({})", info.rnx_name, slot)
             }
         }
-        Some(_) => format!("{name}.wrap({slot})"),
         None => format!("{name}({slot})"),
     }
 }
@@ -12307,8 +12322,9 @@ pub fn lower_module_with_shared_enums(
                         let view = &result.as_ref().unwrap().rnx_type;
                         wrapper.push_str(&format!("    return {view}.fromHandle(result)\n"));
                     }
-                    Some(ResultKind::Opaque { rnx_name, .. }) | Some(ResultKind::BorrowedOpaque { rnx_name, .. })
-                    | Some(ResultKind::BorrowedHandle { rnx_name, .. }) => {
+                    Some(ResultKind::Opaque { rnx_name, rust_path, .. })
+                    | Some(ResultKind::BorrowedOpaque { rnx_name, rust_path, .. })
+                    | Some(ResultKind::BorrowedHandle { rnx_name, rust_path, .. }) => {
                         let result = result.as_ref().unwrap();
                         let declared = result.rnx_type.trim_end_matches('?').split('<').next().unwrap_or(rnx_name);
                         let ctor_name = if declared.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -12316,7 +12332,10 @@ pub fn lower_module_with_shared_enums(
                         } else {
                             rnx_name.as_str()
                         };
-                        wrapper.push_str(&format!("    return {}\n", opaque_wrap_expr(ctor_name, "result", &opaques)));
+                        wrapper.push_str(&format!(
+                            "    return {}\n",
+                            opaque_wrap_expr_for_rust(ctor_name, "result", &opaques, Some(rust_path))
+                        ));
                     }
                     _ => wrapper.push_str("    return result\n"),
                 }
@@ -17435,6 +17454,29 @@ mod tests {
             ("HashMapOther".to_string(), opaque_info("HashMapOther", "HashMap", 3)),
         ]);
         assert_eq!(opaque_wrap_expr("HashMap", "result", &opaques), "HashMap.wrap(result, 2)");
+    }
+
+    #[test]
+    fn facade_wrap_carries_the_variant_tag_for_a_duplicate_owner() {
+        let first = opaque_info("DisplayHandleWinit", "DisplayHandle", 0);
+        let second = opaque_info("DisplayHandleRaw", "DisplayHandle", 1);
+        let opaques = BTreeMap::from([
+            ("DisplayHandleWinit".to_string(), first),
+            ("DisplayHandleRaw".to_string(), second),
+        ]);
+        assert_eq!(
+            opaque_wrap_expr_for_rust("DisplayHandle", "result", &opaques, None),
+            "DisplayHandle.wrap(result, 0)"
+        );
+        assert_eq!(
+            opaque_wrap_expr_for_rust(
+                "DisplayHandle",
+                "result",
+                &opaques,
+                Some("crate::probe::DisplayHandleRaw"),
+            ),
+            "DisplayHandle.wrap(result, 1)"
+        );
     }
 
     #[test]

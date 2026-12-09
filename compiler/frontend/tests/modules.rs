@@ -495,6 +495,17 @@ fn sibling_type_use_without_import_fails() {
 }
 
 #[test]
+fn imported_enum_variant_matches_in_consumer_file() {
+    let dir = tree("variantiso", &[
+        ("main.rnx", "import { Shape } from \"./shapes\";\nfn Main(): Int { let s: Shape = Shape.Rect(1, 2); switch s { case .Rect(w, h): return w + h; default: return 0; } }\n"),
+        ("shapes.rnx", "enum Shape { Rect(Int, Int), Point }\n"),
+    ]);
+    let g = ModuleGraph::build(&dir.join("main.rnx")).unwrap();
+    let iso = g.isolation_errors();
+    assert!(iso.is_empty(), "an imported enum variant must resolve in the consumer: {iso:?}");
+}
+
+#[test]
 fn std_nested_submodule_resolves_with_parent() {
     let src = "import { Dns } from \"@std/net\";\nimport { encodeRequestLine, statusCode, isSuccess } from \"@std/net/http\";\nfn Main(): Int { let line = encodeRequestLine(\"GET\", \"/health\"); let code = statusCode(\"HTTP/1.1 200 OK\"); if (isSuccess(code)) { return code; } return 0 - 1; }\n";
     let m = ModuleGraph::from_source(src).unwrap();
