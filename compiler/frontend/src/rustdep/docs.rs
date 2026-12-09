@@ -630,7 +630,9 @@ fn callable_args(trait_value: &Value) -> Option<(Vec<RnxTy>, Option<Box<RnxTy>>)
         .iter()
         .map(|value| {
             let ty = parse_ty(value);
-            if matches!(ty, RnxTy::Unsupported(_)) {
+            if matches!(ty, RnxTy::Unsupported(_))
+                || (matches!(ty, RnxTy::ImplTrait { .. }) && value.get("dyn_trait").is_some())
+            {
                 opaque_callable_input(value)
             } else {
                 Some(ty)
@@ -704,6 +706,24 @@ fn dyn_unsupported_ty(value: &Value) -> RnxTy {
     RnxTy::Unsupported(format!("{description} has no concrete callable signature"))
 }
 
+fn dyn_single_trait_ty(value: &Value) -> Option<RnxTy> {
+    let bounds = dyn_bounds(value)?;
+    let traits: Vec<&Value> = bounds
+        .into_iter()
+        .filter(|bound| bound_trait(bound).is_some() && !is_auto_trait_bound(bound))
+        .collect();
+    let [bound] = traits.as_slice() else { return None; };
+    let path = bound_trait(bound)?.get("path")?.as_str()?;
+    let trait_name = path.rsplit("::").next()?.to_string();
+    if matches!(trait_name.as_str(), "Fn" | "FnMut" | "FnOnce") {
+        return None;
+    }
+    Some(RnxTy::ImplTrait {
+        trait_name: trait_name.clone(),
+        target: Box::new(RnxTy::Named { path: vec![trait_name], args: Vec::new() }),
+    })
+}
+
 fn boxed_callable_ty(path: &Value) -> Option<RnxTy> {
     let name = path.get("path").and_then(Value::as_str)?;
     if name.rsplit("::").next() != Some("Box") {
@@ -715,7 +735,16 @@ fn boxed_callable_ty(path: &Value) -> Option<RnxTy> {
     if inner.get("dyn_trait").is_none() {
         return None;
     }
-    Some(dyn_callable_ty(inner).unwrap_or_else(|| dyn_unsupported_ty(inner)))
+    if let Some(callback) = dyn_callable_ty(inner) {
+        return Some(callback);
+    }
+    if let Some(trait_ty) = dyn_single_trait_ty(inner) {
+        return Some(RnxTy::Named {
+            path: vec!["Box".to_string()],
+            args: vec![trait_ty],
+        });
+    }
+    Some(dyn_unsupported_ty(inner))
 }
 
 fn dyn_trait_names(value: &Value) -> Vec<String> {
@@ -1055,6 +1084,12 @@ fn parse_ty(value: &Value) -> RnxTy {
         return RnxTy::Unsupported(format!("impl trait bounds {} have no concrete type binding", names.join(" + ")));
     }
     if value.get("dyn_trait").is_some() {
+        if let Some(callback) = dyn_callable_ty(value) {
+            return callback;
+        }
+        if let Some(trait_ty) = dyn_single_trait_ty(value) {
+            return trait_ty;
+        }
         return dyn_unsupported_ty(value);
     }
     RnxTy::Unsupported("unknown type".to_string())
@@ -4338,8 +4373,10 @@ mod tests {
             "dyn_trait": [{ "trait_bound": { "trait": { "path": "std::error::Error" } } }]
         });
         let ty = parse_ty(&value);
-        assert!(matches!(&ty, RnxTy::Unsupported(reason)
-            if reason.contains("trait object dyn Error") && reason.contains("no concrete callable signature")), "{ty:?}");
+        assert_eq!(ty, RnxTy::ImplTrait {
+            trait_name: "Error".to_string(),
+            target: Box::new(named("Error")),
+        });
 
         let value = boxed_dyn(
             "alloc::boxed::Box", "Fn", serde_json::json!([{ "primitive": "i32" }]),
@@ -4352,7 +4389,30 @@ mod tests {
         let value = serde_json::json!({
             "dyn_trait": [parenthesized("Fn", serde_json::json!([]), serde_json::Value::Null)]
         });
-        assert!(matches!(parse_ty(&value), RnxTy::Unsupported(_)));
+        assert_eq!(parse_ty(&value), RnxTy::Callback {
+            kind: CallbackKind::Fn,
+            inputs: Vec::new(),
+            output: None,
+        });
+    }
+
+    #[test]
+    fn boxed_single_trait_object_becomes_boxed_impl_trait() {
+        let value = serde_json::json!({
+            "resolved_path": {
+                "path": "alloc::boxed::Box",
+                "args": { "angle_bracketed": { "args": [
+                    { "type": { "dyn_trait": [{ "trait_bound": { "trait": { "path": "std::error::Error" } } }] } }
+                ] } }
+            }
+        });
+        assert_eq!(parse_ty(&value), RnxTy::Named {
+            path: vec!["Box".to_string()],
+            args: vec![RnxTy::ImplTrait {
+                trait_name: "Error".to_string(),
+                target: Box::new(named("Error")),
+            }],
+        });
     }
 
     #[test]

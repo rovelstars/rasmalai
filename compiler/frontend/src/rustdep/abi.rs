@@ -1450,7 +1450,7 @@ fn lower_struct_literal(
                     let mut inner_prelude = Vec::new();
                     let mut counter = 0;
                     let inner_expr = rnx_param_bits_in_scope(
-                        &payload, &source, &slot_name, &mut counter, &mut inner_prelude, opaques, false,
+                        &payload, &source, &slot_name, &mut counter, &mut inner_prelude, opaques, true,
                     );
                     inner_prelude.push(format!("{bits} = {inner_expr}"));
                     prelude.push(format!("let {tag}: Int = 0"));
@@ -5382,7 +5382,7 @@ fn lower_tuple_param(
     let mut counter = 0;
     let mut offset = 0;
     for (index, field) in fields.iter().enumerate() {
-        let expr = rnx_param_bits(&field.kind, &format!("{name}.{index}"), name, &mut counter, prelude);
+        let expr = rnx_param_bits(&field.kind, &format!("{name}.{index}"), name, &mut counter, prelude, &BTreeMap::new());
         for slot in 0..payload_slot_count(&field.kind) {
             prelude.push(format!("{buffer}.writeInt64LE({}, {expr})", (offset + slot) * 8));
         }
@@ -5803,6 +5803,7 @@ fn lower_param(
                         name,
                         &mut counter,
                         prelude,
+                        opaques,
                     );
                     prelude.push(format!("let {handle}: Int = 0"));
                     prelude.push(format!("if {name} != null {{ {handle} = {bits} }}"));
@@ -6755,8 +6756,9 @@ fn rnx_param_bits(
     tmp: &str,
     counter: &mut usize,
     prelude: &mut Vec<String>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
 ) -> String {
-    rnx_param_bits_in_scope(kind, value, tmp, counter, prelude, &BTreeMap::new(), false)
+    rnx_param_bits_in_scope(kind, value, tmp, counter, prelude, opaques, true)
 }
 
 fn rnx_param_bits_in_scope(
@@ -7042,7 +7044,7 @@ fn rnx_field_encodes(
                 offset += payload_slot_count(&layout.kind);
             }
             _ => {
-                let expr = rnx_param_bits_in_scope(&layout.kind, value, tmp, counter, lines, opaques, false);
+                let expr = rnx_param_bits_in_scope(&layout.kind, value, tmp, counter, lines, opaques, true);
                 lines.push(format!("{buffer}.writeInt64LE({}, {expr})", offset * 8));
                 offset += 1;
             }
@@ -7193,6 +7195,7 @@ fn lower_tagged_param_buffer(
                 &format!("{name}_b{variant_index}_{position}"),
                 &mut counter,
                 &mut extractions,
+                opaques,
             ));
         }
         bits_by_variant.push(variant_bits);
@@ -9259,7 +9262,7 @@ fn resolve_unresolved_impl_trait(ty: &mut RnxTy, trait_name: &str, impl_name: &s
     }
 }
 
-fn collect_impl_trait_names(ty: &RnxTy, out: &mut BTreeSet<String>) {
+pub(crate) fn collect_impl_trait_names(ty: &RnxTy, out: &mut BTreeSet<String>) {
     match ty {
         RnxTy::ImplTrait { trait_name, .. } => { out.insert(trait_name.clone()); }
         RnxTy::Named { args, .. } => args.iter().for_each(|arg| collect_impl_trait_names(arg, out)),
@@ -9308,6 +9311,84 @@ fn bind_impl_trait_adapter(ty: &mut RnxTy, trait_name: &str, impl_name: &str) {
             }
         }
         _ => {}
+    }
+}
+
+fn replace_dyn_impl_trait(ty: &mut RnxTy, concrete: &str, bound: &mut bool) {
+    match ty {
+        RnxTy::ImplTrait { .. } => {
+            *ty = RnxTy::Named { path: vec![concrete.to_string()], args: Vec::new() };
+            *bound = true;
+        }
+        RnxTy::Named { args, .. } => {
+            for arg in args.iter_mut() {
+                replace_dyn_impl_trait(arg, concrete, bound);
+            }
+        }
+        RnxTy::Ref { inner, .. } => replace_dyn_impl_trait(inner, concrete, bound),
+        RnxTy::Option(inner) | RnxTy::Vec(inner) | RnxTy::Slice(inner) => {
+            replace_dyn_impl_trait(inner, concrete, bound)
+        }
+        _ => {}
+    }
+}
+
+pub fn call_site_hint_values(item_name: &str, index: usize, has_self: bool) -> BTreeSet<String> {
+    let hint_key: String = rnx_function_name(item_name)
+        .chars()
+        .filter(|ch| *ch != '_')
+        .flat_map(char::to_lowercase)
+        .collect();
+    if has_self && index == 0 {
+        return BTreeSet::new();
+    }
+    let hint_index = if has_self { index - 1 } else { index };
+    CALL_SITE_HINTS
+        .with(|hints| hints.borrow().get(&hint_key).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|tuple| tuple.get(hint_index))
+        .cloned()
+        .collect()
+}
+
+fn bind_dyn_trait_concrete_params(item: &mut RustItem, opaques: &BTreeMap<String, OpaqueInfo>) {
+    let type_params: BTreeSet<String> = item
+        .type_params
+        .iter()
+        .chain(item.fn_type_params.iter())
+        .cloned()
+        .collect();
+    let Some(sig) = item.typed_signature.as_mut() else { return };
+    let has_self = sig.params.first().is_some_and(|(name, _)| name == "self");
+    for (index, (param_name, ty)) in sig.params.iter_mut().enumerate() {
+        if type_params.contains(param_name) {
+            continue;
+        }
+        let values = call_site_hint_values(&item.name, index, has_self);
+        if values.is_empty() {
+            continue;
+        }
+        let collected: Vec<&String> = values.iter().collect();
+        let [value] = collected.as_slice() else { continue };
+        let last = value.rsplit("::").next().unwrap_or(value.as_str());
+        let matched: Vec<&OpaqueInfo> = opaques
+            .iter()
+            .filter(|(key, info)| {
+                key.as_str() == value.as_str()
+                    || key.as_str() == last
+                    || info.rnx_name == value.as_str()
+                    || info.rnx_name == last
+                    || info.rust_path.rsplit("::").next() == Some(last)
+            })
+            .map(|(_, info)| info)
+            .collect();
+        if matched.len() != 1 {
+            continue;
+        }
+        let concrete = matched[0].rnx_name.clone();
+        let mut bound = false;
+        replace_dyn_impl_trait(ty, &concrete, &mut bound);
     }
 }
 
@@ -11421,6 +11502,7 @@ pub fn lower_module_with_shared_enums(
                 });
             }
         }
+        bind_dyn_trait_concrete_params(&mut item, &opaques);
         for ((trait_name, _), impl_name) in &trait_impl_names {
             bind_item_impl_trait_adapters(&mut item, trait_name, impl_name);
         }
@@ -12408,12 +12490,18 @@ pub fn lower_module_with_shared_enums(
                     _ => wrapper.push_str("    return result\n"),
                 }
             }
-            if !consumed_params.is_empty() {
+            let needs_keep_use = wrapper.contains("__rnx_keep_bufs.push");
+            if !consumed_params.is_empty() || needs_keep_use {
                 let mut lines = String::new();
+                let mut keep_inserted = false;
                 for line in wrapper.lines() {
                     lines.push_str(line);
                     lines.push('\n');
                     if line.trim_start().starts_with("unsafe {") {
+                        if needs_keep_use && !keep_inserted {
+                            lines.push_str("    __rnx_keep_bufs.length()\n");
+                            keep_inserted = true;
+                        }
                         for name in &consumed_params {
                             if name.contains('\n') {
                                 lines.push_str(&format!("    {name}\n"));
@@ -14010,6 +14098,169 @@ mod tests {
             fns[0].bridge_code.contains("value.backends = probe::Backends::from_bits_truncate(backends as u32);"),
             "{}",
             fns[0].bridge_code
+        );
+    }
+
+    #[test]
+    fn nested_option_tagged_parameter_packs_tag_before_payload() {
+        let opaque = |name: &str| {
+            let mut item = RustItem {
+                name: name.to_string(),
+                kind: RustItemKind::Struct,
+                path: vec![name.to_string()],
+                rust_def_path: vec![name.to_string()],
+                shape: Some(TypeShape::Struct {
+                    type_params: Vec::new(),
+                    fields: vec![("handle".to_string(), RnxTy::U64)],
+                    all_public: false,
+                }),
+                reachable: true,
+                ..Default::default()
+            };
+            item.typed_signature = None;
+            item
+        };
+        let enum_item = |name: &str, variants: Vec<(&str, Vec<RnxTy>)>| {
+            let mut item = RustItem {
+                name: name.to_string(),
+                kind: RustItemKind::Enum,
+                path: vec![name.to_string()],
+                rust_def_path: vec![name.to_string()],
+                shape: Some(TypeShape::Enum {
+                    type_params: Vec::new(),
+                    variants: variants
+                        .into_iter()
+                        .map(|(variant, fields)| (variant.to_string(), fields))
+                        .collect(),
+                    field_names: BTreeMap::new(),
+                }),
+                reachable: true,
+                ..Default::default()
+            };
+            item.typed_signature = None;
+            item
+        };
+        let items = vec![
+            opaque("UiKitDisplayHandle"),
+            opaque("XlibDisplayHandle"),
+            opaque("WaylandDisplayHandle"),
+            opaque("WaylandWindowHandle"),
+            enum_item(
+                "RawDisplayHandle",
+                vec![
+                    ("UiKit", vec![named("UiKitDisplayHandle")]),
+                    ("Xlib", vec![named("XlibDisplayHandle")]),
+                    ("Wayland", vec![named("WaylandDisplayHandle")]),
+                ],
+            ),
+            enum_item(
+                "RawWindowHandle",
+                vec![("Wayland", vec![named("WaylandWindowHandle")])],
+            ),
+            enum_item(
+                "Target",
+                vec![(
+                    "RawHandle",
+                    vec![
+                        RnxTy::Option(Box::new(named("RawDisplayHandle"))),
+                        named("RawWindowHandle"),
+                    ],
+                )],
+            ),
+            item("create_surface", vec![("target".to_string(), named("Target"))], None),
+        ];
+        let (fns, unsupported) = lower_items("probe", &items, &[]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let create = fns.iter().find(|f| f.rnx_name == "createSurface").unwrap();
+        let wrapper = &create.wrapper_body;
+        let bridge = &create.bridge_code;
+        assert!(
+            wrapper.contains("case .Wayland(__target_b0_0_tag_2_0): 2"),
+            "{wrapper}"
+        );
+        assert!(wrapper.contains(".writeInt64LE(0, target_b0_0_3)"), "{wrapper}");
+        assert!(
+            wrapper.contains(".writeInt64LE(8, target_b0_0_") && wrapper.contains(".handle)"),
+            "{wrapper}"
+        );
+        assert!(
+            wrapper.contains("__rnx_keep_bufs.push(target_b0_0_1)"),
+            "{wrapper}"
+        );
+        assert!(wrapper.contains("__rnx_keep_bufs.length()"), "{wrapper}");
+        assert!(
+            bridge.contains("RawDisplayHandle::Wayland(*Box::from_raw((*slots.add(1)) as *mut crate::probe::WaylandDisplayHandle))"),
+            "{bridge}"
+        );
+        assert!(
+            bridge.contains("let tag = *slots.add(0)"),
+            "{bridge}"
+        );
+    }
+
+    #[test]
+    fn boxed_dyn_trait_parameter_binds_the_call_site_implementor() {
+        let opaque_struct = |name: &str| {
+            let mut item = RustItem {
+                name: name.to_string(),
+                kind: RustItemKind::Struct,
+                path: vec![name.to_string()],
+                rust_def_path: vec![name.to_string()],
+                shape: Some(TypeShape::Struct {
+                    type_params: Vec::new(),
+                    fields: vec![("handle".to_string(), RnxTy::U64)],
+                    all_public: false,
+                }),
+                reachable: true,
+                ..Default::default()
+            };
+            item.typed_signature = None;
+            item
+        };
+        let mut ctor = item(
+            "new_with_display_handle",
+            vec![(
+                "display".to_string(),
+                RnxTy::Named {
+                    path: vec!["Box".to_string()],
+                    args: vec![RnxTy::ImplTrait {
+                        trait_name: "HasDisplay".to_string(),
+                        target: Box::new(named("HasDisplay")),
+                    }],
+                },
+            )],
+            Some(named("Self")),
+        );
+        ctor.owner = Some("Descriptor".to_string());
+        ctor.kind = RustItemKind::Function;
+        let items = vec![
+            opaque_struct("OwnedDisplayHandle"),
+            opaque_struct("Descriptor"),
+            ctor,
+        ];
+        CALL_SITE_HINTS.with(|hints| {
+            hints.borrow_mut().insert(
+                "newwithdisplayhandle".to_string(),
+                BTreeSet::from([vec!["OwnedDisplayHandle".to_string()]]),
+            );
+        });
+        let lowered = lower_module("probe", &items, &[], &[]);
+        CALL_SITE_HINTS.with(|hints| hints.borrow_mut().clear());
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let ctor_fn = lowered
+            .fns
+            .iter()
+            .find(|f| f.rnx_name == "newWithDisplayHandle")
+            .unwrap();
+        assert!(
+            ctor_fn.bridge_code.contains("Box::new(std::ptr::read((display as usize) as *const crate::probe::OwnedDisplayHandle))"),
+            "{}",
+            ctor_fn.bridge_code
+        );
+        assert!(
+            ctor_fn.wrapper_body.contains("display: OwnedDisplayHandle"),
+            "{}",
+            ctor_fn.wrapper_body
         );
     }
 

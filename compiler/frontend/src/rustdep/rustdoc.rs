@@ -1008,6 +1008,37 @@ fn prepare_workspace(
                 break;
             }
         }
+        let dyn_targets: Vec<(String, usize, bool)> = module_items
+            .iter()
+            .filter_map(|item| {
+                let sig = item.typed_signature.as_ref()?;
+                let has_self = sig.params.first().is_some_and(|(name, _)| name == "self");
+                let mut targets = Vec::new();
+                for (index, (param_name, ty)) in sig.params.iter().enumerate() {
+                    if item
+                        .type_params
+                        .iter()
+                        .chain(item.fn_type_params.iter())
+                        .any(|param| param == param_name)
+                    {
+                        continue;
+                    }
+                    let mut trait_names = BTreeSet::new();
+                    abi::collect_impl_trait_names(ty, &mut trait_names);
+                    if !trait_names.is_empty() {
+                        targets.push((item.name.clone(), index, has_self));
+                    }
+                }
+                Some(targets)
+            })
+            .flatten()
+            .collect();
+        for (item_name, index, has_self) in dyn_targets {
+            for value in abi::call_site_hint_values(&item_name, index, has_self) {
+                let last = value.rsplit("::").next().unwrap_or(&value);
+                registry.borrow_payload_name(module, last);
+            }
+        }
         let borrowed = registry.borrowed_externals(module);
         if !borrowed.is_empty() {
             resolved_externals.entry(module.clone()).or_default().extend(borrowed);
@@ -2299,6 +2330,50 @@ mod tests {
         if let Ok(text) = std::fs::read_to_string(&unsupported) {
             assert!(!text.contains("create_surface_unsafe"), "{text}");
         }
+    }
+
+    #[test]
+    fn dyn_trait_constructor_binds_the_call_site_implementor_across_modules() {
+        let root = crate::scratch::dir("dyn-trait-borrow");
+        let mut items = BTreeMap::new();
+        items.insert("winit".to_string(), vec![
+            opaque_struct("OwnedDisplayHandle", "winit"),
+        ]);
+        let mut ctor = function(
+            "new_with_display_handle",
+            vec![(
+                "display".to_string(),
+                RnxTy::Named {
+                    path: vec!["Box".to_string()],
+                    args: vec![RnxTy::ImplTrait {
+                        trait_name: "HasDisplayHandle".to_string(),
+                        target: Box::new(named(&["HasDisplayHandle"])),
+                    }],
+                },
+            )],
+            Some(named(&["Self"])),
+        );
+        ctor.owner = Some("InstanceDescriptor".to_string());
+        items.insert("wgpu".to_string(), vec![
+            opaque_struct("InstanceDescriptor", "wgpu"),
+            ctor,
+        ]);
+        abi::set_call_site_hints(BTreeMap::from([(
+            "newwithdisplayhandle".to_string(),
+            BTreeSet::from([vec!["OwnedDisplayHandle".to_string()]]),
+        )]));
+        let paths = generate_wrappers(&root, "dyn-trait-borrow", &items, &BTreeMap::new(), &BTreeMap::new());
+        abi::set_call_site_hints(BTreeMap::new());
+        let paths = paths.unwrap();
+        let wgpu = std::fs::read_to_string(&paths["wgpu"]).unwrap();
+        let unsupported = std::fs::read_to_string(
+            root.join(".rnx-cache/rust-bridge/wrappers/wgpu.unsupported.md"),
+        )
+        .unwrap_or_default();
+        assert!(
+            wgpu.contains("newWithDisplayHandle(display: WinitOwnedDisplayHandle)"),
+            "{wgpu}\nunsupported: {unsupported}"
+        );
     }
 
     #[test]
