@@ -289,6 +289,17 @@ impl WorkspaceRegistry {
         &self.borrowed
     }
 
+    /// Owner-qualified name and local name of each registered value struct.
+    /// Borrowers seed the qualified declaration so the same Rust type keeps one
+    /// identity across crate boundaries.
+    pub fn value_aliases(&self) -> Vec<(String, String)> {
+        self.types
+            .values()
+            .filter(|entry| entry.is_value && !entry.is_enum)
+            .map(|entry| (entry.canonical_name.clone(), entry.rnx_name.clone()))
+            .collect()
+    }
+
     /// Canonical names of value types imported from another declared crate.
     /// These are the only declarations that must keep their owner prefix in
     /// every module so a borrowed enum and its payload decoder agree.
@@ -604,6 +615,31 @@ fn collect_paths(sig: &FnSig, out: &mut BTreeSet<Vec<String>>) {
     }
     if let Some(result) = &sig.result {
         collect_ty_paths(result, out);
+    }
+}
+
+pub fn collect_ty_local_names(ty: &RnxTy, out: &mut BTreeSet<String>) {
+    match ty {
+        RnxTy::Named { path, args } => {
+            if let Some(last) = path.last() {
+                out.insert(last.clone());
+            }
+            for arg in args {
+                collect_ty_local_names(arg, out);
+            }
+        }
+        RnxTy::Slice(inner) | RnxTy::Array(inner, _) | RnxTy::Vec(inner) | RnxTy::Option(inner)
+        | RnxTy::Result(inner, _) | RnxTy::Future(inner) | RnxTy::Iterator(inner)
+        | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => collect_ty_local_names(inner, out),
+        RnxTy::Tuple(items) => items.iter().for_each(|item| collect_ty_local_names(item, out)),
+        RnxTy::Callback { inputs, output, .. } => {
+            inputs.iter().for_each(|item| collect_ty_local_names(item, out));
+            if let Some(output) = output {
+                collect_ty_local_names(output, out);
+            }
+        }
+        RnxTy::ImplTrait { target, .. } => collect_ty_local_names(target, out),
+        _ => {}
     }
 }
 

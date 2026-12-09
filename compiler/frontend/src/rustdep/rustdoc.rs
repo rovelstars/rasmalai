@@ -1040,6 +1040,38 @@ pub fn generate_wrappers_with_digest_promise_methods(
             workspace_structs.entry(name).or_insert(info);
         }
     }
+    let borrowed_canonicals: BTreeSet<String> = registry.borrowed()
+        .iter()
+        .flat_map(|(module, entries)| {
+            entries.values()
+                .filter(move |entry| entry.owner_module != *module)
+                .map(|entry| entry.name.clone())
+        })
+        .collect();
+    let mut all_struct_aliases: BTreeMap<String, crate::rustdep::abi::StructInfo> = BTreeMap::new();
+    for (canonical, local) in registry.value_aliases() {
+        if let Some(info) = workspace_structs.get(&local).cloned() {
+            let mut aliased = info;
+            aliased.rnx_name = canonical.clone();
+            all_struct_aliases.insert(canonical, aliased);
+        }
+    }
+    let mut needed = borrowed_canonicals.clone();
+    for enum_name in &borrowed_canonicals {
+        if let Some(info) = workspace_enums.get(enum_name) {
+            let mut names = BTreeSet::new();
+            for (_, fields) in &info.variants {
+                for ty in fields {
+                    crate::rustdep::registry::collect_ty_local_names(ty, &mut names);
+                }
+            }
+            needed.extend(names.into_iter().filter(|name| all_struct_aliases.contains_key(name)));
+        }
+    }
+    let canonical_structs: BTreeMap<String, crate::rustdep::abi::StructInfo> = all_struct_aliases
+        .into_iter()
+        .filter(|(name, _)| needed.contains(name))
+        .collect();
     let items = &resolved_items;
     let externals = &resolved_externals;
     let mut prepared: BTreeMap<String, PreparedModule> = BTreeMap::new();
@@ -1061,7 +1093,18 @@ pub fn generate_wrappers_with_digest_promise_methods(
             .filter(|entry| entry.is_enum && entry.is_value)
             .filter_map(|entry| workspace_enums.get(&entry.name).cloned().map(|info| (entry.name.clone(), info)))
             .collect();
-        let mut lowered = abi::lower_module_with_shared_enums(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &shared_args, &workspace_structs, &module_enums);
+        let external_names: BTreeSet<String> = items.iter()
+            .filter(|item| crate::rustdep::docs::item_external_crate(item).is_some())
+            .map(|item| item.name.clone())
+            .collect();
+        let local_aliases: BTreeMap<String, String> = local_names.iter()
+            .filter(|(local, canonical)| {
+                !external_names.contains(*local) && needed.contains(*canonical)
+            })
+            .map(|(local, canonical)| (local.clone(), canonical.clone()))
+            .collect();
+        let extra_declared: BTreeSet<String> = local_aliases.values().cloned().collect();
+        let mut lowered = abi::lower_module_with_shared_enums(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &shared_args, &workspace_structs, &module_enums, &extra_declared, &local_aliases, &canonical_structs);
         let bridge_fns = std::mem::take(&mut lowered.fns);
         let mut unsupported = std::mem::take(&mut lowered.unsupported);
         unsupported.extend(style_exclusions_for_module(module));
@@ -1509,7 +1552,7 @@ fn rnx_block_on<F: core::future::Future>(future: F) -> F::Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rustdep::docs::{FnSig, RnxTy, RustItemKind, TypeShape};
+    use crate::rustdep::docs::{FnSig, RnxTy, RustItemKind, TraitMethodDef, TypeShape};
 
     #[test]
     fn local_alias_imports_the_aliased_external_enum() {
@@ -1945,6 +1988,167 @@ mod tests {
             assert!(line.contains(&format!("rust: \"{}", target.version)), "{line}");
             for feature in target.features {
                 assert!(line.contains(&format!("\"{feature}\"")), "{line}");
+            }
+        }
+    }
+
+    fn named(path: &[&str]) -> RnxTy {
+        RnxTy::Named { path: path.iter().map(|part| part.to_string()).collect(), args: Vec::new() }
+    }
+
+    fn function(name: &str, params: Vec<(String, RnxTy)>, result: Option<RnxTy>) -> RustItem {
+        RustItem {
+            name: name.to_string(),
+            typed_signature: Some(FnSig { params, result }),
+            kind: RustItemKind::Function,
+            reachable: true,
+            ..Default::default()
+        }
+    }
+
+    fn value_struct(name: &str, module: &str, fields: Vec<(&str, RnxTy)>) -> RustItem {
+        RustItem {
+            name: name.to_string(),
+            kind: RustItemKind::Struct,
+            path: vec![name.to_string()],
+            rust_def_path: vec![module.to_string(), name.to_string()],
+            shape: Some(TypeShape::Struct {
+                type_params: Vec::new(),
+                fields: fields.into_iter().map(|(field, ty)| (field.to_string(), ty)).collect(),
+                all_public: true,
+            }),
+            reachable: true,
+            ..Default::default()
+        }
+    }
+
+    fn opaque_struct(name: &str, module: &str) -> RustItem {
+        RustItem {
+            name: name.to_string(),
+            kind: RustItemKind::Struct,
+            path: vec![name.to_string()],
+            rust_def_path: vec![module.to_string(), name.to_string()],
+            shape: Some(TypeShape::Struct {
+                type_params: Vec::new(),
+                fields: vec![("handle".to_string(), RnxTy::U64)],
+                all_public: false,
+            }),
+            reachable: true,
+            ..Default::default()
+        }
+    }
+
+    fn value_enum(name: &str, module: &str, variants: Vec<(&str, Vec<RnxTy>)>) -> RustItem {
+        RustItem {
+            name: name.to_string(),
+            kind: RustItemKind::Enum,
+            path: vec![name.to_string()],
+            rust_def_path: vec![module.to_string(), name.to_string()],
+            shape: Some(TypeShape::Enum {
+                type_params: Vec::new(),
+                variants: variants.into_iter().map(|(variant, fields)| (variant.to_string(), fields)).collect(),
+                field_names: BTreeMap::new(),
+            }),
+            reachable: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shared_enum_payloads_resolve_for_both_result_and_field_borrowers() {
+        let root = crate::scratch::dir("shared-enum-payloads");
+        let mut items = BTreeMap::new();
+
+        items.insert("raw".to_string(), vec![
+            value_struct("RawHandle", "raw", vec![("v", RnxTy::I64)]),
+        ]);
+        items.insert("wgpu".to_string(), vec![
+            value_enum("RawRawHandle", "wgpu", vec![
+                ("Owned", vec![named(&["raw", "RawHandle"])]),
+            ]),
+            value_enum("SurfaceTarget", "wgpu", vec![
+                ("RawHandle", vec![named(&["wgpu", "RawRawHandle"])]),
+            ]),
+            function("create_surface", vec![("target".to_string(), named(&["wgpu", "SurfaceTarget"]))], None),
+        ]);
+
+        items.insert("ui".to_string(), vec![
+            value_struct("Touch", "ui", vec![("v", RnxTy::I64)]),
+            value_enum("Event", "ui", vec![("Touch", vec![named(&["ui", "Touch"])])]),
+        ]);
+        items.insert("app".to_string(), vec![
+            function("process_event", vec![("event".to_string(), named(&["ui", "Event"]))], None),
+        ]);
+
+        items.insert("accesskit".to_string(), vec![
+            value_enum("Action", "accesskit", vec![("Click", Vec::new())]),
+            opaque_struct("TreeId", "accesskit"),
+            opaque_struct("NodeId", "accesskit"),
+            value_struct("Point", "accesskit", vec![("x", RnxTy::F32)]),
+            value_struct("TextSelection", "accesskit", vec![("anchor", RnxTy::U64)]),
+            value_enum("ActionData", "accesskit", vec![
+                ("ScrollToPoint", vec![named(&["accesskit", "Point"])]),
+                ("SetTextSelection", vec![named(&["accesskit", "TextSelection"])]),
+            ]),
+            value_struct("ActionRequest", "accesskit", vec![
+                ("action", named(&["accesskit", "Action"])),
+                ("target_tree", named(&["accesskit", "TreeId"])),
+                ("target_node", named(&["accesskit", "NodeId"])),
+                ("data", RnxTy::Option(Box::new(named(&["accesskit", "ActionData"])))),
+            ]),
+        ]);
+        let handler = TraitDef {
+            crate_name: Some("accesskit".to_string()),
+            name: "ActionHandler".to_string(),
+            path: vec!["ActionHandler".to_string()],
+            rust_path: "crate::accesskit::ActionHandler".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: vec![TraitMethodDef {
+                name: "do_action".to_string(),
+                sig: FnSig {
+                    params: vec![
+                        ("self".to_string(), RnxTy::Ref { mutable: true, inner: Box::new(named(&["Self"])) }),
+                        ("request".to_string(), named(&["ActionRequest"])),
+                    ],
+                    result: None,
+                },
+                doc: String::new(),
+                callback_params: BTreeMap::new(),
+                has_body: false,
+            }],
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let mut with_handler = function("with_handler", vec![("handler".to_string(), named(&["H"]))], None);
+        with_handler.trait_bounds.insert("H".to_string(), "ActionHandler".to_string());
+        let mut request_reexport = value_struct("ActionRequest", "accesskit", vec![
+            ("action", named(&["accesskit", "Action"])),
+            ("target_tree", named(&["accesskit", "TreeId"])),
+            ("target_node", named(&["accesskit", "NodeId"])),
+            ("data", RnxTy::Option(Box::new(named(&["accesskit", "ActionData"])))),
+        ]);
+        request_reexport.rust_def_path = vec![
+            "$external".to_string(), "accesskit".to_string(), "ActionRequest".to_string(),
+        ];
+        items.insert("accesskit_winit".to_string(), vec![with_handler, request_reexport]);
+        let traits = BTreeMap::from([("accesskit_winit".to_string(), vec![handler])]);
+
+        let paths = generate_wrappers(&root, "shared-enum-payloads", &items, &traits, &BTreeMap::new()).unwrap();
+        let wgpu = std::fs::read_to_string(&paths["wgpu"]).unwrap();
+        assert!(wgpu.contains("RawHandle(RawRawHandle)"), "{wgpu}");
+        let app = std::fs::read_to_string(&paths["app"]).unwrap();
+        assert!(app.contains("event: UiEvent"), "{app}");
+        let host = std::fs::read_to_string(&paths["accesskit_winit"]).unwrap();
+        assert!(host.contains("export class ActionRequest"), "{host}");
+        assert!(host.contains("doAction: fn(ActionRequest): Void"), "{host}");
+        for module in ["wgpu", "app", "accesskit", "accesskit_winit"] {
+            let unsupported = root.join(".rnx-cache/rust-bridge/wrappers")
+                .join(format!("{module}.unsupported.md"));
+            if let Ok(text) = std::fs::read_to_string(unsupported) {
+                assert!(!text.contains("RawHandle"), "{module}: {text}");
+                assert!(!text.contains("do_action"), "{module}: {text}");
             }
         }
     }

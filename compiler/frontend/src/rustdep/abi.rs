@@ -1425,7 +1425,7 @@ fn lower_struct_literal(
             StructFieldKind::Tagged { info: tagged } => {
                 let mut scratch = Vec::new();
                 let mut scratch_params = Vec::new();
-                if !lower_tagged_param(tagged, &slot_name, &source, slots, &mut scratch, &mut scratch_params, rnx_args, prelude, needs_plain_fn, needs_byte_buffer, &field.rnx_type) {
+                if !lower_tagged_param(tagged, &slot_name, &source, slots, &mut scratch, &mut scratch_params, rnx_args, prelude, needs_plain_fn, needs_byte_buffer, &field.rnx_type, opaques) {
                     return None;
                 }
                 scratch.pop().unwrap_or_default()
@@ -5187,6 +5187,7 @@ fn lower_tagged_param(
     needs_plain_fn: &mut bool,
     needs_byte_buffer: &mut bool,
     rnx_type: &str,
+    opaques: &BTreeMap<String, OpaqueInfo>,
 ) -> bool {
     if info.variants.iter().flat_map(|(_, fields)| fields).any(|p| {
         let kind = match &p.kind {
@@ -5198,7 +5199,7 @@ fn lower_tagged_param(
     }) {
         return lower_tagged_param_buffer(
             info, name, source, slots, lifts, rnx_params, rnx_args, prelude,
-            needs_plain_fn, needs_byte_buffer, rnx_type,
+            needs_plain_fn, needs_byte_buffer, rnx_type, opaques,
         );
     }
     if info.variants.is_empty() {
@@ -5562,7 +5563,7 @@ fn lower_param(
         RnxTy::Result(..) => {
             let Some(tagged) = tagged_info(ty, enums, structs, opaques, trait_impls, 0) else { return false };
             let rnx_type = payload_rnx_type(ty, Some(structs)).unwrap_or_else(|| "Result".to_string());
-            lower_tagged_param(&tagged, name, name, slots, lifts, rnx_params, rnx_args, prelude, needs_plain_fn, needs_byte_buffer, &rnx_type)
+            lower_tagged_param(&tagged, name, name, slots, lifts, rnx_params, rnx_args, prelude, needs_plain_fn, needs_byte_buffer, &rnx_type, opaques)
         }
         RnxTy::Tuple(items) => {
             let fields: Option<Vec<PayloadLayout>> = items.iter()
@@ -5576,7 +5577,7 @@ fn lower_param(
             let base = path.last().cloned().unwrap_or_default();
             if let Some(tagged) = tagged_info(ty, enums, structs, opaques, trait_impls, 0) {
                 let rnx_type = payload_rnx_type(ty, Some(structs)).unwrap_or_else(|| tagged.rnx_name.clone());
-                return lower_tagged_param(&tagged, name, name, slots, lifts, rnx_params, rnx_args, prelude, needs_plain_fn, needs_byte_buffer, &rnx_type);
+                return lower_tagged_param(&tagged, name, name, slots, lifts, rnx_params, rnx_args, prelude, needs_plain_fn, needs_byte_buffer, &rnx_type, opaques);
             }
             let base_rnx_name = safe_rnx_name(&base);
             let base_opaque = args.is_empty().then(|| {
@@ -6541,7 +6542,7 @@ fn zero_payload_with_opaques(kind: &PayloadKind, opaques: &BTreeMap<String, Opaq
             let args = fields.iter()
                 .map(|field| zero_payload_with_opaques(&field.1.kind, opaques))
                 .collect::<Vec<_>>().join(", ");
-            format!("({args})")
+            format!("{}({args})", tuple_payload_name(fields))
         }
         PayloadKind::Convert { inner, from_rust, .. } if from_rust.contains("into_owned") => {
             let class = opaques.values()
@@ -6557,6 +6558,42 @@ fn zero_payload_with_opaques(kind: &PayloadKind, opaques: &BTreeMap<String, Opaq
         }
         _ => zero_payload(kind),
     }
+}
+
+fn tuple_payload_name(fields: &[(String, PayloadLayout)]) -> String {
+    let types = fields.iter().map(|(_, field)| {
+        field.rnx_type.chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            .collect::<String>()
+    }).collect::<Vec<_>>().join("_");
+    format!("Tuple_{types}")
+}
+
+fn tagged_extract_zero(kind: &PayloadKind, opaques: &BTreeMap<String, OpaqueInfo>) -> String {
+    if let PayloadKind::Tagged { info } = kind
+        && opaques.values().any(|opaque| {
+            opaque.rnx_name == info.rnx_name
+                || opaque.facade_name == info.rnx_name
+                || opaque.rust_path == info.rust_path
+        })
+    {
+        return format!("new {}(0)", info.rnx_name);
+    }
+    if let PayloadKind::Struct { rnx_name, fields, .. }
+    | PayloadKind::BorrowedStruct { rnx_name, fields, .. } = kind
+    {
+        let args = fields.iter()
+            .map(|(_, field)| tagged_extract_zero(&field.kind, opaques))
+            .collect::<Vec<_>>().join(", ");
+        return format!("{rnx_name}({args})");
+    }
+    if let PayloadKind::Tuple { fields } = kind {
+        let args = fields.iter()
+            .map(|(_, field)| tagged_extract_zero(&field.kind, opaques))
+            .collect::<Vec<_>>().join(", ");
+        return format!("{}({args})", tuple_payload_name(fields));
+    }
+    zero_payload(kind)
 }
 
 fn zero_payload(kind: &PayloadKind) -> String {
@@ -6578,7 +6615,7 @@ fn zero_payload(kind: &PayloadKind) -> String {
         PayloadKind::PayloadSlice { .. } => "[]".to_string(),
         PayloadKind::Tuple { fields } => {
             let args: Vec<String> = fields.iter().map(|(_, field)| zero_payload(&field.kind)).collect();
-            format!("({})", args.join(", "))
+            format!("{}({})", tuple_payload_name(fields), args.join(", "))
         }
         PayloadKind::Optional { .. } => "Option.None".to_string(),
         PayloadKind::Tagged { info } => {
@@ -6620,11 +6657,12 @@ fn emit_tagged_field_extract(
     position: usize,
     layout: &PayloadLayout,
     out: &mut Vec<String>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
 ) {
     if layout.rnx_type.ends_with('?') {
         let base = layout.rnx_type.trim_end_matches('?');
         let zero = match &layout.kind {
-            PayloadKind::Optional { inner } => zero_payload(&inner.kind),
+            PayloadKind::Optional { inner } => tagged_extract_zero(&inner.kind, opaques),
             _ => "null".to_string(),
         };
         out.push(format!("let {local}: {base} = {zero}"));
@@ -6653,7 +6691,7 @@ fn emit_tagged_field_extract(
     out.push(format!(
         "let {local} = switch ({source}) {{\n        {}\n        default: {},\n    }}",
         cases.join("\n        "),
-        zero_payload(&layout.kind)
+        tagged_extract_zero(&layout.kind, opaques)
     ));
 }
 
@@ -6820,6 +6858,7 @@ fn rnx_param_bits_in_scope(
                         position,
                         layout,
                         prelude,
+                        opaques,
                     );
                     let expr = rnx_param_bits_in_scope(&layout.kind, &local, tmp, counter, prelude, opaques, keep_bufs);
                     bits.push((variant_index, position, expr));
@@ -7061,6 +7100,7 @@ fn lower_tagged_param_buffer(
     needs_plain_fn: &mut bool,
     needs_byte_buffer: &mut bool,
     rnx_type: &str,
+    opaques: &BTreeMap<String, OpaqueInfo>,
 ) -> bool {
     let tag = format!("{name}_tag");
     let cases: Vec<String> = info.variants.iter().enumerate().map(|(index, (variant, fields))| {
@@ -7091,6 +7131,7 @@ fn lower_tagged_param_buffer(
                 position,
                 layout,
                 &mut extractions,
+                opaques,
             );
             variant_bits.push(rnx_param_bits(
                 &layout.kind,
@@ -11023,8 +11064,16 @@ pub fn lower_module_with_externals_and_methods(
     lower_module_with_shared_enums(
         module, items, traits, monomorphs, async_promise, native_trace, main_class,
         externals, constructors, methods, media_modules, shared_args, shared_structs,
-        &BTreeMap::new(),
+        &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(),
     )
+}
+
+fn field_types_available(info: &StructInfo, known: &BTreeSet<String>) -> bool {
+    info.fields.iter().all(|field| {
+        field.rnx_type.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .filter(|token| token.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()))
+            .all(|token| known.contains(token))
+    })
 }
 
 pub fn lower_module_with_shared_enums(
@@ -11043,6 +11092,9 @@ pub fn lower_module_with_shared_enums(
     shared_args: &BTreeMap<String, BTreeSet<Vec<RnxTy>>>,
     shared_structs: &BTreeMap<String, StructInfo>,
     shared_enums: &BTreeMap<String, EnumInfo>,
+    extra_declared: &BTreeSet<String>,
+    local_canonical: &BTreeMap<String, String>,
+    owner_structs: &BTreeMap<String, StructInfo>,
 ) -> ModuleLowering {
     MEDIA_MODULES.with(|modules| *modules.borrow_mut() = media_modules.clone());
     let mut out = Vec::new();
@@ -11116,6 +11168,28 @@ pub fn lower_module_with_shared_enums(
     let mut nested_structs = register_nested_structs(&mut structs);
     nested_structs.retain(|name| !is_ctor_name(name));
     structs.retain(|_, info| !is_ctor_struct(info));
+    let mut known: BTreeSet<String> = enums.values().map(|info| info.rnx_name.clone())
+        .chain(structs.values().map(|info| info.rnx_name.clone()))
+        .chain(structs.keys().cloned())
+        .chain(externals.keys().cloned())
+        .chain(shared_structs.keys().cloned())
+        .chain(shared_enums.keys().cloned())
+        .chain(extra_declared.iter().cloned())
+        .chain(["Int", "Float", "Bool", "String", "Result", "UInt8View", "UInt16View", "UInt32View", "UInt64View"].iter().map(|name| name.to_string()))
+        .collect();
+    known.extend(local_canonical.values().cloned());
+    let resolvable: BTreeMap<String, StructInfo> = owner_structs.iter()
+        .filter(|(_, info)| field_types_available(info, &known))
+        .map(|(name, info)| (name.clone(), info.clone()))
+        .collect();
+    for (canonical, info) in &resolvable {
+        structs.entry(canonical.clone()).or_insert_with(|| info.clone());
+    }
+    for (local, canonical) in local_canonical {
+        if let Some(info) = resolvable.get(canonical).cloned() {
+            structs.entry(local.clone()).or_insert(info);
+        }
+    }
     let (mut opaques, opaque_by_id, opaque_unsupported) = collect_opaques_with_lookup(module, items, &structs, &enums, &generic_params, monomorphs, main_class, externals);
     opaques.retain(|name, info| !nested_structs.contains(name) && !nested_structs.contains(&info.rnx_name));
     unsupported.extend(opaque_unsupported);
@@ -11130,6 +11204,8 @@ pub fn lower_module_with_shared_enums(
         .chain(externals.keys().cloned())
         .chain(shared_structs.keys().cloned())
         .chain(shared_enums.keys().cloned())
+        .chain(extra_declared.iter().cloned())
+        .chain(local_canonical.values().cloned())
         .chain(["Int", "Float", "Bool", "String", "Result", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"].iter().map(|name| name.to_string()))
         .collect();
     for info in enums.values_mut() {
@@ -11154,7 +11230,18 @@ pub fn lower_module_with_shared_enums(
     let (mut structs, struct_unsupported) = collect_structs_with_shared_args(module, items, monomorphs, &enums, &opaques, shared_args);
     structs.retain(|_, info| !is_ctor_struct(info));
     for (name, info) in shared_structs {
+        if local_canonical.contains_key(name) {
+            continue;
+        }
         structs.entry(name.clone()).or_insert_with(|| info.clone());
+    }
+    for (canonical, info) in &resolvable {
+        structs.entry(canonical.clone()).or_insert_with(|| info.clone());
+    }
+    for (local, canonical) in local_canonical {
+        if let Some(info) = resolvable.get(canonical).cloned() {
+            structs.insert(local.clone(), info);
+        }
     }
     augment_std_structs(module, items, &mut structs);
     unsupported.extend(struct_unsupported);
@@ -15073,7 +15160,8 @@ mod tests {
         let lowered = lower_module_with_shared_enums(
             "accesskit_winit", &[call], &[], &[], false, false, None,
             &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(),
-            &BTreeMap::new(), &BTreeMap::new(), &shared,
+            &BTreeMap::new(), &BTreeMap::new(), &shared, &BTreeSet::new(),
+            &BTreeMap::new(), &BTreeMap::new(),
         );
         let declarations = type_declarations(&lowered.structs, &lowered.enums, &lowered.opaques);
         assert!(declarations.contains("pub enum WinitIme"), "{declarations}");
