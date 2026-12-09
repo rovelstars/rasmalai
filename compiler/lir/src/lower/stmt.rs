@@ -84,6 +84,10 @@ impl<'a> Builder<'a> {
                     let pt = self.resolve_here(arg);
                     self.precise.insert(idx, pt);
                 }
+                if let Some(arg) = p.ty.as_ref().and_then(result_err_arg) {
+                    let pt = self.resolve_here(arg);
+                    self.precise_err.insert(idx, pt);
+                }
                 if p.ty.as_ref().is_some_and(|t| nub_ty(t)) {
                     self.nub_mark(idx);
                 }
@@ -301,6 +305,14 @@ impl<'a> Builder<'a> {
                     let s = simple_of(&t);
                     let dst = self.local(t.clone());
                     self.emit_copy(dst, v, value.span);
+                    if let Some(arg) = ty.as_ref().and_then(option_arg) {
+                        let pt = self.resolve_here(arg);
+                        self.precise.insert(dst, pt);
+                    }
+                    if let Some(arg) = ty.as_ref().and_then(result_err_arg) {
+                        let pt = self.resolve_here(arg);
+                        self.precise_err.insert(dst, pt);
+                    }
                     self.def(name.clone(), dst, if s == Simple::Other { simple } else { s }, t);
                     return Ok(());
                 }
@@ -428,6 +440,12 @@ impl<'a> Builder<'a> {
             self.precise.insert(dst, pt);
         } else if let Some(pt) = self.precise.get(&v).cloned() {
             self.precise.insert(dst, pt);
+        }
+        if let Some(arg) = ty.as_ref().and_then(result_err_arg) {
+            let pt = self.resolve_here(arg);
+            self.precise_err.insert(dst, pt);
+        } else if let Some(pt) = self.precise_err.get(&v).cloned() {
+            self.precise_err.insert(dst, pt);
         }
         self.record_construct_targs(name, &value.node);
         Ok(())
@@ -1914,26 +1932,62 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    fn retype_enum_scrutinee(
+        &mut self,
+        orig_sv: Local,
+        scrut_ty: &LirType,
+        pats: &[SwitchPat],
+        span: Span,
+    ) -> Option<(Local, LirType)> {
+        if !matches!(scrut_ty, LirType::Any | LirType::Obj(_)) {
+            return None;
+        }
+        let mut found: Option<usize> = None;
+        for pat in pats {
+            match pat {
+                SwitchPat::Enum { enu, .. } => match found {
+                    None => found = Some(*enu),
+                    Some(prev) if prev == *enu => {}
+                    Some(_) => return None,
+                },
+                _ => return None,
+            }
+        }
+        let enu = found?;
+        let ty = LirType::Enum(enu);
+        let dst = self.local(ty.clone());
+        self.emit_copy(dst, orig_sv, span);
+        Some((dst, ty))
+    }
+
     pub(super) fn lower_switch(
         &mut self,
         scrut: &A::Spanned<A::Expr>,
         cases: &[A::SwitchCase],
         default: &Option<Vec<A::Spanned<A::Stmt>>>,
     ) -> Result<(), Diagnostic> {
-        let (sv, _) = self.lower_expr(&scrut.node, scrut.span)?;
-        self.deny_tuple(sv, "as a switch scrutinee", scrut.span)?;
-        let scrut_ty = self.func.locals[sv as usize].clone();
-        let orig_sv = sv;
-        let sv = if scrut_ty == LirType::Any {
-            self.unbox_operand(sv, scrut.span)
+        let (sv0, _) = self.lower_expr(&scrut.node, scrut.span)?;
+        self.deny_tuple(sv0, "as a switch scrutinee", scrut.span)?;
+        let mut scrut_ty = self.func.locals[sv0 as usize].clone();
+        let orig_sv = sv0;
+        let mut sv = if scrut_ty == LirType::Any {
+            self.unbox_operand(sv0, scrut.span)
         } else {
-            sv
+            sv0
         };
         let mut case_bbs = Vec::with_capacity(cases.len());
         let mut pats = Vec::with_capacity(cases.len());
         for c in cases {
             case_bbs.push(self.new_block());
             pats.push(self.lower_pattern(&c.pattern, orig_sv, &scrut_ty)?);
+        }
+        if let Some((retyped, ty)) = self.retype_enum_scrutinee(orig_sv, &scrut_ty, &pats, scrut.span) {
+            sv = retyped;
+            scrut_ty = ty;
+            pats.clear();
+            for c in cases {
+                pats.push(self.lower_pattern(&c.pattern, orig_sv, &scrut_ty)?);
+            }
         }
         let mut default_dead = false;
         if default.is_none() {
@@ -1994,16 +2048,48 @@ impl<'a> Builder<'a> {
                 }
             }
             if let A::Pattern::Enum { path, args } = &c.pattern {
-                let payload_tys = self
-                    .variant_of_path_typed(path, &scrut_ty)
+                let resolved = self.variant_of_path_typed(path, &scrut_ty);
+                let payload_tys = resolved
                     .map(|(enu, vi)| self.module.enums[enu].variants[vi].payload.clone())
                     .unwrap_or_default();
+                let precise_override: Option<LirType> = resolved.and_then(|(enu, vi)| {
+                    let desc = &self.module.enums[enu];
+                    if desc.name != "std.prelude.Result" {
+                        return None;
+                    }
+                    match desc.variants[vi].name.as_str() {
+                        "Ok" => self
+                            .precise
+                            .get(&orig_sv)
+                            .cloned()
+                            .or_else(|| self.local_targs.get(&orig_sv).and_then(|a| a.first().cloned())),
+                        "Err" => self
+                            .precise_err
+                            .get(&orig_sv)
+                            .cloned()
+                            .or_else(|| self.local_targs.get(&orig_sv).and_then(|a| a.get(1).cloned())),
+                        _ => None,
+                    }
+                });
                 for (i, a) in args.iter().enumerate() {
                     if let A::Pattern::Literal(e) = a {
                         if let A::Expr::Ident(name) = &e.node {
-                            let ty = payload_tys.get(i).cloned().unwrap_or(LirType::Any);
+                            let slot = payload_tys.get(i).cloned().unwrap_or(LirType::Any);
+                            let ty = if i == 0 {
+                                precise_override.clone().unwrap_or_else(|| slot.clone())
+                            } else {
+                                slot.clone()
+                            };
                             let dst = self.local(ty.clone());
-                            self.emit(Instr::EnumPayload { span: scrut.span, dst, scrut: sv, index: i });
+                            if ty != slot
+                                && matches!(ty, LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str)
+                            {
+                                let raw = self.local(slot);
+                                self.emit(Instr::EnumPayload { span: scrut.span, dst: raw, scrut: sv, index: i });
+                                self.emit_any_unbox(dst, raw, scrut.span);
+                            } else {
+                                self.emit(Instr::EnumPayload { span: scrut.span, dst, scrut: sv, index: i });
+                            }
                             self.def(name.clone(), dst, simple_of(&ty), ty);
                         }
                     }
@@ -2078,6 +2164,7 @@ impl<'a> Builder<'a> {
         dst: &mut Option<Local>,
         dst_ty: &mut Option<LirType>,
         precise: Option<&LirType>,
+        precise_err: Option<&LirType>,
         span: Span,
     ) -> Result<(), Diagnostic> {
         self.set_current(case_bb);
@@ -2089,22 +2176,28 @@ impl<'a> Builder<'a> {
             }
         }
         if let Some(A::Pattern::Enum { path, args }) = pattern {
-            let (payload_tys, precise_ok) = match self.variant_of_path_typed(path, scrut_ty) {
+            let (payload_tys, precise_override) = match self.variant_of_path_typed(path, scrut_ty) {
                 Some((enu, vi)) => {
                     let desc = &self.module.enums[enu];
-                    let ok_payload = desc.name == "std.prelude.Result"
-                        && desc.variants[vi].name == "Ok"
-                        && precise.is_some();
-                    (desc.variants[vi].payload.clone(), ok_payload)
+                    let chosen = if desc.name == "std.prelude.Result" {
+                        match desc.variants[vi].name.as_str() {
+                            "Ok" => precise.cloned(),
+                            "Err" => precise_err.cloned(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (desc.variants[vi].payload.clone(), chosen)
                 }
-                None => (Vec::new(), false),
+                None => (Vec::new(), None),
             };
             for (i, a) in args.iter().enumerate() {
                 if let A::Pattern::Literal(e) = a {
                     if let A::Expr::Ident(name) = &e.node {
                         let slot = payload_tys.get(i).cloned().unwrap_or(LirType::Any);
-                        let ty = if i == 0 && precise_ok {
-                            precise.cloned().unwrap_or(slot.clone())
+                        let ty = if i == 0 {
+                            precise_override.clone().unwrap_or(slot.clone())
                         } else {
                             slot.clone()
                         };
@@ -2172,6 +2265,9 @@ impl<'a> Builder<'a> {
                 if let Some(p) = self.precise.get(&tv).cloned() {
                     self.precise.insert(d, p);
                 }
+                if let Some(p) = self.precise_err.get(&tv).cloned() {
+                    self.precise_err.insert(d, p);
+                }
             }
             (Some(t), Some(d)) if t == tv_ty => {
                 self.emit_copy(d, tv, span);
@@ -2199,21 +2295,38 @@ impl<'a> Builder<'a> {
         default: &Option<A::SwitchExprBody>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
-        let (sv, _) = self.lower_expr(scrut, scrut_span)?;
-        self.deny_tuple(sv, "as a switch scrutinee", scrut_span)?;
-        let scrut_ty = self.func.locals[sv as usize].clone();
-        let orig_sv = sv;
-        let precise = self.precise.get(&orig_sv).cloned();
-        let sv = if scrut_ty == LirType::Any {
-            self.unbox_operand(sv, scrut_span)
+        let (sv0, _) = self.lower_expr(scrut, scrut_span)?;
+        self.deny_tuple(sv0, "as a switch scrutinee", scrut_span)?;
+        let mut scrut_ty = self.func.locals[sv0 as usize].clone();
+        let orig_sv = sv0;
+        let precise = self.precise.get(&orig_sv).cloned().or_else(|| {
+            self.local_targs
+                .get(&orig_sv)
+                .and_then(|a| a.first().cloned())
+        });
+        let precise_err = self.precise_err.get(&orig_sv).cloned().or_else(|| {
+            self.local_targs
+                .get(&orig_sv)
+                .and_then(|a| a.get(1).cloned())
+        });
+        let mut sv = if scrut_ty == LirType::Any {
+            self.unbox_operand(sv0, scrut_span)
         } else {
-            sv
+            sv0
         };
         let mut case_bbs = Vec::with_capacity(cases.len());
         let mut pats = Vec::with_capacity(cases.len());
         for c in cases {
             case_bbs.push(self.new_block());
             pats.push(self.lower_pattern(&c.pattern, orig_sv, &scrut_ty)?);
+        }
+        if let Some((retyped, ty)) = self.retype_enum_scrutinee(orig_sv, &scrut_ty, &pats, scrut_span) {
+            sv = retyped;
+            scrut_ty = ty;
+            pats.clear();
+            for c in cases {
+                pats.push(self.lower_pattern(&c.pattern, orig_sv, &scrut_ty)?);
+            }
         }
         if default.is_none() {
             if let LirType::Enum(enu) = &scrut_ty {
@@ -2279,6 +2392,7 @@ impl<'a> Builder<'a> {
                 &mut dst,
                 &mut dst_ty,
                 precise.as_ref(),
+                precise_err.as_ref(),
                 span,
             )?;
             if self.failed {
@@ -2291,7 +2405,7 @@ impl<'a> Builder<'a> {
         if let Some(d) = default {
             self.lower_switch_arm_value(
                 scrut, None, None, d, sv, &scrut_ty, scrut_span, default_bb, default_bb, merge,
-                &mut dst, &mut dst_ty, precise.as_ref(), span,
+                &mut dst, &mut dst_ty, precise.as_ref(), precise_err.as_ref(), span,
             )?;
             if self.failed {
                 match self.diags.last().cloned() {

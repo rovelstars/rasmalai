@@ -249,6 +249,53 @@ fn err_try_on_non_result() {
 }
 
 #[test]
+fn err_payload_variant_switch_matches_on_all_backends() {
+    check_stdout_everywhere(
+        "enum RequestAdapterError {\n\
+            NotFound,\n\
+            PermissionDenied,\n\
+        }\n\
+        fn fail(): Result<Int, RequestAdapterError> {\n\
+            return Result.Err(RequestAdapterError.PermissionDenied);\n\
+        }\n\
+        fn Main(): Int {\n\
+            let r: Result<Int, RequestAdapterError> = fail();\n\
+            switch r {\n\
+                case .Ok(v):\n\
+                    println!(v);\n\
+                    pass;\n\
+                case .Err(e):\n\
+                    switch e {\n\
+                        case .NotFound:\n\
+                            println!(1);\n\
+                            pass;\n\
+                        case .PermissionDenied:\n\
+                            println!(2);\n\
+                            pass;\n\
+                        default:\n\
+                            println!(0);\n\
+                            pass;\n\
+                    }\n\
+                    pass;\n\
+            }\n\
+            let n = switch r {\n\
+                case .Ok(v): 10\n\
+                case .Err(e):\n\
+                    switch e {\n\
+                        case .NotFound: 20\n\
+                        case .PermissionDenied: 30\n\
+                        default: 0\n\
+                    }\n\
+            };\n\
+            println!(n);\n\
+            return 0;\n\
+        }\n",
+        "2\n30\n",
+        "errpayload",
+    );
+}
+
+#[test]
 fn err_try_in_int_fn() {
     check_fails_with(
         "fn Main(): Int {\n\

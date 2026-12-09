@@ -1641,6 +1641,24 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
+                if let Some(arg) = result_err_arg(&rt) {
+                    let bare_param = arg.fn_sig.is_none()
+                        && arg.args.is_empty()
+                        && arg.tuple.is_empty()
+                        && arg.path.len() == 1
+                        && self.generic_fns.get(&fname).map(|g| g.tparams.iter().any(|p| p == &arg.path[0])).or_else(|| {
+                            let short = short_name(&fname).to_string();
+                            self.generic_fns.get(&short).map(|g| g.tparams.iter().any(|p| p == &arg.path[0]))
+                        }).unwrap_or(false);
+                    if !bare_param {
+                        let pt = self.resolve_here(arg);
+                        if !matches!(pt, LirType::Any | LirType::Null) && type_resolved(self.module, &pt) {
+                            for d in &dsts {
+                                self.precise_err.insert(*d, pt.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
         if is_range_ret {
@@ -1892,6 +1910,16 @@ impl<'a> Builder<'a> {
             if let Some(rt) = raw_tys.first().cloned() {
                 if !matches!(rt, LirType::Any | LirType::Null) {
                     self.precise.insert(dst, rt);
+                }
+            }
+        }
+        if ename == "std.prelude.Result"
+            && self.module.enums[enu].variants[variant].name == "Err"
+            && raw_tys.len() == 1
+        {
+            if let Some(rt) = raw_tys.first().cloned() {
+                if !matches!(rt, LirType::Any | LirType::Null) {
+                    self.precise_err.insert(dst, rt);
                 }
             }
         }

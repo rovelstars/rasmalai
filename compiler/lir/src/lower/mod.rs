@@ -259,6 +259,16 @@ fn option_arg(t: &A::Type) -> Option<&A::Type> {
     }
 }
 
+fn result_err_arg(t: &A::Type) -> Option<&A::Type> {
+    let is_result = t.path.len() == 1 && matches!(short_name(&t.path[0]), "Result")
+        || t.path.join(".") == "std.prelude.Result";
+    if is_result && t.args.len() == 2 {
+        t.args.get(1)
+    } else {
+        None
+    }
+}
+
 // Result tags for cross-thread transport. Values mirror
 // runtime::native TAG_* (lir must not depend on runtime): 0 Int, 1 Bool,
 // 2 Float, 3 String, 6 Null. Unannotated/opaque types map to Null: only
@@ -640,6 +650,7 @@ struct Builder<'a> {
     nub_fields: &'a BTreeSet<String>,
     nub: BTreeSet<Local>,
     precise: BTreeMap<Local, LirType>,
+    precise_err: BTreeMap<Local, LirType>,
     local_targs: BTreeMap<Local, Vec<LirType>>,
     expected_specialization: Option<(String, Vec<String>)>,
     var_targs: BTreeMap<String, Vec<LirType>>,

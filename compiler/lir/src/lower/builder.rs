@@ -66,6 +66,7 @@ impl<'a> Builder<'a> {
             nub_fields,
             nub: BTreeSet::new(),
             precise: BTreeMap::new(),
+            precise_err: BTreeMap::new(),
             local_targs: BTreeMap::new(),
             expected_specialization: None,
             var_targs: BTreeMap::new(),
@@ -347,6 +348,9 @@ impl<'a> Builder<'a> {
         if dst != src {
             if let Some(pt) = self.precise.get(&src).cloned() {
                 self.precise.insert(dst, pt);
+            }
+            if let Some(pt) = self.precise_err.get(&src).cloned() {
+                self.precise_err.insert(dst, pt);
             }
             let dto = matches!(self.func.locals.get(dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Error));
             let sto = matches!(self.func.locals.get(src as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Error));
