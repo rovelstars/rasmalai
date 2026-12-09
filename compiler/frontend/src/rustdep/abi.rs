@@ -5592,6 +5592,10 @@ fn lower_param(
                 rnx_params.push(format!("{name}: {}", resolved_opaque_class_name(&info.rnx_name, opaques)));
                 rnx_args.push(format!("{name}.handle"));
                 *needs_plain_fn = true;
+                let short = path.last().map(String::as_str).unwrap_or(name);
+                if !trait_impls.iter().any(|(tr, ty)| tr == "Copy" && ty == short) {
+                    consumed.push(name.to_string());
+                }
                 return true;
             }
             if let Some(info) = struct_for(ty, structs) {
@@ -5622,6 +5626,10 @@ fn lower_param(
                 rnx_params.push(format!("{name}: {}", resolved_opaque_class_name(&info.rnx_name, opaques)));
                 rnx_args.push(format!("{name}.handle"));
                 *needs_plain_fn = true;
+                let short = path.last().map(String::as_str).unwrap_or(name);
+                if !trait_impls.iter().any(|(tr, ty)| tr == "Copy" && ty == short) {
+                    consumed.push(name.to_string());
+                }
                 return true;
             }
             false
@@ -11435,11 +11443,19 @@ pub fn lower_module_with_shared_enums(
             let call = if let Some(trait_path) = &item.impl_trait {
                 let trait_path = if let Some(rest) = trait_path.strip_prefix("crate::") {
                     let first = rest.split("::").next().unwrap_or(rest);
-                    if first == module { trait_path.clone() } else { format!("crate::{module}::{rest}") }
+                    let owner_crate = traits.iter()
+                        .find(|def| def.name == first)
+                        .and_then(|def| def.crate_name.clone())
+                        .unwrap_or_else(|| module.to_string());
+                    if first == module { trait_path.clone() } else { format!("crate::{owner_crate}::{rest}") }
                 } else if trait_path.contains("::") {
                     trait_path.clone()
                 } else {
-                    format!("crate::{module}::{trait_path}")
+                    let owner_crate = traits.iter()
+                        .find(|def| def.name.as_str() == trait_path.as_str())
+                        .and_then(|def| def.crate_name.clone())
+                        .unwrap_or_else(|| module.to_string());
+                    format!("crate::{owner_crate}::{trait_path}")
                 };
                 let mut owner_generics = vec!["'static".to_string(); item.generic_lifetimes];
                 owner_generics.extend(impl_types.iter().cloned());
@@ -14497,6 +14513,55 @@ mod tests {
     }
 
     #[test]
+    fn reexported_trait_method_uses_the_defining_crate_path() {
+        let mut window = item("Window", Vec::new(), None);
+        window.kind = RustItemKind::Struct;
+        window.path = vec!["Window".to_string()];
+        window.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        });
+        let mut handle = item("RawWindowHandle", Vec::new(), None);
+        handle.kind = RustItemKind::Struct;
+        handle.path = vec!["RawWindowHandle".to_string()];
+        handle.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        });
+        let mut method = item(
+            "raw_window_handle",
+            vec![("self".to_string(), RnxTy::Ref { mutable: false, inner: Box::new(named("Self")) })],
+            Some(named("RawWindowHandle")),
+        );
+        method.kind = RustItemKind::Method;
+        method.owner = Some("Window".to_string());
+        method.impl_trait = Some("HasRawWindowHandle".to_string());
+        method.path = vec!["Window".to_string()];
+        let def = TraitDef {
+            crate_name: Some("raw_window_handle".to_string()),
+            name: "HasRawWindowHandle".to_string(),
+            path: vec!["HasRawWindowHandle".to_string()],
+            rust_path: "crate::raw_window_handle::HasRawWindowHandle".to_string(),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods: Vec::new(),
+            supertraits: Vec::new(),
+            doc: String::new(),
+        };
+        let lowered = lower_module("winit", &[window, handle, method], &[def], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let f = lowered.fns.iter().find(|f| f.rnx_name == "rawWindowHandle").unwrap();
+        assert!(
+            f.bridge_code.contains("<crate::winit::Window as crate::raw_window_handle::HasRawWindowHandle>::raw_window_handle"),
+            "{}",
+            f.bridge_code
+        );
+    }
+
+    #[test]
     fn facade_params_sharing_a_type_name_are_not_type_params() {
         let mut ty = item("Counting", Vec::new(), None);
         ty.path = vec!["Counting".to_string()];
@@ -14841,6 +14906,89 @@ mod tests {
         let (fns, _) = lower_items("probe", &items, &[]);
         let consume_fn = fns.iter().find(|f| f.rnx_name == "consume").unwrap();
         assert!(consume_fn.bridge_code.contains("crate::probe::Outer { inner: crate::probe::Inner { x:"), "{}", consume_fn.bridge_code);
+    }
+
+    #[test]
+    fn by_value_opaque_param_is_invalidated_after_native_call() {
+        let mut attrs = item("WindowAttributes", Vec::new(), None);
+        attrs.kind = RustItemKind::Struct;
+        attrs.path = vec!["WindowAttributes".to_string()];
+        attrs.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        });
+        let mut el = item("ActiveEventLoop", Vec::new(), None);
+        el.kind = RustItemKind::Struct;
+        el.path = vec!["ActiveEventLoop".to_string()];
+        el.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        });
+        let mut window = item("Window", Vec::new(), None);
+        window.kind = RustItemKind::Struct;
+        window.path = vec!["Window".to_string()];
+        window.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        });
+        let mut create = item(
+            "create_window",
+            vec![
+                ("self".to_string(), RnxTy::Ref { mutable: false, inner: Box::new(named("Self")) }),
+                ("window_attributes".to_string(), named("WindowAttributes")),
+            ],
+            Some(named("Window")),
+        );
+        create.kind = RustItemKind::Method;
+        create.owner = Some("ActiveEventLoop".to_string());
+        create.path = vec!["ActiveEventLoop".to_string()];
+        let lowered = lower_module("probe", &[attrs, el, window, create], &[], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let call = lowered.fns.iter().find(|f| f.rnx_name == "createWindow").unwrap();
+        assert!(call.bridge_code.contains("std::ptr::read((window_attributes as usize)"), "{}", call.bridge_code);
+        assert!(call.wrapper_body.contains("window_attributes.handle = 0"), "{}", call.wrapper_body);
+    }
+
+    #[test]
+    fn copy_opaque_param_keeps_its_handle_after_native_call() {
+        let mut attrs = item("NodeId", Vec::new(), None);
+        attrs.kind = RustItemKind::Struct;
+        attrs.path = vec!["NodeId".to_string()];
+        attrs.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        });
+        attrs.trait_impls = std::sync::Arc::new(BTreeSet::from([(
+            "Copy".to_string(),
+            "NodeId".to_string(),
+        )]));
+        let mut tree = item("Tree", Vec::new(), None);
+        tree.kind = RustItemKind::Struct;
+        tree.path = vec!["Tree".to_string()];
+        tree.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            all_public: false,
+        });
+        let mut add = item(
+            "add_child",
+            vec![
+                ("self".to_string(), RnxTy::Ref { mutable: false, inner: Box::new(named("Self")) }),
+                ("parent".to_string(), named("NodeId")),
+            ],
+            Some(RnxTy::I32),
+        );
+        add.kind = RustItemKind::Method;
+        add.owner = Some("Tree".to_string());
+        add.path = vec!["Tree".to_string()];
+        let lowered = lower_module("probe", &[attrs, tree, add], &[], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        let call = lowered.fns.iter().find(|f| f.rnx_name == "addChild").unwrap();
+        assert!(!call.wrapper_body.contains("parent.handle = 0"), "{}", call.wrapper_body);
     }
 
     #[test]
