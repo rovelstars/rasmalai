@@ -4878,7 +4878,7 @@ mod tests {
         );
         let overrides = crate::config::resolve::CliOverrides::default();
         let resolved = c.resolve("release", &overrides).unwrap();
-        assert_eq!(resolved.lto(), LtoMode::Fat);
+        assert_eq!(resolved.lto(), LtoMode::Thin);
         assert_eq!(resolved.backtrace(), BacktraceMode::Auto);
         assert_eq!(
             resolved.fingerprint(),

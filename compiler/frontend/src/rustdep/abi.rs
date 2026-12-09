@@ -3734,6 +3734,7 @@ pub enum ConstructorParamKind {
     String,
     Opaque,
     MutBytes,
+    BoxedTraitObject,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3743,6 +3744,29 @@ pub struct ConstructorParam {
     pub rnx_type: String,
     pub slot: Slot,
     pub kind: ConstructorParamKind,
+    pub trait_path: Option<String>,
+}
+
+thread_local! {
+    static TYPE_IDENTITIES: std::cell::RefCell<BTreeMap<String, (String, String)>> =
+        std::cell::RefCell::new(BTreeMap::new());
+}
+
+pub fn set_type_identities(identities: BTreeMap<String, (String, String)>) {
+    TYPE_IDENTITIES.with(|cell| *cell.borrow_mut() = identities);
+}
+
+fn type_identity(name: &str) -> Option<(String, String)> {
+    TYPE_IDENTITIES.with(|cell| cell.borrow().get(name).cloned())
+}
+
+fn is_rust_path(text: &str) -> bool {
+    !text.is_empty()
+        && text.split("::").all(|segment| {
+            !segment.is_empty()
+                && (segment.as_bytes()[0].is_ascii_alphabetic() || segment.as_bytes()[0] == b'_')
+                && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3789,24 +3813,38 @@ pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, S
         {
             return Err(format!("parameter name `{name}` is not a Rust identifier"));
         }
-        let (rust_type, rnx_type, slot, kind): (String, String, Slot, ConstructorParamKind) = match ty {
-            "f64" => ("f64".into(), "Float".into(), Slot::Float, ConstructorParamKind::Scalar),
-            "i64" => ("i64".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar),
-            "u8" => ("u8".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar),
-            "u16" => ("u16".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar),
-            "usize" => ("usize".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar),
-            "bool" => ("bool".into(), "Bool".into(), Slot::Int, ConstructorParamKind::Scalar),
-            "str" => ("str".into(), "String".into(), Slot::Int, ConstructorParamKind::String),
-            "String" => ("String".into(), "String".into(), Slot::Int, ConstructorParamKind::String),
-            "&mut [u8]" => ("&mut [u8]".into(), "UInt8View".into(), Slot::Int, ConstructorParamKind::MutBytes),
-            "&[u8]" => {
-                return Err("immutable byte slices are not supported in constructors; use `&mut [u8]`".to_string());
-            }
-            _ if is_simple_rust_type(ty) && primitive_ty(ty).is_none() => (ty.to_string(), rnx_type_name(ty), Slot::Int, ConstructorParamKind::Opaque),
-            _ => {
-                return Err(format!(
-                    "unsupported parameter type `{ty}` (expected f64, i64, u8, u16, usize, bool, str, String, an opaque type name, or &mut [u8] for constructors)"
-                ));
+        let boxed_trait = ty.split_once(" as Box<dyn ").and_then(|(concrete, rest)| {
+            let trait_path = rest.strip_suffix('>')?.trim();
+            let concrete = concrete.trim();
+            (is_rust_path(concrete) && is_rust_path(trait_path))
+                .then(|| (concrete.to_string(), trait_path.to_string()))
+        });
+        let (rust_type, rnx_type, slot, kind, trait_path): (String, String, Slot, ConstructorParamKind, Option<String>) = if let Some((concrete, trait_name)) = boxed_trait {
+            let last = concrete.rsplit("::").next().unwrap_or(&concrete);
+            let rnx_type = type_identity(last)
+                .map(|(canonical, _)| canonical)
+                .unwrap_or_else(|| rnx_type_name(last));
+            (concrete, rnx_type, Slot::Int, ConstructorParamKind::BoxedTraitObject, Some(trait_name))
+        } else {
+            match ty {
+                "f64" => ("f64".into(), "Float".into(), Slot::Float, ConstructorParamKind::Scalar, None),
+                "i64" => ("i64".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar, None),
+                "u8" => ("u8".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar, None),
+                "u16" => ("u16".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar, None),
+                "usize" => ("usize".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar, None),
+                "bool" => ("bool".into(), "Bool".into(), Slot::Int, ConstructorParamKind::Scalar, None),
+                "str" => ("str".into(), "String".into(), Slot::Int, ConstructorParamKind::String, None),
+                "String" => ("String".into(), "String".into(), Slot::Int, ConstructorParamKind::String, None),
+                "&mut [u8]" => ("&mut [u8]".into(), "UInt8View".into(), Slot::Int, ConstructorParamKind::MutBytes, None),
+                "&[u8]" => {
+                    return Err("immutable byte slices are not supported in constructors; use `&mut [u8]`".to_string());
+                }
+                _ if is_simple_rust_type(ty) && primitive_ty(ty).is_none() => (ty.to_string(), rnx_type_name(ty), Slot::Int, ConstructorParamKind::Opaque, None),
+                _ => {
+                    return Err(format!(
+                        "unsupported parameter type `{ty}` (expected f64, i64, u8, u16, usize, bool, str, String, an opaque type name, `Concrete as Box<dyn Trait>`, or &mut [u8] for constructors)"
+                    ));
+                }
             }
         };
         if params.iter().any(|param| param.name == name) {
@@ -3818,6 +3856,7 @@ pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, S
             rnx_type: rnx_type.to_string(),
             slot,
             kind,
+            trait_path,
         });
     }
     Ok(ConstructorSignature { params, result })
@@ -10310,6 +10349,16 @@ fn opaque_constructor_fns(
                     ConstructorParamKind::Opaque => {
                         format!("*Box::from_raw({} as *mut _)", param.name)
                     }
+                    ConstructorParamKind::BoxedTraitObject => {
+                        let concrete_path = if param.rust_type.contains("::") {
+                            param.rust_type.clone()
+                        } else {
+                            type_identity(&param.rust_type)
+                                .map(|(_, path)| path)
+                                .unwrap_or_else(|| param.rust_type.clone())
+                        };
+                        format!("Box::new(*Box::from_raw({} as *mut {}))", param.name, concrete_path)
+                    }
                     ConstructorParamKind::MutBytes => {
                         let handle = param.name.as_str();
                         format!(
@@ -10355,6 +10404,7 @@ fn opaque_constructor_fns(
                         vec![format!("{}_ptr: Int", param.name), format!("{}_len: Int", param.name)]
                     } else if param.kind == ConstructorParamKind::MutBytes
                         || param.kind == ConstructorParamKind::Opaque
+                        || param.kind == ConstructorParamKind::BoxedTraitObject
                     {
                         vec![format!("{}: Int", param.name)]
                     } else {
@@ -10372,7 +10422,7 @@ fn opaque_constructor_fns(
                     ConstructorParamKind::MutBytes => {
                         prelude.push_str(&format!("    let {}_handle: Int = {}.handle()\n", param.name, param.name));
                     }
-                    ConstructorParamKind::Opaque => {
+                    ConstructorParamKind::Opaque | ConstructorParamKind::BoxedTraitObject => {
                         prelude.push_str(&format!("    let {}_handle: Int = {}.handle\n", param.name, param.name));
                     }
                     ConstructorParamKind::String => {
@@ -10385,7 +10435,7 @@ fn opaque_constructor_fns(
                 .iter()
                 .flat_map(|param| match param.kind {
                     ConstructorParamKind::String => vec![format!("{}_ptr", param.name), format!("{}_len", param.name)],
-                    ConstructorParamKind::MutBytes | ConstructorParamKind::Opaque => vec![format!("{}_handle", param.name)],
+                    ConstructorParamKind::MutBytes | ConstructorParamKind::Opaque | ConstructorParamKind::BoxedTraitObject => vec![format!("{}_handle", param.name)],
                     ConstructorParamKind::Scalar => vec![param.name.clone()],
                 })
                 .collect::<Vec<_>>();
@@ -10403,7 +10453,7 @@ fn opaque_constructor_fns(
             let none_check = if nullable { "    if result == 0 { return null }\n" } else { "" };
             let consumed = params
                 .iter()
-                .filter(|param| param.kind == ConstructorParamKind::Opaque)
+                .filter(|param| param.kind == ConstructorParamKind::Opaque || param.kind == ConstructorParamKind::BoxedTraitObject)
                 .map(|param| format!("    {}.handle = 0\n", param.name))
                 .collect::<String>();
             let epilogue = if params.iter().any(|param| param.kind == ConstructorParamKind::MutBytes) {
@@ -10637,7 +10687,25 @@ fn opaque_method_fns(
                 .map(|(prefix, _)| prefix.to_string())
                 .unwrap_or_default();
             let call = if let Some(path) = &parsed.call_override {
-                format!("{path}({})", call_args.join(", "))
+                if path.contains('{') {
+                    if path.contains("{self}") && parsed.receiver == MethodReceiver::None {
+                        unsupported.push(UnsupportedItem {
+                            module_path: vec![module.to_string()],
+                            name: format!("{type_name}.{name}"),
+                            reason: format!(
+                                "opaqueMethods.{type_name}.{name}: call template uses `{{self}}` but the method has no receiver"
+                            ),
+                        });
+                        continue;
+                    }
+                    let mut text = path.replace("{self}", "value");
+                    for (index, arg) in call_args.iter().enumerate() {
+                        text = text.replace(&format!("{{{index}}}"), arg);
+                    }
+                    text
+                } else {
+                    format!("{path}({})", call_args.join(", "))
+                }
             } else if parsed.receiver == MethodReceiver::None && name.starts_with("from") {
                 format!("{rust_path}::from({})", call_args.join(", "))
             } else if parsed.receiver != MethodReceiver::None
@@ -13875,6 +13943,74 @@ mod tests {
             .expect("u8 constructor accepted");
         assert_eq!(signature.params.len(), 4);
         assert!(signature.params.iter().all(|param| param.rust_type == "u8" && param.rnx_type == "Int"));
+    }
+
+    #[test]
+    fn constructor_signature_accepts_boxed_trait_object() {
+        let signature = parse_constructor_signature(
+            "fn(display: ProbeHandle as Box<dyn crate::probe::HasDisplay>) -> Self",
+        )
+        .expect("boxed trait object accepted");
+        assert_eq!(signature.params.len(), 1);
+        assert_eq!(signature.params[0].kind, ConstructorParamKind::BoxedTraitObject);
+        assert_eq!(signature.params[0].rust_type, "ProbeHandle");
+        assert_eq!(
+            signature.params[0].trait_path.as_deref(),
+            Some("crate::probe::HasDisplay")
+        );
+    }
+
+    #[test]
+    fn boxed_trait_constructor_boxes_the_concrete_handle() {
+        set_type_identities(BTreeMap::from([(
+            "ProbeHandle".to_string(),
+            ("ProbeProbeHandle".to_string(), "crate::probe::ProbeHandle".to_string()),
+        )]));
+        let opaques = BTreeMap::from([("Descriptor".to_string(), opaque_info("Descriptor", "Descriptor", 0))]);
+        let externals = BTreeMap::from([("Descriptor".to_string(), "crate::probe::Descriptor".to_string())]);
+        let constructors = BTreeMap::from([(
+            "Descriptor".to_string(),
+            BTreeMap::from([(
+                "newWithDisplay".to_string(),
+                "fn(display: ProbeHandle as Box<dyn crate::probe::HasDisplay>) -> Self".to_string(),
+            )]),
+        )]);
+        let (fns, unsupported) = opaque_constructor_fns("probe", &externals, &constructors, &opaques);
+        set_type_identities(BTreeMap::new());
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert_eq!(fns.len(), 1);
+        assert!(
+            fns[0].bridge_code.contains("Box::new(*Box::from_raw(display as *mut crate::probe::ProbeHandle))"),
+            "{}",
+            fns[0].bridge_code
+        );
+        assert!(
+            fns[0].wrapper_body.contains("display: ProbeProbeHandle"),
+            "{}",
+            fns[0].wrapper_body
+        );
+        assert!(fns[0].wrapper_body.contains("display.handle = 0"), "{}", fns[0].wrapper_body);
+    }
+
+    #[test]
+    fn opaque_method_template_substitutes_receiver_and_args() {
+        let opaques = BTreeMap::from([("Descriptor".to_string(), opaque_info("Descriptor", "Descriptor", 0))]);
+        let externals = BTreeMap::from([("Descriptor".to_string(), "crate::probe::Descriptor".to_string())]);
+        let methods = BTreeMap::from([(
+            "Descriptor".to_string(),
+            BTreeMap::from([(
+                "setBackends".to_string(),
+                "fn(&mut self, backends: u32) -> Void = {self}.backends = probe::Backends::from_bits_truncate({0})".to_string(),
+            )]),
+        )]);
+        let (fns, unsupported) = opaque_method_fns("probe", &externals, &methods, &opaques);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert_eq!(fns.len(), 1);
+        assert!(
+            fns[0].bridge_code.contains("value.backends = probe::Backends::from_bits_truncate(backends as u32);"),
+            "{}",
+            fns[0].bridge_code
+        );
     }
 
     #[test]

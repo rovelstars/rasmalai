@@ -289,6 +289,33 @@ impl WorkspaceRegistry {
         &self.borrowed
     }
 
+    /// Maps each unambiguous local type name and each canonical name to its
+    /// canonical wrapper name and Rust path. Config-declared constructor
+    /// parameters name concrete types by their local name and resolve the
+    /// Rust path and canonical wrapper name through this table.
+    pub fn type_identities(&self) -> BTreeMap<String, (String, String)> {
+        let mut canonicals_by_local: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for entry in self.types.values() {
+            canonicals_by_local
+                .entry(entry.rnx_name.clone())
+                .or_default()
+                .insert(entry.canonical_name.clone());
+        }
+        let mut out = BTreeMap::new();
+        for entry in self.types.values() {
+            if canonicals_by_local
+                .get(&entry.rnx_name)
+                .is_some_and(|canonicals| canonicals.len() == 1)
+            {
+                out.entry(entry.rnx_name.clone())
+                    .or_insert_with(|| (entry.canonical_name.clone(), entry.rust_path.clone()));
+            }
+            out.entry(entry.canonical_name.clone())
+                .or_insert_with(|| (entry.canonical_name.clone(), entry.rust_path.clone()));
+        }
+        out
+    }
+
     /// Owner-qualified name and local name of each registered value struct.
     /// Borrowers seed the qualified declaration so the same Rust type keeps one
     /// identity across crate boundaries.

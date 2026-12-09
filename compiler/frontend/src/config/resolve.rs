@@ -150,7 +150,7 @@ fn apply_overrides(config: &mut ResolvedConfig, overrides: &CliOverrides) {
 pub fn resolve_defaults(profile: &str, overrides: &CliOverrides) -> ResolvedConfig {
     let mut config = ResolvedConfig {
         profile: profile.to_string(),
-        lto: LtoMode::Fat,
+        lto: LtoMode::Thin,
         opt_level: 1,
         debug: false,
         jobs: None,
@@ -319,8 +319,8 @@ mod tests {
     fn defaults_match_current_behavior() {
         let config = resolve_defaults("release", &CliOverrides::default());
         assert_eq!(config.profile(), "release");
-        assert_eq!(config.lto(), LtoMode::Fat);
-        assert_eq!(config.bridge_lto(), LtoMode::Fat);
+        assert_eq!(config.lto(), LtoMode::Thin);
+        assert_eq!(config.bridge_lto(), LtoMode::Thin);
         assert_eq!(config.opt_level(), 1);
         assert!(!config.debug());
         assert_eq!(config.jobs(), None);
@@ -417,7 +417,7 @@ mod tests {
         }
         let project = config(ProfileSettings::default(), &[]);
         let resolved = project.resolve("release", &CliOverrides::default()).unwrap();
-        assert_eq!(resolved.lto(), LtoMode::Fat);
+        assert_eq!(resolved.lto(), LtoMode::Thin);
         assert_eq!(resolved.backtrace(), BacktraceMode::Auto);
         unsafe {
             std::env::remove_var("RNX_RUST_LTO_MODE");

@@ -928,6 +928,7 @@ fn prepare_workspace(
     module_crates: &BTreeMap<String, String>,
 ) -> PreparedWorkspace {
     let mut registry = crate::rustdep::registry::WorkspaceRegistry::build(items, traits, module_crates);
+    abi::set_type_identities(registry.type_identities());
     let mut resolved_items: BTreeMap<String, Vec<RustItem>> = items.clone();
     let mut resolved_externals = externals.clone();
     let module_order = registry.module_order(items);
