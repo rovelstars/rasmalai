@@ -1691,6 +1691,24 @@ fn lower_struct_literal(
     Some(literal)
 }
 
+fn defining_external_rust_path(def_path: &[String], module: &str, borrower_path_len: usize) -> Option<String> {
+    let marked = def_path.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX);
+    let parts: Vec<String> = if marked {
+        def_path.iter().skip(1).cloned().collect()
+    } else {
+        def_path.to_vec()
+    };
+    let first = parts.first()?;
+    let module_root = module.split(['/', ':']).next().unwrap_or(module);
+    if parts.len() < 2 || first == module_root || matches!(first.as_str(), "crate" | "std" | "core" | "alloc" | "self") {
+        return None;
+    }
+    if !marked && parts.len() <= borrower_path_len {
+        return None;
+    }
+    Some(parts.join("::"))
+}
+
 fn item_pub_paths(module: &str, item: &RustItem) -> (Vec<String>, String) {
     let external_crate = crate::rustdep::docs::item_external_crate(item);
     let mut path_parts: Vec<String> = if let Some(crate_name) = external_crate {
@@ -1708,7 +1726,9 @@ fn item_pub_paths(module: &str, item: &RustItem) -> (Vec<String>, String) {
         path_parts.pop();
     }
     path_parts.push(item.name.clone());
-    let rust_path = if external_crate.is_some() {
+    let rust_path = if let Some(defining) = defining_external_rust_path(&item.rust_def_path, module, item.path.len()) {
+        defining
+    } else if external_crate.is_some() {
         path_parts.join("::")
     } else if item.rust_def_path.first().map(String::as_str) == Some("std") {
         item.rust_def_path.join("::")
@@ -3222,7 +3242,9 @@ fn collect_opaques_with_lookup(
             };
             out.insert(key, OpaqueInfo {
                 rnx_name,
-                rust_path: if local_reexport {
+                rust_path: if generic_text.is_empty() && let Some(defining) = defining_external_rust_path(&shape_def_path, module, path.len()) {
+                    defining
+                } else if local_reexport {
                     format!("crate::{}", rust_parts.join("::"))
                 } else if external && rust_parts.len() == 1 {
                     let defining = items.iter()
@@ -4006,10 +4028,15 @@ pub enum ConstructorResult {
 pub struct ConstructorSignature {
     pub params: Vec<ConstructorParam>,
     pub result: ConstructorResult,
+    pub template: Option<String>,
 }
 
 pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, String> {
-    let signature = text.trim();
+    let (text, template) = match text.split_once('=') {
+        Some((signature, template)) => (signature.trim(), Some(template.trim().to_string())),
+        None => (text.trim(), None),
+    };
+    let signature = text;
     let Some(rest) = signature.strip_prefix("fn(") else {
         return Err("must be a signature of the form `fn(...) -> Self`".to_string());
     };
@@ -4085,6 +4112,7 @@ pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, S
             match ty {
                 "f64" => ("f64".into(), "Float".into(), Slot::Float, ConstructorParamKind::Scalar, None),
                 "i64" => ("i64".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar, None),
+                "u64" => ("u64".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar, None),
                 "u8" => ("u8".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar, None),
                 "u16" => ("u16".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar, None),
                 "usize" => ("usize".into(), "Int".into(), Slot::Int, ConstructorParamKind::Scalar, None),
@@ -4098,7 +4126,7 @@ pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, S
                 _ if is_simple_rust_type(ty) && primitive_ty(ty).is_none() => (ty.to_string(), rnx_type_name(ty), Slot::Int, ConstructorParamKind::Opaque, None),
                 _ => {
                     return Err(format!(
-                        "unsupported parameter type `{ty}` (expected f64, i64, u8, u16, usize, bool, str, String, an opaque type name, `Concrete as Box<dyn Trait + Send>`, or &mut [u8] for constructors)"
+                        "unsupported parameter type `{ty}` (expected f64, i64, u64, u8, u16, usize, bool, str, String, an opaque type name, `Concrete as Box<dyn Trait + Send>`, or &mut [u8] for constructors)"
                     ));
                 }
             }
@@ -4115,7 +4143,7 @@ pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, S
             trait_path,
         });
     }
-    Ok(ConstructorSignature { params, result })
+    Ok(ConstructorSignature { params, result, template })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4738,7 +4766,7 @@ fn facade_class_declaration(
                 .unwrap_or_else(|| facade_type(&lead.facade_result_type, first, &tparams, lead.facade_result_type_param))
         });
         let static_prefix = if lead.is_static { "static " } else { "" };
-        body.push_str(&format!("    {static_prefix}fn {name}({params}): {result_type} {{\n"));
+        body.push_str(&format!("    {static_prefix}fn {}({params}): {result_type} {{\n", rnx_ident(&name)));
         let tag_source = if lead.is_static {
             lead.facade_params.first().map(|(param, _, _)| param.clone()).unwrap_or_default()
         } else {
@@ -11223,6 +11251,7 @@ fn opaque_constructor_fns(
                         "bool" => format!("{} != 0", param.name),
                         "u8" => format!("{} as u8", param.name),
                         "u16" => format!("{} as u16", param.name),
+                        "u64" => format!("{} as u64", param.name),
                         "usize" => format!("{} as usize", param.name),
                         _ => param.name.clone(),
                     },
@@ -11232,7 +11261,24 @@ fn opaque_constructor_fns(
                 Some(index) => format!("{}::{}", &rust_path[..index], &rust_path[index..]),
                 None => rust_path.clone(),
             };
-            let construct = format!("{}::{}({})", expr_path, snake_ident(name), call_args.join(", "));
+            let construct = match &parsed.template {
+                Some(template) if template.contains("{self}") => {
+                    unsupported.push(UnsupportedItem {
+                        module_path: vec![module.to_string()],
+                        name: format!("{type_name}.{name}"),
+                        reason: format!("opaqueConstructors.{type_name}.{name}: call template uses `{{self}}` but constructors have no receiver"),
+                    });
+                    continue;
+                }
+                Some(template) => {
+                    let mut rendered = template.clone();
+                    for (index, arg) in call_args.iter().enumerate() {
+                        rendered = rendered.replace(&format!("{{{index}}}"), arg);
+                    }
+                    rendered
+                }
+                None => format!("{}::{}({})", expr_path, snake_ident(name), call_args.join(", ")),
+            };
             let bridge_code = match parsed.result {
                 ConstructorResult::Optional => format!(
                     "#[no_mangle]\npub unsafe extern \"C\" fn {symbol}({}) -> i64 {{\n    match {construct} {{\n        None => 0,\n        Some(value) => Box::into_raw(Box::new(value)) as i64,\n    }}\n}}\n\n",
@@ -11321,7 +11367,7 @@ fn opaque_constructor_fns(
             } else {
                 format!("{none_check}{consumed}    return {}.wrap(result)\n", info.rnx_name)
             };
-            let static_name = if name == "new" { "create" } else { name.as_str() };
+            let static_name = rnx_ident(name);
             let wrapper_body = format!(
                 "fn {static_name}({}): {} {{\n{prelude}    let result = 0\n    unsafe {{ result = {alias}({}) }}\n{epilogue}}}\n\n",
                 rnx_params.join(", "),
@@ -15155,6 +15201,33 @@ mod tests {
     }
 
     #[test]
+    fn u64_constructor_parameter_casts_to_u64() {
+        let signature = parse_constructor_signature("fn(id: u64) -> Self").expect("u64 constructor accepted");
+        assert_eq!(signature.params[0].rust_type, "u64");
+        let externals = BTreeMap::from([("NodeId".to_string(), "crate::accesskit::NodeId".to_string())]);
+        let opaques = BTreeMap::from([("NodeId".to_string(), opaque_info("NodeId", "NodeId", 0))]);
+        let constructors = BTreeMap::from([(
+            "NodeId".to_string(),
+            BTreeMap::from([("from".to_string(), "fn(id: u64) -> Self".to_string())]),
+        )]);
+        let (fns, unsupported) = opaque_constructor_fns("accesskit", &externals, &constructors, &opaques);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert!(fns.iter().any(|f| f.bridge_code.contains("crate::accesskit::NodeId::from(id as u64)")), "{}", fns.first().map(|f| f.bridge_code.as_str()).unwrap_or(""));
+    }
+
+    #[test]
+    fn constructor_template_supports_const_expression() {
+        let externals = BTreeMap::from([("TreeId".to_string(), "crate::accesskit::TreeId".to_string())]);
+        let opaques = BTreeMap::from([("TreeId".to_string(), opaque_info("TreeId", "TreeId", 0))]);
+        let constructors = BTreeMap::from([(
+            "TreeId".to_string(),
+            BTreeMap::from([("root".to_string(), "fn() -> Self = ::accesskit::TreeId::ROOT".to_string())]),
+        )]);
+        let (fns, unsupported) = opaque_constructor_fns("accesskit", &externals, &constructors, &opaques);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert!(fns.iter().any(|f| f.bridge_code.contains("let value = ::accesskit::TreeId::ROOT;")), "{}", fns.first().map(|f| f.bridge_code.as_str()).unwrap_or(""));
+    }
+
     fn boxed_trait_constructor_boxes_the_concrete_handle() {
         set_type_identities(BTreeMap::from([(
             "ProbeHandle".to_string(),
@@ -16044,6 +16117,45 @@ mod tests {
     }
 
     #[test]
+    fn renamed_reexport_struct_keeps_its_defining_rust_path() {
+        let mut item = RustItem {
+            name: "AccesskitTreeUpdate".to_string(),
+            kind: RustItemKind::Struct,
+            path: vec!["AccesskitTreeUpdate".to_string()],
+            rust_def_path: vec!["accesskit".to_string(), "TreeUpdate".to_string()],
+            shape: Some(TypeShape::Struct {
+                type_params: Vec::new(),
+                fields: Vec::new(),
+                all_public: true,
+            }),
+            reachable: true,
+            ..Default::default()
+        };
+        item.typed_signature = None;
+        let (structs, unsupported) = collect_structs("accesskit_winit", &[item], &[], &BTreeMap::new());
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let info = structs.get("AccesskitTreeUpdate").expect("renamed re-export struct collected");
+        assert_eq!(info.rust_path, "accesskit::TreeUpdate");
+
+        let mut local = RustItem {
+            name: "Foo".to_string(),
+            kind: RustItemKind::Struct,
+            path: vec!["event".to_string(), "Foo".to_string()],
+            rust_def_path: vec!["event".to_string(), "Foo".to_string()],
+            shape: Some(TypeShape::Struct {
+                type_params: Vec::new(),
+                fields: Vec::new(),
+                all_public: true,
+            }),
+            reachable: true,
+            ..Default::default()
+        };
+        local.typed_signature = None;
+        let (structs, _) = collect_structs("winit", &[local], &[], &BTreeMap::new());
+        let info = structs.get("Foo").expect("local submodule struct collected");
+        assert_eq!(info.rust_path, "crate::winit::event::Foo");
+    }
+
     fn qualified_by_value_param_does_not_bind_to_a_same_named_opaque() {
         let opaques = BTreeMap::from([(
             "Instance".to_string(),

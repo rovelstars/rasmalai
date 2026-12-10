@@ -1323,6 +1323,14 @@ fn prepare_workspace(
                 let mut imported = owner.clone();
                 imported.name = entry.name.clone();
                 imported.path = vec![entry.name.clone()];
+                let borrower_root = module.split('/').next().unwrap_or(module);
+                let owner_root = entry.owner_module.split('/').next().unwrap_or(&entry.owner_module);
+                if owner_root != borrower_root
+                    && imported.rust_def_path.first().map(String::as_str) != Some(crate::rustdep::docs::EXTERNAL_PREFIX)
+                {
+                    imported.rust_def_path.insert(0, owner_root.to_string());
+                    imported.rust_def_path.insert(0, crate::rustdep::docs::EXTERNAL_PREFIX.to_string());
+                }
                 crate::rustdep::registry::apply_substitutions(
                     std::slice::from_mut(&mut imported),
                     &substitutions,
