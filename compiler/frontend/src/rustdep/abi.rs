@@ -3251,7 +3251,15 @@ fn collect_opaques_with_lookup(
                 rnx_name,
                 rust_path: if generic_text.is_empty() && let Some(defining) = defining_external_rust_path(&shape_def_path, module, path.len()) {
                     defining
-                } else if external && let Some(external_path) = externals.get(&name) {
+                } else if external && let Some(external_path) = externals.get(&name).or_else(|| {
+                    let mut matches = externals.iter().filter(|(key, _)| {
+                        key.len() > name.len() && key.ends_with(&name)
+                    });
+                    match (matches.next(), matches.next()) {
+                        (Some((_, path)), None) => Some(path),
+                        _ => None,
+                    }
+                }) {
                     format!("{external_path}{generic_text}")
                 } else if local_reexport {
                     format!("crate::{}", rust_parts.join("::"))
