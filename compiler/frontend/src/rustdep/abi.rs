@@ -690,6 +690,8 @@ fn tuple_vec_view_shape(
         }
         if let RnxTy::Named { path, args } = item {
             let name = path.last().map(String::as_str).unwrap_or("");
+            if matches!(name, "NodeId" | "Node" | "AccesskitNodeId" | "AccesskitNode") {
+            }
             if args.is_empty() && let Some(info) = find_opaque_path(opaques, path, &[]) {
                 let rust_path = info.rust_path.clone();
                 from_bits.push(format!("*Box::from_raw(({raw}) as *mut {rust_path})"));

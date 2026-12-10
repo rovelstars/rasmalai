@@ -1362,6 +1362,15 @@ fn prepare_workspace(
             }
         }
     }
+    for module in &module_order {
+        let module_items = resolved_items.get_mut(module).expect("module in registry order");
+        let substitutions = registry.collect_borrows(module, module_items);
+        crate::rustdep::registry::apply_substitutions(module_items, &substitutions);
+        let borrowed = registry.borrowed_externals(module);
+        if !borrowed.is_empty() {
+            resolved_externals.entry(module.clone()).or_default().extend(borrowed);
+        }
+    }
     let mut shared_args: BTreeMap<String, BTreeSet<Vec<crate::rustdep::docs::RnxTy>>> = BTreeMap::new();
     for module_items in resolved_items.values() {
         for item in module_items {
