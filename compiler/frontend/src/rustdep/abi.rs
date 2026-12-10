@@ -9700,6 +9700,15 @@ fn substitute_callback(ty: &mut RnxTy, callbacks: &BTreeMap<String, RnxTy>) {
 }
 
 fn bounds_satisfied(item: &RustItem, rust_types: &[String], trait_impls: &BTreeSet<(String, String)>) -> bool {
+    bounds_satisfied_with_assoc(item, rust_types, trait_impls, &BTreeMap::new())
+}
+
+fn bounds_satisfied_with_assoc(
+    item: &RustItem,
+    rust_types: &[String],
+    trait_impls: &BTreeSet<(String, String)>,
+    trait_assoc_impls: &BTreeMap<(String, String, String), String>,
+) -> bool {
     let all_params: Vec<&String> = item.type_params.iter().chain(item.fn_type_params.iter()).collect();
     for (param, traits) in &item.impl_bounds {
         if item.callback_params.contains_key(param) {
@@ -9738,6 +9747,18 @@ fn bounds_satisfied(item: &RustItem, rust_types: &[String], trait_impls: &BTreeS
                 && !trait_impls.contains(&(trait_name.clone(), "*".to_string()))
             {
                 return false;
+            }
+            for ((bound_param, bound_trait, assoc), expected) in &item.assoc_bindings {
+                if bound_param != param || bound_trait != trait_name {
+                    continue;
+                }
+                let Some(actual) = trait_assoc_impls.get(&(trait_name.clone(), name.clone(), assoc.clone())) else { continue };
+                let mut wanted = expected.clone();
+                let param_names: Vec<String> = all_params.iter().map(|p| (*p).clone()).collect();
+                substitute(&mut wanted, &param_names, rust_types);
+                if actual != &wanted.ty_text() {
+                    return false;
+                }
             }
         }
     }
@@ -11987,10 +12008,10 @@ pub fn lower_module_with_shared_enums(
         let instances = instantiate(sig, item, monomorphs, &qualified_types, resolved);
         let valid_instances = instances
             .iter()
-            .filter(|(_, _, types)| bounds_satisfied(item, types, &item.trait_impls))
+            .filter(|(_, _, types)| bounds_satisfied_with_assoc(item, types, &item.trait_impls, &item.trait_assoc_impls))
             .count();
         for (suffix, mut concrete, rust_types) in instances {
-            if !bounds_satisfied(item, &rust_types, &item.trait_impls) {
+            if !bounds_satisfied_with_assoc(item, &rust_types, &item.trait_impls, &item.trait_assoc_impls) {
                 if valid_instances == 0 {
                     unsupported.push(UnsupportedItem {
                         module_path: module_segments(module, item),
@@ -18235,6 +18256,32 @@ mod tests {
         assert!(lowered.unsupported.iter().any(|e| {
             e.name == "Bad" && e.reason.contains("enum skipped") && e.reason.contains("Bad")
         }), "{:?}", lowered.unsupported);
+    }
+
+    #[test]
+    fn assoc_constraint_rejects_mismatched_implementor() {
+        let mut first = item("first", vec![("i".into(), named("I"))], Some(RnxTy::I32));
+        first.is_generic = true;
+        first.type_params = vec!["I".into()];
+        first.impl_bounds = vec![("I".into(), vec!["Iterator".into()])];
+        first.trait_bounds.insert("I".into(), "Iterator".into());
+        first.assoc_bindings.insert(
+            ("I".into(), "Iterator".into(), "Item".into()),
+            RnxTy::I32,
+        );
+        first.trait_impls = std::sync::Arc::new(BTreeSet::from([
+            ("Iterator".to_string(), "Reader".to_string()),
+        ]));
+        first.trait_assoc_impls = std::sync::Arc::new(BTreeMap::from([(
+            ("Iterator".to_string(), "Reader".to_string(), "Item".to_string()),
+            "String".to_string(),
+        )]));
+        assert!(!bounds_satisfied_with_assoc(&first, &["Reader".to_string()], &first.trait_impls, &first.trait_assoc_impls));
+        first.trait_assoc_impls = std::sync::Arc::new(BTreeMap::from([(
+            ("Iterator".to_string(), "Reader".to_string(), "Item".to_string()),
+            "I32".to_string(),
+        )]));
+        assert!(bounds_satisfied_with_assoc(&first, &["Reader".to_string()], &first.trait_impls, &first.trait_assoc_impls));
     }
 
     #[test]

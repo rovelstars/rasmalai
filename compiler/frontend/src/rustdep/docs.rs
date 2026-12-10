@@ -1316,6 +1316,7 @@ pub struct RustItem {
     pub trait_bound_args: BTreeMap<String, Vec<RnxTy>>,
     pub assoc_bindings: BTreeMap<(String, String, String), RnxTy>,
     pub trait_impls: Arc<BTreeSet<(String, String)>>,
+    pub trait_assoc_impls: Arc<BTreeMap<(String, String, String), String>>,
     pub deref_targets: BTreeSet<String>,
     pub forwarded_owner: Option<String>,
     pub alias_target: Option<String>,
@@ -1351,6 +1352,7 @@ impl Default for RustItem {
             trait_bound_args: BTreeMap::new(),
             assoc_bindings: BTreeMap::new(),
             trait_impls: Arc::new(BTreeSet::new()),
+            trait_assoc_impls: Arc::new(BTreeMap::new()),
             deref_targets: BTreeSet::new(),
             forwarded_owner: None,
             alias_target: None,
@@ -2538,6 +2540,7 @@ fn method_items(
                 trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 assoc_bindings: assoc_constraint_bindings(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 trait_impls: Arc::new(BTreeSet::new()),
+            trait_assoc_impls: Arc::new(BTreeMap::new()),
             deref_targets: BTreeSet::new(),
             forwarded_owner: None,
                 alias_target: None,
@@ -2573,6 +2576,36 @@ fn collect_assoc_bindings(index: &serde_json::Map<String, Value>) -> BTreeMap<(S
                 continue;
             }
             out.entry((owner_id.clone(), trait_short.clone(), assoc)).or_insert(bound);
+        }
+    }
+    out
+}
+
+fn collect_trait_assoc_impls(index: &serde_json::Map<String, Value>) -> BTreeMap<(String, String, String), String> {
+    let mut out: BTreeMap<(String, String, String), String> = BTreeMap::new();
+    for value in index.values() {
+        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
+        let Some(trait_value) = imp.get("trait") else { continue };
+        if trait_value.is_null() {
+            continue;
+        }
+        let trait_path = trait_value.get("path").and_then(Value::as_str).unwrap_or("");
+        let trait_short = trait_path.rsplit("::").next().unwrap_or(trait_path).to_string();
+        let ty = imp.get("for").unwrap_or(&Value::Null);
+        let ty = ty.get("resolved_path").unwrap_or(ty);
+        let Some(owner) = ty.get("path").and_then(Value::as_str)
+            .or_else(|| ty.get("name").and_then(Value::as_str))
+            .map(|path| path.rsplit("::").next().unwrap_or(path).replace(['<', '>'], ""))
+        else { continue };
+        if owner.is_empty() {
+            continue;
+        }
+        for (assoc, bound) in impl_associated_types(index, imp) {
+            if matches!(bound, RnxTy::Unsupported(_)) {
+                continue;
+            }
+            out.entry((trait_short.clone(), owner.clone(), assoc))
+                .or_insert_with(|| bound.ty_text());
         }
     }
     out
@@ -2959,6 +2992,7 @@ fn trait_method_items(
                 trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 assoc_bindings: assoc_constraint_bindings(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 trait_impls: Arc::new(BTreeSet::new()),
+            trait_assoc_impls: Arc::new(BTreeMap::new()),
             deref_targets: BTreeSet::new(),
             forwarded_owner: None,
                 alias_target: None,
@@ -3439,6 +3473,7 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
             trait_bound_args: foreign_trait_bound_args(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
             assoc_bindings: assoc_constraint_bindings(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
             trait_impls: Arc::new(BTreeSet::new()),
+            trait_assoc_impls: Arc::new(BTreeMap::new()),
             deref_targets: BTreeSet::new(),
             forwarded_owner: None,
             alias_target: None,
@@ -3485,9 +3520,11 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
         }
     }
     let trait_impls = Arc::new(collect_trait_impls(index));
+    let trait_assoc_impls = Arc::new(collect_trait_assoc_impls(index));
     let deref_targets = collect_deref_targets(index);
     for item in &mut items {
         item.trait_impls = trait_impls.clone();
+        item.trait_assoc_impls = trait_assoc_impls.clone();
         if let Some(targets) = deref_targets.get(&item.name) {
             item.deref_targets = targets.clone();
         }
