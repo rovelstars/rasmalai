@@ -1123,7 +1123,9 @@ fn lower_struct_fields(
                 } else if opaque_shapes.contains(last) || external_opaques.contains(last) && !type_params.contains(&last.to_string()) {
                     mapped.push(StructField {
                         name: name.clone(), rnx_type: safe_rnx_name(&rnx_type_name(last)), slot: Slot::Int,
-                        kind: StructFieldKind::BorrowedOpaque { rust_path: if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) {
+                        kind: StructFieldKind::BorrowedOpaque { rust_path: if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) && prefix.len() > 1 {
+                            format!("{}::{}", prefix[1..].join("::"), last)
+                        } else if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) {
                             format!("crate::{}::{}", module, last)
                         } else {
                             structs.get(&type_key(last, ref_args)).map(|info| info.rust_path.clone()).unwrap_or_else(|| named_rust_path(path, ref_args, prefix))
@@ -1292,7 +1294,9 @@ fn lower_struct_fields(
                 } else {
                     mapped.push(StructField {
                         name: name.clone(), rnx_type, slot: Slot::Int,
-                        kind: StructFieldKind::Opaque { rust_path: if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) {
+                        kind: StructFieldKind::Opaque { rust_path: if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) && prefix.len() > 1 {
+                            format!("{}::{}", prefix[1..].join("::"), last)
+                        } else if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) {
                             format!("crate::{}::{}", module, last)
                         } else {
                             structs.get(&type_key(last, named_args)).map(|info| info.rust_path.clone()).unwrap_or_else(|| named_rust_path(path, named_args, prefix))
@@ -2443,6 +2447,17 @@ fn named_used_by_value(ty: &RnxTy, name: &str, borrowed: bool) -> bool {
     }
 }
 
+fn externals_lookup<'a>(externals: &'a BTreeMap<String, String>, name: &str) -> Option<&'a String> {
+    if let Some(path) = externals.get(name) {
+        return Some(path);
+    }
+    let mut matches = externals.iter().filter(|(key, _)| key.len() > name.len() && key.ends_with(name));
+    match (matches.next(), matches.next()) {
+        (Some((_, path)), None) => Some(path),
+        _ => None,
+    }
+}
+
 fn collect_opaques_with_lookup(
     module: &str,
     items: &[RustItem],
@@ -2955,11 +2970,11 @@ fn collect_opaques_with_lookup(
         if external && path.iter().any(|part| part == "platform_impl") {
             continue;
         }
-        if external && !merged_ext_opaques.contains(&name) && !externals.contains_key(&name) && path.len() > 2 && !bitflags_iter && !public_std_path {
+        if external && !merged_ext_opaques.contains(&name) && externals_lookup(externals, &name).is_none() && path.len() > 2 && !bitflags_iter && !public_std_path {
             loud_drop(&mut unsupported, "external type has a deep definition path and cannot be named as an opaque class");
             continue;
         }
-        if external && !merged_ext_opaques.contains(&name) && !externals.contains_key(&name) && !public_std_path && !bitflags_iter && path.len() < 2 && !entry_names.contains(&name) {
+        if external && !merged_ext_opaques.contains(&name) && externals_lookup(externals, &name).is_none() && !public_std_path && !bitflags_iter && path.len() < 2 && !entry_names.contains(&name) {
             loud_drop(&mut unsupported, "external type has no public re-export path and cannot be named as an opaque class");
             continue;
         }
@@ -3251,15 +3266,9 @@ fn collect_opaques_with_lookup(
                 rnx_name,
                 rust_path: if generic_text.is_empty() && let Some(defining) = defining_external_rust_path(&shape_def_path, module, path.len()) {
                     defining
-                } else if external && let Some(external_path) = externals.get(&name).or_else(|| {
-                    let mut matches = externals.iter().filter(|(key, _)| {
-                        key.len() > name.len() && key.ends_with(&name)
-                    });
-                    match (matches.next(), matches.next()) {
-                        (Some((_, path)), None) => Some(path),
-                        _ => None,
-                    }
-                }) {
+                } else if external && let Some(external_path) = externals_lookup(externals, &name) {
+                    let external_path = external_path.clone();
+                    let external_path = &external_path;
                     format!("{external_path}{generic_text}")
                 } else if local_reexport {
                     format!("crate::{}", rust_parts.join("::"))
