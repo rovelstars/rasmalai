@@ -920,6 +920,26 @@ pub fn generate_build_layout(
     std::fs::write(staged.join("bridge.rnx"), &bridge).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot write bridge.rnx: {e}"))
     })?;
+    fn copy_unsupported(base: &Path, dir: &Path, staged: &Path) -> Result<(), Diagnostic> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                copy_unsupported(base, &path, staged)?;
+            } else if path.file_name().is_some_and(|name| name.to_string_lossy().ends_with(".unsupported.md")) {
+                let relative = path.strip_prefix(base).unwrap_or(&path);
+                let target = staged.join(relative);
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::copy(&path, &target).map_err(|e| {
+                    Diagnostic::new(Code::E108, format!("cannot copy unsupported report: {e}"))
+                })?;
+            }
+        }
+        Ok(())
+    }
+    copy_unsupported(wrapper_dir, wrapper_dir, &staged)?;
     for (module, names) in shims {
         let depth = module.matches('/').count();
         let bridge_path = if depth == 0 {

@@ -12607,6 +12607,15 @@ pub fn lower_module_with_shared_enums(
                     info.rnx_name == owner || info.facade_name == owner
                 })
         }) {
+            unsupported.push(UnsupportedItem {
+                module_path: module_segments(module, item),
+                name: item.name.clone(),
+                reason: format!(
+                    "trait method dropped: owner `{}` has no generated opaque class for trait `{}`",
+                    item.owner.as_deref().unwrap_or("?"),
+                    item.impl_trait.as_deref().unwrap_or("?"),
+                ),
+            });
             continue;
         }
         let all_type_params: Vec<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
@@ -12646,6 +12655,18 @@ pub fn lower_module_with_shared_enums(
             continue;
         }
         let instances = instantiate(sig, item, monomorphs, &qualified_types, resolved);
+        if instances.is_empty() {
+            unsupported.push(UnsupportedItem {
+                module_path: module_segments(module, item),
+                name: item.name.clone(),
+                reason: if all_type_params.is_empty() {
+                    "reachable item produced no generated fn (no monomorph instances)".to_string()
+                } else {
+                    format!("generic item needs monomorphs for type parameters {}", all_type_params.join(", "))
+                },
+            });
+            continue;
+        }
         let valid_instances = instances
             .iter()
             .filter(|(_, _, types)| bounds_satisfied_with_assoc(item, types, &item.trait_impls, &item.trait_assoc_impls))
@@ -13709,6 +13730,32 @@ pub fn lower_module_with_shared_enums(
                 " {\n    let __rnx_keep_bufs: Array<ByteBuffer> = []\n",
                 1,
             );
+        }
+    }
+    {
+        let generated_symbols: BTreeSet<String> = out.iter().map(|f| f.symbol.clone()).collect();
+        for item in items {
+            if !item.reachable
+                || !matches!(item.kind, RustItemKind::Function | RustItemKind::Method)
+                || item.typed_signature.is_none()
+            {
+                continue;
+            }
+            let prefix = symbol_for(module, item, "");
+            if generated_symbols.iter().any(|symbol| symbol.starts_with(&prefix)) {
+                continue;
+            }
+            if unsupported.iter().any(|entry| entry.name == item.name) {
+                continue;
+            }
+            unsupported.push(UnsupportedItem {
+                module_path: module_segments(module, item),
+                name: item.name.clone(),
+                reason: match &item.owner {
+                    Some(owner) => format!("reachable item produced no generated fn (owner class for `{owner}` missing or signature did not lower)"),
+                    None => "reachable item produced no generated fn (signature did not lower)".to_string(),
+                },
+            });
         }
     }
     ModuleLowering { fns: out, unsupported, opaques, enums, structs, async_shim }
@@ -17619,6 +17666,38 @@ mod tests {
         assert!(!classes.contains("find(switch"), "{classes}");
     }
 
+
+
+    #[test]
+    fn trait_method_with_missing_owner_opaque_is_reported() {
+        let handler = trait_def("Handler", vec![
+            trait_method("on_start", vec![("self".to_string(), named("Self"))], None),
+        ], Vec::new());
+        let mut method = item("on_start", vec![("self".to_string(), named("Self"))], None);
+        method.kind = RustItemKind::Method;
+        method.owner = Some("Ghost".to_string());
+        method.owner_id = Some("42".to_string());
+        method.path = vec!["ext".to_string(), "deep".to_string(), "path".to_string(), "Ghost".to_string()];
+        method.rust_def_path = method.path.clone();
+        method.impl_trait = Some("crate::probe::Handler".to_string());
+        method.reachable = true;
+        let lowered = lower_module("consumer", &[method], &[handler], &[]);
+        assert!(lowered.unsupported.iter().any(|entry| {
+            entry.name == "on_start" && entry.reason.contains("owner `Ghost`")
+        }), "{:?}", lowered.unsupported);
+    }
+
+    #[test]
+    fn free_generic_fn_without_monomorph_is_reported() {
+        let mut func = item("identity", vec![("value".to_string(), named("T"))], Some(named("T")));
+        func.is_generic = true;
+        func.fn_type_params = vec!["T".to_string()];
+        func.reachable = true;
+        let lowered = lower_module("probe", &[func], &[], &[]);
+        assert!(lowered.unsupported.iter().any(|entry| {
+            entry.name == "identity" && entry.reason.contains("monomorphs for type parameters T")
+        }), "{:?}", lowered.unsupported);
+    }
 
     #[test]
     fn supertrait_adapter_implements_sub_and_super() {
