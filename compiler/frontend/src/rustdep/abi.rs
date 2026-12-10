@@ -4039,12 +4039,42 @@ pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, S
         {
             return Err(format!("parameter name `{name}` is not a Rust identifier"));
         }
-        let boxed_trait = ty.split_once(" as Box<dyn ").and_then(|(concrete, rest)| {
-            let trait_path = rest.strip_suffix('>')?.trim();
-            let concrete = concrete.trim();
-            (is_rust_path(concrete) && is_rust_path(trait_path))
-                .then(|| (concrete.to_string(), trait_path.to_string()))
-        });
+        let boxed_trait = match ty.split_once(" as Box<dyn ") {
+            Some((concrete, rest)) => {
+                let concrete = concrete.trim();
+                match rest.strip_suffix('>').map(str::trim) {
+                    Some(inner) if is_rust_path(concrete) => {
+                        let mut non_auto = 0usize;
+                        let mut parts: Vec<String> = Vec::new();
+                        let mut valid = true;
+                        for segment in inner.split('+') {
+                            let segment = segment.trim();
+                            if let Some(lifetime) = segment.strip_prefix('\'') {
+                                if lifetime == "static" || (lifetime.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_') && lifetime.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+                                    parts.push(segment.to_string());
+                                } else {
+                                    valid = false;
+                                }
+                            } else if is_rust_path(segment) {
+                                let short = segment.rsplit("::").next().unwrap_or(segment);
+                                if !matches!(short, "Send" | "Sync" | "Unpin" | "RefUnwindSafe" | "UnwindSafe" | "WasmNotSend" | "WasmNotSendSync" | "MaybeSend" | "MaybeSync") {
+                                    non_auto += 1;
+                                }
+                                parts.push(segment.to_string());
+                            } else {
+                                valid = false;
+                            }
+                        }
+                        if valid && non_auto > 1 {
+                            return Err(format!("trait object dyn {inner}: only one non-auto trait is allowed (E0225)"));
+                        }
+                        (valid && non_auto >= 1).then(|| (concrete.to_string(), parts.join(" + ")))
+                    }
+                    _ => None,
+                }
+            }
+            None => None,
+        };
         let (rust_type, rnx_type, slot, kind, trait_path): (String, String, Slot, ConstructorParamKind, Option<String>) = if let Some((concrete, trait_name)) = boxed_trait {
             let last = concrete.rsplit("::").next().unwrap_or(&concrete);
             let rnx_type = type_identity(last)
@@ -4068,7 +4098,7 @@ pub fn parse_constructor_signature(text: &str) -> Result<ConstructorSignature, S
                 _ if is_simple_rust_type(ty) && primitive_ty(ty).is_none() => (ty.to_string(), rnx_type_name(ty), Slot::Int, ConstructorParamKind::Opaque, None),
                 _ => {
                     return Err(format!(
-                        "unsupported parameter type `{ty}` (expected f64, i64, u8, u16, usize, bool, str, String, an opaque type name, `Concrete as Box<dyn Trait>`, or &mut [u8] for constructors)"
+                        "unsupported parameter type `{ty}` (expected f64, i64, u8, u16, usize, bool, str, String, an opaque type name, `Concrete as Box<dyn Trait + Send>`, or &mut [u8] for constructors)"
                     ));
                 }
             }
@@ -15055,6 +15085,22 @@ mod tests {
             signature.params[0].trait_path.as_deref(),
             Some("crate::probe::HasDisplay")
         );
+    }
+
+    #[test]
+    fn constructor_signature_accepts_boxed_trait_object_with_autos() {
+        let signature = parse_constructor_signature(
+            "fn(display: ProbeHandle as Box<dyn crate::probe::HasDisplay + Send + Sync + 'static>) -> Self",
+        )
+        .expect("boxed trait object with autos accepted");
+        assert_eq!(
+            signature.params[0].trait_path.as_deref(),
+            Some("crate::probe::HasDisplay + Send + Sync + 'static")
+        );
+        let rejected = parse_constructor_signature(
+            "fn(display: ProbeHandle as Box<dyn crate::probe::HasDisplay + crate::probe::Other>) -> Self",
+        );
+        assert!(matches!(&rejected, Err(reason) if reason.contains("E0225")), "{rejected:?}");
     }
 
     #[test]
