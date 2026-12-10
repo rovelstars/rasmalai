@@ -1,0 +1,33 @@
+import { Map } from "@std/collections"
+
+export class HostClipboard {
+    let text: String = ""
+    let gen: Int = 0
+
+    pub fn set(s: String) {
+        this.text = s
+        this.gen += 1
+    }
+
+    pub fn get(): String {
+        return this.text
+    }
+
+    pub fn generation(): Int {
+        return this.gen
+    }
+}
+
+export class Clipboards {
+    let byHost: Map<Int, HostClipboard> = new Map<Int, HostClipboard>()
+
+    pub fn forHost(host: Int): HostClipboard {
+        let existing = this.byHost.get(host)
+        if existing == null {
+            let created = new HostClipboard()
+            this.byHost.set(host, created)
+            return created
+        }
+        return existing
+    }
+}

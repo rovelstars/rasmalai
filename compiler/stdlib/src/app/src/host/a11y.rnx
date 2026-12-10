@@ -1,0 +1,404 @@
+import { Node, Role, Rect, Action, Toggled, Invalid, Live, NodeId as A11yNodeId } from "accesskit"
+import { AccesskitTreeUpdate, Tuple_NodeId_Node, NodeId as WinitNodeId, TreeId } from "accesskit_winit"
+
+/** One frame's accessibility projection of a semantic node. */
+pub class A11yNode {
+    let id: Int
+    let parent: Int
+    let role: String
+    let roleId: Int
+    let name: String
+    let value: String
+    let x: Int
+    let y: Int
+    let w: Int
+    let h: Int
+    let actions: Int
+    let checked: Bool
+    let disabled: Bool
+    let focused: Bool
+    let inert: Bool
+    let selected: Bool
+    let expanded: Int
+    let busy: Bool
+    let required: Bool
+    let invalid: Int
+    let level: Int
+    let live: Int
+    let description: String
+    let valueMin: Float
+    let valueMax: Float
+    let valueStep: Float
+    let labelId: Int
+    let describedById: Int
+    let controlsId: Int
+    let announceSeq: Int
+
+    init(
+        nodeId: Int,
+        nodeParent: Int,
+        nodeRole: String,
+        nodeRoleId: Int,
+        nodeName: String,
+        nodeValue: String,
+        bx: Int,
+        by: Int,
+        bw: Int,
+        bh: Int,
+        mask: Int,
+        isChecked: Bool,
+        isDisabled: Bool,
+        isFocused: Bool,
+        isInert: Bool,
+        isSelected: Bool,
+        expandedValue: Int,
+        isBusy: Bool,
+        isRequired: Bool,
+        invalidValue: Int,
+        levelValue: Int,
+        liveValue: Int,
+        nodeDescription: String,
+        minValue: Float,
+        maxValue: Float,
+        stepValue: Float,
+        labelValue: Int = 0,
+        describedByValue: Int = 0,
+        controlsValue: Int = 0,
+        announceValue: Int = 0) {
+            this.id = nodeId
+            this.parent = nodeParent
+            this.role = nodeRole
+            this.roleId = nodeRoleId
+            this.name = nodeName
+            this.value = nodeValue
+            this.x = bx
+            this.y = by
+            this.w = bw
+            this.h = bh
+            this.actions = mask
+            this.checked = isChecked
+            this.disabled = isDisabled
+            this.focused = isFocused
+            this.inert = isInert
+            this.selected = isSelected
+            this.expanded = expandedValue
+            this.busy = isBusy
+            this.required = isRequired
+            this.invalid = invalidValue
+            this.level = levelValue
+            this.live = liveValue
+            this.description = nodeDescription
+            this.valueMin = minValue
+            this.valueMax = maxValue
+            this.valueStep = stepValue
+            this.labelId = labelValue
+            this.describedById = describedByValue
+            this.controlsId = controlsValue
+            this.announceSeq = announceValue
+        }
+
+    pub fn can(a: String): Bool {
+        if a == "tap" {
+            return (this.actions & 1) != 0
+        }
+        if a == "toggle" {
+            return (this.actions & 2) != 0
+        }
+        if a == "setValue" {
+            return (this.actions & 4) != 0
+        }
+        if a == "dismiss" {
+            return (this.actions & 8) != 0
+        }
+        return false
+    }
+
+    pub fn describe(): String {
+        let out = this.role + " \"" + this.name + "\" [" + this.x.toString() + "," + this.y.toString() + " " + this.w.toString() + "x" + this.h.toString() + "]"
+        if this.value != "" {
+            out = out + " value=" + this.value
+        }
+        if this.checked {
+            out = out + " checked"
+        }
+        if this.disabled {
+            out = out + " disabled"
+        }
+        if this.focused {
+            out = out + " focused"
+        }
+        if this.inert {
+            out = out + " inert"
+        }
+        if this.selected {
+            out = out + " selected"
+        }
+        if this.expanded >= 0 {
+            out = out + " expanded=" + this.expanded.toString()
+        }
+        if this.busy {
+            out = out + " busy"
+        }
+        if this.required {
+            out = out + " required"
+        }
+        if this.invalid != 0 {
+            out = out + " invalid=" + this.invalid.toString()
+        }
+        if this.level != 0 {
+            out = out + " level=" + this.level.toString()
+        }
+        if this.live != 0 {
+            out = out + " live=" + this.live.toString()
+        }
+        if this.description != "" {
+            out = out + " description=" + this.description
+        }
+        if this.valueMax > this.valueMin {
+            out = out + " range=" + this.valueMin.toString() + ".." + this.valueMax.toString() + "/" + this.valueStep.toString()
+        }
+        if this.can("tap") {
+            out = out + " tap"
+        }
+        if this.can("toggle") {
+            out = out + " toggle"
+        }
+        if this.can("setValue") {
+            out = out + " setValue"
+        }
+        return out
+    }
+}
+
+fn a11yRoleFor(roleId: Int): Role {
+    if roleId == 4 || roleId == 5 {
+        return Role.Label
+    }
+    if roleId == 6 {
+        return Role.Button
+    }
+    if roleId == 7 {
+        return Role.Slider
+    }
+    if roleId == 8 {
+        return Role.Switch
+    }
+    if roleId == 9 || roleId == 10 || roleId == 13 {
+        return Role.RadioButton
+    }
+    if roleId == 11 {
+        return Role.TextInput
+    }
+    if roleId == 12 {
+        return Role.Dialog
+    }
+    if roleId == 14 {
+        return Role.List
+    }
+    if roleId == 15 {
+        return Role.ListItem
+    }
+    if roleId == 16 {
+        return Role.Canvas
+    }
+    if roleId == 21 {
+        return Role.Splitter
+    }
+    if roleId == 22 {
+        return Role.ProgressIndicator
+    }
+    if roleId == 23 {
+        return Role.Image
+    }
+    if roleId == 25 {
+        return Role.Tab
+    }
+    if roleId == 26 {
+        return Role.MenuBar
+    }
+    if roleId == 27 {
+        return Role.MenuItem
+    }
+    if roleId == 29 {
+        return Role.Link
+    }
+    return Role.GenericContainer
+}
+
+fn a11yNumericValue(text: String, out: Array<Float>): Bool {
+    let s = text.trim()
+    if s.length() == 0 {
+        return false
+    }
+    let first = s.charCodeAt(0)
+    if first == 45 || first == 43 {
+        if s.length() == 1 {
+            return false
+        }
+        let second = s.charCodeAt(1)
+        if second < 48 || second > 57 {
+            return false
+        }
+    } else if first < 48 || first > 57 {
+        return false
+    }
+    let sign = 1.0
+    let i = 0
+    if first == 45 {
+        sign = 0.0 - 1.0
+        i = 1
+    } else if first == 43 {
+        i = 1
+    }
+    let value = 0.0
+    while i < s.length() {
+        let c = s.charCodeAt(i)
+        if c < 48 || c > 57 {
+            break
+        }
+        value = value * 10.0 + Float(c - 48)
+        i += 1
+    }
+    if i < s.length() && s.charCodeAt(i) == 46 {
+        i += 1
+        let scale = 0.1
+        while i < s.length() {
+            let c = s.charCodeAt(i)
+            if c < 48 || c > 57 {
+                break
+            }
+            value = value + Float(c - 48) * scale
+            scale = scale * 0.1
+            i += 1
+        }
+    }
+    out.push(value * sign)
+    return true
+}
+
+pub class A11yTreeBuilder {
+    fn buildNode(entry: A11yNode, nodes: Array<A11yNode>): Node {
+    let node = new Node(a11yRoleFor(entry.roleId))
+    if entry.name != "" {
+        node.setLabel(entry.name)
+    }
+    if entry.value != "" {
+        node.setValue(entry.value)
+    }
+    node.setBounds(Rect(Float(entry.x), Float(entry.y), Float(entry.x + entry.w), Float(entry.y + entry.h)))
+    if (entry.actions & 1) != 0 {
+        node.addAction(Action.Click)
+    }
+    if (entry.actions & 2) != 0 {
+        node.addAction(Action.Click)
+    }
+    if (entry.actions & 4) != 0 {
+        node.addAction(Action.SetValue)
+    }
+    if entry.actions != 0 {
+        node.addAction(Action.Focus)
+    }
+    if entry.checked {
+        node.setToggled(Toggled.True)
+    }
+    if entry.disabled {
+        node.setDisabled()
+    }
+    if entry.inert {
+        node.setHidden()
+    }
+    if entry.selected {
+        node.setSelected(true)
+    }
+    if entry.busy {
+        node.setBusy()
+    }
+    if entry.required {
+        node.setRequired()
+    }
+    if entry.expanded == 1 {
+        node.setExpanded(true)
+    } else if entry.expanded == 0 {
+        node.setExpanded(false)
+    }
+    if entry.invalid == 1 {
+        node.setInvalid(Invalid.True)
+    } else if entry.invalid == 2 {
+        node.setInvalid(Invalid.Spelling)
+    } else if entry.invalid == 3 {
+        node.setInvalid(Invalid.Grammar)
+    }
+    if entry.level > 0 {
+        node.setLevel(entry.level)
+    }
+    if entry.live == 1 {
+        node.setLive(Live.Polite)
+    } else if entry.live == 2 {
+        node.setLive(Live.Assertive)
+    }
+    if entry.valueMax > entry.valueMin {
+        node.setMinNumericValue(entry.valueMin)
+        node.setMaxNumericValue(entry.valueMax)
+        if entry.valueStep > 0.0 {
+            node.setNumericValueStep(entry.valueStep)
+        }
+        let parsed: Array<Float> = []
+        if a11yNumericValue(entry.value, parsed) {
+            node.setNumericValue(parsed[0])
+        }
+    }
+    if entry.description != "" {
+        node.setDescription(entry.description)
+    }
+    if entry.labelId > 0 {
+        node.setLabelledBy([A11yNodeId.from_(entry.labelId + 1)])
+    }
+    if entry.describedById > 0 {
+        node.setDescribedBy([A11yNodeId.from_(entry.describedById + 1)])
+    }
+    if entry.controlsId > 0 {
+        node.setControls([A11yNodeId.from_(entry.controlsId + 1)])
+    }
+    let i = 0
+    while i < nodes.length() {
+        let child = nodes[i]
+        if child.parent == entry.id {
+            node.pushChild(A11yNodeId.from_(child.id + 1))
+        }
+        i += 1
+    }
+    return node
+}
+
+    pub fn buildTree(nodes: Array<A11yNode>): AccesskitTreeUpdate? {
+    if nodes.length() == 0 {
+        return null
+    }
+    let root: A11yNode = nodes[0]
+    let focus: A11yNode = nodes[0]
+    let seenFocus = false
+    let i = 0
+    while i < nodes.length() {
+        let entry = nodes[i]
+        if entry.parent < 0 {
+            root = entry
+        }
+        if entry.focused && !seenFocus {
+            focus = entry
+            seenFocus = true
+        }
+        i += 1
+    }
+    if !seenFocus {
+        focus = root
+    }
+    let tuples: Array<Tuple_NodeId_Node> = []
+    i = 0
+    while i < nodes.length() {
+        let entry = nodes[i]
+        tuples.push(Tuple_NodeId_Node(WinitNodeId.from_(entry.id + 1), this.buildNode(entry, nodes)))
+        i += 1
+    }
+    return AccesskitTreeUpdate(tuples, null, TreeId.root(), WinitNodeId.from_(focus.id + 1))
+}
+}

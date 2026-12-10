@@ -9,6 +9,7 @@ import { Env } from "@std/env"
 import fs from "@std/fs"
 import { Thread } from "@std/sync"
 import { FontHash, FontSource, Fonts } from "@std/app/fonts"
+import { A11yNode, A11yTreeBuilder } from "@std/app/host/a11y"
 import { Google } from "@std/app/fonts/google"
 import { Platform } from "@std/app/os/platform"
 import { NotificationCenter } from "@std/app/os/notifications"
@@ -879,6 +880,20 @@ fn testAccessibilityAndDriver(failed: Int): Int {
         pi += 1
     }
     failed = check(packed, "packet carries the button", failed)
+
+    let records: Array<A11yNode> = [
+        new A11yNode(0, -1, "root", 0, "", "", 0, 0, 100, 100, 0, false, false, false, false, false, -1, false, false, 0, 0, 0, "", 0.0, 0.0, 0.0),
+        new A11yNode(1, 0, "button", 6, "Add", "", 10, 10, 40, 20, 1, false, false, true, false, false, -1, false, false, 0, 0, 0, "", 0.0, 0.0, 0.0),
+        new A11yNode(2, 0, "slider", 7, "Volume", "0.5", 10, 40, 80, 10, 4, false, false, false, false, false, -1, false, false, 0, 0, 0, "", 0.0, 1.0, 0.1),
+    ]
+    let builtTree = new A11yTreeBuilder().buildTree(records)
+    failed = check(builtTree != null, "a11y builder returns a tree", failed)
+    if builtTree != null {
+        failed = check(builtTree.nodes.length() == 3, "a11y builder carries every node", failed)
+    }
+    let emptyRecords: Array<A11yNode> = []
+    let emptyTree = new A11yTreeBuilder().buildTree(emptyRecords)
+    failed = check(emptyTree == null, "a11y builder returns null for no nodes", failed)
 
     let camApp = App.launch("Camera a11y", 200, 100, (b: Build): Node => {
         let root = b.column()

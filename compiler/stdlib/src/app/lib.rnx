@@ -9,6 +9,8 @@
 //! list; `App.tick` hands that list to the renderer and returns the pixels. No
 //! frame, damage, or present call reaches app code.
 import { ByteBuffer, UInt8View, UInt32View } from "@std/bytes"
+import { Clipboards } from "./src/host/clipboard"
+import { A11yNode } from "./src/host/a11y"
 import { fn __rnx_dev_tick(): Int as devTick } from runtime "dev"
 import { Map } from "@std/collections"
 import {
@@ -82,8 +84,6 @@ import {
     hostRegisterFont,
     hostSetCursor,
     hostAddress,
-    hostClipboardGet,
-    hostClipboardSet,
     hostClose,
     hostEventA,
     hostGeneration,
@@ -1179,174 +1179,6 @@ pub class Gamepad {
     }
 }
 
-/** One frame's accessibility projection of a semantic node. */
-pub class A11yNode {
-    let id: Int
-    let parent: Int
-    let role: String
-    let roleId: Int
-    let name: String
-    let value: String
-    let x: Int
-    let y: Int
-    let w: Int
-    let h: Int
-    let actions: Int
-    let checked: Bool
-    let disabled: Bool
-    let focused: Bool
-    let inert: Bool
-    let selected: Bool
-    let expanded: Int
-    let busy: Bool
-    let required: Bool
-    let invalid: Int
-    let level: Int
-    let live: Int
-    let description: String
-    let valueMin: Float
-    let valueMax: Float
-    let valueStep: Float
-    let labelId: Int
-    let describedById: Int
-    let controlsId: Int
-    let announceSeq: Int
-
-    init(
-        nodeId: Int,
-        nodeParent: Int,
-        nodeRole: String,
-        nodeRoleId: Int,
-        nodeName: String,
-        nodeValue: String,
-        bx: Int,
-        by: Int,
-        bw: Int,
-        bh: Int,
-        mask: Int,
-        isChecked: Bool,
-        isDisabled: Bool,
-        isFocused: Bool,
-        isInert: Bool,
-        isSelected: Bool,
-        expandedValue: Int,
-        isBusy: Bool,
-        isRequired: Bool,
-        invalidValue: Int,
-        levelValue: Int,
-        liveValue: Int,
-        nodeDescription: String,
-        minValue: Float,
-        maxValue: Float,
-        stepValue: Float,
-        labelValue: Int = 0,
-        describedByValue: Int = 0,
-        controlsValue: Int = 0,
-        announceValue: Int = 0) {
-            this.id = nodeId
-            this.parent = nodeParent
-            this.role = nodeRole
-            this.roleId = nodeRoleId
-            this.name = nodeName
-            this.value = nodeValue
-            this.x = bx
-            this.y = by
-            this.w = bw
-            this.h = bh
-            this.actions = mask
-            this.checked = isChecked
-            this.disabled = isDisabled
-            this.focused = isFocused
-            this.inert = isInert
-            this.selected = isSelected
-            this.expanded = expandedValue
-            this.busy = isBusy
-            this.required = isRequired
-            this.invalid = invalidValue
-            this.level = levelValue
-            this.live = liveValue
-            this.description = nodeDescription
-            this.valueMin = minValue
-            this.valueMax = maxValue
-            this.valueStep = stepValue
-            this.labelId = labelValue
-            this.describedById = describedByValue
-            this.controlsId = controlsValue
-            this.announceSeq = announceValue
-        }
-
-    pub fn can(a: String): Bool {
-        if a == "tap" {
-            return (this.actions & 1) != 0
-        }
-        if a == "toggle" {
-            return (this.actions & 2) != 0
-        }
-        if a == "setValue" {
-            return (this.actions & 4) != 0
-        }
-        if a == "dismiss" {
-            return (this.actions & 8) != 0
-        }
-        return false
-    }
-
-    pub fn describe(): String {
-        let out = this.role + " \"" + this.name + "\" [" + this.x.toString() + "," + this.y.toString() + " " + this.w.toString() + "x" + this.h.toString() + "]"
-        if this.value != "" {
-            out = out + " value=" + this.value
-        }
-        if this.checked {
-            out = out + " checked"
-        }
-        if this.disabled {
-            out = out + " disabled"
-        }
-        if this.focused {
-            out = out + " focused"
-        }
-        if this.inert {
-            out = out + " inert"
-        }
-        if this.selected {
-            out = out + " selected"
-        }
-        if this.expanded >= 0 {
-            out = out + " expanded=" + this.expanded.toString()
-        }
-        if this.busy {
-            out = out + " busy"
-        }
-        if this.required {
-            out = out + " required"
-        }
-        if this.invalid != 0 {
-            out = out + " invalid=" + this.invalid.toString()
-        }
-        if this.level != 0 {
-            out = out + " level=" + this.level.toString()
-        }
-        if this.live != 0 {
-            out = out + " live=" + this.live.toString()
-        }
-        if this.description != "" {
-            out = out + " description=" + this.description
-        }
-        if this.valueMax > this.valueMin {
-            out = out + " range=" + this.valueMin.toString() + ".." + this.valueMax.toString() + "/" + this.valueStep.toString()
-        }
-        if this.can("tap") {
-            out = out + " tap"
-        }
-        if this.can("toggle") {
-            out = out + " toggle"
-        }
-        if this.can("setValue") {
-            out = out + " setValue"
-        }
-        return out
-    }
-}
 
 /** Bounds and step of a numeric control, as reported by `Driver.rangeOf`. */
 pub class A11yRange {
@@ -2539,6 +2371,7 @@ pub class App {
     let clipboard: String = ""
     let clipboardStale: Bool = false
     let clipboardGen: Int = 0
+    let hostClipboard: Clipboards = new Clipboards()
     // A Pointer<Byte> field here confuses method resolution in dependent packages.
     let hostAddr: Int = 0
     let imeFocused: Int = -1
@@ -2836,9 +2669,9 @@ pub class App {
         if this.hostAddr == 0 {
             return
         }
-        unsafe {
-            hostClipboardSet(this.hostAddr, s)
-        }
+        let store = this.hostClipboard.forHost(this.hostAddr)
+        store.set(s)
+        this.clipboardGen = store.generation()
     }
 
     fn refreshClipboard() {
@@ -2849,16 +2682,7 @@ pub class App {
         if this.hostAddr == 0 {
             return
         }
-        let buf: ByteBuffer = ByteBuffer.allocate(65536)
-        let n = 0
-        unsafe {
-            n = hostClipboardGet(this.hostAddr, UInt8View.wrap(buf))
-        }
-        if n <= 0 {
-            this.clipboard = ""
-            return
-        }
-        this.clipboard = buf.readString(0, n)
+        this.clipboard = this.hostClipboard.forHost(this.hostAddr).get()
     }
 
     /** Copy the focused text box's selection into the system clipboard. */
@@ -4008,7 +3832,7 @@ pub class App {
             } else if ev == 12 {
                 app.textInput = true
             } else if ev == 13 {
-                app.clipboardGen = hostEventA(host)
+                app.clipboardGen = app.hostClipboard.forHost(host).generation()
                 app.clipboardStale = true
                 rs.dirty = true
             } else if ev == 9 {
