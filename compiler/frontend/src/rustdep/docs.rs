@@ -2475,81 +2475,107 @@ fn method_item_ids(
     out
 }
 
+fn method_items_for_impl(
+    index: &serde_json::Map<String, Value>,
+    imp: &Value,
+    paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
+) -> Vec<RustItem> {
+    let mut out = Vec::new();
+    let Some(info) = impl_info(index, paths, canonical, has_root, imp) else { return out };
+    let Some(methods) = imp.get("items").and_then(Value::as_array) else { return out };
+            for mid in methods {
+                let Some(id) = id_of(mid) else { continue };
+                let Some(item) = index.get(&id) else { continue };
+                if !is_visible(item) {
+                    continue;
+                }
+                let fname = item.get("name").and_then(Value::as_str).unwrap_or("");
+                let kind = kind_of(item);
+                if kind != RustItemKind::Function && kind != RustItemKind::Method {
+                    continue;
+                }
+                let doc = item.get("docs").and_then(Value::as_str).unwrap_or("").to_string();
+                let signature = signature_of(item, fname, kind);
+                let fn_generics = item
+                    .get("inner")
+                    .and_then(|inner| inner.get("function"))
+                    .and_then(|function| function.get("generics"))
+                    .and_then(|generics| generics.get("params"))
+                    .and_then(Value::as_array);
+                let (fn_type_params, _, _) = generic_params(fn_generics);
+                let def_path = if !info.path.is_empty() {
+                    info.path.clone()
+                } else if !info.canonical_path.is_empty() {
+                    info.canonical_path.clone()
+                } else {
+                    rust_def_path(item)
+                };
+                let (boxed, persistent) = callback_retention(item);
+                out.push(RustItem {
+                    name: fname.to_string(),
+                    path: info.path.clone(),
+                    owner: Some(info.owner.clone()),
+                    owner_args: info.owner_args.clone(),
+                    impl_trait: None,
+                    kind: RustItemKind::Method,
+                    doc,
+                    signature,
+                    typed_signature: typed_signature(item),
+                    shape: None,
+                    is_generic: !info.type_params.is_empty() || !fn_type_params.is_empty(),
+                    is_async: is_async_fn(item),
+                    type_params: info.type_params.clone(),
+                    fn_type_params,
+                    generic_lifetimes: info.lifetimes,
+                    impl_bounds: info.bounds.clone(),
+                    callback_params: callback_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                    boxed_callback_params: boxed,
+                    persistent_callback_params: persistent,
+                    trait_bounds: foreign_trait_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                    trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                    assoc_bindings: assoc_constraint_bindings(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                    trait_impls: Arc::new(BTreeSet::new()),
+                trait_assoc_impls: Arc::new(BTreeMap::new()),
+                deref_targets: BTreeSet::new(),
+                forwarded_owner: None,
+                    alias_target: None,
+                    rust_def_path: def_path,
+                    item_id: id,
+                    owner_id: Some(info.owner_id.clone()),
+                    reachable: true,
+                });
+            }
+    out
+}
+
 fn method_items(
     index: &serde_json::Map<String, Value>,
     paths: &BTreeMap<String, Vec<String>>,
     canonical: &BTreeMap<String, Vec<String>>,
     has_root: bool,
 ) -> Vec<RustItem> {
+    let impls: Vec<&Value> = index
+        .values()
+        .filter_map(|value| value.get("inner").and_then(|inner| inner.get("impl")))
+        .collect();
+    let parallel = impls.len() >= 64
+        && crate::config::resolve::current().jobs().unwrap_or(usize::MAX) > 1;
     let mut out = Vec::new();
-    for value in index.values() {
-        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else {
-            continue;
-        };
-        let Some(info) = impl_info(index, paths, canonical, has_root, imp) else { continue };
-        let Some(methods) = imp.get("items").and_then(Value::as_array) else { continue };
-        for mid in methods {
-            let Some(id) = id_of(mid) else { continue };
-            let Some(item) = index.get(&id) else { continue };
-            if !is_visible(item) {
-                continue;
-            }
-            let fname = item.get("name").and_then(Value::as_str).unwrap_or("");
-            let kind = kind_of(item);
-            if kind != RustItemKind::Function && kind != RustItemKind::Method {
-                continue;
-            }
-            let doc = item.get("docs").and_then(Value::as_str).unwrap_or("").to_string();
-            let signature = signature_of(item, fname, kind);
-            let fn_generics = item
-                .get("inner")
-                .and_then(|inner| inner.get("function"))
-                .and_then(|function| function.get("generics"))
-                .and_then(|generics| generics.get("params"))
-                .and_then(Value::as_array);
-            let (fn_type_params, _, _) = generic_params(fn_generics);
-            let def_path = if !info.path.is_empty() {
-                info.path.clone()
-            } else if !info.canonical_path.is_empty() {
-                info.canonical_path.clone()
-            } else {
-                rust_def_path(item)
-            };
-            let (boxed, persistent) = callback_retention(item);
-            out.push(RustItem {
-                name: fname.to_string(),
-                path: info.path.clone(),
-                owner: Some(info.owner.clone()),
-                owner_args: info.owner_args.clone(),
-                impl_trait: None,
-                kind: RustItemKind::Method,
-                doc,
-                signature,
-                typed_signature: typed_signature(item),
-                shape: None,
-                is_generic: !info.type_params.is_empty() || !fn_type_params.is_empty(),
-                is_async: is_async_fn(item),
-                type_params: info.type_params.clone(),
-                fn_type_params,
-                generic_lifetimes: info.lifetimes,
-                impl_bounds: info.bounds.clone(),
-                callback_params: callback_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-                boxed_callback_params: boxed,
-                persistent_callback_params: persistent,
-                trait_bounds: foreign_trait_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-                trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-                assoc_bindings: assoc_constraint_bindings(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-                trait_impls: Arc::new(BTreeSet::new()),
-            trait_assoc_impls: Arc::new(BTreeMap::new()),
-            deref_targets: BTreeSet::new(),
-            forwarded_owner: None,
-                alias_target: None,
-                rust_def_path: def_path,
-                item_id: id,
-                owner_id: Some(info.owner_id.clone()),
-                reachable: true,
-            });
+    if parallel {
+        use rayon::prelude::*;
+        let parts: Vec<Vec<RustItem>> = impls
+            .par_iter()
+            .map(|imp| method_items_for_impl(index, imp, paths, canonical, has_root))
+            .collect();
+        for part in parts {
+            out.extend(part);
         }
+        return out;
+    }
+    for imp in impls {
+        out.extend(method_items_for_impl(index, imp, paths, canonical, has_root));
     }
     out
 }
@@ -3378,6 +3404,83 @@ fn resolve_external_type_paths(root: &mut Value) {
     rewrite_resolved_paths(root, &qualified);
 }
 
+fn parse_main_item(
+    id: &str,
+    value: &Value,
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    aliases: &BTreeMap<String, (Vec<String>, RnxTy)>,
+    method_ids: &BTreeSet<String>,
+    has_root: bool,
+) -> Option<RustItem> {
+    if !is_visible(value) || method_ids.contains(id) {
+        return None;
+    }
+    if value
+        .get("inner")
+        .and_then(|i| i.get("function"))
+        .and_then(|f| f.get("sig"))
+        .and_then(|sig| sig.get("inputs"))
+        .and_then(Value::as_array)
+        .and_then(|inputs| inputs.first())
+        .and_then(|input| input.as_array())
+        .and_then(|pair| pair.first())
+        .and_then(Value::as_str)
+        == Some("self")
+    {
+        return None;
+    }
+    let Some(name) = value.get("name").and_then(Value::as_str) else { return None };
+    let kind = kind_of(value);
+    let doc = value.get("docs").and_then(Value::as_str).unwrap_or("").to_string();
+    let signature = signature_of(value, name, kind);
+    let params = value
+        .get("inner")
+        .and_then(|i| i.get("function"))
+        .and_then(|f| f.get("generics"))
+        .and_then(|g| g.get("params"))
+        .and_then(Value::as_array);
+    let (type_params, _, _) = generic_params(params);
+    let is_generic = !type_params.is_empty();
+    let (_, shape_lifetimes) = shape_generic_params(value);
+    let reachable = !has_root || paths.contains_key(id) || canonical.contains_key(id);
+    let (boxed, persistent) = callback_retention(value);
+    Some(RustItem {
+        name: name.to_string(),
+        path: paths.get(id).cloned().unwrap_or_default(),
+        owner: None,
+        impl_trait: None,
+        kind,
+        doc,
+        signature,
+        typed_signature: typed_signature(value),
+        shape: shape_of(id, index, value, &aliases),
+        is_generic,
+        is_async: is_async_fn(value),
+        type_params,
+        fn_type_params: Vec::new(),
+        generic_lifetimes: shape_lifetimes,
+        impl_bounds: generic_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+        callback_params: callback_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+        boxed_callback_params: boxed,
+        persistent_callback_params: persistent,
+        trait_bounds: foreign_trait_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+        trait_bound_args: foreign_trait_bound_args(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+        assoc_bindings: assoc_constraint_bindings(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+        trait_impls: Arc::new(BTreeSet::new()),
+        trait_assoc_impls: Arc::new(BTreeMap::new()),
+        deref_targets: BTreeSet::new(),
+        forwarded_owner: None,
+        alias_target: None,
+        owner_args: Vec::new(),
+        rust_def_path: canonical.get(id).cloned().unwrap_or_else(|| rust_def_path(value)),
+        item_id: id.to_string(),
+        owner_id: None,
+        reachable,
+    })
+}
+
 pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
     let mut root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
     resolve_external_type_paths(&mut root);
@@ -3410,75 +3513,25 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
     let mut method_ids = method_item_ids(index, &paths, &canonical, has_root);
     method_ids.extend(trait_method_ids(index, &paths, &canonical, has_root));
     let aliases = type_aliases_with_paths(index, Some(&paths), Some(&canonical));
+    const PARALLEL_PARSE_MIN_BYTES: usize = 1 << 20;
+    let parallel_items = text.len() >= PARALLEL_PARSE_MIN_BYTES
+        && crate::config::resolve::current().jobs().unwrap_or(usize::MAX) > 1;
     let mut items = Vec::new();
-    for (id, value) in index {
-        if !is_visible(value) || method_ids.contains(id) {
-            continue;
+    if parallel_items {
+        use rayon::prelude::*;
+        let entries: Vec<(&String, &Value)> = index.iter().collect();
+        let owned: Vec<Option<RustItem>> = entries
+            .par_iter()
+            .map(|(id, value)| parse_main_item(id, value, index, &paths, &canonical, &aliases, &method_ids, has_root))
+            .collect();
+        items.extend(owned.into_iter().flatten());
+    }
+    if !parallel_items {
+        for (id, value) in index.iter() {
+            if let Some(item) = parse_main_item(id, value, index, &paths, &canonical, &aliases, &method_ids, has_root) {
+                items.push(item);
+            }
         }
-        if value
-            .get("inner")
-            .and_then(|i| i.get("function"))
-            .and_then(|f| f.get("sig"))
-            .and_then(|sig| sig.get("inputs"))
-            .and_then(Value::as_array)
-            .and_then(|inputs| inputs.first())
-            .and_then(|input| input.as_array())
-            .and_then(|pair| pair.first())
-            .and_then(Value::as_str)
-            == Some("self")
-        {
-            continue;
-        }
-        let Some(name) = value.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let kind = kind_of(value);
-        let doc = value.get("docs").and_then(Value::as_str).unwrap_or("").to_string();
-        let signature = signature_of(value, name, kind);
-        let params = value
-            .get("inner")
-            .and_then(|i| i.get("function"))
-            .and_then(|f| f.get("generics"))
-            .and_then(|g| g.get("params"))
-            .and_then(Value::as_array);
-        let (type_params, _, _) = generic_params(params);
-        let is_generic = !type_params.is_empty();
-        let (_, shape_lifetimes) = shape_generic_params(value);
-        let reachable = !has_root || paths.contains_key(id) || canonical.contains_key(id);
-        let (boxed, persistent) = callback_retention(value);
-        items.push(RustItem {
-            name: name.to_string(),
-            path: paths.get(id).cloned().unwrap_or_default(),
-            owner: None,
-            impl_trait: None,
-            kind,
-            doc,
-            signature,
-            typed_signature: typed_signature(value),
-            shape: shape_of(id, index, value, &aliases),
-            is_generic,
-            is_async: is_async_fn(value),
-            type_params,
-            fn_type_params: Vec::new(),
-            generic_lifetimes: shape_lifetimes,
-            impl_bounds: generic_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-            callback_params: callback_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-            boxed_callback_params: boxed,
-            persistent_callback_params: persistent,
-            trait_bounds: foreign_trait_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-            trait_bound_args: foreign_trait_bound_args(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-            assoc_bindings: assoc_constraint_bindings(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-            trait_impls: Arc::new(BTreeSet::new()),
-            trait_assoc_impls: Arc::new(BTreeMap::new()),
-            deref_targets: BTreeSet::new(),
-            forwarded_owner: None,
-            alias_target: None,
-            owner_args: Vec::new(),
-            rust_def_path: canonical.get(id).cloned().unwrap_or_else(|| rust_def_path(value)),
-            item_id: id.clone(),
-            owner_id: None,
-            reachable,
-        });
     }
     items.extend(method_items(index, &paths, &canonical, has_root));
     items.extend(trait_method_items(index, &paths, &canonical, has_root, &class_owners));

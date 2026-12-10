@@ -12,6 +12,23 @@ pub fn set_call_site_hints(hints: BTreeMap<String, BTreeSet<Vec<String>>>) {
     CALL_SITE_HINTS.with(|map| *map.borrow_mut() = hints);
 }
 
+pub fn call_site_hints_snapshot() -> BTreeMap<String, BTreeSet<Vec<String>>> {
+    CALL_SITE_HINTS.with(|map| map.borrow().clone())
+}
+
+#[derive(Debug, Clone)]
+pub struct AbiSnapshot {
+    pub media_modules: std::sync::Arc<BTreeSet<String>>,
+    pub call_site_hints: std::sync::Arc<BTreeMap<String, BTreeSet<Vec<String>>>>,
+    pub type_identities: std::sync::Arc<BTreeMap<String, (String, String)>>,
+}
+
+pub fn install_abi_snapshot(snapshot: &AbiSnapshot) {
+    MEDIA_MODULES.with(|modules| *modules.borrow_mut() = (*snapshot.media_modules).clone());
+    CALL_SITE_HINTS.with(|hints| *hints.borrow_mut() = (*snapshot.call_site_hints).clone());
+    set_type_identities((*snapshot.type_identities).clone());
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitFlagsAccessor {
     pub name: String,
@@ -3110,6 +3127,12 @@ fn collect_opaques_with_lookup(
                 rnx_name,
                 rust_path: if local_reexport {
                     format!("crate::{}", rust_parts.join("::"))
+                } else if external && rust_parts.len() == 1 {
+                    let defining = items.iter()
+                        .find(|def| def.name == name && def.shape.is_some())
+                        .and_then(|def| crate::rustdep::docs::item_external_crate(def))
+                        .unwrap_or(module);
+                    format!("{}::{}", defining, rust_parts.join("::"))
                 } else if external {
                     if name == "Error" && rust_parts.first().map(String::as_str) == Some("core") {
                         "std::io::Error".to_string()
@@ -3597,7 +3620,7 @@ fn facade_ctor_default(ctx: &FacadeDefaults<'_>, rnx_type: &str) -> Option<Strin
         let fields = info.fields.iter()
             .map(|field| facade_ctor_default(ctx, &field.rnx_type))
             .collect::<Option<Vec<_>>>()?;
-        return Some(format!("new {ty}({})", fields.join(", ")));
+        return Some(format!("{ty}({})", fields.join(", ")));
     }
     None
 }
@@ -3856,6 +3879,10 @@ thread_local! {
 
 pub fn set_type_identities(identities: BTreeMap<String, (String, String)>) {
     TYPE_IDENTITIES.with(|cell| *cell.borrow_mut() = identities);
+}
+
+pub fn type_identities_snapshot() -> BTreeMap<String, (String, String)> {
+    TYPE_IDENTITIES.with(|cell| cell.borrow().clone())
 }
 
 fn type_identity(name: &str) -> Option<(String, String)> {
@@ -8869,10 +8896,13 @@ fn module_segments(module: &str, item: &RustItem) -> Vec<String> {
 fn call_path(module: &str, item: &RustItem) -> String {
     if let Some(crate_name) = crate::rustdep::docs::item_external_crate(item) {
         let mut path: Vec<String> = item.rust_def_path.iter().skip(2).cloned().collect();
-        if path.last().map(String::as_str) == Some(item.name.as_str()) {
-            path.pop();
+        if item.owner.is_some() {
+            if path.last().map(String::as_str) == Some(item.name.as_str()) {
+                path.pop();
+            }
+        } else if path.last().map(String::as_str) != Some(item.name.as_str()) {
+            path.push(item.name.clone());
         }
-        path.push(item.name.clone());
         return format!("{crate_name}::{}", path.join("::"));
     }
     let mut segments = vec!["crate".to_string()];
@@ -8890,7 +8920,11 @@ fn call_path(module: &str, item: &RustItem) -> String {
         }
     } else if item.owner.is_some() && !item.rust_def_path.is_empty() && !item.item_id.is_empty() {
         segments.push(module.to_string());
-        for (index, part) in clean_path(&item.rust_def_path).enumerate() {
+        let mut path = item.rust_def_path.clone();
+        if path.last().map(String::as_str) == Some(item.name.as_str()) {
+            path.pop();
+        }
+        for (index, part) in clean_path(&path).enumerate() {
             if index == 0 && &part == module {
                 continue;
             }
@@ -18058,7 +18092,7 @@ mod tests {
         let defaults = FacadeDefaults { enums: &enums, structs: &structs, opaques: &opaques };
         let classes = concrete_class_declaration_named("Video", &info, &[ctor], None, &defaults);
         assert!(classes.contains("init(format: Pixel, size: Size, width: Int)"), "{classes}");
-        assert!(classes.contains("new Video(Pixel.RGBA, new Size(0, \"\"), 0)"), "{classes}");
+        assert!(classes.contains("new Video(Pixel.RGBA, Size(0, \"\"), 0)"), "{classes}");
         assert!(!classes.contains("new Video(0, 0, 0)"), "{classes}");
     }
 

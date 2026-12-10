@@ -29,9 +29,22 @@ pub struct BridgeInputs {
     /// of the Rust API.
     pub used_symbols: Vec<String>,
     pub native_trace: bool,
+    pub jobs: usize,
 }
 
 impl BridgeInputs {
+    pub fn effective_jobs(&self) -> usize {
+        if self.jobs > 0 {
+            return self.jobs;
+        }
+        if let Some(jobs) = crate::config::resolve::current().jobs() {
+            if jobs > 0 {
+                return jobs;
+            }
+        }
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+    }
+
     pub fn async_promise(&self) -> bool {
         self.requests.iter().any(|request| request.async_promise)
     }
@@ -1085,6 +1098,7 @@ mod tests {
             lto: LtoMode::Off,
             used_symbols: Vec::new(),
             native_trace: false,
+            jobs: 0,
         }
     }
 

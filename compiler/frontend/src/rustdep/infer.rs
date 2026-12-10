@@ -95,6 +95,10 @@ pub fn infer_monomorphs(
             }
         }
         let module_items = items.get(&module).map(Vec::as_slice).unwrap_or(&[]);
+        if !tuples.is_empty() {
+            out.insert(module, tuples.into_iter().collect());
+            continue;
+        }
         let public_types: BTreeSet<String> = module_items
             .iter()
             .filter(|item| {
@@ -108,11 +112,19 @@ pub fn infer_monomorphs(
             })
             .map(|item| item.name.clone())
             .collect();
-        let impls: BTreeSet<(String, String)> = module_items
-            .iter()
-            .flat_map(|item| item.trait_impls.iter().cloned())
-            .collect();
-        let mut bound_sets: Vec<Vec<String>> = Vec::new();
+        let mut impls_by_trait: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut impls: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_impl_arcs: BTreeSet<usize> = BTreeSet::new();
+        for item in module_items {
+            if !seen_impl_arcs.insert(std::sync::Arc::as_ptr(&item.trait_impls) as usize) {
+                continue;
+            }
+            for pair in item.trait_impls.iter() {
+                impls.insert(pair.clone());
+                impls_by_trait.entry(pair.0.clone()).or_default().insert(pair.1.clone());
+            }
+        }
+        let mut bound_sets: BTreeSet<Vec<String>> = BTreeSet::new();
         for item in module_items {
             for (_, traits) in &item.impl_bounds {
                 let filtered: Vec<String> = traits
@@ -121,29 +133,28 @@ pub fn infer_monomorphs(
                     .cloned()
                     .collect();
                 if !filtered.is_empty() {
-                    bound_sets.push(filtered);
+                    bound_sets.insert(filtered);
                 }
             }
         }
-        if !tuples.is_empty() {
-            out.insert(module, tuples.into_iter().collect());
-            continue;
-        }
         for traits in bound_sets {
-            let candidates: BTreeSet<String> = impls
-                .iter()
-                .filter(|(trait_name, ty)| {
-                    traits.contains(trait_name)
-                        && *ty != "*"
-                        && public_types.contains(ty)
-                        && !matches!(
-                            ty.as_str(),
-                            "i32" | "i64" | "u32" | "u64" | "f32" | "f64" | "bool" | "String"
-                        )
-                        && traits.iter().all(|req| impls.contains(&(req.clone(), ty.clone())))
-                })
-                .map(|(_, ty)| ty.clone())
-                .collect();
+            let mut candidates: BTreeSet<String> = BTreeSet::new();
+            for trait_name in &traits {
+                if let Some(types) = impls_by_trait.get(trait_name) {
+                    for ty in types {
+                        candidates.insert(ty.clone());
+                    }
+                }
+            }
+            candidates.retain(|ty| {
+                *ty != "*"
+                    && public_types.contains(ty)
+                    && !matches!(
+                        ty.as_str(),
+                        "i32" | "i64" | "u32" | "u64" | "f32" | "f64" | "bool" | "String"
+                    )
+                    && traits.iter().all(|req| impls.contains(&(req.clone(), ty.clone())))
+            });
             if candidates.len() == 1 {
                 if let Some(ty) = candidates.into_iter().next() {
                     tuples.insert(vec![ty]);
@@ -1110,6 +1121,7 @@ pub fn infer_from_rnx_sources_with_opaques(
     let mut files = Vec::new();
     let mut visited = BTreeSet::new();
     rnx_files(root, &mut files, &mut visited);
+    let mut parsed_files: Vec<(PathBuf, crate::ast::Module)> = Vec::new();
     for file in &files {
         let Ok(source) = std::fs::read_to_string(file) else { continue };
         if let Ok(module) = Parser::parse_module_all(&source) {
@@ -1130,6 +1142,7 @@ pub fn infer_from_rnx_sources_with_opaques(
                     }
                 }
             }
+            parsed_files.push((file.clone(), module));
         }
     }
     let ctx = CallSiteContext {
@@ -1142,11 +1155,8 @@ pub fn infer_from_rnx_sources_with_opaques(
     let mut raw_observed: Observed = BTreeMap::new();
     let mut annotations = BTreeMap::new();
     let mut bindings = BTreeMap::new();
-    for file in files {
-        let Ok(source) = std::fs::read_to_string(&file) else { continue };
-        if let Ok(module) = Parser::parse_module_all(&source) {
-            collect_module(&module, &ctx, &mut annotations, &mut bindings, &mut raw_observed);
-        }
+    for (_, module) in &parsed_files {
+        collect_module(module, &ctx, &mut annotations, &mut bindings, &mut raw_observed);
     }
     let observed: Observed = raw_observed
         .into_iter()
