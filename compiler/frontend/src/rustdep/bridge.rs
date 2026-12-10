@@ -34,6 +34,9 @@ pub struct BridgeInputs {
 
 impl BridgeInputs {
     pub fn codegen_units(&self) -> usize {
+        if self.lto == LtoMode::Fat {
+            return 1;
+        }
         let jobs = self.effective_jobs();
         if jobs <= 1 {
             return 1;
@@ -1126,6 +1129,13 @@ mod tests {
         assert!(auto.codegen_units() >= 1);
         let manifest = bridge_manifest(&many, "0123456789abcdef0123");
         assert!(manifest.contains("codegen-units = 4"), "{manifest}");
+        let mut fat = inputs();
+        fat.jobs = 4;
+        fat.lto = LtoMode::Fat;
+        assert_eq!(fat.codegen_units(), 1);
+        let fat_manifest = bridge_manifest(&fat, "0123456789abcdef0123");
+        assert!(fat_manifest.contains("codegen-units = 1"), "{fat_manifest}");
+        assert!(fat_manifest.contains("lto = \"fat\""), "{fat_manifest}");
     }
 
     #[test]
