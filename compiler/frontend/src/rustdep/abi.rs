@@ -3007,7 +3007,7 @@ fn collect_opaques_with_lookup(
         if name == "String" || name == "Result" || name == "Option" || name == "Self"
             || trait_bound_names.contains(&name)
             || primitive_ty(&name).is_some()
-            || matches_struct_or_enum
+            || (matches_struct_or_enum && externals_lookup(externals, &name).is_none())
             || (!public_std_path && path.first().is_some_and(|first| matches!(first.as_str(), "core" | "std" | "alloc" | "crate")))
             || (public_std_path && std_predefined_name(&name))
         {
