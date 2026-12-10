@@ -33,6 +33,17 @@ pub struct BridgeInputs {
 }
 
 impl BridgeInputs {
+    pub fn codegen_units(&self) -> usize {
+        let jobs = self.effective_jobs();
+        if jobs <= 1 {
+            return 1;
+        }
+        let est_unit: u64 = 256 * 1024 * 1024;
+        let memory_cap = crate::config::resolve::current().memory_cap().unwrap_or(usize::MAX as u64);
+        let by_mem = (memory_cap / est_unit).max(1).min(usize::MAX as u64) as usize;
+        jobs.min(by_mem).max(1)
+    }
+
     pub fn effective_jobs(&self) -> usize {
         if self.jobs > 0 {
             return self.jobs;
@@ -154,6 +165,7 @@ pub fn bridge_cache_key(inputs: &BridgeInputs) -> String {
     material.push_str(&format!("host:{}\n", inputs.host));
     material.push_str(&format!("profile:{:?}\n", inputs.profile));
     material.push_str(&format!("lto:{:?}\n", inputs.lto));
+    material.push_str(&format!("units:{}\n", inputs.codegen_units()));
     material.push_str(&format!("async:{}\n", inputs.async_promise()));
     if inputs.native_trace_enabled() {
         material.push_str("native_trace:true\n");
@@ -593,7 +605,7 @@ pub fn bridge_manifest(inputs: &BridgeInputs, key: &str) -> String {
         "abort"
     };
     out.push_str(&format!("\n[profile.dev]\npanic = \"{panic}\"\n"));
-    out.push_str(&format!("\n[profile.release]\npanic = \"{panic}\"\ncodegen-units = 16\n"));
+    out.push_str(&format!("\n[profile.release]\npanic = \"{panic}\"\ncodegen-units = {}\n", inputs.codegen_units()));
     match inputs.lto {
         LtoMode::Off => {}
         LtoMode::Thin => out.push_str("lto = \"thin\"\n"),
@@ -1100,6 +1112,20 @@ mod tests {
             native_trace: false,
             jobs: 0,
         }
+    }
+
+    #[test]
+    fn codegen_units_follow_jobs_and_memory() {
+        let mut one = inputs();
+        one.jobs = 1;
+        assert_eq!(one.codegen_units(), 1);
+        let mut many = inputs();
+        many.jobs = 4;
+        assert_eq!(many.codegen_units(), 4);
+        let auto = inputs();
+        assert!(auto.codegen_units() >= 1);
+        let manifest = bridge_manifest(&many, "0123456789abcdef0123");
+        assert!(manifest.contains("codegen-units = 4"), "{manifest}");
     }
 
     #[test]
