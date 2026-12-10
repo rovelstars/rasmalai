@@ -1193,6 +1193,33 @@ pub fn infer_from_rnx_sources_with_opaques(
                     )
             })
         };
+        let owner_matches = |item: &RustItem, tuple: &[String]| -> bool {
+            let Some(owner) = &item.owner else { return true };
+            if item.type_params.is_empty() {
+                let _ = tuple;
+                return true;
+            }
+            let seeded: Vec<&Vec<String>> = initial_tuples
+                .iter()
+                .filter(|seeded| seeded.len() == item.type_params.len())
+                .collect();
+            if seeded.is_empty() {
+                return true;
+            }
+            let owner_key = call_key(&rnx_type_name(owner));
+            let observed_owner: Vec<&Vec<String>> = observed
+                .get(&owner_key)
+                .into_iter()
+                .flat_map(|found| found.iter().filter(|candidate| candidate.len() == item.type_params.len()))
+                .collect();
+            let all_seeds: Vec<&Vec<String>> = seeded.iter().chain(observed_owner.iter()).cloned().collect();
+            if all_seeds.is_empty() {
+                return true;
+            }
+            all_seeds.iter().any(|seed| {
+                tuple.iter().take(item.type_params.len()).eq(seed.iter())
+            })
+        };
         for item in module_items.iter().filter(|item| is_generic_source(item)) {
             let params = all_type_params(item);
             let arity = params.len();
@@ -1233,6 +1260,7 @@ pub fn infer_from_rnx_sources_with_opaques(
                         || item.typed_signature.is_none()
                         || owner_bound_by_args)
                         && plausible(&tuple)
+                        && (tuple.len() != arity || owner_matches(item, &tuple))
                     {
                         tuples.insert(tuple);
                     }
@@ -1962,6 +1990,39 @@ mod tests {
         )]);
         let inferred = infer_from_rnx_sources(&dir, &items, defaults);
         assert!(inferred["winit"].contains(&vec!["MyEvent".to_string(), "MyHandler".to_string()]), "{inferred:?}");
+    }
+
+    #[test]
+    fn cross_owner_create_tuple_does_not_bind_event_loop_owner() {
+        let dir = crate::scratch::dir("infer-cross-owner-create");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "import { EventLoop } from \"winit\"\nfn Main(): Int {\n    let created = EventLoop.create()\n    let event_loop: EventLoop = created.unwrap()\n    return 0\n}\n",
+        )
+        .unwrap();
+        let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
+        run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
+        run_app.trait_bound_args.insert(
+            ("A".to_string(), "ApplicationHandler".to_string()),
+            vec![crate::rustdep::docs::RnxTy::Named {
+                path: vec!["T".to_string()],
+                args: Vec::new(),
+            }],
+        );
+        let mut create = impl_method_item("create", "Renderer", &["U"], &[], Vec::new());
+        create.typed_signature = None;
+        let items = BTreeMap::from([(
+            "winit".to_string(),
+            vec![run_app, create, named_type_item("EventLoop"), named_type_item("Renderer")],
+        )]);
+        let defaults = BTreeMap::from([(
+            "winit".to_string(),
+            vec![vec!["Unit".to_string()]],
+        )]);
+        let inferred = infer_from_rnx_sources(&dir, &items, defaults);
+        let winit = &inferred["winit"];
+        assert!(winit.contains(&vec!["Unit".to_string()]), "{inferred:?}");
+        assert!(!winit.iter().any(|tuple| tuple.len() == 2 && tuple[0] == "Unit"), "{inferred:?}");
     }
 
     #[test]
