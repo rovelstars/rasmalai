@@ -1047,7 +1047,7 @@ fn trait_keyed_call_site_tuples(
             let params = all_type_params(item);
             let candidates = observed_for_item(item, observed);
             for (param, trait_name) in &item.trait_bounds {
-                let Some(args) = item.trait_bound_args.get(param) else { continue };
+                let Some(args) = item.trait_bound_args.get(&(param.clone(), trait_name.clone())) else { continue };
                 for arg in args {
                     let Some(index) = symbolic_bound_index(item, arg) else { continue };
                     for tuple in candidates.iter().filter(|tuple| tuple.len() == params.len()) {
@@ -1911,7 +1911,7 @@ mod tests {
         let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
         run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
         run_app.trait_bound_args.insert(
-            "A".to_string(),
+            ("A".to_string(), "ApplicationHandler".to_string()),
             vec![crate::rustdep::docs::RnxTy::Named {
                 path: vec!["T".to_string()],
                 args: Vec::new(),
@@ -1946,7 +1946,7 @@ mod tests {
         let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
         run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
         run_app.trait_bound_args.insert(
-            "A".to_string(),
+            ("A".to_string(), "ApplicationHandler".to_string()),
             vec![crate::rustdep::docs::RnxTy::Named {
                 path: vec!["T".to_string()],
                 args: Vec::new(),
@@ -1975,7 +1975,7 @@ mod tests {
         let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
         run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
         run_app.trait_bound_args.insert(
-            "A".to_string(),
+            ("A".to_string(), "ApplicationHandler".to_string()),
             vec![crate::rustdep::docs::RnxTy::Named {
                 path: vec!["T".to_string()],
                 args: Vec::new(),

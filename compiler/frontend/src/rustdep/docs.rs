@@ -1313,7 +1313,7 @@ pub struct RustItem {
     pub boxed_callback_params: BTreeSet<String>,
     pub persistent_callback_params: BTreeSet<String>,
     pub trait_bounds: BTreeMap<String, String>,
-    pub trait_bound_args: BTreeMap<String, Vec<RnxTy>>,
+    pub trait_bound_args: BTreeMap<(String, String), Vec<RnxTy>>,
     pub assoc_bindings: BTreeMap<(String, String, String), RnxTy>,
     pub trait_impls: Arc<BTreeSet<(String, String)>>,
     pub trait_assoc_impls: Arc<BTreeMap<(String, String, String), String>>,
@@ -2125,9 +2125,9 @@ fn foreign_trait_bounds(generics: Option<&Value>) -> BTreeMap<String, String> {
     out
 }
 
-fn foreign_trait_bound_args(generics: Option<&Value>) -> BTreeMap<String, Vec<RnxTy>> {
+fn foreign_trait_bound_args(generics: Option<&Value>) -> BTreeMap<(String, String), Vec<RnxTy>> {
     let mut out = BTreeMap::new();
-    let collect = |params: Option<&Vec<Value>>, out: &mut BTreeMap<String, Vec<RnxTy>>| {
+    let collect = |params: Option<&Vec<Value>>, out: &mut BTreeMap<(String, String), Vec<RnxTy>>| {
         for param in params.into_iter().flatten() {
             let Some(name) = param.get("name").and_then(Value::as_str) else { continue };
             let bounds = param
@@ -2147,7 +2147,7 @@ fn foreign_trait_bound_args(generics: Option<&Value>) -> BTreeMap<String, Vec<Rn
                 }
                 let args = bound_args(trait_value, short);
                 if !args.is_empty() && !args.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
-                    out.insert(name.to_string(), args);
+                    out.entry((name.to_string(), short.to_string())).or_insert_with(|| args.clone());
                 }
             }
         }
@@ -2167,7 +2167,7 @@ fn foreign_trait_bound_args(generics: Option<&Value>) -> BTreeMap<String, Vec<Rn
             }
             let args = bound_args(trait_value, short);
             if !args.is_empty() && !args.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
-                out.insert(name.to_string(), args);
+                out.entry((name.to_string(), short.to_string())).or_insert_with(|| args.clone());
             }
         }
     }
@@ -2552,10 +2552,6 @@ fn method_items(
         }
     }
     out
-}
-
-fn trait_path_args(trait_value: &Value) -> Vec<RnxTy> {
-    path_args(trait_value)
 }
 
 fn collect_assoc_bindings(index: &serde_json::Map<String, Value>) -> BTreeMap<(String, String, String), RnxTy> {
@@ -4928,7 +4924,27 @@ mod tests {
             }]
         });
         let args = foreign_trait_bound_args(Some(&generics));
-        assert_eq!(args.get("I"), Some(&vec![RnxTy::I32]));
+        assert_eq!(args.get(&("I".to_string(), "IntoIterator".to_string())), Some(&vec![RnxTy::I32]));
+    }
+
+    #[test]
+    fn multi_bound_params_keep_per_trait_args() {
+        let generics = serde_json::json!({
+            "params": [{
+                "name": "P",
+                "kind": { "type": {
+                    "bounds": [
+                        { "trait_bound": { "trait": { "path": "Clone", "args": null }, "generic_params": [] } },
+                        { "trait_bound": { "trait": { "path": "Into", "args": { "angle_bracketed": { "args": [{ "type": { "resolved_path": { "path": "Position", "args": null } } }], "constraints": [] } } }, "generic_params": [] } }
+                    ],
+                    "default": null
+                } }
+            }],
+            "where_predicates": []
+        });
+        let args = foreign_trait_bound_args(Some(&generics));
+        assert_eq!(args.len(), 1);
+        assert!(args.contains_key(&("P".to_string(), "Into".to_string())));
     }
 
     #[test]
@@ -5067,7 +5083,7 @@ mod tests {
         let items = parse_rustdoc_json(&text).unwrap();
         let drive = items.iter().find(|item| item.name == "drive").unwrap();
         assert_eq!(drive.trait_bounds.get("H").map(String::as_str), Some("Handler"));
-        assert_eq!(drive.trait_bound_args.get("H"), Some(&vec![RnxTy::I32]));
+        assert_eq!(drive.trait_bound_args.get(&("H".to_string(), "Handler".to_string())), Some(&vec![RnxTy::I32]));
     }
 
     #[test]
