@@ -674,6 +674,7 @@ fn tuple_vec_view_shape(
     inner: &RnxTy,
     shapes: &BTreeMap<String, (Vec<String>, Vec<(String, RnxTy)>)>,
     opaque_shapes: &BTreeSet<String>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
     prefix: &[String],
 ) -> Option<(usize, Vec<String>, Vec<String>)> {
     let RnxTy::Tuple(items) = inner else { return None };
@@ -689,6 +690,12 @@ fn tuple_vec_view_shape(
         }
         if let RnxTy::Named { path, args } = item {
             let name = path.last().map(String::as_str).unwrap_or("");
+            if args.is_empty() && let Some(info) = find_opaque_path(opaques, path, &[]) {
+                let rust_path = info.rust_path.clone();
+                from_bits.push(format!("*Box::from_raw(({raw}) as *mut {rust_path})"));
+                to_bits.push(format!("Box::into_raw(Box::new({value})) as i64"));
+                continue;
+            }
             if args.is_empty() && opaque_shapes.contains(name) {
                 let rust_path = if path.len() == 1 && !prefix.is_empty() {
                     format!("crate::{}::{}", prefix.join("::"), name)
@@ -1060,7 +1067,7 @@ fn lower_struct_fields(
                 kind: StructFieldKind::EnumSlice { plan, owned: matches!(ty, RnxTy::Vec(_)) },
             });
         } else if let RnxTy::Vec(inner) = &ty
-            && let Some((stride, field_from_bits, field_to_bits)) = tuple_vec_view_shape(inner, shapes, opaque_shapes, prefix)
+            && let Some((stride, field_from_bits, field_to_bits)) = tuple_vec_view_shape(inner, shapes, opaque_shapes, opaques, prefix)
         {
             mapped.push(StructField {
                 name: name.clone(), rnx_type: "UInt64View".to_string(), slot: Slot::Int,
@@ -16181,6 +16188,53 @@ mod tests {
         assert!(unsupported.is_empty(), "{unsupported:?}");
         let info = opaques.get("TreeInfo").expect("borrowed opaque collected");
         assert_eq!(info.rust_path, "crate::accesskit::TreeInfo");
+    }
+
+    #[test]
+    fn tuple_vec_field_accepts_borrowed_opaque_elements() {
+        let fields = vec![(
+            "nodes".to_string(),
+            RnxTy::Vec(Box::new(RnxTy::Tuple(vec![named("NodeId"), named("Node")]))),
+        )];
+        let mut node_info = opaque_info("Node", "Node", 0);
+        node_info.rust_path = "crate::accesskit::Node".to_string();
+        let mut id_info = opaque_info("NodeId", "NodeId", 0);
+        id_info.rust_path = "crate::accesskit::NodeId".to_string();
+        let opaques = BTreeMap::from([
+            ("Node".to_string(), node_info),
+            ("NodeId".to_string(), id_info),
+        ]);
+        let (mapped, err) = lower_struct_fields(
+            &fields,
+            "accesskit_winit",
+            &[],
+            FieldArgs::Names(&[]),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &opaques,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &["accesskit_winit".to_string()],
+            0,
+        );
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(mapped.len(), 1);
+        match &mapped[0].kind {
+            StructFieldKind::TupleView { field_from_bits, .. } => {
+                assert!(
+                    field_from_bits.iter().any(|f| f.contains("crate::accesskit::NodeId")),
+                    "{field_from_bits:?}"
+                );
+                assert!(
+                    field_from_bits.iter().any(|f| f.contains("crate::accesskit::Node)")),
+                    "{field_from_bits:?}"
+                );
+            }
+            other => panic!("expected TupleView field, got {other:?}"),
+        }
     }
 
     fn qualified_by_value_param_does_not_bind_to_a_same_named_opaque() {
