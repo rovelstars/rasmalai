@@ -8982,7 +8982,24 @@ fn bound_arg_implementor(
     structs: &BTreeMap<String, StructInfo>,
     opaques: &BTreeMap<String, OpaqueInfo>,
 ) -> Option<String> {
-    let args = item.trait_bound_args.get(param)?;
+    let args = match item.trait_bound_args.get(param) {
+        Some(args) => args,
+        None => {
+            if item.trait_bounds.get(param).is_some_and(|bound| bound == "IntoIterator") {
+                let elem_ty = item
+                    .assoc_bindings
+                    .iter()
+                    .find(|((bound_param, trait_name, assoc), _)| {
+                        bound_param == param && trait_name == "IntoIterator" && assoc == "Item"
+                    })
+                    .map(|(_, bound)| bound.clone())?;
+                let elem = qualified_rust_ty(&elem_ty, enums, structs, opaques)
+                    .or_else(|| rust_ty_text(&elem_ty))?;
+                return Some(format!("Vec<{elem}>"));
+            }
+            return None;
+        }
+    };
     if args.len() != 1 {
         return None;
     }
@@ -9140,6 +9157,65 @@ fn resolve_item_monomorph(
     Some(tuple)
 }
 
+fn apply_assoc_bindings(ty: &mut RnxTy, item: &RustItem, params: &[String], types: &[String], generic_params: &BTreeSet<String>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match ty {
+        RnxTy::Assoc { self_ty, trait_path, name, .. } => {
+            apply_assoc_bindings(self_ty, item, params, types, generic_params, depth + 1);
+            let bound = match self_ty.as_ref() {
+                RnxTy::Named { path, .. } if path.len() == 1 && generic_params.contains(&path[0]) => {
+                    let param = path[0].clone();
+                    let trait_short = trait_path.last().cloned().unwrap_or_default();
+                    item.assoc_bindings
+                        .get(&(param.clone(), trait_short.clone(), name.clone()))
+                        .cloned()
+                        .or_else(|| {
+                            item.assoc_bindings
+                                .iter()
+                                .find(|((p, _, a), _)| *p == param && *a == *name)
+                                .map(|(_, bound)| bound.clone())
+                        })
+                }
+                _ => None,
+            };
+            if let Some(bound) = bound {
+                substitute(&mut bound.clone(), params, types);
+                *ty = bound;
+                apply_assoc_bindings(ty, item, params, types, generic_params, depth + 1);
+            }
+        }
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. }
+        | RnxTy::Array(inner, _) => apply_assoc_bindings(inner, item, params, types, generic_params, depth),
+        RnxTy::Result(ok, err) => {
+            apply_assoc_bindings(ok, item, params, types, generic_params, depth);
+            apply_assoc_bindings(err, item, params, types, generic_params, depth);
+        }
+        RnxTy::Tuple(items) => {
+            for entry in items {
+                apply_assoc_bindings(entry, item, params, types, generic_params, depth);
+            }
+        }
+        RnxTy::Named { args, .. } => {
+            for arg in args {
+                apply_assoc_bindings(arg, item, params, types, generic_params, depth);
+            }
+        }
+        RnxTy::Callback { inputs, output, .. } => {
+            for input in inputs {
+                apply_assoc_bindings(input, item, params, types, generic_params, depth);
+            }
+            if let Some(output) = output {
+                apply_assoc_bindings(output, item, params, types, generic_params, depth);
+            }
+        }
+        RnxTy::ImplTrait { target, .. } => apply_assoc_bindings(target, item, params, types, generic_params, depth),
+        _ => {}
+    }
+}
+
 fn instantiate(
     sig: &FnSig,
     item: &RustItem,
@@ -9152,6 +9228,7 @@ fn instantiate(
     }).collect();
     let monomorphs = &concrete_monomorphs;
     let all_params: Vec<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
+    let generic_params: BTreeSet<String> = all_params.iter().cloned().collect();
     let data_params: Vec<String> = all_params
         .iter()
         .filter(|param| !item.callback_params.contains_key(*param))
@@ -9181,6 +9258,12 @@ fn instantiate(
                 substitute_callback(result, &item.callback_params);
                 resolve_impl_trait(result);
             }
+            for (_, ty) in concrete.params.iter_mut() {
+                apply_assoc_bindings(ty, item, &item.type_params, &[], &generic_params, 0);
+            }
+            if let Some(result) = concrete.result.as_mut() {
+                apply_assoc_bindings(result, item, &item.type_params, &[], &generic_params, 0);
+            }
             return vec![(String::new(), concrete, Vec::new())];
         }
         let single = matched.len() == 1;
@@ -9194,11 +9277,13 @@ fn instantiate(
                 };
                 let mut concrete = sig.clone();
                 for (_, ty) in concrete.params.iter_mut() {
+                    apply_assoc_bindings(ty, item, &data_params, types, &generic_params, 0);
                     substitute_callback(ty, &item.callback_params);
                     substitute(ty, &data_params, types);
                     resolve_impl_trait(ty);
                 }
                 if let Some(result) = concrete.result.as_mut() {
+                    apply_assoc_bindings(result, item, &data_params, types, &generic_params, 0);
                     substitute_callback(result, &item.callback_params);
                     substitute(result, &data_params, types);
                     resolve_impl_trait(result);
@@ -9230,10 +9315,12 @@ fn instantiate(
             let suffix: String = if single { String::new() } else { types.iter().map(|t| suffix_for_rust_type(t)).collect() };
             let mut concrete = sig.clone();
             for (_, ty) in concrete.params.iter_mut() {
+                apply_assoc_bindings(ty, item, &params, types, &generic_params, 0);
                 substitute(ty, &params, types);
                 resolve_impl_trait(ty);
             }
             if let Some(result) = concrete.result.as_mut() {
+                apply_assoc_bindings(result, item, &params, types, &generic_params, 0);
                 substitute(result, &params, types);
                 resolve_impl_trait(result);
             }
@@ -18023,6 +18110,37 @@ mod tests {
         assert!(unsupported.iter().any(|e| {
             e.name == "get" && e.reason.contains("unresolved associated type projection `<Self as Iterator>::Item`")
         }), "{unsupported:?}");
+    }
+
+    #[test]
+    fn generic_projection_binds_through_assoc_binding_at_monomorph() {
+        let mut first = item("first", vec![("i".into(), named("I"))], Some(RnxTy::Option(Box::new(RnxTy::Assoc {
+            self_ty: Box::new(named("I")),
+            trait_path: vec!["Iterator".into()],
+            trait_args: Vec::new(),
+            name: "Item".into(),
+            args: Vec::new(),
+        }))));
+        first.is_generic = true;
+        first.type_params = vec!["I".into()];
+        first.trait_bounds.insert("I".into(), "Iterator".into());
+        first.assoc_bindings.insert(
+            ("I".into(), "Iterator".into(), "Item".into()),
+            RnxTy::F32,
+        );
+        let mut reader = item("Reader", Vec::new(), None);
+        reader.kind = RustItemKind::Struct;
+        reader.path = vec!["probe".into()];
+        reader.rust_def_path = reader.path.clone();
+        reader.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(), fields: Vec::new(), all_public: false,
+        });
+        let (fns, unsupported) = lower_items("probe", &[reader, first], &[vec!["Reader".into()]]);
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let f = fns.iter().find(|f| f.rnx_name == "first").expect("first instance lowered");
+        assert!(f.wrapper_body.contains("fn first(i: Reader): Float?"), "{}", f.wrapper_body);
+        assert!(!f.wrapper_body.contains("Assoc"), "{}", f.wrapper_body);
+        assert!(f.bridge_code.contains("as f64"), "{}", f.bridge_code);
     }
 
     #[test]

@@ -1314,6 +1314,7 @@ pub struct RustItem {
     pub persistent_callback_params: BTreeSet<String>,
     pub trait_bounds: BTreeMap<String, String>,
     pub trait_bound_args: BTreeMap<String, Vec<RnxTy>>,
+    pub assoc_bindings: BTreeMap<(String, String, String), RnxTy>,
     pub trait_impls: Arc<BTreeSet<(String, String)>>,
     pub deref_targets: BTreeSet<String>,
     pub forwarded_owner: Option<String>,
@@ -1348,6 +1349,7 @@ impl Default for RustItem {
             persistent_callback_params: BTreeSet::new(),
             trait_bounds: BTreeMap::new(),
             trait_bound_args: BTreeMap::new(),
+            assoc_bindings: BTreeMap::new(),
             trait_impls: Arc::new(BTreeSet::new()),
             deref_targets: BTreeSet::new(),
             forwarded_owner: None,
@@ -1483,6 +1485,9 @@ pub fn resolve_aliases_from_json(items: &mut [RustItem], declared_text: &str) {
             for ty in args {
                 resolve_alias(ty, &aliases);
             }
+        }
+        for ty in item.assoc_bindings.values_mut() {
+            resolve_alias(ty, &aliases);
         }
     }
 }
@@ -2167,6 +2172,76 @@ fn foreign_trait_bound_args(generics: Option<&Value>) -> BTreeMap<String, Vec<Rn
     out
 }
 
+fn assoc_constraint_bindings(
+    generics: Option<&Value>,
+) -> BTreeMap<(String, String, String), RnxTy> {
+    let mut out: BTreeMap<(String, String, String), RnxTy> = BTreeMap::new();
+    let mut visit = |param: &str, trait_value: &Value, out: &mut BTreeMap<(String, String, String), RnxTy>| {
+        let path = trait_value.get("path").and_then(Value::as_str).unwrap_or("");
+        let short = path.rsplit("::").next().unwrap_or(path);
+        if matches!(short, "Fn" | "FnMut" | "FnOnce") {
+            return;
+        }
+        let Some(constraints) = trait_value
+            .get("args")
+            .and_then(|a| a.get("angle_bracketed"))
+            .and_then(|a| a.get("constraints"))
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        for constraint in constraints {
+            let Some(assoc) = constraint.get("name").and_then(Value::as_str) else { continue };
+            let Some(ty) = constraint
+                .get("binding")
+                .and_then(|b| b.get("equality"))
+                .and_then(|e| e.get("type"))
+                .map(parse_ty)
+            else {
+                continue;
+            };
+            if matches!(ty, RnxTy::Unsupported(_)) {
+                continue;
+            }
+            out.entry((param.to_string(), short.to_string(), assoc.to_string())).or_insert(ty);
+        }
+    };
+    let Some(generics) = generics else { return out };
+    if let Some(params) = generics.get("params").and_then(Value::as_array) {
+        for param in params {
+            let Some(name) = param.get("name").and_then(Value::as_str) else { continue };
+            let bounds = param
+                .get("kind")
+                .and_then(|kind| kind.get("type"))
+                .and_then(|ty| ty.get("bounds"))
+                .and_then(Value::as_array);
+            for bound in bounds.into_iter().flatten() {
+                if is_auto_trait_bound(bound) {
+                    continue;
+                }
+                if let Some(trait_value) = bound.get("trait_bound").and_then(|b| b.get("trait")) {
+                    visit(name, trait_value, &mut out);
+                }
+            }
+        }
+    }
+    if let Some(predicates) = generics.get("where_predicates").and_then(Value::as_array) {
+        for predicate in predicates {
+            let Some(name) = predicate.get("bound_predicate").and_then(|b| b.get("type")).and_then(|t| t.get("generic")).and_then(Value::as_str) else { continue };
+            let bounds = predicate.get("bound_predicate").and_then(|b| b.get("bounds")).and_then(Value::as_array);
+            for bound in bounds.into_iter().flatten() {
+                if is_auto_trait_bound(bound) {
+                    continue;
+                }
+                if let Some(trait_value) = bound.get("trait_bound").and_then(|b| b.get("trait")) {
+                    visit(name, trait_value, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn bound_args(trait_value: &Value, short: &str) -> Vec<RnxTy> {
     if short == "IntoIterator" {
         let direct = path_args(trait_value);
@@ -2461,6 +2536,7 @@ fn method_items(
                 persistent_callback_params: persistent,
                 trait_bounds: foreign_trait_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                assoc_bindings: assoc_constraint_bindings(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 trait_impls: Arc::new(BTreeSet::new()),
             deref_targets: BTreeSet::new(),
             forwarded_owner: None,
@@ -2881,6 +2957,7 @@ fn trait_method_items(
                 persistent_callback_params: persistent,
                 trait_bounds: foreign_trait_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+                assoc_bindings: assoc_constraint_bindings(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                 trait_impls: Arc::new(BTreeSet::new()),
             deref_targets: BTreeSet::new(),
             forwarded_owner: None,
@@ -3360,6 +3437,7 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
             persistent_callback_params: persistent,
             trait_bounds: foreign_trait_bounds(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
             trait_bound_args: foreign_trait_bound_args(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+            assoc_bindings: assoc_constraint_bindings(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
             trait_impls: Arc::new(BTreeSet::new()),
             deref_targets: BTreeSet::new(),
             forwarded_owner: None,
@@ -3443,6 +3521,9 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
             for ty in args {
                 resolve_alias(ty, &aliases);
             }
+        }
+        for ty in item.assoc_bindings.values_mut() {
+            resolve_alias(ty, &aliases);
         }
         if let Some(shape) = item.shape.as_mut() {
             match shape {
