@@ -1,5 +1,7 @@
 import { Node, Role, Rect, Action, Toggled, Invalid, Live, NodeId as A11yNodeId } from "accesskit"
-import { AccesskitTreeUpdate, Tuple_NodeId_Node, NodeId as WinitNodeId, TreeId } from "accesskit_winit"
+import { AccesskitTreeUpdate, AccesskitNodeId, AccesskitTreeId } from "accesskit_winit"
+import { TreeId as A11yTreeId } from "accesskit"
+import { ByteBuffer, UInt64View } from "@std/bytes"
 
 /** One frame's accessibility projection of a semantic node. */
 pub class A11yNode {
@@ -392,13 +394,22 @@ pub class A11yTreeBuilder {
     if !seenFocus {
         focus = root
     }
-    let tuples: Array<Tuple_NodeId_Node> = []
+    let buf: ByteBuffer = ByteBuffer.allocate(nodes.length() * 16)
     i = 0
     while i < nodes.length() {
         let entry = nodes[i]
-        tuples.push(Tuple_NodeId_Node(WinitNodeId.from_(entry.id + 1), this.buildNode(entry, nodes)))
+        let nodeId = A11yNodeId.from_(entry.id + 1)
+        buf.writeInt64LE(i * 16, nodeId.handle)
+        nodeId.handle = 0
+        buf.writeInt64LE(i * 16 + 8, this.buildNode(entry, nodes).handle)
         i += 1
     }
-    return AccesskitTreeUpdate(tuples, null, TreeId.root(), WinitNodeId.from_(focus.id + 1))
+    let focusId = A11yNodeId.from_(focus.id + 1)
+    let focusNode = AccesskitNodeId.wrap(focusId.handle)
+    focusId.handle = 0
+    let treeIdValue = A11yTreeId.root()
+    let treeId = AccesskitTreeId.wrap(treeIdValue.handle)
+    treeIdValue.handle = 0
+    return AccesskitTreeUpdate(UInt64View.wrap(buf), null, treeId, focusNode)
 }
 }
