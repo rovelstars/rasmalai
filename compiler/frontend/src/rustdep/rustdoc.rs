@@ -720,14 +720,37 @@ pub fn generate_rustdoc_json(
             }),
         );
     }
-    let mut external_parsed: BTreeMap<String, std::sync::Arc<Vec<RustItem>>> = BTreeMap::new();
-    for (crate_name, text) in &external_texts {
-        if let Some(text) = text {
-            if let Ok(items) = docs::parse_rustdoc_json(text) {
-                external_parsed.insert(crate_name.clone(), std::sync::Arc::new(items));
+    let external_entries: Vec<(&String, &Option<String>)> = external_texts.iter().collect();
+    let external_workers = bridge_worker_count(jobs, external_entries.len().max(1));
+    let external_parsed: BTreeMap<String, std::sync::Arc<Vec<RustItem>>> = if external_workers > 1 {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(external_workers).build();
+        match pool {
+            Ok(pool) => {
+                use rayon::prelude::*;
+                pool.install(|| {
+                    external_entries
+                        .par_iter()
+                        .filter_map(|(crate_name, text)| {
+                            let text = text.as_ref()?;
+                            let items = docs::parse_rustdoc_json(text).ok()?;
+                            Some((crate_name.to_string(), std::sync::Arc::new(items)))
+                        })
+                        .collect()
+                })
+            }
+            Err(_) => BTreeMap::new(),
+        }
+    } else {
+        let mut parsed: BTreeMap<String, std::sync::Arc<Vec<RustItem>>> = BTreeMap::new();
+        for (crate_name, text) in &external_entries {
+            if let Some(text) = text {
+                if let Ok(items) = docs::parse_rustdoc_json(text) {
+                    parsed.insert(crate_name.to_string(), std::sync::Arc::new(items));
+                }
             }
         }
-    }
+        parsed
+    };
     let bitflags_by_module = inputs.bitflags_by_module();
     let external_values_by_module = inputs.external_values_by_module();
     let monomorphs_by_module = inputs.monomorphs_by_module();
