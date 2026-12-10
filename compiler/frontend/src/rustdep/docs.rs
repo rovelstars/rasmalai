@@ -3238,6 +3238,88 @@ fn trait_method_items(
     trait_method_items_dropped(index, paths, canonical, has_root, class_owners, None).0
 }
 
+fn trait_method_items_for_impl(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
+    class_owners: &BTreeSet<String>,
+    imp: Option<&Value>,
+) -> (Vec<((String, String, String, String), RustItem)>, Vec<DroppedItem>) {
+    let mut collected: Vec<((String, String, String, String), RustItem)> = Vec::new();
+    let mut local_dropped: Vec<DroppedItem> = Vec::new();
+    let Some(imp) = imp else { return (collected, local_dropped) };
+    let Some(info) = trait_impl_info_dropped(index, paths, canonical, has_root, imp, Some(&mut local_dropped)) else { return (collected, local_dropped) };
+    if !class_owners.contains(&info.owner) {
+        return (collected, local_dropped);
+    }
+    let Some(methods) = imp.get("items").and_then(Value::as_array) else { return (collected, local_dropped) };
+    for mid in methods {
+        let Some(id) = id_of(mid) else { continue };
+        let Some(item) = index.get(&id) else { continue };
+        if is_hidden(item) {
+            continue;
+        }
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        let kind = kind_of(item);
+        if kind != RustItemKind::Function && kind != RustItemKind::Method {
+            continue;
+        }
+        let key = (info.owner_id.clone(), info.owner.clone(), info.trait_path.clone(), name.to_string());
+        let fn_generics = item
+            .get("inner")
+            .and_then(|inner| inner.get("function"))
+            .and_then(|function| function.get("generics"))
+            .and_then(|generics| generics.get("params"))
+            .and_then(Value::as_array);
+        let (fn_type_params, _, _) = generic_params(fn_generics);
+        let mut sig = typed_signature(item);
+        if let Some(sig) = sig.as_mut() {
+            for (_, ty) in &mut sig.params {
+                substitute_associated_types(ty, &info.associated_types);
+            }
+            if let Some(result) = sig.result.as_mut() {
+                substitute_associated_types(result, &info.associated_types);
+            }
+        }
+        let (boxed, persistent) = callback_retention(item);
+        collected.push((key, RustItem {
+            name: name.to_string(),
+            typed_signature: sig,
+            shape: None,
+            path: info.path.clone(),
+            owner: Some(info.owner.clone()),
+            impl_trait: Some(info.trait_path.clone()),
+            kind: RustItemKind::Method,
+            doc: item.get("docs").and_then(Value::as_str).unwrap_or("").to_string(),
+            signature: signature_of(item, name, kind),
+            is_generic: !info.type_params.is_empty() || !fn_type_params.is_empty(),
+            is_async: is_async_fn(item),
+            type_params: info.type_params.clone(),
+            fn_type_params,
+            generic_lifetimes: info.lifetimes,
+            impl_bounds: info.bounds.clone(),
+            callback_params: callback_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+            boxed_callback_params: boxed,
+            persistent_callback_params: persistent,
+            trait_bounds: foreign_trait_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+            trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+            assoc_bindings: assoc_constraint_bindings(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
+            trait_impls: Arc::new(BTreeSet::new()),
+        trait_assoc_impls: Arc::new(BTreeMap::new()),
+        deref_targets: BTreeSet::new(),
+        forwarded_owner: None,
+            alias_target: None,
+            owner_args: Vec::new(),
+            rust_def_path: if info.path.is_empty() { rust_def_path(item) } else { info.path.clone() },
+            item_id: id,
+            owner_id: (!info.owner_id.is_empty()).then_some(info.owner_id.clone()),
+            reachable: true,
+        }));
+    }
+    (collected, local_dropped)
+}
+
 fn trait_method_items_dropped(
     index: &serde_json::Map<String, Value>,
     paths: &BTreeMap<String, Vec<String>>,
@@ -3246,80 +3328,49 @@ fn trait_method_items_dropped(
     class_owners: &BTreeSet<String>,
     mut dropped: Option<&mut Vec<DroppedItem>>,
 ) -> (Vec<RustItem>, Option<Vec<DroppedItem>>) {
+    let impls: Vec<Option<&Value>> = index
+        .values()
+        .map(|value| value.get("inner").and_then(|inner| inner.get("impl")))
+        .collect();
+    let parallel = impls.len() >= 64
+        && crate::config::resolve::current().jobs().unwrap_or(usize::MAX) > 1;
     let mut out = Vec::new();
     let mut seen: BTreeSet<(String, String, String, String)> = BTreeSet::new();
-    for value in index.values() {
-        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
-        let Some(info) = trait_impl_info_dropped(index, paths, canonical, has_root, imp, dropped.as_deref_mut()) else { continue };
-        if !class_owners.contains(&info.owner) {
-            continue;
+    if parallel {
+        use rayon::prelude::*;
+        let parts: Vec<(Vec<((String, String, String, String), RustItem)>, Vec<DroppedItem>)> = impls
+            .par_iter()
+            .map(|imp| trait_method_items_for_impl(index, paths, canonical, has_root, class_owners, *imp))
+            .collect();
+        for (part, dropped_part) in parts {
+            if let Some(dropped) = dropped.as_deref_mut() {
+                for record in dropped_part {
+                    if !dropped.contains(&record) {
+                        dropped.push(record);
+                    }
+                }
+            }
+            for (key, item) in part {
+                if seen.insert(key) {
+                    out.push(item);
+                }
+            }
         }
-        let Some(methods) = imp.get("items").and_then(Value::as_array) else { continue };
-        for mid in methods {
-            let Some(id) = id_of(mid) else { continue };
-            let Some(item) = index.get(&id) else { continue };
-            if is_hidden(item) {
-                continue;
-            }
-            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-            let kind = kind_of(item);
-            if kind != RustItemKind::Function && kind != RustItemKind::Method {
-                continue;
-            }
-            let key = (info.owner_id.clone(), info.owner.clone(), info.trait_path.clone(), name.to_string());
-            if !seen.insert(key) {
-                continue;
-            }
-            let fn_generics = item
-                .get("inner")
-                .and_then(|inner| inner.get("function"))
-                .and_then(|function| function.get("generics"))
-                .and_then(|generics| generics.get("params"))
-                .and_then(Value::as_array);
-            let (fn_type_params, _, _) = generic_params(fn_generics);
-            let mut sig = typed_signature(item);
-            if let Some(sig) = sig.as_mut() {
-                for (_, ty) in &mut sig.params {
-                    substitute_associated_types(ty, &info.associated_types);
-                }
-                if let Some(result) = sig.result.as_mut() {
-                    substitute_associated_types(result, &info.associated_types);
+        return (out, None);
+    }
+    for imp in impls {
+        let (part, dropped_part) = trait_method_items_for_impl(index, paths, canonical, has_root, class_owners, imp);
+        if let Some(dropped) = dropped.as_deref_mut() {
+            for record in dropped_part {
+                if !dropped.contains(&record) {
+                    dropped.push(record);
                 }
             }
-            let (boxed, persistent) = callback_retention(item);
-            out.push(RustItem {
-                name: name.to_string(),
-                typed_signature: sig,
-                shape: None,
-                path: info.path.clone(),
-                owner: Some(info.owner.clone()),
-                impl_trait: Some(info.trait_path.clone()),
-                kind: RustItemKind::Method,
-                doc: item.get("docs").and_then(Value::as_str).unwrap_or("").to_string(),
-                signature: signature_of(item, name, kind),
-                is_generic: !info.type_params.is_empty() || !fn_type_params.is_empty(),
-                is_async: is_async_fn(item),
-                type_params: info.type_params.clone(),
-                fn_type_params,
-                generic_lifetimes: info.lifetimes,
-                impl_bounds: info.bounds.clone(),
-                callback_params: callback_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-                boxed_callback_params: boxed,
-                persistent_callback_params: persistent,
-                trait_bounds: foreign_trait_bounds(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-                trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-                assoc_bindings: assoc_constraint_bindings(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
-                trait_impls: Arc::new(BTreeSet::new()),
-            trait_assoc_impls: Arc::new(BTreeMap::new()),
-            deref_targets: BTreeSet::new(),
-            forwarded_owner: None,
-                alias_target: None,
-                owner_args: Vec::new(),
-                rust_def_path: if info.path.is_empty() { rust_def_path(item) } else { info.path.clone() },
-                item_id: id,
-                owner_id: (!info.owner_id.is_empty()).then_some(info.owner_id.clone()),
-                reachable: true,
-            });
+        }
+        for (key, item) in part {
+            if seen.insert(key) {
+                out.push(item);
+            }
         }
     }
     (out, None)
