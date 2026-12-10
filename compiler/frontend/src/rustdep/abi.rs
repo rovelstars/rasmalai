@@ -4324,6 +4324,9 @@ fn concrete_class_declaration_named(
                 body.push_str("static ");
             }
             let line = line.trim_start();
+            if function.is_static && line == "return this" {
+                continue;
+            }
             let line = if function.rnx_name == "poll" {
                 line.replacen("fn poll(", "fn pollNative(", 1)
             } else {
@@ -4603,7 +4606,11 @@ fn facade_class_declaration(
                     block.push_str(&format!("            unsafe {{ result = {call} }}\n"));
                     block.push_str(&format!("            return {view}.fromHandle(result)\n"));
                 } else if f.facade_result_type == "Void" {
-                    block.push_str(&format!("            unsafe {{ {call} }}\n            return this\n"));
+                    if f.is_static {
+                        block.push_str(&format!("            unsafe {{ {call} }}\n"));
+                    } else {
+                        block.push_str(&format!("            unsafe {{ {call} }}\n            return this\n"));
+                    }
                 } else {
                     let concrete = &f.facade_result_type;
                     if result_type != *concrete {
@@ -4638,7 +4645,9 @@ fn facade_class_declaration(
         if let Some(view) = facade_buffer_view(lead) {
             body.push_str(&format!("        return {view}.fromHandle(0)\n"));
         } else if lead.facade_result_type == "Void" {
-            body.push_str("        return this\n");
+            if !lead.is_static {
+                body.push_str("        return this\n");
+            }
         } else if result_type == lead.facade_result_type {
             body.push_str(&format!("        return {}\n", facade_zero_primitive(&result_type)));
         } else {
@@ -18091,6 +18100,53 @@ mod tests {
         assert!(classes.contains("static fn wrap(handle: Int): Context { return new Context(handle) }"), "{classes}");
         assert!(classes.contains("static fn create(inner: Inner): Context"), "{classes}");
         assert!(!classes.contains("new Context(0)"), "{classes}");
+    }
+
+    #[test]
+    fn facade_static_void_method_does_not_return_this() {
+        let info = OpaqueInfo {
+            rnx_name: "Buffer".to_string(),
+            rust_path: "crate::probe::Buffer".to_string(),
+            module_path: vec!["probe".to_string()],
+            destroy_symbol: "rnx_probe_Buffer_destroy".to_string(),
+            destroy_alias: "rustBufferDestroy".to_string(),
+            doc: String::new(),
+            has_default_ctor: false,
+            facade_name: "Buffer".to_string(),
+            facade_suffix_override: None,
+            variant_index: 0,
+            generic_types: Vec::new(),
+            type_params: Vec::new(),
+            from_config: false,
+        };
+        let f = BridgeFn {
+            symbol: "rnx_probe_Buffer_read".to_string(),
+            rnx_name: "read".to_string(),
+            module_path: vec!["probe".to_string()],
+            owner: Some("Buffer".to_string()),
+            doc: String::new(),
+            bridge_code: String::new(),
+            import_line: String::new(),
+            wrapper_body: "fn read(): Void {\n    unsafe { rustBufferRead() }\n    return this\n}\n".to_string(),
+            keep_symbols: Vec::new(),
+            buffer_types: Vec::new(),
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: true,
+            facade_params: Vec::new(),
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: None,
+            facade_result_type: "Void".to_string(),
+            native_alias: "rustBufferRead".to_string(),
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        };
+        let opaques = BTreeMap::from([("Buffer".to_string(), info.clone())]);
+        let classes = facade_class_declaration("Buffer", &[&info], &[f], &opaques, &FacadeDefaults { enums: &BTreeMap::new(), structs: &BTreeMap::new(), opaques: &opaques });
+        assert!(classes.contains("static fn read()"), "{classes}");
+        assert!(!classes.contains("return this"), "{classes}");
     }
 
     #[test]
