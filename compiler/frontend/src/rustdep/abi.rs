@@ -3244,6 +3244,8 @@ fn collect_opaques_with_lookup(
                 rnx_name,
                 rust_path: if generic_text.is_empty() && let Some(defining) = defining_external_rust_path(&shape_def_path, module, path.len()) {
                     defining
+                } else if external && let Some(external_path) = externals.get(&name) {
+                    format!("{external_path}{generic_text}")
                 } else if local_reexport {
                     format!("crate::{}", rust_parts.join("::"))
                 } else if external && rust_parts.len() == 1 {
@@ -16154,6 +16156,31 @@ mod tests {
         let (structs, _) = collect_structs("winit", &[local], &[], &BTreeMap::new());
         let info = structs.get("Foo").expect("local submodule struct collected");
         assert_eq!(info.rust_path, "crate::winit::event::Foo");
+    }
+
+    #[test]
+    fn borrowed_opaque_keeps_registry_defining_rust_path() {
+        let mut item = RustItem {
+            name: "TreeInfo".to_string(),
+            kind: RustItemKind::Struct,
+            path: vec!["TreeInfo".to_string()],
+            rust_def_path: vec!["TreeInfo".to_string()],
+            shape: Some(TypeShape::Struct {
+                type_params: Vec::new(),
+                fields: Vec::new(),
+                all_public: false,
+            }),
+            reachable: true,
+            ..Default::default()
+        };
+        item.typed_signature = None;
+        let externals = BTreeMap::from([("TreeInfo".to_string(), "crate::accesskit::TreeInfo".to_string())]);
+        let (opaques, unsupported) = collect_opaques(
+            "accesskit_winit", &[item], &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &[], None, &externals,
+        );
+        assert!(unsupported.is_empty(), "{unsupported:?}");
+        let info = opaques.get("TreeInfo").expect("borrowed opaque collected");
+        assert_eq!(info.rust_path, "crate::accesskit::TreeInfo");
     }
 
     fn qualified_by_value_param_does_not_bind_to_a_same_named_opaque() {
