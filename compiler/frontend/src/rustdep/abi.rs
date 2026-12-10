@@ -1126,7 +1126,7 @@ fn lower_struct_fields(
                     mapped.push(StructField {
                         name: name.clone(), rnx_type: safe_rnx_name(&rnx_type_name(last)), slot: Slot::Int,
                         kind: StructFieldKind::BorrowedOpaque { rust_path: if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) && prefix.len() > 1 {
-                            format!("{}::{}", prefix[1..].join("::"), last)
+                            format!("{}::{}", prefix[1..].join("::"), last.strip_prefix(&rnx_type_name(&prefix[1])).unwrap_or(last))
                         } else if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) {
                             format!("crate::{}::{}", module, last)
                         } else {
@@ -1297,7 +1297,7 @@ fn lower_struct_fields(
                     mapped.push(StructField {
                         name: name.clone(), rnx_type, slot: Slot::Int,
                         kind: StructFieldKind::Opaque { rust_path: if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) && prefix.len() > 1 {
-                            format!("{}::{}", prefix[1..].join("::"), last)
+                            format!("{}::{}", prefix[1..].join("::"), last.strip_prefix(&rnx_type_name(&prefix[1])).unwrap_or(last))
                         } else if prefix.first().map(String::as_str) == Some(crate::rustdep::docs::EXTERNAL_PREFIX) && external_opaques.contains(last) {
                             format!("crate::{}::{}", module, last)
                         } else {
