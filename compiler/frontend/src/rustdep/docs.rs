@@ -2475,6 +2475,88 @@ fn method_items(
     out
 }
 
+fn trait_path_args(trait_value: &Value) -> Vec<RnxTy> {
+    path_args(trait_value)
+}
+
+fn collect_assoc_bindings(index: &serde_json::Map<String, Value>) -> BTreeMap<(String, String, String), RnxTy> {
+    let mut out: BTreeMap<(String, String, String), RnxTy> = BTreeMap::new();
+    for value in index.values() {
+        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
+        let Some(trait_value) = imp.get("trait") else { continue };
+        if trait_value.is_null() {
+            continue;
+        }
+        let trait_path = trait_value.get("path").and_then(Value::as_str).unwrap_or("");
+        let trait_short = trait_path.rsplit("::").next().unwrap_or(trait_path).to_string();
+        let ty = imp.get("for").unwrap_or(&Value::Null);
+        let ty = ty.get("resolved_path").unwrap_or(ty);
+        let Some(owner_id) = ty.get("id").and_then(id_of) else { continue };
+        for (assoc, bound) in impl_associated_types(index, imp) {
+            if matches!(bound, RnxTy::Unsupported(_)) {
+                continue;
+            }
+            out.entry((owner_id.clone(), trait_short.clone(), assoc)).or_insert(bound);
+        }
+    }
+    out
+}
+
+fn resolve_concrete_projections(
+    ty: &mut RnxTy,
+    bindings: &BTreeMap<(String, String, String), RnxTy>,
+    owner_ids: &BTreeMap<String, String>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    match ty {
+        RnxTy::Assoc { self_ty, trait_path, name, .. } => {
+            resolve_concrete_projections(self_ty, bindings, owner_ids, depth + 1);
+            let trait_short = trait_path.last().cloned().unwrap_or_default();
+            let replacement = match self_ty.as_ref() {
+                RnxTy::Named { path, .. } => path
+                    .last()
+                    .and_then(|last| owner_ids.get(last))
+                    .and_then(|id| bindings.get(&(id.clone(), trait_short.clone(), name.clone()))),
+                _ => None,
+            };
+            if let Some(replacement) = replacement.cloned() {
+                *ty = replacement;
+                resolve_concrete_projections(ty, bindings, owner_ids, depth + 1);
+            }
+        }
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. }
+        | RnxTy::Array(inner, _) => resolve_concrete_projections(inner, bindings, owner_ids, depth),
+        RnxTy::Result(ok, err) => {
+            resolve_concrete_projections(ok, bindings, owner_ids, depth);
+            resolve_concrete_projections(err, bindings, owner_ids, depth);
+        }
+        RnxTy::Tuple(items) => {
+            for item in items {
+                resolve_concrete_projections(item, bindings, owner_ids, depth);
+            }
+        }
+        RnxTy::Named { args, .. } => {
+            for arg in args {
+                resolve_concrete_projections(arg, bindings, owner_ids, depth);
+            }
+        }
+        RnxTy::Callback { inputs, output, .. } => {
+            for input in inputs {
+                resolve_concrete_projections(input, bindings, owner_ids, depth);
+            }
+            if let Some(output) = output {
+                resolve_concrete_projections(output, bindings, owner_ids, depth);
+            }
+        }
+        RnxTy::ImplTrait { target, .. } => resolve_concrete_projections(target, bindings, owner_ids, depth),
+        _ => {}
+    }
+}
+
 struct TraitImplInfo {
     owner_id: String,
     owner: String,
@@ -3291,6 +3373,39 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
     }
     items.extend(method_items(index, &paths, &canonical, has_root));
     items.extend(trait_method_items(index, &paths, &canonical, has_root, &class_owners));
+    let assoc_bindings = collect_assoc_bindings(index);
+    let owner_ids: BTreeMap<String, String> = items
+        .iter()
+        .filter(|item| item.owner.is_none() && !item.item_id.is_empty())
+        .map(|item| (item.name.clone(), item.item_id.clone()))
+        .collect();
+    for item in &mut items {
+        if let Some(sig) = item.typed_signature.as_mut() {
+            for (_, ty) in sig.params.iter_mut() {
+                resolve_concrete_projections(ty, &assoc_bindings, &owner_ids, 0);
+            }
+            if let Some(ty) = sig.result.as_mut() {
+                resolve_concrete_projections(ty, &assoc_bindings, &owner_ids, 0);
+            }
+        }
+        if let Some(shape) = item.shape.as_mut() {
+            match shape {
+                TypeShape::Struct { fields, .. } => {
+                    for (_, ty) in fields {
+                        resolve_concrete_projections(ty, &assoc_bindings, &owner_ids, 0);
+                    }
+                }
+                TypeShape::BitFlags { bits, .. } => resolve_concrete_projections(bits, &assoc_bindings, &owner_ids, 0),
+                TypeShape::Enum { variants, .. } => {
+                    for (_, fields) in variants {
+                        for ty in fields {
+                            resolve_concrete_projections(ty, &assoc_bindings, &owner_ids, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let trait_impls = Arc::new(collect_trait_impls(index));
     let deref_targets = collect_deref_targets(index);
     for item in &mut items {
@@ -4696,6 +4811,52 @@ mod tests {
         });
         let args = foreign_trait_bound_args(Some(&generics));
         assert_eq!(args.get("I"), Some(&vec![RnxTy::I32]));
+    }
+
+    #[test]
+    fn concrete_projection_resolves_through_the_impl_binding() {
+        let json = serde_json::json!({
+            "format_version": 60,
+            "root": "0",
+            "index": {
+                "0": {
+                    "id": "0", "crate_id": 0, "name": "", "kind": "module", "visibility": "public",
+                    "inner": { "module": { "is_crate": true, "items": ["1", "2", "3", "4"] } }
+                },
+                "1": {
+                    "id": "1", "crate_id": 0, "name": "Decoder", "kind": "struct", "visibility": "public",
+                    "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": true } }, "generics": { "params": [], "where_predicates": [] }, "impls": ["3"] } }
+                },
+                "2": {
+                    "id": "2", "crate_id": 0, "name": "Iterator", "kind": "trait", "visibility": "public",
+                    "inner": { "trait": { "generics": { "params": [], "where_predicates": [] }, "bounds": [], "items": [] } }
+                },
+                "3": {
+                    "id": "3", "crate_id": 0, "kind": "impl", "visibility": "public",
+                    "inner": { "impl": {
+                        "trait": { "path": "Iterator", "id": "2", "args": null },
+                        "for": { "resolved_path": { "path": "Decoder", "id": "1", "args": null } },
+                        "generics": { "params": [
+                            { "name": "Item", "kind": { "type": { "binding": { "equality": { "type": { "primitive": "f32" } } }, "bounds": [], "default": null } } }
+                        ], "where_predicates": [] },
+                        "items": [], "is_synthetic": false
+                    } }
+                },
+                "4": {
+                    "id": "4", "crate_id": 0, "name": "first_item", "kind": "function", "visibility": "public",
+                    "inner": { "function": {
+                        "header": {}, "generics": { "params": [], "where_predicates": [] },
+                        "sig": { "inputs": [], "output": {
+                            "qualified_path": { "name": "Item", "self_type": { "resolved_path": { "path": "Decoder", "id": "1", "args": null } }, "trait": { "path": "Iterator", "id": "2" } }
+                        }, "is_c_variadic": false }
+                    } }
+                }
+            },
+            "external_crates": {}, "paths": {}
+        });
+        let items = parse_rustdoc_json(&json.to_string()).unwrap();
+        let first = items.iter().find(|item| item.name == "first_item").unwrap();
+        assert_eq!(first.typed_signature.as_ref().and_then(|sig| sig.result.clone()), Some(RnxTy::F32));
     }
 
     #[test]
