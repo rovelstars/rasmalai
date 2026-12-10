@@ -745,20 +745,32 @@ fn collect_ty_paths(ty: &RnxTy, out: &mut BTreeSet<Vec<String>>) {
 
 pub fn substitute_ty(ty: &mut RnxTy, substitutions: &BTreeMap<Vec<String>, String>) {
     match ty {
-        RnxTy::Named { path, args: _ } => {
+        RnxTy::Named { path, args } => {
             if let Some(canonical) = substitutions.get(path) {
                 *path = vec![canonical.clone()];
+            }
+            for arg in args {
+                substitute_ty(arg, substitutions);
             }
         }
         RnxTy::Slice(inner)
         | RnxTy::Array(inner, _)
         | RnxTy::Vec(inner)
         | RnxTy::Option(inner)
-        | RnxTy::Result(inner, _)
         | RnxTy::Future(inner)
         | RnxTy::Iterator(inner)
         | RnxTy::Ref { inner, .. }
         | RnxTy::Ptr { inner, .. } => substitute_ty(inner, substitutions),
+        RnxTy::Result(ok, err) => {
+            substitute_ty(ok, substitutions);
+            substitute_ty(err, substitutions);
+        }
+        RnxTy::Assoc { self_ty, trait_args, args, .. } => {
+            substitute_ty(self_ty, substitutions);
+            for arg in trait_args.iter_mut().chain(args.iter_mut()) {
+                substitute_ty(arg, substitutions);
+            }
+        }
         RnxTy::Tuple(items) => items.iter_mut().for_each(|item| substitute_ty(item, substitutions)),
         RnxTy::Callback { inputs, output, .. } => {
             inputs.iter_mut().for_each(|item| substitute_ty(item, substitutions));

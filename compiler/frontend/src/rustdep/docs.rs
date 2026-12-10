@@ -55,6 +55,7 @@ pub enum RnxTy {
     Iterator(Box<RnxTy>),
     Callback { kind: CallbackKind, inputs: Vec<RnxTy>, output: Option<Box<RnxTy>> },
     Named { path: Vec<String>, args: Vec<RnxTy> },
+    Assoc { self_ty: Box<RnxTy>, trait_path: Vec<String>, trait_args: Vec<RnxTy>, name: String, args: Vec<RnxTy> },
     ImplTrait { trait_name: String, target: Box<RnxTy> },
     Unsupported(String),
 }
@@ -915,13 +916,28 @@ fn parse_ty(value: &Value) -> RnxTy {
         return RnxTy::Ref { mutable, inner: Box::new(inner) };
     }
     if let Some(qualified) = value.get("qualified_path") {
-        let name = qualified.get("name").and_then(Value::as_str).unwrap_or("?");
-        let self_ty = qualified.get("self_type").map(parse_ty);
-        if matches!(self_ty, Some(RnxTy::Named { ref path, .. }) if path.last().map(String::as_str) == Some("Self"))
-            || matches!(&self_ty, Some(RnxTy::Unsupported(text)) if text == "Self")
-        {
-            return RnxTy::Named { path: vec!["Self".to_string(), name.to_string()], args: Vec::new() };
-        }
+        let name = qualified.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
+        let self_ty = qualified.get("self_type").map(parse_ty).unwrap_or(RnxTy::Unsupported("unknown self type".into()));
+        let (trait_path, trait_args) = match qualified.get("trait") {
+            Some(trait_value) => {
+                let path_text = trait_value.get("path").and_then(Value::as_str).unwrap_or("");
+                (
+                    path_text.split("::").map(str::to_string).collect::<Vec<_>>(),
+                    path_args(trait_value),
+                )
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        let args = qualified
+            .get("args")
+            .and_then(|a| a.get("angle_bracketed"))
+            .and_then(|a| a.get("args"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|arg| arg.get("type").map(parse_ty))
+            .collect::<Vec<_>>();
+        return RnxTy::Assoc { self_ty: Box::new(self_ty), trait_path, trait_args, name, args };
     }
     if let Some(pointer) = value.get("raw_pointer") {
         let inner = pointer.get("type").map(parse_ty).unwrap_or(RnxTy::Unsupported("ptr".to_string()));
@@ -1693,6 +1709,21 @@ impl RnxTy {
                     Some(ty) => format!("fn({args}) -> {}", ty.ty_text()),
                     None => format!("fn({args})"),
                 }
+            }
+            RnxTy::Assoc { self_ty, trait_path, trait_args, name, args } => {
+                let trait_text = if trait_path.is_empty() {
+                    String::new()
+                } else if trait_args.is_empty() {
+                    format!(" as {}", trait_path.join("::"))
+                } else {
+                    format!(" as {}<{}>", trait_path.join("::"), trait_args.iter().map(RnxTy::ty_text).collect::<Vec<_>>().join(", "))
+                };
+                let args_text = if args.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", args.iter().map(RnxTy::ty_text).collect::<Vec<_>>().join(", "))
+                };
+                format!("<{}{}>::{}{}", self_ty.ty_text(), trait_text, name, args_text)
             }
             RnxTy::ImplTrait { trait_name, target } => format!("impl {trait_name} -> {}", target.ty_text()),
             RnxTy::Unsupported(reason) => format!("unsupported({reason})"),
@@ -2486,6 +2517,13 @@ fn substitute_associated_types(ty: &mut RnxTy, bindings: &BTreeMap<String, RnxTy
         *ty = replacement.clone();
         return;
     }
+    if let RnxTy::Assoc { self_ty, name, .. } = ty
+        && matches!(self_ty.as_ref(), RnxTy::Named { path, .. } if path.last().map(String::as_str) == Some("Self"))
+        && let Some(replacement) = bindings.get(name)
+    {
+        *ty = replacement.clone();
+        return;
+    }
     match ty {
         RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } | RnxTy::Slice(inner)
         | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner) | RnxTy::Iterator(inner)
@@ -2496,6 +2534,20 @@ fn substitute_associated_types(ty: &mut RnxTy, bindings: &BTreeMap<String, RnxTy
         }
         RnxTy::Tuple(items) => for item in items { substitute_associated_types(item, bindings); },
         RnxTy::Named { args, .. } => for arg in args { substitute_associated_types(arg, bindings); },
+        RnxTy::Assoc { self_ty, trait_args, args, .. } => {
+            substitute_associated_types(self_ty, bindings);
+            for arg in trait_args.iter_mut().chain(args.iter_mut()) {
+                substitute_associated_types(arg, bindings);
+            }
+        }
+        RnxTy::Callback { inputs, output, .. } => {
+            for input in inputs {
+                substitute_associated_types(input, bindings);
+            }
+            if let Some(output) = output {
+                substitute_associated_types(output, bindings);
+            }
+        }
         RnxTy::ImplTrait { target, .. } => substitute_associated_types(target, bindings),
         _ => {}
     }
@@ -4644,6 +4696,30 @@ mod tests {
         });
         let args = foreign_trait_bound_args(Some(&generics));
         assert_eq!(args.get("I"), Some(&vec![RnxTy::I32]));
+    }
+
+    #[test]
+    fn qualified_paths_preserve_the_projection() {
+        let value = serde_json::json!({
+            "qualified_path": {
+                "name": "Item",
+                "self_type": { "resolved_path": { "path": "Vec", "args": { "angle_bracketed": { "args": [{ "type": { "primitive": "i32" } }], "constraints": [] } } } },
+                "trait": { "path": "IntoIterator", "args": null },
+                "args": null
+            }
+        });
+        let ty = parse_ty(&value);
+        assert_eq!(
+            ty,
+            RnxTy::Assoc {
+                self_ty: Box::new(RnxTy::Vec(Box::new(RnxTy::I32))),
+                trait_path: vec!["IntoIterator".to_string()],
+                trait_args: Vec::new(),
+                name: "Item".to_string(),
+                args: Vec::new(),
+            }
+        );
+        assert_eq!(ty.ty_text(), "<Vec<I32> as IntoIterator>::Item");
     }
 
     #[test]

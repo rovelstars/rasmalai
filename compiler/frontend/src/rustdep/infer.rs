@@ -1016,6 +1016,11 @@ fn ty_mentions_param(ty: &RnxTy, param: &str) -> bool {
         | RnxTy::Ptr { inner, .. } => ty_mentions_param(inner, param),
         RnxTy::Result(ok, err) => ty_mentions_param(ok, param) || ty_mentions_param(err, param),
         RnxTy::Tuple(items) => items.iter().any(|item| ty_mentions_param(item, param)),
+        RnxTy::Assoc { self_ty, trait_args, args, .. } => {
+            ty_mentions_param(self_ty, param)
+                || trait_args.iter().any(|arg| ty_mentions_param(arg, param))
+                || args.iter().any(|arg| ty_mentions_param(arg, param))
+        }
         RnxTy::ImplTrait { target, .. } => ty_mentions_param(target, param),
         _ => false,
     }

@@ -376,6 +376,13 @@ fn type_suffix(ty: &RnxTy) -> String {
             out
         }
         RnxTy::ImplTrait { trait_name, target } => format!("Impl{trait_name}{}", type_suffix(target)),
+        RnxTy::Assoc { self_ty, name, args, .. } => {
+            let mut out = format!("Assoc{}{}", type_suffix(self_ty), name);
+            for arg in args {
+                out.push_str(&type_suffix(arg));
+            }
+            out
+        }
     }
 }
 
@@ -408,6 +415,26 @@ fn rust_ty_text(ty: &RnxTy) -> Option<String> {
         }
         RnxTy::Ref { inner, .. } => rust_ty_text(inner).map(|name| format!("&{name}")),
         RnxTy::Ptr { mutable, inner } => rust_ty_text(inner).map(|name| format!("*{}{name}", if *mutable { "mut " } else { "const " })),
+        RnxTy::Assoc { self_ty, trait_path, trait_args, name, args } => {
+            let base = rust_ty_text(self_ty)?;
+            let trait_text = if trait_path.is_empty() {
+                String::new()
+            } else {
+                let rendered = trait_args.iter().map(rust_ty_text).collect::<Option<Vec<_>>>()?;
+                if rendered.is_empty() {
+                    format!(" as {}", trait_path.join("::"))
+                } else {
+                    format!(" as {}<{}>", trait_path.join("::"), rendered.join(", "))
+                }
+            };
+            let args_text = if args.is_empty() {
+                String::new()
+            } else {
+                let rendered = args.iter().map(rust_ty_text).collect::<Option<Vec<_>>>()?;
+                format!("<{}>", rendered.join(", "))
+            };
+            Some(format!("<{}{}>::{}{}", base, trait_text, name, args_text))
+        }
         _ => None,
     }
 }
@@ -443,6 +470,12 @@ fn collect_type_param_names(ty: &RnxTy, params: &BTreeSet<String>, out: &mut BTr
             collect_type_param_names(err, params, out);
         }
         RnxTy::Tuple(items) => for item in items { collect_type_param_names(item, params, out); },
+        RnxTy::Assoc { self_ty, trait_args, args, .. } => {
+            collect_type_param_names(self_ty, params, out);
+            for arg in trait_args.iter().chain(args.iter()) {
+                collect_type_param_names(arg, params, out);
+            }
+        }
         RnxTy::ImplTrait { target, .. } => collect_type_param_names(target, params, out),
         _ => {}
     }
@@ -478,6 +511,19 @@ fn leftover_projection(ty: &RnxTy, generic_params: &BTreeSet<String>) -> Option<
         RnxTy::Array(inner, _) => leftover_projection(inner, generic_params),
         RnxTy::Result(ok, err) => leftover_projection(ok, generic_params).or_else(|| leftover_projection(err, generic_params)),
         RnxTy::Tuple(items) => items.iter().find_map(|item| leftover_projection(item, generic_params)),
+        RnxTy::Assoc { self_ty, trait_args, args, .. } => {
+            let self_bad = match self_ty.as_ref() {
+                RnxTy::Named { path, .. } => matches!(path.last().map(String::as_str), Some("Self"))
+                    || path.first().is_some_and(|head| generic_params.contains(head)),
+                _ => false,
+            };
+            if self_bad {
+                return Some(ty.ty_text());
+            }
+            leftover_projection(self_ty, generic_params)
+                .or_else(|| trait_args.iter().find_map(|arg| leftover_projection(arg, generic_params)))
+                .or_else(|| args.iter().find_map(|arg| leftover_projection(arg, generic_params)))
+        }
         RnxTy::ImplTrait { target, .. } => leftover_projection(target, generic_params),
         RnxTy::Callback { inputs, output, .. } => inputs
             .iter()
@@ -8876,6 +8922,11 @@ fn contains_unsupported(ty: &RnxTy) -> bool {
         RnxTy::Result(ok, err) => contains_unsupported(ok) || contains_unsupported(err),
         RnxTy::Tuple(items) => items.iter().any(contains_unsupported),
         RnxTy::Named { args, .. } => args.iter().any(contains_unsupported),
+        RnxTy::Assoc { self_ty, trait_args, args, .. } => {
+            contains_unsupported(self_ty)
+                || trait_args.iter().any(contains_unsupported)
+                || args.iter().any(contains_unsupported)
+        }
         _ => false,
     }
 }
@@ -9210,6 +9261,20 @@ fn substitute_ty(ty: &mut RnxTy, params: &[String], types: &[RnxTy]) {
         RnxTy::Array(inner, _) => substitute_ty(inner, params, types),
         RnxTy::Result(ok, err) => { substitute_ty(ok, params, types); substitute_ty(err, params, types); },
         RnxTy::Tuple(items) => for item in items { substitute_ty(item, params, types); },
+        RnxTy::Assoc { self_ty, trait_args, args, .. } => {
+            substitute_ty(self_ty, params, types);
+            for arg in trait_args.iter_mut().chain(args.iter_mut()) {
+                substitute_ty(arg, params, types);
+            }
+        }
+        RnxTy::Callback { inputs, output, .. } => {
+            for input in inputs {
+                substitute_ty(input, params, types);
+            }
+            if let Some(output) = output {
+                substitute_ty(output, params, types);
+            }
+        }
         RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => substitute_ty(inner, params, types),
         RnxTy::ImplTrait { target, .. } => substitute_ty(target, params, types),
         _ => {}
@@ -9315,6 +9380,20 @@ fn substitute(ty: &mut RnxTy, params: &[String], types: &[String]) {
         RnxTy::Array(inner, _) => substitute(inner, params, types),
         RnxTy::Result(ok, err) => { substitute(ok, params, types); substitute(err, params, types); }
         RnxTy::Tuple(items) => for item in items { substitute(item, params, types); },
+        RnxTy::Assoc { self_ty, trait_args, args, .. } => {
+            substitute(self_ty, params, types);
+            for arg in trait_args.iter_mut().chain(args.iter_mut()) {
+                substitute(arg, params, types);
+            }
+        }
+        RnxTy::Callback { inputs, output, .. } => {
+            for input in inputs {
+                substitute(input, params, types);
+            }
+            if let Some(output) = output {
+                substitute(output, params, types);
+            }
+        }
         RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => substitute(inner, params, types),
         RnxTy::ImplTrait { target, .. } => substitute(target, params, types),
         _ => {}
@@ -12938,6 +13017,22 @@ fn substitute_self(ty: &mut RnxTy, owner: &str) {
         RnxTy::Named { path, .. } if path.len() == 1 && path[0] == "Self" => {
             *path = vec![owner.to_string()];
         }
+        RnxTy::Named { args, .. } => for arg in args { substitute_self(arg, owner); },
+        RnxTy::Assoc { self_ty, trait_args, args, .. } => {
+            substitute_self(self_ty, owner);
+            for arg in trait_args.iter_mut().chain(args.iter_mut()) {
+                substitute_self(arg, owner);
+            }
+        }
+        RnxTy::Callback { inputs, output, .. } => {
+            for input in inputs {
+                substitute_self(input, owner);
+            }
+            if let Some(output) = output {
+                substitute_self(output, owner);
+            }
+        }
+        RnxTy::ImplTrait { target, .. } => substitute_self(target, owner),
         RnxTy::Option(inner) | RnxTy::Vec(inner) | RnxTy::Slice(inner) | RnxTy::Future(inner) | RnxTy::Iterator(inner) => substitute_self(inner, owner),
         RnxTy::Result(ok, err) => { substitute_self(ok, owner); substitute_self(err, owner); }
         RnxTy::Tuple(items) => for item in items { substitute_self(item, owner); },
@@ -17916,14 +18011,17 @@ mod tests {
 
     #[test]
     fn leftover_projection_is_reported_not_emitted() {
-        let proj = item("get", vec![("x".into(), RnxTy::Named {
-            path: vec!["Self".into(), "Item".into()],
+        let proj = item("get", vec![("x".into(), RnxTy::Assoc {
+            self_ty: Box::new(named("Self")),
+            trait_path: vec!["Iterator".into()],
+            trait_args: Vec::new(),
+            name: "Item".into(),
             args: Vec::new(),
         })], Some(RnxTy::I32));
         let (fns, unsupported) = lower_items("probe", &[proj], &[]);
         assert!(fns.is_empty(), "{fns:?}");
         assert!(unsupported.iter().any(|e| {
-            e.name == "get" && e.reason.contains("unresolved associated type projection `Self::Item`")
+            e.name == "get" && e.reason.contains("unresolved associated type projection `<Self as Iterator>::Item`")
         }), "{unsupported:?}");
     }
 
