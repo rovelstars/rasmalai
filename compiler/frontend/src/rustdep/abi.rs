@@ -2955,11 +2955,11 @@ fn collect_opaques_with_lookup(
         if external && path.iter().any(|part| part == "platform_impl") {
             continue;
         }
-        if external && !merged_ext_opaques.contains(&name) && path.len() > 2 && !bitflags_iter && !public_std_path {
+        if external && !merged_ext_opaques.contains(&name) && !externals.contains_key(&name) && path.len() > 2 && !bitflags_iter && !public_std_path {
             loud_drop(&mut unsupported, "external type has a deep definition path and cannot be named as an opaque class");
             continue;
         }
-        if external && !merged_ext_opaques.contains(&name) && !public_std_path && !bitflags_iter && path.len() < 2 && !entry_names.contains(&name) {
+        if external && !merged_ext_opaques.contains(&name) && !externals.contains_key(&name) && !public_std_path && !bitflags_iter && path.len() < 2 && !entry_names.contains(&name) {
             loud_drop(&mut unsupported, "external type has no public re-export path and cannot be named as an opaque class");
             continue;
         }

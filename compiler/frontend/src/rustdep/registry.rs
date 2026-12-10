@@ -476,7 +476,7 @@ impl WorkspaceRegistry {
             .types
             .values()
             .filter(|entry| {
-                entry.rnx_name == name && entry.owner_module != from_module && entry.is_value && !entry.is_enum
+                entry.rnx_name == name && entry.owner_module != from_module && !entry.is_enum
             })
             .cloned()
             .collect();
@@ -615,6 +615,40 @@ impl WorkspaceRegistry {
         for path in found {
             if let Some(canonical) = self.borrow(module, &path) {
                 substitutions.insert(path, canonical);
+            }
+        }
+        let mut local_names: BTreeSet<String> = BTreeSet::new();
+        for item in items {
+            if crate::rustdep::docs::item_external_crate(item).is_none() {
+                continue;
+            }
+            if let Some(sig) = &item.typed_signature {
+                for (_, ty) in &sig.params {
+                    collect_ty_local_names(ty, &mut local_names);
+                }
+                if let Some(result) = &sig.result {
+                    collect_ty_local_names(result, &mut local_names);
+                }
+            }
+            match &item.shape {
+                Some(TypeShape::Struct { fields, .. }) => {
+                    for (_, ty) in fields {
+                        collect_ty_local_names(ty, &mut local_names);
+                    }
+                }
+                Some(TypeShape::Enum { variants, .. }) => {
+                    for (_, fields) in variants {
+                        for ty in fields {
+                            collect_ty_local_names(ty, &mut local_names);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for name in local_names {
+            if let Some(canonical) = self.borrow_local_name(module, &name) {
+                substitutions.insert(vec![name], canonical);
             }
         }
         substitutions
