@@ -2456,7 +2456,7 @@ pub struct TraitDef {
     pub type_param_defaults: Vec<Option<RnxTy>>,
     pub lifetimes: usize,
     pub methods: Vec<TraitMethodDef>,
-    pub supertraits: Vec<String>,
+    pub supertraits: Vec<TraitBound>,
     pub doc: String,
 }
 
@@ -2549,11 +2549,12 @@ pub fn parse_trait_defs(text: &str) -> Result<Vec<TraitDef>, String> {
             type_param_defaults,
             lifetimes,
             methods,
-            supertraits: def.get("bounds").and_then(Value::as_array).into_iter().flatten()
-                .filter_map(|bound| bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str))
-                .map(|path| path.rsplit("::").next().unwrap_or(path).to_string())
-                .filter(|name| name != "Sized")
-                .collect(),
+            supertraits: canonical_trait_bounds(
+                def.get("bounds").and_then(Value::as_array).into_iter().flatten()
+                    .filter_map(|bound| trait_bound_from_value(bound))
+                    .filter(|bound| bound.short_name() != "Sized")
+                    .collect(),
+            ),
             doc: value.get("docs").and_then(Value::as_str).unwrap_or("").to_string(),
         });
     }
@@ -5016,6 +5017,66 @@ mod tests {
         );
         let ty = parse_ty(&value);
         assert!(matches!(&ty, RnxTy::Unsupported(reason) if reason.contains("trait object dyn Fn")), "{ty:?}");
+    }
+
+
+    #[test]
+    fn dyn_principal_with_autos_and_lifetime_object_form() {
+        let value = serde_json::json!({
+            "dyn_trait": {
+                "traits": [
+                    { "trait_bound": { "trait": { "path": "std::error::Error" } } },
+                    { "trait_bound": { "trait": { "path": "Send" } } },
+                    { "trait_bound": { "trait": { "path": "Sync" } } },
+                ],
+                "lifetime": "'static",
+            }
+        });
+        assert_eq!(parse_ty(&value), RnxTy::impl_trait(
+            TraitSetKind::Dyn,
+            vec![TraitBound { path: vec!["std".to_string(), "error".to_string(), "Error".to_string()], args: Vec::new() }],
+            vec!["Send".to_string(), "Sync".to_string()],
+            Some("'static".to_string()),
+            Box::new(named("Error")),
+        ));
+    }
+
+    #[test]
+    fn dyn_two_non_auto_traits_parse_as_a_set() {
+        let value = serde_json::json!({
+            "dyn_trait": [
+                { "trait_bound": { "trait": { "path": "Alpha" } } },
+                { "trait_bound": { "trait": { "path": "Beta" } } },
+            ]
+        });
+        let ty = parse_ty(&value);
+        let names = ty.trait_set_names();
+        assert_eq!(names, vec!["Alpha".to_string(), "Beta".to_string()], "{ty:?}");
+    }
+
+    #[test]
+    fn impl_multi_generic_bounds_become_a_trait_set() {
+        let value = serde_json::json!({
+            "impl_trait": [
+                { "trait_bound": { "trait": { "path": "Logger" } } },
+                { "trait_bound": { "trait": { "path": "Handler" } } },
+            ]
+        });
+        let ty = parse_ty(&value);
+        assert_eq!(ty.trait_set_names(), vec!["Handler".to_string(), "Logger".to_string()], "{ty:?}");
+        assert!(matches!(&ty, RnxTy::ImplTrait { kind: TraitSetKind::Impl, .. }), "{ty:?}");
+    }
+
+    #[test]
+    fn impl_as_ref_str_with_another_bound_is_unsupported() {
+        let value = serde_json::json!({
+            "impl_trait": [
+                { "trait_bound": { "trait": { "path": "AsRef", "args": { "angle_bracketed": { "args": [{ "type": { "primitive": "str" } }] } } } } },
+                { "trait_bound": { "trait": { "path": "Handler" } } },
+            ]
+        });
+        let ty = parse_ty(&value);
+        assert!(matches!(&ty, RnxTy::Unsupported(reason) if reason.contains("AsRef") && reason.contains("Handler")), "{ty:?}");
     }
 
     #[test]

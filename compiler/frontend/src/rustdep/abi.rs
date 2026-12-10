@@ -9075,14 +9075,18 @@ fn contains_unsupported(ty: &RnxTy) -> bool {
 }
 
 fn resolve_impl_trait(ty: &mut RnxTy) {
+    resolve_impl_trait_at(ty, "parameter");
+}
+
+fn resolve_impl_trait_at(ty: &mut RnxTy, position: &str) {
     match ty {
         RnxTy::ImplTrait { kind, traits, trait_name, target, .. } => {
             for bound in traits.iter_mut() {
                 for arg in bound.args.iter_mut() {
-                    resolve_impl_trait(arg);
+                    resolve_impl_trait_at(arg, position);
                 }
             }
-            resolve_impl_trait(target);
+            resolve_impl_trait_at(target, position);
             let names: Vec<String> = if traits.is_empty() {
                 vec![trait_name.clone()]
             } else {
@@ -9099,28 +9103,28 @@ fn resolve_impl_trait(ty: &mut RnxTy) {
             {
                 *ty = (**target).clone();
             } else if traits.len() > 1 {
-                *ty = RnxTy::Unsupported(format!("impl {} parameter has no concrete type binding", names.join(" + ")));
+                *ty = RnxTy::Unsupported(format!("impl {} {position} has no concrete type binding", names.join(" + ")));
             } else {
-                *ty = RnxTy::Unsupported(format!("impl {trait_name} parameter has no concrete type binding"));
+                *ty = RnxTy::Unsupported(format!("impl {trait_name} {position} has no concrete type binding"));
             }
         }
         RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
         | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => {
-            resolve_impl_trait(inner);
+            resolve_impl_trait_at(inner, position);
         }
         RnxTy::Array(inner, _) => resolve_impl_trait(inner),
         RnxTy::Result(ok, err) => {
-            resolve_impl_trait(ok);
-            resolve_impl_trait(err);
+            resolve_impl_trait_at(ok, position);
+            resolve_impl_trait_at(err, position);
         }
         RnxTy::Tuple(items) => {
             for item in items {
-                resolve_impl_trait(item);
+                resolve_impl_trait_at(item, position);
             }
         }
         RnxTy::Named { args, .. } => {
             for arg in args {
-                resolve_impl_trait(arg);
+                resolve_impl_trait_at(arg, position);
             }
         }
         _ => {}
@@ -9422,7 +9426,7 @@ fn instantiate(
             }
             if let Some(result) = concrete.result.as_mut() {
                 substitute_callback(result, &item.callback_params);
-                resolve_impl_trait(result);
+                resolve_impl_trait_at(result, "return");
             }
             for (_, ty) in concrete.params.iter_mut() {
                 apply_assoc_bindings(ty, item, &item.type_params, &[], &generic_params, 0);
@@ -9452,7 +9456,7 @@ fn instantiate(
                     apply_assoc_bindings(result, item, &data_params, types, &generic_params, 0);
                     substitute_callback(result, &item.callback_params);
                     substitute(result, &data_params, types);
-                    resolve_impl_trait(result);
+                    resolve_impl_trait_at(result, "return");
                 }
                 (suffix, concrete, types.to_vec())
             })
@@ -9464,7 +9468,7 @@ fn instantiate(
             resolve_impl_trait(ty);
         }
         if let Some(result) = concrete.result.as_mut() {
-            resolve_impl_trait(result);
+            resolve_impl_trait_at(result, "return");
         }
         return vec![(String::new(), concrete, Vec::new())];
     }
@@ -9488,7 +9492,7 @@ fn instantiate(
             if let Some(result) = concrete.result.as_mut() {
                 apply_assoc_bindings(result, item, &params, types, &generic_params, 0);
                 substitute(result, &params, types);
-                resolve_impl_trait(result);
+                resolve_impl_trait_at(result, "return");
             }
             (suffix, concrete, types.to_vec())
         })
@@ -9717,6 +9721,147 @@ pub(crate) fn collect_impl_trait_names(ty: &RnxTy, out: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_impl_trait_nodes(ty: &RnxTy, out: &mut Vec<RnxTy>) {
+    match ty {
+        RnxTy::ImplTrait { traits, target, .. } => {
+            out.push(ty.clone());
+            for bound in traits {
+                for arg in &bound.args {
+                    collect_impl_trait_nodes(arg, out);
+                }
+            }
+            collect_impl_trait_nodes(target, out);
+        }
+        RnxTy::Named { args, .. } => {
+            for arg in args {
+                collect_impl_trait_nodes(arg, out);
+            }
+        }
+        RnxTy::Assoc { self_ty, trait_args, args, .. } => {
+            collect_impl_trait_nodes(self_ty, out);
+            for arg in trait_args.iter().chain(args.iter()) {
+                collect_impl_trait_nodes(arg, out);
+            }
+        }
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => {
+            collect_impl_trait_nodes(inner, out)
+        }
+        RnxTy::Array(inner, _) => collect_impl_trait_nodes(inner, out),
+        RnxTy::Result(ok, err) => {
+            collect_impl_trait_nodes(ok, out);
+            collect_impl_trait_nodes(err, out);
+        }
+        RnxTy::Tuple(items) => {
+            for item in items {
+                collect_impl_trait_nodes(item, out);
+            }
+        }
+        RnxTy::Callback { inputs, output, .. } => {
+            for input in inputs {
+                collect_impl_trait_nodes(input, out);
+            }
+            if let Some(output) = output {
+                collect_impl_trait_nodes(output, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_impl_trait_set(
+    bounds: &[TraitBound],
+    type_params: &BTreeSet<String>,
+    traits: &[TraitDef],
+) -> Option<(String, Vec<(TraitDef, Vec<RnxTy>)>)> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut primaries: Vec<(TraitDef, Vec<RnxTy>)> = Vec::new();
+    for bound in bounds {
+        let short = bound.short_name();
+        let def = traits.iter().find(|def| def.name == short)?;
+        let bindings: Vec<RnxTy> = if def.type_params.is_empty() {
+            Vec::new()
+        } else if bound.args.len() == def.type_params.len()
+            && bound.args.iter().all(|arg| !type_params.iter().any(|param| contains_param_value(arg, param)))
+        {
+            bound.args.clone()
+        } else {
+            def.type_param_defaults.iter().cloned().collect::<Option<Vec<_>>>()?
+        };
+        parts.push(format!("{short}={}", binding_key(&bindings)));
+        primaries.push((def.clone(), bindings));
+    }
+    Some((parts.join("+"), primaries))
+}
+
+fn bind_impl_trait_set_adapter(
+    ty: &mut RnxTy,
+    key: &str,
+    impl_name: &str,
+    type_params: &BTreeSet<String>,
+    traits: &[TraitDef],
+) {
+    match ty {
+        RnxTy::ImplTrait { traits: bounds, target, .. } => {
+            if bounds.len() > 1
+                && let Some((node_key, _)) = resolve_impl_trait_set(bounds, type_params, traits)
+                && node_key == key
+            {
+                *ty = RnxTy::Named { path: vec![impl_name.to_string()], args: Vec::new() };
+                return;
+            }
+            for bound in bounds.iter_mut() {
+                for arg in bound.args.iter_mut() {
+                    bind_impl_trait_set_adapter(arg, key, impl_name, type_params, traits);
+                }
+            }
+            bind_impl_trait_set_adapter(target, key, impl_name, type_params, traits);
+        }
+        RnxTy::Named { args, .. } => {
+            for arg in args.iter_mut() {
+                bind_impl_trait_set_adapter(arg, key, impl_name, type_params, traits);
+            }
+        }
+        RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => {
+            bind_impl_trait_set_adapter(inner, key, impl_name, type_params, traits)
+        }
+        RnxTy::Array(inner, _) => bind_impl_trait_set_adapter(inner, key, impl_name, type_params, traits),
+        RnxTy::Result(ok, err) => {
+            bind_impl_trait_set_adapter(ok, key, impl_name, type_params, traits);
+            bind_impl_trait_set_adapter(err, key, impl_name, type_params, traits);
+        }
+        RnxTy::Tuple(items) => {
+            for item in items.iter_mut() {
+                bind_impl_trait_set_adapter(item, key, impl_name, type_params, traits);
+            }
+        }
+        RnxTy::Callback { inputs, output, .. } => {
+            for input in inputs.iter_mut() {
+                bind_impl_trait_set_adapter(input, key, impl_name, type_params, traits);
+            }
+            if let Some(output) = output {
+                bind_impl_trait_set_adapter(output, key, impl_name, type_params, traits);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn bind_item_impl_trait_set_adapters(
+    item: &mut RustItem,
+    key: &str,
+    impl_name: &str,
+    traits: &[TraitDef],
+) {
+    let type_params: BTreeSet<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
+    if let Some(sig) = item.typed_signature.as_mut() {
+        for (_, ty) in sig.params.iter_mut() {
+            bind_impl_trait_set_adapter(ty, key, impl_name, &type_params, traits);
+        }
+    }
+}
+
 fn bind_impl_trait_adapter(ty: &mut RnxTy, trait_name: &str, impl_name: &str) {
     if matches!(ty, RnxTy::ImplTrait { traits, trait_name: found, .. } if found == trait_name && traits.len() <= 1) {
         *ty = RnxTy::Named { path: vec![impl_name.to_string()], args: Vec::new() };
@@ -9878,9 +10023,6 @@ fn bind_item_impl_trait_adapters(item: &mut RustItem, trait_name: &str, impl_nam
     if let Some(sig) = item.typed_signature.as_mut() {
         for (_, ty) in sig.params.iter_mut() {
             bind_impl_trait_adapter(ty, trait_name, impl_name);
-        }
-        if let Some(result) = sig.result.as_mut() {
-            bind_impl_trait_adapter(result, trait_name, impl_name);
         }
     }
 }
@@ -10259,6 +10401,7 @@ fn generate_trait_impl(
     module: &str,
     def: &TraitDef,
     bindings: &[RnxTy],
+    all_traits: &[TraitDef],
     enums: &BTreeMap<String, EnumInfo>,
     structs: &BTreeMap<String, StructInfo>,
     opaques: &BTreeMap<String, OpaqueInfo>,
@@ -10266,45 +10409,121 @@ fn generate_trait_impl(
     trampolines: &mut BTreeMap<String, TraitTrampoline>,
     unsupported: &mut Vec<UnsupportedItem>,
 ) -> Result<(BridgeFn, OpaqueInfo), String> {
-    if !def.supertraits.is_empty() {
-        return Err(format!("trait `{}` has supertraits {}", def.name, def.supertraits.join(", ")));
-    }
-    if def.methods.is_empty() {
-        return Err(format!("trait `{}` has no callable methods", def.name));
-    }
-    if bindings.len() != def.type_params.len() {
-        return Err(format!("trait `{}` needs a concrete binding for type parameters {}", def.name, def.type_params.join(", ")));
-    }
-    if bindings.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
-        return Err(format!("trait `{}` has an unlowerable type binding", def.name));
-    }
-    for (index, ty) in bindings.iter().enumerate() {
-        if def.type_params.iter().any(|param| contains_param_value(ty, param)) {
-            return Err(format!(
-                "trait `{}` type parameter `{}` needs a concrete binding from an rnx call site",
-                def.name, def.type_params[index]
-            ));
+    generate_trait_impl_set(module, &[(def.clone(), bindings.to_vec())], all_traits, enums, structs, opaques, trait_impls, trampolines, unsupported)
+}
+
+fn trait_supertrait_closure<'a>(
+    primaries: &[(TraitDef, Vec<RnxTy>)],
+    all_traits: &'a [TraitDef],
+) -> Result<Vec<(TraitDef, Vec<RnxTy>)>, String> {
+    let mut out: Vec<(TraitDef, Vec<RnxTy>)> = Vec::new();
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut pending: Vec<(TraitDef, Vec<RnxTy>)> = primaries.to_vec();
+    while !pending.is_empty() {
+        let batch = std::mem::take(&mut pending);
+        for (def, bindings) in batch {
+            let key = (def.path.join("::"), binding_key(&bindings));
+            if !visited.insert(key) {
+                continue;
+            }
+            for sup in &def.supertraits {
+                let short = sup.short_name();
+                if matches!(short.as_str(), "Send" | "Sync" | "Unpin" | "RefUnwindSafe" | "UnwindSafe" | "MaybeSend" | "MaybeSync" | "WasmNotSend" | "WasmNotSendSync") {
+                    continue;
+                }
+                let mut matches_found: Vec<&TraitDef> = all_traits.iter()
+                    .filter(|candidate| candidate.path.ends_with(&sup.path) || candidate.name == short)
+                    .collect();
+                matches_found.sort_by(|a, b| a.rust_path.cmp(&b.rust_path));
+                matches_found.dedup_by(|a, b| a.rust_path == b.rust_path);
+                let Some(super_def) = matches_found.first().copied() else {
+                    return Err(format!("trait `{}` supertrait `{}` has no definition", def.name, short));
+                };
+                if matches_found.len() > 1 {
+                    return Err(format!("trait `{}` supertrait `{}` is ambiguous across crates", def.name, short));
+                }
+                let mut args: Vec<RnxTy> = sup.args.clone();
+                for arg in args.iter_mut() {
+                    substitute_ty(arg, &def.type_params, &bindings);
+                }
+                let super_bindings: Vec<RnxTy> = if args.len() == super_def.type_params.len() && !args.is_empty() {
+                    args
+                } else if super_def.type_params.is_empty() {
+                    Vec::new()
+                } else if args.is_empty() {
+                    match super_def.type_param_defaults.iter().cloned().collect::<Option<Vec<_>>>() {
+                        Some(defaults) => defaults,
+                        None => return Err(format!("trait `{}` supertrait `{}` needs a concrete binding for type parameters {}", def.name, short, super_def.type_params.join(", "))),
+                    }
+                } else {
+                    return Err(format!("trait `{}` supertrait `{}` needs {} type argument(s), got {}", def.name, short, super_def.type_params.len(), args.len()));
+                };
+                pending.push((super_def.clone(), super_bindings));
+            }
+            out.push((def, bindings));
         }
     }
-    let suffix = bindings.iter().map(type_suffix).collect::<Vec<_>>().join("");
+    Ok(out)
+}
+
+fn generate_trait_impl_set(
+    module: &str,
+    primaries: &[(TraitDef, Vec<RnxTy>)],
+    all_traits: &[TraitDef],
+    enums: &BTreeMap<String, EnumInfo>,
+    structs: &BTreeMap<String, StructInfo>,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    trait_impls: &BTreeSet<(String, String)>,
+    trampolines: &mut BTreeMap<String, TraitTrampoline>,
+    unsupported: &mut Vec<UnsupportedItem>,
+) -> Result<(BridgeFn, OpaqueInfo), String> {
+    let primary_count = primaries.len();
+    let defs = trait_supertrait_closure(primaries, all_traits)?;
+    if defs.iter().all(|(candidate, _)| candidate.methods.is_empty()) {
+        return Err(format!("trait `{}` has no callable methods", defs[0].0.name));
+    }
+    for (candidate, bindings) in &defs {
+        if bindings.len() != candidate.type_params.len() {
+            return Err(format!("trait `{}` needs a concrete binding for type parameters {}", candidate.name, candidate.type_params.join(", ")));
+        }
+        if bindings.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
+            return Err(format!("trait `{}` has an unlowerable type binding", candidate.name));
+        }
+        for (index, ty) in bindings.iter().enumerate() {
+            if candidate.type_params.iter().any(|param| contains_param_value(ty, param)) {
+                return Err(format!(
+                    "trait `{}` type parameter `{}` needs a concrete binding from an rnx call site",
+                    candidate.name, candidate.type_params[index]
+                ));
+            }
+        }
+    }
+    let suffix = defs[..primary_count].iter()
+        .flat_map(|(_, bindings)| bindings.iter().map(type_suffix).collect::<Vec<_>>())
+        .collect::<Vec<_>>().join("");
     let symbol_suffix = if suffix.is_empty() { String::new() } else { format!("_{}", snake_ident(&suffix)) };
-    let impl_rnx = format!("{}Impl{}", def.name, suffix);
+    let joined_names: String = defs[..primary_count].iter().map(|(candidate, _)| candidate.name.clone()).collect::<Vec<_>>().join("");
+    let impl_rnx = format!("{}Impl{}", joined_names, suffix);
     let rust_struct = format!("Rnx{}", impl_rnx);
-    let base_trait_path = if let Some(crate_name) = &def.crate_name {
-        format!("crate::{crate_name}::{}", def.path.join("::"))
-    } else if def.path.first().map(String::as_str) == Some(module) {
-        format!("crate::{}", def.path.join("::"))
-    } else {
-        format!("crate::{module}::{}", def.path.join("::"))
-    };
-    let rust_bindings = bindings.iter().map(binding_rust_ty).collect::<Option<Vec<_>>>()
-        .ok_or_else(|| format!("trait `{}` has a type binding that does not name a Rust type", def.name))?;
-    let trait_path = if rust_bindings.is_empty() {
-        base_trait_path
-    } else {
-        format!("{}<{}>", base_trait_path, rust_bindings.join(", "))
-    };
-    let snake = snake_ident(&def.name);
+    let def = &defs[0].0;
+    let mut trait_paths: Vec<String> = Vec::new();
+    for (candidate, bindings) in &defs {
+        let base_trait_path = if let Some(crate_name) = &candidate.crate_name {
+            format!("crate::{crate_name}::{}", candidate.path.join("::"))
+        } else if candidate.path.first().map(String::as_str) == Some(module) {
+            format!("crate::{}", candidate.path.join("::"))
+        } else {
+            format!("crate::{module}::{}", candidate.path.join("::"))
+        };
+        let rust_bindings = bindings.iter().map(binding_rust_ty).collect::<Option<Vec<_>>>()
+            .ok_or_else(|| format!("trait `{}` has a type binding that does not name a Rust type", candidate.name))?;
+        trait_paths.push(if rust_bindings.is_empty() {
+            base_trait_path
+        } else {
+            format!("{}<{}>", base_trait_path, rust_bindings.join(", "))
+        });
+    }
+    let snake = snake_ident(&joined_names);
     let new_symbol = format!("rnx_{}_{}_impl{}_register", module, snake, symbol_suffix);
     let destroy_symbol = format!("rnx_{}_{}_impl{}_destroy", module, snake, symbol_suffix);
     let ctor_alias = format!("rust{}Create", impl_rnx);
@@ -10315,7 +10534,6 @@ fn generate_trait_impl(
     let mut struct_fields = Vec::new();
     let mut vtable_fields = Vec::new();
     let mut vtable_inits = Vec::new();
-    let mut impl_methods = Vec::new();
     let mut field_inits = Vec::new();
     let mut used_trampolines = Vec::new();
     let mut rnx_params = Vec::new();
@@ -10323,7 +10541,11 @@ fn generate_trait_impl(
     let mut ctor_args = Vec::new();
     let mut native_args = Vec::new();
     let mut used_fields = BTreeSet::new();
+    let mut impl_blocks: Vec<String> = Vec::new();
+    let mut used_rnx_params: BTreeSet<String> = BTreeSet::new();
 
+    for (def_index, (def, bindings)) in defs.iter().enumerate() {
+    let mut impl_methods: Vec<String> = Vec::new();
     for method in &def.methods {
         let base_field = snake_ident(&method.name);
         let mut field = base_field.clone();
@@ -10420,7 +10642,17 @@ fn generate_trait_impl(
         ));
         struct_fields.push(format!("    {ctx_field}: RnxPersistentCallback"));
         field_inits.push(format!("            {ctx_field}: RnxPersistentCallback::new({ctx_field}_ctx)"));
-        let rnx_name = rnx_ident(&rnx_function_name(&method.name));
+        let rnx_name = {
+            let base_name = rnx_ident(&rnx_function_name(&method.name));
+            if used_rnx_params.contains(&base_name) {
+                let prefixed = rnx_ident(&format!("{}_{}", snake_ident(&def.name), base_name));
+                used_rnx_params.insert(prefixed.clone());
+                prefixed
+            } else {
+                used_rnx_params.insert(base_name.clone());
+                base_name
+            }
+        };
         let rnx_inputs: Vec<CallbackType> = inputs.iter()
             .filter(|ty| ty.value != CallbackValue::Unit)
             .cloned()
@@ -10509,6 +10741,8 @@ fn generate_trait_impl(
         ctor_args.push(native_callback);
         native_args.push(rnx_name);
     }
+    impl_blocks.push(format!("impl {} for {} {{\n{}\n}}", trait_paths[def_index], rust_struct, impl_methods.join("\n\n")));
+    }
     let fresh: BTreeSet<String> = used_trampolines.into_iter()
         .filter(|key| !trampolines.get(key).is_some_and(|entry| entry.emitted))
         .collect();
@@ -10527,15 +10761,14 @@ fn generate_trait_impl(
          static {vtable_static}: {vtable_name} = {vtable_name} {{\n{}\n}};\n\n\
          pub struct {rust_struct} {{\n    vtable: &'static {vtable_name},\n{}\n}}\n\n\
          unsafe impl Send for {rust_struct} {{}}\nunsafe impl Sync for {rust_struct} {{}}\n\n\
-         impl {} for {rust_struct} {{\n{}\n}}\n\n\
+         {}\n\n\
          #[no_mangle]\npub unsafe extern \"C\" fn {new_symbol}({}) -> i64 {{\n    \
              let value = {rust_struct} {{\n        vtable: &{vtable_static},\n{}\n    }};\n    \
              Box::into_raw(Box::new(value)) as i64\n}}\n\n",
         vtable_fields.join("\n"),
         vtable_inits.join("\n"),
         struct_fields.join(",\n"),
-        trait_path,
-        impl_methods.join("\n\n"),
+        impl_blocks.join("\n\n"),
         rust_native_params,
         field_inits.join(",\n"),
     );
@@ -12007,6 +12240,9 @@ pub fn lower_module_with_shared_enums(
     let mut trait_impl_names: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut trait_reasons: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut requested_traits: BTreeMap<String, BTreeMap<String, Vec<RnxTy>>> = BTreeMap::new();
+    let mut requested_sets: BTreeMap<String, Vec<(TraitDef, Vec<RnxTy>)>> = BTreeMap::new();
+    let mut set_impl_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut set_reasons: BTreeMap<String, String> = BTreeMap::new();
     let mut trait_trampolines: BTreeMap<String, TraitTrampoline> = BTreeMap::new();
     for item in items {
         let Some(sig) = item.typed_signature.as_ref() else { continue };
@@ -12021,6 +12257,24 @@ pub fn lower_module_with_shared_enums(
             let Some(def) = traits.iter().find(|def| def.name == trait_name) else { continue };
             let Some(bindings) = def.type_param_defaults.iter().cloned().collect::<Option<Vec<_>>>() else { continue };
             requested_traits.entry(trait_name.clone()).or_default().insert(binding_key(&bindings), bindings);
+        }
+        {
+            let item_type_params: BTreeSet<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
+            let mut nodes: Vec<RnxTy> = Vec::new();
+            for (_, ty) in &sig.params {
+                collect_impl_trait_nodes(ty, &mut nodes);
+            }
+            if let Some(result) = &sig.result {
+                collect_impl_trait_nodes(result, &mut nodes);
+            }
+            for node in nodes {
+                if let RnxTy::ImplTrait { traits: bounds, .. } = &node
+                    && bounds.len() > 1
+                    && let Some((key, primaries)) = resolve_impl_trait_set(bounds, &item_type_params, traits)
+                {
+                    requested_sets.entry(key).or_insert(primaries);
+                }
+            }
         }
         for (param, trait_name) in &item.trait_bounds {
             let in_signature = sig.params.iter().any(|(_, ty)| contains_param_value(ty, param))
@@ -12040,7 +12294,7 @@ pub fn lower_module_with_shared_enums(
     for (trait_name, variants) in requested_traits {
         let Some(def) = traits.iter().find(|def| def.name == trait_name) else { continue };
         for (key, bindings) in variants {
-            match generate_trait_impl(module, def, &bindings, &enums, &structs, &opaques, &trait_impls, &mut trait_trampolines, &mut unsupported) {
+            match generate_trait_impl(module, def, &bindings, traits, &enums, &structs, &opaques, &trait_impls, &mut trait_trampolines, &mut unsupported) {
                 Ok((constructor, opaque)) => {
                     let impl_name = opaque.rnx_name.clone();
                     trait_impl_names.insert((trait_name.clone(), key), impl_name.clone());
@@ -12055,6 +12309,25 @@ pub fn lower_module_with_shared_enums(
                     });
                     trait_reasons.insert((trait_name.clone(), key), reason);
                 }
+            }
+        }
+    }
+    for (key, primaries) in requested_sets {
+        match generate_trait_impl_set(module, &primaries, traits, &enums, &structs, &opaques, &trait_impls, &mut trait_trampolines, &mut unsupported) {
+            Ok((constructor, opaque)) => {
+                let impl_name = opaque.rnx_name.clone();
+                set_impl_names.insert(key, impl_name.clone());
+                opaques.insert(impl_name, opaque);
+                out.push(constructor);
+            }
+            Err(reason) => {
+                let names: Vec<String> = primaries.iter().map(|(def, _)| def.name.clone()).collect();
+                unsupported.push(UnsupportedItem {
+                    module_path: vec![module.to_string()],
+                    name: names.join(" + "),
+                    reason: reason.clone(),
+                });
+                set_reasons.insert(key, reason);
             }
         }
     }
@@ -12099,6 +12372,35 @@ pub fn lower_module_with_shared_enums(
         bind_dyn_trait_concrete_params(&mut item, &opaques, &trait_impls);
         for ((trait_name, _), impl_name) in &trait_impl_names {
             bind_item_impl_trait_adapters(&mut item, trait_name, impl_name);
+        }
+        for (key, impl_name) in &set_impl_names {
+            bind_item_impl_trait_set_adapters(&mut item, key, impl_name, traits);
+        }
+        if !set_reasons.is_empty() {
+            let item_type_params: BTreeSet<String> = item.type_params.iter().chain(item.fn_type_params.iter()).cloned().collect();
+            let mut nodes: Vec<RnxTy> = Vec::new();
+            if let Some(sig) = &item.typed_signature {
+                for (_, ty) in &sig.params {
+                    collect_impl_trait_nodes(ty, &mut nodes);
+                }
+                if let Some(result) = &sig.result {
+                    collect_impl_trait_nodes(result, &mut nodes);
+                }
+            }
+            for node in &nodes {
+                if let RnxTy::ImplTrait { traits: bounds, .. } = node
+                    && bounds.len() > 1
+                    && let Some((key, _)) = resolve_impl_trait_set(bounds, &item_type_params, traits)
+                    && let Some(reason) = set_reasons.get(&key)
+                {
+                    blocked = true;
+                    unsupported.push(UnsupportedItem {
+                        module_path: vec![module.to_string()],
+                        name: item.name.clone(),
+                        reason: format!("trait set {} has no adapter: {reason}", bounds.iter().map(|bound| bound.short_name()).collect::<Vec<_>>().join(" + ")),
+                    });
+                }
+            }
         }
         if !blocked {
             prepared.push(item);
@@ -13564,6 +13866,31 @@ mod tests {
             owner_args: Vec::new(),
             rust_def_path: Vec::new(),
             ..Default::default()
+        }
+    }
+
+    fn trait_method(name: &str, params: Vec<(String, RnxTy)>, result: Option<RnxTy>) -> TraitMethodDef {
+        TraitMethodDef {
+            name: name.to_string(),
+            sig: FnSig { params, result },
+            doc: String::new(),
+            callback_params: BTreeMap::new(),
+            has_body: false,
+        }
+    }
+
+    fn trait_def(name: &str, methods: Vec<TraitMethodDef>, supertraits: Vec<TraitBound>) -> TraitDef {
+        TraitDef {
+            crate_name: Some("probe".to_string()),
+            name: name.to_string(),
+            path: vec![name.to_string()],
+            rust_path: format!("crate::probe::{name}"),
+            type_params: Vec::new(),
+            type_param_defaults: Vec::new(),
+            lifetimes: 0,
+            methods,
+            supertraits,
+            doc: String::new(),
         }
     }
 
@@ -17190,6 +17517,130 @@ mod tests {
         assert!(classes.contains("__out_buf_find.writeInt64LE(0,"), "{classes}");
         assert!(classes.contains("__out_buf_find.writeInt64LE(8,"), "{classes}");
         assert!(!classes.contains("find(switch"), "{classes}");
+    }
+
+
+    #[test]
+    fn supertrait_adapter_implements_sub_and_super() {
+        let super_def = trait_def("Super", vec![
+            trait_method("on_super", vec![("self".to_string(), named("Self"))], None),
+        ], Vec::new());
+        let sub_def = trait_def("Sub", vec![
+            trait_method("on_sub", vec![("self".to_string(), named("Self")), ("count".to_string(), RnxTy::I32)], None),
+        ], vec![TraitBound { path: vec!["Super".to_string()], args: Vec::new() }]);
+        let ty = RnxTy::impl_trait(
+            TraitSetKind::Impl,
+            vec![TraitBound { path: vec!["Sub".to_string()], args: Vec::new() }],
+            Vec::new(), None,
+            Box::new(named("Sub")),
+        );
+        let caller = item("with_sub", vec![("sub".to_string(), ty)], None);
+        let lowered = lower_module("consumer", &[caller], &[sub_def, super_def], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        assert!(lowered.opaques.contains_key("SubImpl"), "{:?}", lowered.opaques.keys());
+        let call = lowered.fns.iter().find(|f| f.rnx_name == "withSub").unwrap();
+        assert!(call.wrapper_body.contains("sub: SubImpl"), "{}", call.wrapper_body);
+        assert!(lowered.fns.iter().any(|f| f.bridge_code.contains("impl crate::probe::Sub for RnxSubImpl")));
+        assert!(lowered.fns.iter().any(|f| f.bridge_code.contains("impl crate::probe::Super for RnxSubImpl")));
+    }
+
+    #[test]
+    fn multi_trait_impl_parameter_binds_a_set_adapter() {
+        let handler = trait_def("Handler", vec![
+            trait_method("on_start", vec![("self".to_string(), named("Self")), ("count".to_string(), RnxTy::I32)], None),
+        ], Vec::new());
+        let logger = trait_def("Logger", vec![
+            trait_method("on_event", vec![("self".to_string(), named("Self")), ("code".to_string(), RnxTy::I32)], None),
+        ], Vec::new());
+        let ty = RnxTy::impl_trait(
+            TraitSetKind::Impl,
+            vec![
+                TraitBound { path: vec!["Handler".to_string()], args: Vec::new() },
+                TraitBound { path: vec!["Logger".to_string()], args: Vec::new() },
+            ],
+            Vec::new(), None,
+            Box::new(named("Handler")),
+        );
+        let caller = item("with_both", vec![("both".to_string(), ty)], None);
+        let lowered = lower_module("consumer", &[caller], &[handler, logger], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        assert!(lowered.opaques.contains_key("HandlerLoggerImpl"), "{:?}", lowered.opaques.keys());
+        let call = lowered.fns.iter().find(|f| f.rnx_name == "withBoth").unwrap();
+        assert!(call.wrapper_body.contains("both: HandlerLoggerImpl"), "{}", call.wrapper_body);
+        assert!(lowered.fns.iter().any(|f| f.bridge_code.contains("impl crate::probe::Handler for RnxHandlerLoggerImpl")));
+        assert!(lowered.fns.iter().any(|f| f.bridge_code.contains("impl crate::probe::Logger for RnxHandlerLoggerImpl")));
+    }
+
+    #[test]
+    fn impl_trait_return_is_unsupported_with_return_wording() {
+        let handler = trait_def("Handler", vec![
+            trait_method("on_start", vec![("self".to_string(), named("Self"))], None),
+        ], Vec::new());
+        let ty = RnxTy::impl_trait(
+            TraitSetKind::Impl,
+            vec![TraitBound { path: vec!["Handler".to_string()], args: Vec::new() }],
+            Vec::new(), None,
+            Box::new(named("Handler")),
+        );
+        let caller = item("make_handler", Vec::new(), Some(ty));
+        let lowered = lower_module("consumer", &[caller], &[handler], &[]);
+        assert!(lowered.unsupported.iter().any(|entry| entry.reason.contains("impl Handler return has no concrete type binding")), "{:?}", lowered.unsupported);
+    }
+
+    #[test]
+    fn dyn_two_non_auto_traits_are_rejected_e0225() {
+        let ty = RnxTy::impl_trait(
+            TraitSetKind::Dyn,
+            vec![
+                TraitBound { path: vec!["Alpha".to_string()], args: Vec::new() },
+                TraitBound { path: vec!["Beta".to_string()], args: Vec::new() },
+            ],
+            Vec::new(), None,
+            Box::new(named("Alpha")),
+        );
+        let caller = item("use_dyn", vec![("x".to_string(), ty)], None);
+        let lowered = lower_module("consumer", &[caller], &[], &[]);
+        assert!(lowered.unsupported.iter().any(|entry| entry.reason.contains("E0225")), "{:?}", lowered.unsupported);
+    }
+
+    #[test]
+    fn concrete_hint_gate_rejects_type_missing_one_bound() {
+        let opaque = RustItem {
+            name: "Mine".to_string(),
+            kind: RustItemKind::Struct,
+            path: vec!["Mine".to_string()],
+            rust_def_path: vec!["Mine".to_string()],
+            shape: Some(TypeShape::Struct {
+                type_params: Vec::new(),
+                fields: vec![("handle".to_string(), RnxTy::U64)],
+                all_public: false,
+            }),
+            reachable: true,
+            ..Default::default()
+        };
+        let ty = RnxTy::impl_trait(
+            TraitSetKind::Impl,
+            vec![
+                TraitBound { path: vec!["Alpha".to_string()], args: Vec::new() },
+                TraitBound { path: vec!["Beta".to_string()], args: Vec::new() },
+            ],
+            Vec::new(), None,
+            Box::new(named("Alpha")),
+        );
+        let mut caller = item("use_both", vec![("x".to_string(), ty)], None);
+        caller.trait_impls = std::sync::Arc::new(BTreeSet::from([
+            ("Alpha".to_string(), "Mine".to_string()),
+            ("Beta".to_string(), "Other".to_string()),
+        ]));
+        CALL_SITE_HINTS.with(|hints| {
+            hints.borrow_mut().insert(
+                "useboth".to_string(),
+                BTreeSet::from([vec!["Mine".to_string()]]),
+            );
+        });
+        let lowered = lower_module("consumer", &[opaque, caller], &[], &[]);
+        CALL_SITE_HINTS.with(|hints| hints.borrow_mut().clear());
+        assert!(lowered.unsupported.iter().any(|entry| entry.reason.contains("impl Alpha + Beta parameter has no concrete type binding")), "{:?}", lowered.unsupported);
     }
 
     #[test]
