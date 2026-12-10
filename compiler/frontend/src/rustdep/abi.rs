@@ -1,4 +1,4 @@
-use crate::rustdep::docs::{CallbackKind, FnSig, RnxTy, RustItem, RustItemKind, TraitDef, TypeShape, docs_to_rnx, rnx_function_name, rnx_ident, rnx_type_name, specialization_type_name};
+use crate::rustdep::docs::{CallbackKind, FnSig, RnxTy, RustItem, RustItemKind, TraitBound, TraitDef, TraitSetKind, TypeShape, docs_to_rnx, rnx_function_name, rnx_ident, rnx_type_name, specialization_type_name};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_PAYLOAD_DEPTH: usize = 8;
@@ -392,7 +392,21 @@ fn type_suffix(ty: &RnxTy) -> String {
             }
             out
         }
-        RnxTy::ImplTrait { trait_name, target } => format!("Impl{trait_name}{}", type_suffix(target)),
+        RnxTy::ImplTrait { traits, trait_name, target, .. } => {
+            if traits.is_empty() {
+                format!("Impl{trait_name}{}", type_suffix(target))
+            } else {
+                let mut out = String::from("Impl");
+                for bound in traits {
+                    out.push_str(&bound.short_name());
+                    for arg in &bound.args {
+                        out.push_str(&type_suffix(arg));
+                    }
+                }
+                out.push_str(&type_suffix(target));
+                out
+            }
+        }
         RnxTy::Assoc { self_ty, name, args, .. } => {
             let mut out = format!("Assoc{}{}", type_suffix(self_ty), name);
             for arg in args {
@@ -493,7 +507,7 @@ fn collect_type_param_names(ty: &RnxTy, params: &BTreeSet<String>, out: &mut BTr
                 collect_type_param_names(arg, params, out);
             }
         }
-        RnxTy::ImplTrait { target, .. } => collect_type_param_names(target, params, out),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter().flat_map(|b| b.args.iter()) { collect_type_param_names(arg, params, out); } collect_type_param_names(target, params, out); },
         _ => {}
     }
 }
@@ -541,7 +555,9 @@ fn leftover_projection(ty: &RnxTy, generic_params: &BTreeSet<String>) -> Option<
                 .or_else(|| trait_args.iter().find_map(|arg| leftover_projection(arg, generic_params)))
                 .or_else(|| args.iter().find_map(|arg| leftover_projection(arg, generic_params)))
         }
-        RnxTy::ImplTrait { target, .. } => leftover_projection(target, generic_params),
+        RnxTy::ImplTrait { traits, target, .. } => traits.iter().flat_map(|b| b.args.iter())
+            .find_map(|arg| leftover_projection(arg, generic_params))
+            .or_else(|| leftover_projection(target, generic_params)),
         RnxTy::Callback { inputs, output, .. } => inputs
             .iter()
             .find_map(|input| leftover_projection(input, generic_params))
@@ -2065,7 +2081,7 @@ fn ty_uses_named(ty: &RnxTy, names: &[String]) -> bool {
         RnxTy::Array(inner, _) => ty_uses_named(inner, names),
         RnxTy::Result(ok, err) => ty_uses_named(ok, names) || ty_uses_named(err, names),
         RnxTy::Tuple(items) => items.iter().any(|item| ty_uses_named(item, names)),
-        RnxTy::ImplTrait { target, .. } => ty_uses_named(target, names),
+        RnxTy::ImplTrait { traits, target, .. } => traits.iter().flat_map(|b| b.args.iter()).any(|arg| ty_uses_named(arg, names)) || ty_uses_named(target, names),
         RnxTy::Callback { inputs, output, .. } => {
             inputs.iter().chain(output.iter().map(|item| &**item)).any(|item| ty_uses_named(item, names))
         }
@@ -2089,7 +2105,7 @@ pub(crate) fn collect_named_args(ty: &RnxTy, out: &mut BTreeMap<String, BTreeSet
         RnxTy::Array(inner, _) => collect_named_args(inner, out),
         RnxTy::Result(ok, err) => { collect_named_args(ok, out); collect_named_args(err, out); },
         RnxTy::Tuple(items) => for item in items { collect_named_args(item, out); },
-        RnxTy::ImplTrait { target, .. } => collect_named_args(target, out),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter().flat_map(|b| b.args.iter()) { collect_named_args(arg, out); } collect_named_args(target, out); },
         _ => {}
     }
 }
@@ -2395,7 +2411,7 @@ fn named_used_by_value(ty: &RnxTy, name: &str, borrowed: bool) -> bool {
         RnxTy::Result(ok, err) => named_used_by_value(ok, name, false) || named_used_by_value(err, name, false),
         RnxTy::Tuple(items) => items.iter().any(|item| named_used_by_value(item, name, false)),
         RnxTy::Callback { inputs, output, .. } => inputs.iter().chain(output.iter().map(|item| &**item)).any(|item| named_used_by_value(item, name, false)),
-        RnxTy::ImplTrait { target, .. } => named_used_by_value(target, name, false),
+        RnxTy::ImplTrait { traits, target, .. } => traits.iter().flat_map(|b| b.args.iter()).any(|arg| named_used_by_value(arg, name, false)) || named_used_by_value(target, name, false),
         _ => false,
     }
 }
@@ -2663,7 +2679,7 @@ fn collect_opaques_with_lookup(
             | RnxTy::Iterator(inner) | RnxTy::Array(inner, _) => named_args(inner, out),
             RnxTy::Result(ok, err) => { named_args(ok, out); named_args(err, out); }
             RnxTy::Tuple(items) => for item in items { named_args(item, out); },
-            RnxTy::ImplTrait { target, .. } => named_args(target, out),
+            RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter().flat_map(|b| b.args.iter()) { named_args(arg, out); } named_args(target, out); },
             RnxTy::Callback { inputs, output, .. } => {
                 for input in inputs { named_args(input, out); }
                 if let Some(output) = output { named_args(output, out); }
@@ -3297,7 +3313,7 @@ fn collect_named_refs(ty: &RnxTy, out: &mut Vec<(String, Vec<String>, String)>) 
             collect_named_refs(err, out);
         }
         RnxTy::Tuple(items) => for item in items { collect_named_refs(item, out); },
-        RnxTy::ImplTrait { target, .. } => collect_named_refs(target, out),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter().flat_map(|b| b.args.iter()) { collect_named_refs(arg, out); } collect_named_refs(target, out); },
         RnxTy::Callback { inputs, output, .. } => {
             for ty in inputs { collect_named_refs(ty, out); }
             if let Some(ty) = output { collect_named_refs(ty, out); }
@@ -9037,8 +9053,11 @@ fn contains_unsupported(ty: &RnxTy) -> bool {
     match ty {
         RnxTy::Unsupported(_) => true,
         RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner) | RnxTy::Iterator(inner)
-        | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } | RnxTy::Array(inner, _)
-        | RnxTy::ImplTrait { target: inner, .. } => contains_unsupported(inner),
+        | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } | RnxTy::Array(inner, _) => contains_unsupported(inner),
+        RnxTy::ImplTrait { traits, target, .. } => {
+            traits.iter().flat_map(|bound| bound.args.iter()).any(contains_unsupported)
+                || contains_unsupported(target)
+        }
         RnxTy::Callback { inputs, output, .. } => {
             inputs.iter().any(contains_unsupported)
                 || output.as_ref().is_some_and(|ty| contains_unsupported(ty))
@@ -9057,12 +9076,30 @@ fn contains_unsupported(ty: &RnxTy) -> bool {
 
 fn resolve_impl_trait(ty: &mut RnxTy) {
     match ty {
-        RnxTy::ImplTrait { trait_name, target } => {
+        RnxTy::ImplTrait { kind, traits, trait_name, target, .. } => {
+            for bound in traits.iter_mut() {
+                for arg in bound.args.iter_mut() {
+                    resolve_impl_trait(arg);
+                }
+            }
             resolve_impl_trait(target);
-            if matches!(trait_name.as_str(), "Into" | "RangeBounds" | "AsRef" | "ToString" | "IntoIterator")
+            let names: Vec<String> = if traits.is_empty() {
+                vec![trait_name.clone()]
+            } else {
+                traits.iter().map(|bound| bound.short_name()).collect()
+            };
+            if *kind == TraitSetKind::Dyn && traits.len() > 1 {
+                *ty = RnxTy::Unsupported(format!(
+                    "trait object dyn {}: only one non-auto trait is allowed (E0225)",
+                    names.join(" + ")
+                ));
+            } else if traits.len() <= 1
+                && matches!(trait_name.as_str(), "Into" | "RangeBounds" | "AsRef" | "ToString" | "IntoIterator")
                 && !contains_unsupported(target)
             {
                 *ty = (**target).clone();
+            } else if traits.len() > 1 {
+                *ty = RnxTy::Unsupported(format!("impl {} parameter has no concrete type binding", names.join(" + ")));
             } else {
                 *ty = RnxTy::Unsupported(format!("impl {trait_name} parameter has no concrete type binding"));
             }
@@ -9340,7 +9377,7 @@ fn apply_assoc_bindings(ty: &mut RnxTy, item: &RustItem, params: &[String], type
                 apply_assoc_bindings(output, item, params, types, generic_params, depth);
             }
         }
-        RnxTy::ImplTrait { target, .. } => apply_assoc_bindings(target, item, params, types, generic_params, depth),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter_mut().flat_map(|b| b.args.iter_mut()) { apply_assoc_bindings(arg, item, params, types, generic_params, depth); } apply_assoc_bindings(target, item, params, types, generic_params, depth); },
         _ => {}
     }
 }
@@ -9492,7 +9529,7 @@ fn substitute_ty(ty: &mut RnxTy, params: &[String], types: &[RnxTy]) {
             }
         }
         RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => substitute_ty(inner, params, types),
-        RnxTy::ImplTrait { target, .. } => substitute_ty(target, params, types),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter_mut().flat_map(|b| b.args.iter_mut()) { substitute_ty(arg, params, types); } substitute_ty(target, params, types); },
         _ => {}
     }
 }
@@ -9611,7 +9648,7 @@ fn substitute(ty: &mut RnxTy, params: &[String], types: &[String]) {
             }
         }
         RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => substitute(inner, params, types),
-        RnxTy::ImplTrait { target, .. } => substitute(target, params, types),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter_mut().flat_map(|b| b.args.iter_mut()) { substitute(arg, params, types); } substitute(target, params, types); },
         _ => {}
     }
 }
@@ -9637,7 +9674,7 @@ fn resolve_unresolved_impl_trait(ty: &mut RnxTy, trait_name: &str, impl_name: &s
             resolve_unresolved_impl_trait(err, trait_name, impl_name);
         }
         RnxTy::Tuple(items) => items.iter_mut().for_each(|item| resolve_unresolved_impl_trait(item, trait_name, impl_name)),
-        RnxTy::ImplTrait { target, .. } => resolve_unresolved_impl_trait(target, trait_name, impl_name),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter_mut().flat_map(|b| b.args.iter_mut()) { resolve_unresolved_impl_trait(arg, trait_name, impl_name); } resolve_unresolved_impl_trait(target, trait_name, impl_name); },
         RnxTy::Callback { inputs, output, .. } => {
             inputs.iter_mut().for_each(|item| resolve_unresolved_impl_trait(item, trait_name, impl_name));
             if let Some(output) = output {
@@ -9650,7 +9687,15 @@ fn resolve_unresolved_impl_trait(ty: &mut RnxTy, trait_name: &str, impl_name: &s
 
 pub(crate) fn collect_impl_trait_names(ty: &RnxTy, out: &mut BTreeSet<String>) {
     match ty {
-        RnxTy::ImplTrait { trait_name, .. } => { out.insert(trait_name.clone()); }
+        RnxTy::ImplTrait { traits, trait_name, .. } => {
+            if traits.is_empty() {
+                out.insert(trait_name.clone());
+            } else {
+                for bound in traits {
+                    out.insert(bound.short_name());
+                }
+            }
+        }
         RnxTy::Named { args, .. } => args.iter().for_each(|arg| collect_impl_trait_names(arg, out)),
         RnxTy::Slice(inner) | RnxTy::Vec(inner) | RnxTy::Option(inner) | RnxTy::Future(inner)
         | RnxTy::Iterator(inner) | RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => {
@@ -9673,7 +9718,7 @@ pub(crate) fn collect_impl_trait_names(ty: &RnxTy, out: &mut BTreeSet<String>) {
 }
 
 fn bind_impl_trait_adapter(ty: &mut RnxTy, trait_name: &str, impl_name: &str) {
-    if matches!(ty, RnxTy::ImplTrait { trait_name: found, .. } if found == trait_name) {
+    if matches!(ty, RnxTy::ImplTrait { traits, trait_name: found, .. } if found == trait_name && traits.len() <= 1) {
         *ty = RnxTy::Named { path: vec![impl_name.to_string()], args: Vec::new() };
         return;
     }
@@ -9689,7 +9734,7 @@ fn bind_impl_trait_adapter(ty: &mut RnxTy, trait_name: &str, impl_name: &str) {
             bind_impl_trait_adapter(err, trait_name, impl_name);
         }
         RnxTy::Tuple(items) => items.iter_mut().for_each(|item| bind_impl_trait_adapter(item, trait_name, impl_name)),
-        RnxTy::ImplTrait { target, .. } => bind_impl_trait_adapter(target, trait_name, impl_name),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter_mut().flat_map(|b| b.args.iter_mut()) { bind_impl_trait_adapter(arg, trait_name, impl_name); } bind_impl_trait_adapter(target, trait_name, impl_name); },
         RnxTy::Callback { inputs, output, .. } => {
             inputs.iter_mut().for_each(|item| bind_impl_trait_adapter(item, trait_name, impl_name));
             if let Some(output) = output {
@@ -9700,20 +9745,62 @@ fn bind_impl_trait_adapter(ty: &mut RnxTy, trait_name: &str, impl_name: &str) {
     }
 }
 
-fn replace_dyn_impl_trait(ty: &mut RnxTy, concrete: &str, bound: &mut bool) {
+fn replace_dyn_impl_trait(
+    ty: &mut RnxTy,
+    concrete: &str,
+    candidates: &[String],
+    trait_impls: &BTreeSet<(String, String)>,
+    bound: &mut bool,
+) {
     match ty {
-        RnxTy::ImplTrait { .. } => {
-            *ty = RnxTy::Named { path: vec![concrete.to_string()], args: Vec::new() };
-            *bound = true;
+        RnxTy::ImplTrait { kind, traits, target, .. } => {
+            let e0225 = *kind == TraitSetKind::Dyn && traits.len() > 1;
+            let gate_ok = !e0225 && traits.iter().all(|bound_trait| {
+                let short = bound_trait.short_name();
+                let evidence = trait_impls.iter().any(|(trait_name, _)| trait_name == &short);
+                !evidence
+                    || trait_impls.contains(&(short.clone(), "*".to_string()))
+                    || candidates.iter().any(|candidate| trait_impls.contains(&(short.clone(), candidate.clone())))
+            });
+            if gate_ok {
+                *ty = RnxTy::Named { path: vec![concrete.to_string()], args: Vec::new() };
+                *bound = true;
+                return;
+            }
+            for bound_trait in traits.iter_mut() {
+                for arg in bound_trait.args.iter_mut() {
+                    replace_dyn_impl_trait(arg, concrete, candidates, trait_impls, bound);
+                }
+            }
+            replace_dyn_impl_trait(target, concrete, candidates, trait_impls, bound);
         }
         RnxTy::Named { args, .. } => {
             for arg in args.iter_mut() {
-                replace_dyn_impl_trait(arg, concrete, bound);
+                replace_dyn_impl_trait(arg, concrete, candidates, trait_impls, bound);
             }
         }
-        RnxTy::Ref { inner, .. } => replace_dyn_impl_trait(inner, concrete, bound),
-        RnxTy::Option(inner) | RnxTy::Vec(inner) | RnxTy::Slice(inner) => {
-            replace_dyn_impl_trait(inner, concrete, bound)
+        RnxTy::Ref { inner, .. } | RnxTy::Ptr { inner, .. } => {
+            replace_dyn_impl_trait(inner, concrete, candidates, trait_impls, bound)
+        }
+        RnxTy::Option(inner) | RnxTy::Vec(inner) | RnxTy::Slice(inner) | RnxTy::Future(inner)
+        | RnxTy::Iterator(inner) => replace_dyn_impl_trait(inner, concrete, candidates, trait_impls, bound),
+        RnxTy::Array(inner, _) => replace_dyn_impl_trait(inner, concrete, candidates, trait_impls, bound),
+        RnxTy::Result(ok, err) => {
+            replace_dyn_impl_trait(ok, concrete, candidates, trait_impls, bound);
+            replace_dyn_impl_trait(err, concrete, candidates, trait_impls, bound);
+        }
+        RnxTy::Tuple(items) => {
+            for item in items.iter_mut() {
+                replace_dyn_impl_trait(item, concrete, candidates, trait_impls, bound);
+            }
+        }
+        RnxTy::Callback { inputs, output, .. } => {
+            for input in inputs.iter_mut() {
+                replace_dyn_impl_trait(input, concrete, candidates, trait_impls, bound);
+            }
+            if let Some(output) = output {
+                replace_dyn_impl_trait(output, concrete, candidates, trait_impls, bound);
+            }
         }
         _ => {}
     }
@@ -9738,7 +9825,11 @@ pub fn call_site_hint_values(item_name: &str, index: usize, has_self: bool) -> B
         .collect()
 }
 
-fn bind_dyn_trait_concrete_params(item: &mut RustItem, opaques: &BTreeMap<String, OpaqueInfo>) {
+fn bind_dyn_trait_concrete_params(
+    item: &mut RustItem,
+    opaques: &BTreeMap<String, OpaqueInfo>,
+    trait_impls: &BTreeSet<(String, String)>,
+) {
     let type_params: BTreeSet<String> = item
         .type_params
         .iter()
@@ -9773,8 +9864,13 @@ fn bind_dyn_trait_concrete_params(item: &mut RustItem, opaques: &BTreeMap<String
             continue;
         }
         let concrete = matched[0].rnx_name.clone();
+        let mut candidates = vec![concrete.rsplit("::").next().unwrap_or(&concrete).to_string()];
+        let rust_last = matched[0].rust_path.rsplit("::").next().unwrap_or("").to_string();
+        if !rust_last.is_empty() && !candidates.contains(&rust_last) {
+            candidates.push(rust_last);
+        }
         let mut bound = false;
-        replace_dyn_impl_trait(ty, &concrete, &mut bound);
+        replace_dyn_impl_trait(ty, &concrete, &candidates, trait_impls, &mut bound);
     }
 }
 
@@ -9819,7 +9915,7 @@ fn substitute_callback(ty: &mut RnxTy, callbacks: &BTreeMap<String, RnxTy>) {
         RnxTy::Array(inner, _) => substitute_callback(inner, callbacks),
         RnxTy::Result(ok, err) => { substitute_callback(ok, callbacks); substitute_callback(err, callbacks); }
         RnxTy::Tuple(items) => for item in items { substitute_callback(item, callbacks); },
-        RnxTy::ImplTrait { target, .. } => substitute_callback(target, callbacks),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter_mut().flat_map(|b| b.args.iter_mut()) { substitute_callback(arg, callbacks); } substitute_callback(target, callbacks); },
         RnxTy::Callback { inputs, output, .. } => {
             for ty in inputs { substitute_callback(ty, callbacks); }
             if let Some(ty) = output { substitute_callback(ty, callbacks); }
@@ -9966,7 +10062,7 @@ fn contains_param_value(ty: &RnxTy, param: &str) -> bool {
         | RnxTy::Ptr { inner, .. } => contains_param_value(inner, param),
         RnxTy::Result(ok, err) => contains_param_value(ok, param) || contains_param_value(err, param),
         RnxTy::Tuple(items) => items.iter().any(|item| contains_param_value(item, param)),
-        RnxTy::ImplTrait { target, .. } => contains_param_value(target, param),
+        RnxTy::ImplTrait { traits, target, .. } => traits.iter().flat_map(|b| b.args.iter()).any(|arg| contains_param_value(arg, param)) || contains_param_value(target, param),
         _ => false,
     }
 }
@@ -12000,7 +12096,7 @@ pub fn lower_module_with_shared_enums(
                 });
             }
         }
-        bind_dyn_trait_concrete_params(&mut item, &opaques);
+        bind_dyn_trait_concrete_params(&mut item, &opaques, &trait_impls);
         for ((trait_name, _), impl_name) in &trait_impl_names {
             bind_item_impl_trait_adapters(&mut item, trait_name, impl_name);
         }
@@ -13354,7 +13450,7 @@ fn substitute_self(ty: &mut RnxTy, owner: &str) {
                 substitute_self(output, owner);
             }
         }
-        RnxTy::ImplTrait { target, .. } => substitute_self(target, owner),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter_mut().flat_map(|b| b.args.iter_mut()) { substitute_self(arg, owner); } substitute_self(target, owner); },
         RnxTy::Option(inner) | RnxTy::Vec(inner) | RnxTy::Slice(inner) | RnxTy::Future(inner) | RnxTy::Iterator(inner) => substitute_self(inner, owner),
         RnxTy::Result(ok, err) => { substitute_self(ok, owner); substitute_self(err, owner); }
         RnxTy::Tuple(items) => for item in items { substitute_self(item, owner); },
@@ -14755,10 +14851,13 @@ mod tests {
                 "display".to_string(),
                 RnxTy::Named {
                     path: vec!["Box".to_string()],
-                    args: vec![RnxTy::ImplTrait {
-                        trait_name: "HasDisplay".to_string(),
-                        target: Box::new(named("HasDisplay")),
-                    }],
+                    args: vec![RnxTy::impl_trait(
+                        TraitSetKind::Dyn,
+                        vec![TraitBound { path: vec!["HasDisplay".to_string()], args: Vec::new() }],
+                        Vec::new(),
+                        None,
+                        Box::new(named("HasDisplay")),
+                    )],
                 },
             )],
             Some(named("Self")),
@@ -17120,20 +17219,26 @@ mod tests {
             "with_handlers",
             vec![(
                 "handler".to_string(),
-                RnxTy::ImplTrait {
-                    trait_name: "Handler".to_string(),
-                    target: Box::new(named("Handler")),
-                },
+                RnxTy::impl_trait(
+                    TraitSetKind::Impl,
+                    vec![TraitBound { path: vec!["Handler".to_string()], args: Vec::new() }],
+                    Vec::new(),
+                    None,
+                    Box::new(named("Handler")),
+                ),
             )],
             None,
         );
         caller.typed_signature = Some(FnSig {
             params: vec![(
                 "handler".to_string(),
-                RnxTy::ImplTrait {
-                    trait_name: "Handler".to_string(),
-                    target: Box::new(named("Handler")),
-                },
+                RnxTy::impl_trait(
+                    TraitSetKind::Impl,
+                    vec![TraitBound { path: vec!["Handler".to_string()], args: Vec::new() }],
+                    Vec::new(),
+                    None,
+                    Box::new(named("Handler")),
+                ),
             )],
             result: None,
         });
@@ -17189,14 +17294,20 @@ mod tests {
         let mut caller = item("with_direct_handlers", Vec::new(), None);
         caller.typed_signature = Some(FnSig {
             params: vec![
-                ("action".to_string(), RnxTy::ImplTrait {
-                    trait_name: "ActionHandler".to_string(),
-                    target: Box::new(named("ActionHandler")),
-                }),
-                ("activation".to_string(), RnxTy::ImplTrait {
-                    trait_name: "ActivationHandler".to_string(),
-                    target: Box::new(named("ActivationHandler")),
-                }),
+                ("action".to_string(), RnxTy::impl_trait(
+                    TraitSetKind::Impl,
+                    vec![TraitBound { path: vec!["ActionHandler".to_string()], args: Vec::new() }],
+                    Vec::new(),
+                    None,
+                    Box::new(named("ActionHandler")),
+                )),
+                ("activation".to_string(), RnxTy::impl_trait(
+                    TraitSetKind::Impl,
+                    vec![TraitBound { path: vec!["ActivationHandler".to_string()], args: Vec::new() }],
+                    Vec::new(),
+                    None,
+                    Box::new(named("ActivationHandler")),
+                )),
             ],
             result: None,
         });

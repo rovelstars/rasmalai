@@ -55,7 +55,7 @@ fn contains_name(ty: &RnxTy, names: &BTreeSet<&str>) -> bool {
             inputs.iter().any(|ty| contains_name(ty, names))
                 || output.as_ref().is_some_and(|ty| contains_name(ty, names))
         }
-        RnxTy::ImplTrait { target, .. } => contains_name(target, names),
+        RnxTy::ImplTrait { traits, target, .. } => traits.iter().flat_map(|b| b.args.iter()).any(|arg| contains_name(arg, names)) || contains_name(target, names),
         _ => false,
     }
 }

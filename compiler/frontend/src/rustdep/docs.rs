@@ -24,6 +24,28 @@ pub enum CallbackKind {
     ExternC,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TraitSetKind {
+    Impl,
+    Dyn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TraitBound {
+    pub path: Vec<String>,
+    pub args: Vec<RnxTy>,
+}
+
+impl TraitBound {
+    pub fn short_name(&self) -> String {
+        self.path.last().cloned().unwrap_or_default()
+    }
+    pub fn key_text(&self) -> String {
+        let args = self.args.iter().map(RnxTy::ty_text).collect::<Vec<_>>().join(", ");
+        if args.is_empty() { self.path.join("::") } else { format!("{}<{args}>", self.path.join("::")) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RnxTy {
     I8,
@@ -56,7 +78,14 @@ pub enum RnxTy {
     Callback { kind: CallbackKind, inputs: Vec<RnxTy>, output: Option<Box<RnxTy>> },
     Named { path: Vec<String>, args: Vec<RnxTy> },
     Assoc { self_ty: Box<RnxTy>, trait_path: Vec<String>, trait_args: Vec<RnxTy>, name: String, args: Vec<RnxTy> },
-    ImplTrait { trait_name: String, target: Box<RnxTy> },
+    ImplTrait {
+        kind: TraitSetKind,
+        trait_name: String,
+        traits: Vec<TraitBound>,
+        auto_traits: Vec<String>,
+        lifetime: Option<String>,
+        target: Box<RnxTy>,
+    },
     Unsupported(String),
 }
 
@@ -227,7 +256,14 @@ pub fn apply_type_param_defaults(ty: &mut RnxTy, defaults: &BTreeMap<String, Rnx
             apply_type_param_defaults(err, defaults);
         }
         RnxTy::Tuple(items) => for item in items { apply_type_param_defaults(item, defaults); },
-        RnxTy::ImplTrait { target, .. } => apply_type_param_defaults(target, defaults),
+        RnxTy::ImplTrait { traits, target, .. } => {
+            for bound in traits.iter_mut() {
+                for arg in bound.args.iter_mut() {
+                    apply_type_param_defaults(arg, defaults);
+                }
+            }
+            apply_type_param_defaults(target, defaults);
+        }
         _ => {}
     }
 }
@@ -659,6 +695,56 @@ fn bound_trait(bound: &Value) -> Option<&Value> {
         .or_else(|| bound.get("trait"))
 }
 
+fn trait_bound_from_value(bound: &Value) -> Option<TraitBound> {
+    let trait_value = bound_trait(bound)?;
+    let path = trait_value.get("path")?.as_str()?;
+    let args: Vec<RnxTy> = trait_value.get("args")
+        .and_then(|a| a.get("angle_bracketed"))
+        .and_then(|a| a.get("args"))
+        .and_then(Value::as_array)
+        .map(|args| args.iter().filter_map(|arg| arg.get("type").map(parse_ty)).collect())
+        .unwrap_or_default();
+    Some(TraitBound {
+        path: path.split("::").filter(|part| !part.is_empty()).map(str::to_string).collect(),
+        args,
+    })
+}
+
+pub fn canonical_trait_bounds(mut bounds: Vec<TraitBound>) -> Vec<TraitBound> {
+    bounds.sort_by_key(|bound| bound.key_text());
+    bounds.dedup();
+    bounds
+}
+
+fn canonical_auto_traits(mut names: Vec<String>) -> Vec<String> {
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn auto_trait_names_of(bounds: &[&Value]) -> Vec<String> {
+    canonical_auto_traits(
+        bounds.iter()
+            .filter(|bound| is_auto_trait_bound(bound))
+            .filter_map(|bound| bound_trait(bound).and_then(|t| t.get("path")).and_then(Value::as_str))
+            .map(|path| path.rsplit("::").next().unwrap_or(path).to_string())
+            .collect(),
+    )
+}
+
+fn dyn_lifetime_of(value: &Value) -> Option<String> {
+    match value.get("dyn_trait")? {
+        Value::Object(object) => object.get("lifetime").and_then(Value::as_str).map(str::to_string),
+        Value::Array(bounds) => bounds.iter().find_map(|bound| {
+            bound.get("outlives")
+                .and_then(Value::as_str)
+                .or_else(|| bound.get("outlives").and_then(|v| v.get("lifetime")).and_then(Value::as_str))
+                .map(str::to_string)
+        }),
+        _ => None,
+    }
+}
+
 fn dyn_bounds(value: &Value) -> Option<Vec<&Value>> {
     match value.get("dyn_trait")? {
         Value::Array(bounds) => Some(bounds.iter().collect()),
@@ -709,20 +795,27 @@ fn dyn_unsupported_ty(value: &Value) -> RnxTy {
 
 fn dyn_single_trait_ty(value: &Value) -> Option<RnxTy> {
     let bounds = dyn_bounds(value)?;
-    let traits: Vec<&Value> = bounds
-        .into_iter()
+    let auto_traits = auto_trait_names_of(&bounds);
+    let mut traits: Vec<TraitBound> = bounds
+        .iter()
         .filter(|bound| bound_trait(bound).is_some() && !is_auto_trait_bound(bound))
+        .filter_map(|bound| trait_bound_from_value(bound))
         .collect();
-    let [bound] = traits.as_slice() else { return None; };
-    let path = bound_trait(bound)?.get("path")?.as_str()?;
-    let trait_name = path.rsplit("::").next()?.to_string();
-    if matches!(trait_name.as_str(), "Fn" | "FnMut" | "FnOnce") {
+    if traits.is_empty() {
         return None;
     }
-    Some(RnxTy::ImplTrait {
-        trait_name: trait_name.clone(),
-        target: Box::new(RnxTy::Named { path: vec![trait_name], args: Vec::new() }),
-    })
+    if traits.iter().any(|bound| matches!(bound.short_name().as_str(), "Fn" | "FnMut" | "FnOnce")) {
+        return None;
+    }
+    traits = canonical_trait_bounds(traits);
+    let trait_name = traits[0].short_name();
+    Some(RnxTy::impl_trait(
+        TraitSetKind::Dyn,
+        traits,
+        auto_traits,
+        dyn_lifetime_of(value),
+        Box::new(RnxTy::Named { path: vec![trait_name], args: Vec::new() }),
+    ))
 }
 
 fn boxed_callable_ty(path: &Value) -> Option<RnxTy> {
@@ -965,6 +1058,8 @@ fn parse_ty(value: &Value) -> RnxTy {
         });
     }
     if let Some(bounds) = value.get("impl_trait").and_then(Value::as_array) {
+        let raw_bounds: Vec<&Value> = bounds.iter().collect();
+        let auto_traits = auto_trait_names_of(&raw_bounds);
         let bounds: Vec<&Value> = bounds.iter()
             .filter(|bound| bound_trait(bound).is_some() && !is_auto_trait_bound(bound))
             .collect();
@@ -995,7 +1090,7 @@ fn parse_ty(value: &Value) -> RnxTy {
                 .is_some_and(|args| args.iter().any(|arg| arg.get("type").map(parse_ty) == Some(RnxTy::Str)));
             is_as_ref && str_arg
         });
-        if as_ref_str {
+        if as_ref_str && bounds.len() == 1 {
             return RnxTy::Str;
         }
         let iterator_item = bounds.iter().find_map(|bound| {
@@ -1033,10 +1128,13 @@ fn parse_ty(value: &Value) -> RnxTy {
             Some(ty)
         });
         if let Some(item) = into_iterator_item {
-            return RnxTy::ImplTrait {
-                trait_name: "IntoIterator".to_string(),
-                target: Box::new(RnxTy::Vec(Box::new(item))),
-            };
+            return RnxTy::impl_trait(
+                TraitSetKind::Impl,
+                vec![TraitBound { path: vec!["IntoIterator".to_string()], args: Vec::new() }],
+                auto_traits.clone(),
+                None,
+                Box::new(RnxTy::Vec(Box::new(item))),
+            );
         }
         if bounds.len() == 1 {
             let bound = &bounds[0];
@@ -1048,25 +1146,40 @@ fn parse_ty(value: &Value) -> RnxTy {
                 .filter_map(|arg| arg.get("type").map(parse_ty))
                 .collect();
             if trait_name == "Into" {
-                if let Some(target) = arg_tys.into_iter().next()
+                if let Some(target) = arg_tys.first().cloned()
                     && !matches!(target, RnxTy::Unsupported(_))
                 {
-                    return RnxTy::ImplTrait { trait_name, target: Box::new(target) };
+                    return RnxTy::impl_trait(
+                        TraitSetKind::Impl,
+                        vec![TraitBound { path: vec![trait_name.clone()], args: vec![target.clone()] }],
+                        auto_traits.clone(),
+                        None,
+                        Box::new(target),
+                    );
                 }
             } else if trait_name == "RangeBounds" {
                 if let Some(target) = concrete_range_bounds(&arg_tys) {
-                    return RnxTy::ImplTrait { trait_name, target: Box::new(target) };
+                    return RnxTy::impl_trait(
+                        TraitSetKind::Impl,
+                        vec![TraitBound { path: vec![trait_name.clone()], args: arg_tys.clone() }],
+                        auto_traits.clone(),
+                        None,
+                        Box::new(target),
+                    );
                 }
             } else if trait_name == "ToString" {
-                return RnxTy::ImplTrait {
-                    trait_name,
-                    target: Box::new(RnxTy::Named {
+                return RnxTy::impl_trait(
+                    TraitSetKind::Impl,
+                    vec![TraitBound { path: vec![trait_name.clone()], args: Vec::new() }],
+                    auto_traits.clone(),
+                    None,
+                    Box::new(RnxTy::Named {
                         path: vec!["std".to_string(), "string".to_string(), "String".to_string()],
                         args: Vec::new(),
                     }),
-                };
+                );
             } else if trait_name == "AsRef" {
-                if let Some(arg) = arg_tys.into_iter().next() {
+                if let Some(arg) = arg_tys.first().cloned() {
                     let concrete = match &arg {
                         RnxTy::Str => Some(RnxTy::Named {
                             path: vec!["std".to_string(), "string".to_string(), "String".to_string()],
@@ -1082,22 +1195,55 @@ fn parse_ty(value: &Value) -> RnxTy {
                         _ => None,
                     };
                     if let Some(target) = concrete {
-                        return RnxTy::ImplTrait { trait_name, target: Box::new(target) };
+                        return RnxTy::impl_trait(
+                            TraitSetKind::Impl,
+                            vec![TraitBound { path: vec![trait_name.clone()], args: arg_tys.clone() }],
+                            auto_traits.clone(),
+                            None,
+                            Box::new(target),
+                        );
                     }
                 }
             }
             if trait_name == "RangeBounds" || trait_name == "Into" || trait_name == "AsRef" {
                 return RnxTy::Unsupported(format!("impl {path} has no concrete type binding"));
             }
-            return RnxTy::ImplTrait {
-                trait_name: trait_name.clone(),
-                target: Box::new(RnxTy::Named { path: vec![trait_name], args: Vec::new() }),
+            let bound = TraitBound {
+                path: path.split("::").filter(|part| !part.is_empty()).map(str::to_string).collect(),
+                args: arg_tys,
             };
+            return RnxTy::impl_trait(
+                TraitSetKind::Impl,
+                vec![bound],
+                auto_traits.clone(),
+                None,
+                Box::new(RnxTy::Named { path: vec![trait_name], args: Vec::new() }),
+            );
         }
         let names: Vec<String> = bounds.iter().map(|bound| {
             bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str).unwrap_or("?").to_string()
         }).collect();
-        return RnxTy::Unsupported(format!("impl trait bounds {} have no concrete type binding", names.join(" + ")));
+        if bounds.is_empty() {
+            return RnxTy::Unsupported("impl trait bounds have no non-auto trait".to_string());
+        }
+        let has_special = bounds.iter().any(|bound| {
+            let name = bound.get("trait_bound").and_then(|b| b.get("trait")).and_then(|t| t.get("path")).and_then(Value::as_str).unwrap_or("");
+            matches!(name.rsplit("::").next(), Some("Into" | "RangeBounds" | "ToString" | "AsRef"))
+        });
+        if has_special {
+            return RnxTy::Unsupported(format!("impl trait bounds {} have no concrete type binding", names.join(" + ")));
+        }
+        let traits = canonical_trait_bounds(
+            bounds.iter().filter_map(|bound| trait_bound_from_value(bound)).collect(),
+        );
+        let first = traits.first().map(|bound| bound.short_name()).unwrap_or_default();
+        return RnxTy::impl_trait(
+            TraitSetKind::Impl,
+            traits,
+            auto_traits.clone(),
+            None,
+            Box::new(RnxTy::Named { path: vec![first], args: Vec::new() }),
+        );
     }
     if value.get("dyn_trait").is_some() {
         if let Some(callback) = dyn_callable_ty(value) {
@@ -1696,6 +1842,27 @@ pub fn referenced_external_values(text: &str) -> BTreeMap<String, BTreeMap<Strin
 }
 
 impl RnxTy {
+    pub fn impl_trait(
+        kind: TraitSetKind,
+        traits: Vec<TraitBound>,
+        auto_traits: Vec<String>,
+        lifetime: Option<String>,
+        target: Box<RnxTy>,
+    ) -> RnxTy {
+        let trait_name = traits.first().map(|bound| bound.short_name()).unwrap_or_default();
+        RnxTy::ImplTrait { kind, trait_name, traits, auto_traits, lifetime, target }
+    }
+
+    pub fn trait_set_names(&self) -> Vec<String> {
+        match self {
+            RnxTy::ImplTrait { traits, trait_name, .. } if !traits.is_empty() => {
+                traits.iter().map(|bound| bound.short_name()).collect()
+            }
+            RnxTy::ImplTrait { trait_name, .. } => vec![trait_name.clone()],
+            _ => Vec::new(),
+        }
+    }
+
     pub fn ty_text(&self) -> String {
         match self {
             RnxTy::Named { path, args } if args.is_empty() => path.join("::"),
@@ -1732,7 +1899,14 @@ impl RnxTy {
                 };
                 format!("<{}{}>::{}{}", self_ty.ty_text(), trait_text, name, args_text)
             }
-            RnxTy::ImplTrait { trait_name, target } => format!("impl {trait_name} -> {}", target.ty_text()),
+            RnxTy::ImplTrait { traits, trait_name, target, .. } => {
+                let names = if traits.is_empty() {
+                    trait_name.clone()
+                } else {
+                    traits.iter().map(|bound| bound.short_name()).collect::<Vec<_>>().join(" + ")
+                };
+                format!("impl {names} -> {}", target.ty_text())
+            }
             RnxTy::Unsupported(reason) => format!("unsupported({reason})"),
             other => format!("{other:?}"),
         }
@@ -2762,7 +2936,7 @@ fn resolve_concrete_projections(
                 resolve_concrete_projections(output, bindings, owner_ids, depth);
             }
         }
-        RnxTy::ImplTrait { target, .. } => resolve_concrete_projections(target, bindings, owner_ids, depth),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter_mut().flat_map(|b| b.args.iter_mut()) { resolve_concrete_projections(arg, bindings, owner_ids, depth); } resolve_concrete_projections(target, bindings, owner_ids, depth); },
         _ => {}
     }
 }
@@ -2840,7 +3014,7 @@ fn substitute_associated_types(ty: &mut RnxTy, bindings: &BTreeMap<String, RnxTy
                 substitute_associated_types(output, bindings);
             }
         }
-        RnxTy::ImplTrait { target, .. } => substitute_associated_types(target, bindings),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter_mut().flat_map(|b| b.args.iter_mut()) { substitute_associated_types(arg, bindings); } substitute_associated_types(target, bindings); },
         _ => {}
     }
 }
@@ -4578,13 +4752,16 @@ mod tests {
                 }
             }]
         });
-        assert_eq!(parse_ty(&value), RnxTy::ImplTrait {
-            trait_name: "RangeBounds".to_string(),
-            target: Box::new(RnxTy::Named {
+        assert_eq!(parse_ty(&value), RnxTy::impl_trait(
+            TraitSetKind::Impl,
+            vec![TraitBound { path: vec!["RangeBounds".to_string()], args: vec![RnxTy::Usize] }],
+            Vec::new(),
+            None,
+            Box::new(RnxTy::Named {
                 path: vec!["std".into(), "ops".into(), "Range".into()],
                 args: vec![RnxTy::Usize],
             }),
-        });
+        ));
         let unbound = serde_json::json!({
             "impl_trait": [{
                 "trait_bound": {
@@ -4847,10 +5024,13 @@ mod tests {
             "dyn_trait": [{ "trait_bound": { "trait": { "path": "std::error::Error" } } }]
         });
         let ty = parse_ty(&value);
-        assert_eq!(ty, RnxTy::ImplTrait {
-            trait_name: "Error".to_string(),
-            target: Box::new(named("Error")),
-        });
+        assert_eq!(ty, RnxTy::impl_trait(
+            TraitSetKind::Dyn,
+            vec![TraitBound { path: vec!["std".to_string(), "error".to_string(), "Error".to_string()], args: Vec::new() }],
+            Vec::new(),
+            None,
+            Box::new(named("Error")),
+        ));
 
         let value = boxed_dyn(
             "alloc::boxed::Box", "Fn", serde_json::json!([{ "primitive": "i32" }]),
@@ -4882,10 +5062,13 @@ mod tests {
         });
         assert_eq!(parse_ty(&value), RnxTy::Named {
             path: vec!["Box".to_string()],
-            args: vec![RnxTy::ImplTrait {
-                trait_name: "Error".to_string(),
-                target: Box::new(named("Error")),
-            }],
+            args: vec![RnxTy::impl_trait(
+                TraitSetKind::Dyn,
+                vec![TraitBound { path: vec!["std".to_string(), "error".to_string(), "Error".to_string()], args: Vec::new() }],
+                Vec::new(),
+                None,
+                Box::new(named("Error")),
+            )],
         });
     }
 

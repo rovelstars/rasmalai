@@ -1032,7 +1032,7 @@ fn ty_mentions_param(ty: &RnxTy, param: &str) -> bool {
                 || trait_args.iter().any(|arg| ty_mentions_param(arg, param))
                 || args.iter().any(|arg| ty_mentions_param(arg, param))
         }
-        RnxTy::ImplTrait { target, .. } => ty_mentions_param(target, param),
+        RnxTy::ImplTrait { traits, target, .. } => traits.iter().flat_map(|b| b.args.iter()).any(|arg| ty_mentions_param(arg, param)) || ty_mentions_param(target, param),
         _ => false,
     }
 }

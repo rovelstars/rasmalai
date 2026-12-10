@@ -2,7 +2,7 @@ use crate::checksum::Sha256;
 use crate::rustdep::abi;
 use crate::rustdep::bridge::{self, BridgeInputs};
 use crate::rustdep::build_layout::{publish_dir, replace_call_aliases, staging_path};
-use crate::rustdep::docs::{self, RnxTy, RustItem, RustItemKind, TraitDef, TypeShape};
+use crate::rustdep::docs::{self, RnxTy, RustItem, RustItemKind, TraitBound, TraitDef, TraitSetKind, TypeShape};
 use crate::rustdep::graph::{BRIDGE_ABI_VERSION, RustGraphRequest};
 use crate::rustdep::toolchain::ToolchainInfo;
 use crate::rustdep::wrapper;
@@ -546,7 +546,7 @@ fn rustdoc_request_result(
                             || trait_args.iter().any(mentions_iterator)
                             || args.iter().any(mentions_iterator)
                     }
-                    RnxTy::ImplTrait { target, .. } => mentions_iterator(target),
+                    RnxTy::ImplTrait { traits, target, .. } => traits.iter().flat_map(|b| b.args.iter()).any(|arg| mentions_iterator(arg)) || mentions_iterator(target),
                     RnxTy::Callback { inputs, output, .. } => {
                         inputs.iter().any(mentions_iterator)
                             || output.as_ref().is_some_and(|ty| mentions_iterator(ty))
@@ -932,7 +932,7 @@ fn external_field_supported(ty: &RnxTy) -> bool {
             inputs.iter().all(external_field_supported)
                 && output.as_ref().is_none_or(|ty| external_field_supported(ty))
         }
-        RnxTy::ImplTrait { target, .. } => external_field_supported(target),
+        RnxTy::ImplTrait { traits, target, .. } => traits.iter().flat_map(|b| b.args.iter()).any(|arg| external_field_supported(arg)) || external_field_supported(target),
         _ => true,
     }
 }
@@ -1114,7 +1114,14 @@ fn canonicalize_enum_ty(
                 canonicalize_enum_ty(output, names, preserved);
             }
         }
-        RnxTy::ImplTrait { target, .. } => canonicalize_enum_ty(target, names, preserved),
+        RnxTy::ImplTrait { traits, target, .. } => {
+            for bound in traits.iter_mut() {
+                for arg in bound.args.iter_mut() {
+                    canonicalize_enum_ty(arg, names, preserved);
+                }
+            }
+            canonicalize_enum_ty(target, names, preserved);
+        }
         _ => {}
     }
 }
@@ -2891,10 +2898,13 @@ mod tests {
                 "display".to_string(),
                 RnxTy::Named {
                     path: vec!["Box".to_string()],
-                    args: vec![RnxTy::ImplTrait {
-                        trait_name: "HasDisplayHandle".to_string(),
-                        target: Box::new(named(&["HasDisplayHandle"])),
-                    }],
+                    args: vec![RnxTy::impl_trait(
+                        TraitSetKind::Dyn,
+                        vec![TraitBound { path: vec!["HasDisplayHandle".to_string()], args: Vec::new() }],
+                        Vec::new(),
+                        None,
+                        Box::new(named(&["HasDisplayHandle"])),
+                    )],
                 },
             )],
             Some(named(&["Self"])),

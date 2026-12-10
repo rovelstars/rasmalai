@@ -707,7 +707,7 @@ pub fn collect_ty_local_names(ty: &RnxTy, out: &mut BTreeSet<String>) {
                 collect_ty_local_names(output, out);
             }
         }
-        RnxTy::ImplTrait { target, .. } => collect_ty_local_names(target, out),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter().flat_map(|b| b.args.iter()) { collect_ty_local_names(arg, out); } collect_ty_local_names(target, out); },
         _ => {}
     }
 }
@@ -738,7 +738,7 @@ fn collect_ty_paths(ty: &RnxTy, out: &mut BTreeSet<Vec<String>>) {
                 collect_ty_paths(output, out);
             }
         }
-        RnxTy::ImplTrait { target, .. } => collect_ty_paths(target, out),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter().flat_map(|b| b.args.iter()) { collect_ty_paths(arg, out); } collect_ty_paths(target, out); },
         _ => {}
     }
 }
@@ -778,7 +778,7 @@ pub fn substitute_ty(ty: &mut RnxTy, substitutions: &BTreeMap<Vec<String>, Strin
                 substitute_ty(output, substitutions);
             }
         }
-        RnxTy::ImplTrait { target, .. } => substitute_ty(target, substitutions),
+        RnxTy::ImplTrait { traits, target, .. } => { for arg in traits.iter_mut().flat_map(|b| b.args.iter_mut()) { substitute_ty(arg, substitutions); } substitute_ty(target, substitutions); },
         _ => {}
     }
 }
