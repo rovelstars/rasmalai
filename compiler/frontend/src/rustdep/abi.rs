@@ -9147,10 +9147,11 @@ fn bound_arg_implementor(
     structs: &BTreeMap<String, StructInfo>,
     opaques: &BTreeMap<String, OpaqueInfo>,
 ) -> Option<String> {
-    let args = match item.trait_bound_args.get(&(param.to_string(), item.trait_bounds.get(param).cloned().unwrap_or_default())) {
+    let bounds: Vec<String> = item.trait_bounds.get(param).cloned().unwrap_or_default();
+    let args = match bounds.iter().find_map(|bound| item.trait_bound_args.get(&(param.to_string(), bound.clone()))) {
         Some(args) => args,
         None => {
-            if item.trait_bounds.get(param).is_some_and(|bound| bound == "IntoIterator") {
+            if bounds.iter().any(|bound| bound == "IntoIterator") {
                 let elem_ty = item
                     .assoc_bindings
                     .iter()
@@ -9179,7 +9180,7 @@ fn bound_arg_implementor(
     if !referenced_params.is_empty() || contains_unsupported(&args[0]) {
         return None;
     }
-    if item.trait_bounds.get(param).is_some_and(|bound| bound == "RangeBounds") {
+    if bounds.iter().any(|bound| bound == "RangeBounds") {
         return matches!(
             &args[0],
             RnxTy::I8 | RnxTy::I16 | RnxTy::I32 | RnxTy::I64 | RnxTy::Isize
@@ -9189,12 +9190,12 @@ fn bound_arg_implementor(
         .flatten()
         .map(|scalar| format!("std::ops::Range<{scalar}>"));
     }
-    if item.trait_bounds.get(param).is_some_and(|bound| bound == "IntoIterator") {
+    if bounds.iter().any(|bound| bound == "IntoIterator") {
         let elem = qualified_rust_ty(&args[0], enums, structs, opaques)
             .or_else(|| rust_ty_text(&args[0]))?;
         return Some(format!("Vec<{elem}>"));
     }
-    if item.trait_bounds.get(param).is_some_and(|bound| bound == "Into") {
+    if bounds.iter().any(|bound| bound == "Into") {
         return qualified_rust_ty(&args[0], enums, structs, opaques).or_else(|| concrete_bound_arg(&args[0]));
     }
     concrete_bound_arg(&args[0]).filter(|name| {
@@ -12276,7 +12277,7 @@ pub fn lower_module_with_shared_enums(
                 }
             }
         }
-        for (param, trait_name) in &item.trait_bounds {
+        for (param, trait_names) in &item.trait_bounds {
             let in_signature = sig.params.iter().any(|(_, ty)| contains_param_value(ty, param))
                 || sig.result.as_ref().is_some_and(|ty| contains_param_value(ty, param));
             // A monomorph tuple of the same arity is not a binding for a
@@ -12286,9 +12287,25 @@ pub fn lower_module_with_shared_enums(
             if !in_signature {
                 continue;
             }
-            let Some(def) = traits.iter().find(|def| def.name == *trait_name) else { continue };
-            let Some(bindings) = resolve_trait_bindings(def, item.trait_bound_args.get(&(param.clone(), trait_name.clone())), item, monomorphs) else { continue };
-            requested_traits.entry(trait_name.clone()).or_default().insert(binding_key(&bindings), bindings);
+            if trait_names.len() > 1 {
+                let mut parts: Vec<String> = Vec::new();
+                let mut primaries: Vec<(TraitDef, Vec<RnxTy>)> = Vec::new();
+                let mut resolved_all = true;
+                for trait_name in trait_names {
+                    let Some(def) = traits.iter().find(|def| def.name == *trait_name) else { resolved_all = false; break };
+                    let Some(bindings) = resolve_trait_bindings(def, item.trait_bound_args.get(&(param.clone(), trait_name.clone())), item, monomorphs) else { resolved_all = false; break };
+                    parts.push(format!("{trait_name}={}", binding_key(&bindings)));
+                    primaries.push((def.clone(), bindings));
+                }
+                if resolved_all {
+                    requested_sets.entry(parts.join("+")).or_insert(primaries);
+                }
+            }
+            for trait_name in trait_names {
+                let Some(def) = traits.iter().find(|def| def.name == *trait_name) else { continue };
+                let Some(bindings) = resolve_trait_bindings(def, item.trait_bound_args.get(&(param.clone(), trait_name.clone())), item, monomorphs) else { continue };
+                requested_traits.entry(trait_name.clone()).or_default().insert(binding_key(&bindings), bindings);
+            }
         }
     }
     for (trait_name, variants) in requested_traits {
@@ -12335,7 +12352,7 @@ pub fn lower_module_with_shared_enums(
     for item in items {
         let mut item = item.clone();
         let mut blocked = false;
-        for (param, trait_name) in item.trait_bounds.clone() {
+        for (param, trait_names) in item.trait_bounds.clone() {
             if let Some(opaque_name) = opaque_binding_for_trait_param(&item, &param, monomorphs, &opaques) {
                 item.callback_params.insert(
                     param.clone(),
@@ -12343,6 +12360,43 @@ pub fn lower_module_with_shared_enums(
                 );
                 continue;
             }
+            if trait_names.len() > 1 {
+                let mut parts: Vec<String> = Vec::new();
+                let mut resolved_all = true;
+                for trait_name in &trait_names {
+                    let Some(def) = traits.iter().find(|def| def.name == *trait_name) else { resolved_all = false; break };
+                    let Some(bindings) = resolve_trait_bindings(def, item.trait_bound_args.get(&(param.clone(), trait_name.clone())), &item, monomorphs) else { resolved_all = false; break };
+                    parts.push(format!("{trait_name}={}", binding_key(&bindings)));
+                }
+                if !resolved_all {
+                    blocked = true;
+                    unsupported.push(UnsupportedItem {
+                        module_path: vec![module.to_string()],
+                        name: item.name.clone(),
+                        reason: format!("trait set {} has type parameters with no concrete binding", trait_names.join(" + ")),
+                    });
+                    continue;
+                }
+                let key = parts.join("+");
+                if let Some(impl_name) = set_impl_names.get(&key) {
+                    item.callback_params.insert(
+                        param.clone(),
+                        RnxTy::Named { path: vec![impl_name.clone()], args: Vec::new() },
+                    );
+                    for trait_name in &trait_names {
+                        resolve_item_unresolved_impl_traits(&mut item, trait_name, impl_name);
+                    }
+                } else if let Some(reason) = set_reasons.get(&key) {
+                    blocked = true;
+                    unsupported.push(UnsupportedItem {
+                        module_path: vec![module.to_string()],
+                        name: item.name.clone(),
+                        reason: format!("trait set {} has no adapter: {reason}", trait_names.join(" + ")),
+                    });
+                }
+                continue;
+            }
+            let trait_name = &trait_names[0];
             let Some(def) = traits.iter().find(|def| def.name == *trait_name) else { continue };
             let Some(bindings) = resolve_trait_bindings(def, item.trait_bound_args.get(&(param.clone(), trait_name.clone())), &item, monomorphs) else {
                 blocked = true;
@@ -17451,7 +17505,7 @@ mod tests {
             ],
             Some(RnxTy::I32),
         );
-        caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
+        caller.trait_bounds.insert("H".to_string(), vec!["Handler".to_string()]);
         let lowered = lower_module("probe", &[caller], &[def], &[]);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
         let ctor = lowered.fns.iter().find(|f| f.rnx_name == "create").unwrap();
@@ -17507,7 +17561,7 @@ mod tests {
             doc: String::new(),
         };
         let mut caller = item("probe", vec![("finder".to_string(), named("F"))], None);
-        caller.trait_bounds.insert("F".to_string(), "Finder".to_string());
+        caller.trait_bounds.insert("F".to_string(), vec!["Finder".to_string()]);
         let lowered = lower_module("probe", &[point, caller], &[def], &[]);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
         let classes = class_declarations(&lowered.opaques, &lowered.fns, &lowered.enums, &lowered.structs);
@@ -17569,6 +17623,23 @@ mod tests {
         assert!(call.wrapper_body.contains("both: HandlerLoggerImpl"), "{}", call.wrapper_body);
         assert!(lowered.fns.iter().any(|f| f.bridge_code.contains("impl crate::probe::Handler for RnxHandlerLoggerImpl")));
         assert!(lowered.fns.iter().any(|f| f.bridge_code.contains("impl crate::probe::Logger for RnxHandlerLoggerImpl")));
+    }
+
+    #[test]
+    fn generic_param_with_two_trait_bounds_binds_a_set_adapter() {
+        let handler = trait_def("Handler", vec![
+            trait_method("on_start", vec![("self".to_string(), named("Self")), ("count".to_string(), RnxTy::I32)], None),
+        ], Vec::new());
+        let logger = trait_def("Logger", vec![
+            trait_method("on_event", vec![("self".to_string(), named("Self")), ("code".to_string(), RnxTy::I32)], None),
+        ], Vec::new());
+        let mut caller = item("drive_both", vec![("both".to_string(), named("H"))], None);
+        caller.trait_bounds.insert("H".to_string(), vec!["Handler".to_string(), "Logger".to_string()]);
+        let lowered = lower_module("probe", &[caller], &[handler, logger], &[]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        assert!(lowered.opaques.contains_key("HandlerLoggerImpl"), "{:?}", lowered.opaques.keys());
+        let call = lowered.fns.iter().find(|f| f.rnx_name == "driveBoth").unwrap();
+        assert!(call.wrapper_body.contains("both: HandlerLoggerImpl"), "{}", call.wrapper_body);
     }
 
     #[test]
@@ -17867,7 +17938,7 @@ mod tests {
             doc: String::new(),
         };
         let mut caller = item("drive", vec![("handler".to_string(), named("H"))], None);
-        caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
+        caller.trait_bounds.insert("H".to_string(), vec!["Handler".to_string()]);
         let lowered = lower_module("probe", &[caller], &[def], &[]);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
         let register = lowered.fns.iter().find(|f| f.symbol == "rnx_probe_handler_impl_register").unwrap();
@@ -17924,7 +17995,7 @@ mod tests {
             doc: String::new(),
         };
         let mut caller = item("run_app", vec![("handler".to_string(), named("A"))], None);
-        caller.trait_bounds.insert("A".to_string(), "EventDriver".to_string());
+        caller.trait_bounds.insert("A".to_string(), vec!["EventDriver".to_string()]);
         let lowered = lower_module("host", &[caller], &[def], &[]);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
         let register = lowered.fns.iter().find(|f| f.symbol == "rnx_host_event_driver_impl_register").unwrap();
@@ -17968,7 +18039,7 @@ mod tests {
         handle.kind = RustItemKind::Struct;
         handle.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
         let mut caller = item("run_app", vec![("handler".to_string(), named("D"))], None);
-        caller.trait_bounds.insert("D".to_string(), "Driver".to_string());
+        caller.trait_bounds.insert("D".to_string(), vec!["Driver".to_string()]);
         let lowered = lower_module("host", &[handle, caller], &[def], &[]);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
         let register = lowered.fns.iter().find(|f| f.symbol == "rnx_host_driver_impl_register").unwrap();
@@ -18017,7 +18088,7 @@ mod tests {
         event.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
         event.reachable = true;
         let mut caller = item("run_app", vec![("handler".to_string(), named("D"))], None);
-        caller.trait_bounds.insert("D".to_string(), "Driver".to_string());
+        caller.trait_bounds.insert("D".to_string(), vec!["Driver".to_string()]);
         let lowered = lower_module("host", &[id, event, caller], &[def], &[]);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
         let register = lowered.fns.iter().find(|f| f.symbol == "rnx_host_driver_impl_register").unwrap();
@@ -18064,7 +18135,7 @@ mod tests {
         handle.kind = RustItemKind::Struct;
         handle.shape = Some(TypeShape::Struct { type_params: Vec::new(), fields: Vec::new(), all_public: false });
         let mut caller = item("run_app", vec![("handler".to_string(), named("H"))], None);
-        caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
+        caller.trait_bounds.insert("H".to_string(), vec!["Handler".to_string()]);
         let lowered = lower_module("host", &[handle, caller], &[def], &[]);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
         let register = lowered.fns.iter().find(|f| f.symbol == "rnx_host_handler_impl_register").unwrap();
@@ -18096,7 +18167,7 @@ mod tests {
             doc: String::new(),
         };
         let mut caller = item("drive", vec![("handler".to_string(), named("H"))], None);
-        caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
+        caller.trait_bounds.insert("H".to_string(), vec!["Handler".to_string()]);
         let lowered = lower_module("probe", &[caller], &[def], &[]);
         assert!(lowered.unsupported.iter().any(|entry| entry.reason.contains("unsupported reference parameter `nums`")), "{:?}", lowered.unsupported);
         let ctor = lowered.fns.iter().find(|f| f.rnx_name == "create").unwrap();
@@ -18135,7 +18206,7 @@ mod tests {
         );
         caller.is_generic = true;
         caller.type_params = vec!["H".to_string()];
-        caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
+        caller.trait_bounds.insert("H".to_string(), vec!["Handler".to_string()]);
         let monomorphs = vec![vec!["i32".to_string()]];
         let lowered = lower_module("probe", &[caller], &[def], &monomorphs);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
@@ -18168,7 +18239,7 @@ mod tests {
             doc: String::new(),
         };
         let mut caller = item("use_it", vec![("h".to_string(), RnxTy::Ref { mutable: true, inner: Box::new(named("O")) })], None);
-        caller.trait_bounds.insert("O".to_string(), "Odd".to_string());
+        caller.trait_bounds.insert("O".to_string(), vec!["Odd".to_string()]);
         let lowered = lower_module("probe", &[caller], &[def], &[]);
         assert!(lowered.unsupported.iter().any(|entry| entry.reason.contains("method `bad` has a payload that does not lower")), "{:?}", lowered.unsupported);
         assert!(lowered.opaques.contains_key("OddImpl"), "{:?}", lowered.opaques.keys());
@@ -18219,7 +18290,7 @@ mod tests {
             ],
             Some(RnxTy::I32),
         );
-        caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
+        caller.trait_bounds.insert("H".to_string(), vec!["Handler".to_string()]);
         caller.trait_bound_args.insert(("H".to_string(), "Handler".to_string()), vec![RnxTy::I32]);
         let lowered = lower_module("probe", &[caller], &[def], &[]);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
@@ -18262,7 +18333,7 @@ mod tests {
         caller.owner = Some("Runner".to_string());
         caller.type_params = vec!["T".to_string()];
         caller.fn_type_params = vec!["A".to_string()];
-        caller.trait_bounds.insert("A".to_string(), "Handler".to_string());
+        caller.trait_bounds.insert("A".to_string(), vec!["Handler".to_string()]);
         caller.trait_bound_args.insert(("A".to_string(), "Handler".to_string()), vec![named("T")]);
 
         let monomorphs = vec![vec!["i32".to_string(), "MyHandler".to_string()]];
@@ -18380,7 +18451,7 @@ mod tests {
             doc: String::new(),
         };
         let mut caller = item("drive", vec![("handler".to_string(), named("H"))], None);
-        caller.trait_bounds.insert("H".to_string(), "Handler".to_string());
+        caller.trait_bounds.insert("H".to_string(), vec!["Handler".to_string()]);
         let lowered = lower_module("probe", &[command, caller], &[def], &[]);
         assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
         let register = lowered.fns.iter().find(|entry| entry.symbol == "rnx_probe_handler_impl_register").unwrap();
@@ -18969,7 +19040,7 @@ mod tests {
         }))));
         first.is_generic = true;
         first.type_params = vec!["I".into()];
-        first.trait_bounds.insert("I".into(), "Iterator".into());
+        first.trait_bounds.insert("I".into(), vec!["Iterator".into()]);
         first.assoc_bindings.insert(
             ("I".into(), "Iterator".into(), "Item".into()),
             RnxTy::F32,
@@ -19031,7 +19102,7 @@ mod tests {
         first.is_generic = true;
         first.type_params = vec!["I".into()];
         first.impl_bounds = vec![("I".into(), vec!["Iterator".into()])];
-        first.trait_bounds.insert("I".into(), "Iterator".into());
+        first.trait_bounds.insert("I".into(), vec!["Iterator".into()]);
         first.assoc_bindings.insert(
             ("I".into(), "Iterator".into(), "Item".into()),
             RnxTy::I32,
@@ -19158,7 +19229,7 @@ mod tests {
         );
         from.is_generic = true;
         from.fn_type_params = vec!["P".to_string()];
-        from.trait_bounds.insert("P".to_string(), "Into".to_string());
+        from.trait_bounds.insert("P".to_string(), vec!["Into".to_string()]);
         from.trait_bound_args.insert(("P".to_string(), "Into".to_string()), vec![RnxTy::Named {
             path: vec!["Parameters".to_string()], args: Vec::new(),
         }]);
@@ -19582,7 +19653,7 @@ mod tests {
             name: "append".to_string(),
             kind: RustItemKind::Method,
             fn_type_params: vec!["S".to_string()],
-            trait_bounds: BTreeMap::from([("S".to_string(), "Source".to_string())]),
+            trait_bounds: BTreeMap::from([("S".to_string(), vec!["Source".to_string()])]),
             ..Default::default()
         };
         let monomorphs = vec![vec![

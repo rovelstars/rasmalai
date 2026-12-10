@@ -2755,7 +2755,7 @@ mod tests {
             doc: String::new(),
         };
         let mut with_handler = function("with_handler", vec![("handler".to_string(), named(&["H"]))], None);
-        with_handler.trait_bounds.insert("H".to_string(), "ActionHandler".to_string());
+        with_handler.trait_bounds.insert("H".to_string(), vec!["ActionHandler".to_string()]);
         let mut request_reexport = value_struct("ActionRequest", "accesskit", vec![
             ("action", named(&["accesskit", "Action"])),
             ("target_tree", named(&["accesskit", "TreeId"])),

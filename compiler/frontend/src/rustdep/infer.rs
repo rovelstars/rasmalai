@@ -1057,7 +1057,8 @@ fn trait_keyed_call_site_tuples(
             }
             let params = all_type_params(item);
             let candidates = observed_for_item(item, observed);
-            for (param, trait_name) in &item.trait_bounds {
+            for (param, trait_names) in &item.trait_bounds {
+              for trait_name in trait_names {
                 let Some(args) = item.trait_bound_args.get(&(param.clone(), trait_name.clone())) else { continue };
                 for arg in args {
                     let Some(index) = symbolic_bound_index(item, arg) else { continue };
@@ -1068,6 +1069,7 @@ fn trait_keyed_call_site_tuples(
                         }
                     }
                 }
+              }
             }
         }
     }
@@ -1233,10 +1235,10 @@ pub fn infer_from_rnx_sources_with_opaques(
         for item in module_items.iter().filter(|item| is_generic_source(item)) {
             let params = all_type_params(item);
             let arity = params.len();
-            let trait_binding_needed = item.trait_bounds.values().any(|name| {
-                trait_call_sites.get(name).is_some_and(|found| {
+            let trait_binding_needed = item.trait_bounds.values().any(|names| {
+                names.iter().any(|name| trait_call_sites.get(name).is_some_and(|found| {
                     found.iter().any(|tuple| tuple.len() == arity)
-                })
+                }))
             });
             if arity == 0 || (had_defaults && !trait_binding_needed && tuples.iter().any(|tuple| tuple.len() == arity)) {
                 continue;
@@ -1534,7 +1536,7 @@ mod tests {
             owner: Some("Player".to_string()),
             kind: RustItemKind::Method,
             fn_type_params: vec!["S".to_string()],
-            trait_bounds: BTreeMap::from([("S".to_string(), "Source".to_string())]),
+            trait_bounds: BTreeMap::from([("S".to_string(), vec!["Source".to_string()])]),
             ..Default::default()
         };
         BTreeMap::from([(
@@ -1947,7 +1949,7 @@ mod tests {
     #[test]
     fn trait_keyed_call_site_tuples_follow_symbolic_bound_arguments() {
         let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
-        run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
+        run_app.trait_bounds.insert("A".to_string(), vec!["ApplicationHandler".to_string()]);
         run_app.trait_bound_args.insert(
             ("A".to_string(), "ApplicationHandler".to_string()),
             vec![crate::rustdep::docs::RnxTy::Named {
@@ -1982,7 +1984,7 @@ mod tests {
         )
         .unwrap();
         let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
-        run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
+        run_app.trait_bounds.insert("A".to_string(), vec!["ApplicationHandler".to_string()]);
         run_app.trait_bound_args.insert(
             ("A".to_string(), "ApplicationHandler".to_string()),
             vec![crate::rustdep::docs::RnxTy::Named {
@@ -2011,7 +2013,7 @@ mod tests {
         )
         .unwrap();
         let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
-        run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
+        run_app.trait_bounds.insert("A".to_string(), vec!["ApplicationHandler".to_string()]);
         run_app.trait_bound_args.insert(
             ("A".to_string(), "ApplicationHandler".to_string()),
             vec![crate::rustdep::docs::RnxTy::Named {
@@ -2044,7 +2046,7 @@ mod tests {
         )
         .unwrap();
         let mut run_app = impl_method_item("run_app", "EventLoop", &["T"], &["A"], Vec::new());
-        run_app.trait_bounds.insert("A".to_string(), "ApplicationHandler".to_string());
+        run_app.trait_bounds.insert("A".to_string(), vec!["ApplicationHandler".to_string()]);
         run_app.trait_bound_args.insert(
             ("A".to_string(), "ApplicationHandler".to_string()),
             vec![crate::rustdep::docs::RnxTy::Named {

@@ -1458,7 +1458,7 @@ pub struct RustItem {
     pub callback_params: BTreeMap<String, RnxTy>,
     pub boxed_callback_params: BTreeSet<String>,
     pub persistent_callback_params: BTreeSet<String>,
-    pub trait_bounds: BTreeMap<String, String>,
+    pub trait_bounds: BTreeMap<String, Vec<String>>,
     pub trait_bound_args: BTreeMap<(String, String), Vec<RnxTy>>,
     pub assoc_bindings: BTreeMap<(String, String, String), RnxTy>,
     pub trait_impls: Arc<BTreeSet<(String, String)>>,
@@ -2287,13 +2287,17 @@ fn callback_bounds(generics: Option<&Value>) -> BTreeMap<String, RnxTy> {
     out
 }
 
-fn foreign_trait_bounds(generics: Option<&Value>) -> BTreeMap<String, String> {
+fn foreign_trait_bounds(generics: Option<&Value>) -> BTreeMap<String, Vec<String>> {
     let mut out = BTreeMap::new();
     for (param, traits) in generic_bounds(generics) {
-        if let Some(name) = traits.iter().find(|trait_name| {
-            !matches!(trait_name.as_str(), "Fn" | "FnMut" | "FnOnce")
-        }) {
-            out.insert(param, name.clone());
+        let names: Vec<String> = traits.iter()
+            .filter(|trait_name| !matches!(trait_name.as_str(), "Fn" | "FnMut" | "FnOnce"))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !names.is_empty() {
+            out.insert(param, names);
         }
     }
     out
@@ -5226,7 +5230,7 @@ mod tests {
         assert!(handler.methods[1].sig.result.is_some());
         let items = parse_rustdoc_json(TRAIT_JSON).unwrap();
         let drive = items.iter().find(|item| item.name == "drive").unwrap();
-        assert_eq!(drive.trait_bounds.get("H").map(String::as_str), Some("Handler"));
+        assert_eq!(drive.trait_bounds.get("H"), Some(&vec!["Handler".to_string()]));
         assert!(drive.callback_params.is_empty());
     }
 
@@ -5540,7 +5544,7 @@ mod tests {
         assert_eq!(traits[0].type_param_defaults, [Some(RnxTy::Unit)]);
         let items = parse_rustdoc_json(&text).unwrap();
         let drive = items.iter().find(|item| item.name == "drive").unwrap();
-        assert_eq!(drive.trait_bounds.get("H").map(String::as_str), Some("Handler"));
+        assert_eq!(drive.trait_bounds.get("H"), Some(&vec!["Handler".to_string()]));
         assert_eq!(drive.trait_bound_args.get(&("H".to_string(), "Handler".to_string())), Some(&vec![RnxTy::I32]));
     }
 
@@ -5587,8 +5591,8 @@ mod tests {
             "where_predicates": []
         });
         assert_eq!(
-            foreign_trait_bounds(Some(&generics)).get("H").map(String::as_str),
-            Some("Handler")
+            foreign_trait_bounds(Some(&generics)).get("H").cloned(),
+            Some(vec!["Handler".to_string()])
         );
         let other = parse_ty(&serde_json::json!({
             "impl_trait": [
