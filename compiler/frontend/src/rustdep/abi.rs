@@ -12390,10 +12390,14 @@ pub fn lower_module_with_shared_enums(
                 );
                 continue;
             }
-            if trait_names.len() > 1 {
+            let def_names: Vec<String> = trait_names.iter()
+                .filter(|name| traits.iter().any(|def| def.name == **name))
+                .cloned()
+                .collect();
+            if def_names.len() > 1 {
                 let mut parts: Vec<String> = Vec::new();
                 let mut resolved_all = true;
-                for trait_name in &trait_names {
+                for trait_name in &def_names {
                     let Some(def) = traits.iter().find(|def| def.name == *trait_name) else { resolved_all = false; break };
                     let Some(bindings) = resolve_trait_bindings(def, item.trait_bound_args.get(&(param.clone(), trait_name.clone())), &item, monomorphs) else { resolved_all = false; break };
                     parts.push(format!("{trait_name}={}", binding_key(&bindings)));
@@ -12403,7 +12407,7 @@ pub fn lower_module_with_shared_enums(
                     unsupported.push(UnsupportedItem {
                         module_path: vec![module.to_string()],
                         name: item.name.clone(),
-                        reason: format!("trait set {} has type parameters with no concrete binding", trait_names.join(" + ")),
+                        reason: format!("trait set {} has type parameters with no concrete binding", def_names.join(" + ")),
                     });
                     continue;
                 }
@@ -12413,7 +12417,7 @@ pub fn lower_module_with_shared_enums(
                         param.clone(),
                         RnxTy::Named { path: vec![impl_name.clone()], args: Vec::new() },
                     );
-                    for trait_name in &trait_names {
+                    for trait_name in &def_names {
                         resolve_item_unresolved_impl_traits(&mut item, trait_name, impl_name);
                     }
                 } else if let Some(reason) = set_reasons.get(&key) {
@@ -12421,12 +12425,12 @@ pub fn lower_module_with_shared_enums(
                     unsupported.push(UnsupportedItem {
                         module_path: vec![module.to_string()],
                         name: item.name.clone(),
-                        reason: format!("trait set {} has no adapter: {reason}", trait_names.join(" + ")),
+                        reason: format!("trait set {} has no adapter: {reason}", def_names.join(" + ")),
                     });
                 }
                 continue;
             }
-            let trait_name = &trait_names[0];
+            let trait_name = def_names.first().unwrap_or(&trait_names[0]);
             let Some(def) = traits.iter().find(|def| def.name == *trait_name) else { continue };
             let Some(bindings) = resolve_trait_bindings(def, item.trait_bound_args.get(&(param.clone(), trait_name.clone())), &item, monomorphs) else {
                 blocked = true;
@@ -17765,6 +17769,18 @@ mod tests {
         assert!(lowered.opaques.contains_key("HandlerLoggerImpl"), "{:?}", lowered.opaques.keys());
         let call = lowered.fns.iter().find(|f| f.rnx_name == "driveBoth").unwrap();
         assert!(call.wrapper_body.contains("both: HandlerLoggerImpl"), "{}", call.wrapper_body);
+    }
+
+    #[test]
+    fn generic_fn_with_std_trait_bounds_monomorphizes() {
+        let mut func = item("scale", vec![("value".to_string(), named("T")), ("by".to_string(), named("T"))], Some(named("T")));
+        func.is_generic = true;
+        func.fn_type_params = vec!["T".to_string()];
+        func.trait_bounds.insert("T".to_string(), vec!["Add".to_string(), "Copy".to_string()]);
+        func.reachable = true;
+        let lowered = lower_module("probe", &[func], &[], &[vec!["i32".to_string()]]);
+        assert!(lowered.unsupported.is_empty(), "{:?}", lowered.unsupported);
+        assert!(lowered.fns.iter().any(|f| f.rnx_name == "scale"), "{:?}", lowered.fns.iter().map(|f| &f.rnx_name).collect::<Vec<_>>());
     }
 
     #[test]
