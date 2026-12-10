@@ -726,9 +726,21 @@ pub fn generate_build_layout(
     let mut files = Vec::new();
     collect_wrapper_files(wrapper_dir, wrapper_dir, &mut files);
     let manifest = read_manifest(wrapper_dir);
+    let layout_workers = crate::config::resolve::current().jobs()
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+    let parallel_layout = layout_workers > 1 && files.len() >= 4;
+    let read_sources = |files: &[(String, PathBuf)]| -> Vec<Option<String>> {
+        if parallel_layout {
+            use rayon::prelude::*;
+            files.par_iter().map(|(_, path)| std::fs::read_to_string(path).ok()).collect()
+        } else {
+            files.iter().map(|(_, path)| std::fs::read_to_string(path).ok()).collect()
+        }
+    };
+    let all_sources = read_sources(&files);
     let mut global_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (module, path) in &files {
-        let Ok(source) = std::fs::read_to_string(path) else { continue };
+    for ((module, _), source) in files.iter().zip(all_sources.iter()) {
+        let Some(source) = source else { continue };
         let owner = manifest.get(module)
             .map(|(owner, _)| owner.clone())
             .unwrap_or_else(|| module.split('/').next().unwrap_or(module).to_string());
@@ -760,27 +772,54 @@ pub fn generate_build_layout(
             files.retain(|(module, _)| used_owners.contains(&owner_of(module)));
         }
     }
+    let source_by_path: BTreeMap<PathBuf, String> = files.iter()
+        .zip(all_sources.iter())
+        .filter_map(|((_, path), source)| source.clone().map(|text| (path.clone(), text)))
+        .collect();
     let mut sources: Vec<(String, String)> = Vec::new();
     for (module, path) in &files {
-        let source = std::fs::read_to_string(path).map_err(|e| {
-            Diagnostic::new(Code::E108, format!("cannot read generated wrapper: {e}"))
-        })?;
-        sources.push((module.clone(), source));
+        let Some(source) = source_by_path.get(path) else {
+            return Err(Diagnostic::new(Code::E108, format!("cannot read generated wrapper: {}", path.display())));
+        };
+        sources.push((module.clone(), source.clone()));
     }
     let owner_of = |module: &String| {
         manifest.get(module)
             .map(|(owner, _)| owner.clone())
             .unwrap_or_else(|| module.split('/').next().unwrap_or(module).to_string())
     };
-    let mut alias_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (module, source) in &sources {
-        let (module_imports, _) = split_imports(source);
-        for block in module_imports {
-            for line in block {
-                if let Some(alias) = import_alias_line(&line) {
-                    alias_owners.entry(alias).or_default().insert(module.clone());
+    let alias_parts: Vec<BTreeMap<String, BTreeSet<String>>> = if parallel_layout {
+        use rayon::prelude::*;
+        sources.par_iter().map(|(module, source)| {
+            let mut part: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let (module_imports, _) = split_imports(source);
+            for block in module_imports {
+                for line in block {
+                    if let Some(alias) = import_alias_line(&line) {
+                        part.entry(alias).or_default().insert(module.clone());
+                    }
                 }
             }
+            part
+        }).collect()
+    } else {
+        sources.iter().map(|(module, source)| {
+            let mut part: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let (module_imports, _) = split_imports(source);
+            for block in module_imports {
+                for line in block {
+                    if let Some(alias) = import_alias_line(&line) {
+                        part.entry(alias).or_default().insert(module.clone());
+                    }
+                }
+            }
+            part
+        }).collect()
+    };
+    let mut alias_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for part in alias_parts {
+        for (alias, owners) in part {
+            alias_owners.entry(alias).or_default().extend(owners);
         }
     }
     let mut imports: Vec<String> = Vec::new();
