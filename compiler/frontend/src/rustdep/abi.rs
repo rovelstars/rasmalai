@@ -2379,7 +2379,7 @@ pub fn collect_opaques(
     externals: &BTreeMap<String, String>,
 ) -> (BTreeMap<String, OpaqueInfo>, Vec<UnsupportedItem>) {
     let (opaques, _, unsupported) = collect_opaques_with_lookup(
-        module, items, structs, enums, generic_params, monomorphs, main_class, externals,
+        module, items, structs, enums, generic_params, monomorphs, main_class, externals, &BTreeSet::new(),
     );
     (opaques, unsupported)
 }
@@ -2409,6 +2409,7 @@ fn collect_opaques_with_lookup(
     monomorphs: &[Vec<String>],
     main_class: Option<&str>,
     externals: &BTreeMap<String, String>,
+    exempt_names: &BTreeSet<String>,
 ) -> (BTreeMap<String, OpaqueInfo>, BTreeMap<(String, String), String>, Vec<UnsupportedItem>) {
     let mut out = BTreeMap::new();
     let mut by_id: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -2798,7 +2799,69 @@ fn collect_opaques_with_lookup(
     } else {
         crate::rustdep::media_state::MediaStateModel::default()
     };
+    let owner_names: BTreeSet<String> = items.iter().filter_map(|item| item.owner.clone()).collect();
+    let by_value_names: BTreeSet<String> = items
+        .iter()
+        .filter(|item| item.reachable)
+        .flat_map(|item| {
+            let mut used: Vec<String> = Vec::new();
+            if let Some(sig) = &item.typed_signature {
+                for ty in sig.params.iter().map(|(_, ty)| ty).chain(sig.result.iter()) {
+                    for candidate in entry_names.iter() {
+                        if named_used_by_value(ty, candidate, false) {
+                            used.push(candidate.clone());
+                        }
+                    }
+                }
+            }
+            used
+        })
+        .collect();
+    let mut impl_trait_exempt: BTreeSet<String> = BTreeSet::new();
+    for item in items {
+        if let Some(sig) = &item.typed_signature {
+            for (_, ty) in &sig.params {
+                collect_impl_trait_names(ty, &mut impl_trait_exempt);
+            }
+            if let Some(result) = &sig.result {
+                collect_impl_trait_names(result, &mut impl_trait_exempt);
+            }
+        }
+    }
+    let well_known_wrappers: BTreeSet<String> = ["Box", "Arc", "Rc", "Vec", "Option", "Result"].iter().map(|name| name.to_string()).collect();
     for (name, path, doc, item_id) in names {
+        let has_any_shape = items.iter().any(|item| item.name == name && item.shape.is_some());
+        let has_shared_shape = structs.values().any(|info| info.rnx_name.starts_with(&name)) || enums.values().any(|info| info.rnx_name.starts_with(&name));
+        let exempt = well_known_wrappers.contains(&name)
+            || externals.contains_key(&name)
+            || exempt_names.contains(&name)
+            || impl_trait_exempt.contains(&name)
+            || trait_names.contains(&name)
+            || trait_bound_names.contains(&name);
+        let loud_drop = |unsupported: &mut Vec<UnsupportedItem>, reason: &str| {
+            if exempt || has_any_shape || has_shared_shape {
+                return;
+            }
+            if owner_names.contains(&name) || by_value_names.contains(&name) {
+                unsupported.push(UnsupportedItem {
+                    module_path: vec![module.to_string()],
+                    name: name.clone(),
+                    reason: reason.to_string(),
+                });
+            }
+        };
+        let loud_drop_forced = |unsupported: &mut Vec<UnsupportedItem>, reason: &str| {
+            if exempt {
+                return;
+            }
+            if owner_names.contains(&name) || by_value_names.contains(&name) {
+                unsupported.push(UnsupportedItem {
+                    module_path: vec![module.to_string()],
+                    name: name.clone(),
+                    reason: reason.to_string(),
+                });
+            }
+        };
         if state_model.get(&name) == Some(crate::rustdep::media_state::MediaBinding::QueueState) {
             unsupported.push(UnsupportedItem {
                 module_path: vec![module.to_string()],
@@ -2808,6 +2871,7 @@ fn collect_opaques_with_lookup(
             continue;
         }
         if external_type_names.contains(&name) {
+            loud_drop(&mut unsupported, "external type is not an opaque candidate and has no generated class");
             continue;
         }
         let by_id_entry = if !item_id.is_empty() { defined_by_id.get(&item_id) } else { None };
@@ -2849,9 +2913,11 @@ fn collect_opaques_with_lookup(
             continue;
         }
         if external && !merged_ext_opaques.contains(&name) && path.len() > 2 && !bitflags_iter && !public_std_path {
+            loud_drop(&mut unsupported, "external type has a deep definition path and cannot be named as an opaque class");
             continue;
         }
         if external && !merged_ext_opaques.contains(&name) && !public_std_path && !bitflags_iter && path.len() < 2 && !entry_names.contains(&name) {
+            loud_drop(&mut unsupported, "external type has no public re-export path and cannot be named as an opaque class");
             continue;
         }
         if generic_params.contains(&name) {
@@ -2915,6 +2981,7 @@ fn collect_opaques_with_lookup(
             && shape_def_path.is_empty()
             && !items.iter().any(|item| item.reachable && item.owner.as_deref() == Some(name.as_str()))
         {
+            loud_drop(&mut unsupported, "external type has no shape definition or owner items and cannot be named as an opaque class");
             continue;
         }
         let doc = if doc.is_empty() { def_doc } else { doc };
@@ -2952,6 +3019,20 @@ fn collect_opaques_with_lookup(
                     }
                 }
             }
+        }
+        if variants.is_empty() && type_count > 0 {
+            let is_owner = items.iter().any(|item| item.owner.as_deref() == Some(name.as_str()));
+            let has_value_shape = items.iter().any(|item| {
+                item.name == name
+                    && matches!(&item.shape, Some(TypeShape::Struct { all_public: true, .. }) | Some(TypeShape::Enum { .. }))
+            });
+            if !is_owner && !has_value_shape && !structs.contains_key(&name) && !enums.contains_key(&name) {
+                loud_drop_forced(
+                    &mut unsupported,
+                    &format!("generic opaque type has no monomorph binding for its {type_count} type parameter(s)"),
+                );
+            }
+            continue;
         }
         let mut variants: Vec<(String, Vec<String>)> = variants;
         variants.dedup_by(|left, right| {
@@ -11726,7 +11807,36 @@ pub fn lower_module_with_shared_enums(
             structs.entry(local.clone()).or_insert(info);
         }
     }
-    let (mut opaques, opaque_by_id, opaque_unsupported) = collect_opaques_with_lookup(module, items, &structs, &enums, &generic_params, monomorphs, main_class, externals);
+    let mut opaque_exempt: BTreeSet<String> = traits.iter().map(|def| def.name.clone()).collect();
+    for info in shared_structs.values() {
+        opaque_exempt.insert(info.rnx_name.clone());
+        let base = info.rust_path.split('<').next().unwrap_or(&info.rust_path);
+        let base = base.rsplit("::").next().unwrap_or(base);
+        if !base.is_empty() {
+            opaque_exempt.insert(base.to_string());
+        }
+        if let Some(last) = info.module_path.last() {
+            opaque_exempt.insert(last.clone());
+        }
+    }
+    for name in shared_structs.keys() {
+        opaque_exempt.insert(name.clone());
+    }
+    for info in shared_enums.values() {
+        opaque_exempt.insert(info.rnx_name.clone());
+        let base = info.rust_path.split('<').next().unwrap_or(&info.rust_path);
+        let base = base.rsplit("::").next().unwrap_or(base);
+        if !base.is_empty() {
+            opaque_exempt.insert(base.to_string());
+        }
+        if let Some(last) = info.module_path.last() {
+            opaque_exempt.insert(last.clone());
+        }
+    }
+    for name in shared_enums.keys() {
+        opaque_exempt.insert(name.clone());
+    }
+    let (mut opaques, opaque_by_id, opaque_unsupported) = collect_opaques_with_lookup(module, items, &structs, &enums, &generic_params, monomorphs, main_class, externals, &opaque_exempt);
     opaques.retain(|name, info| !nested_structs.contains(name) && !nested_structs.contains(&info.rnx_name));
     unsupported.extend(opaque_unsupported);
     let needed_std = referenced_std_opaques(items);
@@ -18377,6 +18487,28 @@ mod tests {
             "I32".to_string(),
         )]));
         assert!(bounds_satisfied_with_assoc(&first, &["Reader".to_string()], &first.trait_impls, &first.trait_assoc_impls));
+    }
+
+    #[test]
+    fn generic_opaque_without_monomorph_is_reported() {
+        let mut holder = item("Holder", vec![("value".into(), named("Box2"))], Some(RnxTy::I32));
+        holder.typed_signature = Some(FnSig {
+            params: vec![("value".into(), RnxTy::Named { path: vec!["Box2".into()], args: vec![named("I32")] })],
+            result: Some(RnxTy::I32),
+        });
+        let mut box2 = item("Box2", Vec::new(), None);
+        box2.kind = RustItemKind::Struct;
+        box2.path = vec!["probe".into()];
+        box2.rust_def_path = box2.path.clone();
+        box2.shape = Some(TypeShape::Struct {
+            type_params: vec!["T".into()],
+            fields: vec![("v".into(), named("T"))],
+            all_public: false,
+        });
+        let (_, unsupported) = lower_items("probe", &[box2, holder], &[]);
+        assert!(unsupported.iter().any(|e| {
+            e.name == "Box2" && e.reason.contains("no monomorph binding")
+        }), "{unsupported:?}");
     }
 
     #[test]

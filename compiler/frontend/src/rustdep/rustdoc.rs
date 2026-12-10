@@ -330,13 +330,13 @@ fn rustdoc_request_result(
     bitflags_by_module: &BTreeMap<String, BTreeSet<String>>,
     external_values_by_module: &BTreeMap<String, BTreeSet<String>>,
     monomorphs_by_module: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
-) -> Result<(String, Vec<RustItem>, Vec<TraitDef>, BTreeMap<String, Vec<String>>), Diagnostic> {
+) -> Result<(String, Vec<RustItem>, Vec<TraitDef>, BTreeMap<String, Vec<String>>, Vec<docs::DroppedItem>), Diagnostic> {
     {
         let parse_error = |e: String| Diagnostic::new(
             Code::E108,
             format!("cannot parse rustdoc JSON for `{}`: {e}", request.name),
         );
-        let mut items = docs::parse_rustdoc_json(text).map_err(parse_error)?;
+        let (mut items, mut dropped) = docs::parse_rustdoc_json_with_dropped(text).map_err(parse_error)?;
         if let Some(names) = bitflags_by_module.get(&request.name) {
             docs::promote_declared_bitflags(&text, names, &mut items);
         }
@@ -586,7 +586,7 @@ fn rustdoc_request_result(
         for (name, types) in monomorphs_by_module.get(&request.name).into_iter().flatten() {
             defaults.entry(name.clone()).or_insert_with(|| types.clone());
         }
-        return Ok((request.name.clone(), items, module_traits, defaults));
+        return Ok((request.name.clone(), items, module_traits, defaults, dropped));
     }
 }
 
@@ -609,6 +609,7 @@ pub fn generate_rustdoc_json(
     BTreeMap<String, Vec<RustItem>>,
     BTreeMap<String, Vec<TraitDef>>,
     BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    BTreeMap<String, Vec<docs::DroppedItem>>,
 ), Diagnostic> {
     let files = bridge::generate_bridge(root, key, inputs)
         .map_err(|e| Diagnostic::new(Code::E108, format!("cannot generate Rust bridge: {e}")))?;
@@ -737,7 +738,7 @@ pub fn generate_rustdoc_json(
         .collect();
     let doc_workers = bridge_worker_count(jobs, inputs.requests.len().max(1));
     let parse_started = std::time::Instant::now();
-    let results: Vec<Result<(String, Vec<RustItem>, Vec<TraitDef>, BTreeMap<String, Vec<String>>), Diagnostic>> = if doc_workers > 1 && inputs.requests.len() > 1 {
+    let results: Vec<Result<(String, Vec<RustItem>, Vec<TraitDef>, BTreeMap<String, Vec<String>>, Vec<docs::DroppedItem>), Diagnostic>> = if doc_workers > 1 && inputs.requests.len() > 1 {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(doc_workers).build();
         match pool {
             Ok(pool) => {
@@ -801,8 +802,9 @@ pub fn generate_rustdoc_json(
     };
     timing_point(&format!("rustdoc parse+merge requests={} workers={doc_workers}", inputs.requests.len()), parse_started);
     let mut declared_traits: BTreeMap<String, Vec<TraitDef>> = BTreeMap::new();
+    let mut dropped_by_module: BTreeMap<String, Vec<docs::DroppedItem>> = BTreeMap::new();
     for result in results {
-        let (name, items, module_traits, defaults) = result?;
+        let (name, items, module_traits, defaults, dropped) = result?;
         let declared_crate = inputs
             .requests
             .iter()
@@ -812,7 +814,10 @@ pub fn generate_rustdoc_json(
         declared_traits.insert(declared_crate, module_traits.clone());
         all.insert(name.clone(), items);
         all_traits.insert(name.clone(), module_traits);
-        all_defaults.insert(name, defaults);
+        all_defaults.insert(name.clone(), defaults);
+        if !dropped.is_empty() {
+            dropped_by_module.insert(name, dropped);
+        }
     }
     for (module, module_traits) in &mut all_traits {
         let declared_crate = inputs
@@ -835,7 +840,7 @@ pub fn generate_rustdoc_json(
             }
         }
     }
-    Ok((all, all_traits, all_defaults))
+    Ok((all, all_traits, all_defaults, dropped_by_module))
 }
 
 fn generate_external_rustdoc(
@@ -1518,6 +1523,29 @@ pub fn generate_wrappers_with_digest_promise_methods(
     media_modules: &BTreeSet<String>,
     module_crates: &BTreeMap<String, String>,
 ) -> Result<(BTreeMap<String, PathBuf>, String, BTreeSet<String>), Diagnostic> {
+    let jobs = crate::config::resolve::current().jobs().unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+    generate_wrappers_with_digest_promise_methods_jobs(
+        root, key, items, traits, monomorphs, async_promise, native_trace, main_class,
+        externals, constructors, methods, media_modules, module_crates, jobs,
+    )
+}
+
+pub fn generate_wrappers_with_digest_promise_methods_jobs(
+    root: &Path,
+    key: &str,
+    items: &BTreeMap<String, Vec<RustItem>>,
+    traits: &BTreeMap<String, Vec<TraitDef>>,
+    monomorphs: &BTreeMap<String, Vec<Vec<String>>>,
+    async_promise: bool,
+    native_trace: bool,
+    main_class: Option<&str>,
+    externals: &BTreeMap<String, BTreeMap<String, String>>,
+    constructors: &BTreeMap<String, crate::project::OpaqueConstructors>,
+    methods: &BTreeMap<String, crate::project::OpaqueMethods>,
+    media_modules: &BTreeSet<String>,
+    module_crates: &BTreeMap<String, String>,
+    jobs: usize,
+) -> Result<(BTreeMap<String, PathBuf>, String, BTreeSet<String>), Diagnostic> {
     let dir = bridge::bridge_dir(root, key).join("wrappers");
     let stable_dir = stable_wrappers_dir(root);
     for target in [&dir, &stable_dir] {
@@ -1545,10 +1573,7 @@ pub fn generate_wrappers_with_digest_promise_methods(
         call_site_hints: std::sync::Arc::new(abi::call_site_hints_snapshot()),
         type_identities: std::sync::Arc::new(abi::type_identities_snapshot()),
     };
-    let workers = bridge_worker_count(
-        crate::config::resolve::current().jobs().unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)),
-        module_order.len(),
-    );
+    let workers = bridge_worker_count(jobs, module_order.len());
     let prepared_list: Vec<Result<(usize, String, PreparedModule), Diagnostic>> = if workers > 1 {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build();
         match pool {
@@ -1928,6 +1953,77 @@ pub fn c_exports_with_promise(
     )
 }
 
+struct CExportModule {
+    fns: Vec<abi::BridgeFn>,
+    legacy: Vec<wrapper::CExport>,
+    unsupported: Vec<abi::UnsupportedItem>,
+    legacy_missing: Vec<wrapper::UnsupportedItem>,
+    async_shim: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_one_module_exports(
+    module: &str,
+    prepared: &PreparedWorkspace,
+    traits: &BTreeMap<String, Vec<TraitDef>>,
+    monomorphs: &BTreeMap<String, Vec<Vec<String>>>,
+    constructors: &BTreeMap<String, crate::project::OpaqueConstructors>,
+    methods: &BTreeMap<String, crate::project::OpaqueMethods>,
+    media_modules: &BTreeSet<String>,
+    async_promise: bool,
+    native_trace: bool,
+    main_class: Option<&str>,
+) -> CExportModule {
+    let no_externals: BTreeMap<String, String> = BTreeMap::new();
+    let empty_monomorphs: Vec<Vec<String>> = Vec::new();
+    let items = prepared.resolved_items.get(module).expect("module in registry order");
+    let untyped: Vec<&RustItem> = items.iter().filter(|item| item.typed_signature.is_none()).collect();
+    let monomorphs = monomorphs.get(module).map(Vec::as_slice).unwrap_or(&empty_monomorphs);
+    let module_externals = prepared.resolved_externals.get(module).unwrap_or(&no_externals);
+    let no_constructors: crate::project::OpaqueConstructors = BTreeMap::new();
+    let module_constructors = constructors.get(module).unwrap_or(&no_constructors);
+    let no_methods: crate::project::OpaqueMethods = BTreeMap::new();
+    let module_methods = methods.get(module).unwrap_or(&no_methods);
+    let abi_items = abi_items_for_module(module, items);
+    let module_traits = traits.get(module).map(Vec::as_slice).unwrap_or(&[]);
+    let module_enums: BTreeMap<String, abi::EnumInfo> = prepared.registry.borrowed_entries(module)
+        .into_iter()
+        .filter(|entry| entry.is_enum && entry.is_value)
+        .filter_map(|entry| prepared.workspace_enums.get(&entry.name).cloned().map(|info| (entry.name.clone(), info)))
+        .collect();
+    let external_names: BTreeSet<String> = items.iter()
+        .filter(|item| crate::rustdep::docs::item_external_crate(item).is_some())
+        .map(|item| item.name.clone())
+        .collect();
+    let local_aliases: BTreeMap<String, String> = prepared.local_canonical.iter()
+        .filter(|(local, canonical)| {
+            !external_names.contains(*local) && prepared.needed.contains(*canonical)
+        })
+        .map(|(local, canonical)| (local.clone(), canonical.clone()))
+        .collect();
+    let extra_declared: BTreeSet<String> = local_aliases.values().cloned().collect();
+    let lowered = abi::lower_module_with_shared_enums(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &prepared.shared_args, &prepared.workspace_structs, &module_enums, &extra_declared, &local_aliases, &prepared.canonical_structs);
+    let async_shim = lowered.async_shim;
+    let mut unsupported = lowered.unsupported;
+    unsupported.extend(style_exclusions_for_module(module));
+    let (legacy, legacy_missing) = wrapper::exports_from_items_with_promise(
+        module,
+        &untyped.into_iter().cloned().collect::<Vec<_>>(),
+        monomorphs,
+        async_promise,
+    );
+    let mut fn_names: Vec<String> = lowered.fns.iter().map(|f| f.rnx_name.clone()).collect();
+    fn_names.extend(legacy.iter().map(|export| export.rnx_name.clone()));
+    reconcile_module_items(module, items, &fn_names, &mut unsupported, &legacy_missing);
+    CExportModule {
+        fns: lowered.fns,
+        legacy,
+        unsupported,
+        legacy_missing,
+        async_shim,
+    }
+}
+
 pub fn c_exports_with_promise_methods(
     items: &BTreeMap<String, Vec<RustItem>>,
     traits: &BTreeMap<String, Vec<TraitDef>>,
@@ -1948,38 +2044,59 @@ pub fn c_exports_with_promise_methods(
     let mut emitted_symbols = BTreeSet::new();
     let mut unsupported = Vec::new();
     let mut async_shim = false;
-    let no_externals: BTreeMap<String, String> = BTreeMap::new();
     let prepared = prepare_workspace(items, traits, externals, module_crates);
-    for module in &prepared.module_order {
-        let items = prepared.resolved_items.get(module).expect("module in registry order");
-        let untyped: Vec<&RustItem> = items.iter().filter(|item| item.typed_signature.is_none()).collect();
-        let monomorphs = monomorphs.get(module).map(Vec::as_slice).unwrap_or(&[]);
-        let module_externals = prepared.resolved_externals.get(module).unwrap_or(&no_externals);
-        let no_constructors: crate::project::OpaqueConstructors = BTreeMap::new();
-        let module_constructors = constructors.get(module).unwrap_or(&no_constructors);
-        let no_methods: crate::project::OpaqueMethods = BTreeMap::new();
-        let module_methods = methods.get(module).unwrap_or(&no_methods);
-        let abi_items = abi_items_for_module(module, items);
-        let module_traits = traits.get(module).map(Vec::as_slice).unwrap_or(&[]);
-        let module_enums: BTreeMap<String, crate::rustdep::abi::EnumInfo> = prepared.registry.borrowed_entries(module)
-            .into_iter()
-            .filter(|entry| entry.is_enum && entry.is_value)
-            .filter_map(|entry| prepared.workspace_enums.get(&entry.name).cloned().map(|info| (entry.name.clone(), info)))
-            .collect();
-        let external_names: BTreeSet<String> = items.iter()
-            .filter(|item| crate::rustdep::docs::item_external_crate(item).is_some())
-            .map(|item| item.name.clone())
-            .collect();
-        let local_aliases: BTreeMap<String, String> = prepared.local_canonical.iter()
-            .filter(|(local, canonical)| {
-                !external_names.contains(*local) && prepared.needed.contains(*canonical)
-            })
-            .map(|(local, canonical)| (local.clone(), canonical.clone()))
-            .collect();
-        let extra_declared: BTreeSet<String> = local_aliases.values().cloned().collect();
-        let lowered = abi::lower_module_with_shared_enums(module, &abi_items, module_traits, monomorphs, async_promise, native_trace, main_class, module_externals, module_constructors, module_methods, media_modules, &prepared.shared_args, &prepared.workspace_structs, &module_enums, &extra_declared, &local_aliases, &prepared.canonical_structs);
+    let snapshot = abi::AbiSnapshot {
+        media_modules: std::sync::Arc::new(media_modules.clone()),
+        call_site_hints: std::sync::Arc::new(abi::call_site_hints_snapshot()),
+        type_identities: std::sync::Arc::new(abi::type_identities_snapshot()),
+    };
+    let workers = bridge_worker_count(
+        crate::config::resolve::current().jobs().unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)),
+        prepared.module_order.len(),
+    );
+    let lowered_modules: Vec<(usize, CExportModule)> = if workers > 1 {
+        use rayon::prelude::*;
+        match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+            Ok(pool) => {
+                let snapshot_ref = &snapshot;
+                let results: Vec<(usize, CExportModule)> = pool.install(|| {
+                    prepared
+                        .module_order
+                        .par_iter()
+                        .enumerate()
+                        .map(|(index, module)| {
+                            abi::install_abi_snapshot(snapshot_ref);
+                            (index, lower_one_module_exports(
+                                module, &prepared, traits, monomorphs, constructors, methods,
+                                media_modules, async_promise, native_trace, main_class,
+                            ))
+                        })
+                        .collect()
+                });
+                let mut out = results;
+                out.sort_by_key(|(index, _)| *index);
+                out
+            }
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let lowered_modules = if lowered_modules.len() == prepared.module_order.len() {
+        lowered_modules
+    } else {
+        let mut out = Vec::new();
+        for (index, module) in prepared.module_order.iter().enumerate() {
+            let lowered = lower_one_module_exports(
+                module, &prepared, traits, monomorphs, constructors, methods,
+                media_modules, async_promise, native_trace, main_class,
+            );
+            out.push((index, lowered));
+        }
+        out
+    };
+    for (_, lowered) in lowered_modules {
         async_shim |= lowered.async_shim;
-        let mut fn_names: Vec<String> = lowered.fns.iter().map(|f| f.rnx_name.clone()).collect();
         for item in lowered.fns {
             if !wanted(&item.symbol) || !emitted_symbols.insert(item.symbol.clone()) {
                 continue;
@@ -1994,15 +2111,7 @@ pub fn c_exports_with_promise_methods(
             }
         }
         unsupported.extend(lowered.unsupported);
-        unsupported.extend(style_exclusions_for_module(module));
-        let (mut legacy, legacy_missing) = wrapper::exports_from_items_with_promise(
-            module,
-            &untyped.into_iter().cloned().collect::<Vec<_>>(),
-            monomorphs,
-            async_promise,
-        );
-        fn_names.extend(legacy.iter().map(|export| export.rnx_name.clone()));
-        reconcile_module_items(module, items, &fn_names, &mut unsupported, &legacy_missing);
+        let mut legacy = lowered.legacy;
         if used_symbols.is_some() {
             legacy.retain(|export| wanted(&export.symbol));
         }
@@ -2011,7 +2120,7 @@ pub fn c_exports_with_promise_methods(
             symbols.push(export.symbol);
             symbols.push(export.rust_call.rsplit("::").next().unwrap_or("").to_string());
         }
-        unsupported.extend(legacy_missing.into_iter().map(|item| abi::UnsupportedItem {
+        unsupported.extend(lowered.legacy_missing.into_iter().map(|item| abi::UnsupportedItem {
             module_path: item.module_path,
             name: item.name,
             reason: item.reason,
@@ -2720,6 +2829,53 @@ mod tests {
         if let Ok(text) = std::fs::read_to_string(&unsupported) {
             assert!(!text.contains("create_surface_unsafe"), "{text}");
         }
+    }
+
+    #[test]
+    fn parallel_wrapper_generation_matches_sequential_output() {
+        let build_items = || {
+            let mut items = BTreeMap::new();
+            items.insert("wgpu".to_string(), vec![
+                opaque_struct("InstanceDescriptor", "wgpu"),
+                opaque_struct("Surface", "wgpu"),
+                function("create_surface", vec![("desc".to_string(), named(&["wgpu", "InstanceDescriptor"]))], Some(named(&["wgpu", "Surface"]))),
+            ]);
+            items.insert("winit".to_string(), vec![
+                opaque_struct("OwnedDisplayHandle", "winit"),
+                opaque_struct("Window", "winit"),
+                function("create_window", vec![("handle".to_string(), named(&["winit", "OwnedDisplayHandle"]))], Some(named(&["winit", "Window"]))),
+            ]);
+            items
+        };
+        abi::set_call_site_hints(BTreeMap::from([(
+            "createsurface".to_string(),
+            BTreeSet::from([vec!["InstanceDescriptor".to_string()]]),
+        )]));
+        let root_one = crate::scratch::dir("parallel-det-one");
+        let one = generate_wrappers_with_digest_promise_methods_jobs(
+            &root_one, "det", &build_items(), &BTreeMap::new(), &BTreeMap::new(),
+            false, false, None, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(),
+            &BTreeSet::new(), &BTreeMap::new(), 1,
+        ).unwrap();
+        let root_many = crate::scratch::dir("parallel-det-many");
+        let many = generate_wrappers_with_digest_promise_methods_jobs(
+            &root_many, "det", &build_items(), &BTreeMap::new(), &BTreeMap::new(),
+            false, false, None, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(),
+            &BTreeSet::new(), &BTreeMap::new(), 8,
+        ).unwrap();
+        abi::set_call_site_hints(BTreeMap::new());
+        assert_eq!(one.1, many.1, "wrapper digests must not depend on worker count");
+        let mut files_one: Vec<(String, String)> = one.0.values().map(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read_to_string(path).unwrap())
+        }).collect();
+        let mut files_many: Vec<(String, String)> = many.0.values().map(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read_to_string(path).unwrap())
+        }).collect();
+        files_one.sort();
+        files_many.sort();
+        assert_eq!(files_one, files_many);
     }
 
     #[test]

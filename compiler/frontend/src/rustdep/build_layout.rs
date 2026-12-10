@@ -912,6 +912,7 @@ pub fn ensure_layout(
     inputs: &BridgeInputs,
     items: &BTreeMap<String, Vec<RustItem>>,
     traits: &BTreeMap<String, Vec<TraitDef>>,
+    dropped_by_module: &BTreeMap<String, Vec<crate::rustdep::docs::DroppedItem>>,
 ) -> Result<String, Diagnostic> {
     let externals = inputs.opaque_paths_by_module();
     let constructors = inputs.opaque_constructors_by_module();
@@ -926,7 +927,24 @@ pub fn ensure_layout(
             )
         })
         .collect();
-    let (_, wrapper_digest, preserved) = rustdoc::generate_wrappers_with_digest_promise_methods(root, key, items, traits, monomorphs, inputs.async_promise(), inputs.native_trace_enabled(), inputs.main_class(), &externals, &constructors, &methods, &rustdoc::declared_media_modules(&inputs.requests), &module_crates)?;
+    let (_, wrapper_digest, preserved) = rustdoc::generate_wrappers_with_digest_promise_methods_jobs(root, key, items, traits, monomorphs, inputs.async_promise(), inputs.native_trace_enabled(), inputs.main_class(), &externals, &constructors, &methods, &rustdoc::declared_media_modules(&inputs.requests), &module_crates, inputs.effective_jobs())?;
+    if !dropped_by_module.is_empty() {
+        let wrappers_dir = rustdoc::wrappers_root().join(&wrapper_digest);
+        for (module, dropped) in dropped_by_module {
+            if dropped.is_empty() {
+                continue;
+            }
+            let path = wrappers_dir.join(format!("{module}.unsupported.md"));
+            let mut text = String::from("Exported Rust items that rnx cannot wrap yet:\n\n");
+            if let Ok(existing) = std::fs::read_to_string(&path) {
+                text.push_str(&existing);
+            }
+            for record in dropped {
+                text.push_str(&format!("- {module}::{}: {}\n", record.name, record.reason));
+            }
+            let _ = std::fs::write(&path, text);
+        }
+    }
     let used = layout_used_paths(root, items, inputs.requests.iter().map(|request| request.name.as_str()));
     let digest = build_digest(&wrapper_digest, surface_digests, monomorphs, &used, inputs);
     generate_build_layout(&rustdoc::wrappers_root().join(&wrapper_digest), &digest, Some(&used), &preserved)?;

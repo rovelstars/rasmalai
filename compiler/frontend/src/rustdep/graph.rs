@@ -390,7 +390,7 @@ pub fn resolve_rust_graph_with_requests(
     }
     toolchain::check_msrv(msrv.as_deref(), &toolchain.rustc)
         .map_err(|e| Diagnostic::new(Code::E108, e))?;
-    let (doc_items, doc_traits, defaults) = crate::rustdep::rustdoc::generate_rustdoc_json(root, &key, &inputs, toolchain)?;
+    let (doc_items, doc_traits, defaults, dropped_by_module) = crate::rustdep::rustdoc::generate_rustdoc_json(root, &key, &inputs, toolchain)?;
     if timing {
         eprintln!("[rnx-timing] lock rustdoc: {:.3}s", lock_started.elapsed().as_secs_f64());
     }
@@ -434,7 +434,7 @@ pub fn resolve_rust_graph_with_requests(
         eprintln!("[rnx-timing] lock surfaces: {:.3}s", surfaces_started.elapsed().as_secs_f64());
     }
     let layout_started = std::time::Instant::now();
-    crate::rustdep::build_layout::ensure_layout(root, &key, &surface_digests, &monomorphs, &inputs, &doc_items, &doc_traits)?;
+    crate::rustdep::build_layout::ensure_layout(root, &key, &surface_digests, &monomorphs, &inputs, &doc_items, &doc_traits, &dropped_by_module)?;
     if timing {
         eprintln!("[rnx-timing] lock layout: {:.3}s", layout_started.elapsed().as_secs_f64());
         eprintln!("[rnx-timing] lock total: {:.3}s", lock_started.elapsed().as_secs_f64());

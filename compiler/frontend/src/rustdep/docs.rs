@@ -2387,12 +2387,36 @@ pub fn parse_trait_defs(text: &str) -> Result<Vec<TraitDef>, String> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedItem {
+    pub name: String,
+    pub reason: String,
+}
+
+fn drop_record(dropped: &mut Vec<DroppedItem>, name: &str, reason: &str) {
+    let record = DroppedItem { name: name.to_string(), reason: reason.to_string() };
+    if !dropped.contains(&record) {
+        dropped.push(record);
+    }
+}
+
 fn impl_info(
     index: &serde_json::Map<String, Value>,
     paths: &BTreeMap<String, Vec<String>>,
     canonical: &BTreeMap<String, Vec<String>>,
     has_root: bool,
     imp: &Value,
+) -> Option<ImplInfo> {
+    impl_info_dropped(index, paths, canonical, has_root, imp, None)
+}
+
+fn impl_info_dropped(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
+    imp: &Value,
+    mut dropped: Option<&mut Vec<DroppedItem>>,
 ) -> Option<ImplInfo> {
     if imp.get("trait").is_some_and(|value| !value.is_null()) {
         return None;
@@ -2423,19 +2447,38 @@ fn impl_info(
                 continue;
             }
             let Some(name) = arg.get("type").and_then(|ty| ty.get("generic")).and_then(Value::as_str) else {
+                if let Some(dropped) = dropped.as_deref_mut() {
+                    drop_record(dropped, &owner, "inherent impl dropped: concrete owner type argument cannot be named");
+                }
                 return None;
             };
             if !type_params.iter().any(|param| param == name) {
+                if let Some(dropped) = dropped.as_deref_mut() {
+                    drop_record(dropped, &owner, "inherent impl dropped: concrete owner type argument cannot be named");
+                }
                 return None;
             }
             owner_args.push(name.to_string());
         }
     }
-    let id = id_of(ty.get("id")?)?;
-    let _ = index.get(&id)?;
+    let Some(id) = ty.get("id").and_then(id_of) else {
+        if let Some(dropped) = dropped.as_deref_mut() {
+            drop_record(dropped, &owner, "inherent impl dropped: owner id missing from rustdoc index");
+        }
+        return None;
+    };
+    if index.get(&id).is_none() {
+        if let Some(dropped) = dropped.as_deref_mut() {
+            drop_record(dropped, &owner, "inherent impl dropped: owner id missing from rustdoc index");
+        }
+        return None;
+    }
     let path = paths.get(&id).cloned().unwrap_or_default();
     let canonical_path = canonical.get(&id).cloned().unwrap_or_default();
     if has_root && path.is_empty() && canonical_path.is_empty() {
+        if let Some(dropped) = dropped.as_deref_mut() {
+            drop_record(dropped, &owner, "inherent impl dropped: owner has no public path");
+        }
         return None;
     }
     let effective_path = if path.is_empty() { canonical_path.clone() } else { path };
@@ -2482,8 +2525,19 @@ fn method_items_for_impl(
     canonical: &BTreeMap<String, Vec<String>>,
     has_root: bool,
 ) -> Vec<RustItem> {
+    method_items_for_impl_dropped(index, imp, paths, canonical, has_root, None)
+}
+
+fn method_items_for_impl_dropped(
+    index: &serde_json::Map<String, Value>,
+    imp: &Value,
+    paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
+    mut dropped: Option<&mut Vec<DroppedItem>>,
+) -> Vec<RustItem> {
     let mut out = Vec::new();
-    let Some(info) = impl_info(index, paths, canonical, has_root, imp) else { return out };
+    let Some(info) = impl_info_dropped(index, paths, canonical, has_root, imp, dropped) else { return out };
     let Some(methods) = imp.get("items").and_then(Value::as_array) else { return out };
             for mid in methods {
                 let Some(id) = id_of(mid) else { continue };
@@ -2556,6 +2610,16 @@ fn method_items(
     canonical: &BTreeMap<String, Vec<String>>,
     has_root: bool,
 ) -> Vec<RustItem> {
+    method_items_dropped(index, paths, canonical, has_root, None).0
+}
+
+fn method_items_dropped(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
+    mut dropped: Option<&mut Vec<DroppedItem>>,
+) -> (Vec<RustItem>, Option<Vec<DroppedItem>>) {
     let impls: Vec<&Value> = index
         .values()
         .filter_map(|value| value.get("inner").and_then(|inner| inner.get("impl")))
@@ -2563,21 +2627,36 @@ fn method_items(
     let parallel = impls.len() >= 64
         && crate::config::resolve::current().jobs().unwrap_or(usize::MAX) > 1;
     let mut out = Vec::new();
+    let mut collected: Vec<DroppedItem> = Vec::new();
     if parallel {
         use rayon::prelude::*;
-        let parts: Vec<Vec<RustItem>> = impls
+        let parts: Vec<(Vec<RustItem>, Vec<DroppedItem>)> = impls
             .par_iter()
-            .map(|imp| method_items_for_impl(index, imp, paths, canonical, has_root))
+            .map(|imp| {
+                let mut local: Vec<DroppedItem> = Vec::new();
+                let items = method_items_for_impl_dropped(index, imp, paths, canonical, has_root, Some(&mut local));
+                (items, local)
+            })
             .collect();
-        for part in parts {
+        for (part, dropped_part) in parts {
             out.extend(part);
+            collected.extend(dropped_part);
         }
-        return out;
+    } else {
+        for imp in impls {
+            out.extend(method_items_for_impl_dropped(index, imp, paths, canonical, has_root, Some(&mut collected)));
+        }
     }
-    for imp in impls {
-        out.extend(method_items_for_impl(index, imp, paths, canonical, has_root));
+    if let Some(dropped) = dropped.as_deref_mut() {
+        for record in collected {
+            if !dropped.contains(&record) {
+                dropped.push(record);
+            }
+        }
+        (out, None)
+    } else {
+        (out, Some(collected))
     }
-    out
 }
 
 fn collect_assoc_bindings(index: &serde_json::Map<String, Value>) -> BTreeMap<(String, String, String), RnxTy> {
@@ -2806,6 +2885,17 @@ fn trait_impl_info(
     has_root: bool,
     imp: &Value,
 ) -> Option<TraitImplInfo> {
+    trait_impl_info_dropped(index, paths, canonical, has_root, imp, None)
+}
+
+fn trait_impl_info_dropped(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
+    imp: &Value,
+    mut dropped: Option<&mut Vec<DroppedItem>>,
+) -> Option<TraitImplInfo> {
     let trait_value = imp.get("trait")?;
     if trait_value.is_null() || imp.get("is_synthetic").and_then(Value::as_bool).unwrap_or(false) {
         return None;
@@ -2858,8 +2948,16 @@ fn trait_impl_info(
     }
     if let Some(args) = ty.get("args").and_then(|args| args.get("angle_bracketed")).and_then(|args| args.get("args")).and_then(Value::as_array) {
         for arg in args {
-            let Some(name) = arg.get("type").and_then(|ty| ty.get("generic")).and_then(Value::as_str) else { return None; };
+            let Some(name) = arg.get("type").and_then(|ty| ty.get("generic")).and_then(Value::as_str) else {
+                if let Some(dropped) = dropped.as_deref_mut() {
+                    drop_record(dropped, &owner, "trait impl dropped: concrete owner type argument cannot be named");
+                }
+                return None;
+            };
             if !type_params.iter().any(|param| param == name) {
+                if let Some(dropped) = dropped.as_deref_mut() {
+                    drop_record(dropped, &owner, "trait impl dropped: concrete owner type argument cannot be named");
+                }
                 return None;
             }
         }
@@ -2868,12 +2966,20 @@ fn trait_impl_info(
         Some(id) => {
             let p = paths.get(&id).or_else(|| canonical.get(&id)).cloned().unwrap_or_default();
             if has_root && p.is_empty() {
+                if let Some(dropped) = dropped.as_deref_mut() {
+                    drop_record(dropped, &owner, "trait impl dropped: owner has no public path");
+                }
                 return None;
             }
             (id, p)
         }
         None if ty.get("generic").is_some() => (String::new(), Vec::new()),
-        None => return None,
+        None => {
+            if let Some(dropped) = dropped.as_deref_mut() {
+                drop_record(dropped, &owner, "trait impl dropped: owner id missing from rustdoc index");
+            }
+            return None;
+        }
     };
     let _ = index;
     Some(TraitImplInfo {
@@ -2950,11 +3056,22 @@ fn trait_method_items(
     has_root: bool,
     class_owners: &BTreeSet<String>,
 ) -> Vec<RustItem> {
+    trait_method_items_dropped(index, paths, canonical, has_root, class_owners, None).0
+}
+
+fn trait_method_items_dropped(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    has_root: bool,
+    class_owners: &BTreeSet<String>,
+    mut dropped: Option<&mut Vec<DroppedItem>>,
+) -> (Vec<RustItem>, Option<Vec<DroppedItem>>) {
     let mut out = Vec::new();
     let mut seen: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     for value in index.values() {
         let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
-        let Some(info) = trait_impl_info(index, paths, canonical, has_root, imp) else { continue };
+        let Some(info) = trait_impl_info_dropped(index, paths, canonical, has_root, imp, dropped.as_deref_mut()) else { continue };
         if !class_owners.contains(&info.owner) {
             continue;
         }
@@ -3026,7 +3143,7 @@ fn trait_method_items(
             });
         }
     }
-    out
+    (out, None)
 }
 
 fn kind_of(value: &Value) -> RustItemKind {
@@ -3482,6 +3599,14 @@ fn parse_main_item(
 }
 
 pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
+    parse_rustdoc_json_inner(text).map(|(items, _)| items)
+}
+
+pub fn parse_rustdoc_json_with_dropped(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedItem>), String> {
+    parse_rustdoc_json_inner(text)
+}
+
+fn parse_rustdoc_json_inner(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedItem>), String> {
     let mut root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
     resolve_external_type_paths(&mut root);
     let (paths, canonical, has_root) = {
@@ -3533,8 +3658,11 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
             }
         }
     }
-    items.extend(method_items(index, &paths, &canonical, has_root));
-    items.extend(trait_method_items(index, &paths, &canonical, has_root, &class_owners));
+    let mut dropped: Vec<DroppedItem> = Vec::new();
+    let (method_items_out, _) = method_items_dropped(index, &paths, &canonical, has_root, Some(&mut dropped));
+    items.extend(method_items_out);
+    let (trait_items_out, _) = trait_method_items_dropped(index, &paths, &canonical, has_root, &class_owners, Some(&mut dropped));
+    items.extend(trait_items_out);
     let assoc_bindings = collect_assoc_bindings(index);
     let owner_ids: BTreeMap<String, String> = items
         .iter()
@@ -3625,7 +3753,7 @@ pub fn parse_rustdoc_json(text: &str) -> Result<Vec<RustItem>, String> {
             .then(a.name.cmp(&b.name))
             .then(a.owner.cmp(&b.owner))
     });
-    Ok(items)
+    Ok((items, dropped))
 }
 
 fn default_type_text(ty: &RnxTy) -> Option<String> {
@@ -4998,6 +5126,39 @@ mod tests {
         let args = foreign_trait_bound_args(Some(&generics));
         assert_eq!(args.len(), 1);
         assert!(args.contains_key(&("P".to_string(), "Into".to_string())));
+    }
+
+    #[test]
+    fn concrete_owner_arg_impl_is_reported_as_dropped() {
+        let json = serde_json::json!({
+            "format_version": 60,
+            "root": "0",
+            "index": {
+                "0": {
+                    "id": "0", "crate_id": 0, "name": "", "kind": "module", "visibility": "public",
+                    "inner": { "module": { "is_crate": true, "items": ["1", "2"] } }
+                },
+                "1": {
+                    "id": "1", "crate_id": 0, "name": "Window", "kind": "struct", "visibility": "public",
+                    "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": true } }, "generics": { "params": [], "where_predicates": [] }, "impls": ["2"] } }
+                },
+                "2": {
+                    "id": "2", "crate_id": 0, "kind": "impl", "visibility": "public",
+                    "inner": { "impl": {
+                        "trait": null,
+                        "for": { "resolved_path": { "path": "Window", "id": "1", "args": { "angle_bracketed": { "args": [{ "type": { "primitive": "f64" } }], "constraints": [] } } } },
+                        "generics": { "params": [], "where_predicates": [] },
+                        "items": [], "is_synthetic": false
+                    } }
+                }
+            },
+            "external_crates": {}, "paths": {}
+        });
+        let (_, dropped) = parse_rustdoc_json_with_dropped(&json.to_string()).unwrap();
+        assert!(
+            dropped.iter().any(|record| record.name == "Window" && record.reason.contains("concrete owner type argument")),
+            "{dropped:?}"
+        );
     }
 
     #[test]

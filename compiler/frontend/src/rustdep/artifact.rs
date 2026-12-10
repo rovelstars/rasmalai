@@ -214,7 +214,7 @@ pub fn build_bridge(
     })?;
     let files = bridge::generate_bridge(root, key, inputs)
         .map_err(|e| Diagnostic::new(Code::E108, format!("cannot generate Rust bridge: {e}")))?;
-    let (items, traits, defaults) = crate::rustdep::rustdoc::generate_rustdoc_json(root, key, inputs, toolchain)?;
+    let (items, traits, defaults, dropped_by_module) = crate::rustdep::rustdoc::generate_rustdoc_json(root, key, inputs, toolchain)?;
     let opaque_paths: std::collections::BTreeMap<String, String> = inputs
         .opaque_paths_by_module()
         .into_values()
@@ -352,7 +352,7 @@ pub fn build_bridge(
             .map_err(|e| Diagnostic::new(Code::E108, format!("cannot write bridge manifest: {e}")))?;
     }
     let surface_digests = crate::rustdep::surface::generate_surfaces(key, &items, &traits)?;
-    crate::rustdep::build_layout::ensure_layout(root, key, &surface_digests, &monomorphs, inputs, &items, &traits)?;
+    crate::rustdep::build_layout::ensure_layout(root, key, &surface_digests, &monomorphs, inputs, &items, &traits, &dropped_by_module)?;
     // Only the prune, Cargo build and staging need the shared-target lock.
     // Holding it across rustdoc serializes independent bridge builds.
     let _target_lock = TargetLock::acquire(&target_dir)?;
