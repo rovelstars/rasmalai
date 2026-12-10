@@ -618,9 +618,8 @@ impl WorkspaceRegistry {
             }
         }
         let mut local_names: BTreeSet<String> = BTreeSet::new();
-        let module_root = module.split('/').next().unwrap_or(module);
         for item in items {
-            if item.rust_def_path.first().map(String::as_str) == Some(module_root) {
+            if crate::rustdep::docs::item_external_crate(item).is_none() {
                 continue;
             }
             if let Some(sig) = &item.typed_signature {
