@@ -593,7 +593,7 @@ pub fn bridge_manifest(inputs: &BridgeInputs, key: &str) -> String {
         "abort"
     };
     out.push_str(&format!("\n[profile.dev]\npanic = \"{panic}\"\n"));
-    out.push_str(&format!("\n[profile.release]\npanic = \"{panic}\"\ncodegen-units = 1\n"));
+    out.push_str(&format!("\n[profile.release]\npanic = \"{panic}\"\ncodegen-units = 16\n"));
     match inputs.lto {
         LtoMode::Off => {}
         LtoMode::Thin => out.push_str("lto = \"thin\"\n"),
