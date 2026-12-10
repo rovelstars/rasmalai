@@ -5354,9 +5354,9 @@ fn field_reads(
                 offset += payload_slot_count(&field.kind);
             }
             PayloadKind::Optional { inner } => {
-                let value = single_slot_from_bits(&inner.kind, &format!("*{slots}.add({})", offset + 1))
+                let value = single_slot_from_bits(&inner.kind, &format!("unsafe {{ *{slots}.add({}) }}", offset + 1))
                     .unwrap_or_else(|| "0".to_string());
-                out.push(format!("if *{slots}.add({offset}) == 0 {{ None }} else {{ Some({value}) }}"));
+                out.push(format!("if unsafe {{ *{slots}.add({offset}) }} == 0 {{ None }} else {{ Some({value}) }}"));
                 offset += 1 + payload_slot_count(&inner.kind);
             }
             PayloadKind::Tuple { fields: inner } => {
@@ -5472,9 +5472,9 @@ fn callback_result_expr(ty: &CallbackType, lines: &mut Vec<String>) -> Option<St
         CallbackValue::Struct => {
             if let PayloadKind::Optional { inner } = ty.layout.as_ref()? {
                 lines.push("let __out_slots = unsafe { rnx_bytes_data(__out_buf) as *mut i64 };".to_string());
-                let value = single_slot_from_bits(&inner.kind, "*__out_slots.add(1)")
+                let value = single_slot_from_bits(&inner.kind, "unsafe { *__out_slots.add(1) }")
                     .unwrap_or_else(|| "0".to_string());
-                return Some(format!("if *__out_slots.add(0) == 0 {{ None }} else {{ Some({value}) }}"));
+                return Some(format!("if unsafe {{ *__out_slots.add(0) }} == 0 {{ None }} else {{ Some({value}) }}"));
             }
             let PayloadKind::Struct { rust_path, fields, .. } = ty.layout.as_ref()? else { return None };
             lines.push("let __out_slots = unsafe { rnx_bytes_data(__out_buf) as *mut i64 };".to_string());
@@ -6741,13 +6741,13 @@ fn payload_from_bits(kind: &PayloadKind, bits: &str) -> String {
             );
             if *owned { format!("{read}.to_vec()") } else { read }
         }
-        PayloadKind::Opaque { rust_path, .. } => format!("*Box::from_raw(({bits}) as *mut {rust_path})"),
+        PayloadKind::Opaque { rust_path, .. } => format!("unsafe {{ *Box::from_raw(({bits}) as *mut {rust_path}) }}"),
         PayloadKind::BorrowedOpaque { rust_path, copy_expr, .. } => {
-            let read = format!("*Box::from_raw(({bits}) as *mut {rust_path})");
+            let read = format!("unsafe {{ *Box::from_raw(({bits}) as *mut {rust_path}) }}");
             copy_expr.replace("{value}", &read)
         }
         PayloadKind::BorrowedHandle { rust_path, .. } => {
-            format!("&*(({bits}) as *const {rust_path})")
+            format!("unsafe {{ &*(({bits}) as *const {rust_path}) }}")
         }
         PayloadKind::Tagged { .. } | PayloadKind::Struct { .. } | PayloadKind::BorrowedStruct { .. }
         | PayloadKind::Tuple { .. } | PayloadKind::PayloadSlice { .. } => bits.to_string(),
@@ -7463,16 +7463,16 @@ fn rust_param_value(kind: &PayloadKind, bits: &str) -> String {
                 }
             }).unwrap_or_else(|| "0".to_string());
             format!(
-                "{{ let slots = rnx_bytes_data(({bits}) as *mut u8) as *mut i64; let tag = *slots.add(0); match tag {{ {}, _ => {fallback} }} }}",
+                "{{ let slots = rnx_bytes_data(({bits}) as *mut u8) as *mut i64; let tag = unsafe {{ *slots.add(0) }}; match tag {{ {}, _ => {fallback} }} }}",
                 arms.join(", ")
             )
         }
         PayloadKind::Optional { inner } => {
-            let value = single_slot_from_bits(&inner.kind, "*slots.add(1)")
-                .unwrap_or_else(|| rust_param_value(&inner.kind, "*slots.add(1)"));
+            let value = single_slot_from_bits(&inner.kind, "unsafe { *slots.add(1) }")
+                .unwrap_or_else(|| rust_param_value(&inner.kind, "unsafe { *slots.add(1) }"));
             format!(
                 "{{ let slots = rnx_bytes_data(({bits}) as *mut u8) as *mut i64; \
-                 if *slots.add(0) == 0 {{ None }} else {{ Some({value}) }} }}"
+                 if unsafe {{ *slots.add(0) }} == 0 {{ None }} else {{ Some({value}) }} }}"
             )
         }
         PayloadKind::BorrowedOpaque { rust_path, .. } => {
@@ -15396,11 +15396,11 @@ mod tests {
         );
         assert!(wrapper.contains("__rnx_keep_bufs.length()"), "{wrapper}");
         assert!(
-            bridge.contains("RawDisplayHandle::Wayland(*Box::from_raw((*slots.add(1)) as *mut crate::probe::WaylandDisplayHandle))"),
+            bridge.contains("RawDisplayHandle::Wayland(unsafe { *Box::from_raw((*slots.add(1)) as *mut crate::probe::WaylandDisplayHandle) })"),
             "{bridge}"
         );
         assert!(
-            bridge.contains("let tag = *slots.add(0)"),
+            bridge.contains("let tag = unsafe { *slots.add(0) }"),
             "{bridge}"
         );
     }
