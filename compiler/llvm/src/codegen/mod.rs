@@ -2052,6 +2052,7 @@ fn synthesize_glue<'ctx>(
 }
 
 const CGU_THRESHOLD: usize = 64;
+pub const MAX_CONCURRENT_UNITS: usize = 4;
 
 // LLVM contexts are never shared across threads: the pool hands out one
 // owned Context at a time, and each unit returns its context only after
@@ -2138,37 +2139,43 @@ pub fn emit_objects(
     let total = lir.functions.len();
     let count = units.min(total);
     let chunk = total.div_ceil(count);
-    // Concurrent units are capped by the caller's memory budget; see
-    // the units computation at the cli call site.
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(count);
-        for unit in 0..count {
-            let lo = unit * chunk;
-            let hi = ((unit + 1) * chunk).min(total);
-            let unit_name = format!("{name}.{unit}");
-            handles.push(s.spawn(move || {
-                let define: BTreeSet<usize> = (lo..hi).collect();
-                emit_unit(
-                    lir,
-                    &unit_name,
-                    entry,
-                    opt,
-                    target,
-                    debug,
-                    &define,
-                    unit == 0,
-                )
-            }));
-        }
-        let mut out: Vec<Vec<u8>> = Vec::with_capacity(count);
-        for handle in handles {
-            let bytes = handle
-                .join()
-                .map_err(|_| Diagnostic::new(Code::E108, "cgu worker failed"))??;
-            out.push(bytes);
-        }
-        Ok(out)
-    })
+    // Units emit in waves of at most MAX_CONCURRENT_UNITS so peak memory
+    // stays bounded regardless of the unit count the caller asked for.
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(count);
+    for wave_start in (0..count).step_by(MAX_CONCURRENT_UNITS) {
+        let wave_end = (wave_start + MAX_CONCURRENT_UNITS).min(count);
+        let wave_out = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(wave_end - wave_start);
+            for unit in wave_start..wave_end {
+                let lo = unit * chunk;
+                let hi = ((unit + 1) * chunk).min(total);
+                let unit_name = format!("{name}.{unit}");
+                handles.push(s.spawn(move || {
+                    let define: BTreeSet<usize> = (lo..hi).collect();
+                    emit_unit(
+                        lir,
+                        &unit_name,
+                        entry,
+                        opt,
+                        target,
+                        debug,
+                        &define,
+                        unit == 0,
+                    )
+                }));
+            }
+            let mut waved: Vec<Vec<u8>> = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let bytes = handle
+                    .join()
+                    .map_err(|_| Diagnostic::new(Code::E108, "cgu worker failed"))??;
+                waved.push(bytes);
+            }
+            Ok::<Vec<Vec<u8>>, Diagnostic>(waved)
+        })?;
+        out.extend(wave_out);
+    }
+    Ok(out)
 }
 
 pub struct ObjectCache<'a> {
@@ -2324,36 +2331,40 @@ pub fn emit_objects_cached(
         slots.push((cache.lookup)(key));
     }
     let missing: Vec<usize> = (0..count).filter(|u| slots[*u].is_none()).collect();
-    let fresh: Vec<(usize, Vec<u8>)> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(missing.len());
-        for unit in missing {
-            let lo = unit * chunk;
-            let hi = ((unit + 1) * chunk).min(total);
-            let unit_name = format!("{name}.{unit}");
-            handles.push(s.spawn(move || {
-                let define: BTreeSet<usize> = (lo..hi).collect();
-                emit_unit(
-                    lir,
-                    &unit_name,
-                    entry,
-                    opt,
-                    target,
-                    debug,
-                    &define,
-                    unit == 0,
-                )
-                .map(|bytes| (unit, bytes))
-            }));
-        }
-        let mut fresh = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let (unit, bytes) = handle
-                .join()
-                .map_err(|_| Diagnostic::new(Code::E108, "cgu worker failed"))??;
-            fresh.push((unit, bytes));
-        }
-        Ok::<_, Diagnostic>(fresh)
-    })?;
+    let mut fresh: Vec<(usize, Vec<u8>)> = Vec::new();
+    for wave in missing.chunks(MAX_CONCURRENT_UNITS) {
+        let waved = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(wave.len());
+            for &unit in wave {
+                let lo = unit * chunk;
+                let hi = ((unit + 1) * chunk).min(total);
+                let unit_name = format!("{name}.{unit}");
+                handles.push(s.spawn(move || {
+                    let define: BTreeSet<usize> = (lo..hi).collect();
+                    emit_unit(
+                        lir,
+                        &unit_name,
+                        entry,
+                        opt,
+                        target,
+                        debug,
+                        &define,
+                        unit == 0,
+                    )
+                    .map(|bytes| (unit, bytes))
+                }));
+            }
+            let mut waved = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let (unit, bytes) = handle
+                    .join()
+                    .map_err(|_| Diagnostic::new(Code::E108, "cgu worker failed"))??;
+                waved.push((unit, bytes));
+            }
+            Ok::<_, Diagnostic>(waved)
+        })?;
+        fresh.extend(waved);
+    }
     for (unit, bytes) in &fresh {
         (cache.store)(&keys[*unit], bytes);
         slots[*unit] = Some(bytes.clone());

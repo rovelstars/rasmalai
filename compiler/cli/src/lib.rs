@@ -1878,6 +1878,19 @@ pub fn codegen_units(cfg: &CompileConfig, release: bool) -> usize {
     cfg.jobs.min(by_mem).max(1)
 }
 
+#[cfg(target_os = "linux")]
+fn trim_process_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn trim_process_heap() {}
+
 pub fn build_files_staged_cfg(
     path: &str,
     entry: &str,
@@ -1902,6 +1915,7 @@ fn build_files_staged_units(
 ) -> Result<BuildOutput, Vec<Diagnostic>> {
     let opt_level = if release { opt_level.max(1) } else { opt_level };
     let mut prog = load_program_cfg(path, opt_level, entry, cfg)?;
+    trim_process_heap();
     let entry = resolve_entry(&prog.lir, entry);
     let native_symbols: Vec<String> = lir::instr::used_native_symbols(
         &prog.lir,
@@ -2007,6 +2021,7 @@ fn build_files_staged_units(
     };
     prog.profiler.stop();
     let out = out?;
+    trim_process_heap();
     prog.profiler.finish();
     let stages = prog
         .profiler

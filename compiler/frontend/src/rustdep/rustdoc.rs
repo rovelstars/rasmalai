@@ -1419,7 +1419,9 @@ fn bridge_worker_count(jobs: usize, module_count: usize) -> usize {
     if jobs <= 1 || module_count < 2 {
         return 1;
     }
-    jobs.min(8).max(1)
+    // Each worker clones a module's items and builds its lowered module;
+    // four concurrent workers bound that peak to a few hundred MiB.
+    jobs.min(4).max(1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1621,7 +1623,8 @@ pub fn generate_wrappers_with_digest_promise_methods_jobs(
     let mut first_error: Option<Diagnostic> = None;
     for result in prepared_list {
         match result {
-            Ok((_, module, entry)) => {
+            Ok((_, module, mut entry)) => {
+                entry.all_items = Vec::new();
                 prepared.insert(module, entry);
             }
             Err(e) => {
@@ -1637,6 +1640,8 @@ pub fn generate_wrappers_with_digest_promise_methods_jobs(
         }
     }
     if prepared.len() == module_order.len() {
+        drop(resolved_items);
+        drop(resolved_externals);
         return finish_wrappers(root, key, prepared, native_trace, &registry, &mut preserved);
     }
     for module in &module_order {
@@ -1646,8 +1651,12 @@ pub fn generate_wrappers_with_digest_promise_methods_jobs(
             &canonical_structs, &local_names, &needed, &registry,
             async_promise, native_trace, main_class,
         )?;
+        let mut entry = entry;
+        entry.all_items = Vec::new();
         prepared.insert(module.clone(), entry);
     }
+    drop(resolved_items);
+    drop(resolved_externals);
     finish_wrappers(root, key, prepared, native_trace, &registry, &mut preserved)
 }
 
