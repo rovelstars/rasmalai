@@ -228,8 +228,15 @@ fn optimize_lir_impl(
         t.fixpoint += inner.elapsed();
     }
     step = stamp();
-    for fi in 0..module.functions.len() {
-        crate::temp_sweep::sweep_temps(module, fi);
+    {
+        let shared = crate::temp_sweep::SweepShared::from_parts(
+            &module.classes,
+            &module.class_index,
+            &module.functions,
+        );
+        for f in &mut module.functions {
+            crate::temp_sweep::sweep_temps_inner(&shared, f);
+        }
     }
     t.sweep = step.elapsed();
     step = stamp();
@@ -2844,8 +2851,15 @@ fn optimize_lir_impl_parallel(
         });
     t.fixpoint += step.elapsed();
     step = stamp();
-    for fi in 0..module.functions.len() {
-        crate::temp_sweep::sweep_temps(module, fi);
+    {
+        let shared = crate::temp_sweep::SweepShared::from_parts(
+            &module.classes,
+            &module.class_index,
+            &module.functions,
+        );
+        module.functions.par_iter_mut().for_each(|f| {
+            crate::temp_sweep::sweep_temps_inner(&shared, f);
+        });
     }
     t.sweep = step.elapsed();
     step = stamp();

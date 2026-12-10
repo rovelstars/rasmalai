@@ -51,7 +51,46 @@ pub(crate) fn alias_root(func: &Function, mut local: Local) -> Option<Local> {
     }
 }
 
-fn fresh_def(module: &Module, ins: &Instr, local: Local) -> bool {
+pub struct SweepShared<'a> {
+    classes: &'a [ClassDesc],
+    class_index: &'a BTreeMap<String, usize>,
+    fn_rets: Vec<LirType>,
+    fn_flat_rets: Vec<Vec<LirType>>,
+    fn_method_self: Vec<bool>,
+    fn_may_consume: Vec<bool>,
+    fn_returns_fresh: Vec<bool>,
+}
+
+impl<'a> SweepShared<'a> {
+    pub fn from_parts(
+        classes: &'a [ClassDesc],
+        class_index: &'a BTreeMap<String, usize>,
+        functions: &[Function],
+    ) -> Self {
+        let fn_rets: Vec<LirType> = functions.iter().map(|f| f.ret.clone()).collect();
+        let fn_flat_rets: Vec<Vec<LirType>> =
+            functions.iter().map(|f| flat_sig(&f.ret)).collect();
+        let fn_method_self: Vec<bool> = functions.iter().map(|f| f.method_self).collect();
+        let fn_may_consume: Vec<bool> =
+            functions.iter().map(callee_may_consume_func).collect();
+        let mut memo: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut fn_returns_fresh: Vec<bool> = Vec::with_capacity(functions.len());
+        for fi in 0..functions.len() {
+            fn_returns_fresh.push(returns_fresh_orig(functions, fi, &mut memo, &mut Vec::new()));
+        }
+        SweepShared {
+            classes,
+            class_index,
+            fn_rets,
+            fn_flat_rets,
+            fn_method_self,
+            fn_may_consume,
+            fn_returns_fresh,
+        }
+    }
+}
+
+fn fresh_def(shared: &SweepShared, ins: &Instr, local: Local) -> bool {
     match ins {
         Instr::Concat { dst, .. } | Instr::ToStr { dst, .. } => *dst == local,
         Instr::ObjNew { dst, .. }
@@ -68,11 +107,7 @@ fn fresh_def(module: &Module, ins: &Instr, local: Local) -> bool {
             match target {
                 CallTarget::Fn(id) => {
                     let didx = dsts.iter().position(|d| *d == local).unwrap_or(usize::MAX);
-                    let rets = module
-                        .functions
-                        .get(*id)
-                        .map(|f| flat_sig(&f.ret))
-                        .unwrap_or_default();
+                    let rets = shared.fn_flat_rets.get(*id).cloned().unwrap_or_default();
                     if didx >= rets.len() {
                         return false;
                     }
@@ -186,10 +221,13 @@ fn walk_all_instrs(func: &Function, f: &mut impl FnMut(&Instr)) {
 }
 
 pub fn callee_may_consume(module: &Module, fi: usize) -> bool {
-    let func = match module.functions.get(fi) {
-        Some(f) => f,
-        None => return true,
-    };
+    match module.functions.get(fi) {
+        Some(f) => callee_may_consume_func(f),
+        None => true,
+    }
+}
+
+fn callee_may_consume_func(func: &Function) -> bool {
     let nparams = func.params.len();
     let mut escapes = false;
     walk_all_instrs(func, &mut |ins| {
@@ -210,7 +248,7 @@ pub fn callee_may_consume(module: &Module, fi: usize) -> bool {
 }
 
 fn last_owning_use(
-    module: &Module,
+    shared: &SweepShared,
     func: &Function,
     bi: usize,
     local: Local,
@@ -224,7 +262,7 @@ fn last_owning_use(
     if dbi != bi {
         return None;
     }
-    if !fresh_def(module, &func.blocks[bi].instrs[dii], local) {
+    if !fresh_def(shared, &func.blocks[bi].instrs[dii], local) {
         return None;
     }
     for (b, block) in func.blocks.iter().enumerate() {
@@ -334,8 +372,8 @@ fn return_local_owned(func: &Function, root: Local) -> bool {
     )
 }
 
-fn retain_borrowed_returns(module: &mut Module, fi: usize) -> bool {
-    let func = &module.functions[fi];
+fn retain_borrowed_returns_shared(shared: &SweepShared, func: &mut Function) -> bool {
+    let _ = shared;
     if func.name.ends_with(".init") {
         return false;
     }
@@ -374,7 +412,6 @@ fn retain_borrowed_returns(module: &mut Module, fi: usize) -> bool {
     if inserts.is_empty() {
         return false;
     }
-    let func = &mut module.functions[fi];
     for (bi, borrows) in inserts {
         for obj in borrows {
             func.blocks[bi].instrs.push(Instr::Retain {
@@ -387,8 +424,12 @@ fn retain_borrowed_returns(module: &mut Module, fi: usize) -> bool {
 }
 
 pub fn sweep_temps(module: &mut Module, fi: usize) -> bool {
-    retain_borrowed_returns(module, fi);
-    let func = &module.functions[fi];
+    let shared = SweepShared::from_parts(&module.classes, &module.class_index, &module.functions);
+    sweep_temps_inner(&shared, &mut module.functions[fi])
+}
+
+pub fn sweep_temps_inner(shared: &SweepShared, func: &mut Function) -> bool {
+    retain_borrowed_returns_shared(shared, func);
     let mut defs: BTreeMap<Local, (usize, usize)> = BTreeMap::new();
     let mut def_count: BTreeMap<Local, usize> = BTreeMap::new();
     for (bi, block) in func.blocks.iter().enumerate() {
@@ -441,7 +482,7 @@ pub fn sweep_temps(module: &mut Module, fi: usize) -> bool {
         match defs.get(&local) {
             Some((dbi, dii)) if *dbi == bi => {
                 let ins = func.blocks[*dbi].instrs[*dii].clone();
-                fresh_def(module, &ins, local)
+                fresh_def(shared, &ins, local)
             }
             _ => false,
         }
@@ -485,14 +526,11 @@ pub fn sweep_temps(module: &mut Module, fi: usize) -> bool {
                     }
                     if let CallTarget::Fn(id) = target {
                         if let Some(recv) = args.first() {
-                            if module
-                                .functions
-                                .get(*id)
-                                .is_some_and(|f| f.method_self)
+                            if shared.fn_method_self.get(*id).copied().unwrap_or(false)
                                 && releasable(func, bi, *recv, 1)
                             {
                                 let recv_ty = func.locals.get(*recv as usize);
-                                let ret = module.functions.get(*id).map(|f| &f.ret);
+                                let ret = shared.fn_rets.get(*id);
                                 let same_class = matches!(
                                     (recv_ty, ret),
                                     (Some(LirType::Obj(a)), Some(LirType::Obj(b))) if a == b
@@ -502,8 +540,8 @@ pub fn sweep_temps(module: &mut Module, fi: usize) -> bool {
                                 }
                             }
                         }
-                        if !callee_may_consume(module, *id) {
-                            let ret = module.functions.get(*id).map(|f| f.ret.clone());
+                        if !shared.fn_may_consume.get(*id).copied().unwrap_or(true) {
+                            let ret = shared.fn_rets.get(*id).cloned();
                             for a in args.iter() {
                                 if dsts.contains(a) || *err == Some(*a) {
                                     continue;
@@ -603,7 +641,7 @@ pub fn sweep_temps(module: &mut Module, fi: usize) -> bool {
                     for l in [*obj, *value] {
                         if releasable(func, bi, l, 1) {
                             insert.push((bi, ii, l));
-                        } else if let Some(last) = last_owning_use(module, func, bi, l, &defs, &def_count) {
+                        } else if let Some(last) = last_owning_use(shared, func, bi, l, &defs, &def_count) {
                             insert.push((bi, last, l));
                         }
                     }
@@ -612,7 +650,7 @@ pub fn sweep_temps(module: &mut Module, fi: usize) -> bool {
                     for l in [*arr, *value] {
                         if releasable(func, bi, l, 1) {
                             insert.push((bi, ii, l));
-                        } else if let Some(last) = last_owning_use(module, func, bi, l, &defs, &def_count) {
+                        } else if let Some(last) = last_owning_use(shared, func, bi, l, &defs, &def_count) {
                             insert.push((bi, last, l));
                         }
                     }
@@ -649,7 +687,6 @@ pub fn sweep_temps(module: &mut Module, fi: usize) -> bool {
     if !insert.is_empty() {
         insert.sort();
         insert.dedup();
-        let func = &mut module.functions[fi];
         for (bi, ii, local) in insert.into_iter().rev() {
             func.blocks[bi].instrs.insert(
                 ii + 1,
@@ -658,15 +695,15 @@ pub fn sweep_temps(module: &mut Module, fi: usize) -> bool {
         }
         changed = true;
     }
-    changed |= release_dead_temps(module, fi);
-    changed |= release_overwrites(module, fi);
+    changed |= release_dead_temps_shared(shared, func);
+    changed |= release_overwrites_shared(shared, func);
     changed
 }
 
-fn death_owned_ty(func: &Function, module: &Module, local: Local) -> bool {
+fn death_owned_ty(func: &Function, shared: &SweepShared, local: Local) -> bool {
     match func.locals.get(local as usize) {
-        Some(LirType::Obj(name)) => match module.class_index.get(name) {
-            Some(ci) => !module.classes[*ci].is_struct,
+        Some(LirType::Obj(name)) => match shared.class_index.get(name) {
+            Some(ci) => !shared.classes[*ci].is_struct,
             None => false,
         },
         Some(LirType::Str)
@@ -702,8 +739,8 @@ fn death_int_ptr_ty(func: &Function, local: Local) -> bool {
     )
 }
 
-fn returns_fresh(
-    module: &Module,
+fn returns_fresh_orig(
+    functions: &[Function],
     fi: usize,
     memo: &mut BTreeMap<usize, bool>,
     stack: &mut Vec<usize>,
@@ -718,7 +755,7 @@ fn returns_fresh(
         // ineligible.
         return true;
     }
-    let func = match module.functions.get(fi) {
+    let func = match functions.get(fi) {
         Some(f) => f,
         None => return false,
     };
@@ -741,7 +778,7 @@ fn returns_fresh(
             seen_ret = true;
             for r in v {
                 let fresh = match alias_root(func, *r) {
-                    Some(root) => fresh_return_root(module, func, root, memo, stack),
+                    Some(root) => fresh_return_root_orig(functions, func, root, memo, stack),
                     None => false,
                 };
                 if !fresh {
@@ -762,8 +799,8 @@ fn returns_fresh(
     ok
 }
 
-fn fresh_return_root(
-    module: &Module,
+fn fresh_return_root_orig(
+    functions: &[Function],
     func: &Function,
     root: Local,
     memo: &mut BTreeMap<usize, bool>,
@@ -810,8 +847,8 @@ fn fresh_return_root(
         | Instr::EnumPayload { .. }
         | Instr::GenRefGet { .. } => true,
         Instr::Call { target, .. } => match target {
-            CallTarget::Fn(id) => returns_fresh(module, *id, memo, stack),
-            CallTarget::Method { method, .. } => returns_fresh(module, *method, memo, stack),
+            CallTarget::Fn(id) => returns_fresh_orig(functions, *id, memo, stack),
+            CallTarget::Method { method, .. } => returns_fresh_orig(functions, *method, memo, stack),
             CallTarget::Builtin(n) => fresh_builtin(n),
             _ => false,
         },
@@ -819,8 +856,8 @@ fn fresh_return_root(
     }
 }
 
-fn own_def_fresh(
-    module: &Module,
+fn own_def_fresh_orig(
+    functions: &[Function],
     func: &Function,
     bi: usize,
     ii: usize,
@@ -835,8 +872,91 @@ fn own_def_fresh(
         | Instr::ToStr { .. }
         | Instr::ArrayPop { .. } => true,
         Instr::Call { target, .. } => match target {
-            CallTarget::Fn(id) => returns_fresh(module, *id, memo, &mut Vec::new()),
-            CallTarget::Method { method, .. } => returns_fresh(module, *method, memo, &mut Vec::new()),
+            CallTarget::Fn(id) => returns_fresh_orig(functions, *id, memo, &mut Vec::new()),
+            CallTarget::Method { method, .. } => returns_fresh_orig(functions, *method, memo, &mut Vec::new()),
+            CallTarget::Builtin(n) => fresh_builtin(n),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn fresh_return_root(
+    shared: &SweepShared,
+    func: &Function,
+    root: Local,
+) -> bool {
+    let mut count = 0;
+    let mut site = None;
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ii, ins) in block.instrs.iter().enumerate() {
+            let mut dsts = Vec::new();
+            crate::opt::instr_dsts(ins, &mut dsts);
+            if let Instr::Call { err: Some(e), .. } = ins {
+                dsts.push(*e);
+            }
+            if dsts.contains(&root) {
+                count += 1;
+                site = Some((bi, ii));
+            }
+        }
+        if let Terminator::BrErr { catch_bind, .. } = &block.term {
+            if *catch_bind == root {
+                count += 1;
+            }
+        }
+    }
+    if count != 1 {
+        return false;
+    }
+    let (bi, ii) = match site {
+        Some(s) => s,
+        None => return false,
+    };
+    match &func.blocks[bi].instrs[ii] {
+        Instr::ObjNew { .. }
+        | Instr::ArrayNew { .. }
+        | Instr::EnumNew { .. }
+        | Instr::ClosureNew { .. }
+        | Instr::Concat { .. }
+        | Instr::ToStr { .. }
+        | Instr::ArrayPop { .. }
+        | Instr::GetField { .. }
+        | Instr::GetFieldByName { .. }
+        | Instr::ArrayGet { .. }
+        | Instr::EnumPayload { .. }
+        | Instr::GenRefGet { .. } => true,
+        Instr::Call { target, .. } => match target {
+            CallTarget::Fn(id) => shared.fn_returns_fresh.get(*id).copied().unwrap_or(false),
+            CallTarget::Method { method, .. } => {
+                shared.fn_returns_fresh.get(*method).copied().unwrap_or(false)
+            }
+            CallTarget::Builtin(n) => fresh_builtin(n),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn own_def_fresh(
+    shared: &SweepShared,
+    func: &Function,
+    bi: usize,
+    ii: usize,
+) -> bool {
+    match &func.blocks[bi].instrs[ii] {
+        Instr::ObjNew { .. }
+        | Instr::ArrayNew { .. }
+        | Instr::EnumNew { .. }
+        | Instr::ClosureNew { .. }
+        | Instr::Concat { .. }
+        | Instr::ToStr { .. }
+        | Instr::ArrayPop { .. } => true,
+        Instr::Call { target, .. } => match target {
+            CallTarget::Fn(id) => shared.fn_returns_fresh.get(*id).copied().unwrap_or(false),
+            CallTarget::Method { method, .. } => {
+                shared.fn_returns_fresh.get(*method).copied().unwrap_or(false)
+            }
             CallTarget::Builtin(n) => fresh_builtin(n),
             _ => false,
         },
@@ -872,8 +992,8 @@ fn walk_defer_defs(ins: &Instr, out: &mut Vec<Local>) {
     }
 }
 
-fn release_dead_temps(module: &mut Module, fi: usize) -> bool {
-    if !module.functions[fi].locals.iter().any(|t| {
+fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool {
+    if !func.locals.iter().any(|t| {
         matches!(
             t,
             LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Closure
@@ -881,7 +1001,6 @@ fn release_dead_temps(module: &mut Module, fi: usize) -> bool {
     }) {
         return false;
     }
-    let func = &module.functions[fi];
     let mut parent: BTreeMap<Local, Local> = BTreeMap::new();
     for block in &func.blocks {
         for ins in &block.instrs {
@@ -1032,7 +1151,6 @@ fn release_dead_temps(module: &mut Module, fi: usize) -> bool {
         .iter()
         .flat_map(|r| groups.get(r).cloned().unwrap_or_default())
         .collect();
-    let mut memo: BTreeMap<usize, bool> = BTreeMap::new();
     let mut eligible: BTreeMap<Local, Vec<Local>> = BTreeMap::new();
     for (root, members) in &groups {
         if members.iter().any(|m| pinned.contains(m)) {
@@ -1044,7 +1162,7 @@ fn release_dead_temps(module: &mut Module, fi: usize) -> bool {
         if members.iter().any(|m| managed.contains(m)) {
             continue;
         }
-        if !members.iter().all(|m| death_owned_ty(func, module, *m)) {
+        if !members.iter().all(|m| death_owned_ty(func, shared, *m)) {
             continue;
         }
         if members.iter().any(|m| (*m as usize) < func.params.len()) {
@@ -1078,7 +1196,7 @@ fn release_dead_temps(module: &mut Module, fi: usize) -> bool {
         if ii == usize::MAX {
             continue;
         }
-        if !own_def_fresh(module, func, bi, ii, &mut memo) {
+        if !own_def_fresh(shared, func, bi, ii) {
             continue;
         }
         eligible.insert(*root, members.clone());
@@ -1299,7 +1417,6 @@ fn release_dead_temps(module: &mut Module, fi: usize) -> bool {
     }
     insert.sort();
     insert.dedup();
-    let func = &mut module.functions[fi];
     for (bi, ii, local) in insert.into_iter().rev() {
         let rel = Instr::Release { span: UNKNOWN_SPAN, obj: local };
         if ii >= func.blocks[bi].instrs.len() {
@@ -1312,8 +1429,8 @@ fn release_dead_temps(module: &mut Module, fi: usize) -> bool {
     changed
 }
 
-fn overwrite_owned_ty(func: &Function, module: &Module, local: Local) -> bool {    match func.locals.get(local as usize) {
-        Some(LirType::Obj(name)) => module.class_index.contains_key(name),
+fn overwrite_owned_ty(func: &Function, shared: &SweepShared, local: Local) -> bool {    match func.locals.get(local as usize) {
+        Some(LirType::Obj(name)) => shared.class_index.contains_key(name),
         Some(LirType::Str)
         | Some(LirType::Array(_))
         | Some(LirType::Enum(_))
@@ -1494,13 +1611,12 @@ fn overwrite_int_ptr_ty(func: &Function, local: Local) -> bool {
 }
 
 fn chain_fresh(
-    module: &Module,
+    shared: &SweepShared,
     func: &Function,
     in_sets: &[BTreeSet<(usize, usize)>],
     dom: &crate::licm::DominatorTree,
     innermost: &[Option<usize>],
     target: (usize, usize),
-    memo: &mut BTreeMap<usize, bool>,
 ) -> bool {
     let mut cur = target;
     let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
@@ -1526,11 +1642,11 @@ fn chain_fresh(
             | Instr::ToStr { .. }
             | Instr::ArrayPop { .. } => return true,
             Instr::Call { .. } => {
-                return own_def_fresh(module, func, cur.0, cur.1, memo);
+                return own_def_fresh(shared, func, cur.0, cur.1);
             }
             Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } => {
-                if !overwrite_owned_ty(func, module, *dst)
-                    || !overwrite_owned_ty(func, module, *src)
+                if !overwrite_owned_ty(func, shared, *dst)
+                    || !overwrite_owned_ty(func, shared, *src)
                 {
                     return false;
                 }
@@ -1545,8 +1661,7 @@ fn chain_fresh(
     }
 }
 
-fn release_overwrites(module: &mut Module, fi: usize) -> bool {
-    let func = &module.functions[fi];
+fn release_overwrites_shared(shared: &SweepShared, func: &mut Function) -> bool {
     if !func.locals.iter().any(|t| {
         matches!(
             t,
@@ -1658,11 +1773,10 @@ fn release_overwrites(module: &mut Module, fi: usize) -> bool {
             }
         }
     }
-    let mut memo: BTreeMap<usize, bool> = BTreeMap::new();
     let mut insert: Vec<(usize, usize, Local)> = Vec::new();
     for (m, dsites) in &defs {
         let m = *m;
-        if !overwrite_owned_ty(func, module, m) {
+        if !overwrite_owned_ty(func, shared, m) {
             continue;
         }
         if (m as usize) < func.params.len() {
@@ -1684,7 +1798,7 @@ fn release_overwrites(module: &mut Module, fi: usize) -> bool {
                 Instr::Copy { .. } | Instr::Cast { .. } => {}
                 _ => continue,
             }
-            if !chain_fresh(module, func, &in_sets, &dom, &inner, (bi, ii), &mut memo) {
+            if !chain_fresh(shared, func, &in_sets, &dom, &inner, (bi, ii)) {
                 continue;
             }
             let mut ok = true;
@@ -1728,7 +1842,6 @@ fn release_overwrites(module: &mut Module, fi: usize) -> bool {
     }
     insert.sort();
     insert.dedup();
-    let func = &mut module.functions[fi];
     for (bi, ii, local) in insert.into_iter().rev() {
         func.blocks[bi].instrs.insert(
             ii,
