@@ -4250,6 +4250,7 @@ fn overlay_value(path: &Path) -> Option<PathBuf> {
 
 struct Discover<'a> {
     pool: Option<&'a rayon::ThreadPool>,
+    dep_gen: Option<u64>,
     files: BTreeMap<PathBuf, CachedFile>,
     visited: BTreeSet<PathBuf>,
     overlay_base: BTreeMap<PathBuf, PathBuf>,
@@ -4261,6 +4262,7 @@ impl<'a> Discover<'a> {
     fn new(pool: Option<&'a rayon::ThreadPool>, overlay_base: BTreeMap<PathBuf, PathBuf>) -> Self {
         Discover {
             pool,
+            dep_gen: crate::depcache::current_build_gen(),
             files: BTreeMap::new(),
             visited: BTreeSet::new(),
             overlay_base,
@@ -4303,10 +4305,17 @@ impl<'a> Discover<'a> {
             if batch.is_empty() {
                 break;
             }
+            let dep_gen = self.dep_gen;
             let loaded: Vec<(PathBuf, LoadResult)> = match self.pool {
                 Some(pool) => pool.install(|| {
                     use rayon::prelude::*;
-                    batch.par_iter().map(|p| (p.clone(), LiveBackend.load(p))).collect()
+                    batch
+                        .par_iter()
+                        .map(|p| {
+                            crate::depcache::install_build_gen(dep_gen);
+                            (p.clone(), LiveBackend.load(p))
+                        })
+                        .collect()
                 }),
                 None => batch.into_iter().map(|p| (p.clone(), LiveBackend.load(&p))).collect(),
             };

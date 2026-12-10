@@ -129,6 +129,7 @@ fn run_stage(requested_target: Option<&str>) {
         lto: frontend::rustdep::bridge::LtoMode::Off,
         used_symbols: Vec::new(),
         native_trace: false,
+        jobs: cli::resolve_jobs(None),
     };
     let key = frontend::rustdep::bridge::bridge_cache_key(&inputs);
     let artifact = match frontend::rustdep::artifact::build_bridge(

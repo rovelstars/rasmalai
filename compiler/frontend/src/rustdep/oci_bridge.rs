@@ -378,6 +378,7 @@ pub fn expected_from_graph(
         lto: LtoMode::Off,
         used_symbols: Vec::new(),
         native_trace: false,
+        jobs: 0,
     };
     let mut metadata = BridgeMetadata::from_inputs(
         &inputs,
@@ -403,6 +404,7 @@ pub fn published_cache_key(graph: &RustGraph, requests: &[RustGraphRequest], tar
         lto: LtoMode::Off,
         used_symbols: Vec::new(),
         native_trace: false,
+        jobs: 0,
     })
 }
 
@@ -1103,6 +1105,7 @@ mod tests {
             lto: LtoMode::Off,
             used_symbols: Vec::new(),
             native_trace: false,
+            jobs: 0,
         };
         let lock = format!("sha256:{}", "55".repeat(32));
         let surfaces = BTreeMap::new();

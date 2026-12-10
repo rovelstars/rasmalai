@@ -745,6 +745,7 @@ fn dev_bridge_build(entry_file: &Path) -> Result<Option<DevBridgeBuild>, Diagnos
         // bridge exports the full wrapper surface, like `rnx build --debug`.
         used_symbols: Vec::new(),
         native_trace: false,
+        jobs: crate::resolve_jobs(None),
     };
     let key = bridge_cache_key(&inputs);
     Ok(Some(DevBridgeBuild { root, key, inputs, toolchain }))

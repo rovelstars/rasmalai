@@ -193,6 +193,7 @@ fn opaque_constructors_parse_round_trip_and_reach_bridge_inputs() {
         lto: frontend::rustdep::bridge::LtoMode::Off,
         used_symbols: Vec::new(),
         native_trace: false,
+        jobs: 0,
     };
     assert_eq!(
         inputs.opaque_constructors_by_module()["vello_cpu"]["Rect"]["new"],
@@ -508,6 +509,7 @@ fn opaque_methods_parse_round_trip_and_reach_bridge_inputs() {
         lto: frontend::rustdep::bridge::LtoMode::Off,
         used_symbols: Vec::new(),
         native_trace: false,
+        jobs: 0,
     };
     assert_eq!(
         inputs.opaque_methods_by_module()["vello_cpu"]["BezPath"]["closePath"],

@@ -54,6 +54,12 @@ pub fn generate_surfaces(
     if items.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let digest = surface_digest(items, traits);
+    let root = surfaces_root();
+    let dir = root.join(&digest);
+    if dir.is_dir() {
+        return Ok(items.keys().map(|module| (module.clone(), digest.clone())).collect());
+    }
     let synthetic: BTreeMap<String, Vec<Vec<String>>> = items
         .keys()
         .map(|module| (module.clone(), vec![vec!["i32".to_string()], vec!["f64".to_string()]]))
@@ -61,9 +67,6 @@ pub fn generate_surfaces(
     let scratch = staging_path(&surfaces_root().join(".scratch"), key);
     rustdoc::generate_wrappers(&scratch, key, items, traits, &synthetic)?;
     let source = scratch.join(".rnx-cache/rust-bridge/wrappers");
-    let digest = surface_digest(items, traits);
-    let root = surfaces_root();
-    let dir = root.join(&digest);
     if !dir.is_dir() {
         let temporary = staging_path(&root, &format!(".{digest}"));
         copy_tree(&source, &temporary).map_err(|e| {

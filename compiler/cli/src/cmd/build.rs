@@ -782,6 +782,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             // must export the full wrapper surface.
                             used_symbols: if release { built.native_symbols.clone() } else { Vec::new() },
                             native_trace: false,
+                            jobs: cli::resolve_jobs(None),
                         };
                         let key = bridge_cache_key(&inputs);
                         let artifact = build_bridge(&scope_root, &key, &inputs, &toolchain)?;

@@ -287,6 +287,7 @@ fn cargo_args(requests: &[RustGraphRequest], toolchain: &ToolchainInfo) -> Bridg
         lto: LtoMode::Off,
         used_symbols: Vec::new(),
         native_trace: false,
+        jobs: 0,
     }
 }
 
@@ -306,6 +307,8 @@ pub fn resolve_rust_graph_with_requests(
     if requests.is_empty() {
         return Ok(None);
     }
+    let lock_started = std::time::Instant::now();
+    let timing = std::env::var_os("RNX_TIMING").is_some();
     let inputs = cargo_args(&requests, toolchain);
     let key = bridge::bridge_cache_key(&inputs);
     let files = bridge::generate_bridge(root, &key, &inputs).map_err(|e| {
@@ -388,18 +391,30 @@ pub fn resolve_rust_graph_with_requests(
     toolchain::check_msrv(msrv.as_deref(), &toolchain.rustc)
         .map_err(|e| Diagnostic::new(Code::E108, e))?;
     let (doc_items, doc_traits, defaults) = crate::rustdep::rustdoc::generate_rustdoc_json(root, &key, &inputs, toolchain)?;
+    if timing {
+        eprintln!("[rnx-timing] lock rustdoc: {:.3}s", lock_started.elapsed().as_secs_f64());
+    }
     let opaque_paths: std::collections::BTreeMap<String, String> = inputs
         .opaque_paths_by_module()
         .into_values()
         .flatten()
         .collect();
+    let infer_started = std::time::Instant::now();
     let monomorphs = crate::rustdep::infer::infer_monomorphs(&defaults, &doc_items);
+    if timing {
+        eprintln!("[rnx-timing] lock infer_monomorphs: {:.3}s", infer_started.elapsed().as_secs_f64());
+    }
+    let infer_sources_started = std::time::Instant::now();
     let monomorphs = crate::rustdep::infer::infer_from_rnx_sources_with_opaques(
         root,
         &doc_items,
         monomorphs,
         &opaque_paths,
     );
+    if timing {
+        eprintln!("[rnx-timing] lock infer_from_sources: {:.3}s", infer_sources_started.elapsed().as_secs_f64());
+    }
+    let check_started = std::time::Instant::now();
     if let Some(diagnostic) = crate::rustdep::infer::check_call_site_bindings_with_opaques(
         root,
         &doc_items,
@@ -410,8 +425,20 @@ pub fn resolve_rust_graph_with_requests(
     {
         return Err(diagnostic);
     }
+    if timing {
+        eprintln!("[rnx-timing] lock check_call_sites: {:.3}s", check_started.elapsed().as_secs_f64());
+    }
+    let surfaces_started = std::time::Instant::now();
     let surface_digests = crate::rustdep::surface::generate_surfaces(&key, &doc_items, &doc_traits)?;
+    if timing {
+        eprintln!("[rnx-timing] lock surfaces: {:.3}s", surfaces_started.elapsed().as_secs_f64());
+    }
+    let layout_started = std::time::Instant::now();
     crate::rustdep::build_layout::ensure_layout(root, &key, &surface_digests, &monomorphs, &inputs, &doc_items, &doc_traits)?;
+    if timing {
+        eprintln!("[rnx-timing] lock layout: {:.3}s", layout_started.elapsed().as_secs_f64());
+        eprintln!("[rnx-timing] lock total: {:.3}s", lock_started.elapsed().as_secs_f64());
+    }
     packages.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
     let lock_path = files.dir.join("Cargo.lock");
     let lock_bytes = std::fs::read(&lock_path).map_err(|e| {

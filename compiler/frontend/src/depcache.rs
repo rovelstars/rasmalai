@@ -387,6 +387,15 @@ pub fn reuse_build() -> Option<u64> {
     (build_gen != 0).then_some(build_gen)
 }
 
+pub fn install_build_gen(value: Option<u64>) {
+    BUILD_GEN.with(|g| g.set(value.unwrap_or(0)));
+}
+
+pub fn current_build_gen() -> Option<u64> {
+    let build_gen = BUILD_GEN.with(|g| g.get());
+    (build_gen != 0).then_some(build_gen)
+}
+
 pub fn begin_build() -> Option<u64> {
     if !dep_cache_enabled() {
         return None;
