@@ -11534,6 +11534,46 @@ pub fn lower_module_with_shared_enums(
         }))
         .collect();
     let mut enums = collect_enums_with_class_paths(module, items, &shared_struct_names, &class_paths);
+    {
+        let bitflags_for_check: BTreeMap<String, StructInfo> = collect_bitflags_map(module, items)
+            .into_iter()
+            .map(|(name, info)| (name.clone(), StructInfo {
+                rnx_name: safe_rnx_name(&name),
+                rust_path: info.rust_path.clone(),
+                module_path: Vec::new(),
+                fields: Vec::new(),
+                convert: None,
+                bitflags: Some(info),
+                doc: String::new(),
+                generic_args: Vec::new(),
+            }))
+            .collect();
+        for item in items {
+            if !item.reachable || item.rust_def_path.iter().any(|part| part == "platform_impl") {
+                continue;
+            }
+            let Some(TypeShape::Enum { variants, .. }) = &item.shape else { continue };
+            let (_, rust_path) = item_pub_paths(module, item);
+            if partial_enum(&rust_path) {
+                continue;
+            }
+            let unlowerable: Vec<&String> = variants
+                .iter()
+                .filter(|(_, fields)| fields.iter().any(|ty| payload_rnx_type(ty, Some(&bitflags_for_check)).is_none()))
+                .map(|(name, _)| name)
+                .collect();
+            if !unlowerable.is_empty() && !enums.contains_key(&item.name) && !enums.values().any(|info| info.rust_path == rust_path) {
+                unsupported.push(UnsupportedItem {
+                    module_path: module_segments(module, item),
+                    name: item.name.clone(),
+                    reason: format!(
+                        "enum skipped: variant payload does not lower ({})",
+                        unlowerable.iter().map(|name| name.as_str()).collect::<Vec<_>>().join(", ")
+                    ),
+                });
+            }
+        }
+    }
     enums.retain(|_, info| !info.rust_path.contains("::platform_impl::"));
     let private_struct_paths: BTreeSet<String> = items.iter().filter_map(|item| {
         if !item.reachable {
@@ -11635,9 +11675,13 @@ pub fn lower_module_with_shared_enums(
         .chain(local_canonical.values().cloned())
         .chain(["Int", "Float", "Bool", "String", "Result", "UInt8View", "UInt16View", "UInt32View", "UInt64View", "Float32View", "Float64View"].iter().map(|name| name.to_string()))
         .collect();
-    for info in enums.values_mut() {
+    let enum_module_paths: BTreeMap<String, Vec<String>> = enums
+        .iter()
+        .map(|(key, info)| (key.clone(), info.module_path.clone()))
+        .collect();
+    for (key, info) in enums.iter_mut() {
         let type_params = info.type_params.clone();
-        let before = info.variants.len();
+        let before: Vec<String> = info.variants.iter().map(|(name, _)| name.clone()).collect();
         info.variants.retain(|(_, fields)| {
             fields.iter().all(|ty| {
                 if ty_uses_named(ty, &type_params)
@@ -11649,8 +11693,20 @@ pub fn lower_module_with_shared_enums(
                 variant_type_known(&layout.rnx_type, &declared, &type_params)
             })
         });
-        if info.variants.len() < before {
+        let kept: BTreeSet<String> = info.variants.iter().map(|(name, _)| name.clone()).collect();
+        let dropped: Vec<String> = before.into_iter().filter(|name| !kept.contains(name)).collect();
+        if !dropped.is_empty() {
             info.partial = true;
+            if !partial_enum(&info.rust_path) {
+                unsupported.push(UnsupportedItem {
+                    module_path: enum_module_paths.get(key).cloned().unwrap_or_else(|| vec![module.to_string()]),
+                    name: info.rnx_name.clone(),
+                    reason: format!(
+                        "enum variant payload does not lower ({}); retained variants keep their original tags",
+                        dropped.join(", ")
+                    ),
+                });
+            }
         }
     }
     enums.retain(|_, info| !info.variants.is_empty());
@@ -16190,7 +16246,9 @@ mod tests {
         let use_it = item("select", vec![("choice".into(), named("Choice"))], Some(RnxTy::I64));
         let items = vec![shape, use_it];
         let (fns, unsupported) = lower_items("probe", &items, &[]);
-        assert!(unsupported.is_empty(), "{unsupported:?}");
+        assert!(unsupported.iter().any(|e| {
+            e.name == "Choice" && e.reason.contains("Bad") && e.reason.contains("original tags")
+        }), "{unsupported:?}");
         assert!(fns.iter().any(|entry| entry.rnx_name == "select"), "{fns:?}");
         let select = fns.iter().find(|entry| entry.rnx_name == "select").unwrap();
         assert!(!select.bridge_code.contains("Choice::Bad"), "{}", select.bridge_code);
@@ -18141,6 +18199,42 @@ mod tests {
         assert!(f.wrapper_body.contains("fn first(i: Reader): Float?"), "{}", f.wrapper_body);
         assert!(!f.wrapper_body.contains("Assoc"), "{}", f.wrapper_body);
         assert!(f.bridge_code.contains("as f64"), "{}", f.bridge_code);
+    }
+
+    #[test]
+    fn unlowerable_enum_variants_are_reported() {
+        let mut bad = item("Bad", Vec::new(), None);
+        bad.kind = RustItemKind::Enum;
+        bad.path = vec!["probe".into()];
+        bad.rust_def_path = bad.path.clone();
+        bad.shape = Some(TypeShape::Enum {
+            type_params: Vec::new(),
+            variants: vec![
+                ("Ok".into(), Vec::new()),
+                ("Bad".into(), vec![RnxTy::Assoc {
+                    self_ty: Box::new(named("Self")),
+                    trait_path: vec!["Iterator".into()],
+                    trait_args: Vec::new(),
+                    name: "Item".into(),
+                    args: Vec::new(),
+                }]),
+            ],
+            field_names: BTreeMap::new(),
+        });
+        let mut keep = item("Keep", Vec::new(), None);
+        keep.kind = RustItemKind::Struct;
+        keep.path = vec!["probe".into()];
+        keep.rust_def_path = keep.path.clone();
+        keep.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![("v".into(), RnxTy::Named { path: vec!["Bad".into()], args: Vec::new() })],
+            all_public: false,
+        });
+        let lowered = lower_module_with_promise("probe", &[bad, keep], &[], &[], false, false);
+        assert!(!lowered.enums.contains_key("Bad"), "{:?}", lowered.enums.keys().collect::<Vec<_>>());
+        assert!(lowered.unsupported.iter().any(|e| {
+            e.name == "Bad" && e.reason.contains("enum skipped") && e.reason.contains("Bad")
+        }), "{:?}", lowered.unsupported);
     }
 
     #[test]
