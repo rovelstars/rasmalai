@@ -2107,24 +2107,7 @@ fn foreign_trait_bound_args(generics: Option<&Value>) -> BTreeMap<String, Vec<Rn
                 if matches!(short, "Fn" | "FnMut" | "FnOnce") {
                     continue;
                 }
-                let args = if short == "IntoIterator" {
-                    let direct = path_args(trait_value);
-                    if !direct.is_empty() {
-                        direct
-                    } else {
-                        trait_value
-                            .get("args")
-                            .and_then(|a| a.get("angle_bracketed"))
-                            .and_then(|a| a.get("constraints"))
-                            .and_then(Value::as_array)
-                            .and_then(|list| list.iter().find(|c| c.get("name").and_then(Value::as_str) == Some("Item")))
-                            .and_then(|item| item.get("binding")?.get("equality")?.get("type").map(parse_ty))
-                            .map(|ty| vec![ty])
-                            .unwrap_or_default()
-                    }
-                } else {
-                    path_args(trait_value)
-                };
+                let args = bound_args(trait_value, short);
                 if !args.is_empty() && !args.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
                     out.insert(name.to_string(), args);
                 }
@@ -2139,13 +2122,37 @@ fn foreign_trait_bound_args(generics: Option<&Value>) -> BTreeMap<String, Vec<Rn
                 continue;
             }
             let Some(trait_value) = bound.get("trait_bound").and_then(|b| b.get("trait")) else { continue };
-            let args = path_args(trait_value);
+            let path = trait_value.get("path").and_then(Value::as_str).unwrap_or("");
+            let short = path.rsplit("::").next().unwrap_or(path);
+            if matches!(short, "Fn" | "FnMut" | "FnOnce") {
+                continue;
+            }
+            let args = bound_args(trait_value, short);
             if !args.is_empty() && !args.iter().any(|ty| matches!(ty, RnxTy::Unsupported(_))) {
                 out.insert(name.to_string(), args);
             }
         }
     }
     out
+}
+
+fn bound_args(trait_value: &Value, short: &str) -> Vec<RnxTy> {
+    if short == "IntoIterator" {
+        let direct = path_args(trait_value);
+        if !direct.is_empty() {
+            return direct;
+        }
+        return trait_value
+            .get("args")
+            .and_then(|a| a.get("angle_bracketed"))
+            .and_then(|a| a.get("constraints"))
+            .and_then(Value::as_array)
+            .and_then(|list| list.iter().find(|c| c.get("name").and_then(Value::as_str) == Some("Item")))
+            .and_then(|item| item.get("binding")?.get("equality")?.get("type").map(parse_ty))
+            .map(|ty| vec![ty])
+            .unwrap_or_default();
+    }
+    path_args(trait_value)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2547,7 +2554,7 @@ fn trait_impl_info(
         .and_then(id_of)
         .and_then(|id| paths.get(&id).or_else(|| canonical.get(&id)));
     let local = local_trait.is_some();
-    let iter_trait = matches!(trait_path.rsplit("::").next(), Some("Iterator" | "ExactSizeIterator" | "DoubleEndedIterator"));
+    let iter_trait = matches!(trait_path.rsplit("::").next(), Some("Iterator" | "IntoIterator" | "ExactSizeIterator" | "DoubleEndedIterator"));
     let handle_trait = !local && handle_shaped_trait_impl(index, imp);
     if !local && !is_default && !iter_trait && !handle_trait {
         return None;
@@ -4564,6 +4571,79 @@ mod tests {
         let next = items.iter().find(|item| item.name == "next").unwrap();
         assert_eq!(next.impl_trait.as_deref(), Some("Iterator"));
         assert_eq!(next.typed_signature.as_ref().and_then(|sig| sig.result.clone()), Some(RnxTy::Option(Box::new(RnxTy::F32))));
+    }
+
+    #[test]
+    fn into_iterator_impl_associated_type_substitutes_self_into_iter() {
+        let json = serde_json::json!({
+            "format_version": 60,
+            "root": "0",
+            "index": {
+                "0": {
+                    "id": "0", "crate_id": 0, "name": "", "kind": "module", "visibility": "public",
+                    "inner": { "module": { "is_crate": true, "items": ["1", "2", "3"] } }
+                },
+                "1": {
+                    "id": "1", "crate_id": 0, "name": "Decoder", "kind": "struct", "visibility": "public",
+                    "inner": { "struct": { "kind": { "plain": { "fields": [], "has_stripped_fields": true } }, "generics": { "params": [], "where_predicates": [] }, "impls": ["3"] } }
+                },
+                "2": {
+                    "id": "2", "crate_id": 0, "name": "IntoIterator", "kind": "trait", "visibility": "public",
+                    "inner": { "trait": { "generics": { "params": [], "where_predicates": [] }, "bounds": [], "items": [] } }
+                },
+                "3": {
+                    "id": "3", "crate_id": 0, "kind": "impl", "visibility": "public",
+                    "inner": { "impl": {
+                        "trait": { "path": "IntoIterator", "id": "2", "args": null },
+                        "for": { "resolved_path": { "path": "Decoder", "id": "1", "args": null } },
+                        "generics": { "params": [
+                            { "name": "IntoIter", "kind": { "type": { "binding": { "equality": { "type": { "primitive": "f32" } } }, "bounds": [], "default": null } } }
+                        ], "where_predicates": [] },
+                        "items": ["4"], "is_synthetic": false
+                    } }
+                },
+                "4": {
+                    "id": "4", "crate_id": 0, "name": "into_iter", "kind": "function", "visibility": "public",
+                    "inner": { "function": {
+                        "header": {}, "generics": { "params": [], "where_predicates": [] },
+                        "sig": { "inputs": [["self", {"borrowed_ref": {"type": {"generic": "Self"}, "is_mutable": false}}]], "output": {
+                            "qualified_path": { "name": "IntoIter", "self_type": { "generic": "Self" }, "trait": { "path": "IntoIterator", "id": "2" } }
+                        }, "is_c_variadic": false }
+                    } }
+                }
+            },
+            "external_crates": {}, "paths": {}
+        });
+        let items = parse_rustdoc_json(&json.to_string()).unwrap();
+        let into_iter = items.iter().find(|item| item.name == "into_iter").expect("into_iter method extracted");
+        assert_eq!(into_iter.impl_trait.as_deref(), Some("IntoIterator"));
+        assert_eq!(into_iter.typed_signature.as_ref().and_then(|sig| sig.result.clone()), Some(RnxTy::F32));
+    }
+
+    #[test]
+    fn into_iterator_constraint_extracted_from_where_predicates() {
+        let generics = serde_json::json!({
+            "params": [],
+            "where_predicates": [{
+                "bound_predicate": {
+                    "type": { "generic": "I" },
+                    "bounds": [{
+                        "trait_bound": {
+                            "trait": {
+                                "path": "IntoIterator",
+                                "args": { "angle_bracketed": { "args": [], "constraints": [{
+                                    "name": "Item",
+                                    "binding": { "equality": { "type": { "primitive": "i32" } } }
+                                }] } }
+                            },
+                            "generic_params": []
+                        }
+                    }]
+                }
+            }]
+        });
+        let args = foreign_trait_bound_args(Some(&generics));
+        assert_eq!(args.get("I"), Some(&vec![RnxTy::I32]));
     }
 
     #[test]
