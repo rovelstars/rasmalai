@@ -285,6 +285,33 @@ fn test_bitwise_float_reports_e108() {
 }
 
 #[test]
+fn test_missing_static_member_reports_member_and_entry_file() {
+    let dir = fresh_dir("staticmethod");
+    let a_src = format!(
+        "// {}\nfn tight(): Int {{ return 1; }}\n",
+        "x".repeat(92)
+    );
+    write_package(
+        &dir,
+        "staticmemberpkg",
+        &[
+            ("a.rnx", &a_src),
+            (
+                "main.rnx",
+                "import { tight } from \"./a\";\npub struct Features { let a: Int; let b: Int }\nfn Main(): Int { let f = Features.default_(); return f.a + tight(); }\n",
+            ),
+        ],
+    );
+    let out = run_build(&dir);
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(text.contains("E108"), "{text}");
+    assert!(text.contains("unknown member `default_` in `Features`"), "{text}");
+    assert!(text.contains("main.rnx"), "{text}");
+    assert!(!text.contains("a.rnx"), "{text}");
+}
+
+#[test]
 fn test_unreachable_statement_reports_e108() {
     let dir = fresh_dir("unreach");
     write_package(

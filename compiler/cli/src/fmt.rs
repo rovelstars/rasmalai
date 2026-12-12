@@ -69,18 +69,74 @@ fn format_file(path: &Path, src: &str) -> Result<String, String> {
     frontend::fmt::format_source(src)
 }
 
-fn lcs_table(a: &[&str], b: &[&str]) -> Vec<Vec<u32>> {
-    let mut t = vec![vec![0u32; b.len() + 1]; a.len() + 1];
-    for (i, line_a) in a.iter().enumerate() {
-        for (j, line_b) in b.iter().enumerate() {
-            t[i + 1][j + 1] = if line_a == line_b {
-                t[i][j] + 1
+fn myers_ops<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(char, &'a str)> {
+    let n = a.len() as i32;
+    let m = b.len() as i32;
+    let max = n + m;
+    if max == 0 {
+        return Vec::new();
+    }
+    let width = (2 * max + 1) as usize;
+    let off = max as usize;
+    let mut v = vec![0i32; width];
+    let mut trace: Vec<Vec<i32>> = Vec::new();
+    let mut found_d = -1i32;
+    'outer: for d in 0..=max {
+        trace.push(v.clone());
+        let mut k = -d;
+        while k <= d {
+            let idx = (k as isize + off as isize) as usize;
+            let mut x = if k == -d || (k != d && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1]
             } else {
-                t[i + 1][j].max(t[i][j + 1])
+                v[idx - 1] + 1
             };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if x >= n && y >= m {
+                found_d = d;
+                break 'outer;
+            }
+            k += 2;
         }
     }
-    t
+    debug_assert!(found_d >= 0);
+    let mut ops: Vec<(char, &'a str)> = Vec::new();
+    let (mut x, mut y) = (n, m);
+    for d in (0..trace.len()).rev() {
+        let vv = &trace[d];
+        let k = x - y;
+        let idx = (k as isize + off as isize) as usize;
+        let prev_k = if k == -(d as i32) || (k != d as i32 && vv[idx - 1] <= vv[idx + 1]) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_idx = (prev_k as isize + off as isize) as usize;
+        let prev_x = vv[prev_idx];
+        let prev_y = prev_x - prev_k;
+        while x > prev_x && y > prev_y {
+            ops.push((' ', a[(x - 1) as usize]));
+            x -= 1;
+            y -= 1;
+        }
+        if (d as i32) == 0 {
+            break;
+        }
+        if x == prev_x {
+            ops.push(('+', b[(y - 1) as usize]));
+            y -= 1;
+        } else {
+            ops.push(('-', a[(x - 1) as usize]));
+            x -= 1;
+        }
+    }
+    ops.reverse();
+    ops
 }
 
 pub fn unified_diff(path: &Path, old: &str, new: &str) -> String {
@@ -101,23 +157,7 @@ pub fn unified_diff(path: &Path, old: &str, new: &str) -> String {
         }
         return out;
     }
-    let t = lcs_table(&a, &b);
-    let mut ops: Vec<(char, &str)> = Vec::new();
-    let (mut i, mut j) = (a.len(), b.len());
-    while i > 0 || j > 0 {
-        if i > 0 && j > 0 && a[i - 1] == b[j - 1] {
-            ops.push((' ', a[i - 1]));
-            i -= 1;
-            j -= 1;
-        } else if j > 0 && (i == 0 || t[i][j - 1] >= t[i - 1][j]) {
-            ops.push(('+', b[j - 1]));
-            j -= 1;
-        } else {
-            ops.push(('-', a[i - 1]));
-            i -= 1;
-        }
-    }
-    ops.reverse();
+    let ops = myers_ops(&a, &b);
     let first = ops.iter().position(|(c, _)| *c != ' ').unwrap_or(0);
     let last = ops.iter().rposition(|(c, _)| *c != ' ').unwrap_or(0);
     let lo = first.saturating_sub(3);
@@ -178,38 +218,62 @@ pub fn run_fmt(paths: &[PathBuf], check: bool, diff: bool) -> FmtOutcome {
         }
         files.extend(discover(path));
     }
+    enum FileResult {
+        ReadError(String),
+        FormatError(String),
+        Unchanged,
+        Changed { formatted: String, diff: String },
+    }
+    let results: Vec<FileResult> = {
+        use rayon::prelude::*;
+        files
+            .par_iter()
+            .map(|path| {
+                let src = match std::fs::read_to_string(path) {
+                    Ok(src) => src,
+                    Err(e) => return FileResult::ReadError(e.to_string()),
+                };
+                let formatted = match format_file(path, &src) {
+                    Ok(formatted) => formatted,
+                    Err(e) => return FileResult::FormatError(e),
+                };
+                if formatted == src {
+                    FileResult::Unchanged
+                } else {
+                    FileResult::Changed {
+                        diff: if diff { unified_diff(path, &src, &formatted) } else { String::new() },
+                        formatted: if check || diff { String::new() } else { formatted },
+                    }
+                }
+            })
+            .collect()
+    };
     let mut changed = 0usize;
     let mut failed = false;
-    for path in &files {
-        let src = match std::fs::read_to_string(path) {
-            Ok(src) => src,
-            Err(e) => {
+    for (path, result) in files.iter().zip(results) {
+        match result {
+            FileResult::ReadError(e) => {
                 stderr.push_str(&format!("cannot read {}: {e}\n", path.display()));
                 failed = true;
-                continue;
             }
-        };
-        let formatted = match format_file(path, &src) {
-            Ok(formatted) => formatted,
-            Err(e) => {
+            FileResult::FormatError(e) => {
                 stderr.push_str(&format!("cannot format {}: {e}\n", path.display()));
                 failed = true;
-                continue;
             }
-        };
-        if formatted == src {
-            continue;
-        }
-        changed += 1;
-        if check {
-            stderr.push_str(&format!("unformatted: {}\n", path.display()));
-        }
-        if diff {
-            stdout.push_str(&unified_diff(path, &src, &formatted));
-        }
-        if !check && !diff && let Err(e) = std::fs::write(path, &formatted) {
-            stderr.push_str(&format!("cannot write {}: {e}\n", path.display()));
-            failed = true;
+            FileResult::Unchanged => {}
+            FileResult::Changed { formatted, diff: file_diff } => {
+                changed += 1;
+                if check {
+                    stderr.push_str(&format!("unformatted: {}\n", path.display()));
+                }
+                if diff {
+                    stdout.push_str(&file_diff);
+                }
+                if !check && !diff && let Err(e) = std::fs::write(path, &formatted) {
+                    stderr.push_str(&format!("cannot write {}: {e}\n", path.display()));
+                    failed = true;
+                }
+            }
         }
     }
     if failed {

@@ -301,3 +301,16 @@ fn refused_connection_rejects() {
     // in the interpreter's output before the recovered value.
     run_interpreter(&src, &["rejected".to_string(), "0".to_string()], "refused");
 }
+
+#[test]
+fn hostname_connect_round_trip() {
+    let _guard = serial();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = port_of(&listener);
+    let _srv = echo_server(listener, 1);
+    let src = ECHO_CHECK
+        .replace("127.0.0.1", "localhost")
+        .replace("__PORT__", &port.to_string());
+    let want = vec!["2".to_string(), "2".to_string(), "104".to_string(), "105".to_string()];
+    run_interpreter(&src, &want, "hostname-echo");
+}

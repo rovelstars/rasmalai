@@ -1059,10 +1059,15 @@ fn tier2_of(lints: &[lir::perflint::PerfLint]) -> Vec<&lir::perflint::PerfLint> 
         .collect()
 }
 
-fn attribute_path(root: &Path, entry: &Path, span: Option<Span>) -> Option<PathBuf> {
-    let (files, mut failed) = crate::report::discover_files(root);
+fn attribute_path(
+    files: &[(PathBuf, String, frontend::ast::Module)],
+    failed: &[(PathBuf, String, Vec<(Code, Option<Span>)>)],
+    entry: &Path,
+    span: Option<Span>,
+) -> Option<PathBuf> {
+    let mut failed = failed.to_vec();
     let probe = Diagnostic::new(Code::P201, "fix probe").with_span(span?);
-    let (attr, _) = crate::report::attribute_lenient(&files, &mut failed, &probe, entry);
+    let (attr, _) = crate::report::attribute_lenient(files, &mut failed, &probe, entry);
     Some(attr.path)
 }
 
@@ -1120,13 +1125,13 @@ struct PlannedFile {
 
 pub fn run_fix(req: &FixRequest) -> FixOutcome {
     let entry_path = Path::new(&req.input);
-    let pre = match crate::load_program_cfg(&req.input, req.opt_level, &req.entry, &req.cfg) {
+    let pre = match crate::load_program_cfg_failure(&req.input, req.opt_level, &req.entry, &req.cfg) {
         Ok(p) => p,
         Err(errs) => {
             let theme = diagnostics::theme::AuraTheme::active();
             eprint!(
                 "{}",
-                crate::report::render_compile_errors(&theme, entry_path, &errs)
+                crate::report::render_compile_failure(&theme, entry_path, &errs)
             );
             return FixOutcome::Exit(1);
         }
@@ -1141,6 +1146,7 @@ pub fn run_fix(req: &FixRequest) -> FixOutcome {
         .iter()
         .filter(|m| m.inner_trip >= lir::accum::MIN_ACCUM_TRIP)
         .collect();
+    let (discovered_files, discovered_failed) = crate::report::discover_files(&req.root);
     missed.sort_by(|a, b| {
         a.func
             .cmp(&b.func)
@@ -1151,7 +1157,7 @@ pub fn run_fix(req: &FixRequest) -> FixOutcome {
         missed_spans.push((m.func.clone(), Some(m.span)));
         match m.reason {
             lir::perflint::MissedReason::ZeroInit => {
-                let path = match attribute_path(&req.root, entry_path, Some(m.span)) {
+                let path = match attribute_path(&discovered_files, &discovered_failed, entry_path, Some(m.span)) {
                     Some(p) => p,
                     None => {
                         refusals.push(format!(

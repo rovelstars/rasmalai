@@ -1,2 +1,10 @@
 [env]
 RNX_VENDOR_DIR = { value = "compiler/stdlib/src", relative = true }
+
+# Link through lld on Linux-gnu: relinking the test binaries dominates
+# incremental build time locally. cc passes -fuse-ld to the linker it
+# finds on PATH, so this needs ld.lld installed (CI installs lld-23 on
+# its Linux legs). Override with
+# CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS= to fall back.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

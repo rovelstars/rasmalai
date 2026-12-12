@@ -72,9 +72,10 @@ fn run(dir: &Path, cache: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn build_runtime_archive(scratch: &Path) -> PathBuf {
+fn build_runtime_archive(_scratch: &Path) -> PathBuf {
     let manifest = repo().join("compiler/runtime/uefi/Cargo.toml");
-    let target_dir = scratch.join("runtime-target");
+    let target_dir =
+        std::env::temp_dir().join(format!("rnx-shared-runtime-target-{TRIPLE}"));
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = Command::new(cargo)
         .args(["build", "--manifest-path"])
@@ -115,7 +116,7 @@ fn stage_pack(root: &Path, archive: &Path) -> String {
     let sha = sysroot::pack::file_sha256(&lib.join("libruntime_native.a")).unwrap();
     let manifest = |digest: &str| {
         format!(
-            "{{\"version\": 2, \"target\": \"{TRIPLE}\", \"arch\": \"x86_64\", \"os\": \"uefi\", \"env\": \"none\", \"object\": \"coff\", \"libc\": \"none\", \"pointer_width\": 64, \"endian\": \"little\", \"tier\": 3, \"capabilities\": [\"alloc\", \"console\", \"clock\", \"firmware\"], \"cpu\": {{\"model\": \"x86-64\", \"features\": \"\"}}, \"loader\": null, \"kernel_min\": null, \"glibc_baseline\": null, \"prelude\": \"@uefi/prelude\", \"link\": {{\"search\": [\"lib/rustlib/{TRIPLE}/lib\"], \"crt\": {{}}, \"crt_end\": {{}}, \"libs\": {{}}, \"builtins\": null, \"runtime\": \"libruntime_native.a\"}}, \"runtime\": {{\"abi\": 1, \"file\": \"libruntime_native.a\", \"sha256\": \"{sha}\"}}, \"integrity\": {{\"algorithm\": \"sha256\", \"digest\": \"{digest}\"}}}}"
+            "{{\"version\": 2, \"target\": \"{TRIPLE}\", \"arch\": \"x86_64\", \"os\": \"uefi\", \"env\": \"none\", \"object\": \"coff\", \"libc\": \"none\", \"pointer_width\": 64, \"endian\": \"little\", \"tier\": 3, \"capabilities\": [\"alloc\", \"console\", \"firmware\"], \"cpu\": {{\"model\": \"x86-64\", \"features\": \"\"}}, \"loader\": null, \"kernel_min\": null, \"glibc_baseline\": null, \"prelude\": \"@uefi/prelude\", \"link\": {{\"search\": [\"lib/rustlib/{TRIPLE}/lib\"], \"crt\": {{}}, \"crt_end\": {{}}, \"libs\": {{}}, \"builtins\": null, \"runtime\": \"libruntime_native.a\"}}, \"runtime\": {{\"abi\": 1, \"file\": \"libruntime_native.a\", \"sha256\": \"{sha}\"}}, \"integrity\": {{\"algorithm\": \"sha256\", \"digest\": \"{digest}\"}}}}"
         )
     };
     std::fs::write(

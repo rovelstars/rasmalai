@@ -76,7 +76,9 @@ fn app_uses_generated_parley_for_text_backend() {
     assert!(manifest.contains("parley: { rust: \"0.12\" }"), "{manifest}");
     assert!(!manifest.contains("monomorphs"), "monomorphs must be inferred, not declared");
     assert!(manifest.contains("fontconfig: { native:"), "missing native dep fontconfig");
-    assert!(manifest.contains("host_rust: { rust: { path: \"wrappers/host_rust\" }"), "missing host_rust path source");
+    assert!(!manifest.contains("host_rust:"), "host_rust path source still declared");
+    assert!(!package.join("wrappers/host_rust").exists(), "wrappers/host_rust still present");
+    assert!(manifest.contains("winit: { rust: \"0.30\""), "missing upstream winit dep");
     assert!(!manifest.contains("host_cabi:"), "the host still declares host_cabi as native");
     assert!(manifest.contains("vello_cpu: { rust: \"0.4\", opaquePaths:"), "missing vello_cpu Rust dep with opaque paths");
     assert!(manifest.contains("PixmapMut: \"crate::vello_cpu::PixmapMut\""), "missing the PixmapMut opaque path");

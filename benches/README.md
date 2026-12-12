@@ -195,6 +195,30 @@ backends, checksums must agree):
   quadratic concat garbage). Canonical output must match the Node
   baseline byte for byte.
 
+## Compiler throughput
+
+`compiler/throughput.py` measures the rnx compiler itself, not the
+programs it compiles. It builds a fixed corpus cold (fresh temp
+directory and cache per run): a generated hello-world, `compute/fib`,
+`compute/matmul`, `memory/json_stress`, and a generated module of 800
+functions with an array-style loop body each. Every build runs with
+`--time-passes`, and the script reports the median wall time plus the
+median milliseconds and peak RSS (`peakMB` column) per pass over the
+runs.
+
+```
+python3 benches/compiler/throughput.py [--runs 3] [--rnx target/release/rnx]
+                                       [--extra-flag FLAG ...] [--json OUT]
+```
+
+`RNX_VENDOR_DIR` defaults to `compiler/stdlib/src`, the same value
+`.cargo/config.toml` sets, so the builds serve the bundled stdlib
+locally. `--extra-flag` forwards flags to `rnx build` (for example
+`--debug` to keep LLVM codegen cheap while profiling the frontend and
+LIR passes). Failed builds abort the run with the compiler output, so
+a broken corpus entry cannot be recorded as a timing sample. The
+script is manual only; no CI workflow runs it.
+
 ## Scales
 
 `RNX_BENCH_SCALE` selects `tiny` (smoke, seconds), `small`, or `full`

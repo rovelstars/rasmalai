@@ -96,6 +96,15 @@ fn resolve_roots(paths: &[PathBuf], package: Option<&str>) -> Result<Vec<PathBuf
     }
 }
 
+fn read_cached<'a>(
+    cache: &'a mut std::collections::BTreeMap<PathBuf, String>,
+    path: &Path,
+) -> &'a String {
+    cache
+        .entry(path.to_path_buf())
+        .or_insert_with(|| std::fs::read_to_string(path).unwrap_or_default())
+}
+
 fn rename_target(hint: &str) -> Option<String> {
     let mut parts = hint.split('`');
     parts.next()?;
@@ -230,12 +239,13 @@ pub fn run_lint(
             }
         }
     }
+    let mut source_cache: std::collections::BTreeMap<PathBuf, String> = std::collections::BTreeMap::new();
     if sarif {
         let mut results = Vec::new();
         for diag in &diags {
             let path = diag.file.clone().unwrap_or_else(|| PathBuf::from("<input>"));
-            let src = std::fs::read_to_string(&path).unwrap_or_default();
-            let (line, col) = line_col(&src, diag.span.start);
+            let src = read_cached(&mut source_cache, &path);
+            let (line, col) = line_col(src, diag.span.start);
             results.push(frontend::sarif::SarifResult {
                 file: relative_display(&path),
                 line,
@@ -250,8 +260,8 @@ pub fn run_lint(
         let mut items = Vec::new();
         for diag in &diags {
             let path = diag.file.clone().unwrap_or_else(|| PathBuf::from("<input>"));
-            let src = std::fs::read_to_string(&path).unwrap_or_default();
-            let (line, col) = line_col(&src, diag.span.start);
+            let src = read_cached(&mut source_cache, &path);
+            let (line, col) = line_col(src, diag.span.start);
             items.push(JsonDiagnostic {
                 file: relative_display(&path),
                 line,
@@ -274,9 +284,9 @@ pub fn run_lint(
     } else {
         for diag in &diags {
             let path = diag.file.clone().unwrap_or_else(|| PathBuf::from("<input>"));
-            let src = std::fs::read_to_string(&path).unwrap_or_default();
-            let (line, col) = line_col(&src, diag.span.start);
-            stderr.push_str(&render_finding(diag, &relative_display(&path), line, col, &src));
+            let src = read_cached(&mut source_cache, &path);
+            let (line, col) = line_col(src, diag.span.start);
+            stderr.push_str(&render_finding(diag, &relative_display(&path), line, col, src));
         }
         let fixable = diags.iter().filter(|d| d.fix_hint.is_some()).count();
         stderr.push_str(&format!(

@@ -31,14 +31,23 @@ pub fn artifact_repo_parts(bare: &str) -> Result<(String, String), Diagnostic> {
     Ok((bare[..slash].to_string(), bare[slash + 1..].to_string()))
 }
 
+fn oci_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::config::Config::builder()
+                .timeout_global(Some(std::time::Duration::from_secs(30)))
+                .http_status_as_error(false)
+                .build()
+                .into()
+        })
+        .clone()
+}
+
 pub fn fetch_oci_index(bare: &str) -> Result<(Vec<u8>, String), Diagnostic> {
     let (registry, repo) = artifact_repo_parts(bare)?;
     let url = format!("https://{registry}/v2/{repo}/manifests/latest");
-    let config = ureq::config::Config::builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = config.into();
+    let agent = oci_agent();
     let mut response = agent
         .get(&url)
         .header(
@@ -80,6 +89,7 @@ pub fn index_blob_hexes(bare: &str, index_bytes: &[u8]) -> BTreeSet<String> {
         Ok(p) => p,
         Err(_) => return hexes,
     };
+    let agent = oci_agent();
     for manifest in &manifests {
         let digest = manifest.get("digest").and_then(|d| d.as_str()).unwrap_or_default();
         if let Some(hex) = digest.strip_prefix("sha256:") {
@@ -785,11 +795,7 @@ pub fn post_frame(
         }
     }
     let url = format!("{base}/api/v0/packages");
-    let config = ureq::config::Config::builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = config.into();
+    let agent = oci_agent();
     let body = serde_json::to_string(frame).map_err(|e| {
         Diagnostic::new(Code::E108, format!("publish failed: cannot encode request: {e}"))
     })?;
@@ -844,11 +850,7 @@ pub fn post_unpublish(
         }
     }
     let url = format!("{base}/api/v0/packages/{name}@{version}/unpublish");
-    let config = ureq::config::Config::builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = config.into();
+    let agent = oci_agent();
     let res = agent
         .post(&url)
         .header("Authorization", &format!("Bearer {token}"))
@@ -881,11 +883,7 @@ pub fn post_unpublish(
 }
 
 pub fn fetch_bytes(url: &str) -> Result<Vec<u8>, Diagnostic> {
-    let config = ureq::config::Config::builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build();
-    let agent: ureq::Agent = config.into();
+    let agent = oci_agent();
     let mut response = agent
         .get(url)
         .header("Accept-Encoding", "br, gzip")

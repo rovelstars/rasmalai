@@ -347,17 +347,22 @@ pub(super) fn resolve_target_pack(
     host: &str,
 ) -> Result<Option<ResolvedPack>, diagnostics::Diagnostic> {
     if let Some(custom) = frontend::sysroot::configured_root() {
-        sysroot::Sysroot::custom(custom.clone())
-            .validate()
-            .map_err(|e| {
+        let pack = if sysroot::pack::read_manifest(&custom).is_ok() {
+            Some(sysroot::pack::Pack::load(&custom).map_err(|e| {
                 diagnostics::Diagnostic::new(
                     diagnostics::Code::E124,
                     format!("target pack `{}`: {e}", custom.display()),
                 )
-            })?;
-        let pack = if sysroot::pack::read_manifest(&custom).is_ok() {
-            Some(load_pack(&custom)?)
+            })?)
         } else {
+            sysroot::Sysroot::custom(custom.clone())
+                .validate()
+                .map_err(|e| {
+                    diagnostics::Diagnostic::new(
+                        diagnostics::Code::E124,
+                        format!("target pack `{}`: {e}", custom.display()),
+                    )
+                })?;
             None
         };
         let digest = pack
@@ -503,13 +508,15 @@ pub(super) fn with_status<T>(quiet: bool, label: &str, f: impl FnOnce() -> T) ->
         let label = label.to_string();
         cli::term::Ticker::start(move |frame| {
             if let Ok(mut ui) = live.lock() {
-                ui.set(vec![cli::term::row(
+                if ui.due() {
+                    ui.set(vec![cli::term::row(
                     &theme,
                     cli::term::Mark::Running(frame),
                     &label,
                     "",
                     cli::term::width(),
                 )]);
+                    }
             }
         })
     });

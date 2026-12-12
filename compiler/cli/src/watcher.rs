@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-const DEBOUNCE: Duration = Duration::from_millis(5);
+const DEBOUNCE: Duration = Duration::from_millis(100);
 const EMPTY_RETRY: Duration = Duration::from_millis(1);
 
 fn ignored(path: &Path) -> bool {
@@ -94,34 +94,38 @@ impl Watcher {
     }
 
     pub fn poll(&mut self, timeout: Duration) -> Option<PathBuf> {
+        self.poll_set(timeout).into_iter().next()
+    }
+
+    pub fn poll_set(&mut self, timeout: Duration) -> BTreeSet<PathBuf> {
         let deadline = Instant::now() + timeout;
-        let mut pending: Option<PathBuf> = None;
+        let mut pending: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut idle_deadline: Option<Instant> = None;
         loop {
             let now = Instant::now();
-            if now >= deadline {
+            let limit = idle_deadline.unwrap_or(deadline);
+            if now >= limit {
                 break;
             }
-            let wait = deadline.checked_duration_since(now).unwrap_or_default();
-            let wait = if pending.is_none() { wait } else { wait.min(DEBOUNCE) };
+            let wait = limit.checked_duration_since(now).unwrap_or_default();
             match self.rx.recv_timeout(wait) {
                 Ok(Ok(ev)) => {
                     if let Some(p) = self.relevant(&ev) {
-                        pending = Some(p);
+                        pending.insert(p);
+                        idle_deadline = Some(Instant::now() + DEBOUNCE);
                     }
                 }
                 Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if pending.is_some() {
-                        break;
-                    }
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
             }
         }
-        let p = pending?;
-        if std::fs::metadata(&p).map(|m| m.len()).unwrap_or(1) == 0 {
+        if pending
+            .iter()
+            .any(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(1) == 0)
+        {
             std::thread::sleep(EMPTY_RETRY);
         }
-        Some(p)
+        pending
     }
 }
 

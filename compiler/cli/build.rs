@@ -23,6 +23,23 @@ fn windows_host_exports() {
     println!("cargo:rustc-link-arg-bin=rnx=-Wl,{arg}");
 }
 
+fn commit_time_secs() -> Option<u64> {
+    let from_git = Command::new("git")
+        .args(["log", "-1", "--format=%ct", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    from_git.or_else(|| {
+        std::fs::metadata("../../.git/HEAD")
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+    })
+}
+
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -72,12 +89,7 @@ fn main() {
         std::env::var("SOURCE_DATE_EPOCH")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
-            .or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|d| d.as_secs())
-            })
+            .or_else(commit_time_secs)
     } else {
         None
     };

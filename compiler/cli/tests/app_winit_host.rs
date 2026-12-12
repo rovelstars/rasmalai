@@ -67,12 +67,34 @@ fn Main(): Int {
 fn winit_host_boundary_headless_frames_events_and_driver() {
     let manifest = std::fs::read_to_string(vendor().join("app/Project.config")).unwrap();
     assert!(
-        manifest.contains("host_rust: { rust: { path: \"wrappers/host_rust\" }, package: \"host-rust\" }"),
-        "host_rust path source missing from @std/app"
+        !manifest.contains("host_rust:"),
+        "@std/app still declares the removed host_rust path source"
     );
+    assert!(
+        !vendor().join("app/wrappers/host_rust").exists(),
+        "wrappers/host_rust was not removed"
+    );
+    for upstream in [
+        "winit: { rust: \"0.30\"",
+        "wgpu: { rust: \"30\"",
+        "accesskit: { rust: \"0.25\"",
+        "accesskit_winit: { rust: \"0.34\"",
+        "raw_window_handle: { rust: \"0.6\", package: \"raw-window-handle\" }",
+    ] {
+        assert!(manifest.contains(upstream), "missing upstream host dep {upstream}");
+    }
     assert!(!manifest.contains("host_cabi:"), "@std/app still declares host_cabi");
     let source = std::fs::read_to_string(vendor().join("app/lib.rnx")).unwrap();
-    assert!(source.contains("} from \"host_rust\""), "lib.rnx still imports native host_cabi");
+    assert!(!source.contains("} from \"host_rust\""), "lib.rnx still imports the removed host_rust crate");
+    assert!(
+        source.contains("import { HostHandlerImpl, hostRun } from \"./src/host/loop\""),
+        "lib.rnx does not import the generated winit host loop"
+    );
+    let loop_source = std::fs::read_to_string(vendor().join("app/src/host/loop.rnx")).unwrap();
+    assert!(
+        loop_source.contains("ApplicationHandlerImpl") && loop_source.contains("} from \"winit\""),
+        "host loop does not drive winit directly"
+    );
     assert!(source.contains("new HostHandlerImpl(onFrame, onEvent, onClose)"), "winit handler missing");
     assert!(!source.contains("hostPumpTimeout("), "old polling loop is still present");
     assert!(!source.contains("hostWaitFrame("), "old frame wait is still present");
@@ -89,7 +111,11 @@ fn winit_host_boundary_headless_frames_events_and_driver() {
     let lock = rnx(&app, &["lock"]);
     assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
     let deplock = std::fs::read_to_string(app.join("Project.deplock")).unwrap();
-    assert!(deplock.contains("path:wrappers/host_rust"), "deplock lacks the host Rust path");
+    assert!(
+        !deplock.contains("host_rust") && !deplock.contains("host-rust"),
+        "removed host_rust crate was locked"
+    );
+    assert!(deplock.contains("winit"), "deplock lacks the upstream winit dep");
     assert!(!deplock.to_ascii_lowercase().contains("host_cabi"), "native host_cabi was locked");
     let build = rnx(&app, &["build"]);
     assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));

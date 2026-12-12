@@ -61,7 +61,7 @@ pub(super) fn run_test(filter: Option<String>, package: Option<String>, opt_leve
                 bench_harness: None,
             };
             for (pkg_root, _) in &targets {
-                let (lowered, mut profiler) = match cli::load_test_program_cfg(
+                let (lowered, mut profiler) = match cli::load_test_program_cfg_failure(
                     pkg_root,
                     filter.as_deref(),
                     exact,
@@ -72,7 +72,7 @@ pub(super) fn run_test(filter: Option<String>, package: Option<String>, opt_leve
                     Err(errs) => {
                         print!(
                             "{}",
-                            cli::report::render_compile_errors(&theme, pkg_root, &errs)
+                            cli::report::render_compile_failure(&theme, pkg_root, &errs)
                         );
                         std::process::exit(1);
                     }
@@ -89,10 +89,10 @@ pub(super) fn run_test(filter: Option<String>, package: Option<String>, opt_leve
                             code = 1;
                         }
                     }
-                    cli::TestOutcome::Compile(errs) => {
+                    cli::TestOutcome::Compile(failure) => {
                         print!(
                             "{}",
-                            cli::report::render_compile_errors(&theme, pkg_root, &errs)
+                            cli::report::render_compile_failure(&theme, pkg_root, &failure)
                         );
                         std::process::exit(1);
                     }

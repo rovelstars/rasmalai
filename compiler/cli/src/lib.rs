@@ -36,6 +36,7 @@ use std::io::IsTerminal;
 pub struct CheckReport {
     pub errors: Vec<Diagnostic>,
     pub warnings: Vec<Diagnostic>,
+    pub snapshot: Option<report::GraphSnapshot>,
 }
 
 pub fn check_source(src: &str) -> CheckReport {
@@ -45,15 +46,20 @@ pub fn check_source(src: &str) -> CheckReport {
             return CheckReport {
                 errors: vec![e],
                 warnings: Vec::new(),
+                snapshot: None,
             };
         }
     };
-    let mut module = match graph.resolve() {
+    let decl_files = frontend::modules::merged_decl_files(&graph);
+    let runtime_diags = frontend::security::verify_runtime_imports(&graph);
+    let snapshot = Some(report::GraphSnapshot::from_graph(&graph));
+    let mut module = match graph.resolve_owned() {
         Ok(m) => m,
         Err(e) => {
             return CheckReport {
                 errors: vec![e],
                 warnings: Vec::new(),
+                snapshot,
             };
         }
     };
@@ -70,7 +76,6 @@ pub fn check_source(src: &str) -> CheckReport {
     }
     let mut warnings: Vec<Diagnostic> = Vec::new();
     let mut kept: Vec<Diagnostic> = Vec::new();
-    let decl_files = frontend::modules::merged_decl_files(&graph);
     for d in frontend::semantic::check_with_files(&module, &decl_files) {
         if d.code.is_warning() {
             warnings.push(d);
@@ -78,12 +83,27 @@ pub fn check_source(src: &str) -> CheckReport {
             kept.push(d);
         }
     }
-    kept.extend(frontend::security::verify_runtime_imports(&graph));
+    kept.extend(runtime_diags);
     errors.extend(kept);
     errors.sort_by(|a, b| a.code.as_str().cmp(b.code.as_str()).then(a.message.cmp(&b.message)));
     errors.dedup_by(|a, b| a.code == b.code && a.message == b.message && a.span == b.span);
     warnings.sort_by(|a, b| a.code.as_str().cmp(b.code.as_str()).then(a.message.cmp(&b.message)));
-    CheckReport { errors, warnings }
+    CheckReport { errors, warnings, snapshot }
+}
+
+fn snapshot_sources(snapshot: &report::GraphSnapshot, entry_src: &str) -> Vec<(std::path::PathBuf, String)> {
+    snapshot
+        .files
+        .iter()
+        .map(|(p, _)| {
+            let src = if *p == snapshot.root {
+                entry_src.to_string()
+            } else {
+                std::fs::read_to_string(p).unwrap_or_default()
+            };
+            (p.clone(), src)
+        })
+        .collect()
 }
 
 pub fn is_ok(report: &CheckReport) -> bool {
@@ -108,7 +128,7 @@ pub enum RunOutcome {
         trace: Vec<diagnostics::backtrace::StackFrame>,
         omitted_frames: usize,
     },
-    Compile(Vec<Diagnostic>),
+    Compile(report::CompileFailure),
 }
 
 pub struct RunResult {
@@ -167,21 +187,35 @@ pub fn resolve_entry<'a>(lowered: &lir::instr::Module, requested: &'a str) -> &'
 pub fn run_source(src: &str, entry: &str, args: Vec<Value>) -> RunResult {
     let report = check_source(src);
     if !report.errors.is_empty() {
+        let sources = match &report.snapshot {
+            Some(snap) => snapshot_sources(snap, src),
+            None => Vec::new(),
+        };
         return RunResult {
-            outcome: RunOutcome::Compile(report.errors),
+            outcome: RunOutcome::Compile(report::CompileFailure {
+                diags: report.errors,
+                snapshot: report.snapshot,
+                sources,
+            }),
             output: Vec::new(),
         };
     }
     let mut cmdline = vec!["<main>".to_string()];
     cmdline.extend(args.iter().map(|v| v.display()));
     runtime::native::rnx_set_args(&cmdline);
-    let mut module = frontend::modules::ModuleGraph::from_source(src).expect("checked");
+    let graph = frontend::modules::ModuleGraph::from_source_graph(src).expect("checked");
+    let snapshot = Some(report::GraphSnapshot::from_graph(&graph));
+    let mut module = graph.resolve_owned().expect("checked");
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let exp = crate::comptime::expand_all(&mut module, &cwd, None, None);
     let exp_errs: Vec<Diagnostic> = exp.into_iter().filter(|d| !d.code.is_warning()).collect();
     if !exp_errs.is_empty() {
         return RunResult {
-            outcome: RunOutcome::Compile(exp_errs),
+            outcome: RunOutcome::Compile(report::CompileFailure {
+                sources: snapshot_sources(snapshot.as_ref().unwrap(), src),
+                diags: exp_errs,
+                snapshot,
+            }),
             output: Vec::new(),
         };
     }
@@ -460,21 +494,133 @@ pub fn load_program_opt(
     load_program_cfg(path, opt_level, entry, &CompileConfig::default())
 }
 
-pub fn imported_rust_configs(entries: &[std::path::PathBuf], jobs: usize) -> Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> {
-    use frontend::rustdep::graph::requests_from_config;
-    for entry in entries {
-        let _ = frontend::modules::ModuleGraph::build_collecting_parallel(entry, jobs.max(1));
+fn override_dirs_from_graph(
+    graph: &frontend::modules::ModuleGraph,
+    anchor: &std::path::Path,
+    graph_dirs: &mut Vec<std::path::PathBuf>,
+) {
+    for file in &graph.files {
+        if let Some(rest) = file.path.to_str().and_then(|p| p.strip_prefix("@std/")) {
+            let top = rest.split('/').next().unwrap_or(rest);
+            if let Some(dir) =
+                frontend::fetch::local_override_dir(&format!("@std/{top}"), anchor)
+            {
+                graph_dirs.push(dir);
+            }
+        } else if file.path.is_absolute()
+            && let Some(dir) = file
+                .path
+                .parent()
+                .and_then(|parent| frontend::project::find_project_root(parent))
+        {
+            graph_dirs.push(dir);
+        }
     }
-    let mut dirs: Vec<std::path::PathBuf> = frontend::fetch::used_local_override_dirs()
-        .into_iter()
-        .map(|(_, dir)| dir)
-        .collect();
+}
+
+pub fn imported_rust_configs(entries: &[std::path::PathBuf], jobs: usize) -> Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> {
+    imported_rust_configs_inner(entries, jobs, None)
+}
+
+pub fn imported_rust_configs_with_graphs(
+    entries: &[std::path::PathBuf],
+    jobs: usize,
+    graphs: &[frontend::modules::ModuleGraph],
+) -> Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> {
+    imported_rust_configs_inner(entries, jobs, Some(graphs))
+}
+
+fn imported_rust_configs_inner(
+    entries: &[std::path::PathBuf],
+    jobs: usize,
+    prebuilt: Option<&[frontend::modules::ModuleGraph]>,
+) -> Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> {
+    use frontend::rustdep::graph::requests_from_config;
+    use frontend::project::DependencySpec;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let anchor = frontend::fetch::cache_anchor(&cwd);
+    let mut dir_set: std::collections::BTreeSet<std::path::PathBuf> = std::collections::BTreeSet::new();
+    for entry in entries {
+        let start_dir = if entry.is_dir() {
+            entry.clone()
+        } else {
+            entry.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."))
+        };
+        let Some(root) = frontend::project::find_project_root(&start_dir) else {
+            continue;
+        };
+        let mut queue: std::collections::VecDeque<std::path::PathBuf> = std::collections::VecDeque::new();
+        let mut visited: std::collections::BTreeSet<std::path::PathBuf> = std::collections::BTreeSet::new();
+        queue.push_back(root);
+        while let Some(dir) = queue.pop_front() {
+            let key_dir = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if !visited.insert(key_dir.clone()) {
+                continue;
+            }
+            let Some(cfg) = frontend::project::ProjectConfig::load_from_dir(&dir).ok().flatten() else {
+                continue;
+            };
+            for (key, spec) in &cfg.dependencies {
+                let pkg_name = match spec {
+                    DependencySpec::Alias { package, .. } => package.clone(),
+                    _ => key.clone(),
+                };
+                if let Some(override_dir) = frontend::fetch::local_override_dir(&pkg_name, &anchor) {
+                    dir_set.insert(override_dir.clone());
+                    queue.push_back(override_dir);
+                }
+                if let DependencySpec::Path { path, .. } = spec {
+                    queue.push_back(dir.join(path));
+                }
+            }
+        }
+    }
+    let mut dirs: Vec<std::path::PathBuf> = dir_set.into_iter().collect();
     dirs.sort();
     dirs.dedup();
-    dirs.into_iter()
+    let mut imported: Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> = dirs
+        .into_iter()
         .filter_map(|dir| frontend::project::ProjectConfig::load_from_dir(&dir).ok().flatten().map(|cfg| (dir, cfg)))
         .filter(|(dir, cfg)| !requests_from_config(cfg, dir).is_empty())
-        .collect()
+        .collect();
+    let entry_imports_std = entries.iter().any(|entry| {
+        entry.is_file()
+            && std::fs::read_to_string(entry)
+                .map(|src| src.contains("@std/"))
+                .unwrap_or(false)
+    });
+    if imported.is_empty() || entry_imports_std {
+        let mut graph_dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(graphs) = prebuilt {
+            for graph in graphs {
+                override_dirs_from_graph(graph, &anchor, &mut graph_dirs);
+            }
+        } else {
+            for entry in entries {
+                if let Ok(graph) =
+                    frontend::modules::ModuleGraph::build_collecting_parallel(entry, jobs.max(1))
+                {
+                    override_dirs_from_graph(&graph, &anchor, &mut graph_dirs);
+                }
+            }
+        }
+        for (_, dir) in frontend::fetch::used_local_override_dirs() {
+            graph_dirs.push(dir);
+        }
+        graph_dirs.sort();
+        graph_dirs.dedup();
+        for dir in graph_dirs {
+            if imported.iter().any(|(existing, _)| existing == &dir) {
+                continue;
+            }
+            if let Some(cfg) = frontend::project::ProjectConfig::load_from_dir(&dir).ok().flatten()
+                && !requests_from_config(&cfg, &dir).is_empty()
+            {
+                imported.push((dir, cfg));
+            }
+        }
+    }
+    imported
 }
 
 pub fn load_program_cfg(
@@ -483,40 +629,83 @@ pub fn load_program_cfg(
     entry: &str,
     cfg: &CompileConfig,
 ) -> Result<FileProgram, Vec<diagnostics::Diagnostic>> {
+    load_program_cfg_failure(path, opt_level, entry, cfg).map_err(|f| f.into_diags())
+}
+
+pub fn load_program_cfg_failure(
+    path: &str,
+    opt_level: u8,
+    entry: &str,
+    cfg: &CompileConfig,
+) -> Result<FileProgram, report::CompileFailure> {
+    load_program_cfg_inner(path, opt_level, entry, cfg, None)
+}
+
+pub fn load_program_cfg_with_graph_failure(
+    graph: frontend::modules::ModuleGraph,
+    path: &str,
+    opt_level: u8,
+    entry: &str,
+    cfg: &CompileConfig,
+) -> Result<FileProgram, report::CompileFailure> {
+    load_program_cfg_inner(path, opt_level, entry, cfg, Some(graph))
+}
+
+fn load_program_cfg_inner(
+    path: &str,
+    opt_level: u8,
+    entry: &str,
+    cfg: &CompileConfig,
+    prebuilt: Option<frontend::modules::ModuleGraph>,
+) -> Result<FileProgram, report::CompileFailure> {
     let mut profiler = cfg.profiler();
     profiler.start("lex_parse");
-    let graph = frontend::modules::ModuleGraph::build_collecting_parallel(std::path::Path::new(path), cfg.jobs);
+    let graph = match prebuilt {
+        Some(g) => Ok(g),
+        None => frontend::modules::ModuleGraph::build_collecting_parallel(std::path::Path::new(path), cfg.jobs),
+    };
     let graph = match graph {
         Ok(g) => g,
-        Err(errs) => return Err(errs),
+        Err(errs) => return Err(report::CompileFailure::new(errs, None)),
     };
-    let module = match graph.resolve() {
+    let snapshot = Some(report::GraphSnapshot::from_graph(&graph));
+    let base_dir = runtime::comptime::base_dir_for(&graph.root);
+    let total_lines_pre = cfg.time_passes.then(|| {
+        let mut n = 0;
+        for f in &graph.files {
+            if let Ok(src) = std::fs::read_to_string(&f.path) {
+                n += src.lines().count();
+            }
+        }
+        n
+    });
+    let fn_lines_pre = frontend::modules::fn_lines(&graph);
+    let decl_files_pre = frontend::modules::merged_decl_files(&graph);
+    let runtime_diags_pre = frontend::security::verify_runtime_imports(&graph);
+    let isolation_diags_pre = graph.isolation_errors();
+    let source_paths_pre: Vec<std::path::PathBuf> =
+        graph.files.iter().map(|f| f.path.clone()).collect();
+    let root_pre = graph.root.clone();
+    let module = match graph.resolve_owned() {
         Ok(m) => m,
-        Err(e) => return Err(vec![e]),
+        Err(e) => return Err(report::CompileFailure::new(vec![e], snapshot.clone())),
     };
     profiler.stop();
-    let base_dir = runtime::comptime::base_dir_for(&graph.root);
-    let mut total_lines = 0;
-    for f in &graph.files {
-        if let Ok(src) = std::fs::read_to_string(&f.path) {
-            total_lines += src.lines().count();
-        }
+    if let Some(total_lines) = total_lines_pre {
+        profiler.set_lines(total_lines);
     }
-    profiler.set_lines(total_lines);
     let debug = if cfg.debug {
-        let file = graph
-            .root
+        let file = root_pre
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "main.rnx".to_string());
-        let dir = graph
-            .root
+        let dir = root_pre
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".".to_string());
-        let lines = frontend::modules::fn_lines(&graph)
-            .into_iter()
-            .map(|(k, v)| (k, (v.line, v.col)))
+        let lines = fn_lines_pre
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.line, v.col)))
             .collect();
         Some(llvm::codegen::DebugInfo { file, dir, lines })
     } else {
@@ -528,8 +717,8 @@ pub fn load_program_cfg(
     match cfg.bench_harness.as_deref() {
         Some(filter) => {
             let filter = (!filter.is_empty()).then_some(filter);
-            let benches = frontend::harness::collect_benches(&module, filter).map_err(|e| vec![e])?;
-            frontend::bench::generate_bench_harness(&mut module, &benches).map_err(|e| vec![e])?;
+            let benches = frontend::harness::collect_benches(&module, filter).map_err(|e| report::CompileFailure::new(vec![e], snapshot.clone()))?;
+            frontend::bench::generate_bench_harness(&mut module, &benches).map_err(|e| report::CompileFailure::new(vec![e], snapshot.clone()))?;
         }
         None => frontend::harness::strip_benches(&mut module),
     }
@@ -542,16 +731,15 @@ pub fn load_program_cfg(
         }
     }
     if !exp_errs.is_empty() {
-        return Err(exp_errs);
+        return Err(report::CompileFailure::new(exp_errs, snapshot.clone()));
     }
     let mut errors = frontend::desugar::desugar(&mut module);
     let mut warnings = Vec::new();
     if errors.is_empty() {
-        let decl_files = frontend::modules::merged_decl_files(&graph);
         let surface = cabi_surface_for(std::path::Path::new(path));
         for d in frontend::semantic::check_with_files_and_surface(
             &module,
-            &decl_files,
+            &decl_files_pre,
             surface.as_deref(),
         ) {
             if d.code.is_warning() {
@@ -560,16 +748,16 @@ pub fn load_program_cfg(
                 errors.push(d);
             }
         }
-        errors.extend(frontend::security::verify_runtime_imports(&graph));
+        errors.extend(runtime_diags_pre);
     }
     profiler.stop();
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(report::CompileFailure::new(errors, snapshot.clone()));
     }
     profiler.start("lower");
     let lowered = match lir::lower::lower_parallel(&module, cfg.jobs) {
         Ok(l) => l,
-        Err(e) => return Err(vec![e]),
+        Err(e) => return Err(report::CompileFailure::new(vec![e], snapshot.clone())),
     };
     profiler.stop();
     profiler.start("opt_pipeline");
@@ -582,17 +770,17 @@ pub fn load_program_cfg(
     errors.extend(lir::verify::verify_parallel(&lowered, cfg.jobs));
     profiler.stop();
     if errors.is_empty() {
-        errors.extend(graph.isolation_errors());
+        errors.extend(isolation_diags_pre);
     }
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(report::CompileFailure::new(errors, snapshot.clone()));
     }
     let native_libs = lir::instr::native_libs(&lowered);
     let perf_diags = lir::perflint::to_diagnostics(&lowered.perf_lints);
-    let decl_files = frontend::modules::merged_decl_files(&graph);
-    let fn_lines = frontend::modules::fn_lines(&graph);
-    let source_paths = graph.files.iter().map(|f| f.path.clone()).collect();
-    let root = graph.root.clone();
+    let decl_files = decl_files_pre;
+    let fn_lines = fn_lines_pre;
+    let source_paths = source_paths_pre;
+    let root = root_pre;
     Ok(FileProgram {
         lir: lowered,
         warnings,
@@ -854,6 +1042,18 @@ pub fn build_lib_files_cfg(
     lib_prefix: &str,
     cfg: &CompileConfig,
 ) -> Result<LibBuild, Vec<diagnostics::Diagnostic>> {
+    build_lib_files_cfg_failure(path, release, opt_level, target, lib_prefix, cfg)
+        .map_err(|f| f.into_diags())
+}
+
+pub fn build_lib_files_cfg_failure(
+    path: &str,
+    release: bool,
+    opt_level: u8,
+    target: Option<&str>,
+    lib_prefix: &str,
+    cfg: &CompileConfig,
+) -> Result<LibBuild, report::CompileFailure> {
     let opt_level = if release { opt_level.max(1) } else { opt_level };
     let mut profiler = cfg.profiler();
     profiler.start("lex_parse");
@@ -884,33 +1084,47 @@ pub fn build_lib_files_cfg(
         frontend::modules::ModuleGraph::build_collecting_extra_parallel(root, &extra, cfg.jobs);
     let graph = match graph {
         Ok(g) => g,
-        Err(errs) => return Err(errs),
+        Err(errs) => return Err(report::CompileFailure::new(errs, None)),
     };
-    let module = match graph.resolve() {
+    let snapshot = Some(report::GraphSnapshot::from_graph(&graph));
+    let root_pre = graph.root.clone();
+    let total_lines_pre = cfg.time_passes.then(|| {
+        let mut n = 0;
+        for f in &graph.files {
+            if let Ok(src) = std::fs::read_to_string(&f.path) {
+                n += src.lines().count();
+            }
+        }
+        n
+    });
+    let fn_lines_pre = if cfg.debug {
+        frontend::modules::fn_lines(&graph)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let decl_files_pre = frontend::modules::merged_decl_files(&graph);
+    let runtime_diags_pre = frontend::security::verify_runtime_imports(&graph);
+    let surface_names_pre = surface.as_ref().map(|s| surface_fn_names(&graph, s));
+    let isolation_diags_pre = graph.isolation_errors();
+    let module = match graph.resolve_owned() {
         Ok(m) => m,
-        Err(e) => return Err(vec![e]),
+        Err(e) => return Err(report::CompileFailure::new(vec![e], snapshot.clone())),
     };
     profiler.stop();
-    let base_dir = runtime::comptime::base_dir_for(&graph.root);
-    let mut total_lines = 0;
-    for f in &graph.files {
-        if let Ok(src) = std::fs::read_to_string(&f.path) {
-            total_lines += src.lines().count();
-        }
+    let base_dir = runtime::comptime::base_dir_for(&root_pre);
+    if let Some(total_lines) = total_lines_pre {
+        profiler.set_lines(total_lines);
     }
-    profiler.set_lines(total_lines);
     let debug = if cfg.debug {
-        let file = graph
-            .root
+        let file = root_pre
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "main.rnx".to_string());
-        let dir = graph
-            .root
+        let dir = root_pre
             .parent()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".".to_string());
-        let lines = frontend::modules::fn_lines(&graph)
+        let lines = fn_lines_pre
             .into_iter()
             .map(|(k, v)| (k, (v.line, v.col)))
             .collect();
@@ -922,8 +1136,8 @@ pub fn build_lib_files_cfg(
     profiler.start("typecheck");
     frontend::harness::strip_tests(&mut module);
     frontend::harness::strip_benches(&mut module);
-    let decl_files = frontend::modules::merged_decl_files(&graph);
-    let surface_names = surface.as_ref().map(|s| surface_fn_names(&graph, s));
+    let decl_files = decl_files_pre;
+    let surface_names = surface_names_pre;
     let package = package_name_for(path);
     let dump = runtime::comptime::dump_dir_for(&base_dir, cfg.expand_macros);
     let exp_diags = crate::comptime::expand_all(&mut module, &base_dir, dump, Some(&mut profiler));
@@ -934,7 +1148,7 @@ pub fn build_lib_files_cfg(
         }
     }
     if !exp_errs.is_empty() {
-        return Err(exp_errs);
+        return Err(report::CompileFailure::new(exp_errs, snapshot.clone()));
     }
     let mut errors = frontend::desugar::desugar(&mut module);
     if errors.is_empty() {
@@ -950,16 +1164,16 @@ pub fn build_lib_files_cfg(
                 errors.push(d);
             }
         }
-        errors.extend(frontend::security::verify_runtime_imports(&graph));
+        errors.extend(runtime_diags_pre);
         let _ = warnings;
     }
     profiler.stop();
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(report::CompileFailure::new(errors, snapshot.clone()));
     }
     let exports = match collect_exports(&module, &decl_files, surface.as_deref()) {
         Ok(e) => e,
-        Err(e) => return Err(vec![e]),
+        Err(e) => return Err(report::CompileFailure::new(vec![e], snapshot.clone())),
     };
     let warnings = legacy_surface_warnings(
         cabi.is_some(),
@@ -969,7 +1183,7 @@ pub fn build_lib_files_cfg(
     profiler.start("lower");
     let lowered = match lir::lower::lower(&module) {
         Ok(l) => l,
-        Err(e) => return Err(vec![e]),
+        Err(e) => return Err(report::CompileFailure::new(vec![e], snapshot.clone())),
     };
     profiler.stop();
     profiler.start("opt_pipeline");
@@ -988,10 +1202,10 @@ pub fn build_lib_files_cfg(
     errors.extend(lir::verify::verify(&lowered));
     profiler.stop();
     if errors.is_empty() {
-        errors.extend(graph.isolation_errors());
+        errors.extend(isolation_diags_pre);
     }
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(report::CompileFailure::new(errors, snapshot.clone()));
     }
     let opt =
         if release { llvm::codegen::OptLevel::Release } else { llvm::codegen::OptLevel::Dev };
@@ -1005,7 +1219,7 @@ pub fn build_lib_files_cfg(
         debug,
         lib_prefix,
     )
-    .map_err(|e| vec![e]);
+    .map_err(|e| report::CompileFailure::new(vec![e], snapshot.clone()));
     profiler.stop();
     let object = object?;
     profiler.finish();
@@ -1354,14 +1568,21 @@ pub fn pack_targets_minified(
 }
 
 pub fn check_files(path: &str) -> CheckReport {
-    match frontend::check::check_package(std::path::Path::new(path)) {
+    let checked = frontend::check::check_package_with_dump_and_graph(std::path::Path::new(path), None);
+    let snapshot = checked.graph.as_ref().map(|g| report::GraphSnapshot {
+        root: g.root.clone(),
+        files: g.files.clone(),
+    });
+    match checked.result {
         Ok(warnings) => CheckReport {
             errors: Vec::new(),
             warnings,
+            snapshot,
         },
         Err(errors) => CheckReport {
             errors,
             warnings: Vec::new(),
+            snapshot,
         },
     }
 }
@@ -1371,10 +1592,12 @@ pub fn check_files_opt(path: &str, opt_level: u8) -> CheckReport {
         Ok(prog) => CheckReport {
             errors: Vec::new(),
             warnings: prog.warnings,
+            snapshot: None,
         },
         Err(errors) => CheckReport {
             errors,
             warnings: Vec::new(),
+            snapshot: None,
         },
     }
 }
@@ -1540,18 +1763,18 @@ pub fn run_files_cfg(
         }
     }
     let _assert_strict = AssertStrictGuard::enter();
-    let mut prog = match load_program_cfg(path, opt_level, entry, cfg) {
+    let mut prog = match load_program_cfg_failure(path, opt_level, entry, cfg) {
         Ok(p) => p,
-        Err(errors) => {
+        Err(failure) => {
             return RunResult {
-                outcome: RunOutcome::Compile(errors),
+                outcome: RunOutcome::Compile(failure),
                 output: Vec::new(),
             };
         }
     };
     if let Err(e) = set_native_search_paths(path, prefer, &prog.native_libs) {
         return RunResult {
-            outcome: RunOutcome::Compile(vec![e]),
+            outcome: RunOutcome::Compile(report::CompileFailure::new(vec![e], None)),
             output: Vec::new(),
         };
     }
@@ -1679,7 +1902,7 @@ pub fn run_files_cfg(
                 Err(e) => {
                     prog.profiler.stop();
                     return RunResult {
-                        outcome: RunOutcome::Compile(vec![e]),
+                        outcome: RunOutcome::Compile(report::CompileFailure::new(vec![e], None)),
                         output: Vec::new(),
                     };
                 }
@@ -1781,7 +2004,7 @@ pub fn run_files_cfg(
                                     omitted_frames,
                                 }
                             }
-                            None => RunOutcome::Compile(vec![e]),
+                            None => RunOutcome::Compile(report::CompileFailure::new(vec![e], None)),
                         },
                     },
                 }
@@ -1815,7 +2038,7 @@ pub fn run_files_cfg(
                                     omitted_frames,
                                 }
                             }
-                            None => RunOutcome::Compile(vec![e]),
+                            None => RunOutcome::Compile(report::CompileFailure::new(vec![e], None)),
                         },
                     },
                 }
@@ -1851,12 +2074,49 @@ pub fn build_files_cfg(
     target: Option<&str>,
     cfg: &CompileConfig,
 ) -> Result<Vec<u8>, Vec<Diagnostic>> {
-    let mut out = build_files_staged_units(path, entry, release, opt_level, target, cfg, Some(1), false)?.objects;
+    build_files_cfg_failure(path, entry, release, opt_level, target, cfg)
+        .map_err(|f| f.into_diags())
+}
+
+pub fn build_files_cfg_with_graph_failure(
+    graph: frontend::modules::ModuleGraph,
+    path: &str,
+    entry: &str,
+    release: bool,
+    opt_level: u8,
+    target: Option<&str>,
+    cfg: &CompileConfig,
+) -> Result<Vec<u8>, report::CompileFailure> {
+    let mut out = build_files_staged_units(path, entry, release, opt_level, target, cfg, Some(1), false, Some(graph))?.objects;
     if out.len() != 1 {
-        return Err(vec![Diagnostic::new(
-            Code::E108,
-            "single-object emit produced multiple units",
-        )]);
+        return Err(report::CompileFailure::new(
+            vec![Diagnostic::new(
+                Code::E108,
+                "single-object emit produced multiple units",
+            )],
+            None,
+        ));
+    }
+    Ok(out.pop().unwrap_or_default())
+}
+
+pub fn build_files_cfg_failure(
+    path: &str,
+    entry: &str,
+    release: bool,
+    opt_level: u8,
+    target: Option<&str>,
+    cfg: &CompileConfig,
+) -> Result<Vec<u8>, report::CompileFailure> {
+    let mut out = build_files_staged_units(path, entry, release, opt_level, target, cfg, Some(1), false, None)?.objects;
+    if out.len() != 1 {
+        return Err(report::CompileFailure::new(
+            vec![Diagnostic::new(
+                Code::E108,
+                "single-object emit produced multiple units",
+            )],
+            None,
+        ));
     }
     Ok(out.pop().unwrap_or_default())
 }
@@ -1900,7 +2160,33 @@ pub fn build_files_staged_cfg(
     cfg: &CompileConfig,
     emit_bitcode: bool,
 ) -> Result<BuildOutput, Vec<Diagnostic>> {
-    build_files_staged_units(path, entry, release, opt_level, target, cfg, None, emit_bitcode)
+    build_files_staged_cfg_failure(path, entry, release, opt_level, target, cfg, emit_bitcode)
+        .map_err(|f| f.into_diags())
+}
+
+pub fn build_files_staged_cfg_failure(
+    path: &str,
+    entry: &str,
+    release: bool,
+    opt_level: u8,
+    target: Option<&str>,
+    cfg: &CompileConfig,
+    emit_bitcode: bool,
+) -> Result<BuildOutput, report::CompileFailure> {
+    build_files_staged_units(path, entry, release, opt_level, target, cfg, None, emit_bitcode, None)
+}
+
+pub fn build_files_staged_cfg_with_graph_failure(
+    graph: frontend::modules::ModuleGraph,
+    path: &str,
+    entry: &str,
+    release: bool,
+    opt_level: u8,
+    target: Option<&str>,
+    cfg: &CompileConfig,
+    emit_bitcode: bool,
+) -> Result<BuildOutput, report::CompileFailure> {
+    build_files_staged_units(path, entry, release, opt_level, target, cfg, None, emit_bitcode, Some(graph))
 }
 
 fn build_files_staged_units(
@@ -1912,9 +2198,13 @@ fn build_files_staged_units(
     cfg: &CompileConfig,
     units_override: Option<usize>,
     emit_bitcode: bool,
-) -> Result<BuildOutput, Vec<Diagnostic>> {
+    prebuilt: Option<frontend::modules::ModuleGraph>,
+) -> Result<BuildOutput, report::CompileFailure> {
     let opt_level = if release { opt_level.max(1) } else { opt_level };
-    let mut prog = load_program_cfg(path, opt_level, entry, cfg)?;
+    let mut prog = match prebuilt {
+        Some(g) => load_program_cfg_with_graph_failure(g, path, opt_level, entry, cfg)?,
+        None => load_program_cfg_failure(path, opt_level, entry, cfg)?,
+    };
     trim_process_heap();
     let entry = resolve_entry(&prog.lir, entry);
     let native_symbols: Vec<String> = lir::instr::used_native_symbols(
@@ -1943,7 +2233,7 @@ fn build_files_staged_units(
     prog.profiler.start("codegen");
     if emit_bitcode {
         let bytes = llvm::codegen::emit_bitcode(&prog.lir, "rnx_module", entry, opt, target)
-            .map_err(|e| vec![e])?;
+            .map_err(|e| report::CompileFailure::new(vec![e], None))?;
         prog.profiler.stop();
         prog.profiler.finish();
         let stages = prog
@@ -2006,7 +2296,7 @@ fn build_files_staged_units(
                 units,
                 Some(&cache),
             )
-            .map_err(|e| vec![e])
+            .map_err(|e| report::CompileFailure::new(vec![e], None))
         }
         None => llvm::codegen::emit_objects(
             &prog.lir,
@@ -2017,7 +2307,7 @@ fn build_files_staged_units(
             debug,
             units,
         )
-        .map_err(|e| vec![e]),
+        .map_err(|e| report::CompileFailure::new(vec![e], None)),
     };
     prog.profiler.stop();
     let out = out?;
@@ -2443,7 +2733,7 @@ pub enum TestBackend {
 
 pub enum TestOutcome {
     Completed { output: Vec<String>, failed: i64 },
-    Compile(Vec<Diagnostic>),
+    Compile(report::CompileFailure),
     Runtime(String),
 }
 
@@ -2553,35 +2843,49 @@ pub fn load_test_program_cfg(
     opt_level: u8,
     cfg: &CompileConfig,
 ) -> Result<(lir::instr::Module, frontend::profiler::PassProfiler), Vec<Diagnostic>> {
+    load_test_program_cfg_failure(pkg_root, filter, exact, opt_level, cfg).map_err(|f| f.into_diags())
+}
+
+pub fn load_test_program_cfg_failure(
+    pkg_root: &std::path::Path,
+    filter: Option<&str>,
+    exact: bool,
+    opt_level: u8,
+    cfg: &CompileConfig,
+) -> Result<(lir::instr::Module, frontend::profiler::PassProfiler), report::CompileFailure> {
     let mut profiler = cfg.profiler();
     profiler.start("lex_parse");
     let config = frontend::project::ProjectConfig::load_from_dir(pkg_root)
-        .map_err(|e| vec![e])?
+        .map_err(|e| report::CompileFailure::new(vec![e], None))?
         .ok_or_else(|| {
-            vec![Diagnostic::new(
-                Code::E108,
-                format!("{}: missing [project] section", pkg_root.display()),
-            )]
+            report::CompileFailure::new(
+                vec![Diagnostic::new(
+                    Code::E108,
+                    format!("{}: missing [project] section", pkg_root.display()),
+                )],
+                None,
+            )
         })?;
     let entry = config.main_path(pkg_root);
-    let extra = discover_test_files(pkg_root).map_err(|e| vec![e])?;
-    let graph = frontend::modules::ModuleGraph::build_collecting_extra_parallel(&entry, &extra, cfg.jobs)?;
-    let module = match graph.resolve() {
-        Ok(m) => m,
-        Err(e) => return Err(vec![e]),
-    };
-    profiler.stop();
-    let base_dir = runtime::comptime::base_dir_for(&graph.root);
-    let mut total_lines = 0;
-    for f in &graph.files {
-        if let Ok(src) = std::fs::read_to_string(&f.path) {
-            total_lines += src.lines().count();
+    let extra = discover_test_files(pkg_root)
+        .map_err(|e| report::CompileFailure::new(vec![e], None))?;
+    let graph = frontend::modules::ModuleGraph::build_collecting_extra_parallel(&entry, &extra, cfg.jobs)
+        .map_err(|errs| report::CompileFailure::new(errs, None))?;
+    let snapshot = Some(report::GraphSnapshot::from_graph(&graph));
+    let root_pre = graph.root.clone();
+    let total_lines_pre = cfg.time_passes.then(|| {
+        let mut n = 0;
+        for f in &graph.files {
+            if let Ok(src) = std::fs::read_to_string(&f.path) {
+                n += src.lines().count();
+            }
         }
-    }
-    profiler.set_lines(total_lines);
-    profiler.start("typecheck");
-    let mut module = module;
-    let display_files: Vec<(String, String)> = graph
+        n
+    });
+    let decl_files_pre = frontend::modules::merged_decl_files(&graph);
+    let runtime_diags_pre = frontend::security::verify_runtime_imports(&graph);
+    let isolation_diags_pre = graph.isolation_errors();
+    let display_files_pre: Vec<(String, String)> = graph
         .files
         .iter()
         .map(|f| {
@@ -2594,10 +2898,22 @@ pub fn load_test_program_cfg(
             (f.key.clone(), display)
         })
         .collect();
+    let module = match graph.resolve_owned() {
+        Ok(m) => m,
+        Err(e) => return Err(report::CompileFailure::new(vec![e], snapshot.clone())),
+    };
+    profiler.stop();
+    let base_dir = runtime::comptime::base_dir_for(&root_pre);
+    if let Some(total_lines) = total_lines_pre {
+        profiler.set_lines(total_lines);
+    }
+    profiler.start("typecheck");
+    let mut module = module;
+    let display_files = display_files_pre;
     if let Err(e) =
         frontend::harness::generate_test_harness(&mut module, filter, exact, &display_files)
     {
-        return Err(vec![e]);
+        return Err(report::CompileFailure::new(vec![e], snapshot.clone()));
     }
     let dump = runtime::comptime::dump_dir_for(&base_dir, cfg.expand_macros);
     let exp_diags = crate::comptime::expand_all(&mut module, &base_dir, dump, Some(&mut profiler));
@@ -2608,27 +2924,27 @@ pub fn load_test_program_cfg(
         }
     }
     if !exp_errs.is_empty() {
-        return Err(exp_errs);
+        return Err(report::CompileFailure::new(exp_errs, snapshot.clone()));
     }
     let mut errors = frontend::desugar::desugar(&mut module);
     if errors.is_empty() {
-        let decl_files = frontend::modules::merged_decl_files(&graph);
+        let decl_files = decl_files_pre;
         let surface = config.cabi_path(pkg_root).filter(|p| p.is_file());
         for d in frontend::semantic::check_with_files_and_surface(&module, &decl_files, surface.as_deref()) {
             if !d.code.is_warning() {
                 errors.push(d);
             }
         }
-        errors.extend(frontend::security::verify_runtime_imports(&graph));
+        errors.extend(runtime_diags_pre);
     }
     profiler.stop();
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(report::CompileFailure::new(errors, snapshot.clone()));
     }
     profiler.start("lower");
     let lowered = match lir::lower::lower_parallel(&module, cfg.jobs) {
         Ok(l) => l,
-        Err(e) => return Err(vec![e]),
+        Err(e) => return Err(report::CompileFailure::new(vec![e], snapshot.clone())),
     };
     profiler.stop();
     profiler.start("opt_pipeline");
@@ -2640,10 +2956,10 @@ pub fn load_test_program_cfg(
     errors.extend(lir::verify::verify_parallel(&lowered, cfg.jobs));
     profiler.stop();
     if errors.is_empty() {
-        errors.extend(graph.isolation_errors());
+        errors.extend(isolation_diags_pre);
     }
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(report::CompileFailure::new(errors, snapshot.clone()));
     }
     Ok((lowered, profiler))
 }
@@ -2669,8 +2985,7 @@ pub fn run_test_harness_cfg(
     profiler.start("codegen");
     let outcome = match backend {
         TestBackend::Interpreter => {
-            let leaked: &'static lir::instr::Module = Box::leak(Box::new(lowered));
-            let mut machine = runtime::machine::Machine::new(leaked);
+            let mut machine = runtime::machine::Machine::new(&lowered);
             profiler.stop();
             profiler.start("exec");
             let outcome = match machine.call("Main", Vec::new()) {
@@ -2700,7 +3015,7 @@ pub fn run_test_harness_cfg(
                 }
                 Err(e) => {
                     profiler.stop();
-                    return TestOutcome::Compile(vec![e]);
+                    return TestOutcome::Compile(report::CompileFailure::new(vec![e], None));
                 }
             };
             if cfg.perf_map {

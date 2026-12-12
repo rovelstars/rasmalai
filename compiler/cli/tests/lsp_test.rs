@@ -57,7 +57,7 @@ impl Session {
 fn initialize(session: &mut Session) {
     session.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
     let response = session.recv();
-    assert_eq!(response["result"]["capabilities"]["textDocumentSync"], serde_json::Value::from(1), "{response}");
+    assert_eq!(response["result"]["capabilities"]["textDocumentSync"], serde_json::Value::from(2), "{response}");
     session.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
 }
 

@@ -1,4 +1,6 @@
-use diagnostics::{JsonDiagnostic};
+use diagnostics::JsonDiagnostic;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub struct CheckOutcome {
@@ -252,16 +254,20 @@ pub fn run_check(
             continue;
         }
         let name = package_name(entry, member.as_deref());
-        let (diags, is_err) = match frontend::check::check_package_with_dump(entry, expand_macros.then(|| entry_parent(entry).join(".rnx-cache").join("expansions"))) {
+        let checked = frontend::check::check_package_with_dump_and_graph(entry, expand_macros.then(|| entry_parent(entry).join(".rnx-cache").join("expansions")));
+        let frontend::check::PackageCheckResult { result, graph, module: lower_module } = checked;
+        let (diags, is_err) = match result {
             Ok(warnings) => (warnings, false),
             Err(errors) => (errors, true),
         };
-        let graph = match crate::cabi_surface_for(entry) {
-            Some(surface) => {
-                frontend::modules::ModuleGraph::build_collecting_extra(entry, &[surface]).ok()
-            }
-            None => frontend::modules::ModuleGraph::build(entry).ok(),
-        };
+        let snapshot = graph.as_ref().map(|g| crate::report::GraphSnapshot {
+            root: g.root.clone(),
+            files: g.files.clone(),
+        });
+        let decl_files = graph
+            .as_ref()
+            .map(|g| g.decl_files.clone())
+            .unwrap_or_default();
         let (lenient_files, mut lenient_failed) = match &graph {
             Some(_) => (Vec::new(), Vec::new()),
             None => match frontend::project::find_project_root(entry) {
@@ -269,8 +275,12 @@ pub fn run_check(
                 None => crate::report::discover_files(entry),
             },
         };
-        let sources = match &graph {
-            Some(g) => crate::report::load_sources(g),
+        let sources: Vec<(PathBuf, String)> = match &graph {
+            Some(g) => g
+                .files
+                .iter()
+                .map(|(p, _)| (p.clone(), std::fs::read_to_string(p).unwrap_or_default()))
+                .collect(),
             None => lenient_files
                 .iter()
                 .map(|(p, s, _)| (p.clone(), s.clone()))
@@ -279,41 +289,37 @@ pub fn run_check(
         let mut lower_diags: Vec<diagnostics::Diagnostic> = Vec::new();
         let mut boundary: Vec<frontend::unsafe_taint::Boundary> = Vec::new();
         if !is_err {
-            if let Some(g) = &graph {
-                match g.resolve() {
-                    Ok(mut module) => {
-                        boundary = frontend::unsafe_taint::boundary_map(&module);
-                        frontend::harness::strip_tests(&mut module);
-                        frontend::harness::strip_benches(&mut module);
-                        let base = entry_parent(entry);
-                        let mut opts = frontend::macros::MacroOptions::new(base);
-                        let mut staged =
-                            frontend::macros::expand_syntax(&mut module, &mut opts);
-                        if staged.iter().all(|d| d.code.is_warning()) {
-                            staged.extend(frontend::macros::expand_comptime(
-                                &mut module,
-                                &mut opts,
-                                None,
-                            ));
-                        }
-                        if staged.iter().all(|d| d.code.is_warning()) {
-                            staged.extend(frontend::desugar::desugar(&mut module));
-                            match lir::lower::lower(&module) {
-                                Ok(lowered) => staged.extend(lir::verify::verify(&lowered)),
-                                Err(e) => staged.push(e),
-                            }
-                        }
-                        lower_diags = staged;
-                    }
-                    Err(e) => lower_diags.push(e),
+            if let Some(mut module) = lower_module {
+                boundary = frontend::unsafe_taint::boundary_map(&module);
+                frontend::harness::strip_tests(&mut module);
+                frontend::harness::strip_benches(&mut module);
+                let base = entry_parent(entry);
+                let mut opts = frontend::macros::MacroOptions::new(base);
+                let mut staged =
+                    frontend::macros::expand_syntax(&mut module, &mut opts);
+                if staged.iter().all(|d| d.code.is_warning()) {
+                    staged.extend(frontend::macros::expand_comptime(
+                        &mut module,
+                        &mut opts,
+                        None,
+                    ));
                 }
+                if staged.iter().all(|d| d.code.is_warning()) {
+                    staged.extend(frontend::desugar::desugar(&mut module));
+                    match lir::lower::lower(&module) {
+                        Ok(lowered) => staged.extend(lir::verify::verify(&lowered)),
+                        Err(e) => staged.push(e),
+                    }
+                }
+                lower_diags = staged;
             }
         }
         let mut target_failed = is_err;
+        let mut line_indexes: BTreeMap<usize, diagnostics::LineIndex> = BTreeMap::new();
         for diag in diags.iter().chain(lower_diags.iter()) {
-            let (attr, lenient_src) = match &graph {
-                Some(g) => {
-                    let a = crate::report::attribute(g, &sources, diag);
+            let (attr, lenient_src) = match &snapshot {
+                Some(snap) => {
+                    let a = crate::report::attribute_snapshot(snap, &sources, diag, &mut line_indexes);
                     (a, None)
                 }
                 None => {
@@ -340,9 +346,9 @@ pub fn run_check(
                     message: diag.message.clone(),
                 });
             } else {
-                let src = match &lenient_src {
-                    Some(s) => s.clone(),
-                    None => crate::report::source_for(&sources, &attr.path),
+                let src: Cow<'_, str> = match &lenient_src {
+                    Some(s) => Cow::Borrowed(s.as_str()),
+                    None => Cow::Borrowed(crate::report::source_for(&sources, &attr.path)),
                 };
                 stderr.push_str(&crate::report::render_diagnostic(&theme, diag, &attr, &src));
             }
@@ -351,10 +357,7 @@ pub fn run_check(
             }
         }
         if !json && !quiet && !boundary.is_empty() {
-            let decl_files = graph
-                .as_ref()
-                .map(|g| frontend::modules::merged_decl_files(g))
-                .unwrap_or_default();
+            let decl_files = &decl_files;
             for b in &boundary {
                 let path = decl_files
                     .get(&(b.span.start, b.span.end))

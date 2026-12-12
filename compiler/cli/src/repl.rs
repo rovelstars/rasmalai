@@ -42,7 +42,7 @@ pub struct ReplSession {
     session_id: u64,
     verbose: bool,
     stats: ReplStats,
-    cached_lir: Option<lir::instr::Module>,
+    cached_lir: Option<std::sync::Arc<lir::instr::Module>>,
     base_module: Option<A::Module>,
 }
 
@@ -358,6 +358,7 @@ impl Rewriter<'_> {
                     self.rewrite_expr(x);
                 }
             }
+            A::Expr::Bytes(_) => {}
             A::Expr::Array(elems) => {
                 for el in elems {
                     self.rewrite_expr(&mut el.expr);
@@ -464,7 +465,32 @@ impl ReplSession {
         self.base_module = None;
     }
 
+    fn source_is_std_only(source: &str) -> bool {
+        match frontend::parser::Parser::parse_module_all(source) {
+            Ok(m) => frontend::modules::module_sources(&m.decls)
+                .iter()
+                .all(|(spec, _)| frontend::modules::is_std_spec(spec)),
+            Err(_) => false,
+        }
+    }
+
+    fn finish_parse(
+        &mut self,
+        g: frontend::modules::ModuleGraph,
+    ) -> Result<(A::Module, usize), Vec<String>> {
+        let root_count = g.files.iter().find(|f| f.path == g.root).map(|f| f.module.decls.len()).unwrap_or(0);
+        let mut m = g.resolve_owned().map_err(|e| vec![e]).map_err(|e| self.render_errors(&e))?;
+        frontend::harness::strip_tests(&mut m);
+        frontend::harness::strip_benches(&mut m);
+        Ok((m, root_count))
+    }
+
     fn parse_pre_desugar(&mut self, source: &str) -> Result<(A::Module, usize), Vec<String>> {
+        if source.trim().is_empty() && Self::source_is_std_only(source) {
+            let g = frontend::modules::ModuleGraph::from_source_graph(source)
+                .map_err(|e| self.render_errors(&[e]))?;
+            return self.finish_parse(g);
+        }
         let dir = ScratchDir::new(std::env::temp_dir().join(format!(
             "rnx-repl-{}-{}-{}",
             std::process::id(),
@@ -476,19 +502,16 @@ impl ReplSession {
             .map_err(|e| vec![err(format!("repl tempdir: {e}"))])
             .map_err(|e| self.render_errors(&e))?;
         let file = dir.path.join("repl.rnx");
-        // `render_compile_errors` reads the source back off disk to point at
-        // the offending line, so the diagnostics have to be rendered here,
-        // while `dir` is still on disk. Callers get lines, not diagnostics.
+        // The no-snapshot fallback in `render_compile_failure` reads the
+        // source back off disk to point at the offending line, so the
+        // diagnostics have to be rendered here, while `dir` is still on
+        // disk. Callers get lines, not diagnostics.
         std::fs::write(&file, source)
             .map_err(|e| vec![err(format!("repl write: {e}"))])
             .map_err(|e| self.render_errors(&e))?;
         let g = frontend::modules::ModuleGraph::build_collecting_reuse_deps(&file)
             .map_err(|e| self.render_errors(&e))?;
-        let root_count = g.files.iter().find(|f| f.path == g.root).map(|f| f.module.decls.len()).unwrap_or(0);
-        let mut m = g.resolve().map_err(|e| vec![e]).map_err(|e| self.render_errors(&e))?;
-        frontend::harness::strip_tests(&mut m);
-        frontend::harness::strip_benches(&mut m);
-        Ok((m, root_count))
+        self.finish_parse(g)
     }
 
     fn parse_raw(&mut self, source: &str) -> Result<A::Module, Vec<String>> {
@@ -505,7 +528,8 @@ impl ReplSession {
         self.stats.errors += 1;
         let theme = diagnostics::theme::AuraTheme::active();
         let path = std::path::Path::new("repl.rnx");
-        crate::report::render_compile_errors(&theme, path, errs)
+        let failure = crate::report::CompileFailure::new(errs.to_vec(), None);
+        crate::report::render_compile_failure(&theme, path, &failure)
             .to_string()
             .lines()
             .map(|l| l.to_string())
@@ -542,8 +566,16 @@ impl ReplSession {
             Ok(m) => m,
             Err(es) => return ReplOut::Lines(self.render_errors(&es)),
         };
+        let runtime_rejections: Vec<diagnostics::Diagnostic> =
+            frontend::security::collect_runtime_imports(&block)
+                .iter()
+                .map(|r| {
+                    frontend::security::runtime_frame_rejection(&r.module, &r.symbol, r.span)
+                })
+                .collect();
         let mut module;
         let new_start;
+        let mut parsed_part: Option<Vec<A::Spanned<A::Decl>>> = None;
         if block.decls.iter().any(|d| matches!(d.node, A::Decl::Import(_))) {
             let candidate = if self.defs.is_empty() {
                 t.to_string()
@@ -560,6 +592,7 @@ impl ReplSession {
         } else {
             module = self.base_module.clone().expect("base module initialized above");
             new_start = module.decls.len();
+            parsed_part = Some(block.decls.clone());
             module.decls.extend(block.decls);
         }
         tick(&mut step, "parse");
@@ -586,13 +619,7 @@ impl ReplSession {
                 sem_errs.push(d);
             }
         }
-        if let Ok(user) = frontend::parser::Parser::parse_module(t) {
-            for r in frontend::security::collect_runtime_imports(&user) {
-                sem_errs.push(frontend::security::runtime_frame_rejection(
-                    &r.module, &r.symbol, r.span,
-                ));
-            }
-        }
+        sem_errs.extend(runtime_rejections);
         tick(&mut step, "semantic");
         if !sem_errs.is_empty() {
             return ReplOut::Lines(self.render_errors(&sem_errs));
@@ -604,7 +631,7 @@ impl ReplSession {
             .chain(std::iter::once(EVAL_FN.to_string()))
             .collect();
         let lowered = match self.cached_lir.as_ref() {
-            Some(prev) => lir::lower::lower_incremental(&module, prev.clone(), &changed),
+            Some(prev) => lir::lower::lower_incremental(&module, prev.as_ref().clone(), &changed),
             None => lir::lower::lower(&module),
         };
         let lowered = match lowered {
@@ -615,13 +642,14 @@ impl ReplSession {
         if let Some(e) = lir::verify::verify(&lowered).into_iter().next() {
             return ReplOut::Lines(self.render_errors(&[e]));
         }
+        let lowered = std::sync::Arc::new(lowered);
         self.cached_lir = Some(lowered.clone());
         let mut out = match self.sync(&lowered, &prepared.ast_fns, &module) {
             Ok(v) => v,
             Err(e) => return ReplOut::Lines(self.render_errors(&[e])),
         };
         tick(&mut step, "sync");
-        self.commit_defs(t, &prepared);
+        self.commit_defs(t, &prepared, parsed_part);
         self.refresh_records(&module, &prepared.ast_fns);
         if prepared.has_eval {
             match self.run_eval(&lowered) {
@@ -638,7 +666,12 @@ impl ReplSession {
         ReplOut::Lines(out)
     }
 
-    fn commit_defs(&mut self, block: &str, prepared: &Prepared) {
+    fn commit_defs(
+        &mut self,
+        block: &str,
+        prepared: &Prepared,
+        parsed_part: Option<Vec<A::Spanned<A::Decl>>>,
+    ) {
         let part = match prepared.eval_off {
             Some(off) => block.get(..off).unwrap_or("").trim_end(),
             None => block.trim_end(),
@@ -650,7 +683,18 @@ impl ReplSession {
                 self.defs.push('\n');
                 self.defs.push_str(part);
             }
-            if let (Ok(m), Some(base)) = (frontend::parser::Parser::parse_module(part), self.base_module.as_mut()) {
+            if let Some(decls) = parsed_part {
+                if let Some(base) = self.base_module.as_mut() {
+                    let off = prepared.eval_off.map(|o| o as u32);
+                    base.decls.extend(
+                        decls
+                            .into_iter()
+                            .filter(|d| off.is_none_or(|o| d.span.start < o)),
+                    );
+                }
+            } else if let (Ok(m), Some(base)) =
+                (frontend::parser::Parser::parse_module(part), self.base_module.as_mut())
+            {
                 base.decls.extend(m.decls);
             }
         }

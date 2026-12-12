@@ -1,5 +1,6 @@
 use diagnostics::{line_col, Code, Diagnostic, Span};
-use std::collections::BTreeSet;
+use diagnostics::LineIndex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub struct Attributed {
@@ -71,7 +72,26 @@ fn exact_spans(modules: &[(&PathBuf, &frontend::ast::Module)], span: Span) -> Ve
 fn tightest_span(
     modules: &[(&PathBuf, &frontend::ast::Module)],
     offset: u32,
+    preferred: Option<usize>,
 ) -> Option<(usize, u32)> {
+    if let Some(pref) = preferred.filter(|p| *p < modules.len())
+        && let Some(module) = modules.get(pref).map(|(_, m)| *m)
+    {
+        let mut best_len: Option<u32> = None;
+        for decl in &module.decls {
+            for cand in decl_spans(decl) {
+                if cand.start <= offset && offset <= cand.end {
+                    let len = cand.end.saturating_sub(cand.start);
+                    if best_len.is_none_or(|held| len < held) {
+                        best_len = Some(len);
+                    }
+                }
+            }
+        }
+        if let Some(len) = best_len {
+            return Some((pref, len));
+        }
+    }
     let mut best: Option<(usize, u32)> = None;
     let mut tied = false;
     for (i, (_, module)) in modules.iter().enumerate() {
@@ -104,12 +124,22 @@ pub fn attribute(
     sources: &[(PathBuf, String)],
     diag: &Diagnostic,
 ) -> Attributed {
+    attribute_with_indexes(graph, sources, diag, &mut BTreeMap::new())
+}
+
+pub fn attribute_with_indexes(
+    graph: &frontend::modules::ModuleGraph,
+    sources: &[(PathBuf, String)],
+    diag: &Diagnostic,
+    indexes: &mut BTreeMap<usize, LineIndex>,
+) -> Attributed {
     let span = diag.span;
     let offset = span.map(|s| s.start).unwrap_or(0);
     if let Some(tagged) = diag.file.as_ref() {
-        let src = source_for(sources, tagged);
-        if !src.is_empty() || sources.iter().any(|(p, _)| p == tagged) {
-            let (line, col) = line_col(&src, offset);
+        if let Some(idx) = sources.iter().position(|(p, _)| p == tagged) {
+            let src = &sources[idx].1;
+            let index = indexes.entry(idx).or_insert_with(|| LineIndex::new(src));
+            let (line, col) = index.line_col(src, offset);
             return Attributed {
                 path: tagged.clone(),
                 display: relative_display(tagged),
@@ -123,11 +153,6 @@ pub fn attribute(
         .iter()
         .map(|f| (&f.path, &f.module))
         .collect();
-    // Bare spans from whole-program codegen are entry-file coordinates, so
-    // raw offsets must never be compared across files: minified stdlib
-    // decls sit at small offsets and would steal every enclosure test.
-    // Exact hits still route genuinely-std spans; otherwise only project
-    // files compete, falling back to the entry itself.
     let is_std = |p: &PathBuf| p.starts_with("@std/");
     let file_idx = match span.and_then(|s| exact_span(&modules, s)) {
         Some(i) => i,
@@ -138,7 +163,12 @@ pub fn attribute(
                 .copied()
                 .collect();
             let offset = span.map(|s| s.start).unwrap_or(0);
-            match tightest_span(&local, offset) {
+            let preferred = diag
+                .file
+                .as_ref()
+                .and_then(|tagged| local.iter().position(|(p, _)| *p == tagged))
+                .or_else(|| local.iter().position(|(p, _)| *p == &graph.root));
+            match tightest_span(&local, offset, preferred) {
                 Some((i, _)) => modules
                     .iter()
                     .position(|(p, _)| *p == local[i].0)
@@ -150,22 +180,22 @@ pub fn attribute(
             }
         }
     };
-    let (path, src) = match sources.get(file_idx) {
-        Some(entry) => entry.clone(),
-        None => {
-            let root = &graph.root;
-            return Attributed {
-                path: root.clone(),
-                display: relative_display(root),
-                line: 1,
-                col: 1,
-            };
-        }
+    let Some((path, src)) = sources.get(file_idx) else {
+        let root = &graph.root;
+        return Attributed {
+            path: root.clone(),
+            display: relative_display(root),
+            line: 1,
+            col: 1,
+        };
     };
-    let (line, col) = line_col(&src, offset);
+    let index = indexes
+        .entry(file_idx)
+        .or_insert_with(|| LineIndex::new(src));
+    let (line, col) = index.line_col(src, offset);
     Attributed {
         path: path.clone(),
-        display: relative_display(&path),
+        display: relative_display(path),
         line,
         col,
     }
@@ -179,12 +209,233 @@ pub fn load_sources(graph: &frontend::modules::ModuleGraph) -> Vec<(PathBuf, Str
         .collect()
 }
 
-pub fn source_for(sources: &[(PathBuf, String)], path: &Path) -> String {
+#[derive(Clone, Debug)]
+pub struct GraphSnapshot {
+    pub root: PathBuf,
+    pub files: Vec<(PathBuf, Vec<Span>)>,
+}
+
+impl GraphSnapshot {
+    pub fn from_graph(graph: &frontend::modules::ModuleGraph) -> GraphSnapshot {
+        GraphSnapshot {
+            root: graph.root.clone(),
+            files: graph
+                .files
+                .iter()
+                .map(|f| {
+                    (
+                        f.path.clone(),
+                        f.module.decls.iter().flat_map(decl_spans).collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CompileFailure {
+    pub diags: Vec<Diagnostic>,
+    pub snapshot: Option<GraphSnapshot>,
+    pub sources: Vec<(PathBuf, String)>,
+}
+
+impl CompileFailure {
+    pub fn new(diags: Vec<Diagnostic>, snapshot: Option<GraphSnapshot>) -> CompileFailure {
+        let sources = match &snapshot {
+            Some(snap) => snap
+                .files
+                .iter()
+                .map(|(p, _)| (p.clone(), std::fs::read_to_string(p).unwrap_or_default()))
+                .collect(),
+            None => Vec::new(),
+        };
+        CompileFailure {
+            diags,
+            snapshot,
+            sources,
+        }
+    }
+
+    pub fn into_diags(self) -> Vec<Diagnostic> {
+        self.diags
+    }
+}
+
+fn exact_spans_in(lists: &[Vec<Span>], span: Span) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (i, spans) in lists.iter().enumerate() {
+        if spans
+            .iter()
+            .any(|cand| cand.start == span.start && cand.end == span.end)
+        {
+            out.push(i);
+        }
+    }
+    out
+}
+
+fn tightest_span_in(
+    lists: &[Vec<Span>],
+    offset: u32,
+    preferred: Option<usize>,
+) -> Option<(usize, u32)> {
+    if let Some(pref) = preferred.filter(|p| *p < lists.len())
+        && let Some(spans) = lists.get(pref)
+    {
+        let mut best_len: Option<u32> = None;
+        for cand in spans {
+            if cand.start <= offset && offset <= cand.end {
+                let len = cand.end.saturating_sub(cand.start);
+                if best_len.is_none_or(|held| len < held) {
+                    best_len = Some(len);
+                }
+            }
+        }
+        if let Some(len) = best_len {
+            return Some((pref, len));
+        }
+    }
+    let mut best: Option<(usize, u32)> = None;
+    let mut tied = false;
+    for (i, spans) in lists.iter().enumerate() {
+        for cand in spans {
+            if cand.start <= offset && offset <= cand.end {
+                let len = cand.end.saturating_sub(cand.start);
+                match best {
+                    Some((_, best_len)) if best_len < len => {}
+                    Some((_, best_len)) if best_len == len => {
+                        tied = true;
+                    }
+                    _ => {
+                        best = Some((i, len));
+                        tied = false;
+                    }
+                }
+            }
+        }
+    }
+    match (best, tied) {
+        (Some(_), true) => None,
+        (best, _) => best,
+    }
+}
+
+pub fn attribute_snapshot(
+    snapshot: &GraphSnapshot,
+    sources: &[(PathBuf, String)],
+    diag: &Diagnostic,
+    indexes: &mut BTreeMap<usize, LineIndex>,
+) -> Attributed {
+    let span = diag.span;
+    let offset = span.map(|s| s.start).unwrap_or(0);
+    if let Some(tagged) = diag.file.as_ref() {
+        if let Some(idx) = sources.iter().position(|(p, _)| p == tagged) {
+            let src = &sources[idx].1;
+            let index = indexes.entry(idx).or_insert_with(|| LineIndex::new(src));
+            let (line, col) = index.line_col(src, offset);
+            return Attributed {
+                path: tagged.clone(),
+                display: relative_display(tagged),
+                line,
+                col,
+            };
+        }
+    }
+    let lists: Vec<Vec<Span>> = snapshot.files.iter().map(|(_, s)| s.clone()).collect();
+    let is_std = |p: &PathBuf| p.starts_with("@std/");
+    let file_idx = match span.and_then(|s| exact_spans_in(&lists, s).into_iter().next()) {
+        Some(i) => i,
+        None => {
+            let local_idx: Vec<usize> = snapshot
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, (p, _))| !is_std(p))
+                .map(|(i, _)| i)
+                .collect();
+            let local_lists: Vec<Vec<Span>> =
+                local_idx.iter().map(|&i| lists[i].clone()).collect();
+            let preferred = diag
+                .file
+                .as_ref()
+                .and_then(|tagged| {
+                    local_idx
+                        .iter()
+                        .position(|&i| &snapshot.files[i].0 == tagged)
+                })
+                .or_else(|| {
+                    local_idx
+                        .iter()
+                        .position(|&i| snapshot.files[i].0 == snapshot.root)
+                });
+            match tightest_span_in(&local_lists, offset, preferred) {
+                Some((i, _)) => snapshot
+                    .files
+                    .iter()
+                    .position(|(p, _)| p == &snapshot.files[local_idx[i]].0)
+                    .unwrap_or(local_idx[i]),
+                None => sources
+                    .iter()
+                    .position(|(p, _)| p == &snapshot.root)
+                    .unwrap_or(0),
+            }
+        }
+    };
+    let Some((path, src)) = sources.get(file_idx) else {
+        let root = &snapshot.root;
+        return Attributed {
+            path: root.clone(),
+            display: relative_display(root),
+            line: 1,
+            col: 1,
+        };
+    };
+    let index = indexes
+        .entry(file_idx)
+        .or_insert_with(|| LineIndex::new(src));
+    let (line, col) = index.line_col(src, offset);
+    Attributed {
+        path: path.clone(),
+        display: relative_display(path),
+        line,
+        col,
+    }
+}
+
+pub fn render_compile_failure(
+    theme: &diagnostics::theme::AuraTheme,
+    entry: &Path,
+    failure: &CompileFailure,
+) -> String {
+    if let Some(snapshot) = &failure.snapshot {
+        let sources = &failure.sources;
+        let mut out = String::new();
+        let mut indexes: BTreeMap<usize, LineIndex> = BTreeMap::new();
+        let mut render_indexes: BTreeMap<PathBuf, LineIndex> = BTreeMap::new();
+        for diag in &failure.diags {
+            let attr = attribute_snapshot(snapshot, sources, diag, &mut indexes);
+            let src = source_for(sources, &attr.path);
+            let index = render_indexes
+                .entry(attr.path.clone())
+                .or_insert_with(|| LineIndex::new(src));
+            out.push_str(&render_diagnostic_with_label_index(
+                theme, diag, &attr, src, None, index,
+            ));
+        }
+        return out;
+    }
+    // No snapshot was captured (codegen-phase errors, or a caller that only
+    // has diagnostics); rebuild the graph to attribute spans.
+    render_compile_errors(theme, entry, &failure.diags)
+}
+
+pub fn source_for<'a>(sources: &'a [(PathBuf, String)], path: &Path) -> &'a str {
     sources
         .iter()
         .find(|(p, _)| p == path)
-        .map(|(_, s)| s.clone())
-        .unwrap_or_default()
+        .map(|(_, s)| s.as_str())
+        .unwrap_or("")
 }
 
 pub fn render_diagnostic(
@@ -203,6 +454,17 @@ pub fn render_diagnostic_with_label(
     src: &str,
     label_override: Option<&str>,
 ) -> String {
+    render_diagnostic_with_label_index(theme, diag, attr, src, label_override, &LineIndex::new(src))
+}
+
+pub fn render_diagnostic_with_label_index(
+    theme: &diagnostics::theme::AuraTheme,
+    diag: &Diagnostic,
+    attr: &Attributed,
+    src: &str,
+    label_override: Option<&str>,
+    line_index: &LineIndex,
+) -> String {
     let label = match label_override {
         Some(l) => l,
         None => {
@@ -215,31 +477,30 @@ pub fn render_diagnostic_with_label(
             }
         }
     };
-    let lines: Vec<&str> = src.lines().collect();
     let idx = attr.line.saturating_sub(1);
     let mut context = Vec::new();
     if idx > 0
-        && let Some(prev) = lines.get(idx - 1)
+        && let Some(prev) = line_index.line_at(src, idx)
     {
         context.push((
             attr.line - 1,
             frontend::highlight::highlight_line(theme, prev),
         ));
     }
-    if let Some(current) = lines.get(idx) {
+    if let Some(current) = line_index.line_at(src, idx + 1) {
         context.push((
             attr.line,
             frontend::highlight::highlight_line(theme, current),
         ));
     }
-    if let Some(next) = lines.get(idx + 1) {
+    if let Some(next) = line_index.line_at(src, idx + 2) {
         context.push((
             attr.line + 1,
             frontend::highlight::highlight_line(theme, next),
         ));
     }
-    let pointer_col = lines
-        .get(idx)
+    let pointer_col = line_index
+        .line_at(src, idx + 1)
         .map(|text| {
             let chars = text.chars().count();
             attr.col.saturating_sub(1).min(chars)
@@ -274,10 +535,17 @@ pub fn render_compile_errors(
     if let Ok(graph) = frontend::modules::ModuleGraph::build(entry) {
         let sources = load_sources(&graph);
         let mut out = String::new();
+        let mut indexes: BTreeMap<usize, LineIndex> = BTreeMap::new();
+        let mut render_indexes: BTreeMap<PathBuf, LineIndex> = BTreeMap::new();
         for diag in diags {
-            let attr = attribute(&graph, &sources, diag);
+            let attr = attribute_with_indexes(&graph, &sources, diag, &mut indexes);
             let src = source_for(&sources, &attr.path);
-            out.push_str(&render_diagnostic(theme, diag, &attr, &src));
+            let index = render_indexes
+                .entry(attr.path.clone())
+                .or_insert_with(|| LineIndex::new(src));
+            out.push_str(&render_diagnostic_with_label_index(
+                theme, diag, &attr, src, None, index,
+            ));
         }
         return out;
     }
@@ -287,6 +555,7 @@ pub fn render_compile_errors(
 fn best_module(
     files: &[(PathBuf, String, frontend::ast::Module)],
     span: Option<Span>,
+    preferred: Option<&Path>,
 ) -> usize {
     let modules: Vec<(&PathBuf, &frontend::ast::Module)> = files
         .iter()
@@ -298,7 +567,8 @@ fn best_module(
         return i;
     }
     let offset = span.map(|s| s.start).unwrap_or(0);
-    match tightest_span(&modules, offset) {
+    let preferred_idx = preferred.and_then(|path| modules.iter().position(|(p, _)| *p == path));
+    match tightest_span(&modules, offset, preferred_idx) {
         Some((i, _)) => i,
         None => files
             .iter()
@@ -393,7 +663,8 @@ pub fn attribute_lenient(
         };
         return (attr, src);
     }
-    let idx = best_module(files, diag.span).min(files.len().saturating_sub(1));
+    let preferred = diag.file.as_deref().or(Some(entry));
+    let idx = best_module(files, diag.span, preferred).min(files.len().saturating_sub(1));
     if files.is_empty() {
         if let Some((path, src, _)) = failed.first() {
             let (line, col) = line_col(src, diag.span.map(|s| s.start).unwrap_or(0));
@@ -520,24 +791,24 @@ fn render_box_at(
     trace: &[diagnostics::backtrace::StackFrame],
     omitted_frames: usize,
 ) -> String {
-    let lines: Vec<&str> = src.lines().collect();
+    let line_index = LineIndex::new(src);
     let line_idx = line.saturating_sub(1);
     let mut context = Vec::new();
     if line_idx > 0
-        && let Some(prev) = lines.get(line_idx - 1)
+        && let Some(prev) = line_index.line_at(src, line_idx)
     {
         context.push((
             line - 1,
             frontend::highlight::highlight_line(theme, prev),
         ));
     }
-    if let Some(current) = lines.get(line_idx) {
+    if let Some(current) = line_index.line_at(src, line_idx + 1) {
         context.push((
             line,
             frontend::highlight::highlight_line(theme, current),
         ));
     }
-    if let Some(next) = lines.get(line_idx + 1) {
+    if let Some(next) = line_index.line_at(src, line_idx + 2) {
         context.push((
             line + 1,
             frontend::highlight::highlight_line(theme, next),
@@ -667,7 +938,10 @@ pub fn render_runtime_error(
                 files.iter().position(|(p, _, _)| p == entry)
             }
             mut hits if hits.len() == 1 => hits.pop(),
-            _ => tightest_span(&modules, offset).map(|(i, _)| i),
+            _ => {
+                let preferred = files.iter().position(|(p, _, _)| p == entry);
+                tightest_span(&modules, offset, preferred).map(|(i, _)| i)
+            }
         };
         let resolved: Option<(PathBuf, String)> = match idx {
             Some(i) => files.get(i).map(|(p, s, _)| (p.clone(), s.clone())),
@@ -1035,7 +1309,8 @@ pub fn render_perf_stream(
         if files.is_empty() {
             continue;
         }
-        let idx = best_module(&files, diag.span).min(files.len().saturating_sub(1));
+        let preferred = diag.file.as_deref().or(Some(entry));
+        let idx = best_module(&files, diag.span, preferred).min(files.len().saturating_sub(1));
         if perf_suppressed(&files, idx, diag) {
             continue;
         }
@@ -1169,7 +1444,7 @@ mod tests {
             .iter()
             .find(|d| matches!(&d.node, frontend::ast::Decl::Import(..)))
             .expect("entities has an import");
-        let idx = best_module(&files, Some(ent_import.span));
+        let idx = best_module(&files, Some(ent_import.span), None);
         assert_eq!(idx, 1, "error must attribute to entities.rnx");
     }
 
@@ -1177,7 +1452,45 @@ mod tests {
     fn tightest_span_falls_back_sensibly() {
         let main_src = "fn Main(): Int {\n    return 0;\n}\n";
         let files = vec![(PathBuf::from("src/main.rnx"), main_src.to_string(), parse(main_src))];
-        assert_eq!(best_module(&files, None), 0);
+        assert_eq!(best_module(&files, None, None), 0);
+    }
+
+    #[test]
+    fn preferred_file_wins_over_tighter_decl_in_other_file() {
+        let a_src = "// padding padding padding\nfn tight(): Int {\n    return 111;\n}\n";
+        let b_src = "fn Main(): Int {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n    return 222;\n}\n";
+        let a_path = PathBuf::from("src/a.rnx");
+        let b_path = PathBuf::from("src/b.rnx");
+        let files = vec![
+            (a_path.clone(), a_src.to_string(), parse(a_src)),
+            (b_path.clone(), b_src.to_string(), parse(b_src)),
+        ];
+        let tight_start = a_src.find("fn tight").expect("tight decl") as u32;
+        let offset = tight_start + 11;
+        let tight_len = files[0].2.decls[0].span.end - files[0].2.decls[0].span.start;
+        let main_len = files[1].2.decls[0].span.end - files[1].2.decls[0].span.start;
+        assert!(tight_len < main_len, "fixture needs a tighter decl in a.rnx: {tight_len} !< {main_len}");
+        assert!(
+            files[0].2.decls[0].span.start <= offset && offset <= files[0].2.decls[0].span.end,
+            "fixture offset must sit inside the tight decl"
+        );
+        assert!(
+            files[1].2.decls[0].span.start <= offset && offset <= files[1].2.decls[0].span.end,
+            "fixture offset must sit inside the main decl"
+        );
+        let diag = Diagnostic::new(Code::E108, "probe").with_span(Span {
+            start: offset,
+            end: offset + 8,
+        });
+        let mut failed = Vec::new();
+        let (attr, src) = attribute_lenient(&files, &mut failed, &diag, &b_path);
+        assert_eq!(attr.path, b_path);
+        assert!(src.contains("return 222;"), "{src}");
+        let theme = diagnostics::theme::AuraTheme::plain();
+        let out = render_diagnostic(&theme, &diag, &attr, &src);
+        assert!(out.contains("b.rnx"), "{out}");
+        assert!(!out.contains("a.rnx"), "{out}");
+        assert!(!out.contains("111"), "{out}");
     }
 
     #[test]

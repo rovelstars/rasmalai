@@ -119,9 +119,21 @@ impl<'a> Cursor<'a> {
                         _ => return Err(format!("bad escape `\\{}`", e as char)),
                     }
                 }
+                _ if b < 0x80 => {
+                    out.push(b as char);
+                    self.pos += 1;
+                }
                 _ => {
-                    let rest = &self.bytes[self.pos..];
-                    let text = std::str::from_utf8(rest).map_err(|_| "bad utf8".to_string())?;
+                    let end = (self.pos + 4).min(self.bytes.len());
+                    let rest = &self.bytes[self.pos..end];
+                    let text = match std::str::from_utf8(rest) {
+                        Ok(text) => text,
+                        Err(e) if e.valid_up_to() > 0 => {
+                            std::str::from_utf8(&rest[..e.valid_up_to()])
+                                .map_err(|_| "bad utf8".to_string())?
+                        }
+                        Err(_) => return Err("bad utf8".to_string()),
+                    };
                     let ch = text.chars().next().ok_or("unterminated string")?;
                     out.push(ch);
                     self.pos += ch.len_utf8();

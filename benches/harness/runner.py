@@ -433,18 +433,22 @@ def build_cleanup(lang, mode, src, workdir, cache_index=None):
 def time_build(argv, cwd, runs, cleanup):
     """Median ms of cold builds. The untimed warm-up primes the OS page
     cache; each timed build starts without its output and compiler cache.
-    Returns (ms, None) or (None, error text)."""
+    Returns (ms, None, last_stdout) or (None, error text, last_stdout)."""
     rc, msg, _ = run_simple(argv, cwd)
     if rc != 0:
-        return None, msg[-1500:]
+        return None, msg[-1500:], msg
     walls = []
+    last_out = msg
     for i in range(runs):
         paths, env = cleanup(i)
         for path in paths:
             remove_path(path)
-        _, _, ms = run_simple(argv, cwd, env=env)
+        rc, msg, ms = run_simple(argv, cwd, env=env)
+        last_out = msg
+        if rc != 0:
+            return None, msg[-1500:], last_out
         walls.append(ms)
-    return statistics.median(walls), None
+    return statistics.median(walls), None, last_out
 
 
 def main():
@@ -534,22 +538,22 @@ def main():
                         def cleanup(index, lang=lang, mode=mode, src=src, workdir=workdir):
                             return build_cleanup(lang, mode, src, workdir, index)
 
-                        build_ms, err = time_build(cfg, REPO, args.build_runs, cleanup)
+                        build_ms, err, build_out = time_build(cfg, REPO, args.build_runs, cleanup)
                         if build_ms is None:
                             failures.append(f"{bid}/{tag}: {err}")
                             print(f"  {tag}: BUILD FAIL")
                             continue
                         if lang == "rnx":
                             # rnx chooses its own output path under .rnx-cache and
-                            # prints `artifact: <path>`; stage a copy at the path
+                            # prints `artifact: <path>`; use the last timed
+                            # build's stdout and stage a copy at the path
                             # run_argv expects.
-                            rc2, out2, _ = run_simple(cfg, REPO)
                             real = None
-                            for line in out2.splitlines():
+                            for line in build_out.splitlines():
                                 line = line.strip()
                                 if line.startswith("artifact: "):
                                     real = line[len("artifact: "):].removesuffix(" (fresh)").strip()
-                            if rc2 != 0 or not real or not os.path.isfile(real):
+                            if not real or not os.path.isfile(real):
                                 failures.append(f"{bid}/{tag}: artifact resolve failed")
                                 print(f"  {tag}: BUILD FAIL")
                                 continue

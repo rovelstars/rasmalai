@@ -144,9 +144,32 @@ pub fn visible_width(text: &str) -> usize {
     count
 }
 
+fn visible_width_capped(text: &str, max: usize) -> usize {
+    let mut count = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        count += 1;
+        if count > max {
+            return count;
+        }
+    }
+    count
+}
+
 /// Truncate to `max` visible columns, closing any SGR state that was open.
 pub fn truncate(text: &str, max: usize) -> String {
-    if visible_width(text) <= max {
+    if visible_width_capped(text, max) <= max {
         return text.to_string();
     }
     if max == 0 {
@@ -283,6 +306,10 @@ impl Live {
         self.enabled
     }
 
+    pub fn due(&self) -> bool {
+        self.enabled && self.last.elapsed() >= self.interval
+    }
+
     pub fn set(&mut self, lines: Vec<String>) {
         if !self.enabled {
             return;
@@ -325,7 +352,7 @@ impl Live {
         if !self.enabled {
             return;
         }
-        if !force && self.last.elapsed() < self.interval {
+        if !force && !self.due() {
             return;
         }
         if self.lines.is_empty() {

@@ -13,8 +13,8 @@ fn rnx() -> String {
 
 fn compile_codes(src: &str) -> Vec<Code> {
     match run_source(src, "Main", Vec::new()) {
-        cli::RunResult { outcome: RunOutcome::Compile(errs), .. } => {
-            errs.iter().map(|d| d.code).collect()
+        cli::RunResult { outcome: RunOutcome::Compile(failure), .. } => {
+            failure.diags.iter().map(|d| d.code).collect()
         }
         cli::RunResult { outcome: _, .. } => panic!("expected compile failure"),
     }

@@ -285,8 +285,22 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     resolved.opt_level()
                 );
             }
-            let security_issues =
-                frontend::security::verify_entry(std::path::Path::new(&input));
+            let jobs_resolved = cli::resolve_jobs(jobs);
+            let mut shared_graph = if !fix {
+                frontend::modules::ModuleGraph::build_collecting_parallel(
+                    std::path::Path::new(&input),
+                    jobs_resolved.max(1),
+                )
+                .ok()
+            } else {
+                None
+            };
+            let security_issues = match &shared_graph {
+                Some(graph) => {
+                    frontend::security::verify_entry_with_graph(std::path::Path::new(&input), graph)
+                }
+                None => frontend::security::verify_entry(std::path::Path::new(&input)),
+            };
             if !security_issues.is_empty() {
                 eprint!("{}", cli::report::render_security_issues(&security_issues));
                 std::process::exit(1);
@@ -317,10 +331,17 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             let object_coff = selected_target.object == sysroot::target::ObjectFormat::Coff;
             let object_macho = selected_target.object == sysroot::target::ObjectFormat::MachO;
             let object_wasm = selected_target.object == sysroot::target::ObjectFormat::Wasm;
-            let imported_packages = cli::imported_rust_configs(
-                &[std::path::PathBuf::from(&input)],
-                cli::resolve_jobs(jobs),
-            );
+            let imported_packages = match &shared_graph {
+                Some(graph) => cli::imported_rust_configs_with_graphs(
+                    &[std::path::PathBuf::from(&input)],
+                    jobs_resolved,
+                    std::slice::from_ref(graph),
+                ),
+                None => cli::imported_rust_configs(
+                    &[std::path::PathBuf::from(&input)],
+                    jobs_resolved,
+                ),
+            };
             let lto_enabled = {
                 use frontend::rustdep::graph::requests_from_config;
                 use frontend::rustdep::toolchain::{detect_toolchain, llvm_compatible};
@@ -485,15 +506,15 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     );
                     std::process::exit(1);
                 }
-                let built = match cli::build_lib_files_cfg(&input, release, opt_level, compile_target, lib_prefix.as_deref().unwrap_or(""), &cfg) {
+                let built = match cli::build_lib_files_cfg_failure(&input, release, opt_level, compile_target, lib_prefix.as_deref().unwrap_or(""), &cfg) {
                     Ok(b) => b,
-                    Err(errs) => {
+                    Err(failure) => {
                         eprint!(
                             "{}",
-                            cli::report::render_compile_errors(
+                            cli::report::render_compile_failure(
                                 &theme,
                                 std::path::Path::new(&input),
-                                &errs
+                                &failure
                             )
                         );
                         std::process::exit(1);
@@ -535,22 +556,33 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             }
             if emit_obj && !lib {
                 let theme = diagnostics::theme::AuraTheme::active();
-                let bytes = match cli::build_files_cfg(
-                    &input,
-                    &entry,
-                    release,
-                    opt_level,
-                    compile_target,
-                    &cfg,
-                ) {
+                let bytes = match match shared_graph.take() {
+                    Some(graph) => cli::build_files_cfg_with_graph_failure(
+                        graph,
+                        &input,
+                        &entry,
+                        release,
+                        opt_level,
+                        compile_target,
+                        &cfg,
+                    ),
+                    None => cli::build_files_cfg_failure(
+                        &input,
+                        &entry,
+                        release,
+                        opt_level,
+                        compile_target,
+                        &cfg,
+                    ),
+                } {
                     Ok(b) => b,
-                    Err(errs) => {
+                    Err(failure) => {
                         eprint!(
                             "{}",
-                            cli::report::render_compile_errors(
+                            cli::report::render_compile_failure(
                                 &theme,
                                 std::path::Path::new(&input),
-                                &errs
+                                &failure
                             )
                         );
                         std::process::exit(1);
@@ -575,7 +607,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 let detail = format!("{}, {effective}", profile_name(release));
                 cli::term::Ticker::start(move |frame| {
                     if let Ok(mut ui) = live.lock() {
-                        ui.set(vec![cli::term::row(
+                        if ui.due() {
+                    ui.set(vec![cli::term::row(
                             &live_theme,
                             cli::term::Mark::Running(frame),
                             &format!("Compiling {name}"),
@@ -583,21 +616,43 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             cli::term::width(),
                         )]);
                     }
+                    }
                 })
             });
-            let built = match cli::build_files_staged_cfg(&input, &entry, release, opt_level, compile_target, &cfg, lto_enabled) {
+            let built_result = match shared_graph.take() {
+                Some(graph) => cli::build_files_staged_cfg_with_graph_failure(
+                    graph,
+                    &input,
+                    &entry,
+                    release,
+                    opt_level,
+                    compile_target,
+                    &cfg,
+                    lto_enabled,
+                ),
+                None => cli::build_files_staged_cfg_failure(
+                    &input,
+                    &entry,
+                    release,
+                    opt_level,
+                    compile_target,
+                    &cfg,
+                    lto_enabled,
+                ),
+            };
+            let built = match built_result {
                 Ok(b) => b,
-                Err(errs) => {
+                Err(failure) => {
                     drop(compile_ticker);
                     if let Ok(mut ui) = live.lock() {
                         ui.finish();
                     }
                     eprint!(
                         "{}",
-                        cli::report::render_compile_errors(
+                        cli::report::render_compile_failure(
                             &theme,
                             std::path::Path::new(&input),
-                            &errs
+                            &failure
                         )
                     );
                     std::process::exit(1);
@@ -891,13 +946,15 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 let detail = format!("{}, {effective}", profile_name(release));
                 cli::term::Ticker::start(move |frame| {
                     if let Ok(mut ui) = live.lock() {
-                        ui.set(vec![cli::term::row(
+                        if ui.due() {
+                    ui.set(vec![cli::term::row(
                             &live_theme,
                             cli::term::Mark::Running(frame),
                             &format!("Linking {name}"),
                             &detail,
                             cli::term::width(),
                         )]);
+                    }
                     }
                 })
             });

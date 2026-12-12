@@ -98,6 +98,3 @@ fn fetch_registry_deps(package: Option<&str>) -> Result<Vec<(String, String)>, d
             frontend::fetch::fetch_all_registry_deps(&scope_root)
 }
 
-pub(crate) fn install_registry_transport() {
-    frontend::fetch::install_http2_transport();
-}

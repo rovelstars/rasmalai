@@ -268,28 +268,21 @@ fn read_stdlib_catalog(path: &Path) -> Option<serde_json::Value> {
 }
 
 fn generate_stdlib_catalog(path: &Path) -> Result<serde_json::Value, String> {
-    static SEQ: AtomicUsize = AtomicUsize::new(0);
     let dir = path
         .parent()
         .ok_or_else(|| format!("stdlib catalog path `{}` has no parent", path.display()))?;
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
-    let tmp_dir = dir.join(format!(
-        ".{STDLIB_CATALOG_FILE}.{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let generated = docgen::generate_stdlib_docs_json_local(&tmp_dir).map_err(|e| {
+    let mut docs = docgen::collect_stdlib_docs().map_err(|e| {
         format!(
             "cannot generate the stdlib catalog from local sources: {e}; \
              set RNX_STDLIB_API to an explicit api.json path to override"
         )
     })?;
-    let text = std::fs::read_to_string(&generated)
-        .map_err(|e| format!("cannot read `{}`: {e}", generated.display()))?;
+    docs.sort_by(|a, b| a.name.cmp(&b.name));
+    let text = frontend::doc::modules_to_json(&docs);
     let api: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| format!("cannot parse `{}`: {e}", generated.display()))?;
+        .map_err(|e| format!("cannot parse generated stdlib catalog: {e}"))?;
     let documented = stdlib_module_names(&api);
     let expected = expected_module_names();
     if documented != expected {
@@ -298,16 +291,14 @@ fn generate_stdlib_catalog(path: &Path) -> Result<serde_json::Value, String> {
             .filter(|m| !documented.contains(m))
             .cloned()
             .collect();
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!(
             "generated stdlib catalog is missing modules [{}]; \
              the stdlib sources are incomplete or stale",
             missing.join(", ")
         ));
     }
-    std::fs::rename(&generated, path)
+    std::fs::write(path, &text)
         .map_err(|e| format!("cannot publish `{}`: {e}", path.display()))?;
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     Ok(api)
 }
 
@@ -330,18 +321,45 @@ fn stdlib_api() -> &'static Result<serde_json::Value, String> {
     STDLIB_API.get_or_init(load_stdlib_api)
 }
 
+struct SymbolHit<'a> {
+    score: u8,
+    key: String,
+    fqn: String,
+    kind: &'static str,
+    module: String,
+    sig: String,
+    docs: &'a serde_json::Value,
+}
+
 fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, limit: usize) -> String {
     let q = query.to_lowercase();
     let want_module = module.map(|m| {
         let m = m.strip_prefix("@std/").unwrap_or(m);
         m.strip_prefix("@std").unwrap_or(m).to_string()
     });
-    let mut hits: Vec<(u8, String)> = Vec::new();
-    let push = |hits: &mut Vec<(u8, String)>, score: u8, text: String| {
-        if score > 0 || text.to_lowercase().contains(&q) {
-            hits.push((score, text));
+    let mut hits: Vec<SymbolHit<'_>> = Vec::new();
+    fn push<'a>(
+        hits: &mut Vec<SymbolHit<'a>>,
+        score: u8,
+        fqn: String,
+        kind: &'static str,
+        module: &str,
+        sig: &str,
+        docs: &'a serde_json::Value,
+    ) {
+        if score > 0 {
+            let key = format!("## `{fqn}` ({kind}, @{module})\n{sig}\n");
+            hits.push(SymbolHit {
+                score,
+                key,
+                fqn,
+                kind,
+                module: module.to_string(),
+                sig: sig.to_string(),
+                docs,
+            });
         }
-    };
+    }
     let name_score = |name: &str| -> u8 {
         let n = name.to_lowercase();
         if n == q { 3 } else if n.starts_with(&q) { 2 } else if n.contains(&q) { 1 } else { 0 }
@@ -395,7 +413,7 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
             }
             if score > 0 {
                 let init = c.get("init").and_then(|i| i.as_str()).unwrap_or("");
-                push(&mut hits, score, render(&fqn, "class", &module_path, init, docs));
+                push(&mut hits, score, fqn, "class", &module_path, init, docs);
             }
             for f in c.get("fields").and_then(|f| f.as_array()).unwrap_or(&empty) {
                 let fname = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -403,7 +421,7 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
                 if score > 0 {
                     let ty = f.get("ty").and_then(|t| t.as_str()).unwrap_or("");
                     let fdocs = f.get("docs").unwrap_or(&serde_json::Value::Null);
-                    push(&mut hits, score, render(&format!("{cls}.{fname}"), "field", &module_path, &format!("{fname}: {ty}"), fdocs));
+                    push(&mut hits, score, format!("{cls}.{fname}"), "field", &module_path, &format!("{fname}: {ty}"), fdocs);
                 }
             }
             for meth in c.get("methods").and_then(|x| x.as_array()).unwrap_or(&empty) {
@@ -415,7 +433,7 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
                 }
                 if score > 0 {
                     let sig = meth.get("sig").and_then(|s| s.as_str()).unwrap_or("");
-                    push(&mut hits, score, render(&format!("{cls}.{mname}"), "method", &module_path, sig, mdocs));
+                    push(&mut hits, score, format!("{cls}.{mname}"), "method", &module_path, sig, mdocs);
                 }
             }
         }
@@ -428,21 +446,21 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
             }
             if score > 0 {
                 let sig = f.get("sig").and_then(|s| s.as_str()).unwrap_or("");
-                push(&mut hits, score, render(fname, "function", &module_path, sig, fdocs));
+                push(&mut hits, score, fname.to_string(), "function", &module_path, sig, fdocs);
             }
         }
         for e in m.get("enums").and_then(|e| e.as_array()).unwrap_or(&empty) {
             let ename = e.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let edocs = e.get("docs").unwrap_or(&serde_json::Value::Null);
             if name_score(ename) > 0 {
-                push(&mut hits, name_score(ename), render(ename, "enum", &module_path, "", edocs));
+                push(&mut hits, name_score(ename), ename.to_string(), "enum", &module_path, "", edocs);
             }
             for v in e.get("variants").and_then(|v| v.as_array()).unwrap_or(&empty) {
                 let vname = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let score = name_score(vname).max(name_score(&format!("{ename}.{vname}")));
                 if score > 0 {
                     let vdocs = v.get("docs").unwrap_or(&serde_json::Value::Null);
-                    push(&mut hits, score, render(&format!("{ename}.{vname}"), "enum variant", &module_path, "", vdocs));
+                    push(&mut hits, score, format!("{ename}.{vname}"), "enum variant", &module_path, "", vdocs);
                 }
             }
         }
@@ -451,11 +469,11 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
             if name_score(kname) > 0 {
                 let kdocs = k.get("docs").unwrap_or(&serde_json::Value::Null);
                 let sig = k.get("sig").and_then(|s| s.as_str()).unwrap_or("");
-                push(&mut hits, name_score(kname), render(kname, "constant", &module_path, sig, kdocs));
+                push(&mut hits, name_score(kname), kname.to_string(), "constant", &module_path, sig, kdocs);
             }
         }
     }
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
     hits.truncate(limit.max(1));
     if hits.is_empty() {
         let available: Vec<&str> = modules
@@ -473,7 +491,13 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
     }
     let total = hits.len();
     let mut out = format!("{total} match(es) for `{query}`:\n\n");
-    out.push_str(&hits.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n---\n"));
+    out.push_str(
+        &hits
+            .into_iter()
+            .map(|h| render(&h.fqn, h.kind, &h.module, &h.sig, h.docs))
+            .collect::<Vec<_>>()
+            .join("\n---\n"),
+    );
     out
 }
 
@@ -621,7 +645,19 @@ async fn check_path_pretty(path: &Path) -> Result<String, String> {
             return Ok("ok: no errors, no warnings".to_string());
         }
         let theme = diagnostics::theme::AuraTheme::plain();
-        let mut out = crate::report::render_compile_errors(&theme, &owned, &report.errors);
+        let failure = crate::report::CompileFailure {
+            diags: report.errors.clone(),
+            snapshot: report.snapshot.clone(),
+            sources: match &report.snapshot {
+                Some(snap) => snap
+                    .files
+                    .iter()
+                    .map(|(path, _)| (path.clone(), std::fs::read_to_string(path).unwrap_or_default()))
+                    .collect(),
+                None => Vec::new(),
+            },
+        };
+        let mut out = crate::report::render_compile_failure(&theme, &owned, &failure);
         for w in &report.warnings {
             out.push_str(&format!("warning[{}]: {}\n", w.code.as_str(), w.message));
         }
@@ -644,7 +680,26 @@ fn render_snippet_pretty(src: &str, report: &crate::CheckReport) -> String {
         return snippet_envelope(src, report);
     }
     let theme = diagnostics::theme::AuraTheme::plain();
-    let mut out = crate::report::render_compile_errors(&theme, &tmp, &report.errors);
+    let failure = crate::report::CompileFailure {
+        diags: report.errors.clone(),
+        snapshot: report.snapshot.clone(),
+        sources: match &report.snapshot {
+            Some(snap) => snap
+                .files
+                .iter()
+                .map(|(p, _)| {
+                    let text = if *p == snap.root {
+                        src.to_string()
+                    } else {
+                        std::fs::read_to_string(p).unwrap_or_default()
+                    };
+                    (p.clone(), text)
+                })
+                .collect(),
+            None => Vec::new(),
+        },
+    };
+    let mut out = crate::report::render_compile_failure(&theme, &tmp, &failure);
     for w in &report.warnings {
         out.push_str(&format!("warning[{}]: {}\n", w.code.as_str(), w.message));
     }
@@ -1015,8 +1070,8 @@ fn run_value_json(
         out["truncated_value"] = serde_json::Value::Bool(cut);
     }
     if status == "compile_error" {
-        if let RunOutcome::Compile(errs) = &result.outcome {
-            let items: Vec<serde_json::Value> = errs
+        if let RunOutcome::Compile(failure) = &result.outcome {
+            let items: Vec<serde_json::Value> = failure.diags
                 .iter()
                 .map(|d| {
                     let mut item = serde_json::json!({
@@ -1075,9 +1130,9 @@ fn run_pretty(result: crate::RunResult) -> String {
             }
             out.push_str(&format!("fatal: {message}"));
         }
-        RunOutcome::Compile(errs) => {
+        RunOutcome::Compile(failure) => {
             let theme = diagnostics::theme::AuraTheme::plain();
-            out = crate::report::render_compile_errors(&theme, Path::new("input.rnx"), &errs);
+            out = crate::report::render_compile_failure(&theme, Path::new("input.rnx"), &failure);
         }
     }
     out
@@ -2319,6 +2374,9 @@ pub async fn serve_with_dev(link: DevLink) -> Result<(), String> {
 }
 
 async fn serve_with(server: RnxMcp) -> Result<(), String> {
+    tokio::task::spawn_blocking(|| {
+        let _ = stdlib_api();
+    });
     let transport = rmcp::transport::io::stdio();
     let service = rmcp::serve_server(server, transport)
         .await

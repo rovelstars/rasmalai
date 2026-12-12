@@ -110,13 +110,13 @@ pub(super) fn run_run(path: Option<std::path::PathBuf>, entry: String, package: 
                     );
                     std::process::exit(1);
                 }
-                RunOutcome::Compile(errs) => {
+                RunOutcome::Compile(failure) => {
                     print!(
                         "{}",
-                        cli::report::render_compile_errors(
+                        cli::report::render_compile_failure(
                             &theme,
                             std::path::Path::new(&target.entry),
-                            &errs
+                            &failure
                         )
                     );
                     std::process::exit(1);

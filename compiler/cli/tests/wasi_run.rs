@@ -68,9 +68,10 @@ fn rnx(dir: &Path, cache: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn build_runtime_archive(scratch: &Path) -> PathBuf {
+fn build_runtime_archive(_scratch: &Path) -> PathBuf {
     let manifest = repo().join("compiler/runtime/wasi/Cargo.toml");
-    let target_dir = scratch.join("runtime-target");
+    let target_dir =
+        std::env::temp_dir().join(format!("rnx-shared-runtime-target-{TRIPLE}"));
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let out = Command::new(cargo)
         .args(["build", "--manifest-path"])

@@ -29,7 +29,8 @@ pub enum DevCommand {
 
 fn render_plain(entry_file: &Path, errs: &[Diagnostic]) -> Vec<String> {
     let theme = diagnostics::theme::AuraTheme::plain();
-    crate::report::render_compile_errors(&theme, entry_file, errs)
+    let failure = crate::report::CompileFailure::new(errs.to_vec(), None);
+    crate::report::render_compile_failure(&theme, entry_file, &failure)
         .to_string()
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -64,7 +65,7 @@ const DEV_SPARE_SLOTS: usize = 4096;
 
 enum DevUpdate {
     Swap {
-        module: A::Module,
+        module: std::sync::Arc<A::Module>,
         lowered: std::sync::Arc<lir::instr::Module>,
         names: Vec<String>,
         elapsed_ms: u128,
@@ -72,7 +73,7 @@ enum DevUpdate {
     },
     Restart {
         reason: String,
-        module: A::Module,
+        module: std::sync::Arc<A::Module>,
         lowered: std::sync::Arc<lir::instr::Module>,
     },
     Broken {
@@ -82,13 +83,13 @@ enum DevUpdate {
 
 struct DevRestart {
     reason: String,
-    module: A::Module,
+    module: std::sync::Arc<A::Module>,
     lowered: std::sync::Arc<lir::instr::Module>,
 }
 
 struct DevState {
     jit: Jit,
-    module: A::Module,
+    module: std::sync::Arc<A::Module>,
     entry_file: PathBuf,
     entry: String,
     entry_done: bool,
@@ -115,18 +116,21 @@ unsafe extern "C" fn dev_install_callback() -> i64 {
 impl DevState {
     fn apply_swap(
         &mut self,
-        module: &A::Module,
+        module: &std::sync::Arc<A::Module>,
         lowered: &lir::instr::Module,
         names: &[String],
     ) -> Result<(Vec<String>, u128), Diagnostic> {
         let started = Instant::now();
+        self.jit
+            .intern_statics_for_reload(lowered)
+            .map_err(|e| Diagnostic::new(diagnostics::Code::E108, format!("swap statics: {e:?}")))?;
         let mut done = Vec::new();
         for name in names {
             let Some(slot) = self.jit.slot_of(name) else {
                 continue;
             };
             self.jit
-                .hot_swap_function(slot, lowered)
+                .hot_swap_function_preinterned(slot, lowered)
                 .map_err(|e| Diagnostic::new(diagnostics::Code::E108, format!("swap `{name}`: {e:?}")))?;
             done.push(name.clone());
         }
@@ -168,7 +172,7 @@ impl DevState {
                             let theme = diagnostics::theme::AuraTheme::active();
                             eprint!(
                                 "{}",
-                                crate::report::render_compile_errors(&theme, &self.entry_file, &[e])
+                                crate::report::render_compile_failure(&theme, &self.entry_file, &crate::report::CompileFailure::new(vec![e], None))
                             );
                             self.pending_restart = Some(DevRestart {
                                 reason,
@@ -219,34 +223,44 @@ fn dev_timing(label: &str, step: &mut Instant) {
 }
 
 struct BuiltModule {
-    graph: frontend::modules::ModuleGraph,
+    snapshot: crate::report::GraphSnapshot,
+    decl_files: diagnostics::DeclFiles,
+    runtime_diags: Vec<Diagnostic>,
+    isolation_diags: Vec<Diagnostic>,
     module: A::Module,
     files: Vec<PathBuf>,
 }
 
-fn build_module(path: &Path, reuse_deps: bool) -> Result<BuiltModule, Vec<Diagnostic>> {
+fn build_module(path: &Path, reuse_deps: bool) -> Result<BuiltModule, crate::report::CompileFailure> {
     let mut step = Instant::now();
     let graph = if reuse_deps {
-        frontend::modules::ModuleGraph::build_collecting_reuse_deps(path)?
+        frontend::modules::ModuleGraph::build_collecting_reuse_deps(path)
     } else {
-        frontend::modules::ModuleGraph::build_collecting(path)?
-    };
+        frontend::modules::ModuleGraph::build_collecting(path)
+    }
+    .map_err(|errs| crate::report::CompileFailure::new(errs, None))?;
     dev_timing("graph", &mut step);
     if std::env::var_os("RNX_DEV_TRACE").is_some() {
         eprintln!("dev: graph files {}", graph.files.len());
     }
-    let mut module = graph.resolve().map_err(|e| vec![e])?;
-    dev_timing("resolve", &mut step);
+    let snapshot = crate::report::GraphSnapshot::from_graph(&graph);
+    let decl_files = frontend::modules::merged_decl_files(&graph);
+    let runtime_diags = frontend::security::verify_runtime_imports(&graph);
+    let isolation_diags = graph.isolation_errors();
     let files: Vec<PathBuf> = graph.files.iter().map(|f| f.path.clone()).collect();
+    let mut module = graph
+        .resolve_owned()
+        .map_err(|e| crate::report::CompileFailure::new(vec![e], Some(snapshot.clone())))?;
+    dev_timing("resolve", &mut step);
     frontend::harness::strip_tests(&mut module);
     frontend::harness::strip_benches(&mut module);
     dev_timing("strip", &mut step);
     let errors = frontend::desugar::desugar(&mut module);
     dev_timing("desugar", &mut step);
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(crate::report::CompileFailure::new(errors, Some(snapshot)));
     }
-    Ok(BuiltModule { graph, module, files })
+    Ok(BuiltModule { snapshot, decl_files, runtime_diags, isolation_diags, module, files })
 }
 
 fn check_built(
@@ -256,7 +270,7 @@ fn check_built(
     mut scope: Option<(&mut ScopeCache, Option<&std::collections::BTreeSet<String>>)>,
 ) -> Vec<Diagnostic> {
     let mut step = Instant::now();
-    let decl_files = frontend::modules::merged_decl_files(&built.graph);
+    let decl_files = &built.decl_files;
     let surface = crate::cabi_surface_for(path);
     let diags = match taint.take() {
         Some((cache, changed)) => frontend::semantic::check_with_files_and_surface_cached(
@@ -281,7 +295,7 @@ fn check_built(
         .into_iter()
         .filter(|d| !d.code.is_warning())
         .collect();
-    errors.extend(frontend::security::verify_runtime_imports(&built.graph));
+    errors.extend(built.runtime_diags.iter().cloned());
     dev_timing("security", &mut step);
     errors
 }
@@ -306,9 +320,8 @@ fn finish_lowered(
         return Err(verrs);
     }
     dev_timing("verify", &mut step);
-    let iso = built.graph.isolation_errors();
-    if !iso.is_empty() {
-        return Err(iso);
+    if !built.isolation_diags.is_empty() {
+        return Err(built.isolation_diags.clone());
     }
     dev_timing("isolation", &mut step);
     Ok(lowered)
@@ -465,13 +478,15 @@ fn lower_expanded_owned(
 pub fn build_program(
     path: &Path,
     entry: &str,
-) -> Result<(A::Module, lir::instr::Module, Vec<PathBuf>), Vec<Diagnostic>> {
+) -> Result<(A::Module, lir::instr::Module, Vec<PathBuf>), crate::report::CompileFailure> {
     let built = build_module(path, false)?;
     let errors = check_built(&built, path, None, None);
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(crate::report::CompileFailure::new(errors, Some(built.snapshot.clone())));
     }
-    let lowered = lower_built(&built, entry)?;
+    let lowered = lower_built(&built, entry).map_err(|errs| {
+        crate::report::CompileFailure::new(errs, Some(built.snapshot.clone()))
+    })?;
     Ok((built.module, lowered, built.files))
 }
 
@@ -480,18 +495,52 @@ fn build_program_cached(
     entry: &str,
     taint: &mut TaintCache,
     scope: &mut ScopeCache,
-) -> Result<(A::Module, lir::instr::Module, Vec<PathBuf>, A::Module), Vec<Diagnostic>> {
+) -> Result<(A::Module, lir::instr::Module, Vec<PathBuf>, A::Module), crate::report::CompileFailure> {
     let built = build_module(path, false)?;
     let errors = check_built(&built, path, Some((taint, None)), Some((scope, None)));
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(crate::report::CompileFailure::new(errors, Some(built.snapshot.clone())));
     }
-    let expanded = lir::lower::expand(&built.module).map_err(|e| vec![e])?;
-    let lowered = lower_expanded_plain(&expanded, &built, entry)?;
+    let expanded = lir::lower::expand(&built.module).map_err(|e| {
+        crate::report::CompileFailure::new(vec![e], Some(built.snapshot.clone()))
+    })?;
+    let lowered = lower_expanded_plain(&expanded, &built, entry).map_err(|errs| {
+        crate::report::CompileFailure::new(errs, Some(built.snapshot.clone()))
+    })?;
     Ok((built.module, lowered, built.files, expanded))
 }
 
 type FileStamp = (PathBuf, Option<(u128, u64, u64)>);
+
+fn content_hash(path: &Path) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3u64);
+    }
+    Some(hash)
+}
+
+fn snapshot_stat(files: &[PathBuf]) -> Vec<(PathBuf, Option<(u128, u64)>)> {
+    let mut out: Vec<(PathBuf, Option<(u128, u64)>)> = files
+        .iter()
+        .map(|path| {
+            let stamp = std::fs::metadata(path).ok().and_then(|meta| {
+                let ticks = meta
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos();
+                Some((ticks, meta.len()))
+            });
+            (path.clone(), stamp)
+        })
+        .collect();
+    out.sort();
+    out
+}
 
 fn snapshot(files: &[PathBuf]) -> Vec<FileStamp> {
     let mut out: Vec<FileStamp> = files
@@ -504,13 +553,7 @@ fn snapshot(files: &[PathBuf]) -> Vec<FileStamp> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()?
                     .as_nanos();
-                let bytes = std::fs::read(path).ok()?;
-                let mut hash = 0xcbf29ce484222325u64;
-                for byte in bytes {
-                    hash ^= byte as u64;
-                    hash = hash.wrapping_mul(0x100000001b3u64);
-                }
-                Some((ticks, meta.len(), hash))
+                Some((ticks, meta.len(), content_hash(path)?))
             });
             (path.clone(), stamp)
         })
@@ -523,7 +566,7 @@ fn compile_loop(
     entry_file: PathBuf,
     entry: String,
     mut files: Vec<PathBuf>,
-    mut last: A::Module,
+    mut last: std::sync::Arc<A::Module>,
     mut expanded: A::Module,
     mut last_lir: Option<std::sync::Arc<lir::instr::Module>>,
     mut taint: TaintCache,
@@ -543,25 +586,77 @@ fn compile_loop(
         // Notify is the fast path. The stat check catches saves that arrive
         // while a build is running, or that an editor performs as an atomic
         // rename the watcher does not report as a relevant path.
-        let event = watcher.poll(Duration::from_millis(20));
-        let current_stamps = snapshot(&files);
-        let mut changed_paths: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
-        if let Some(path) = event.as_ref() {
-            changed_paths.insert(path.clone());
-        }
-        for (old, new) in stamps.iter().zip(current_stamps.iter()) {
-            if old != new {
-                changed_paths.insert(new.0.clone());
+        let events = watcher.poll_set(Duration::from_millis(20));
+        let stat_stamps = snapshot_stat(&files);
+        let mut candidate_paths: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+        {
+            let baseline: std::collections::BTreeMap<&Path, &Option<(u128, u64, u64)>> =
+                stamps.iter().map(|(p, s)| (p.as_path(), s)).collect();
+            let stat_map: std::collections::BTreeMap<&Path, &Option<(u128, u64)>> =
+                stat_stamps.iter().map(|(p, s)| (p.as_path(), s)).collect();
+            for path in &events {
+                let unchanged = match (baseline.get(path.as_path()), stat_map.get(path.as_path())) {
+                    (Some(Some((t, l, _))), Some(Some((ct, cl)))) => t == ct && l == cl,
+                    (Some(None), Some(None)) => true,
+                    _ => false,
+                };
+                if !unchanged {
+                    candidate_paths.insert(path.clone());
+                }
+            }
+            for (path, stamp) in &stat_stamps {
+                let unchanged = match (baseline.get(path.as_path()), stamp) {
+                    (Some(Some((t, l, _))), Some((ct, cl))) => t == ct && l == cl,
+                    (Some(None), None) => true,
+                    _ => false,
+                };
+                if !unchanged {
+                    candidate_paths.insert(path.clone());
+                }
+            }
+            let current: std::collections::BTreeSet<&Path> =
+                stat_stamps.iter().map(|(p, _)| p.as_path()).collect();
+            for path in baseline.keys() {
+                if !current.contains(path) {
+                    candidate_paths.insert((*path).to_path_buf());
+                }
             }
         }
-        if event.is_none() && current_stamps == stamps {
+        if candidate_paths.is_empty() {
+            continue;
+        }
+        let mut changed_paths: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+        for path in &candidate_paths {
+            let base_hash = stamps
+                .iter()
+                .find(|(p, _)| p == path)
+                .and_then(|(_, s)| *s)
+                .map(|(_, _, h)| h);
+            if base_hash != content_hash(path) {
+                changed_paths.insert(path.clone());
+            }
+        }
+        if changed_paths.is_empty() {
+            let stat_map: std::collections::BTreeMap<&Path, &Option<(u128, u64)>> =
+                stat_stamps.iter().map(|(p, s)| (p.as_path(), s)).collect();
+            for (path, stamp) in stamps.iter_mut() {
+                if candidate_paths.contains(path) {
+                    let cur_stat: Option<(u128, u64)> = match stat_map.get(path.as_path()) {
+                        Some(Some(v)) => Some(*v),
+                        _ => None,
+                    };
+                    if let (Some((ticks, len)), Some(old)) = (cur_stat, *stamp) {
+                        *stamp = Some((ticks, len, old.2));
+                    }
+                }
+            }
             continue;
         }
         let detected = Instant::now();
         if std::env::var_os("RNX_DEV_TRACE").is_some() {
             eprintln!("dev: change detected");
         }
-        while watcher.poll(Duration::from_millis(5)).is_some() {}
+        watcher.poll_set(Duration::from_millis(100));
         let started = Instant::now();
         if std::env::var_os("RNX_DEV_TRACE").is_some() {
             eprintln!("dev: build start");
@@ -572,15 +667,15 @@ fn compile_loop(
                 let theme = diagnostics::theme::AuraTheme::active();
                 eprint!(
                     "{}",
-                    crate::report::render_compile_errors(&theme, &entry_file, &errs)
+                    crate::report::render_compile_failure(&theme, &entry_file, &errs)
                 );
-                let _ = updates.send(DevUpdate::Broken { count: errs.len() });
+                let _ = updates.send(DevUpdate::Broken { count: errs.diags.len() });
                 taint.clear();
                 stamps = snapshot(&files);
                 continue;
             }
         };
-        let decl_files = frontend::modules::merged_decl_files(&module.graph);
+        let decl_files = &module.decl_files;
         let changed_paths = (!changed_paths.is_empty()).then_some(&changed_paths);
         let delta_started = Instant::now();
         let delta = delta::classify(&last, &module.module, Some(&decl_files), changed_paths);
@@ -605,7 +700,11 @@ fn compile_loop(
             let theme = diagnostics::theme::AuraTheme::active();
             eprint!(
                 "{}",
-                crate::report::render_compile_errors(&theme, &entry_file, &errors)
+                crate::report::render_compile_failure(
+                    &theme,
+                    &entry_file,
+                    &crate::report::CompileFailure::new(errors.clone(), Some(module.snapshot.clone())),
+                )
             );
             let _ = updates.send(DevUpdate::Broken { count: errors.len() });
             taint.clear();
@@ -652,7 +751,11 @@ fn compile_loop(
                 let theme = diagnostics::theme::AuraTheme::active();
                 eprint!(
                     "{}",
-                    crate::report::render_compile_errors(&theme, &entry_file, &errs)
+                    crate::report::render_compile_failure(
+                        &theme,
+                        &entry_file,
+                        &crate::report::CompileFailure::new(errs.clone(), Some(module.snapshot.clone())),
+                    )
                 );
                 let _ = updates.send(DevUpdate::Broken { count: errs.len() });
                 last_lir = None;
@@ -667,10 +770,11 @@ fn compile_loop(
         };
         let elapsed_ms = started.elapsed().as_millis();
         let lowered = std::sync::Arc::new(lowered);
+        let shared = std::sync::Arc::new(module.module);
         match delta {
             Delta::Pure { swapped } => {
                 let _ = updates.send(DevUpdate::Swap {
-                    module: module.module.clone(),
+                    module: shared.clone(),
                     lowered: lowered.clone(),
                     names: swapped,
                     elapsed_ms,
@@ -680,14 +784,14 @@ fn compile_loop(
             Delta::Structural { name: reason } => {
                 let _ = updates.send(DevUpdate::Restart {
                     reason,
-                    module: module.module.clone(),
+                    module: shared.clone(),
                     lowered: lowered.clone(),
                 });
                 runtime::native::dev::request_restart();
             }
         }
         last_lir = Some(lowered);
-        last = module.module;
+        last = shared;
         files = module.files;
         stamps = snapshot(&files);
         let _ = watcher.set_files(&files);
@@ -770,7 +874,7 @@ impl DevRunner {
         entry: &str,
         no_rerun: bool,
         prefer: frontend::native::NativePrefer,
-    ) -> Result<Self, Vec<Diagnostic>> {
+    ) -> Result<Self, crate::report::CompileFailure> {
         // The app loop blocks on host events when idle. A dev session needs
         // a bounded wait so the frame-boundary safepoint runs.
         unsafe {
@@ -780,16 +884,17 @@ impl DevRunner {
         let mut scope = ScopeCache::new();
         let (module, lowered, files, expanded) =
             build_program_cached(entry_file, entry, &mut taint, &mut scope)?;
-        ensure_dev_bridge(entry_file).map_err(|e| vec![e])?;
+        ensure_dev_bridge(entry_file).map_err(|e| crate::report::CompileFailure::new(vec![e], None))?;
         let native_libs = lir::instr::native_libs(&lowered);
         crate::set_native_search_paths(
             &entry_file.to_string_lossy(),
             prefer,
             &native_libs,
         )
-        .map_err(|e| vec![e])?;
-        let jit = Jit::compile_hot_reserve(&lowered, DEV_SPARE_SLOTS).map_err(|e| vec![e])?;
+        .map_err(|e| crate::report::CompileFailure::new(vec![e], None))?;
+        let jit = Jit::compile_hot_reserve(&lowered, DEV_SPARE_SLOTS).map_err(|e| crate::report::CompileFailure::new(vec![e], None))?;
         let (tx, rx) = mpsc::channel();
+        let module = std::sync::Arc::new(module);
         let state = std::sync::Arc::new(std::sync::Mutex::new(DevState {
             jit,
             module: module.clone(),
@@ -880,7 +985,7 @@ impl DevRunner {
                             let theme = diagnostics::theme::AuraTheme::active();
                             eprint!(
                                 "{}",
-                                crate::report::render_compile_errors(&theme, &self.entry_file, &[e])
+                                crate::report::render_compile_failure(&theme, &self.entry_file, &crate::report::CompileFailure::new(vec![e], None))
                             );
                             self.restart(reason, module, lowered)
                         }
@@ -909,7 +1014,7 @@ impl DevRunner {
         }
     }
 
-    fn restart(&mut self, reason: String, module: A::Module, lowered: std::sync::Arc<lir::instr::Module>) -> DevEvent {
+    fn restart(&mut self, reason: String, module: std::sync::Arc<A::Module>, lowered: std::sync::Arc<lir::instr::Module>) -> DevEvent {
         match Jit::compile_hot_reserve(&lowered, DEV_SPARE_SLOTS) {
             Ok(jit) => {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -925,17 +1030,17 @@ impl DevRunner {
                 let theme = diagnostics::theme::AuraTheme::active();
                 eprint!(
                     "{}",
-                    crate::report::render_compile_errors(&theme, &self.entry_file, &[e])
+                    crate::report::render_compile_failure(&theme, &self.entry_file, &crate::report::CompileFailure::new(vec![e], None))
                 );
                 DevEvent::Broken { count: 1 }
             }
         }
     }
 
-    pub fn rebuild(&mut self) -> (DevEvent, Vec<Diagnostic>) {
+    pub fn rebuild(&mut self) -> (DevEvent, crate::report::CompileFailure) {
         match build_program(&self.entry_file, &self.entry) {
             Err(errs) => {
-                let count = errs.len();
+                let count = errs.diags.len();
                 (DevEvent::Broken { count }, errs)
             }
             Ok((module, lowered, _files)) => {
@@ -948,11 +1053,23 @@ impl DevRunner {
                         let started = Instant::now();
                         let mut done = Vec::new();
                         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Err(e) = state.jit.intern_statics_for_reload(&lowered) {
+                            drop(state);
+                            eprintln!("dev: swap statics failed ({e:?}); restarting");
+                            return (
+                                self.restart(
+                                    "swap statics failed".to_string(),
+                                    std::sync::Arc::new(module),
+                                    std::sync::Arc::new(lowered),
+                                ),
+                                crate::report::CompileFailure::new(Vec::new(), None),
+                            );
+                        }
                         for name in &swapped {
                             let Some(slot) = state.jit.slot_of(name) else {
                                 continue;
                             };
-                            match state.jit.hot_swap_function(slot, &lowered) {
+                            match state.jit.hot_swap_function_preinterned(slot, &lowered) {
                                 Ok(()) => done.push(name.clone()),
                                 Err(e) => {
                                     drop(state);
@@ -960,21 +1077,21 @@ impl DevRunner {
                                     return (
                                         self.restart(
                                             format!("swap of `{name}` failed"),
-                                            module,
+                                            std::sync::Arc::new(module),
                                             std::sync::Arc::new(lowered),
                                         ),
-                                        Vec::new(),
+                                        crate::report::CompileFailure::new(Vec::new(), None),
                                     );
                                 }
                             }
                         }
-                        state.module = module;
+                        state.module = std::sync::Arc::new(module);
                         let elapsed_ms = started.elapsed().as_millis();
-                        (DevEvent::Swapped { names: done, elapsed_ms }, Vec::new())
+                        (DevEvent::Swapped { names: done, elapsed_ms }, crate::report::CompileFailure::new(Vec::new(), None))
                     }
                     Delta::Structural { name: reason } => (
-                        self.restart(reason, module, std::sync::Arc::new(lowered)),
-                        Vec::new(),
+                        self.restart(reason, std::sync::Arc::new(module), std::sync::Arc::new(lowered)),
+                        crate::report::CompileFailure::new(Vec::new(), None),
                     ),
                 }
             }
@@ -1067,12 +1184,12 @@ pub fn run_watch_loop(mut runner: DevRunner, commands: Option<mpsc::Receiver<Dev
                         let theme = diagnostics::theme::AuraTheme::active();
                         eprint!(
                             "{}",
-                            crate::report::render_compile_errors(&theme, &entry_file, &diags)
+                            crate::report::render_compile_failure(&theme, &entry_file, &diags)
                         );
                     } else if runner.should_rerun() {
                         rerun(&mut runner);
                     }
-                    let _ = reply.send(hot_report(&event, &diags, &entry_file, elapsed_ms));
+                    let _ = reply.send(hot_report(&event, &diags.diags, &entry_file, elapsed_ms));
                     continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => break,

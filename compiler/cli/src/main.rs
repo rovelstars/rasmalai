@@ -248,7 +248,6 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     }
-    cmd::fetch::install_registry_transport();
     install_resolved_config(
         &command,
         &matches,

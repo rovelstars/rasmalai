@@ -46,10 +46,11 @@ fn vec_macro_builds_and_runs_from_the_cli() {
 #[test]
 fn embed_bytes_macro_builds_and_runs_from_the_cli() {
     let dir = crate::scratch::dir("syntax-embed");
-    std::fs::write(dir.join("blob.bin"), [1u8, 2, 3, 4]).unwrap();
+    let blob: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(37) % 256) as u8).collect();
+    std::fs::write(dir.join("blob.bin"), &blob).unwrap();
     std::fs::write(
         dir.join("main.rnx"),
-        "fn Main(): Int {\n    let b = EmbedBytes!(\"blob.bin\")\n    println!(\"len={b.len()} first={b[0]} last={b[3]}\")\n    return 0\n}\n",
+        "fn Main(): Int {\n    let b = EmbedBytes!(\"blob.bin\")\n    println!(\"len={b.len()} first={b[0]} last={b[4999]}\")\n    return 0\n}\n",
     )
     .unwrap();
 
@@ -66,7 +67,10 @@ fn embed_bytes_macro_builds_and_runs_from_the_cli() {
         "run rejected EmbedBytes!: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "len=4 first=1 last=4\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("len=5000 first={} last={}\n", blob[0], blob[4999])
+    );
 }
 
 #[test]

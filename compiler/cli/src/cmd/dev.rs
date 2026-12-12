@@ -24,7 +24,7 @@ pub(super) fn run_dev(path: Option<std::path::PathBuf>, entry: String, no_rerun:
                     let theme = diagnostics::theme::AuraTheme::active();
                     eprint!(
                         "{}",
-                        cli::report::render_compile_errors(&theme, &entry_file, &errs)
+                        cli::report::render_compile_failure(&theme, &entry_file, &errs)
                     );
                     std::process::exit(1);
                 }
