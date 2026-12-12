@@ -40,6 +40,8 @@ type AllocatePool = unsafe extern "efiapi" fn(u32, usize, *mut *mut u8) -> usize
 type FreePool = unsafe extern "efiapi" fn(*mut u8) -> usize;
 type OutputString = unsafe extern "efiapi" fn(*mut SimpleTextOutput, *const u16) -> usize;
 type Exit = unsafe extern "efiapi" fn(usize, usize, usize, *const u16) -> usize;
+type GetNextMonotonicCount = unsafe extern "efiapi" fn(*mut u64) -> usize;
+type Stall = unsafe extern "efiapi" fn(usize) -> usize;
 
 #[repr(C)]
 pub struct BootServices {
@@ -69,6 +71,10 @@ pub struct BootServices {
     pub load_image: usize,
     pub start_image: usize,
     pub exit: Exit,
+    pub unload: usize,
+    pub exit_boot_services: usize,
+    pub get_next_monotonic_count: GetNextMonotonicCount,
+    pub stall: Stall,
 }
 
 #[repr(C)]
@@ -98,6 +104,69 @@ pub fn install_system_table(image_handle: usize, table: *mut SystemTable) {
         IMAGE_HANDLE = image_handle;
     }
     init_serial();
+}
+
+static mut MONOTONIC_COUNTS_PER_SEC: u64 = 0;
+
+fn monotonic_count() -> Option<u64> {
+    let services = boot_services();
+    if services.is_null() {
+        return None;
+    }
+    let get_count = unsafe { (*services).get_next_monotonic_count };
+    if get_count as usize == 0 {
+        return None;
+    }
+    let mut count = 0u64;
+    let status = unsafe { get_count(&mut count) };
+    if status != EFI_SUCCESS {
+        return None;
+    }
+    Some(count)
+}
+
+pub fn stall(microseconds: usize) {
+    let services = boot_services();
+    if services.is_null() {
+        return;
+    }
+    let stall_fn = unsafe { (*services).stall };
+    if stall_fn as usize == 0 {
+        return;
+    }
+    let mut remaining = microseconds;
+    while remaining > 0 {
+        let chunk = remaining.min(100_000_000);
+        unsafe {
+            stall_fn(chunk);
+        }
+        remaining -= chunk;
+    }
+}
+
+pub fn monotonic_nanos() -> u64 {
+    let count = match monotonic_count() {
+        Some(c) => c,
+        None => return 0,
+    };
+    let per_sec = unsafe { MONOTONIC_COUNTS_PER_SEC };
+    if per_sec != 0 {
+        return ((count as u128 * 1_000_000_000) / per_sec as u128) as u64;
+    }
+    // The firmware does not publish the count frequency, so measure it once:
+    // counts gained over a 10 ms stall give counts per second.
+    let start = count;
+    stall(10_000);
+    let after = monotonic_count().unwrap_or(start);
+    let gained = after.saturating_sub(start);
+    if gained == 0 {
+        return count;
+    }
+    let per_sec = gained.saturating_mul(100);
+    unsafe {
+        MONOTONIC_COUNTS_PER_SEC = per_sec;
+    }
+    ((count as u128 * 1_000_000_000) / per_sec as u128) as u64
 }
 
 pub fn boot_services() -> *mut BootServices {

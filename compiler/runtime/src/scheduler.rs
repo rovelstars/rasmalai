@@ -15,6 +15,7 @@ struct Ready {
     id: i64,
     box_ptr: u64,
     value: u64,
+    raw_int: bool,
     err: i64,
     error: i64,
     with_error: bool,
@@ -53,6 +54,7 @@ pub fn set_task_owner(task: i64, owner: u64) {
 pub struct ReadyCall {
     pub box_ptr: u64,
     pub value: u64,
+    pub raw_int: bool,
     pub err: i64,
     pub error: i64,
     pub with_error: bool,
@@ -92,6 +94,9 @@ fn next_seq() -> u64 {
 }
 
 fn promote_due(st: &mut State) {
+    if st.heap.is_empty() {
+        return;
+    }
     let now = Instant::now();
     while st.heap.peek().is_some_and(|Reverse((deadline, _, _))| *deadline <= now) {
         let Some(Reverse((_, seq, id))) = st.heap.pop() else {
@@ -112,6 +117,7 @@ fn promote_due(st: &mut State) {
             id: timer.task_id,
             box_ptr: pending.box_ptr,
             value: timer.value,
+            raw_int: false,
             err: timer.err,
             error: 0,
             with_error: false,
@@ -135,6 +141,7 @@ pub fn take_native_calls(max: i64) -> Vec<ReadyCall> {
         out.push(ReadyCall {
             box_ptr: call.box_ptr,
             value: call.value,
+            raw_int: call.raw_int,
             err: call.err,
             error: call.error,
             with_error: call.with_error,
@@ -158,6 +165,7 @@ pub fn take_native_calls_for(max: i64, owner: u64) -> Vec<ReadyCall> {
             out.push(ReadyCall {
                 box_ptr: call.box_ptr,
                 value: call.value,
+                raw_int: call.raw_int,
                 err: call.err,
                 error: call.error,
                 with_error: call.with_error,
@@ -196,14 +204,34 @@ pub unsafe extern "C" fn __rnx_sched_register3(closure: u64) -> i64 {
 #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_sched_signal(task: i64, value: u64, err: i64) -> i64 {
-    let Some(pending) = state().tasks.remove(&task) else {
+    let mut st = state();
+    let Some(pending) = st.tasks.remove(&task) else {
         return -1;
     };
     retain_value(value);
-    state().ready.push_back(Ready {
+    st.ready.push_back(Ready {
         id: task,
         box_ptr: pending.box_ptr,
         value,
+        raw_int: false,
+        err,
+        error: 0,
+        with_error: pending.arity3,
+    });
+    0
+}
+
+#[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+pub(crate) fn signal_int(task: i64, result: i64, err: i64) -> i64 {
+    let mut st = state();
+    let Some(pending) = st.tasks.remove(&task) else {
+        return -1;
+    };
+    st.ready.push_back(Ready {
+        id: task,
+        box_ptr: pending.box_ptr,
+        value: result as u64,
+        raw_int: true,
         err,
         error: 0,
         with_error: pending.arity3,
@@ -227,6 +255,7 @@ pub unsafe extern "C" fn __rnx_sched_signal_error(
         id: task,
         box_ptr: pending.box_ptr,
         value,
+        raw_int: false,
         err,
         error,
         with_error: pending.arity3,
@@ -263,21 +292,29 @@ pub unsafe extern "C" fn __rnx_sched_after(task: i64, ms: i64, value: u64, err: 
 pub unsafe extern "C" fn __rnx_sched_drain(max: i64) -> i64 {
     let mut count = 0i64;
     while count < max {
-        let Some(call) = take_native_calls(1).into_iter().next() else {
+        let batch = take_native_calls(max - count);
+        if batch.is_empty() {
             break;
-        };
-        unsafe {
-            let argv = if call.with_error {
-                [call.value, call.err as u64, call.error as u64]
-            } else {
-                [call.value, call.err as u64, 0]
-            };
-            let argc = if call.with_error { 3 } else { 2 };
-            super::rnx_closure_invoke_many(call.box_ptr as *mut u8, argv.as_ptr(), argc);
-            super::rnx_closure_release(call.box_ptr as *mut u8);
-            super::rnx_any_release(call.value);
         }
-        count += 1;
+        for call in batch {
+            unsafe {
+                let delivered = if call.raw_int {
+                    super::rnx_any_box(super::TAG_INT, call.value)
+                } else {
+                    call.value
+                };
+                let argv = if call.with_error {
+                    [delivered, call.err as u64, call.error as u64]
+                } else {
+                    [delivered, call.err as u64, 0]
+                };
+                let argc = if call.with_error { 3 } else { 2 };
+                super::rnx_closure_invoke_many(call.box_ptr as *mut u8, argv.as_ptr(), argc);
+                super::rnx_closure_release(call.box_ptr as *mut u8);
+                super::rnx_any_release(delivered);
+            }
+            count += 1;
+        }
     }
     count
 }
@@ -301,7 +338,9 @@ pub unsafe extern "C" fn __rnx_sched_cancel(id: i64) -> i64 {
             found = true;
             unsafe {
                 super::rnx_closure_release(call.box_ptr as *mut u8);
-                super::rnx_any_release(call.value);
+                if !call.raw_int {
+                    super::rnx_any_release(call.value);
+                }
             }
         }
     }

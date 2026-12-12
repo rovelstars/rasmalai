@@ -125,10 +125,11 @@ pub unsafe extern "C" fn rnx_float_fma(a_bits: u64, b_bits: u64, c_bits: u64) ->
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_crypto_random_u64() -> u64 {
-    let mut f = std::fs::File::open("/dev/urandom").unwrap_or_else(|_| {
-        unsafe {
-            rnx_panic(b"no entropy source\0".as_ptr(), "no entropy source".len());
-        }
+    static URANDOM: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    let mut f = URANDOM.get_or_init(|| {
+        std::fs::File::open("/dev/urandom").unwrap_or_else(|_| unsafe {
+            rnx_panic(b"no entropy source\0".as_ptr(), "no entropy source".len())
+        })
     });
     let mut buf = [0u8; 8];
     std::io::Read::read_exact(&mut f, &mut buf).unwrap_or_else(|_| {

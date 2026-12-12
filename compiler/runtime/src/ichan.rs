@@ -27,8 +27,8 @@ impl Heaps {
         match v {
             Value::Obj { slot, .. } => self.objs.retain(*slot),
             Value::Array { id } => self.arrs.retain(*id),
-            Value::Enum { payload, .. } => {
-                for p in payload {
+            Value::Enum(ev) => {
+                for p in &ev.payload {
                     self.retain_value(p);
                 }
             }
@@ -44,8 +44,8 @@ impl Heaps {
             Value::Array { id } => {
                 self.arrs.release(*id);
             }
-            Value::Enum { payload, .. } => {
-                for p in payload {
+            Value::Enum(ev) => {
+                for p in &ev.payload {
                     self.release_shallow(p);
                 }
             }

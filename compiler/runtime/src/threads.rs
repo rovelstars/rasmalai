@@ -83,7 +83,7 @@ static SLOTS: LazyLock<Mutex<BTreeMap<i64, Arc<ThreadSlot>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 fn alloc_slot() -> (i64, Arc<ThreadSlot>) {
-    let token = NEXT.fetch_add(1, Ordering::SeqCst);
+    let token = NEXT.fetch_add(1, Ordering::Relaxed);
     let slot = Arc::new(ThreadSlot { state: Mutex::new(None), cond: Condvar::new() });
     SLOTS
         .lock()
@@ -118,7 +118,7 @@ fn await_slot(slot: &ThreadSlot) -> Option<ThreadOutcome> {
             Err(e) => e.into_inner().0,
         };
     }
-    s.clone()
+    s.take()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -291,14 +291,10 @@ pub fn join_value(token: i64) -> Result<(Value, Vec<String>), String> {
         .remove(&token)
     {
         let out = await_slot(&slot).ok_or_else(|| format!("thread {token} join timed out after 30s"))?;
-        OUTPUTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(token, out.output.clone());
         OUTCOME_ERRS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(token, out.err.clone());
+            .insert(token, out.err);
         return Ok((out.value, out.output));
     }
     match join(token) {
@@ -369,27 +365,38 @@ pub fn closure_box_of(v: &Value) -> Result<*mut u8, String> {
 
 
 pub fn pool_interp_run(call: crate::native::PoolInterpCall) {
-    let heaps: Box<crate::ichan::Heaps> =
-        unsafe { Box::from_raw(call.heaps as *mut crate::ichan::Heaps) };
-    let module = unsafe { &*(call.module as *const Module) };
+    let crate::native::PoolInterpCall {
+        module: module_addr,
+        func,
+        heaps,
+        closure_box,
+        start,
+        end,
+        arg,
+        has_arg,
+        is_range,
+        result,
+        ret_tag,
+    } = call;
+    let module = unsafe { &*(module_addr as *const Module) };
     let mut machine = crate::machine::Machine::new(module);
-    machine.arena = heaps.objs.share();
-    machine.arrays = heaps.arrs.share();
-    machine.maps = heaps.maps.share();
-    machine.gmaps = heaps.gmaps.share();
-    if call.closure_box != 0 {
-        run_closure_task(&mut machine, module, call, &heaps);
+    machine.arena = heaps.objs;
+    machine.arrays = heaps.arrs;
+    machine.maps = heaps.maps;
+    machine.gmaps = heaps.gmaps;
+    if closure_box != 0 {
+        run_closure_task(&mut machine, closure_box, &result, ret_tag, is_range, start, end, has_arg, arg);
         return;
     }
     let mut run = |arg: Option<i64>| {
         let args = arg.map(|a| vec![Value::Int(a)]).unwrap_or_default();
         match machine
-            .run_fn_public(call.func, args)
+            .run_fn_public(func, args)
             .map(|vs| vs.into_iter().next().unwrap_or(Value::Null)) {
             Ok(v) => {
-                if let Some(slot) = call.result.as_ref() {
-                    let (payload, err) = outcome_of(call.ret_tag, v);
-                    crate::native::task_complete_pub(slot, call.ret_tag, payload, err);
+                if let Some(slot) = result.as_ref() {
+                    let (payload, err) = outcome_of(ret_tag, v);
+                    crate::native::task_complete_pub(slot, ret_tag, payload, err);
                 }
             }
             Err(e) => {
@@ -397,20 +404,20 @@ pub fn pool_interp_run(call: crate::native::PoolInterpCall) {
                     crate::machine::ExecError::Fatal(m) => m,
                     crate::machine::ExecError::Throw(v) => format!("uncaught {}", v.display()),
                 };
-                if let Some(slot) = call.result.as_ref() {
+                if let Some(slot) = result.as_ref() {
                     crate::native::task_complete_pub(slot, TAG_INT, 0, Some(msg));
                 }
             }
         }
     };
-    if call.is_range {
-        let mut i = call.start;
-        while i < call.end {
+    if is_range {
+        let mut i = start;
+        while i < end {
             run(Some(i));
             i += 1;
         }
     } else {
-        run(call.has_arg.then_some(call.arg));
+        run(has_arg.then_some(arg));
     }
 }
 
@@ -435,12 +442,12 @@ fn box_captures(box_ptr: usize) -> Option<(usize, Vec<Value>)> {
                 TAG_FLOAT => Value::Float(f64::from_bits(val), lir::instr::FloatKind::Strict),
                 TAG_STR => Value::Str(crate::native::native_str(val as *const u8)),
                 TAG_CLOSURE => match box_captures(val as usize) {
-                    Some((inner_fid, inner_caps)) => Value::Closure(crate::value::ClosureVal {
+                    Some((inner_fid, inner_caps)) => Value::Closure(Box::new(crate::value::ClosureVal {
                         func: inner_fid,
                         captures: inner_caps,
                         decay: false,
                         decay_this: false,
-                    }),
+                    })),
                     None => return None,
                 },
                 _ => Value::Int(val as i64),
@@ -450,7 +457,7 @@ fn box_captures(box_ptr: usize) -> Option<(usize, Vec<Value>)> {
     }
 }
 
-fn run_closure_task(machine: &mut crate::machine::Machine, _module: &Module, call: crate::native::PoolInterpCall, heaps: &crate::ichan::Heaps) {
+fn run_closure_task(machine: &mut crate::machine::Machine, closure_box: usize, result: &Option<std::sync::Arc<crate::native::TaskBox>>, ret_tag: u32, is_range: bool, start: i64, end: i64, has_arg: bool, arg: i64) {
     struct Guard(usize);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -459,36 +466,34 @@ fn run_closure_task(machine: &mut crate::machine::Machine, _module: &Module, cal
             }
         }
     }
-    let _guard = Guard(call.closure_box);
-    machine.arena = heaps.objs.share();
-    machine.arrays = heaps.arrs.share();
-    machine.maps = heaps.maps.share();
-    machine.gmaps = heaps.gmaps.share();
+    let _guard = Guard(closure_box);
     let finish = |tag: u32, payload: u64, err: Option<String>| {
-        if let Some(slot) = call.result.as_ref() {
+        if let Some(slot) = result.as_ref() {
             crate::native::task_complete_pub(slot, tag, payload, err);
         }
     };
-    let Some((fid, mut caps)) = box_captures(call.closure_box) else {
+    let Some((fid, mut caps)) = box_captures(closure_box) else {
         finish(TAG_INT, 0, Some("bad closure box".to_string()));
         return;
     };
-    if call.is_range {
-        let mut i = call.start;
-        while i < call.end {
-            let mut argv = vec![Value::Int(i)];
-            argv.extend(caps.clone());
-            if machine.run_fn_public(fid, argv).is_err() {
+    if is_range {
+        let mut argv: Vec<Value> = Vec::with_capacity(caps.len() + 1);
+        argv.push(Value::Int(start));
+        argv.extend(caps);
+        let mut i = start;
+        while i < end {
+            argv[0] = Value::Int(i);
+            if machine.run_fn_public_ref(fid, &argv).is_err() {
                 break;
             }
             i += 1;
         }
         return;
     }
-    if call.has_arg {
-        caps.insert(0, Value::Int(call.arg));
+    if has_arg {
+        caps.insert(0, Value::Int(arg));
     }
-    let slot: &crate::native::TaskBox = match call.result.as_ref() {
+    let slot: &crate::native::TaskBox = match result.as_ref() {
         Some(s) => s,
         None => return,
     };
@@ -496,8 +501,8 @@ fn run_closure_task(machine: &mut crate::machine::Machine, _module: &Module, cal
         vs.into_iter().next().unwrap_or(Value::Null)
     }) {
         Ok(v) => {
-            let (payload, err) = outcome_of(call.ret_tag, v);
-            crate::native::task_complete_pub(slot, call.ret_tag, payload, err);
+            let (payload, err) = outcome_of(ret_tag, v);
+            crate::native::task_complete_pub(slot, ret_tag, payload, err);
         }
         Err(e) => {
             let msg = match e {

@@ -14,10 +14,7 @@ thread_local! {
 pub unsafe extern "C" fn rnx_ensure_init() {
     INIT_ONCE.call_once(|| {
         guard_install();
-        match GENREF_TABLE.lock() {
-            Ok(guard) => drop(guard),
-            Err(_) => {}
-        }
+        let _ = &*GENREF_TABLE;
     });
     guard_install();
 }

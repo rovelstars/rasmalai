@@ -9,6 +9,9 @@ edition = "2024"
 # "a member of the wrong workspace".
 [workspace]
 
+[features]
+native-bundle = []
+
 [lib]
 name = "runtime_native"
 path = "../src/native/mod.rs"

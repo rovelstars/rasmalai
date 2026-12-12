@@ -244,9 +244,9 @@ fn F(o: Maybe): Int {
     case .Some(v): return v * 2
   }
 }"#;
-    let (none, _) = run(src, "F", vec![Value::Enum { enu: 0, variant: 0, name: "None".to_string(), payload: vec![] }]);
+    let (none, _) = run(src, "F", vec![Value::Enum(Box::new(runtime::value::EnumVal { enu: 0, variant: 0, name: "None".to_string(), payload: vec![] }))]);
     assert_eq!(none, Ok(Value::Int(-1)));
-    let (some, _) = run(src, "F", vec![Value::Enum { enu: 0, variant: 1, name: "Some".to_string(), payload: vec![Value::Int(21)] }]);
+    let (some, _) = run(src, "F", vec![Value::Enum(Box::new(runtime::value::EnumVal { enu: 0, variant: 1, name: "Some".to_string(), payload: vec![Value::Int(21)] }))]);
     assert_eq!(some, Ok(Value::Int(42)));
 }
 

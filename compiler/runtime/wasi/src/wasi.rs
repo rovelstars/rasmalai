@@ -1,8 +1,10 @@
 //! WASI preview 1 process surface for `wasm32-unknown-wasi`.
 //!
-//! The module imports exactly two functions, both from
-//! `wasi_snapshot_preview1`: `fd_write` renders console bytes and
-//! `proc_exit` ends the process with a status. The target is built for
+//! The module imports from `wasi_snapshot_preview1`: `fd_write` renders
+//! console bytes, `proc_exit` ends the process with a status,
+//! `clock_time_get` reads the monotonic clock, `random_get` fills entropy
+//! buffers, and `poll_oneoff` sleeps on a relative clock subscription.
+//! The target is built for
 //! `wasm32-unknown-unknown` with these imports declared by hand, because
 //! the `wasm32-wasip2` standard library emits preview 2 component imports
 //! that a preview 1 host such as Node's `node:wasi` cannot satisfy.
@@ -16,10 +18,84 @@ struct Iovec {
     len: u32,
 }
 
+#[repr(C)]
+struct SubscriptionClock {
+    id: u32,
+    timeout: u64,
+    precision: u64,
+    flags: u16,
+}
+
+#[repr(C)]
+struct Subscription {
+    userdata: u64,
+    tag: u8,
+    clock: SubscriptionClock,
+}
+
+#[repr(C)]
+struct Event {
+    userdata: u64,
+    error: u16,
+    tag: u8,
+    fd_readwrite: [u8; 16],
+}
+
 #[link(wasm_import_module = "wasi_snapshot_preview1")]
 unsafe extern "C" {
     fn fd_write(fd: i32, iovs: *const Iovec, iovs_len: i32, nwritten: *mut u32) -> i32;
     fn proc_exit(code: i32) -> !;
+    fn clock_time_get(clock_id: i32, precision: u64, result: *mut u64) -> i32;
+    fn random_get(buf: *mut u8, len: usize) -> i32;
+    fn poll_oneoff(
+        in_subs: *const Subscription,
+        out_events: *mut Event,
+        nsubscriptions: u32,
+        nevents: *mut u32,
+    ) -> i32;
+}
+
+const CLOCK_MONOTONIC: i32 = 1;
+const EVENTTYPE_CLOCK: u8 = 0;
+
+pub fn clock_monotonic_nanos() -> u64 {
+    let mut value = 0u64;
+    let errno = unsafe { clock_time_get(CLOCK_MONOTONIC, 0, &mut value) };
+    if errno != 0 {
+        return 0;
+    }
+    value
+}
+
+pub fn fill_random(buf: &mut [u8]) -> bool {
+    let errno = unsafe { random_get(buf.as_mut_ptr(), buf.len()) };
+    errno == 0
+}
+
+pub fn sleep_nanos(nanos: u64) {
+    if nanos == 0 {
+        return;
+    }
+    let subscription = Subscription {
+        userdata: 0,
+        tag: EVENTTYPE_CLOCK,
+        clock: SubscriptionClock {
+            id: CLOCK_MONOTONIC as u32,
+            timeout: nanos,
+            precision: 0,
+            flags: 0,
+        },
+    };
+    let mut event = Event {
+        userdata: 0,
+        error: 0,
+        tag: 0,
+        fd_readwrite: [0; 16],
+    };
+    let mut nevents = 0u32;
+    let _ = unsafe {
+        poll_oneoff(&subscription, &mut event, 1, &mut nevents)
+    };
 }
 
 fn write_fd(fd: i32, mut bytes: &[u8]) {

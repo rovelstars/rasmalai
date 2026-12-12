@@ -14,14 +14,12 @@ pub unsafe extern "C" fn rnx_print_str(ptr: *const u8, len: usize) {
         let bytes = std::slice::from_raw_parts(ptr, len);
         let text = String::from_utf8_lossy(bytes);
         let _ = write!(std::io::stdout(), "{text}");
-        let _ = std::io::stdout().flush();
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rnx_print_i64(val: i64) {
     let _ = write!(std::io::stdout(), "{val}");
-    let _ = std::io::stdout().flush();
 }
 
 #[unsafe(no_mangle)]
@@ -62,7 +60,6 @@ pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) {
         }
     };
     let _ = write!(std::io::stdout(), "{text}");
-    let _ = std::io::stdout().flush();
 }
 
 #[unsafe(no_mangle)]
@@ -90,9 +87,17 @@ pub unsafe extern "C" fn rnx_panic(msg_ptr: *const u8, msg_len: usize) -> ! {
         super::export::export_trap(msg);
     }
     let _ = writeln!(std::io::stderr(), "rnx panic: {msg}");
-    let trace = std::backtrace::Backtrace::capture();
-    if matches!(trace.status(), std::backtrace::BacktraceStatus::Captured) {
-        let _ = writeln!(std::io::stderr(), "{trace}");
+    let env_trace = std::env::var("RNX_PANIC_BACKTRACE").ok();
+    let trace_enabled = match env_trace.as_deref() {
+        Some("1") | Some("true") => true,
+        Some(_) => false,
+        None => cfg!(debug_assertions),
+    };
+    if trace_enabled {
+        let trace = std::backtrace::Backtrace::capture();
+        if matches!(trace.status(), std::backtrace::BacktraceStatus::Captured) {
+            let _ = writeln!(std::io::stderr(), "{trace}");
+        }
     }
     std::process::abort();
 }
@@ -100,10 +105,7 @@ pub unsafe extern "C" fn rnx_panic(msg_ptr: *const u8, msg_len: usize) -> ! {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_init(argc: i32, argv: *const *const u8) {
     guard::guard_install();
-    match GENREF_TABLE.lock() {
-        Ok(guard) => drop(guard),
-        Err(_) => {}
-    }
+    let _ = &*GENREF_TABLE;
     if !argv.is_null() && argc > 0 {
         let mut args = Vec::with_capacity(argc as usize);
         for i in 0..argc as usize {
@@ -122,25 +124,28 @@ pub unsafe extern "C" fn rnx_init(argc: i32, argv: *const *const u8) {
     }
 }
 
-pub(crate) static ENV_ARGS: std::sync::LazyLock<std::sync::Mutex<Option<Vec<String>>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+pub(crate) static ENV_ARGS: std::sync::LazyLock<
+    std::sync::Mutex<Option<std::sync::Arc<[String]>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
 pub fn rnx_set_args(args: &[String]) {
     match ENV_ARGS.lock() {
-        Ok(mut g) => *g = Some(args.to_vec()),
+        Ok(mut g) => *g = Some(std::sync::Arc::from(args)),
         Err(_) => {}
     }
 }
 
-pub(crate) fn env_args() -> Vec<String> {
+pub(crate) fn env_args() -> std::sync::Arc<[String]> {
     match ENV_ARGS.lock() {
         Ok(mut g) => {
             if g.is_none() {
-                *g = Some(std::env::args().collect());
+                *g = Some(std::sync::Arc::from(
+                    std::env::args().collect::<Vec<String>>(),
+                ));
             }
-            g.clone().unwrap_or_default()
+            g.clone().unwrap_or_else(|| std::sync::Arc::from([] as [String; 0]))
         }
-        Err(_) => Vec::new(),
+        Err(_) => std::sync::Arc::from([] as [String; 0]),
     }
 }
 
@@ -207,6 +212,14 @@ fn file_is_live(handle: *mut u8) -> bool {
 pub(crate) static FILE_READABLE: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<usize>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
 
+// Cached stdio handles (fd 0/1/2): every File.fromHandle on a standard
+// stream reuses one dup'd File with a reference count, so per-print
+// stdout()/close() pairs stop paying dup+close syscalls. The count is
+// decremented by rnx_file_close; the fd is really closed only at zero.
+pub(crate) static STDIO_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<(i64, bool), (usize, usize)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
 pub fn file_open_impl(path: &str, mode: u64) -> *mut u8 {
     if matches!(mode, 1 | 2 | 3 | 4 | 5) {
         check_protected_write(path);
@@ -242,6 +255,17 @@ pub unsafe extern "C" fn rnx_file_close(handle: *mut u8) {
     if handle.is_null() {
         return;
     }
+    {
+        let mut cache = STDIO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = cache.iter_mut().find(|(_, (h, _))| *h == handle as usize).map(|(k, v)| (k.clone(), v.1));
+        if let Some((key, count)) = hit {
+            if count > 1 {
+                cache.get_mut(&key).unwrap().1 -= 1;
+                return;
+            }
+            cache.remove(&key);
+        }
+    }
     if !FILE_LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(handle as usize)) {
         return;
     }
@@ -274,7 +298,14 @@ pub fn file_read_impl(handle: *mut u8) -> Result<String, String> {
     };
     let mut text = String::new();
     match std::io::Read::read_to_string(file, &mut text) {
-        Ok(_) => Ok(text),
+        Ok(_) => {
+            if is_stdin_handle(handle) && stdin_leftover_len() > 0 {
+                let mut all = take_stdin_leftover();
+                all.extend_from_slice(text.as_bytes());
+                return Ok(String::from_utf8_lossy(&all).into_owned());
+            }
+            Ok(text)
+        }
         Err(e) => Err(format!("readText failed: {e}")),
     }
 }
@@ -287,6 +318,75 @@ pub fn file_read_text_err_impl(handle: *mut u8) -> String {
         return "readText failed: handle not open for reading".to_string();
     }
     String::new()
+}
+
+static STDIN_LEFTOVER: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+pub fn read_line_impl() -> String {
+    let mut left = STDIN_LEFTOVER.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(at) = left.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = left.drain(..=at).collect();
+            let text = String::from_utf8_lossy(&line[..line.len() - 1]).into_owned();
+            return format!("L{text}");
+        }
+        let mut chunk = [0u8; 4096];
+        let n = read_stdin_chunk(&mut chunk);
+        match n {
+            0 => {
+                if left.is_empty() {
+                    return "E".to_string();
+                }
+                let text = String::from_utf8_lossy(&left).into_owned();
+                left.clear();
+                return format!("L{text}");
+            }
+            -2 => continue,
+            -1 => return "R".to_string(),
+            n => left.extend_from_slice(&chunk[..n as usize]),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_stdin_chunk(chunk: &mut [u8]) -> i64 {
+    loop {
+        let n = unsafe { libc::read(0, chunk.as_mut_ptr().cast::<libc::c_void>(), chunk.len()) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return -1;
+        }
+        return n as i64;
+    }
+}
+
+#[cfg(not(unix))]
+fn read_stdin_chunk(chunk: &mut [u8]) -> i64 {
+    use std::io::Read;
+    match std::io::stdin().lock().read(chunk) {
+        Ok(n) => n as i64,
+        Err(_) => -1,
+    }
+}
+
+fn take_stdin_leftover() -> Vec<u8> {
+    STDIN_LEFTOVER.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+}
+
+fn stdin_leftover_len() -> usize {
+    STDIN_LEFTOVER.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+fn is_stdin_handle(handle: *mut u8) -> bool {
+    stdio_lock().get(&(handle as usize)) == Some(&0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_io_read_line() -> *mut u8 {
+    alloc_str(&read_line_impl())
 }
 
 pub fn file_read_bytes_impl(fhandle: *mut u8, buf: *mut u8, off: i64, len: i64) -> i64 {
@@ -311,6 +411,24 @@ pub fn file_read_bytes_impl(fhandle: *mut u8, buf: *mut u8, off: i64, len: i64) 
     }
     let st = bytes_state(buf);
     let dst = &mut st.data[off as usize..(off + want) as usize];
+    if is_stdin_handle(fhandle) && stdin_leftover_len() > 0 {
+        let left = take_stdin_leftover();
+        let from_left = left.len().min(dst.len());
+        dst[..from_left].copy_from_slice(&left[..from_left]);
+        if from_left == dst.len() {
+            let mut rest = left;
+            rest.drain(..from_left);
+            STDIN_LEFTOVER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .splice(0..0, rest);
+            return from_left as i64;
+        }
+        return match std::io::Read::read(file, &mut dst[from_left..]) {
+            Ok(n) => (from_left + n) as i64,
+            Err(_) => from_left as i64,
+        };
+    }
     match std::io::Read::read(file, dst) {
         Ok(0) => 0,
         Ok(n) => n as i64,
@@ -729,6 +847,13 @@ pub fn file_from_handle_impl(fd: i64, readable: bool, _writable: bool) -> *mut u
     }
     #[cfg(unix)]
     {
+        if fd <= 2 {
+            let mut cache = STDIO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get_mut(&(fd, readable)) {
+                entry.1 += 1;
+                return entry.0 as *mut u8;
+            }
+        }
         use std::os::fd::FromRawFd;
         let duped = unsafe { libc::dup(fd as libc::c_int) };
         if duped < 0 {
@@ -741,6 +866,9 @@ pub fn file_from_handle_impl(fd: i64, readable: bool, _writable: bool) -> *mut u
             FILE_READABLE.lock().unwrap_or_else(|e| e.into_inner()).insert(handle as usize);
         }
         stdio_lock().insert(handle as usize, fd);
+        if fd <= 2 {
+            STDIO_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert((fd, readable), (handle as usize, 1));
+        }
         handle
     }
     #[cfg(windows)]
@@ -946,6 +1074,15 @@ pub fn env_get_impl(key: &str) -> String {
     std::env::var(key).unwrap_or_default()
 }
 
+pub fn env_has_impl(key: &str) -> bool {
+    std::env::var_os(key).is_some()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_env_has(key: *const u8) -> bool {
+    env_has_impl(&native_str(key))
+}
+
 pub fn env_set_impl(key: &str, val: &str) {
     unsafe {
         std::env::set_var(key, val);
@@ -989,8 +1126,19 @@ pub(crate) fn os_uptime_secs() -> f64 {
     0.0
 }
 
+pub(crate) type ChildShared = std::sync::Arc<std::sync::Mutex<std::process::Child>>;
+
+pub(crate) fn child_lock(
+    c: &ChildShared,
+) -> std::sync::MutexGuard<'_, std::process::Child> {
+    match c.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 pub(crate) struct ChildEntry {
-    child: Option<std::process::Child>,
+    child: Option<ChildShared>,
     stdin: Option<std::process::ChildStdin>,
     stdout: Option<std::process::ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
@@ -1159,7 +1307,7 @@ pub fn process_spawn_impl(
         stdin: child.stdin.take(),
         stdout: child.stdout.take(),
         stderr: child.stderr.take(),
-        child: Some(child),
+        child: Some(std::sync::Arc::new(std::sync::Mutex::new(child))),
         code: None,
         out: Vec::new(),
         err: Vec::new(),
@@ -1197,27 +1345,32 @@ pub(crate) fn reap_locked(table: &mut ChildTable, handle: i64, status: std::proc
 }
 
 pub fn process_wait_impl(handle: i64) -> i64 {
-    let mut table = child_table_lock();
-    if let Some(entry) = table.map.get_mut(&handle) {
+    let child_arc = {
+        let mut table = child_table_lock();
+        let Some(entry) = table.map.get_mut(&handle) else {
+            return -1;
+        };
         if let Some(code) = entry.code {
             return code;
         }
-        if let Some(mut child) = entry.child.take() {
-            drop(entry.stdin.take());
-            match child.wait() {
-                Ok(status) => {
-                    drop(entry.stdout.take());
-                    drop(entry.stderr.take());
-                    return reap_locked(&mut table, handle, status);
-                }
-                Err(_) => {
-                    entry.child = Some(child);
-                    return -1;
-                }
+        let Some(child) = entry.child.clone() else {
+            return -1;
+        };
+        drop(entry.stdin.take());
+        child
+    };
+    let result = child_lock(&child_arc).wait();
+    match result {
+        Ok(status) => {
+            let mut table = child_table_lock();
+            if let Some(entry) = table.map.get_mut(&handle) {
+                drop(entry.stdout.take());
+                drop(entry.stderr.take());
             }
+            reap_locked(&mut table, handle, status)
         }
+        Err(_) => -1,
     }
-    -1
 }
 
 pub fn process_try_wait_impl(handle: i64) -> i64 {
@@ -1229,8 +1382,8 @@ pub fn process_try_wait_impl(handle: i64) -> i64 {
     if let Some(code) = entry.code {
         return code;
     }
-    let status = match entry.child.as_mut() {
-        Some(child) => match child.try_wait() {
+    let status = match entry.child.as_ref() {
+        Some(child) => match child_lock(child).try_wait() {
             Ok(Some(s)) => s,
             Ok(None) => return -1,
             Err(_) => return -1,
@@ -1246,7 +1399,7 @@ unsafe extern "C" {
 }
 
 pub fn process_kill_impl(handle: i64, sig: i64) -> i64 {
-    let pid: Option<u32> = child_table_lock().map.get(&handle).and_then(|e| e.child.as_ref()).map(|c| c.id());
+    let pid: Option<u32> = child_table_lock().map.get(&handle).and_then(|e| e.child.as_ref()).map(|c| child_lock(c).id());
     let pid = match pid {
         Some(p) => p,
         None => return 0,
@@ -1262,8 +1415,8 @@ pub fn process_kill_impl(handle: i64, sig: i64) -> i64 {
     {
         let _ = sig;
         let mut table = child_table_lock();
-        match table.map.get_mut(&handle).and_then(|e| e.child.as_mut()) {
-            Some(child) => match child.kill() {
+        match table.map.get(&handle).and_then(|e| e.child.as_ref()) {
+            Some(child) => match child_lock(child).kill() {
                 Ok(()) => 1,
                 Err(_) => 0,
             },
@@ -1278,7 +1431,7 @@ pub fn process_forget_impl(handle: i64) {
 
 pub fn process_pid_of_impl(handle: i64) -> i64 {
     match child_table_lock().map.get(&handle).and_then(|e| e.child.as_ref()) {
-        Some(child) => child.id() as i64,
+        Some(child) => child_lock(child).id() as i64,
         None => 0,
     }
 }
@@ -1907,6 +2060,33 @@ pub fn set_native_search_paths(paths: Vec<std::path::PathBuf>) {
     if let Ok(mut handles) = DL_HANDLES.lock() {
         handles.clear();
     }
+    if let Ok(mut symbols) = foreign_symbols().lock() {
+        symbols.clear();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static FOREIGN_SYMBOLS: std::sync::OnceLock<std::sync::Mutex<HashMap<(String, String), usize>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn foreign_symbols() -> &'static std::sync::Mutex<HashMap<(String, String), usize>> {
+    FOREIGN_SYMBOLS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn foreign_cache_get(lib: &str, symbol: &str) -> Option<usize> {
+    foreign_symbols()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(lib.to_string(), symbol.to_string())).copied())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn foreign_cache_put(lib: &str, symbol: &str, addr: usize) {
+    if let Ok(mut m) = foreign_symbols().lock() {
+        m.insert((lib.to_string(), symbol.to_string()), addr);
+    }
 }
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -1950,6 +2130,9 @@ fn dl_handle(lib: &str) -> Option<*mut libc::c_void> {
 /// Returns the symbol address, or `None` when the library or symbol is missing.
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub fn resolve_foreign(lib: &str, symbol: &str) -> Option<*const u8> {
+    if let Some(addr) = foreign_cache_get(lib, symbol) {
+        return Some(addr as *const u8);
+    }
     let h = dl_handle(lib)?;
     let Ok(sym) = std::ffi::CString::new(symbol) else {
         return None;
@@ -1958,6 +2141,7 @@ pub fn resolve_foreign(lib: &str, symbol: &str) -> Option<*const u8> {
     if p.is_null() {
         return None;
     }
+    foreign_cache_put(lib, symbol, p as usize);
     Some(p as *const u8)
 }
 
@@ -1998,6 +2182,9 @@ fn dl_handle(lib: &str) -> Option<*mut std::ffi::c_void> {
 
 #[cfg(windows)]
 pub fn resolve_foreign(lib: &str, symbol: &str) -> Option<*const u8> {
+    if let Some(addr) = foreign_cache_get(lib, symbol) {
+        return Some(addr as *const u8);
+    }
     let h = dl_handle(lib)?;
     let Ok(sym) = std::ffi::CString::new(symbol) else {
         return None;
@@ -2006,5 +2193,6 @@ pub fn resolve_foreign(lib: &str, symbol: &str) -> Option<*const u8> {
     if p.is_null() {
         return None;
     }
+    foreign_cache_put(lib, symbol, p as usize);
     Some(p)
 }

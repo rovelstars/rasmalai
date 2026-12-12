@@ -634,14 +634,14 @@ pub fn fs_write_bytes_impl(path: &str, data: &[u8], mode: i64) -> Result<i64, St
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_write_bytes(path: *const u8, buf: *mut u8, mode: i64) -> i64 {
-    let data = bytes_state(buf).data.clone();
-    fs_write_bytes_impl(&native_str(path), &data, mode).unwrap_or(-1)
+    let data = &bytes_state(buf).data;
+    fs_write_bytes_impl(&native_str(path), data, mode).unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_write_bytes_err(path: *const u8, buf: *mut u8, mode: i64) -> *mut u8 {
-    let data = bytes_state(buf).data.clone();
-    match fs_write_bytes_impl(&native_str(path), &data, mode) {
+    let data = &bytes_state(buf).data;
+    match fs_write_bytes_impl(&native_str(path), data, mode) {
         Ok(_) => alloc_str(""),
         Err(e) => alloc_str(&e),
     }

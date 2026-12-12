@@ -28,8 +28,27 @@ pub fn pretty_profile() -> u64 {
     }
 }
 
+fn cached_pretty_profile() -> u64 {
+    static PROFILE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PROFILE.get_or_init(pretty_profile)
+}
+
+fn cached_is_tty(fd: i64) -> bool {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<i64, bool>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = guard.get(&fd) {
+        return *v;
+    }
+    let v = super::io::io_is_tty_impl(fd);
+    guard.insert(fd, v);
+    v
+}
+
 pub fn pretty_color_on(fd: i64) -> bool {
-    super::io::io_is_tty_impl(fd) && pretty_profile() != 0
+    cached_is_tty(fd) && cached_pretty_profile() != 0
 }
 
 static ARRAY_KIND: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<usize, (u64, u64)>>> =

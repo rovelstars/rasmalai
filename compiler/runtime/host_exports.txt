@@ -44,12 +44,14 @@ rnx_bytes_cap
 rnx_bytes_copy_within
 rnx_bytes_data
 rnx_bytes_free
+rnx_bytes_from_array
 rnx_bytes_len
 rnx_bytes_read_f32be
 rnx_bytes_read_f32le
 rnx_bytes_read_f64be
 rnx_bytes_read_f64le
 rnx_bytes_read_string
+rnx_bytes_to_array
 rnx_bytes_write_f32be
 rnx_bytes_write_f32le
 rnx_bytes_write_f64be
@@ -84,6 +86,7 @@ rnx_env_args_get
 rnx_env_cwd
 rnx_env_exit
 rnx_env_get
+rnx_env_has
 rnx_env_set
 rnx_eq_any
 rnx_eq_any_str
@@ -167,6 +170,7 @@ rnx_fs_write_text
 rnx_fs_write_text_err
 rnx_genref_create
 rnx_genref_get
+rnx_genref_get_borrowed
 rnx_genref_invalidate
 rnx_gmap_clear
 rnx_gmap_delete
@@ -186,6 +190,7 @@ rnx_init
 rnx_int_to_str
 rnx_io_is_tty
 rnx_io_pretty
+rnx_io_read_line
 rnx_io_set_raw
 rnx_io_warn_missing_arg
 rnx_io_winsize
@@ -228,8 +233,10 @@ rnx_net_listener_accept_wait
 rnx_net_listener_bind
 rnx_net_listener_close
 rnx_net_listener_port
+rnx_net_recv_array
 rnx_net_recv_get
 rnx_net_recv_or_wait
+rnx_net_send_buf
 rnx_net_send_or_wait
 rnx_net_take_error
 rnx_note_array_kind
@@ -287,6 +294,7 @@ rnx_rwlock_try_read_lock
 rnx_rwlock_try_write_lock
 rnx_rwlock_write_lock
 rnx_rwlock_write_unlock
+rnx_set_allocator
 rnx_set_assert_strict
 rnx_set_spawn_allowlist
 rnx_sleep_nanos

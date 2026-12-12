@@ -35,6 +35,11 @@ pub struct Machine<'a> {
     frames: Vec<LirFrame>,
     backtrace: Vec<LirFrame>,
     trace_limit: usize,
+    argv_pool: Vec<Vec<Value>>,
+    locals_pool: Vec<Vec<Value>>,
+    owned_pool: Vec<BTreeSet<Local>>,
+    ever_owned_pool: Vec<BTreeSet<Local>>,
+    defers_pool: Vec<Vec<Vec<Instr>>>,
 }
 
 fn term_span(term: &Terminator) -> Option<Span> {
@@ -56,14 +61,11 @@ fn heap_alias(a: &Value, b: &Value) -> bool {
             Value::Obj { slot: s1, epoch: e1 },
             Value::Obj { slot: s2, epoch: e2 },
         ) => s1 == s2 && e1 == e2,
-        (
-            Value::Enum { enu: e1, variant: v1, payload: p1, .. },
-            Value::Enum { enu: e2, variant: v2, payload: p2, .. },
-        ) => {
-            e1 == e2
-                && v1 == v2
-                && p1.len() == p2.len()
-                && p1.iter().zip(p2.iter()).all(|(x, y)| heap_alias(x, y))
+        (Value::Enum(a), Value::Enum(b)) => {
+            a.enu == b.enu
+                && a.variant == b.variant
+                && a.payload.len() == b.payload.len()
+                && a.payload.iter().zip(b.payload.iter()).all(|(x, y)| heap_alias(x, y))
         }
         _ => false,
     }
@@ -104,6 +106,11 @@ impl<'a> Machine<'a> {
             frames: Vec::new(),
             backtrace: Vec::new(),
             trace_limit: 8,
+            argv_pool: Vec::new(),
+            locals_pool: Vec::new(),
+            owned_pool: Vec::new(),
+            ever_owned_pool: Vec::new(),
+            defers_pool: Vec::new(),
         }
     }
 
@@ -155,11 +162,8 @@ impl<'a> Machine<'a> {
 
 
     pub fn new_array(&mut self, elems: Vec<Value>) -> Value {
-        let id = self.arrays.alloc(elems.len());
-        for v in elems {
-            let sv = self.shared(v);
-            self.arrays.with_live(id, |live| live.elems.push(sv));
-        }
+        let elems: Vec<Value> = elems.into_iter().map(|v| self.shared(v)).collect();
+        let id = self.arrays.alloc_with(elems);
         Value::Array { id }
     }
 
@@ -217,8 +221,14 @@ impl<'a> Machine<'a> {
         self.run_fn(fi, args)
     }
 
+    pub fn run_fn_public_ref(&mut self, fi: usize, args: &[Value]) -> Result<Vec<Value>, ExecError> {
+        self.enter_call()?;
+        let out = self.run_fn_inner(fi, args.iter().cloned());
+        self.depth -= 1;
+        out
+    }
 
-    fn run_fn(&mut self, fi: usize, args: Vec<Value>) -> Result<Vec<Value>, ExecError> {
+    fn enter_call(&mut self) -> Result<(), ExecError> {
         if unsafe { crate::native::rnx_stack_check() }
             < crate::native::STACK_RESERVE_BYTES as i64
         {
@@ -235,27 +245,58 @@ impl<'a> Machine<'a> {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn run_fn(&mut self, fi: usize, args: Vec<Value>) -> Result<Vec<Value>, ExecError> {
+        self.enter_call()?;
         let out = self.run_fn_inner(fi, args);
         self.depth -= 1;
         out
     }
 
-    fn run_fn_inner(&mut self, fi: usize, args: Vec<Value>) -> Result<Vec<Value>, ExecError> {
+    fn run_fn_drained(&mut self, fi: usize, args: &mut Vec<Value>) -> Result<Vec<Value>, ExecError> {
+        self.enter_call()?;
+        let out = self.run_fn_inner(fi, args.drain(..));
+        self.depth -= 1;
+        out
+    }
+
+    fn return_argv(&mut self, argv: Vec<Value>) {
+        if self.argv_pool.len() < 64 {
+            self.argv_pool.push(argv);
+        }
+    }
+
+    fn run_fn_inner(&mut self, fi: usize, args: impl IntoIterator<Item = Value>) -> Result<Vec<Value>, ExecError> {
         let nlocals = self.module.functions[fi].locals.len();
-        let mut locals = vec![Value::Null; nlocals];
+        let mut locals = match self.locals_pool.pop() {
+            Some(mut v) => {
+                v.resize(nlocals, Value::Null);
+                v.fill(Value::Null);
+                v
+            }
+            None => vec![Value::Null; nlocals],
+        };
         for (i, a) in args.into_iter().enumerate() {
             if i < nlocals {
                 locals[i] = a;
             }
         }
         let nborrowed = self.module.functions[fi].params.len();
+        let mut owned = self.owned_pool.pop().unwrap_or_default();
+        owned.clear();
+        let mut ever_owned = self.ever_owned_pool.pop().unwrap_or_default();
+        ever_owned.clear();
+        let mut defers = self.defers_pool.pop().unwrap_or_default();
+        defers.clear();
         let mut fr = Frame {
             func: fi,
             locals,
-            defers: Vec::new(),
+            defers,
             bb: 0,
-            owned: BTreeSet::new(),
-            ever_owned: BTreeSet::new(),
+            owned,
+            ever_owned,
             nborrowed,
         };
         let tracked = self.trace_limit > 0;
@@ -268,6 +309,18 @@ impl<'a> Machine<'a> {
         let result = self.run_fn_body(&mut fr);
         if tracked {
             self.frames.pop();
+        }
+        if self.locals_pool.len() < 64 {
+            self.locals_pool.push(fr.locals);
+        }
+        if self.owned_pool.len() < 64 {
+            self.owned_pool.push(fr.owned);
+        }
+        if self.ever_owned_pool.len() < 64 {
+            self.ever_owned_pool.push(fr.ever_owned);
+        }
+        if self.defers_pool.len() < 64 {
+            self.defers_pool.push(fr.defers);
         }
         result
     }
@@ -290,8 +343,9 @@ impl<'a> Machine<'a> {
 
 
     fn run_block(&mut self, fr: &mut Frame) -> Result<Flow, ExecError> {
-        let instrs = self.module.functions[fr.func].blocks[fr.bb].instrs.clone();
-        for ins in &instrs {
+        let module = self.module;
+        let block = &module.functions[fr.func].blocks[fr.bb];
+        for ins in &block.instrs {
             self.note_span(ins.span());
             if let Err(e) = self.exec(fr, ins) {
                 self.note_error(ins.span());
@@ -299,13 +353,13 @@ impl<'a> Machine<'a> {
                 return Err(e);
             }
         }
-        let term = self.module.functions[fr.func].blocks[fr.bb].term.clone();
-        if let Some(span) = term_span(&term) {
+        let term = &block.term;
+        if let Some(span) = term_span(term) {
             self.note_span(span);
         }
-        match self.exec_term(fr, term.clone()) {
+        match self.exec_term(fr, term) {
             Err(e) => {
-                if let Some(span) = term_span(&term) {
+                if let Some(span) = term_span(term) {
                     self.note_error(span);
                 }
                 self.note_func(fr);
@@ -319,7 +373,7 @@ impl<'a> Machine<'a> {
     fn drain_defers(&mut self, fr: &mut Frame, keep: usize) -> Result<(), ExecError> {
         while fr.defers.len() > keep {
             let body = fr.defers.pop().unwrap_or_default();
-            for ins in &body.clone() {
+            for ins in &body {
                 self.note_span(ins.span());
                 if let Err(e) = self.exec(fr, ins) {
                     self.note_error(ins.span());
@@ -383,12 +437,11 @@ impl<'a> Machine<'a> {
     }
 
 
-    fn local_ty(&self, fr: &Frame, l: Local) -> LirType {
+    fn local_ty<'m>(&'m self, fr: &Frame, l: Local) -> &'m LirType {
         self.module.functions[fr.func]
             .locals
             .get(l as usize)
-            .cloned()
-            .unwrap_or(LirType::Any)
+            .unwrap_or(&LirType::Any)
     }
 
 
@@ -405,8 +458,8 @@ impl<'a> Machine<'a> {
         if let Value::Array { id } = v {
             return self.drop_array(id);
         }
-        if let Value::Enum { payload, .. } = v {
-            for p in payload {
+        if let Value::Enum(ev) = v {
+            for p in ev.payload {
                 self.drop_value(p)?;
             }
             return Ok(());
@@ -421,17 +474,13 @@ impl<'a> Machine<'a> {
             Value::Obj { slot, epoch } => (slot, epoch),
             _ => return Ok(()),
         };
-        let class = match self.arena.get(slot, epoch) {
-            Some(c) => c,
-            None => return Ok(()),
-        };
-        let count = match self.arena.count(slot) {
-            Some(c) => c,
+        let (class, count) = match self.arena.inspect(slot, epoch) {
+            Some(v) => v,
             None => return Ok(()),
         };
 
         if count > 1 {
-            self.arena.release(slot);
+            self.arena.release_if_last(slot);
             return Ok(());
         }
         if let Some(dtor) = self.module.classes.get(class).and_then(|c| c.dtor) {
@@ -441,7 +490,7 @@ impl<'a> Machine<'a> {
             let o = Value::Obj { slot, epoch };
             let _ = self.run_fn(deinit, vec![o]);
         }
-        self.arena.release(slot);
+        self.arena.release_if_last(slot);
         self.stack_slots.remove(&slot);
         Ok(())
     }
@@ -545,7 +594,7 @@ fn pat_matches(module: &Module, arena: &Arena, v: &Value, pat: &SwitchPat) -> bo
         SwitchPat::Int(i) => matches!(v, Value::Int(x) if x == i),
         SwitchPat::Enum { enu, variant } => matches!(
             v,
-            Value::Enum { enu: e, variant: vt, .. } if e == enu && vt == variant
+            Value::Enum(ev) if ev.enu == *enu && ev.variant == *variant
         ),
         SwitchPat::Is { tag, check, .. } => {
             if let Value::Error(e) = v {

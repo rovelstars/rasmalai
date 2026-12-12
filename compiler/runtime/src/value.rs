@@ -1,5 +1,4 @@
 use lir::instr::FloatKind;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -12,17 +11,35 @@ pub enum Value {
     Null,
     Array { id: usize },
     Obj { slot: usize, epoch: u32 },
-    Struct { class: usize, fields: Vec<Value> },
-    Enum { enu: usize, variant: usize, name: String, payload: Vec<Value> },
+    Struct { class: usize, fields: Arc<[Value]> },
+    Enum(Box<EnumVal>),
     Pointer(i64),
     StackToken(i64),
     Vec4f([f32; 4]),
     Vec4i([i32; 4]),
-    Closure(ClosureVal),
+    Closure(Box<ClosureVal>),
     GenRef { slot: Option<usize>, epoch: u32 },
-    Range { lo: i64, hi: i64, inclusive: bool, step: i64 },
-    Error(ErrorVal),
+    Range(Box<RangeVal>),
+    Error(Box<ErrorVal>),
     Module(String),
+}
+
+const _: () = assert!(std::mem::size_of::<Value>() <= 32);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeVal {
+    pub lo: i64,
+    pub hi: i64,
+    pub inclusive: bool,
+    pub step: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnumVal {
+    pub enu: usize,
+    pub variant: usize,
+    pub name: String,
+    pub payload: Vec<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,7 +68,7 @@ impl Value {
             Value::Array { .. } => "Array".to_string(),
             Value::Obj { .. } => "Object".to_string(),
             Value::Struct { class, .. } => module.classes.get(*class).map(|c| c.name.clone()).unwrap_or_default(),
-            Value::Enum { enu, .. } => module.enums.get(*enu).map(|e| e.name.clone()).unwrap_or_default(),
+            Value::Enum(e) => module.enums.get(e.enu).map(|e| e.name.clone()).unwrap_or_default(),
             Value::Pointer(_) => "Pointer".to_string(),
             Value::StackToken(_) => "Pointer".to_string(),
             Value::Vec4f(_) => "Vec4f".to_string(),
@@ -205,12 +222,12 @@ impl Value {
                 out.push('}');
                 stack.pop();
             }
-            Value::Enum { enu, variant, name, payload } => {
+            Value::Enum(ev) => {
                 if depth >= PRETTY_MAX_DEPTH {
                     out.push_str("...");
                     return;
                 }
-                let id = PrettyId::Enum(*enu, *variant, value_digest(self, 0));
+                let id = PrettyId::Enum(ev.enu, ev.variant, value_digest(self, 0));
                 if stack.contains(&id) {
                     out.push_str("<cycle>");
                     return;
@@ -219,14 +236,14 @@ impl Value {
                 let vname = ctx
                     .module
                     .enums
-                    .get(*enu)
-                    .and_then(|e| e.variants.get(*variant))
+                    .get(ev.enu)
+                    .and_then(|e| e.variants.get(ev.variant))
                     .map(|v| short_class_name(&v.name))
-                    .unwrap_or_else(|| short_class_name(name));
+                    .unwrap_or_else(|| short_class_name(&ev.name));
                 out.push_str(&vname);
-                if !payload.is_empty() {
+                if !ev.payload.is_empty() {
                     out.push('(');
-                    for (i, p) in payload.iter().enumerate() {
+                    for (i, p) in ev.payload.iter().enumerate() {
                         if i > 0 {
                             out.push_str(", ");
                         }
@@ -241,8 +258,8 @@ impl Value {
                 None => ctx.boolean("null", out),
                 Some(_) => Value::Obj { slot: *s, epoch: *epoch }.pretty(ctx, depth, stack, out),
             },
-            Value::Range { lo, hi, .. } => {
-                out.push_str(&format!("{lo}..{hi}"));
+            Value::Range(r) => {
+                out.push_str(&format!("{}..{}", r.lo, r.hi));
             }
             Value::Error(e) => ctx.str_tok(&e.message, out),
             Value::Closure(_) => out.push_str("<fn>"),
@@ -301,9 +318,12 @@ impl Value {
     fn pretty_gmap(&self, ctx: &PrettyCtx, depth: usize, stack: &mut Vec<PrettyId>, out: &mut String) {
         let entries = match self {
             Value::Obj { slot, epoch } => ctx.arena.get(*slot, *epoch).and_then(|class| {
-                let fields = ctx.arena.fields(*slot, *epoch)?;
-                let handle = map_handle(ctx, class, &fields)?;
-                ctx.gmaps.with(handle, |m| m.entries.clone())
+                ctx.arena
+                    .with_fields(*slot, *epoch, |fields| {
+                        let handle = map_handle(ctx, class, fields)?;
+                        ctx.gmaps.with(handle, |m| m.entries.clone())
+                    })
+                    .flatten()
             }),
             _ => None,
         };
@@ -329,14 +349,19 @@ impl Value {
     fn pretty_set(&self, ctx: &PrettyCtx, depth: usize, stack: &mut Vec<PrettyId>, out: &mut String) {
         let entries = match self {
             Value::Obj { slot, epoch } => ctx.arena.get(*slot, *epoch).and_then(|class| {
-                let fields = ctx.arena.fields(*slot, *epoch)?;
-                let inner = set_inner(ctx, class, &fields)?;
+                let inner = ctx
+                    .arena
+                    .with_fields(*slot, *epoch, |fields| set_inner(ctx, class, fields))
+                    .flatten()?;
                 match inner {
                     Value::Obj { slot, epoch } => {
                         let mclass = ctx.arena.get(slot, epoch)?;
-                        let mfields = ctx.arena.fields(slot, epoch)?;
-                        let handle = map_handle(ctx, mclass, &mfields)?;
-                        ctx.gmaps.with(handle, |m| m.entries.clone())
+                        ctx.arena
+                            .with_fields(slot, epoch, |mfields| {
+                                let handle = map_handle(ctx, mclass, mfields)?;
+                                ctx.gmaps.with(handle, |m| m.entries.clone())
+                            })
+                            .flatten()
                     }
                     _ => None,
                 }
@@ -381,13 +406,13 @@ impl Value {
                     fields.iter().map(|v| v.display()).collect();
                 format!("({})", items.join(", "))
             }
-            Value::Enum { name, payload, .. } => {
-                if payload.is_empty() {
-                    name.clone()
+            Value::Enum(ev) => {
+                if ev.payload.is_empty() {
+                    ev.name.clone()
                 } else {
                     let items: Vec<String> =
-                        payload.iter().map(|v| v.display()).collect();
-                    format!("{name}({})", items.join(", "))
+                        ev.payload.iter().map(|v| v.display()).collect();
+                    format!("{}({})", ev.name, items.join(", "))
                 }
             }
             Value::Pointer(h) => format!("<ptr#{h}>"),
@@ -397,7 +422,7 @@ impl Value {
             Value::Closure(_) => "<fn>".to_string(),
             Value::GenRef { slot: None, .. } => "<empty>".to_string(),
             Value::GenRef { slot: Some(s), .. } => format!("<ref#{s}>"),
-            Value::Range { lo, hi, .. } => format!("{lo}..{hi}"),
+            Value::Range(r) => format!("{}..{}", r.lo, r.hi),
             Value::Error(e) => e.message.clone(),
             Value::Module(m) => format!("<{m}>"),
         }
@@ -462,15 +487,15 @@ fn value_digest(v: &Value, depth: usize) -> u64 {
         Value::Struct { class, fields } => {
             h = mix(h, 8);
             h = mix(h, *class as u64);
-            for f in fields {
+            for f in fields.iter() {
                 h = mix(h, value_digest(f, depth + 1));
             }
         }
-        Value::Enum { enu, variant, payload, .. } => {
+        Value::Enum(ev) => {
             h = mix(h, 9);
-            h = mix(h, *enu as u64);
-            h = mix(h, *variant as u64);
-            for p in payload {
+            h = mix(h, ev.enu as u64);
+            h = mix(h, ev.variant as u64);
+            for p in &ev.payload {
                 h = mix(h, value_digest(p, depth + 1));
             }
         }
@@ -506,12 +531,12 @@ fn value_digest(v: &Value, depth: usize) -> u64 {
             h = mix(h, slot.unwrap_or(usize::MAX) as u64);
             h = mix(h, *epoch as u64);
         }
-        Value::Range { lo, hi, inclusive, step } => {
+        Value::Range(r) => {
             h = mix(h, 16);
-            h = mix(h, *lo as u64);
-            h = mix(h, *hi as u64);
-            h = mix(h, *inclusive as u64);
-            h = mix(h, *step as u64);
+            h = mix(h, r.lo as u64);
+            h = mix(h, r.hi as u64);
+            h = mix(h, r.inclusive as u64);
+            h = mix(h, r.step as u64);
         }
         Value::Error(e) => {
             h = mix(h, 17);
@@ -629,7 +654,7 @@ pub struct Slot {
 pub struct LiveObj {
     pub class: usize,
     pub fields: Vec<Value>,
-    pub count: AtomicI64,
+    pub count: i64,
 }
 
 struct ObjState {
@@ -661,7 +686,7 @@ impl Arena {
     }
 
     pub fn alloc(&mut self, class: usize, fields: Vec<Value>) -> (usize, u32) {
-        let obj = LiveObj { class, fields, count: AtomicI64::new(1) };
+        let obj = LiveObj { class, fields, count: 1 };
         let mut st = self.lock();
         if let Some(s) = st.free.pop() {
             let epoch = st.slots[s].epoch;
@@ -675,28 +700,31 @@ impl Arena {
     }
 
     pub fn retain(&mut self, slot: usize) {
-        let st = self.lock();
-        if let Some(live) = st.slots.get(slot).and_then(|s| s.live.as_ref()) {
-            live.count.fetch_add(1, Ordering::SeqCst);
+        let mut st = self.lock();
+        if let Some(live) = st.slots.get_mut(slot).and_then(|s| s.live.as_mut()) {
+            live.count += 1;
         }
     }
 
     pub fn release(&mut self, slot: usize) -> Option<usize> {
-        let st = self.lock();
-        let prev = match st.slots.get(slot).and_then(|s| s.live.as_ref()) {
-            Some(live) => live.count.fetch_sub(1, Ordering::SeqCst),
+        let mut st = self.lock();
+        let prev = match st.slots.get_mut(slot).and_then(|s| s.live.as_mut()) {
+            Some(live) => {
+                let prev = live.count;
+                live.count -= 1;
+                prev
+            }
             None => return None,
         };
         if prev <= 0 {
-            if let Some(live) = st.slots.get(slot).and_then(|s| s.live.as_ref()) {
-                live.count.fetch_add(1, Ordering::SeqCst);
+            if let Some(live) = st.slots.get_mut(slot).and_then(|s| s.live.as_mut()) {
+                live.count += 1;
             }
         }
         if prev > 1 {
             return None;
         }
         let class = st.slots.get(slot).and_then(|s| s.live.as_ref()).map(|l| l.class)?;
-        let mut st = st;
         st.slots[slot].live = None;
         st.slots[slot].epoch += 1;
         st.free.push(slot);
@@ -708,7 +736,7 @@ impl Arena {
         st.slots
             .get(slot)
             .and_then(|s| s.live.as_ref())
-            .map(|live| live.count.load(Ordering::SeqCst).max(0) as usize)
+            .map(|live| live.count.max(0) as usize)
     }
 
     pub fn live_count(&self) -> usize {
@@ -725,11 +753,72 @@ impl Arena {
         }
     }
 
+    pub fn inspect(&self, slot: usize, epoch: u32) -> Option<(usize, usize)> {
+        let st = self.lock();
+        let s = st.slots.get(slot)?;
+        match &s.live {
+            Some(live) if s.epoch == epoch => {
+                Some((live.class, live.count.max(0) as usize))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn release_if_last(&mut self, slot: usize) -> bool {
+        let mut st = self.lock();
+        let prev = match st.slots.get_mut(slot).and_then(|s| s.live.as_mut()) {
+            Some(live) => {
+                let prev = live.count;
+                live.count -= 1;
+                prev
+            }
+            None => return false,
+        };
+        if prev <= 0 {
+            if let Some(live) = st.slots.get_mut(slot).and_then(|s| s.live.as_mut()) {
+                live.count += 1;
+            }
+        }
+        if prev > 1 {
+            return false;
+        }
+        if slot >= st.slots.len() {
+            return false;
+        }
+        st.slots[slot].live = None;
+        st.slots[slot].epoch += 1;
+        st.free.push(slot);
+        true
+    }
+
     pub fn fields(&self, slot: usize, epoch: u32) -> Option<Vec<Value>> {
         let st = self.lock();
         let s = st.slots.get(slot)?;
         match &s.live {
             Some(live) if s.epoch == epoch => Some(live.fields.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn field(&self, slot: usize, epoch: u32, index: usize) -> Option<Value> {
+        let st = self.lock();
+        let s = st.slots.get(slot)?;
+        match &s.live {
+            Some(live) if s.epoch == epoch => live.fields.get(index).cloned(),
+            _ => None,
+        }
+    }
+
+    pub fn with_fields<R>(
+        &self,
+        slot: usize,
+        epoch: u32,
+        f: impl FnOnce(&[Value]) -> R,
+    ) -> Option<R> {
+        let st = self.lock();
+        let s = st.slots.get(slot)?;
+        match &s.live {
+            Some(live) if s.epoch == epoch => Some(f(&live.fields)),
             _ => None,
         }
     }
@@ -756,7 +845,7 @@ impl Default for Arena {
 }
 
 pub struct ArrayLive {
-    pub count: AtomicI64,
+    pub count: i64,
     pub elems: Vec<Value>,
 }
 
@@ -790,7 +879,7 @@ impl ArrayTable {
 
     pub fn alloc(&mut self, cap: usize) -> usize {
         let entry = ArrayLive {
-            count: AtomicI64::new(1),
+            count: 1,
             elems: Vec::with_capacity(cap),
         };
         let mut st = self.lock();
@@ -804,28 +893,44 @@ impl ArrayTable {
         }
     }
 
+    pub fn alloc_with(&mut self, elems: Vec<Value>) -> usize {
+        let entry = ArrayLive { count: 1, elems };
+        let mut st = self.lock();
+        if let Some(id) = st.free.pop() {
+            st.entries[id] = Some(entry);
+            id
+        } else {
+            let id = st.entries.len();
+            st.entries.push(Some(entry));
+            id
+        }
+    }
+
     pub fn retain(&mut self, id: usize) {
-        let st = self.lock();
-        if let Some(live) = st.entries.get(id).and_then(|e| e.as_ref()) {
-            live.count.fetch_add(1, Ordering::SeqCst);
+        let mut st = self.lock();
+        if let Some(live) = st.entries.get_mut(id).and_then(|e| e.as_mut()) {
+            live.count += 1;
         }
     }
 
     pub fn release(&mut self, id: usize) -> Option<Vec<Value>> {
-        let st = self.lock();
-        let prev = match st.entries.get(id).and_then(|e| e.as_ref()) {
-            Some(live) => live.count.fetch_sub(1, Ordering::SeqCst),
+        let mut st = self.lock();
+        let prev = match st.entries.get_mut(id).and_then(|e| e.as_mut()) {
+            Some(live) => {
+                let prev = live.count;
+                live.count -= 1;
+                prev
+            }
             None => return None,
         };
         if prev <= 0 {
-            if let Some(live) = st.entries.get(id).and_then(|e| e.as_ref()) {
-                live.count.fetch_add(1, Ordering::SeqCst);
+            if let Some(live) = st.entries.get_mut(id).and_then(|e| e.as_mut()) {
+                live.count += 1;
             }
         }
         if prev > 1 {
             return None;
         }
-        let mut st = st;
         let elems = st.entries.get_mut(id)?.take().map(|l| l.elems).unwrap_or_default();
         st.free.push(id);
         Some(elems)
@@ -836,7 +941,7 @@ impl ArrayTable {
         st.entries
             .get(id)
             .and_then(|e| e.as_ref())
-            .map(|l| l.count.load(Ordering::SeqCst).max(0) as usize)
+            .map(|l| l.count.max(0) as usize)
     }
 
     pub fn len(&self, id: usize) -> Option<usize> {
@@ -1096,3 +1201,7 @@ impl MapTable {
         inner.entries.get_mut(idx).and_then(|e| e.as_mut()).map(f)
     }
 }
+
+
+
+

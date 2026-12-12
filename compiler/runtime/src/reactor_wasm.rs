@@ -157,6 +157,14 @@ pub fn net_send_or_wait(_handle: i64, _byte: i64) -> i64 {
     -1
 }
 
+pub fn net_send_buf(_handle: i64, _data: Vec<u8>) -> i64 {
+    -1
+}
+
+pub fn net_recv_take(_handle: i64, _n: i64) -> Vec<u8> {
+    Vec::new()
+}
+
 pub fn net_recv_get(_handle: i64, _idx: i64) -> i64 {
     -1
 }
@@ -247,6 +255,17 @@ pub mod tls {
 
     pub fn tls_recv_get(_handle: i64, _idx: i64) -> i64 {
         -1
+    }
+
+    pub fn tls_recv_take(_handle: i64, _n: i64) -> Vec<u8> {
+        Vec::new()
+    }
+
+    pub fn tls_send_buf(_handle: i64, _data: Vec<u8>) -> i64 {
+        -1
+    }
+
+    pub fn flush_all_tls_writes(_inner: &()) {
     }
 
     pub fn tls_error_text(_handle: i64) -> String {

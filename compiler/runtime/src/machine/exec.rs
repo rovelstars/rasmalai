@@ -70,24 +70,28 @@ impl<'a> Machine<'a> {
                 }
             }
             Instr::Convert { dst, src, kind , ..} => {
-                let v = fr.locals[*src as usize].clone();
-                fr.locals[*dst as usize] = match kind {
-                    ConvertKind::IntToFloat(k) => match v {
-                        Value::Int(i) => Value::Float(i as f64, *k),
-                        Value::Float(f, _) => Value::Float(f, *k),
+                let r = match kind {
+                    ConvertKind::IntToFloat(k) => match &fr.locals[*src as usize] {
+                        Value::Int(i) => Value::Float(*i as f64, *k),
+                        Value::Float(f, _) => Value::Float(*f, *k),
                         _ => return Err(ExecError::Fatal("int-to-float of non-number".to_string())),
                     },
-                    ConvertKind::FloatToInt => match v {
-                        Value::Float(f, _) => Value::Int(f as i64),
-                        Value::Int(i) => Value::Int(i),
+                    ConvertKind::FloatToInt => match &fr.locals[*src as usize] {
+                        Value::Float(f, _) => Value::Int(*f as i64),
+                        Value::Int(i) => Value::Int(*i),
                         _ => return Err(ExecError::Fatal("float-to-int of non-number".to_string())),
                     },
                 };
+                fr.locals[*dst as usize] = r;
             }
             Instr::Arith { op, kind, dst, lhs, rhs, .. } => {
-                let a = fr.locals[*lhs as usize].clone();
-                let b = fr.locals[*rhs as usize].clone();
-                fr.locals[*dst as usize] = arith(*op, *kind, &a, &b)?;
+                let r = arith(
+                    *op,
+                    *kind,
+                    &fr.locals[*lhs as usize],
+                    &fr.locals[*rhs as usize],
+                )?;
+                fr.locals[*dst as usize] = r;
             }
             Instr::Fma { dst, a, b, c, .. } => {
                 let (x, xk) = num(&fr.locals[*a as usize])?;
@@ -99,13 +103,17 @@ impl<'a> Machine<'a> {
                 fr.locals[*dst as usize] = Value::Float(r, k);
             }
             Instr::Cmp { op, kind, dst, lhs, rhs, .. } => {
-                let a = fr.locals[*lhs as usize].clone();
-                let b = fr.locals[*rhs as usize].clone();
-                fr.locals[*dst as usize] = Value::Bool(cmp(*op, *kind, &a, &b)?);
+                let r = cmp(
+                    *op,
+                    *kind,
+                    &fr.locals[*lhs as usize],
+                    &fr.locals[*rhs as usize],
+                )?;
+                fr.locals[*dst as usize] = Value::Bool(r);
             }
             Instr::Not { dst, src , ..} => {
-                let v = fr.locals[*src as usize].clone();
-                fr.locals[*dst as usize] = Value::Bool(!v.truthy());
+                let r = !fr.locals[*src as usize].truthy();
+                fr.locals[*dst as usize] = Value::Bool(r);
             }
             Instr::Neg { dst, src, .. } => {
                 fr.locals[*dst as usize] = match &fr.locals[*src as usize] {
@@ -118,9 +126,12 @@ impl<'a> Machine<'a> {
                 };
             }
             Instr::Concat { dst, lhs, rhs , ..} => {
-                let a = fr.locals[*lhs as usize].clone();
-                let b = fr.locals[*rhs as usize].clone();
-                fr.locals[*dst as usize] = Value::Str(self.to_pretty(&a) + &self.to_pretty(&b));
+                let a = self.to_pretty(&fr.locals[*lhs as usize]);
+                let b = self.to_pretty(&fr.locals[*rhs as usize]);
+                let mut s = String::with_capacity(a.len() + b.len());
+                s.push_str(&a);
+                s.push_str(&b);
+                fr.locals[*dst as usize] = Value::Str(s);
             }
             Instr::ToStr { dst, src , ..} => {
                 let v = fr.locals[*src as usize].clone();
@@ -134,16 +145,16 @@ impl<'a> Machine<'a> {
                     (Value::Int(a), Value::Int(b)) => (*a, *b),
                     _ => return Err(ExecError::Fatal("range bounds must be ints".to_string())),
                 };
-                fr.locals[*dst as usize] = Value::Range {
+                fr.locals[*dst as usize] = Value::Range(Box::new(crate::value::RangeVal {
                     lo: a,
                     hi: b,
                     inclusive: *inclusive,
                     step: 1,
-                };
+                }));
             }
             Instr::Stride { dst, range, step , ..} => {
                 let (lo, hi, incl) = match &fr.locals[*range as usize] {
-                    Value::Range { lo, hi, inclusive, .. } => (*lo, *hi, *inclusive),
+                    Value::Range(r) => (r.lo, r.hi, r.inclusive),
                     v => {
                         return Err(ExecError::Fatal(format!(
                             "stride of {}",
@@ -155,30 +166,30 @@ impl<'a> Machine<'a> {
                     Value::Int(i) => *i,
                     _ => return Err(ExecError::Fatal("stride step must be int".to_string())),
                 };
-                fr.locals[*dst as usize] = Value::Range {
+                fr.locals[*dst as usize] = Value::Range(Box::new(crate::value::RangeVal {
                     lo,
                     hi,
                     inclusive: incl,
                     step: st,
-                };
+                }));
             }
             Instr::RangeLo { dst, range , ..} => {
                 let lo = match &fr.locals[*range as usize] {
-                    Value::Range { lo, .. } => *lo,
+                    Value::Range(r) => r.lo,
                     v => return Err(ExecError::Fatal(format!("rangeof {}", v.display()))),
                 };
                 fr.locals[*dst as usize] = Value::Int(lo);
             }
             Instr::RangeHi { dst, range , ..} => {
                 let hi = match &fr.locals[*range as usize] {
-                    Value::Range { hi, .. } => *hi,
+                    Value::Range(r) => r.hi,
                     v => return Err(ExecError::Fatal(format!("rangeof {}", v.display()))),
                 };
                 fr.locals[*dst as usize] = Value::Int(hi);
             }
             Instr::RangeStep { dst, range , ..} => {
                 let st = match &fr.locals[*range as usize] {
-                    Value::Range { step, .. } => *step,
+                    Value::Range(r) => r.step,
                     v => return Err(ExecError::Fatal(format!("rangeof {}", v.display()))),
                 };
                 fr.locals[*dst as usize] = Value::Int(st);
@@ -253,10 +264,10 @@ impl<'a> Machine<'a> {
                         match hit {
                             Some(Some(v)) => v,
                             _ => {
-                                return Err(ExecError::Throw(Value::Error(ErrorVal {
+                                return Err(ExecError::Throw(Value::Error(Box::new(ErrorVal {
                                     tag: "Panic".to_string(),
                                     message: "index out of bounds".to_string(),
-                                })));
+                                }))));
                             }
                         }
                     },
@@ -293,10 +304,10 @@ impl<'a> Machine<'a> {
                         match hit {
                             Some(Some(old)) => old,
                             _ => {
-                                return Err(ExecError::Throw(Value::Error(ErrorVal {
+                                return Err(ExecError::Throw(Value::Error(Box::new(ErrorVal {
                                     tag: "Panic".to_string(),
                                     message: "index out of bounds".to_string(),
-                                })));
+                                }))));
                             }
                         }
                     }
@@ -313,7 +324,7 @@ impl<'a> Machine<'a> {
                 if is_struct {
                     fr.locals[*dst as usize] = Value::Struct {
                         class: *class,
-                        fields: vec![Value::Null; n],
+                        fields: std::sync::Arc::from(vec![Value::Null; n]),
                     };
                 } else {
                     let (slot, epoch) = self.arena.alloc(*class, vec![Value::Null; n]);
@@ -328,7 +339,7 @@ impl<'a> Machine<'a> {
                 if is_struct {
                     fr.locals[*dst as usize] = Value::Struct {
                         class: *class,
-                        fields: vec![Value::Null; n],
+                        fields: std::sync::Arc::from(vec![Value::Null; n]),
                     };
                 } else {
                     let (slot, epoch) = self.arena.alloc(*class, vec![Value::Null; n]);
@@ -350,17 +361,18 @@ impl<'a> Machine<'a> {
                     .and_then(|e| e.variants.get(*variant))
                     .map(|v| v.name.clone())
                     .unwrap_or_default();
-                fr.locals[*dst as usize] = Value::Enum {
+                fr.locals[*dst as usize] = Value::Enum(Box::new(crate::value::EnumVal {
                     enu: *enu,
                     variant: *variant,
                     name,
                     payload: items,
-                };
+                }));
                 self.own(fr, *dst);
             }
             Instr::EnumPayload { dst, scrut, index , ..} => {
                 let v = match &fr.locals[*scrut as usize] {
-                    Value::Enum { payload, .. } => payload
+                    Value::Enum(ev) => ev
+                        .payload
                         .get(*index)
                         .cloned()
                         .ok_or_else(|| ExecError::Fatal("enum payload out of bounds".to_string()))?,
@@ -376,7 +388,7 @@ impl<'a> Machine<'a> {
             }
             Instr::EnumTag { dst, scrut , ..} => {
                 let tag = match &fr.locals[*scrut as usize] {
-                    Value::Enum { variant, .. } => *variant as i64,
+                    Value::Enum(ev) => ev.variant as i64,
                     o => {
                         return Err(ExecError::Fatal(format!("tag of {}", o.display())));
                     }
@@ -476,7 +488,7 @@ impl<'a> Machine<'a> {
                     },
                     Value::Int(i) => {
                         let i = *i;
-                        if self.local_ty(fr, *val) == LirType::I8 {
+                        if *self.local_ty(fr, *val) == LirType::I8 {
                             unsafe { (addr as *mut u8).write_unaligned(i as u8) }
                         } else {
                             unsafe { (addr as *mut i64).write_unaligned(i) }
@@ -507,8 +519,7 @@ impl<'a> Machine<'a> {
                 };
                 let v = self
                     .arena
-                    .fields(slot, epoch)
-                    .and_then(|f| f.get(*field).cloned())
+                    .field(slot, epoch, *field)
                     .unwrap_or(Value::Null);
                 fr.locals[*dst as usize] = self.shared(v);
                 if matches!(self.local_ty(fr, *dst), LirType::Obj(_) | LirType::Array(_)) {
@@ -522,18 +533,21 @@ impl<'a> Machine<'a> {
                         let sv = self.shared(v);
                         let old = self
                             .arena
-                            .fields(slot, epoch)
-                            .and_then(|f| f.get(*field).cloned())
+                            .field(slot, epoch, *field)
                             .unwrap_or(Value::Null);
                         if !self.arena.set_field(slot, epoch, *field, sv) {
                             return Err(ExecError::Fatal("dead object".to_string()));
                         }
                         self.drop_value(old)?;
                     }
-                    Value::Struct { class, mut fields } => {
+                    Value::Struct { class, fields } => {
                         if *field < fields.len() {
-                            fields[*field] = self.shared(v);
-                            fr.locals[*obj as usize] = Value::Struct { class, fields };
+                            let mut next: Vec<Value> = fields.to_vec();
+                            next[*field] = self.shared(v);
+                            fr.locals[*obj as usize] = Value::Struct {
+                                class,
+                                fields: std::sync::Arc::from(next),
+                            };
                         }
                     }
                     o => {
@@ -561,8 +575,7 @@ impl<'a> Machine<'a> {
                                 ExecError::Fatal(format!("unknown field `{field}`"))
                             })?;
                         self.arena
-                            .fields(slot, epoch)
-                            .and_then(|f| f.get(fi).cloned())
+                            .field(slot, epoch, fi)
                             .unwrap_or(Value::Null)
                     }
                     Value::Struct { class, fields } => {
@@ -624,18 +637,21 @@ impl<'a> Machine<'a> {
                         let sv = self.shared(v);
                         let old = self
                             .arena
-                            .fields(slot, epoch)
-                            .and_then(|f| f.get(fi).cloned())
+                            .field(slot, epoch, fi)
                             .unwrap_or(Value::Null);
                         if !self.arena.set_field(slot, epoch, fi, sv) {
                             return Err(ExecError::Fatal("dead object".to_string()));
                         }
                         self.drop_value(old)?;
                     }
-                    Value::Struct { class, mut fields } => {
+                    Value::Struct { class, fields } => {
                         if fi < fields.len() {
-                            fields[fi] = self.shared(v);
-                            fr.locals[*obj as usize] = Value::Struct { class, fields };
+                            let mut next: Vec<Value> = fields.to_vec();
+                            next[fi] = self.shared(v);
+                            fr.locals[*obj as usize] = Value::Struct {
+                                class,
+                                fields: std::sync::Arc::from(next),
+                            };
                         }
                     }
                     _ => {}
@@ -665,12 +681,12 @@ impl<'a> Machine<'a> {
                     }
                     caps.push(v);
                 }
-                fr.locals[*dst as usize] = Value::Closure(ClosureVal {
+                fr.locals[*dst as usize] = Value::Closure(Box::new(ClosureVal {
                     func: *func,
                     captures: caps,
                     decay: *decay,
                     decay_this: *decay_this,
-                });
+                }));
             }
             Instr::Call { span, dsts, err, target, args , ..} => {
                 self.exec_call(fr, *span, dsts, *err, target, args)?;
@@ -761,7 +777,7 @@ impl<'a> Machine<'a> {
                             unsafe {
                                 crate::native::rnx_retain(bbox as *mut u8);
                             }
-                            let heaps = Box::into_raw(Box::new(self.heaps())) as usize;
+                            let heaps = self.heaps();
                             let slot = crate::native::task_box_new(*ret_tag);
                             let handle = crate::native::task_box_handle(&slot);
                             crate::native::pool_submit_task(
@@ -788,7 +804,7 @@ impl<'a> Machine<'a> {
                         }
                     },
                     None => {
-                        let heaps = Box::into_raw(Box::new(self.heaps())) as usize;
+                        let heaps = self.heaps();
                         let slot = crate::native::task_box_new(*ret_tag);
                         let handle = crate::native::task_box_handle(&slot);
                         crate::native::pool_submit_task(
@@ -841,7 +857,7 @@ impl<'a> Machine<'a> {
                                 crate::native::rnx_retain(b as *mut u8);
                             }
                         }
-                        let heaps = Box::into_raw(Box::new(self.heaps())) as usize;
+                        let heaps = self.heaps();
                         crate::native::pool_submit_task(
                             pid,
                             crate::native::PoolTask {
@@ -1045,8 +1061,7 @@ impl<'a> Machine<'a> {
                 let v = match &fr.locals[*obj as usize] {
                     Value::Obj { slot, epoch } => self
                         .arena
-                        .fields(*slot, *epoch)
-                        .and_then(|f| f.get(*field).cloned())
+                        .field(*slot, *epoch, *field)
                         .unwrap_or(Value::Null),
                     _ => Value::Null,
                 };
@@ -1063,18 +1078,18 @@ impl<'a> Machine<'a> {
                 let c = fr.locals[*cond as usize].clone();
                 if !c.truthy() {
                     let m = fr.locals[*message as usize].clone();
-                    return Err(ExecError::Throw(Value::Error(ErrorVal {
+                    return Err(ExecError::Throw(Value::Error(Box::new(ErrorVal {
                         tag: "Assert".to_string(),
                         message: self.to_pretty(&m),
-                    })));
+                    }))));
                 }
             }
             Instr::Panic { message , ..} => {
                 let m = fr.locals[*message as usize].clone();
-                return Err(ExecError::Throw(Value::Error(ErrorVal {
+                return Err(ExecError::Throw(Value::Error(Box::new(ErrorVal {
                     tag: "Panic".to_string(),
                     message: self.to_pretty(&m),
-                })));
+                }))));
             }
         }
         Ok(())
@@ -1090,13 +1105,23 @@ impl<'a> Machine<'a> {
         target: &CallTarget,
         args: &[Local],
     ) -> Result<(), ExecError> {
-        let argv: Vec<Value> = args.iter().map(|a| fr.locals[*a as usize].clone()).collect();
+        let mut argv: Vec<Value> = self.argv_pool.pop().unwrap_or_default();
+        argv.clear();
+        argv.extend(args.iter().map(|a| fr.locals[*a as usize].clone()));
         let r = match target {
-            CallTarget::Fn(id) => self.run_fn(*id, argv),
-            CallTarget::Method { class, method } => self.run_fn(*method, argv).map_err(|e| {
+            CallTarget::Fn(id) => {
+                let id = *id;
+                let out = self.run_fn_drained(id, &mut argv);
+                self.return_argv(argv);
+                out
+            }
+            CallTarget::Method { class, method } => {
+                let method = *method;
                 let _ = class;
-                e
-            }),
+                let out = self.run_fn_drained(method, &mut argv);
+                self.return_argv(argv);
+                out
+            }
             CallTarget::Builtin(name) if name == "__rnx_debug_live_count" && argv.is_empty() => {
                 // StackAlloc keeps arena storage but is not a native heap allocation,
                 // so it must not appear in the count the JITs read from rnx_alloc.
@@ -1104,7 +1129,11 @@ impl<'a> Machine<'a> {
                     + self.arrays.live_count();
                 Ok(vec![Value::Int(live as i64)])
             }
-            CallTarget::Builtin(name) => Ok(vec![self.builtin(name, argv, span)?]),
+            CallTarget::Builtin(name) => {
+                let r = self.builtin(name, &mut argv, span);
+                self.return_argv(argv);
+                Ok(vec![r?])
+            }
             CallTarget::Dyn { obj, method } => {
                 let base = fr.locals[*obj as usize].clone();
                 self.dyn_call(base, method, argv).map(|v| vec![v])
@@ -1113,14 +1142,16 @@ impl<'a> Machine<'a> {
                 let f = fr.locals[*v as usize].clone();
                 self.value_call(f, argv).map(|v| vec![v])
             }
-            CallTarget::Foreign { lib, symbol } => self
-                .foreign_call(lib, symbol, argv)
-                .map(|v| vec![v]),
+            CallTarget::Foreign { lib, symbol } => {
+                let out = self.foreign_call(lib, symbol, &argv).map(|v| vec![v]);
+                self.return_argv(argv);
+                out
+            }
         };
         match r {
             Ok(vs) => {
-                for (d, v) in dsts.iter().zip(vs.iter()) {
-                    fr.locals[*d as usize] = v.clone();
+                for (d, v) in dsts.iter().zip(vs) {
+                    fr.locals[*d as usize] = v;
                     if matches!(self.local_ty(fr, *d), LirType::Obj(_) | LirType::Array(_)) {
                         self.own(fr, *d);
                     }
@@ -1145,13 +1176,13 @@ impl<'a> Machine<'a> {
     }
 
 
-    fn foreign_call(&mut self, lib: &str, symbol: &str, argv: Vec<Value>) -> Result<Value, ExecError> {
+    fn foreign_call(&mut self, lib: &str, symbol: &str, argv: &[Value]) -> Result<Value, ExecError> {
         let _ = self;
         let addr = crate::native::resolve_foreign(lib, symbol).ok_or_else(|| {
             ExecError::Fatal(format!("unknown foreign symbol `{symbol}` in native lib `{lib}`"))
         })?;
         let mut ints = Vec::with_capacity(argv.len());
-        for v in &argv {
+        for v in argv {
             match v {
                 Value::Int(i) => ints.push(*i),
                 Value::Bool(b) => ints.push(*b as i64),
@@ -1235,8 +1266,10 @@ impl<'a> Machine<'a> {
                         argv.push(cap.clone());
                     }
                 }
-                self.run_fn(c.func, argv)
-                    .map(|vs| vs.into_iter().next().unwrap_or(Value::Null))
+                let func = c.func;
+                let out = self.run_fn_drained(func, &mut argv);
+                self.return_argv(argv);
+                out.map(|vs| vs.into_iter().next().unwrap_or(Value::Null))
             }
             _ => Err(ExecError::Fatal("call of non-function".to_string())),
         }
@@ -1263,10 +1296,11 @@ impl<'a> Machine<'a> {
                     .ok_or_else(|| {
                         ExecError::Fatal(format!("unknown method `{method}`"))
                     })?;
-                let mut argv = vec![base];
-                argv.extend(args);
-                self.run_fn(mid, argv)
-                    .map(|vs| vs.into_iter().next().unwrap_or(Value::Null))
+                let mut argv = args;
+                argv.insert(0, base);
+                let out = self.run_fn_drained(mid, &mut argv);
+                self.return_argv(argv);
+                out.map(|vs| vs.into_iter().next().unwrap_or(Value::Null))
             }
             Value::Array { id } => {
                 let id = *id;
@@ -1301,19 +1335,18 @@ impl<'a> Machine<'a> {
                 "len" => Ok(Value::Int(s.len() as i64)),
                 _ => Err(ExecError::Fatal(format!("unknown string method `{method}`"))),
             },
-            Value::Range { step, .. } if method == "stride" => {
-                let _ = step;
+            Value::Range(_) if method == "stride" => {
                 let st = match args.into_iter().next() {
                     Some(Value::Int(i)) => i,
                     _ => return Err(ExecError::Fatal("stride step must be int".to_string())),
                 };
                 match base {
-                    Value::Range { lo, hi, inclusive, .. } => Ok(Value::Range {
-                        lo,
-                        hi,
-                        inclusive,
+                    Value::Range(r) => Ok(Value::Range(Box::new(crate::value::RangeVal {
+                        lo: r.lo,
+                        hi: r.hi,
+                        inclusive: r.inclusive,
                         step: st,
-                    }),
+                    }))),
                     _ => Err(ExecError::Fatal("stride of non-range".to_string())),
                 }
             }
@@ -1343,44 +1376,44 @@ impl<'a> Machine<'a> {
     }
 
 
-    pub(super) fn exec_term(&mut self, fr: &mut Frame, term: Terminator) -> Result<Flow, ExecError> {
+    pub(super) fn exec_term(&mut self, fr: &mut Frame, term: &Terminator) -> Result<Flow, ExecError> {
         match term {
             Terminator::Ret(v) => Ok(Flow::Return {
                 values: v.iter().map(|l| fr.locals[*l as usize].clone()).collect(),
                 locals: v.clone(),
             }),
-            Terminator::Br(bb) => Ok(Flow::Goto(bb)),
+            Terminator::Br(bb) => Ok(Flow::Goto(*bb)),
             Terminator::BrIf { cond, then_bb, else_bb, .. } => {
-                let c = fr.locals[cond as usize].clone();
-                Ok(Flow::Goto(if c.truthy() { then_bb } else { else_bb }))
+                let c = fr.locals[*cond as usize].clone();
+                Ok(Flow::Goto(if c.truthy() { *then_bb } else { *else_bb }))
             }
             Terminator::BrErr { err, catch_bb, catch_bind, next_bb, depth, .. } => {
-                self.drain_defers(fr, depth)?;
-                match fr.locals[err as usize].clone() {
-                    Value::Null => Ok(Flow::Goto(next_bb)),
+                self.drain_defers(fr, *depth)?;
+                match fr.locals[*err as usize].clone() {
+                    Value::Null => Ok(Flow::Goto(*next_bb)),
                     ev => {
-                        fr.locals[catch_bind as usize] = ev;
-                        Ok(Flow::Goto(catch_bb))
+                        fr.locals[*catch_bind as usize] = ev;
+                        Ok(Flow::Goto(*catch_bb))
                     }
                 }
             }
             Terminator::Switch { scrut, cases, default, .. } => {
-                let v = fr.locals[scrut as usize].clone();
-                for (pat, bb) in &cases {
+                let v = fr.locals[*scrut as usize].clone();
+                for (pat, bb) in cases.iter() {
                     if pat_matches(self.module, &self.arena, &v, pat) {
                         return Ok(Flow::Goto(*bb));
                     }
                 }
-                Ok(Flow::Goto(default))
+                Ok(Flow::Goto(*default))
             }
             Terminator::Throw { src, catch, .. } => {
-                let v = fr.locals[src as usize].clone();
+                let v = fr.locals[*src as usize].clone();
                 let ev = self.to_error(v);
                 match catch {
                     Some((bb, err, depth)) => {
-                        self.drain_defers(fr, depth)?;
-                        fr.locals[err as usize] = ev;
-                        Ok(Flow::Goto(bb))
+                        self.drain_defers(fr, *depth)?;
+                        fr.locals[*err as usize] = ev;
+                        Ok(Flow::Goto(*bb))
                     }
                     None => {
                         self.drain_defers(fr, 0)?;
@@ -1389,10 +1422,10 @@ impl<'a> Machine<'a> {
                 }
             }
             Terminator::Rethrow { catch_bb, err, depth, .. } => {
-                let ev = fr.locals[err as usize].clone();
-                self.drain_defers(fr, depth)?;
-                fr.locals[err as usize] = ev.clone();
-                Ok(Flow::Goto(catch_bb))
+                let ev = fr.locals[*err as usize].clone();
+                self.drain_defers(fr, *depth)?;
+                fr.locals[*err as usize] = ev.clone();
+                Ok(Flow::Goto(*catch_bb))
             }
             Terminator::Unreachable { .. } => Err(ExecError::Fatal("unreachable executed".to_string())),
         }

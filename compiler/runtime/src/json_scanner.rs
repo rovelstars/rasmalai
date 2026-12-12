@@ -26,6 +26,14 @@ pub(crate) fn stream_next(input: &[u8], cur: &mut StreamCursor, out: &mut Vec<u3
     if cur.pos >= input.len() {
         return false;
     }
+    let remaining = input.len() - cur.pos;
+    #[cfg(all(target_arch = "x86_64", not(target_arch = "wasm32")))]
+    if remaining >= 32 && have_avx2() {
+        let block = &input[cur.pos..cur.pos + 32];
+        scan_chunk_avx2(block, cur.pos as u32, &mut cur.carry, out);
+        cur.pos += 32;
+        return true;
+    }
     let end = (cur.pos + 16).min(input.len());
     let block = &input[cur.pos..end];
     if block.len() == 16 {
@@ -35,6 +43,12 @@ pub(crate) fn stream_next(input: &[u8], cur: &mut StreamCursor, out: &mut Vec<u3
     }
     cur.pos = end;
     true
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_arch = "wasm32")))]
+fn have_avx2() -> bool {
+    static HAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAVE.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }
 
 #[cfg(all(target_arch = "x86_64", not(target_arch = "wasm32")))]
@@ -61,6 +75,111 @@ fn scan_chunk(block: &[u8], base: u32, carry: &mut ScanCarry, out: &mut Vec<u32>
         let (real_q, next) = classify_masks(qm, bm, *carry);
         emit_chunk(base, sm, real_q, &next, carry, out);
     }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_arch = "wasm32")))]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_chunk_avx2_inner(block: &[u8], base: u32, carry: &mut ScanCarry, out: &mut Vec<u32>) {
+    unsafe {
+        use std::arch::x86_64::*;
+        let v = _mm256_loadu_si256(block.as_ptr() as *const __m256i);
+        let q = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'"' as i8));
+        let b = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'\\' as i8));
+        let c1 = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'{' as i8));
+        let c2 = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'}' as i8));
+        let c3 = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b'[' as i8));
+        let c4 = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b']' as i8));
+        let c5 = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b':' as i8));
+        let c6 = _mm256_cmpeq_epi8(v, _mm256_set1_epi8(b',' as i8));
+        let qm = _mm256_movemask_epi8(q) as u32;
+        let bm = _mm256_movemask_epi8(b) as u32;
+        let sm = _mm256_movemask_epi8(c1) as u32
+            | _mm256_movemask_epi8(c2) as u32
+            | _mm256_movemask_epi8(c3) as u32
+            | _mm256_movemask_epi8(c4) as u32
+            | _mm256_movemask_epi8(c5) as u32
+            | _mm256_movemask_epi8(c6) as u32;
+        let (real_q, next) = classify_masks_wide(qm, bm, *carry);
+        emit_chunk_wide(base, sm, real_q, &next, carry, out);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_arch = "wasm32")))]
+fn scan_chunk_avx2(block: &[u8], base: u32, carry: &mut ScanCarry, out: &mut Vec<u32>) {
+    debug_assert_eq!(block.len(), 32);
+    unsafe { scan_chunk_avx2_inner(block, base, carry, out) }
+}
+
+fn classify_masks_wide(qm: u32, bm: u32, carry: ScanCarry) -> (u32, ScanCarry) {
+    let mut starts = bm & !(bm << 1);
+    if carry.ends_backslash {
+        starts &= !1;
+    }
+    let mut even = starts;
+    even |= (even << 2) & bm;
+    even |= (even << 4) & bm;
+    even |= (even << 8) & bm;
+    even |= (even << 16) & bm;
+    if carry.ends_backslash {
+        let run = (!bm).trailing_zeros();
+        let lead = if run >= 32 { u32::MAX } else { (1u32 << run) - 1 };
+        even |= lead & if carry.trailing_odd { 0xAAAA_AAAA } else { 0x5555_5555 };
+    }
+    let end_run = bm.leading_ones();
+    let (ends_bs, trailing_odd) = if end_run >= 32 {
+        (true, carry.trailing_odd)
+    } else {
+        (end_run > 0, end_run & 1 == 1)
+    };
+    let start_esc = (carry.ends_backslash && carry.trailing_odd) as u32;
+    let esc = qm & ((even << 1) | start_esc);
+    let real_q = qm & !esc;
+    let in_string = carry.in_string ^ (real_q.count_ones() & 1 == 1);
+    let next = ScanCarry {
+        in_string,
+        ends_backslash: ends_bs,
+        trailing_odd,
+    };
+    (real_q, next)
+}
+
+fn emit_chunk_wide(
+    base: u32,
+    sm: u32,
+    real_q: u32,
+    next: &ScanCarry,
+    carry: &mut ScanCarry,
+    out: &mut Vec<u32>,
+) {
+    let in_start = carry.in_string;
+    if real_q == 0 {
+        if !in_start {
+            let mut m = sm;
+            while m != 0 {
+                let i = m.trailing_zeros();
+                out.push(base + i);
+                m &= m - 1;
+            }
+        }
+        *carry = *next;
+        return;
+    }
+    let mut inside = in_start;
+    let mut cand = sm | real_q;
+    let mut qi = real_q;
+    while cand != 0 {
+        let i = cand.trailing_zeros();
+        let bit = 1u32 << i;
+        if qi & bit != 0 {
+            inside = !inside;
+            qi &= !bit;
+        } else if !inside {
+            out.push(base + i);
+        }
+        cand &= cand - 1;
+    }
+    debug_assert_eq!(inside, next.in_string);
+    *carry = *next;
 }
 
 #[cfg(any(not(target_arch = "x86_64"), target_arch = "wasm32"))]
@@ -227,6 +346,25 @@ mod tests {
         let mut carry = ScanCarry::default();
         scan_tail(doc.as_bytes(), 0, &mut carry, &mut ref_out);
         assert_eq!(v, ref_out);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_arch = "wasm32")))]
+    #[test]
+    fn avx2_path_matches_scalar_at_boundaries() {
+        if !have_avx2() {
+            return;
+        }
+        for filler in 24usize..40 {
+            for esc in ["\\\"", "\\\\", "\\", "\""] {
+                let doc = format!("[\"{}{}\",{{\"k\":1}}]", "a".repeat(filler), esc);
+                let bytes = doc.as_bytes();
+                let simd = scan_structurals(bytes).offsets;
+                let mut ref_out = Vec::new();
+                let mut carry = ScanCarry::default();
+                scan_tail(bytes, 0, &mut carry, &mut ref_out);
+                assert_eq!(simd, ref_out, "filler={filler} esc={esc:?} doc={doc:?}");
+            }
+        }
     }
 
     #[test]

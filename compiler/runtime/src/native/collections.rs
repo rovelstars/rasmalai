@@ -149,6 +149,38 @@ pub unsafe extern "C" fn rnx_bytes_copy_within(buf: *mut u8, target: i64, start:
     bytes_copy_within_impl(buf, target, start, end)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_to_array(buf: *mut u8) -> *mut u8 {
+    let st = bytes_state(buf);
+    let out = rnx_array_new(st.data.len(), 8);
+    if out.is_null() {
+        return out;
+    }
+    let data = arr_data(out);
+    if !data.is_null() {
+        for (i, b) in st.data.iter().enumerate() {
+            unsafe { (data.add(i * 8) as *mut i64).write_unaligned(*b as i64) };
+        }
+    }
+    arr_write(out, st.data.len(), st.data.len(), data);
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_bytes_from_array(arr: *const u8) -> *mut u8 {
+    let len = arr_len(arr);
+    let out = bytes_alloc_impl(len as i64);
+    let data = arr_data(arr);
+    if !data.is_null() {
+        let st = bytes_state(out);
+        for i in 0..len {
+            let v = unsafe { (data.add(i * 8) as *const i64).read_unaligned() };
+            st.data[i] = v as u8;
+        }
+    }
+    out
+}
+
 bytes_read_int!(rnx_bytes_read_u8, rnx_bytes_read_u8_be, 1, zero_extend);
 bytes_read_int!(rnx_bytes_read_i8, rnx_bytes_read_i8_be, 1, sign_extend);
 bytes_read_int!(rnx_bytes_read_u16le, rnx_bytes_read_u16be, 2, zero_extend);
@@ -784,8 +816,8 @@ pub unsafe extern "C" fn rnx_gmap_values(map: *const u8) -> *mut u8 {
 
 const JSON_MAX_DEPTH: usize = 64;
 
-pub(crate) static JSON_MAPS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+pub(crate) static JSON_MAPS: std::sync::LazyLock<std::sync::Mutex<IntHashSet<usize>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(IntHashSet::default()));
 
 pub(crate) fn json_map_add(map: *mut u8) {
     JSON_MAPS.lock().unwrap_or_else(|e| e.into_inner()).insert(map as usize);
@@ -1594,6 +1626,21 @@ mod tests {
     }
 
     #[test]
+    fn over_aligned_allocations_stay_aligned() {
+        unsafe {
+            for align in [32usize, 64] {
+                let p = rnx_alloc(80, align);
+                assert!(!p.is_null(), "align {align}");
+                assert_eq!(p as usize % align, 0, "align {align}");
+                std::ptr::write_bytes(p, 0xCD, 80);
+                assert_eq!(std::ptr::read(p), 0xCD);
+                assert_eq!(std::ptr::read(p.add(79)), 0xCD);
+                rnx_free(p, 80);
+            }
+        }
+    }
+
+    #[test]
     fn print_entry_points_run() {
         rnx_print_i64(42);
         unsafe {
@@ -1667,6 +1714,7 @@ mod tests {
             rnx_closure_set(b, 0, TAG_GENREF as u64, packed, 0, 0, 0, 0);
             rnx_closure_release(b);
             assert_eq!(rnx_genref_get(packed), p);
+            rnx_release(p, 24, None);
             rnx_genref_invalidate(p);
             rnx_release(p, 24, None);
         }
@@ -1713,55 +1761,117 @@ mod tests {
     }
 }
 
-#[repr(C)]
 pub(crate) struct GenSlot {
-    pub(crate) target: usize,
-    pub(crate) epoch: u32,
-    pub(crate) _pad: u32,
+    seq: std::sync::atomic::AtomicU32,
+    target: std::sync::atomic::AtomicUsize,
+    epoch: std::sync::atomic::AtomicU32,
+}
+
+impl GenSlot {
+    fn new() -> GenSlot {
+        GenSlot {
+            seq: std::sync::atomic::AtomicU32::new(0),
+            target: std::sync::atomic::AtomicUsize::new(0),
+            epoch: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    fn write(&self, target: usize, epoch: u32) {
+        use std::sync::atomic::Ordering;
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        self.target.store(target, Ordering::Relaxed);
+        self.epoch.store(epoch, Ordering::Relaxed);
+        self.seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn read_matching(&self, want_epoch: u32) -> *mut u8 {
+        use std::sync::atomic::Ordering;
+        loop {
+            let before = self.seq.load(Ordering::Acquire);
+            if before % 2 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let target = self.target.load(Ordering::Relaxed);
+            let epoch = self.epoch.load(Ordering::Relaxed);
+            let after = self.seq.load(Ordering::Acquire);
+            if before != after {
+                std::hint::spin_loop();
+                continue;
+            }
+            return if target != 0 && epoch == want_epoch {
+                target as *mut u8
+            } else {
+                std::ptr::null_mut()
+            };
+        }
+    }
 }
 
 pub(crate) const SLOT_POOL: usize = 1024;
 
 pub(crate) struct SlotTable {
-    slots: Vec<GenSlot>,
+    chunks: Vec<std::sync::Arc<[GenSlot]>>,
+    slot_count: usize,
     free: Vec<u32>,
+    by_target: IntHashMap<usize, Vec<u32>>,
+}
+
+fn new_chunk() -> std::sync::Arc<[GenSlot]> {
+    let slots: Vec<GenSlot> = (0..SLOT_POOL).map(|_| GenSlot::new()).collect();
+    std::sync::Arc::from(slots.into_boxed_slice())
 }
 
 impl SlotTable {
     fn with_pool() -> SlotTable {
-        let mut slots = Vec::with_capacity(SLOT_POOL);
-        slots.resize_with(SLOT_POOL, || GenSlot {
-            target: 0,
-            epoch: 0,
-            _pad: 0,
-        });
         let mut free: Vec<u32> = (0..SLOT_POOL as u32).collect();
         free.reverse();
-        SlotTable { slots, free }
+        SlotTable {
+            chunks: vec![new_chunk()],
+            slot_count: SLOT_POOL,
+            free,
+            by_target: IntHashMap::default(),
+        }
     }
 
-    fn create(&mut self, ptr: *mut u8, obj_epoch: u32) -> u64 {
+    fn slot(&self, idx: usize) -> &GenSlot {
+        &self.chunks[idx / SLOT_POOL][idx % SLOT_POOL]
+    }
+
+    fn slot_mut_chunk(&mut self, idx: usize) -> std::sync::Arc<[GenSlot]> {
+        self.chunks[idx / SLOT_POOL].clone()
+    }
+
+    fn chunk_for(&self, idx: usize) -> Option<std::sync::Arc<[GenSlot]>> {
+        self.chunks.get(idx / SLOT_POOL).cloned()
+    }
+
+    fn create(&mut self, ptr: *mut u8, obj_epoch: u32, shard: u64) -> u64 {
         let idx = match self.free.pop() {
             Some(i) => i as usize,
             None => {
-                let idx = self.slots.len();
-                self.slots.push(GenSlot {
-                    target: 0,
-                    epoch: 0,
-                    _pad: 0,
-                });
+                let idx = self.slot_count;
+                if idx / SLOT_POOL == self.chunks.len() {
+                    self.chunks.push(new_chunk());
+                }
+                self.slot_count += 1;
                 idx
             }
         };
-        let slot = &mut self.slots[idx];
-        let fresh = slot.epoch == 0 && slot.target == 0;
-        slot.target = ptr as usize;
-        slot.epoch = if fresh {
+        let chunk = self.slot_mut_chunk(idx);
+        let slot = &chunk[idx % SLOT_POOL];
+        let cur_epoch = slot.epoch.load(std::sync::atomic::Ordering::Relaxed);
+        let cur_target = slot.target.load(std::sync::atomic::Ordering::Relaxed);
+        let fresh = cur_epoch == 0 && cur_target == 0;
+        let epoch = if fresh {
             obj_epoch
         } else {
-            slot.epoch.wrapping_add(1).max(obj_epoch).max(1)
+            cur_epoch.wrapping_add(1).max(obj_epoch).max(1)
         };
-        ((idx as u64 + 1) << 32) | (slot.epoch as u64)
+        slot.write(ptr as usize, epoch);
+        self.by_target.entry(ptr as usize).or_default().push(idx as u32);
+        let global = idx as u64 * GENREF_SHARDS as u64 + shard;
+        ((global + 1) << 32) | (epoch as u64)
     }
 
     fn get(&self, packed: u64) -> *mut u8 {
@@ -1770,10 +1880,11 @@ impl SlotTable {
         if sid == 0 {
             return std::ptr::null_mut();
         }
-        match self.slots.get(sid as usize - 1) {
-            Some(s) if s.target != 0 && s.epoch == want => s.target as *mut u8,
-            _ => std::ptr::null_mut(),
+        let local = ((sid - 1) / GENREF_SHARDS as u32) as usize;
+        if local >= self.slot_count {
+            return std::ptr::null_mut();
         }
+        self.slot(local).read_matching(want)
     }
 
     fn invalidate(&mut self, ptr: *mut u8) {
@@ -1781,22 +1892,50 @@ impl SlotTable {
             return;
         }
         let words = ptr as usize;
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if slot.target == words {
-                slot.target = 0;
-                slot.epoch = slot.epoch.wrapping_add(1).max(1);
-                self.free.push(i as u32);
+        let Some(idxs) = self.by_target.remove(&words) else {
+            return;
+        };
+        for i in idxs {
+            let chunk = self.slot_mut_chunk(i as usize);
+            let slot = &chunk[i as usize % SLOT_POOL];
+            let target = slot.target.load(std::sync::atomic::Ordering::Relaxed);
+            if target == words {
+                let epoch = slot.epoch.load(std::sync::atomic::Ordering::Relaxed);
+                slot.write(0, epoch.wrapping_add(1).max(1));
+                self.free.push(i);
             }
         }
     }
 }
 
-pub(crate) static GENREF_TABLE: std::sync::LazyLock<std::sync::Mutex<SlotTable>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(SlotTable::with_pool()));
+pub(crate) const GENREF_SHARDS: usize = 16;
+
+pub(crate) static GENREF_TABLE: std::sync::LazyLock<Vec<std::sync::RwLock<SlotTable>>> =
+    std::sync::LazyLock::new(|| {
+        (0..GENREF_SHARDS).map(|_| std::sync::RwLock::new(SlotTable::with_pool())).collect()
+    });
+
+fn genref_shard_for_ptr(ptr: *const u8) -> usize {
+    let addr = ptr as usize as u64;
+    ((addr.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 60) as usize % GENREF_SHARDS
+}
+
+fn genref_shard_for_packed(packed: u64) -> usize {
+    let sid = (packed >> 32) as u32;
+    if sid == 0 {
+        0
+    } else {
+        ((sid - 1) % GENREF_SHARDS as u32) as usize
+    }
+}
 
 pub(crate) fn fnv1a(key: &str) -> u64 {
+    fnv1a_bytes(key.as_bytes())
+}
+
+pub(crate) fn fnv1a_bytes(key: &[u8]) -> u64 {
     let mut h: u64 = 0xCBF29CE484222325;
-    for b in key.as_bytes() {
+    for b in key {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x100000001B3);
     }
@@ -1874,18 +2013,34 @@ impl NativeMapState {
     }
 
     pub fn set(&self, key: &str, val: u64) {
-        self.write(|st| st.set_inner(key, val));
+        self.set_bytes(key.as_bytes(), val);
     }
 
     pub fn get(&self, key: &str) -> u64 {
-        self.read(|st| st.get_inner(key))
+        self.get_bytes(key.as_bytes())
     }
 
     pub fn has(&self, key: &str) -> bool {
-        self.read(|st| st.has_inner(key))
+        self.has_bytes(key.as_bytes())
     }
 
     pub fn delete(&self, key: &str) -> bool {
+        self.delete_bytes(key.as_bytes())
+    }
+
+    pub fn set_bytes(&self, key: &[u8], val: u64) {
+        self.write(|st| st.set_inner(key, val));
+    }
+
+    pub fn get_bytes(&self, key: &[u8]) -> u64 {
+        self.read(|st| st.get_inner(key))
+    }
+
+    pub fn has_bytes(&self, key: &[u8]) -> bool {
+        self.read(|st| st.has_inner(key))
+    }
+
+    pub fn delete_bytes(&self, key: &[u8]) -> bool {
         self.write(|st| st.delete_inner(key))
     }
 
@@ -1908,14 +2063,16 @@ impl NativeMapState {
 
 impl NativeMapStateInner {
 
-    fn find(&self, key: &str, hash: u64) -> Option<usize> {
+    fn find(&self, key: &[u8], hash: u64) -> Option<usize> {
         let mask = self.slots.len() - 1;
         let mut i = (hash as usize) & mask;
         loop {
             match self.slots[i].state {
                 SlotState::Empty => return None,
                 SlotState::Live => {
-                    if self.slots[i].hash == hash && self.entries[self.slots[i].index].key == key {
+                    if self.slots[i].hash == hash
+                        && self.entries[self.slots[i].index].key.as_bytes() == key
+                    {
                         return Some(self.slots[i].index);
                     }
                 }
@@ -1937,56 +2094,75 @@ impl NativeMapStateInner {
         }
     }
 
-    fn grow(&mut self) {
+    fn grow(&mut self) -> Vec<usize> {
+        let mut remap = vec![usize::MAX; self.entries.len()];
+        let mut new_entries: Vec<MapEntry> = Vec::with_capacity(self.count);
+        for (old_ix, entry) in self.entries.drain(..).enumerate() {
+            if entry.active {
+                remap[old_ix] = new_entries.len();
+                new_entries.push(entry);
+            }
+        }
+        self.entries = new_entries;
         let live: Vec<(u64, usize)> = self
             .slots
             .iter()
             .filter(|s| s.state == SlotState::Live)
-            .map(|s| (s.hash, s.index))
+            .map(|s| (s.hash, remap[s.index]))
             .collect();
-        self.slots = vec![
-            MapSlot { hash: 0, index: 0, state: SlotState::Empty };
-            self.slots.len() * 2
-        ];
+        let mut new_len = self.slots.len();
+        while self.count * 4 > new_len * 3 {
+            new_len *= 2;
+        }
+        self.slots = vec![MapSlot { hash: 0, index: 0, state: SlotState::Empty }; new_len];
         for (hash, index) in live {
             self.place(hash, index);
         }
+        remap
     }
 
-    fn set_inner(&mut self, key: &str, val: u64) {
-        let hash = fnv1a(key);
+    fn set_inner(&mut self, key: &[u8], val: u64) {
+        let hash = fnv1a_bytes(key);
         if let Some(ix) = self.find(key, hash) {
             self.entries[ix].val = val;
             return;
         }
         let ix = self.entries.len();
-        self.entries.push(MapEntry { key: key.to_string(), val, active: true });
+        self.entries.push(MapEntry {
+            key: String::from_utf8_lossy(key).into_owned(),
+            val,
+            active: true,
+        });
         self.count += 1;
-        if self.count * 4 > self.slots.len() * 3 {
-            self.grow();
-        }
+        let ix = if self.count * 4 > self.slots.len() * 3 {
+            self.grow()[ix]
+        } else {
+            ix
+        };
         self.place(hash, ix);
     }
 
-    fn get_inner(&self, key: &str) -> u64 {
-        let hash = fnv1a(key);
+    fn get_inner(&self, key: &[u8]) -> u64 {
+        let hash = fnv1a_bytes(key);
         self.find(key, hash).map(|ix| self.entries[ix].val).unwrap_or(0)
     }
 
-    fn has_inner(&self, key: &str) -> bool {
-        let hash = fnv1a(key);
+    fn has_inner(&self, key: &[u8]) -> bool {
+        let hash = fnv1a_bytes(key);
         self.find(key, hash).is_some()
     }
 
-    fn delete_inner(&mut self, key: &str) -> bool {
-        let hash = fnv1a(key);
+    fn delete_inner(&mut self, key: &[u8]) -> bool {
+        let hash = fnv1a_bytes(key);
         let mask = self.slots.len() - 1;
         let mut i = (hash as usize) & mask;
         loop {
             match self.slots[i].state {
                 SlotState::Empty => return false,
                 SlotState::Live => {
-                    if self.slots[i].hash == hash && self.entries[self.slots[i].index].key == key {
+                    if self.slots[i].hash == hash
+                        && self.entries[self.slots[i].index].key.as_bytes() == key
+                    {
                         self.slots[i].state = SlotState::Dead;
                         self.entries[self.slots[i].index].active = false;
                         self.count -= 1;
@@ -2039,22 +2215,38 @@ pub unsafe extern "C" fn rnx_map_new() -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_map_set(map: *mut u8, key: *const u8, val: u64) {
-    need_map(map).set(&native_str(key), val);
+    let bytes = str_bytes(key);
+    match std::str::from_utf8(bytes) {
+        Ok(_) => need_map(map).set_bytes(bytes, val),
+        Err(_) => need_map(map).set(&native_str(key), val),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_map_get(map: *const u8, key: *const u8) -> u64 {
-    need_map(map as *mut u8).get(&native_str(key))
+    let bytes = str_bytes(key);
+    match std::str::from_utf8(bytes) {
+        Ok(_) => need_map(map as *mut u8).get_bytes(bytes),
+        Err(_) => need_map(map as *mut u8).get(&native_str(key)),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_map_has(map: *const u8, key: *const u8) -> bool {
-    need_map(map as *mut u8).has(&native_str(key))
+    let bytes = str_bytes(key);
+    match std::str::from_utf8(bytes) {
+        Ok(_) => need_map(map as *mut u8).has_bytes(bytes),
+        Err(_) => need_map(map as *mut u8).has(&native_str(key)),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_map_delete(map: *mut u8, key: *const u8) -> bool {
-    need_map(map).delete(&native_str(key))
+    let bytes = str_bytes(key);
+    match std::str::from_utf8(bytes) {
+        Ok(_) => need_map(map).delete_bytes(bytes),
+        Err(_) => need_map(map).delete(&native_str(key)),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2117,30 +2309,67 @@ pub unsafe extern "C" fn rnx_release_map(map: *mut u8) {
     }
 }
 
+std::thread_local! {
+    static MUTEX_CACHE: std::cell::RefCell<
+        std::collections::BTreeMap<i64, std::sync::Arc<MutexEntry>>,
+    > = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    static RWLOCK_CACHE: std::cell::RefCell<
+        std::collections::BTreeMap<i64, std::sync::Arc<RwLockEntry>>,
+    > = std::cell::RefCell::new(std::collections::BTreeMap::new());
+}
+
 pub(crate) fn sync_mutex(id: i64) -> std::sync::Arc<MutexEntry> {
-    let mut table = SYNC_MUTEXES.lock().unwrap_or_else(|e| e.into_inner());
-    table
-        .entry(id)
-        .or_insert_with(|| {
-            std::sync::Arc::new(MutexEntry {
-                state: std::sync::Mutex::new(false),
-                cv: std::sync::Condvar::new(),
+    let hit = MUTEX_CACHE.with(|c| c.borrow().get(&id).cloned());
+    if let Some(entry) = hit {
+        return entry;
+    }
+    let entry = {
+        let mut table = SYNC_MUTEXES.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .entry(id)
+            .or_insert_with(|| {
+                std::sync::Arc::new(MutexEntry {
+                    state: std::sync::Mutex::new(false),
+                    cv: std::sync::Condvar::new(),
+                })
             })
-        })
-        .clone()
+            .clone()
+    };
+    MUTEX_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(id, entry.clone());
+    });
+    entry
 }
 
 pub(crate) fn sync_rwlock(id: i64) -> std::sync::Arc<RwLockEntry> {
-    let mut table = SYNC_RWLOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    table
-        .entry(id)
-        .or_insert_with(|| {
-            std::sync::Arc::new(RwLockEntry {
-                state: std::sync::Mutex::new(RwState { readers: 0, writer: false }),
-                cv: std::sync::Condvar::new(),
+    let hit = RWLOCK_CACHE.with(|c| c.borrow().get(&id).cloned());
+    if let Some(entry) = hit {
+        return entry;
+    }
+    let entry = {
+        let mut table = SYNC_RWLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .entry(id)
+            .or_insert_with(|| {
+                std::sync::Arc::new(RwLockEntry {
+                    state: std::sync::Mutex::new(RwState { readers: 0, writer: false }),
+                    cv: std::sync::Condvar::new(),
+                })
             })
-        })
-        .clone()
+            .clone()
+    };
+    RWLOCK_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(id, entry.clone());
+    });
+    entry
 }
 
 pub(crate) fn lock_state(e: &std::sync::Arc<MutexEntry>) -> std::sync::MutexGuard<'_, bool> {
@@ -2174,23 +2403,62 @@ pub unsafe extern "C" fn rnx_genref_create(ptr: *mut u8) -> u64 {
         return 0;
     }
     let obj_epoch = unsafe { ((ptr as *const u8).add(4) as *const u32).read_unaligned() };
-    match GENREF_TABLE.lock() {
-        Ok(mut t) => t.create(ptr, obj_epoch),
+    let shard = genref_shard_for_ptr(ptr);
+    match GENREF_TABLE[shard].write() {
+        Ok(mut t) => t.create(ptr, obj_epoch, shard as u64),
         Err(_) => 0,
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_genref_get(packed_ref: u64) -> *mut u8 {
-    match GENREF_TABLE.lock() {
-        Ok(t) => t.get(packed_ref),
+    let shard = genref_shard_for_packed(packed_ref);
+    match GENREF_TABLE[shard].read() {
+        Ok(t) => {
+            let ptr = t.get(packed_ref);
+            if !ptr.is_null() {
+                retain_count(ptr);
+            }
+            ptr
+        }
         Err(_) => std::ptr::null_mut(),
     }
 }
 
+pub(crate) unsafe fn genref_get_borrowed(packed_ref: u64) -> *mut u8 {
+    let shard = genref_shard_for_packed(packed_ref);
+    let chunk = match GENREF_TABLE[shard].read() {
+        Ok(t) => {
+            let sid = (packed_ref >> 32) as u32;
+            if sid == 0 {
+                return std::ptr::null_mut();
+            }
+            let local = ((sid - 1) / GENREF_SHARDS as u32) as usize;
+            match t.chunk_for(local) {
+                Some(c) if local < t.slot_count => Some((c, local, packed_ref as u32)),
+                _ => None,
+            }
+        }
+        Err(_) => return std::ptr::null_mut(),
+    };
+    match chunk {
+        Some((chunk, local, want)) => chunk[local % SLOT_POOL].read_matching(want),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_genref_get_borrowed(packed_ref: u64) -> *mut u8 {
+    genref_get_borrowed(packed_ref)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_genref_invalidate(ptr: *mut u8) {
-    if let Ok(mut t) = GENREF_TABLE.lock() {
+    if ptr.is_null() {
+        return;
+    }
+    let shard = genref_shard_for_ptr(ptr);
+    if let Ok(mut t) = GENREF_TABLE[shard].write() {
         t.invalidate(ptr);
     }
 }
@@ -2216,6 +2484,7 @@ mod genref_tests {
             let packed = rnx_genref_create(p);
             assert_ne!(packed, 0);
             assert_eq!(rnx_genref_get(packed), p);
+            rnx_release(p, 32, None);
             rnx_genref_invalidate(p);
             assert!(rnx_genref_get(packed).is_null());
             rnx_release(p, 32, None);
@@ -2240,6 +2509,7 @@ mod genref_tests {
             let b = rnx_genref_create(p);
             assert_ne!(a, b);
             assert_eq!(rnx_genref_get(a), p);
+            rnx_release(p, 32, None);
             rnx_genref_invalidate(p);
             assert!(rnx_genref_get(a).is_null());
             assert!(rnx_genref_get(b).is_null());
@@ -2258,6 +2528,7 @@ mod genref_tests {
             let fresh = rnx_genref_create(q);
             assert!(rnx_genref_get(stale).is_null());
             assert_eq!(rnx_genref_get(fresh), q);
+            rnx_release(q, 32, None);
             rnx_genref_invalidate(q);
             rnx_release(q, 32, None);
         }
@@ -2433,8 +2704,12 @@ pub unsafe extern "C" fn rnx_array_pop(arr: *mut u8, elem_size: usize) -> u64 { 
 // The count is atomic because boxes cross threads through channels, tasks,
 // and shared maps; retain is fetch_add and release frees exactly when
 // fetch_sub returns 1, so only one thread observes the terminal transition.
-// Membership in ANY_BOXES gates every access, so arbitrary integers or
-// foreign pointers are never dereferenced and pass through untouched.
+// Membership in the ANY_BOXES shards gates every access, so arbitrary
+// integers or foreign pointers are never dereferenced and pass through
+// untouched. A header magic alone cannot replace the set: validating a
+// candidate would dereference addresses derived from arbitrary scalars
+// (a large Int whose low bits look like a tag), which need not be mapped.
+// Sharding by hash keeps the sound membership test off one global lock.
 pub(crate) const ANY_BOX_MASK: u64 = 0b111;
 pub(crate) const ANY_BOX_INT: u64 = 0b001;
 pub(crate) const ANY_BOX_BOOL: u64 = 0b010;
@@ -2443,8 +2718,27 @@ pub(crate) const ANY_BOX_STR: u64 = 0b100;
 pub(crate) const ANY_BOX_UINT: u64 = 0b101;
 pub(crate) const ANY_BOX_SIZE: usize = 16;
 
-static ANY_BOXES: std::sync::LazyLock<std::sync::Mutex<BoxSet>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(BoxSet::new()));
+const ANY_BOX_SHARDS: usize = 64;
+
+static ANY_BOXES: std::sync::LazyLock<Vec<std::sync::RwLock<BoxSet>>> =
+    std::sync::LazyLock::new(|| {
+        (0..ANY_BOX_SHARDS).map(|_| std::sync::RwLock::new(BoxSet::new())).collect()
+    });
+
+fn any_box_contains(addr: usize) -> bool {
+    let shard = &ANY_BOXES[(box_hash(addr) as usize) & (ANY_BOX_SHARDS - 1)];
+    shard.read().unwrap_or_else(|e| e.into_inner()).contains(addr)
+}
+
+fn any_box_insert(addr: usize) {
+    let shard = &ANY_BOXES[(box_hash(addr) as usize) & (ANY_BOX_SHARDS - 1)];
+    shard.write().unwrap_or_else(|e| e.into_inner()).insert(addr);
+}
+
+fn any_box_remove(addr: usize) {
+    let shard = &ANY_BOXES[(box_hash(addr) as usize) & (ANY_BOX_SHARDS - 1)];
+    shard.write().unwrap_or_else(|e| e.into_inner()).remove(addr);
+}
 
 pub(crate) const BOX_EMPTY: usize = 0;
 pub(crate) const BOX_TOMBSTONE: usize = usize::MAX;
@@ -2579,8 +2873,10 @@ pub(crate) struct TrackInfo {
 }
 
 static HEAP_TRACK: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, TrackInfo>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    RwLock<std::collections::HashMap<usize, TrackInfo, SplitMixBuild>>,
+> = std::sync::LazyLock::new(|| {
+    RwLock::new(std::collections::HashMap::with_hasher(SplitMixBuild))
+});
 
 pub(crate) fn heap_kind_of(any: u64) -> Option<u64> {
     heap_tracked(any).map(|t| t.kind)
@@ -2604,7 +2900,7 @@ pub(crate) fn heap_tracked(any: u64) -> Option<TrackInfo> {
         return None;
     }
     HEAP_TRACK
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(any as usize))
         .copied()
@@ -2616,14 +2912,14 @@ pub unsafe extern "C" fn rnx_heap_track(ptr: *mut u8, kind: u64, aux1: u64, aux2
         return;
     }
     HEAP_TRACK
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(ptr as usize, TrackInfo { kind, aux1, aux2 });
     unsafe { super::common::mark_tracked(ptr) };
 }
 
 pub(crate) fn heap_track_len() -> usize {
-    HEAP_TRACK.lock().unwrap_or_else(|e| e.into_inner()).len()
+    HEAP_TRACK.read().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 pub(crate) fn heap_untrack(ptr: *mut u8) {
@@ -2631,7 +2927,7 @@ pub(crate) fn heap_untrack(ptr: *mut u8) {
         return;
     }
     let removed = HEAP_TRACK
-        .lock()
+        .write()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&(ptr as usize));
     if let Some(info) = removed {
@@ -2701,7 +2997,7 @@ pub(crate) fn any_box_addr(any: u64) -> Option<usize> {
         return None;
     }
     let addr = (any & !ANY_BOX_MASK) as usize;
-    if ANY_BOXES.lock().unwrap_or_else(|e| e.into_inner()).contains(addr) {
+    if any_box_contains(addr) {
         Some(addr)
     } else {
         None
@@ -2733,7 +3029,7 @@ pub unsafe extern "C" fn rnx_any_box(tag: u32, payload: u64) -> u64 {
         }
         (out as *mut u64).write_unaligned(1);
         (out.add(8) as *mut u64).write_unaligned(payload);
-        ANY_BOXES.lock().unwrap_or_else(|e| e.into_inner()).insert(out as usize);
+        any_box_insert(out as usize);
         out as u64 | marker
     }
 }
@@ -2763,7 +3059,8 @@ pub unsafe extern "C" fn rnx_any_unbox_heap(any: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_any_release_box(any: u64) {
     if let Some(addr) = any_box_addr(any) {
-        if box_count(addr).fetch_sub(1, Ordering::SeqCst) == 1 {
+        if box_count(addr).fetch_sub(1, Ordering::Release) == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
             unsafe {
                 if any & ANY_BOX_MASK == ANY_BOX_STR {
                     let payload = ((addr as *const u8).add(8) as *const u64).read_unaligned();
@@ -2771,7 +3068,7 @@ pub unsafe extern "C" fn rnx_any_release_box(any: u64) {
                         rnx_release_str(payload as *mut u8);
                     }
                 }
-                ANY_BOXES.lock().unwrap_or_else(|e| e.into_inner()).remove(addr);
+                any_box_remove(addr);
                 rnx_free(addr as *mut u8, ANY_BOX_SIZE);
             }
         }
@@ -3109,7 +3406,7 @@ pub unsafe extern "C" fn rnx_typeof_any(val: u64) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_any_retain(any: u64) {
     if let Some(addr) = any_box_addr(any) {
-        box_count(addr).fetch_add(1, Ordering::SeqCst);
+        box_count(addr).fetch_add(1, Ordering::Relaxed);
         return;
     }
     if heap_tracked(any).is_some() {
@@ -3120,7 +3417,8 @@ pub unsafe extern "C" fn rnx_any_retain(any: u64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_any_release(any: u64) {
     if let Some(addr) = any_box_addr(any) {
-        if box_count(addr).fetch_sub(1, Ordering::SeqCst) == 1 {
+        if box_count(addr).fetch_sub(1, Ordering::Release) == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
             unsafe {
                 if any & ANY_BOX_MASK == ANY_BOX_STR {
                     let payload = ((addr as *const u8).add(8) as *const u64).read_unaligned();
@@ -3128,7 +3426,7 @@ pub unsafe extern "C" fn rnx_any_release(any: u64) {
                         rnx_release_str(payload as *mut u8);
                     }
                 }
-                ANY_BOXES.lock().unwrap_or_else(|e| e.into_inner()).remove(addr);
+                any_box_remove(addr);
                 rnx_free(addr as *mut u8, ANY_BOX_SIZE);
             }
         }
@@ -3375,11 +3673,30 @@ pub fn rnx_closure_register(fid: u64, addr: usize) {
     CLOSURE_CODE.lock().unwrap_or_else(|e| e.into_inner()).insert(fid, addr);
 }
 
-pub(crate) fn closure_code(fid: u64) -> Option<usize> {
-    CLOSURE_CODE.lock().unwrap_or_else(|e| e.into_inner()).get(&fid).copied()
+std::thread_local! {
+    static CLOSURE_CODE_CACHE: std::cell::RefCell<std::collections::BTreeMap<u64, usize>> =
+        std::cell::RefCell::new(std::collections::BTreeMap::new());
 }
 
-pub(crate) fn closure_args(box_ptr: *const u8) -> Option<(u64, Vec<u64>)> {
+pub(crate) fn closure_code(fid: u64) -> Option<usize> {
+    let hit = CLOSURE_CODE_CACHE.with(|c| c.borrow().get(&fid).copied());
+    if let Some(code) = hit {
+        return Some(code);
+    }
+    let code = CLOSURE_CODE.lock().unwrap_or_else(|e| e.into_inner()).get(&fid).copied();
+    if let Some(code) = code {
+        CLOSURE_CODE_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(fid, code);
+        });
+    }
+    code
+}
+
+pub(crate) fn closure_args(box_ptr: *const u8) -> Option<(u64, [u64; 8], usize)> {
     if box_ptr.is_null() {
         return None;
     }
@@ -3389,17 +3706,17 @@ pub(crate) fn closure_args(box_ptr: *const u8) -> Option<(u64, Vec<u64>)> {
         if ncaps > 8 {
             return None;
         }
-        let mut caps = Vec::with_capacity(ncaps);
+        let mut caps = [0u64; 8];
         for i in 0..ncaps {
             let base = box_ptr.add(CLOSURE_CAPTURE_BASE).add(i.wrapping_mul(16));
             let tag = (base as *const u64).read_unaligned() as u32;
             let mut val = (base.add(8) as *const u64).read_unaligned();
             if tag == TAG_GENREF {
-                val = rnx_genref_get(val) as u64;
+                val = genref_get_borrowed(val) as u64;
             }
-            caps.push(val);
+            caps[i] = val;
         }
-        Some((fid, caps))
+        Some((fid, caps, ncaps))
     }
 }
 
@@ -3458,8 +3775,8 @@ pub unsafe extern "C" fn rnx_closure_invoke0(box_ptr: *mut u8) -> u64 {
         return 0;
     }
     match closure_args(box_ptr) {
-        Some((fid, caps)) => match closure_code(fid) {
-            Some(code) => closure_call(code, &caps),
+        Some((fid, caps, ncaps)) => match closure_code(fid) {
+            Some(code) => closure_call(code, &caps[..ncaps]),
             None => unsafe {
                 rnx_panic(b"unknown closure\0".as_ptr(), "unknown closure".len());
             }
@@ -3476,12 +3793,12 @@ pub unsafe extern "C" fn rnx_closure_invoke1(box_ptr: *mut u8, arg: u64) -> u64 
         return 0;
     }
     match closure_args(box_ptr) {
-        Some((fid, caps)) => match closure_code(fid) {
+        Some((fid, caps, ncaps)) => match closure_code(fid) {
             Some(code) => {
-                let mut full = Vec::with_capacity(caps.len() + 1);
-                full.push(arg);
-                full.extend(caps);
-                closure_call(code, &full)
+                let mut full = [0u64; 8];
+                full[0] = arg;
+                full[1..=ncaps].copy_from_slice(&caps[..ncaps]);
+                closure_call(code, &full[..ncaps + 1])
             }
             None => unsafe {
                 rnx_panic(b"unknown closure\0".as_ptr(), "unknown closure".len());
@@ -3499,23 +3816,25 @@ pub unsafe extern "C" fn rnx_closure_invoke_many(box_ptr: *mut u8, argv: *const 
         return 0;
     }
     match closure_args(box_ptr) {
-        Some((fid, caps)) => match closure_code(fid) {
+        Some((fid, caps, ncaps)) => match closure_code(fid) {
             Some(code) => {
-                if caps.len() + argc > 8 {
+                if ncaps + argc > 8 {
                     rnx_panic(
                         b"callback has too many arguments and captures\0".as_ptr(),
                         "callback has too many arguments and captures".len(),
                     );
                 }
-                let mut full = Vec::with_capacity(caps.len() + argc);
+                let mut full = [0u64; 8];
                 if argc > 0 {
                     if argv.is_null() {
                         rnx_panic(b"callback argument pointer is null\0".as_ptr(), "callback argument pointer is null".len());
                     }
-                    unsafe { full.extend_from_slice(std::slice::from_raw_parts(argv, argc)) };
+                    unsafe {
+                        full[..argc].copy_from_slice(std::slice::from_raw_parts(argv, argc))
+                    };
                 }
-                full.extend(caps);
-                closure_call(code, &full)
+                full[argc..argc + ncaps].copy_from_slice(&caps[..ncaps]);
+                closure_call(code, &full[..argc + ncaps])
             }
             None => unsafe {
                 rnx_panic(b"unknown closure\0".as_ptr(), "unknown closure".len());
@@ -3588,7 +3907,7 @@ pub(crate) fn closure_decay_dead(b: *const u8) -> bool {
             return false;
         }
         let packed = (base.add(8) as *const u64).read_unaligned();
-        rnx_genref_get(packed).is_null()
+        genref_get_borrowed(packed).is_null()
     }
 }
 

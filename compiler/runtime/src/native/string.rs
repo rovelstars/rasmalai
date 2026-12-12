@@ -322,13 +322,12 @@ pub unsafe extern "C" fn rnx_string_index_of_from(s: *const u8, needle: *const u
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_string_split(s: *const u8, needle: *const u8) -> *mut u8 {
     unsafe {
-        let text = String::from_utf8_lossy(str_bytes(s));
-        let nd = String::from_utf8_lossy(str_bytes(needle));
+        let text = std::str::from_utf8_unchecked(str_bytes(s));
+        let nd_s = std::str::from_utf8_unchecked(str_bytes(needle));
         let out = rnx_array_new(0, 8);
         if out.is_null() {
             return out;
         }
-        let nd_s: &str = &nd;
         if nd_s.is_empty() {
             let mut buf = [0u8; 4];
             for c in text.chars() {
@@ -365,7 +364,8 @@ pub(crate) fn str_from_bytes(bytes: &[u8]) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_string_trim(s: *const u8) -> *mut u8 {
-    alloc_str(native_str(s).trim())
+    let text = unsafe { std::str::from_utf8_unchecked(str_bytes(s)) };
+    alloc_str(text.trim())
 }
 
 #[unsafe(no_mangle)]
@@ -373,7 +373,15 @@ pub unsafe extern "C" fn rnx_string_char_code_at(s: *const u8, index: i64) -> i6
     if index < 0 {
         return -1;
     }
-    native_str(s).chars().nth(index as usize).map(|c| c as i64).unwrap_or(-1)
+    let bytes = str_bytes(s);
+    if str_ascii(s) {
+        return bytes.get(index as usize).map(|b| *b as i64).unwrap_or(-1);
+    }
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .nth(index as usize)
+        .map(|c| c as i64)
+        .unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]

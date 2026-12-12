@@ -4,7 +4,7 @@ use std::cell::Cell;
 use super::{query_stack_floor, STACK_EXHAUSTED_MSG};
 
 #[cfg(unix)]
-const ALT_STACK_SIZE: usize = 32 * 1024;
+const ALT_STACK_SIZE: usize = 8 * 1024;
 
 #[cfg(unix)]
 const GUARD_ZONE_BYTES: usize = 64 * 1024;
@@ -42,6 +42,12 @@ pub fn guard_thread_init() {
 
 #[cfg(unix)]
 fn install_altstack() {
+    // The handler only reads TLS bounds, writes a fixed message, and exits,
+    // so its frame is far under this size. Platforms whose SIGSTKSZ minimum
+    // exceeds the buffer skip the alt stack instead of under-provisioning it.
+    if (libc::SIGSTKSZ as usize) > ALT_STACK_SIZE {
+        return;
+    }
     ALT_STACK.with(|stack| {
         let mut ss: libc::stack_t = unsafe { std::mem::zeroed() };
         ss.ss_sp = stack.as_ptr() as *mut libc::c_void;

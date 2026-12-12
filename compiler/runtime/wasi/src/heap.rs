@@ -44,7 +44,36 @@ unsafe extern "C" {
 }
 
 static mut HEAP_TOP: usize = 0;
+static mut HEAP_BASE: usize = 0;
 static mut FREE_HEAD: usize = 0;
+
+const FREE_BIT: usize = 1;
+
+fn write_footer(at: usize, total: usize) {
+    unsafe { ((at + total - 8) as *mut usize).write_unaligned(total) }
+}
+
+fn unlink_free(target: usize) {
+    let mut prev = 0usize;
+    let mut cur = unsafe { FREE_HEAD };
+    while cur != 0 {
+        let next = block_next(cur);
+        if cur == target {
+            if prev == 0 {
+                unsafe { FREE_HEAD = next };
+            } else {
+                unsafe { ((prev + 8) as *mut usize).write_unaligned(next) };
+            }
+            return;
+        }
+        prev = cur;
+        cur = next;
+    }
+}
+
+fn is_free_block(at: usize) -> bool {
+    (unsafe { (at as *const usize).read_unaligned() } & FREE_BIT) != 0
+}
 
 fn align_up(value: usize, align: usize) -> usize {
     (value.wrapping_add(align - 1)) & !(align - 1)
@@ -64,7 +93,7 @@ fn grow_to(end: usize) -> bool {
 }
 
 fn block_size(at: usize) -> usize {
-    unsafe { (at as *const usize).read_unaligned() }
+    unsafe { (at as *const usize).read_unaligned() & !FREE_BIT }
 }
 
 fn block_next(at: usize) -> usize {
@@ -86,12 +115,13 @@ fn take_free(size: usize, align: usize) -> Option<(usize, usize)> {
         let total = block_size(cur);
         let next = block_next(cur);
         let start = align_up(cur + HEADER, align);
-        let end = start + size;
+        let end = start + align_up(size, 8) + 8;
         if end <= cur + total {
             let tail = align_up(end, 8);
             let mut span = total;
             if cur + total >= tail + MIN_BLOCK {
-                write_block(tail, cur + total - tail, next);
+                write_block(tail, (cur + total - tail) | FREE_BIT, next);
+                write_footer(tail, cur + total - tail);
                 if prev == 0 {
                     unsafe { FREE_HEAD = tail };
                 } else {
@@ -126,9 +156,12 @@ pub unsafe extern "C" fn alloc_bytes(size: usize, align: usize) -> *mut u8 {
                 top = align_up(core::ptr::addr_of!(__heap_base) as usize, 16);
             }
             let start = align_up(top + HEADER, align);
-            let end = start + size;
+            let end = start + align_up(size, 8) + 8;
             if !grow_to(end) {
                 return core::ptr::null_mut();
+            }
+            if unsafe { HEAP_BASE } == 0 {
+                unsafe { HEAP_BASE = start - HEADER };
             }
             unsafe { HEAP_TOP = end };
             (start, end - (start - HEADER))
@@ -136,6 +169,7 @@ pub unsafe extern "C" fn alloc_bytes(size: usize, align: usize) -> *mut u8 {
     };
     let base = start - HEADER;
     write_block(base, span, 0);
+    write_footer(base, span);
     unsafe { ((base + 8) as *mut usize).write_unaligned(size) };
     start as *mut u8
 }
@@ -149,13 +183,35 @@ pub unsafe extern "C" fn free_bytes(ptr: *mut u8, _size: usize) {
     if at < HEADER {
         return;
     }
-    let base = at - HEADER;
-    let total = block_size(base);
-    if total < MIN_BLOCK {
+    let mut base = at - HEADER;
+    let mut total = block_size(base);
+    if total < MIN_BLOCK || is_free_block(base) {
         return;
     }
+    let heap_top = unsafe { HEAP_TOP };
+    let next_base = base + total;
+    if next_base + MIN_BLOCK <= heap_top && is_free_block(next_base) {
+        let next_total = block_size(next_base);
+        if next_total >= MIN_BLOCK && next_base + next_total <= heap_top {
+            unlink_free(next_base);
+            total += next_total;
+        }
+    }
+    let heap_base = unsafe { HEAP_BASE };
+    if base > heap_base {
+        let prev_total = unsafe { ((base - 8) as *const usize).read_unaligned() };
+        if prev_total >= MIN_BLOCK && prev_total % 8 == 0 && prev_total <= base - heap_base {
+            let prev_base = base - prev_total;
+            if is_free_block(prev_base) && block_size(prev_base) == prev_total {
+                unlink_free(prev_base);
+                base = prev_base;
+                total += prev_total;
+            }
+        }
+    }
     let head = unsafe { FREE_HEAD };
-    write_block(base, total, head);
+    write_block(base, total | FREE_BIT, head);
+    write_footer(base, total);
     unsafe { FREE_HEAD = base };
 }
 
@@ -260,42 +316,119 @@ pub fn release(ptr: *mut u8) -> bool {
     }
 }
 
-const SET_CAPACITY: usize = 4096;
+const SET_INITIAL_CAPACITY: usize = 256;
+
+fn alloc_zeroed(bytes: usize) -> *mut u8 {
+    let raw = unsafe { alloc_bytes(bytes, 8) };
+    if raw.is_null() {
+        return raw;
+    }
+    unsafe {
+        let mut i = 0;
+        while i < bytes {
+            raw.add(i).write(0);
+            i += 1;
+        }
+    }
+    raw
+}
+
+fn registry_hash(value: usize) -> usize {
+    let mut x = ((value >> 4) as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as usize
+}
 
 struct PtrSet {
-    slots: [usize; SET_CAPACITY],
+    slots: *mut usize,
+    cap: usize,
     len: usize,
 }
 
 impl PtrSet {
     const fn new() -> PtrSet {
         PtrSet {
-            slots: [0; SET_CAPACITY],
+            slots: core::ptr::null_mut(),
+            cap: 0,
             len: 0,
         }
     }
 
-    fn hash(value: usize) -> usize {
-        let mut x = ((value >> 4) as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (x ^ (x >> 31)) as usize & (SET_CAPACITY - 1)
+    fn slot(&self, at: usize) -> usize {
+        unsafe { self.slots.add(at).read() }
+    }
+
+    fn put(&mut self, at: usize, value: usize) {
+        unsafe { self.slots.add(at).write(value) }
+    }
+
+    fn insert_raw(&mut self, value: usize) {
+        let mut at = registry_hash(value) & (self.cap - 1);
+        loop {
+            let slot = self.slot(at);
+            if slot == 0 {
+                self.put(at, value);
+                self.len += 1;
+                return;
+            }
+            if slot == value {
+                return;
+            }
+            at = (at + 1) & (self.cap - 1);
+        }
+    }
+
+    fn grow(&mut self, new_cap: usize) -> bool {
+        let raw = alloc_zeroed(new_cap * core::mem::size_of::<usize>());
+        if raw.is_null() {
+            return false;
+        }
+        let fresh = PtrSet {
+            slots: raw as *mut usize,
+            cap: new_cap,
+            len: 0,
+        };
+        let mut grown = fresh;
+        let mut i = 0;
+        while i < self.cap {
+            let value = self.slot(i);
+            if value != 0 {
+                grown.insert_raw(value);
+            }
+            i += 1;
+        }
+        if !self.slots.is_null() {
+            unsafe { free_bytes(self.slots as *mut u8, self.cap * core::mem::size_of::<usize>()) };
+        }
+        *self = grown;
+        true
+    }
+
+    fn ensure_room(&mut self) -> bool {
+        if self.cap == 0 {
+            return self.grow(SET_INITIAL_CAPACITY);
+        }
+        if (self.len + 1) * 2 > self.cap {
+            return self.grow(self.cap * 2);
+        }
+        true
     }
 
     fn contains(&self, value: usize) -> bool {
-        if value == 0 {
+        if value == 0 || self.cap == 0 {
             return false;
         }
-        let mut at = Self::hash(value);
+        let mut at = registry_hash(value) & (self.cap - 1);
         loop {
-            let slot = self.slots[at];
+            let slot = self.slot(at);
             if slot == 0 {
                 return false;
             }
             if slot == value {
                 return true;
             }
-            at = (at + 1) & (SET_CAPACITY - 1);
+            at = (at + 1) & (self.cap - 1);
         }
     }
 
@@ -303,49 +436,49 @@ impl PtrSet {
         if value == 0 {
             return false;
         }
-        if self.len == SET_CAPACITY {
+        if self.contains(value) {
+            return true;
+        }
+        if !self.ensure_room() && self.len >= self.cap {
             return false;
         }
-        let mut at = Self::hash(value);
-        loop {
-            let slot = self.slots[at];
-            if slot == 0 {
-                self.slots[at] = value;
-                self.len += 1;
-                return true;
-            }
-            if slot == value {
-                return true;
-            }
-            at = (at + 1) & (SET_CAPACITY - 1);
+        if self.cap == 0 {
+            return false;
         }
+        self.insert_raw(value);
+        self.contains(value)
     }
 
     fn remove(&mut self, value: usize) -> bool {
-        let mut at = Self::hash(value);
-        let mut found = false;
-        loop {
-            let slot = self.slots[at];
+        if self.cap == 0 || value == 0 {
+            return false;
+        }
+        let mask = self.cap - 1;
+        let mut at = registry_hash(value) & mask;
+        let found = loop {
+            let slot = self.slot(at);
             if slot == 0 {
-                return found;
+                return false;
             }
             if slot == value {
-                found = true;
-                self.slots[at] = 0;
-                self.len -= 1;
-                break;
+                break true;
             }
-            at = (at + 1) & (SET_CAPACITY - 1);
+            at = (at + 1) & mask;
+        };
+        if !found {
+            return false;
         }
-        let mut next = (at + 1) & (SET_CAPACITY - 1);
-        while self.slots[next] != 0 {
-            let value = self.slots[next];
-            self.slots[next] = 0;
+        self.put(at, 0);
+        self.len -= 1;
+        let mut next = (at + 1) & mask;
+        while self.slot(next) != 0 {
+            let displaced = self.slot(next);
+            self.put(next, 0);
             self.len -= 1;
-            self.insert(value);
-            next = (next + 1) & (SET_CAPACITY - 1);
+            self.insert_raw(displaced);
+            next = (next + 1) & mask;
         }
-        found
+        true
     }
 }
 
@@ -362,49 +495,115 @@ impl Boxes {
 }
 
 struct Kinds {
-    ptrs: [usize; SET_CAPACITY],
-    kinds: [u64; SET_CAPACITY],
+    entries: *mut (usize, u64),
+    cap: usize,
     len: usize,
 }
+
+const KIND_ENTRY: usize = core::mem::size_of::<(usize, u64)>();
 
 impl Kinds {
     const fn new() -> Kinds {
         Kinds {
-            ptrs: [0; SET_CAPACITY],
-            kinds: [0; SET_CAPACITY],
+            entries: core::ptr::null_mut(),
+            cap: 0,
             len: 0,
         }
     }
 
-    fn find(&self, ptr: usize) -> Option<usize> {
-        let mut n = 0;
-        while n < self.len {
-            if self.ptrs[n] == ptr {
-                return Some(n);
-            }
-            n += 1;
+    fn entry(&self, at: usize) -> (usize, u64) {
+        unsafe { self.entries.add(at).read() }
+    }
+
+    fn find_slot(&self, ptr: usize) -> Option<usize> {
+        if self.cap == 0 || ptr == 0 {
+            return None;
         }
-        None
+        let mask = self.cap - 1;
+        let mut at = registry_hash(ptr) & mask;
+        loop {
+            let (key, _) = self.entry(at);
+            if key == 0 {
+                return None;
+            }
+            if key == ptr {
+                return Some(at);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self, new_cap: usize) -> bool {
+        let raw = alloc_zeroed(new_cap * KIND_ENTRY);
+        if raw.is_null() {
+            return false;
+        }
+        let mut grown = Kinds {
+            entries: raw as *mut (usize, u64),
+            cap: new_cap,
+            len: 0,
+        };
+        let mut i = 0;
+        while i < self.cap {
+            let (key, kind) = self.entry(i);
+            if key != 0 {
+                grown.set(key, kind);
+            }
+            i += 1;
+        }
+        if !self.entries.is_null() {
+            unsafe { free_bytes(self.entries as *mut u8, self.cap * KIND_ENTRY) };
+        }
+        *self = grown;
+        true
     }
 
     fn set(&mut self, ptr: usize, kind: u64) {
         if ptr == 0 {
             return;
         }
-        if let Some(at) = self.find(ptr) {
-            self.kinds[at] = kind;
+        if let Some(at) = self.find_slot(ptr) {
+            unsafe {
+                self.entries.add(at).write((ptr, kind));
+            }
             return;
         }
-        if self.len == SET_CAPACITY {
+        let room = if self.cap == 0 {
+            self.grow(SET_INITIAL_CAPACITY)
+        } else if (self.len + 1) * 2 > self.cap {
+            self.grow(self.cap * 2)
+        } else {
+            true
+        };
+        if !room && self.len >= self.cap {
             return;
         }
-        self.ptrs[self.len] = ptr;
-        self.kinds[self.len] = kind;
-        self.len += 1;
+        if self.cap == 0 {
+            return;
+        }
+        let mask = self.cap - 1;
+        let mut at = registry_hash(ptr) & mask;
+        loop {
+            let (key, _) = self.entry(at);
+            if key == 0 {
+                unsafe {
+                    self.entries.add(at).write((ptr, kind));
+                }
+                self.len += 1;
+                return;
+            }
+            if key == ptr {
+                unsafe {
+                    self.entries.add(at).write((ptr, kind));
+                }
+                return;
+            }
+            at = (at + 1) & mask;
+        }
     }
 
     fn kind(&self, ptr: usize) -> Option<u64> {
-        self.find(ptr).map(|at| self.kinds[at])
+        self.find_slot(ptr).map(|at| self.entry(at).1)
     }
 }
 

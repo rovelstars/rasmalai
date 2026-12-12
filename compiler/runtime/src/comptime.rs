@@ -1,7 +1,7 @@
 use diagnostics::{Code, Diagnostic, Span};
 use frontend::macros::{ComptimeRunner, ComptimeValue, CALL_DEPTH_MAX, FUEL_STEPS};
 use lir::instr::{CallTarget, Instr, Module};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::machine::{ExecError, Machine};
 use crate::value::Value;
@@ -45,23 +45,36 @@ fn denied_name(name: &str) -> bool {
 pub struct InterpComptime {
     lir: Module,
     comptime_lir_names: BTreeSet<String>,
+    suffix_index: BTreeMap<String, Option<String>>,
+    sandbox_errors: BTreeMap<usize, Diagnostic>,
 }
 
-fn lir_name_for(module: &Module, name: &str) -> Option<String> {
+fn build_suffix_index(module: &Module) -> BTreeMap<String, Option<String>> {
+    let mut index: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for key in module.fn_index.keys() {
+        let mut rest = key.as_str();
+        while let Some(pos) = rest.find('.') {
+            let suffix = &rest[pos + 1..];
+            match index.get(suffix) {
+                None => {
+                    index.insert(suffix.to_string(), Some(key.clone()));
+                }
+                Some(Some(existing)) if existing != key => {
+                    index.insert(suffix.to_string(), None);
+                }
+                _ => {}
+            }
+            rest = suffix;
+        }
+    }
+    index
+}
+
+fn lir_name_for(module: &Module, suffix_index: &BTreeMap<String, Option<String>>, name: &str) -> Option<String> {
     if module.fn_index.contains_key(name) {
         return Some(name.to_string());
     }
-    let suffix = format!(".{name}");
-    let mut hit: Option<String> = None;
-    for key in module.fn_index.keys() {
-        if key.ends_with(suffix.as_str()) {
-            if hit.is_some() {
-                return None;
-            }
-            hit = Some(key.clone());
-        }
-    }
-    hit
+    suffix_index.get(name).cloned().flatten()
 }
 
 impl InterpComptime {
@@ -99,13 +112,28 @@ impl InterpComptime {
             )
             .with_hint("comptime fns must be self-contained: builtin types and #[CompTime] callees only")
         })?;
+        let suffix_index = build_suffix_index(&lir);
         let mut comptime_lir_names = BTreeSet::new();
         for n in &names {
-            if let Some(lir_name) = lir_name_for(&lir, n) {
+            if let Some(lir_name) = lir_name_for(&lir, &suffix_index, n) {
                 comptime_lir_names.insert(lir_name);
             }
         }
-        Ok(Some(InterpComptime { lir, comptime_lir_names }))
+        let mut interp = InterpComptime {
+            lir,
+            comptime_lir_names: comptime_lir_names.clone(),
+            suffix_index,
+            sandbox_errors: BTreeMap::new(),
+        };
+        let zero = Span { start: 0, end: 0 };
+        for lir_name in &comptime_lir_names {
+            if let Some(&fi) = interp.lir.fn_index.get(lir_name)
+                && let Err(e) = interp.sandbox_check(lir_name, zero)
+            {
+                interp.sandbox_errors.insert(fi, e);
+            }
+        }
+        Ok(Some(interp))
     }
 
     fn sandbox_check(&self, target: &str, use_span: Span) -> Result<(), Diagnostic> {
@@ -263,14 +291,18 @@ impl ComptimeRunner for InterpComptime {
         use_span: Span,
     ) -> Result<ComptimeValue, Diagnostic> {
         let _ = fn_span;
-        let Some(lir_name) = lir_name_for(&self.lir, fn_name) else {
+        let Some(lir_name) = lir_name_for(&self.lir, &self.suffix_index, fn_name) else {
             return Err(Diagnostic::new(
                 Code::E122,
                 format!("comptime fn `{fn_name}` is missing from lowered code"),
             )
             .with_span(use_span));
         };
-        self.sandbox_check(&lir_name, use_span)?;
+        if let Some(&fi) = self.lir.fn_index.get(&lir_name)
+            && let Some(stored) = self.sandbox_errors.get(&fi)
+        {
+            return Err(stored.clone().with_span(use_span));
+        }
         frontend::macros::note_comptime_run();
         let mut machine = Machine::new(&self.lir);
         machine.fuel = Some(FUEL_STEPS);

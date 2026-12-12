@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use super::common::IntHashMap;
+
 use super::json_scanner::{stream_next, StreamCursor};
 use super::JsonSink;
 
@@ -47,6 +49,24 @@ pub struct JsonDoc {
     pub strings: Vec<u8>,
     pub keys: Vec<u8>,
     pub key_ends: Vec<u32>,
+    pub key_index: IntHashMap<u64, Vec<u32>>,
+}
+
+fn key_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h
+}
+
+fn key_slice_from<'a>(keys: &'a [u8], key_ends: &[u32], idx: u32) -> &'a [u8] {
+    let k = idx as usize;
+    let end = key_ends[k] as usize;
+    let start = if k == 0 { 0 } else { key_ends[k - 1] as usize };
+    &keys[start..end]
 }
 
 pub fn tape_tag(word: u64) -> u8 {
@@ -196,17 +216,25 @@ pub fn key_at<'a>(doc: &'a JsonDoc, idx: usize) -> &'a [u8] {
 }
 
 pub fn intern_key(doc: &mut JsonDoc, bytes: &[u8]) -> u32 {
-    let mut start = 0usize;
-    for (i, end) in doc.key_ends.iter().enumerate() {
-        let end = *end as usize;
-        if tape_key_eq(&doc.keys[start..end], bytes) {
-            return i as u32;
+    if doc.key_index.is_empty() && !doc.key_ends.is_empty() {
+        for i in 0..doc.key_ends.len() {
+            let k = key_slice_from(&doc.keys, &doc.key_ends, i as u32).to_vec();
+            doc.key_index.entry(key_hash(&k)).or_default().push(i as u32);
         }
-        start = end;
+    }
+    let h = key_hash(bytes);
+    if let Some(cands) = doc.key_index.get(&h) {
+        for &i in cands {
+            if tape_key_eq(key_slice_from(&doc.keys, &doc.key_ends, i), bytes) {
+                return i;
+            }
+        }
     }
     doc.keys.extend_from_slice(bytes);
     doc.key_ends.push(doc.keys.len() as u32);
-    doc.key_ends.len() as u32 - 1
+    let idx = doc.key_ends.len() as u32 - 1;
+    doc.key_index.entry(h).or_default().push(idx);
+    idx
 }
 
 pub fn int_at(doc: &JsonDoc, idx: usize) -> i64 {
@@ -327,6 +355,7 @@ struct Builder<'a> {
     strings: Vec<u8>,
     keys: Vec<u8>,
     key_ends: Vec<u32>,
+    key_index: IntHashMap<u64, Vec<u32>>,
     floats: FloatCache,
 }
 
@@ -515,13 +544,12 @@ impl<'a> Builder<'a> {
     }
 
     fn find_key_idx(&self, bytes: &[u8]) -> Option<u32> {
-        let mut start = 0usize;
-        for (i, end) in self.key_ends.iter().enumerate() {
-            let end = *end as usize;
-            if tape_key_eq(&self.keys[start..end], bytes) {
-                return Some(i as u32);
+        let h = key_hash(bytes);
+        let cands = self.key_index.get(&h)?;
+        for &i in cands {
+            if tape_key_eq(key_slice_from(&self.keys, &self.key_ends, i), bytes) {
+                return Some(i);
             }
-            start = end;
         }
         None
     }
@@ -539,23 +567,19 @@ impl<'a> Builder<'a> {
         ((be << 1) | ((len > 8) as u64), kidx)
     }
 
-    fn intern(&mut self, bytes: &[u8]) -> u32 {
-        if let Some(i) = self.find_key_idx(bytes) {
-            return i;
-        }
-        self.keys.extend_from_slice(bytes);
-        self.key_ends.push(self.keys.len() as u32);
-        self.key_ends.len() as u32 - 1
-    }
-
     fn parse_key(&mut self) -> Result<usize, JsonError> {
         let off = self.strings.len();
         let kidx = self.parse_string()?;
         let (ki, klen) = match self.find_key_idx(&self.strings[off..]) {
             Some(i) => (i, self.strings.len() - off),
             None => {
-                let bytes = self.strings[off..].to_vec();
-                (self.intern(&bytes), bytes.len())
+                let klen = self.strings.len() - off;
+                let h = key_hash(&self.strings[off..]);
+                self.keys.extend_from_slice(&self.strings[off..]);
+                self.key_ends.push(self.keys.len() as u32);
+                let ki = self.key_ends.len() as u32 - 1;
+                self.key_index.entry(h).or_default().push(ki);
+                (ki, klen)
             }
         };
         self.strings.truncate(off);
@@ -723,23 +747,10 @@ impl<'a> Builder<'a> {
             let keys = &self.keys;
             let key_ends = &self.key_ends;
             let nodes = &self.nodes;
-            for i in 1..pairs.len() {
-                let mut j = i;
-                while j > 0 {
-                    let (fa, ka) = (pairs[j - 1].0, pairs[j - 1].1);
-                    let (fb, kb) = (pairs[j].0, pairs[j].1);
-                    let greater = if fa != fb {
-                        fa > fb
-                    } else {
-                        key_slice(nodes, keys, key_ends, ka) > key_slice(nodes, keys, key_ends, kb)
-                    };
-                    if !greater {
-                        break;
-                    }
-                    pairs.swap(j - 1, j);
-                    j -= 1;
-                }
-            }
+            pairs.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| key_slice(nodes, keys, key_ends, a.1).cmp(key_slice(nodes, keys, key_ends, b.1)))
+            });
         }
         let mut w = 0usize;
         for r in 0..pairs.len() {
@@ -762,18 +773,62 @@ impl<'a> Builder<'a> {
             }
         }
         pairs.truncate(w);
-        let mut total = 0usize;
-        for (_, _, _, l) in pairs.iter() {
-            total += 1 + l;
+        let start = idx + 1;
+        let mut segs: Vec<(usize, usize, usize)> = Vec::with_capacity(pairs.len());
+        let mut dst = start;
+        for (_, k, _, l) in pairs.iter() {
+            let len = 1 + l;
+            segs.push((*k, len, dst));
+            dst += len;
         }
-        let mut words: Vec<u64> = Vec::with_capacity(total);
-        for (_, k, v, l) in pairs.iter() {
-            words.push(self.nodes[*k]);
-            words.extend_from_slice(&self.nodes[*v..*v + *l]);
+        let total = dst - start;
+        if total > 0 {
+            let end = self.nodes.len();
+            let mut by_src: Vec<(usize, usize, usize)> = segs.clone();
+            by_src.sort_by_key(|s| s.0);
+            let dest_of = |pos: usize| -> Option<usize> {
+                let i = by_src.partition_point(|s| s.0 <= pos);
+                if i == 0 {
+                    return None;
+                }
+                let (src, len, d) = by_src[i - 1];
+                if pos < src + len {
+                    Some(d + (pos - src))
+                } else {
+                    None
+                }
+            };
+            let mut visited = vec![false; end - start];
+            for &(src, len, _) in &segs {
+                for off in 0..len {
+                    let pos = src + off;
+                    if visited[pos - start] {
+                        continue;
+                    }
+                    visited[pos - start] = true;
+                    let mut tmp = self.nodes[pos];
+                    let mut cur = pos;
+                    loop {
+                        let Some(nxt) = dest_of(cur) else {
+                            break;
+                        };
+                        if nxt == pos {
+                            self.nodes[pos] = tmp;
+                            break;
+                        }
+                        if visited[nxt - start] {
+                            self.nodes[nxt] = tmp;
+                            break;
+                        }
+                        visited[nxt - start] = true;
+                        std::mem::swap(&mut tmp, &mut self.nodes[nxt]);
+                        cur = nxt;
+                    }
+                }
+            }
         }
-        self.nodes.truncate(idx + 1);
+        self.nodes.truncate(start + total);
         let count = w as u32;
-        self.nodes.extend_from_slice(&words);
         self.nodes[idx] = mk_word(TAPE_OBJECT, count, 0);
         Ok(idx)
     }
@@ -807,6 +862,7 @@ pub fn parse_tape(input: &[u8]) -> Result<JsonDoc, JsonError> {
         strings: Vec::with_capacity(input.len() / 2),
         keys: Vec::with_capacity(64),
         key_ends: Vec::with_capacity(16),
+        key_index: IntHashMap::default(),
         floats: FloatCache::default(),
     };
     b.parse_value(0)?;
@@ -819,6 +875,7 @@ pub fn parse_tape(input: &[u8]) -> Result<JsonDoc, JsonError> {
         strings: b.strings,
         keys: b.keys,
         key_ends: b.key_ends,
+        key_index: b.key_index,
     })
 }
 
@@ -844,8 +901,8 @@ struct RawMap(*mut u8);
 unsafe impl Send for RawMap {}
 
 static TAPE_UPGRADED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(u32, u32), RawMap>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    std::sync::Mutex<IntHashMap<(u32, u32), RawMap>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(IntHashMap::default()));
 
 std::thread_local! {
     static TLS_DOC: std::cell::RefCell<Option<(u32, std::sync::Weak<DocEntry>)>> =
@@ -966,7 +1023,7 @@ pub fn tape_release_fast(handle: u64) -> bool {
         match entry.refs.compare_exchange_weak(
             cur,
             cur - 1,
-            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
         ) {
             Ok(_) => return true,
@@ -1016,11 +1073,12 @@ pub fn tape_release(handle: u64) -> Option<*mut u8> {
         let docs = TAPE_DOCS.lock().unwrap_or_else(|e| e.into_inner());
         docs.get(&id)?.clone()
     };
-    if entry.refs.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 1 {
+    if entry.refs.fetch_sub(1, std::sync::atomic::Ordering::Release) > 1 {
         return None;
     }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
     let mut docs = TAPE_DOCS.lock().unwrap_or_else(|e| e.into_inner());
-    if entry.refs.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+    if entry.refs.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         return None;
     }
     docs.remove(&id);

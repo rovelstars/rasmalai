@@ -8,6 +8,86 @@ pub(crate) use std::time::Duration;
 use super::collections::*;
 use super::io::*;
 
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl FxHasher {
+    fn add(&mut self, v: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ v).wrapping_mul(FX_SEED);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.add(u64::from(n));
+    }
+
+    fn write_u16(&mut self, n: u16) {
+        self.add(u64::from(n));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.add(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+
+    fn write_i8(&mut self, n: i8) {
+        self.add(n as i64 as u64);
+    }
+
+    fn write_i16(&mut self, n: i16) {
+        self.add(n as i64 as u64);
+    }
+
+    fn write_i32(&mut self, n: i32) {
+        self.add(n as i64 as u64);
+    }
+
+    fn write_i64(&mut self, n: i64) {
+        self.add(n as u64);
+    }
+
+    fn write_isize(&mut self, n: isize) {
+        self.add(n as i64 as u64);
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct FxBuildHasher;
+
+impl std::hash::BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher { hash: 0 }
+    }
+}
+
+pub(crate) type IntHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub(crate) type IntHashSet<T> = std::collections::HashSet<T, FxBuildHasher>;
+
 // Mirrors threads::spawn_failed_msg (duplicated: this file also builds
 // standalone as the `runtime_native` staticlib for JIT linking).
 #[cfg(target_arch = "wasm32")]
@@ -89,8 +169,35 @@ pub(crate) const MIN_ALIGN: usize = 8;
 // (strings, array backing stores, Any boxes).
 pub(crate) const TRACKED_BIT: u64 = 1 << 63;
 
-pub(crate) fn body_layout(size: usize, align: usize) -> Option<Layout> {
-    Layout::from_size_align(size.wrapping_add(HEADER_LEN), align.max(MIN_ALIGN)).ok()
+pub(crate) fn body_layout(size: usize, align: usize) -> Option<(Layout, usize)> {
+    let align = align.max(MIN_ALIGN);
+    if align <= HEADER_LEN {
+        Layout::from_size_align(size.wrapping_add(HEADER_LEN), align)
+            .ok()
+            .map(|layout| (layout, HEADER_LEN))
+    } else {
+        let total = size.checked_add(align)?;
+        Layout::from_size_align(total, align)
+            .ok()
+            .map(|layout| (layout, align))
+    }
+}
+
+pub type RnxAllocFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
+pub type RnxFreeFn = unsafe extern "C" fn(*mut u8, usize, usize);
+
+static ALLOC_FN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FREE_FN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Installs a custom allocator for `rnx_alloc`/`rnx_free`. Must be called
+/// before the first allocation; swapping allocators mid-run mixes allocators
+/// across individual blocks. Passing two nulls restores the default
+/// `std::alloc` path. The hooks receive the full block size (header included)
+/// and its alignment, and must return memory aligned to that alignment.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_set_allocator(alloc_fn: Option<RnxAllocFn>, free_fn: Option<RnxFreeFn>) {
+    ALLOC_FN.store(alloc_fn.map_or(0, |f| f as usize), Ordering::SeqCst);
+    FREE_FN.store(free_fn.map_or(0, |f| f as usize), Ordering::SeqCst);
 }
 
 pub(crate) fn read_header(ptr: *const u8) -> (usize, usize) {
@@ -103,19 +210,26 @@ pub(crate) fn read_header(ptr: *const u8) -> (usize, usize) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_alloc(size: usize, align: usize) -> *mut u8 {
-    let layout = match body_layout(size, align) {
-        Some(l) => l,
+    let (layout, offset) = match body_layout(size, align) {
+        Some(found) => found,
         None => return std::ptr::null_mut(),
     };
     unsafe {
-        let base = alloc(layout);
+        let hook = ALLOC_FN.load(Ordering::SeqCst);
+        let base = if hook != 0 {
+            let f: RnxAllocFn = std::mem::transmute(hook);
+            f(layout.size(), layout.align())
+        } else {
+            alloc(layout)
+        };
         if base.is_null() {
             return base;
         }
-        (base as *mut u64).write_unaligned(size as u64);
-        (base.add(8) as *mut u64).write_unaligned(layout.align() as u64);
-        LIVE_ALLOCS.fetch_add(1, Ordering::Relaxed);
-        base.add(HEADER_LEN)
+        let header = base.add(offset - HEADER_LEN);
+        (header as *mut u64).write_unaligned(size as u64);
+        (header.add(8) as *mut u64).write_unaligned(layout.align() as u64);
+        live_add(1);
+        base.add(offset)
     }
 }
 
@@ -154,18 +268,84 @@ pub unsafe extern "C" fn rnx_free(ptr: *mut u8, size: usize) {
             heap_untrack(ptr);
         }
         let stored_align = (align_word & !TRACKED_BIT) as usize;
-        if let Ok(layout) = Layout::from_size_align(size.wrapping_add(HEADER_LEN), stored_align) {
-            dealloc(base, layout);
-            LIVE_ALLOCS.fetch_sub(1, Ordering::Relaxed);
+        let (raw, total) = if stored_align > HEADER_LEN {
+            (ptr.sub(stored_align), size.wrapping_add(stored_align))
+        } else {
+            (base, size.wrapping_add(HEADER_LEN))
+        };
+        let hook = FREE_FN.load(Ordering::SeqCst);
+        if hook != 0 {
+            let f: RnxFreeFn = std::mem::transmute(hook);
+            f(raw, total, stored_align);
+            live_add(-1);
+        } else if let Ok(layout) = Layout::from_size_align(total, stored_align) {
+            dealloc(raw, layout);
+            live_add(-1);
         }
     }
 }
 
 pub(crate) static LIVE_ALLOCS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
+static LIVE_COUNTERS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+const LIVE_FLUSH_AT: i64 = 256;
+
+struct LiveCounter {
+    pending: i64,
+    shared: *const AtomicI64,
+}
+
+impl LiveCounter {
+    fn flush(&mut self) {
+        if self.pending != 0 {
+            unsafe { (*self.shared).fetch_add(self.pending, Ordering::Relaxed) };
+            self.pending = 0;
+        }
+    }
+}
+
+impl Drop for LiveCounter {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static LIVE_TLS: std::cell::RefCell<LiveCounter> = std::cell::RefCell::new({
+        let shared: &'static AtomicI64 = Box::leak(Box::new(AtomicI64::new(0)));
+        if let Ok(mut counters) = LIVE_COUNTERS.lock() {
+            counters.push(shared as *const AtomicI64 as usize);
+        }
+        LiveCounter { pending: 0, shared }
+    });
+}
+
+fn live_add(delta: i64) {
+    let affected = LIVE_TLS.try_with(|c| {
+        let mut c = c.borrow_mut();
+        c.pending += delta;
+        if c.pending >= LIVE_FLUSH_AT || c.pending <= -LIVE_FLUSH_AT {
+            c.flush();
+        }
+    });
+    if affected.is_err() {
+        LIVE_ALLOCS.fetch_add(delta, Ordering::Relaxed);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_debug_live_count() -> i64 {
-    LIVE_ALLOCS.load(Ordering::SeqCst)
+    let mut total = LIVE_ALLOCS.load(Ordering::SeqCst);
+    if let Ok(counters) = LIVE_COUNTERS.lock() {
+        for ptr in counters.iter() {
+            total += unsafe { (*(*ptr as *const AtomicI64)).load(Ordering::Relaxed) };
+        }
+    }
+    let _ = LIVE_TLS.try_with(|c| {
+        total += c.borrow().pending;
+    });
+    total
 }
 
 pub(crate) fn ref_count(ptr: *mut u8) -> &'static AtomicU32 {
@@ -180,18 +360,18 @@ pub(crate) fn live_count(ptr: *mut u8) -> u32 {
 
 pub(crate) fn retain_count(ptr: *mut u8) {
     let cell = ref_count(ptr);
-    if cell.load(Ordering::SeqCst) == IMMORTAL {
+    if cell.load(Ordering::Relaxed) == IMMORTAL {
         return;
     }
-    cell.fetch_add(1, Ordering::SeqCst);
+    cell.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn release_count(ptr: *mut u8) -> bool {
     let cell = ref_count(ptr);
-    if cell.load(Ordering::SeqCst) == IMMORTAL {
+    if cell.load(Ordering::Relaxed) == IMMORTAL {
         return false;
     }
-    let prev = cell.fetch_sub(1, Ordering::SeqCst);
+    let prev = cell.fetch_sub(1, Ordering::Release);
     if prev == 0 {
         unsafe {
             rnx_panic(
@@ -200,7 +380,11 @@ pub(crate) fn release_count(ptr: *mut u8) -> bool {
             );
         }
     }
-    prev == 1
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        return true;
+    }
+    false
 }
 
 #[unsafe(no_mangle)]
@@ -300,19 +484,28 @@ pub(crate) fn str_chars(ptr: *const u8) -> usize {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn libc_memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
-    unsafe {
-        let (mut p, mut q) = (a, b);
-        for _ in 0..n {
-            let (x, y) = (*p, *q);
-            if x != y {
-                return x as i32 - y as i32;
-            }
-            p = p.add(1);
-            q = q.add(1);
-        }
-        0
+    if n == 0 {
+        return 0;
     }
+    unsafe { libc::memcmp(a.cast::<libc::c_void>(), b.cast::<libc::c_void>(), n) as i32 }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn libc_memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    let (x, y) = unsafe {
+        (
+            std::slice::from_raw_parts(a, n),
+            std::slice::from_raw_parts(b, n),
+        )
+    };
+    for i in 0..n {
+        if x[i] != y[i] {
+            return x[i] as i32 - y[i] as i32;
+        }
+    }
+    0
 }
 
 pub fn fmt_float(v: f64) -> String {

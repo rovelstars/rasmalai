@@ -44,7 +44,7 @@ fn sched_value_from_raw(raw: u64) -> Value {
 }
 
 impl<'a> Machine<'a> {
-    pub(super) fn builtin(&mut self, name: &str, args: Vec<Value>, span: Span) -> Result<Value, ExecError> {
+    pub(super) fn builtin(&mut self, name: &str, args: &mut Vec<Value>, span: Span) -> Result<Value, ExecError> {
         match name {
             "streq" => {
                 let eq = match args.as_slice() {
@@ -169,6 +169,12 @@ impl<'a> Machine<'a> {
                 }
                 _ => Err(ExecError::Fatal("__rnx_file_tell(handle) only".to_string())),
             },
+            "__rnx_io_read_line" => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                Ok(Value::Str(crate::native::read_line_impl()))
+            }
             "__rnx_io_is_tty" => match args.as_slice() {
                 [Value::Int(fd)] => Ok(Value::Bool(crate::native::io_is_tty_impl(*fd))),
                 _ => Err(ExecError::Fatal("__rnx_io_is_tty(fd) only".to_string())),
@@ -185,11 +191,7 @@ impl<'a> Machine<'a> {
                     return Err(self.native_arity_error(span));
                 }
                 let (cols, rows) = crate::native::io_winsize_impl();
-                let id = self.arrays.alloc(2);
-                let _ = self.arrays.with_live(id, |live| {
-                    live.elems.push(Value::Int(cols));
-                    live.elems.push(Value::Int(rows));
-                });
+                let id = self.arrays.alloc_with(vec![Value::Int(cols), Value::Int(rows)]);
                 Ok(Value::Array { id })
             }
             "__rnx_io_set_raw" => match args.as_slice() {
@@ -247,6 +249,35 @@ impl<'a> Machine<'a> {
                 _ => Err(ExecError::Fatal(
                     "__rnx_bytes_copy_within(handle, target, start, end) only".to_string(),
                 )),
+            },
+            "__rnx_bytes_to_array" => match args.as_slice() {
+                [Value::Int(handle)] => {
+                    let bytes = &crate::native::bytes_state(*handle as usize as *mut u8).data;
+                    let elems: Vec<Value> = bytes.iter().map(|b| self.shared(Value::Int(*b as i64))).collect();
+                    let out = self.arrays.alloc_with(elems);
+                    Ok(Value::Array { id: out })
+                }
+                _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_bytes_from_array" => match args.as_slice() {
+                [Value::Array { id }] => {
+                    let elems: Vec<u8> = self
+                        .arrays
+                        .with_live(*id, |live| {
+                            live.elems
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Int(n) => *n as u8,
+                                    _ => 0,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let buf = crate::native::bytes_alloc_impl(elems.len() as i64);
+                    crate::native::bytes_state(buf).data.copy_from_slice(&elems);
+                    Ok(Value::Int(buf as usize as i64))
+                }
+                _ => Err(self.native_value_error(span)),
             },
             "__rnx_bytes_read_u8" | "__rnx_bytes_read_i8" | "__rnx_bytes_read_u16le"
             | "__rnx_bytes_read_u16be" | "__rnx_bytes_read_i16le" | "__rnx_bytes_read_i16be"
@@ -396,10 +427,9 @@ impl<'a> Machine<'a> {
                         let cap = crate::native::bytes_len_impl(bhandle);
                         let want = if *len == -1 { cap - *off } else { *len };
                         if *off >= 0 && want >= 0 && *off + want <= cap {
-                            let chunk = crate::native::bytes_state(bhandle).data
-                                [*off as usize..(*off + want) as usize]
-                                .to_vec();
-                            let text = String::from_utf8_lossy(&chunk).into_owned();
+                            let chunk = &crate::native::bytes_state(bhandle).data
+                                [*off as usize..(*off + want) as usize];
+                            let text = String::from_utf8_lossy(chunk).into_owned();
                             if fd == 1 {
                                 self.output.push(text);
                             } else {
@@ -479,10 +509,8 @@ impl<'a> Machine<'a> {
             "__rnx_fs_stat" => match args.as_slice() {
                 [Value::Str(path)] => {
                     let fields = crate::native::fs_stat_fields_impl(path);
-                    let id = self.arrays.alloc(fields.len());
-                    for v in fields {
-                        let _ = self.arrays.with_live(id, |live| live.elems.push(Value::Int(v)));
-                    }
+                    let elems: Vec<Value> = fields.into_iter().map(Value::Int).collect();
+                    let id = self.arrays.alloc_with(elems);
                     Ok(Value::Array { id })
                 }
                 _ => Err(self.native_value_error(span)),
@@ -494,10 +522,8 @@ impl<'a> Machine<'a> {
             "__rnx_fs_read_dir" => match args.as_slice() {
                 [Value::Str(path)] => {
                     let items = crate::native::fs_read_dir_impl(path).unwrap_or_default();
-                    let id = self.arrays.alloc(items.len());
-                    for e in items {
-                        let _ = self.arrays.with_live(id, |live| live.elems.push(Value::Str(e)));
-                    }
+                    let elems: Vec<Value> = items.into_iter().map(Value::Str).collect();
+                    let id = self.arrays.alloc_with(elems);
                     Ok(Value::Array { id })
                 }
                 _ => Err(self.native_value_error(span)),
@@ -516,10 +542,8 @@ impl<'a> Machine<'a> {
             "__rnx_fs_glob" => match args.as_slice() {
                 [Value::Str(pattern)] => {
                     let items = crate::native::fs_glob_impl(pattern).unwrap_or_default();
-                    let id = self.arrays.alloc(items.len());
-                    for e in items {
-                        let _ = self.arrays.with_live(id, |live| live.elems.push(Value::Str(e)));
-                    }
+                    let elems: Vec<Value> = items.into_iter().map(Value::Str).collect();
+                    let id = self.arrays.alloc_with(elems);
                     Ok(Value::Array { id })
                 }
                 _ => Err(self.native_value_error(span)),
@@ -687,21 +711,17 @@ impl<'a> Machine<'a> {
             },
             "__rnx_fs_write_bytes" => match args.as_slice() {
                 [Value::Str(path), Value::Int(handle), Value::Int(mode)] => {
-                    let data = crate::native::bytes_state(*handle as usize as *mut u8)
-                        .data
-                        .clone();
+                    let data = &crate::native::bytes_state(*handle as usize as *mut u8).data;
                     Ok(Value::Int(
-                        crate::native::fs_write_bytes_impl(path, &data, *mode).unwrap_or(-1),
+                        crate::native::fs_write_bytes_impl(path, data, *mode).unwrap_or(-1),
                     ))
                 }
                 _ => Err(self.native_value_error(span)),
             },
             "__rnx_fs_write_bytes_err" => match args.as_slice() {
                 [Value::Str(path), Value::Int(handle), Value::Int(mode)] => {
-                    let data = crate::native::bytes_state(*handle as usize as *mut u8)
-                        .data
-                        .clone();
-                    match crate::native::fs_write_bytes_impl(path, &data, *mode) {
+                    let data = &crate::native::bytes_state(*handle as usize as *mut u8).data;
+                    match crate::native::fs_write_bytes_impl(path, data, *mode) {
                         Ok(_) => Ok(Value::Str(String::new())),
                         Err(e) => Ok(Value::Str(e)),
                     }
@@ -790,6 +810,10 @@ impl<'a> Machine<'a> {
                 [Value::Str(key)] => Ok(Value::Str(crate::native::env_get_impl(key))),
                 _ => Err(self.native_value_error(span)),
             },
+            "__rnx_env_has" => match args.as_slice() {
+                [Value::Str(key)] => Ok(Value::Bool(crate::native::env_has_impl(key))),
+                _ => Err(self.native_value_error(span)),
+            },
             "__rnx_env_set" => match args.as_slice() {
                 [Value::Str(key), Value::Str(val)] => {
                     crate::native::env_set_impl(key, val);
@@ -849,6 +873,33 @@ impl<'a> Machine<'a> {
             "__rnx_net_send_or_wait" => match args.as_slice() {
                 [Value::Int(handle), Value::Int(byte)] => {
                     Ok(Value::Int(crate::native::reactor::net_send_or_wait(*handle, *byte)))
+                }
+                _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_net_send_buf" => match args.as_slice() {
+                [Value::Int(handle), Value::Array { id }] => {
+                    let bytes: Vec<u8> = self
+                        .arrays
+                        .with_live(*id, |live| {
+                            live.elems
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Int(n) => *n as u8,
+                                    _ => 0,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(Value::Int(crate::native::reactor::net_send_buf(*handle, bytes)))
+                }
+                _ => Err(self.native_value_error(span)),
+            },
+            "__rnx_net_recv_array" => match args.as_slice() {
+                [Value::Int(handle), Value::Int(n)] => {
+                    let bytes = crate::native::reactor::net_recv_take(*handle, *n);
+                    let elems: Vec<Value> = bytes.into_iter().map(|b| self.shared(Value::Int(b as i64))).collect();
+                    let out = self.arrays.alloc_with(elems);
+                    Ok(Value::Array { id: out })
                 }
                 _ => Err(self.native_value_error(span)),
             },
@@ -1276,10 +1327,7 @@ impl<'a> Machine<'a> {
                         out.push(Value::Str(s[start..].to_string()));
                         out
                     };
-                    let id = self.arrays.alloc(parts.len());
-                    for e in parts {
-                        let _ = self.arrays.with_live(id, |live| live.elems.push(e));
-                    }
+                    let id = self.arrays.alloc_with(parts);
                     Ok(Value::Array { id })
                 }
                 _ => Err(self.native_value_error(span)),
@@ -1364,11 +1412,8 @@ impl<'a> Machine<'a> {
                             live.elems[(lo as usize)..(hi as usize)].to_vec()
                         })
                         .unwrap_or_default();
-                    let out = self.arrays.alloc(elems.len());
-                    for e in elems {
-                        let v = self.shared(e);
-                        let _ = self.arrays.with_live(out, |live| live.elems.push(v));
-                    }
+                    let elems: Vec<Value> = elems.into_iter().map(|e| self.shared(e)).collect();
+                    let out = self.arrays.alloc_with(elems);
                     Ok(Value::Array { id: out })
                 }
                 _ => Err(self.native_value_error(span)),
@@ -1494,10 +1539,10 @@ impl<'a> Machine<'a> {
                         Value::Null => "Null".to_string(),
                         Value::Array { .. } => "Array".to_string(),
                         Value::Range { .. } => "Range".to_string(),
-                        Value::Enum { enu, .. } => self
+                        Value::Enum(ev) => self
                             .module
                             .enums
-                            .get(*enu)
+                            .get(ev.enu)
                             .map(|e| e.name.rsplit('.').next().unwrap_or(&e.name).to_string())
                             .unwrap_or_else(|| "Unknown".to_string()),
                         Value::Obj { slot, epoch } => self
@@ -2062,9 +2107,13 @@ impl<'a> Machine<'a> {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&call.box_ptr);
-                        let value = SCHED_VALUES.lock().ok()
-                            .and_then(|mut m| m.remove(&call.value))
-                            .unwrap_or_else(|| sched_value_from_raw(call.value));
+                        let value = if call.raw_int {
+                            Value::Int(call.value as i64)
+                        } else {
+                            SCHED_VALUES.lock().ok()
+                                .and_then(|mut m| m.remove(&call.value))
+                                .unwrap_or_else(|| sched_value_from_raw(call.value))
+                        };
                         if let Some((task, Value::Closure(c))) = entry {
                             SCHED_BY_ID
                                 .lock()
@@ -2079,7 +2128,9 @@ impl<'a> Machine<'a> {
                         }
                         unsafe {
                             crate::native::rnx_closure_release(call.box_ptr as *mut u8);
-                            crate::native::rnx_any_release(call.value);
+                            if !call.raw_int {
+                                crate::native::rnx_any_release(call.value);
+                            }
                         }
                         count += 1;
                     }
@@ -2146,7 +2197,7 @@ impl<'a> Machine<'a> {
             },
             n if n.starts_with("__rnx_math_") => {
                 let mut xs = Vec::with_capacity(args.len());
-                for a in &args {
+                for a in args.iter() {
                     match a {
                         Value::Float(f, _) => xs.push(*f),
                         Value::Int(i) => xs.push(*i as f64),
@@ -2250,25 +2301,22 @@ impl<'a> Machine<'a> {
     pub(super) fn shared(&mut self, v: Value) -> Value {        match &v {
             Value::Obj { slot, .. } => self.arena.retain(*slot),
             Value::Array { id } => self.arrays.retain(*id),
-            Value::Enum { payload, .. } => {
-                let mut items = Vec::with_capacity(payload.len());
-                for p in payload {
+            Value::Enum(ev) => {
+                let mut items = Vec::with_capacity(ev.payload.len());
+                for p in &ev.payload {
                     items.push(self.shared(p.clone()));
                 }
-                return match v {
-                    Value::Enum { enu, variant, name, .. } => Value::Enum {
-                        enu,
-                        variant,
-                        name,
-                        payload: items,
-                    },
-                    _ => unreachable!(),
-                };
+                return Value::Enum(Box::new(crate::value::EnumVal {
+                    enu: ev.enu,
+                    variant: ev.variant,
+                    name: ev.name.clone(),
+                    payload: items,
+                }));
             }
             Value::Struct { fields, class } => {
                 return Value::Struct {
                     class: *class,
-                    fields: fields.clone(),
+                    fields: std::sync::Arc::clone(fields),
                 };
             }
             Value::Closure(c) => {
@@ -2289,12 +2337,12 @@ impl<'a> Machine<'a> {
                 for cap in &c.captures {
                     caps.push(self.shared(cap.clone()));
                 }
-                return Value::Closure(crate::value::ClosureVal {
+                return Value::Closure(Box::new(crate::value::ClosureVal {
                     func: c.func,
                     captures: caps,
                     decay: c.decay,
                     decay_this: c.decay_this,
-                });
+                }));
             }
             _ => {}
         }
@@ -2314,7 +2362,7 @@ impl<'a> Machine<'a> {
             other => {
                 let tag = other.type_tag(self.module);
                 let message = other.display();
-                Value::Error(ErrorVal { tag, message })
+                Value::Error(Box::new(ErrorVal { tag, message }))
             }
         }
     }

@@ -20,11 +20,15 @@ struct FutureEntry {
     poll_task: i64,
     done_task: i64,
     live: Arc<AtomicBool>,
+    waker: Waker,
+    poll_lock: Mutex<()>,
+    dropped: AtomicBool,
 }
 
-// The table serializes all access to the boxed future. Polling and dropping
-// happen under the same lock that owns the entry.
+// The per-entry lock serializes poll_fn against drop_fn; the table lock is
+// only held long enough to insert, clone, or remove the entry Arc.
 unsafe impl Send for FutureEntry {}
+unsafe impl Sync for FutureEntry {}
 
 struct TaskWaker {
     id: i64,
@@ -41,15 +45,14 @@ impl Wake for TaskWaker {
         if !self.live.load(Ordering::SeqCst) {
             return;
         }
-        let value = unsafe { super::rnx_any_box(super::TAG_INT, self.id as u64) };
-        unsafe { super::scheduler::__rnx_sched_signal(self.poll_task, value, 0) };
+        super::scheduler::signal_int(self.poll_task, self.id, 0);
     }
 }
 
-static FUTURES: Mutex<BTreeMap<i64, FutureEntry>> = Mutex::new(BTreeMap::new());
+static FUTURES: Mutex<BTreeMap<i64, Arc<FutureEntry>>> = Mutex::new(BTreeMap::new());
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
-fn table() -> std::sync::MutexGuard<'static, BTreeMap<i64, FutureEntry>> {
+fn table() -> std::sync::MutexGuard<'static, BTreeMap<i64, Arc<FutureEntry>>> {
     FUTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -62,16 +65,16 @@ fn next_id() -> i64 {
     }
 }
 
-fn poll_locked(map: &mut BTreeMap<i64, FutureEntry>, id: i64) -> i64 {
-    let Some(entry) = map.get(&id) else {
+fn claim_drop(entry: &FutureEntry) -> bool {
+    !entry.dropped.swap(true, Ordering::SeqCst)
+}
+
+fn poll_entry(entry: &Arc<FutureEntry>, id: i64) -> i64 {
+    let _guard = entry.poll_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if entry.dropped.load(Ordering::SeqCst) {
         return -1;
-    };
-    let waker = Waker::from(Arc::new(TaskWaker {
-        id,
-        poll_task: entry.poll_task,
-        live: Arc::clone(&entry.live),
-    }));
-    let ctx = Context::from_waker(&waker);
+    }
+    let ctx = Context::from_waker(&entry.waker);
     let mut out = FutureOutcome { flag: 0, value: 0, error: 0 };
     unsafe {
         (entry.poll_fn)(entry.future, &ctx as *const Context<'_> as *const (), &mut out);
@@ -82,13 +85,14 @@ fn poll_locked(map: &mut BTreeMap<i64, FutureEntry>, id: i64) -> i64 {
     if out.flag != 1 && out.flag != 2 {
         return -1;
     }
+    entry.live.store(false, Ordering::SeqCst);
+    if claim_drop(entry) {
+        unsafe { (entry.drop_fn)(entry.future) };
+    }
     let done_task = entry.done_task;
     let poll_task = entry.poll_task;
-    entry.live.store(false, Ordering::SeqCst);
-    drop(waker);
-    if let Some(done) = map.remove(&id) {
-        unsafe { (done.drop_fn)(done.future) };
-    }
+    drop(_guard);
+    table().remove(&id);
     let err = if out.flag == 2 { 1 } else { 0 };
     unsafe {
         super::scheduler::__rnx_sched_cancel(poll_task);
@@ -115,37 +119,48 @@ pub unsafe extern "C" fn __rnx_future_start(
     let poll_fn: PollFn = unsafe { std::mem::transmute(poll_fn as u64) };
     let drop_fn: DropFn = unsafe { std::mem::transmute(drop_fn as u64) };
     let id = next_id();
-    let entry = FutureEntry {
+    let live = Arc::new(AtomicBool::new(true));
+    let waker = Waker::from(Arc::new(TaskWaker {
+        id,
+        poll_task,
+        live: Arc::clone(&live),
+    }));
+    let entry = Arc::new(FutureEntry {
         future: ptr as *mut u8,
         poll_fn,
         drop_fn,
         poll_task,
         done_task,
-        live: Arc::new(AtomicBool::new(true)),
-    };
-    let mut map = table();
-    map.insert(id, entry);
-    let _ = poll_locked(&mut map, id);
+        live,
+        waker,
+        poll_lock: Mutex::new(()),
+        dropped: AtomicBool::new(false),
+    });
+    table().insert(id, Arc::clone(&entry));
+    let _ = poll_entry(&entry, id);
     id
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_future_poll(id: i64) -> i64 {
-    let mut map = table();
-    if !map.contains_key(&id) {
+    let Some(entry) = table().get(&id).cloned() else {
         return -1;
-    }
-    poll_locked(&mut map, id)
+    };
+    poll_entry(&entry, id)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_future_cancel(id: i64) -> i64 {
-    let mut map = table();
-    let Some(entry) = map.remove(&id) else {
+    let Some(entry) = table().remove(&id) else {
         return -1;
     };
     entry.live.store(false, Ordering::SeqCst);
-    unsafe { (entry.drop_fn)(entry.future) };
+    {
+        let _guard = entry.poll_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if claim_drop(&entry) {
+            unsafe { (entry.drop_fn)(entry.future) };
+        }
+    }
     unsafe {
         super::scheduler::__rnx_sched_cancel(entry.poll_task);
         super::scheduler::__rnx_sched_cancel(entry.done_task);

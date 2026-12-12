@@ -39,8 +39,43 @@ unsafe extern "C" fn thread_main(arg: usize) -> usize {
     out
 }
 
-pub(crate) static SYNC_ATOMICS: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::atomic::AtomicI64>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+const SYNC_ATOMIC_SLAB: usize = 64;
+
+pub(crate) struct SyncAtomicTable {
+    by_id: std::collections::BTreeMap<i64, usize>,
+    slabs: Vec<usize>,
+    next: usize,
+}
+
+impl SyncAtomicTable {
+    fn new() -> Self {
+        SyncAtomicTable { by_id: std::collections::BTreeMap::new(), slabs: Vec::new(), next: 0 }
+    }
+
+    fn cell(&mut self, id: i64) -> &'static std::sync::atomic::AtomicI64 {
+        if let Some(idx) = self.by_id.get(&id).copied() {
+            let slab = idx / SYNC_ATOMIC_SLAB;
+            let off = idx % SYNC_ATOMIC_SLAB;
+            return unsafe { &*(self.slabs[slab] as *const std::sync::atomic::AtomicI64).add(off) };
+        }
+        let idx = self.next;
+        if idx % SYNC_ATOMIC_SLAB == 0 {
+            let mut cells: Vec<std::sync::atomic::AtomicI64> =
+                (0..SYNC_ATOMIC_SLAB).map(|_| std::sync::atomic::AtomicI64::new(0)).collect();
+            let ptr = cells.as_mut_ptr();
+            std::mem::forget(cells);
+            self.slabs.push(ptr as usize);
+        }
+        self.next += 1;
+        self.by_id.insert(id, idx);
+        let slab = idx / SYNC_ATOMIC_SLAB;
+        let off = idx % SYNC_ATOMIC_SLAB;
+        unsafe { &*(self.slabs[slab] as *const std::sync::atomic::AtomicI64).add(off) }
+    }
+}
+
+pub(crate) static SYNC_ATOMICS: std::sync::LazyLock<std::sync::Mutex<SyncAtomicTable>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(SyncAtomicTable::new()));
 
 pub(crate) struct ChannelQueue {
     pub(crate) queue: std::sync::Mutex<std::collections::VecDeque<ChanItem>>,
@@ -94,23 +129,66 @@ pub(crate) static SYNC_CHANNELS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Arc<ChannelQueue>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
 
+std::thread_local! {
+    static ATOMIC_CACHE: std::cell::RefCell<
+        std::collections::BTreeMap<i64, *const std::sync::atomic::AtomicI64>,
+    > = std::cell::RefCell::new(std::collections::BTreeMap::new());
+}
+
+pub(crate) fn atomic_cell(id: i64) -> &'static std::sync::atomic::AtomicI64 {
+    let hit = ATOMIC_CACHE.with(|c| c.borrow().get(&id).copied());
+    if let Some(ptr) = hit {
+        return unsafe { &*ptr };
+    }
+    let cell = {
+        let mut table = SYNC_ATOMICS.lock().unwrap_or_else(|e| e.into_inner());
+        table.cell(id)
+    };
+    ATOMIC_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(id, cell as *const std::sync::atomic::AtomicI64);
+    });
+    cell
+}
+
 pub(crate) fn with_atomic<T>(id: i64, f: impl FnOnce(&std::sync::atomic::AtomicI64) -> T) -> T {
-    let mut table = SYNC_ATOMICS.lock().unwrap_or_else(|e| e.into_inner());
-    let cell = table.entry(id).or_insert_with(|| std::sync::atomic::AtomicI64::new(0));
-    f(cell)
+    f(atomic_cell(id))
+}
+
+std::thread_local! {
+    static CHANNEL_CACHE: std::cell::RefCell<
+        std::collections::BTreeMap<i64, std::sync::Arc<ChannelQueue>>,
+    > = std::cell::RefCell::new(std::collections::BTreeMap::new());
 }
 
 pub(crate) fn sync_channel(id: i64) -> std::sync::Arc<ChannelQueue> {
-    let mut table = SYNC_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
-    table
-        .entry(id)
-        .or_insert_with(|| {
-            std::sync::Arc::new(ChannelQueue {
-                queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
-                cv: std::sync::Condvar::new(),
+    let hit = CHANNEL_CACHE.with(|c| c.borrow().get(&id).cloned());
+    if let Some(ch) = hit {
+        return ch;
+    }
+    let ch = {
+        let mut table = SYNC_CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .entry(id)
+            .or_insert_with(|| {
+                std::sync::Arc::new(ChannelQueue {
+                    queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                    cv: std::sync::Condvar::new(),
+                })
             })
-        })
-        .clone()
+            .clone()
+    };
+    CHANNEL_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(id, ch.clone());
+    });
+    ch
 }
 
 #[unsafe(no_mangle)]
@@ -404,33 +482,70 @@ pub(crate) static SYNC_BARRIERS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Arc<BarrierEntry>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
 
+std::thread_local! {
+    static CONDVAR_CACHE: std::cell::RefCell<
+        std::collections::BTreeMap<i64, std::sync::Arc<CondvarEntry>>,
+    > = std::cell::RefCell::new(std::collections::BTreeMap::new());
+    static BARRIER_CACHE: std::cell::RefCell<
+        std::collections::BTreeMap<i64, std::sync::Arc<BarrierEntry>>,
+    > = std::cell::RefCell::new(std::collections::BTreeMap::new());
+}
+
 pub(crate) fn sync_condvar(id: i64) -> std::sync::Arc<CondvarEntry> {
-    let mut table = SYNC_CONDVARS.lock().unwrap_or_else(|e| e.into_inner());
-    table
-        .entry(id)
-        .or_insert_with(|| {
-            std::sync::Arc::new(CondvarEntry {
-                cv: std::sync::Condvar::new(),
+    let hit = CONDVAR_CACHE.with(|c| c.borrow().get(&id).cloned());
+    if let Some(entry) = hit {
+        return entry;
+    }
+    let entry = {
+        let mut table = SYNC_CONDVARS.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .entry(id)
+            .or_insert_with(|| {
+                std::sync::Arc::new(CondvarEntry {
+                    cv: std::sync::Condvar::new(),
+                })
             })
-        })
-        .clone()
+            .clone()
+    };
+    CONDVAR_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(id, entry.clone());
+    });
+    entry
 }
 
 pub(crate) fn sync_barrier(id: i64) -> std::sync::Arc<BarrierEntry> {
-    let mut table = SYNC_BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
-    table
-        .entry(id)
-        .or_insert_with(|| {
-            std::sync::Arc::new(BarrierEntry {
-                state: std::sync::Mutex::new(BarrierState {
-                    count: 0,
-                    threshold: 0,
-                    generation: 0,
-                }),
-                cv: std::sync::Condvar::new(),
+    let hit = BARRIER_CACHE.with(|c| c.borrow().get(&id).cloned());
+    if let Some(entry) = hit {
+        return entry;
+    }
+    let entry = {
+        let mut table = SYNC_BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .entry(id)
+            .or_insert_with(|| {
+                std::sync::Arc::new(BarrierEntry {
+                    state: std::sync::Mutex::new(BarrierState {
+                        count: 0,
+                        threshold: 0,
+                        generation: 0,
+                    }),
+                    cv: std::sync::Condvar::new(),
+                })
             })
-        })
-        .clone()
+            .clone()
+    };
+    BARRIER_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(id, entry.clone());
+    });
+    entry
 }
 
 fn reacquire(e: &std::sync::Arc<MutexEntry>, mut held: std::sync::MutexGuard<'_, bool>) {
@@ -513,11 +628,19 @@ pub unsafe extern "C" fn rnx_barrier_wait(id: i64, threshold: i64) -> bool {
     false
 }
 
+#[cfg(feature = "native-bundle")]
+pub(crate) struct PoolHeaps {
+    _words: [usize; 4],
+}
+
+#[cfg(not(feature = "native-bundle"))]
+pub(crate) type PoolHeaps = crate::ichan::Heaps;
+
 pub(crate) enum PoolTarget {
     Native(usize),
-    Interp { module: usize, func: usize, heaps: usize },
+    Interp { module: usize, func: usize, heaps: PoolHeaps },
     Closure { bbox: usize },
-    ClosureInterp { module: usize, heaps: usize, bbox: usize },
+    ClosureInterp { module: usize, heaps: PoolHeaps, bbox: usize },
 }
 
 pub(crate) enum PoolCall {
@@ -549,7 +672,7 @@ fn pool_task(target: PoolTarget, call: PoolCall, result: Option<std::sync::Arc<T
 pub struct PoolInterpCall {
     pub module: usize,
     pub func: usize,
-    pub heaps: usize,
+    pub heaps: PoolHeaps,
     pub closure_box: usize,
     pub start: i64,
     pub end: i64,
@@ -645,7 +768,9 @@ fn exec_pool_task(task: PoolTask) {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let Some(runner) = runner else {
-                fail_task(&task, "pool interpreter runner missing");
+                if let Some(slot) = task.result.as_ref() {
+                    task_complete(slot, task.ret_tag, 0, Some("pool interpreter runner missing".to_string()));
+                }
                 return;
             };
             let (start, end, arg, has_arg, is_range) = match task.call {
@@ -661,7 +786,9 @@ fn exec_pool_task(task: PoolTask) {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let Some(runner) = runner else {
-                fail_task(&task, "pool interpreter runner missing");
+                if let Some(slot) = task.result.as_ref() {
+                    task_complete(slot, task.ret_tag, 0, Some("pool interpreter runner missing".to_string()));
+                }
                 return;
             };
             let (start, end, arg, has_arg, is_range) = match task.call {
@@ -1236,12 +1363,24 @@ pub(crate) fn task_box_handle(tb: &std::sync::Arc<TaskBox>) -> *mut u8 {
     ptr
 }
 
-fn task_stall_timeout() -> std::time::Duration {
+fn task_stall_timeout_from_env() -> std::time::Duration {
     std::env::var("RNX_TASK_STALL_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map(std::time::Duration::from_millis)
         .unwrap_or(std::time::Duration::from_secs(5))
+}
+
+fn task_stall_timeout() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        task_stall_timeout_from_env()
+    }
+    #[cfg(not(test))]
+    {
+        static TIMEOUT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+        *TIMEOUT.get_or_init(task_stall_timeout_from_env)
+    }
 }
 
 pub(crate) static LIVE_TASKS: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<usize>>> =
@@ -1716,7 +1855,16 @@ mod sync_tests {
         }
         pool_set_interp_runner(probe);
         exec_pool_task(pool_task(
-            PoolTarget::Interp { module: 0, func: 0, heaps: 0 },
+            PoolTarget::Interp {
+                module: 0,
+                func: 0,
+                heaps: PoolHeaps {
+                    objs: crate::value::Arena::new(),
+                    arrs: Default::default(),
+                    maps: Default::default(),
+                    gmaps: Default::default(),
+                },
+            },
             PoolCall::Once { arg: 0, has_arg: false },
             None,
             0,

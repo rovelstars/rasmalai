@@ -113,26 +113,31 @@ impl<'a> Machine<'a> {
             Value::Pointer(h) if self.json_maps.contains(h) => {
                 out.push('{');
                 let mut first = true;
-                if let Some(entries) = self.gmaps.with(*h, |m| {
-                    m.entries
-                        .iter()
-                        .filter(|e| e.active)
-                        .map(|e| (e.key.clone(), e.val.clone()))
-                        .collect::<Vec<_>>()
-                }) {
-                    for (k, val) in entries {
-                        if let crate::value::GMapKey::Str(ks) = k {
-                            if !first {
-                                out.push(',');
-                            }
-                            first = false;
-                            out.push('"');
-                            crate::native::json_escape_into(out, &ks);
-                            out.push('"');
-                            out.push(':');
-                            self.json_write(out, &val, depth + 1)?;
+                let count = self.gmaps.with(*h, |m| m.entries.len()).unwrap_or(0);
+                for idx in 0..count {
+                    let entry = self.gmaps.with(*h, |m| {
+                        let e = m.entries.get(idx)?;
+                        if !e.active {
+                            return None;
                         }
+                        match &e.key {
+                            crate::value::GMapKey::Str(ks) => Some((ks.clone(), e.val.clone())),
+                            _ => None,
+                        }
+                    });
+                    let Some(entry) = entry.flatten() else {
+                        continue;
+                    };
+                    let (ks, val) = entry;
+                    if !first {
+                        out.push(',');
                     }
+                    first = false;
+                    out.push('"');
+                    crate::native::json_escape_into(out, &ks);
+                    out.push('"');
+                    out.push(':');
+                    self.json_write(out, &val, depth + 1)?;
                 }
                 out.push('}');
             }
@@ -146,15 +151,20 @@ impl<'a> Machine<'a> {
             }
             Value::Array { id } => {
                 out.push('[');
-                if let Some(elems) = self.arrays.with_live(*id, |live| live.elems.clone()) {
-                    let mut first = true;
-                    for e in elems {
-                        if !first {
-                            out.push(',');
-                        }
-                        first = false;
-                        self.json_write(out, &e, depth + 1)?;
+                let count = self.arrays.len(*id).unwrap_or(0);
+                let mut first = true;
+                for i in 0..count {
+                    let elem = self
+                        .arrays
+                        .with_live(*id, |live| live.elems.get(i).cloned());
+                    let Some(e) = elem.flatten() else {
+                        break;
+                    };
+                    if !first {
+                        out.push(',');
                     }
+                    first = false;
+                    self.json_write(out, &e, depth + 1)?;
                 }
                 out.push(']');
             }

@@ -396,6 +396,37 @@ pub unsafe extern "C" fn rnx_string_concat(a: *const u8, b: *const u8) -> *mut u
 pub unsafe extern "C" fn rnx_genref_invalidate(_ptr: u64) {}
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static T0: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now = wasi::clock_monotonic_nanos();
+    let mut t0 = T0.load(Ordering::Relaxed);
+    if t0 == u64::MAX {
+        let _ = T0.compare_exchange(t0, now, Ordering::Relaxed, Ordering::Relaxed);
+        t0 = T0.load(Ordering::Relaxed);
+    }
+    now.saturating_sub(t0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sleep_nanos(nanos: u64) {
+    wasi::sleep_nanos(nanos);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_crypto_random_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if wasi::fill_random(&mut buf) {
+        return u64::from_ne_bytes(buf);
+    }
+    let seed = wasi::clock_monotonic_nanos().wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut x = seed ^ (seed >> 30);
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x.wrapping_mul(0x94D0_49BB_1331_11EB)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcpy(dest: *mut u8, src: *const u8, count: usize) -> *mut u8 {
     let mut i = 0;
     while i < count {

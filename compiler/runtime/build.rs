@@ -53,6 +53,8 @@ fn build_wasm_archive(src: &Path, archive: &Path, target: &str) {
         "runtime_native",
         "--cfg",
         "reactor_stub",
+        "--cfg",
+        "feature=\"native-bundle\"",
         "--target",
         target,
     ]);
@@ -139,6 +141,8 @@ fn build_native_archive(
         "profile.release.codegen-units=1",
         "--config",
         "profile.release.panic=\"abort\"",
+        "--features",
+        "native-bundle",
     ]);
     if std::env::var("RUSTC").is_ok() {
         cmd.env("RUSTC", std::env::var("RUSTC").unwrap());

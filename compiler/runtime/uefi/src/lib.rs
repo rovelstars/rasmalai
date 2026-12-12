@@ -151,6 +151,16 @@ pub unsafe extern "C" fn rnx_uefi_write(text: *const u8) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 {
+    firmware::monotonic_nanos()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sleep_nanos(nanos: u64) {
+    firmware::stall((nanos / 1_000) as usize);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rnx_init(_argc: i32, _argv: *const *const u8) {}
 
 #[unsafe(no_mangle)]
