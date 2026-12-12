@@ -343,6 +343,7 @@ pub struct Graph {
     pub got_index: BTreeMap<GotKey, usize>,
     pub plt: Vec<PltSlot>,
     pub plt_index: BTreeMap<String, usize>,
+    pub plt_pos: BTreeMap<String, (usize, bool)>,
     pub plt_got: BTreeMap<usize, usize>,
     pub tls: TlsInfo,
     pub commons: Vec<(String, u64, u64)>,
@@ -472,13 +473,19 @@ pub fn build_object(
             defined.push(name);
         }
     }
+    let call4: BTreeSet<(u32, u64)> = obj
+        .relas
+        .iter()
+        .filter(|q| q.kind == 4)
+        .map(|q| (q.section, q.offset))
+        .collect();
     let mut tls_calls: BTreeSet<u64> = BTreeSet::new();
     for rela in obj.relas.iter() {
         if rela.kind != 19 && rela.kind != 20 {
             continue;
         }
         let delta = if rela.kind == 19 { 8u64 } else { 5u64 };
-        if obj.relas.iter().any(|q| q.section == rela.section && q.offset == rela.offset + delta && q.kind == 4) {
+        if call4.contains(&(rela.section, rela.offset + delta)) {
             tls_calls.insert(rela.offset + delta);
         }
     }
@@ -847,6 +854,7 @@ pub fn mark(
         got_index: BTreeMap::new(),
         plt: Vec::new(),
         plt_index: BTreeMap::new(),
+        plt_pos: BTreeMap::new(),
         plt_got: BTreeMap::new(),
         tls: TlsInfo { order: Vec::new(), dtpoff: BTreeMap::new(), size: 0, align: 1, tdata_end: 0 },
         commons: Vec::new(),
@@ -1267,6 +1275,21 @@ pub fn plan_slots(
                 g.plt_got.insert(pi, gi);
             }
         }
+    }
+    g.plt_pos.clear();
+    let mut plain = 0usize;
+    let mut ifunc_n = 0usize;
+    for slot in &g.plt {
+        let pos = if slot.ifunc {
+            let p = ifunc_n;
+            ifunc_n += 1;
+            p
+        } else {
+            let p = plain;
+            plain += 1;
+            p
+        };
+        g.plt_pos.insert(slot.name.clone(), (pos, slot.ifunc));
     }
     Ok(())
 }

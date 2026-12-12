@@ -217,81 +217,105 @@ pub fn bundle_static_library(
     runtime_archive: &[u8],
     output_path: &Path,
 ) -> Result<(), LinkError> {
-    for tool in ["ar", "ranlib"] {
-        if !has_program(tool) {
-            return Err(LinkError::NoLinker(format!("`{tool}` not found: install binutils")));
-        }
+    let archive = crate::core::archive::Archive::parse(runtime_archive, "runtime archive")?;
+    let mut order: Vec<usize> = (0..archive.member_count()).collect();
+    order.sort_by(|&a, &b| {
+        archive
+            .member_name(a)
+            .cmp(archive.member_name(b))
+            .then(a.cmp(&b))
+    });
+    let mut entries: Vec<(String, &[u8])> = vec![("user.o".to_string(), user_object)];
+    for idx in order {
+        entries.push((
+            archive.member_name(idx).to_string(),
+            archive.member_bytes(idx)?,
+        ));
     }
-    let out_name = output_name(output_path);
-    let dir = std::env::temp_dir().join(format!("rnx-ar-{}-{out_name}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| LinkError::Io(e.to_string()))?;
-    let result = bundle_inner(user_object, runtime_archive, output_path, &dir);
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    let bytes = write_deterministic_archive(&entries)?;
+    std::fs::write(output_path, &bytes).map_err(|e| LinkError::Io(e.to_string()))
 }
 
-fn bundle_inner(
-    user_object: &[u8],
-    runtime_archive: &[u8],
-    output_path: &Path,
-    dir: &Path,
-) -> Result<(), LinkError> {
-    std::fs::write(dir.join("user.o"), user_object).map_err(|e| LinkError::Io(e.to_string()))?;
-    std::fs::write(dir.join("rt.a"), runtime_archive).map_err(|e| LinkError::Io(e.to_string()))?;
-    let members = Command::new("ar")
-        .arg("t")
-        .arg(dir.join("rt.a"))
-        .output()
-        .map_err(|e| LinkError::Io(e.to_string()))?;
-    if !members.status.success() {
-        return Err(LinkError::LinkFailed(
-            String::from_utf8_lossy(&members.stderr).trim().to_string(),
-        ));
+fn archive_header(name_field: &str, size: usize, out: &mut Vec<u8>) {
+    let mut field = |text: &str, width: usize, out: &mut Vec<u8>| {
+        out.extend_from_slice(text.as_bytes());
+        for _ in text.len()..width {
+            out.push(b' ');
+        }
+    };
+    field(name_field, 16, out);
+    field("0", 12, out);
+    field("0", 6, out);
+    field("0", 6, out);
+    field("100644", 8, out);
+    field(&size.to_string(), 10, out);
+    out.extend_from_slice(b"`\n");
+}
+
+fn write_deterministic_archive(entries: &[(String, &[u8])]) -> Result<Vec<u8>, LinkError> {
+    let mut symbols: Vec<Vec<String>> = Vec::with_capacity(entries.len());
+    for (name, bytes) in entries {
+        symbols.push(crate::native::member_symbols(bytes, name)?);
     }
-    let mut names: Vec<String> = String::from_utf8_lossy(&members.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && *l != "/" && *l != "__.SYMDEF")
-        .map(|l| l.to_string())
-        .collect();
-    names.sort();
-    let ext = dir.join("rtx");
-    std::fs::create_dir_all(&ext).map_err(|e| LinkError::Io(e.to_string()))?;
-    let extract = Command::new("ar")
-        .arg("x")
-        .arg(dir.join("rt.a"))
-        .current_dir(&ext)
-        .output()
-        .map_err(|e| LinkError::Io(e.to_string()))?;
-    if !extract.status.success() {
-        return Err(LinkError::LinkFailed(
-            String::from_utf8_lossy(&extract.stderr).trim().to_string(),
-        ));
+    let mut strtab: Vec<u8> = Vec::new();
+    let mut name_fields: Vec<String> = Vec::with_capacity(entries.len());
+    for (name, _) in entries {
+        if name.len() <= 15 && !name.contains(' ') {
+            name_fields.push(format!("{name}/"));
+        } else {
+            let offset = strtab.len();
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.extend_from_slice(b"/\n");
+            name_fields.push(format!("/{offset}"));
+        }
     }
-    let staged = dir.join("libout.a");
-    let mut cmd = Command::new("ar");
-    cmd.arg("cqD").arg(&staged).arg(dir.join("user.o"));
-    for n in &names {
-        cmd.arg(ext.join(n));
+    let mut index_entries: Vec<(String, usize)> = Vec::new();
+    for (idx, syms) in symbols.iter().enumerate() {
+        for sym in syms {
+            index_entries.push((sym.clone(), idx));
+        }
     }
-    let repack = cmd.output().map_err(|e| LinkError::Io(e.to_string()))?;
-    if !repack.status.success() {
-        return Err(LinkError::LinkFailed(
-            String::from_utf8_lossy(&repack.stderr).trim().to_string(),
-        ));
+    index_entries.sort();
+    let index_size = 4 + index_entries.len() * 4 + index_entries.iter().map(|(s, _)| s.len() + 1).sum::<usize>();
+    let member_size = |size: usize| 60 + size + (size & 1);
+    let mut offsets: Vec<usize> = Vec::with_capacity(entries.len());
+    let mut pos = 8 + member_size(index_size);
+    if !strtab.is_empty() {
+        pos += member_size(strtab.len());
     }
-    let index = Command::new("ranlib")
-        .arg("-D")
-        .arg(&staged)
-        .output()
-        .map_err(|e| LinkError::Io(e.to_string()))?;
-    if !index.status.success() {
-        return Err(LinkError::LinkFailed(
-            String::from_utf8_lossy(&index.stderr).trim().to_string(),
-        ));
+    for (_, bytes) in entries {
+        offsets.push(pos);
+        pos += member_size(bytes.len());
     }
-    std::fs::copy(&staged, output_path).map_err(|e| LinkError::Io(e.to_string()))?;
-    Ok(())
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"!<arch>\n");
+    archive_header("/", index_size, &mut out);
+    out.extend_from_slice(&(index_entries.len() as u32).to_be_bytes());
+    for (_, idx) in &index_entries {
+        out.extend_from_slice(&(offsets[*idx] as u32).to_be_bytes());
+    }
+    for (sym, _) in &index_entries {
+        out.extend_from_slice(sym.as_bytes());
+        out.push(0);
+    }
+    if index_size & 1 == 1 {
+        out.push(b'\n');
+    }
+    if !strtab.is_empty() {
+        archive_header("//", strtab.len(), &mut out);
+        out.extend_from_slice(&strtab);
+        if strtab.len() & 1 == 1 {
+            out.push(b'\n');
+        }
+    }
+    for ((_, bytes), name_field) in entries.iter().zip(&name_fields) {
+        archive_header(name_field, bytes.len(), &mut out);
+        out.extend_from_slice(bytes);
+        if bytes.len() & 1 == 1 {
+            out.push(b'\n');
+        }
+    }
+    Ok(out)
 }
 
 fn output_name(path: &Path) -> String {

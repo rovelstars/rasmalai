@@ -66,20 +66,21 @@ fn link_shared(obj: &Path, out: &Path) -> Result<(), Diagnostic> {
 
 fn build_stdlib_object() -> Result<Vec<u8>, Diagnostic> {
     let graph = frontend::modules::ModuleGraph::from_source_graph(STDLIB_ENTRY)?;
-    let mut module = graph.resolve()?;
+    let decl_files = frontend::modules::merged_decl_files(&graph);
+    let runtime_diags = frontend::security::verify_runtime_imports(&graph);
+    let mut module = graph.resolve_owned()?;
     let desugared = frontend::desugar::desugar(&mut module);
     if !desugared.is_empty() {
         return Err(first_diag(desugared, "prebuilt stdlib: desugar failed"));
     }
     let mut errors = Vec::new();
-    let decl_files = frontend::modules::merged_decl_files(&graph);
     for diag in frontend::semantic::check_with_files(&module, &decl_files) {
         if diag.code.is_warning() {
             continue;
         }
         errors.push(diag);
     }
-    errors.extend(frontend::security::verify_runtime_imports(&graph));
+    errors.extend(runtime_diags);
     if !errors.is_empty() {
         return Err(first_diag(errors, "prebuilt stdlib: typecheck failed"));
     }
@@ -98,7 +99,7 @@ fn build_stdlib_object() -> Result<Vec<u8>, Diagnostic> {
         check_supported(&lowered, func)?;
     }
     let context = Context::create();
-    let (module, _) = build_module(&context, &lowered, "rnx_stdlib", true, None, None)?;
+    let (module, _) = build_module(&context, &lowered, "rnx_stdlib", true, None, None, None)?;
     finish_object(&module, "rnx_stdlib", OptLevel::Release, None)
 }
 

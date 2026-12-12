@@ -2,7 +2,7 @@ use super::instr::{FnCx, lower_instr};
 use super::*;
 
 fn is_macho() -> bool {
-    sysroot::target::active_target().object == sysroot::target::ObjectFormat::MachO
+    sysroot::target::active_target_ref().object == sysroot::target::ObjectFormat::MachO
 }
 
 fn text_section(name: &str) -> String {
@@ -28,8 +28,31 @@ pub(super) fn build_module<'ctx>(
     release: bool,
     debug: Option<&DebugInfo>,
     version: Option<&str>,
+    used_foreign_shared: Option<&BTreeSet<(String, String)>>,
 ) -> Result<(LlModule<'ctx>, BTreeMap<String, FunctionValue<'ctx>>), Diagnostic> {
-    build_module_subset(context, lir, name, release, debug, None, version)
+    build_module_subset(context, lir, name, release, debug, None, version, used_foreign_shared)
+}
+
+struct FnFacts {
+    dom: lir::licm::DominatorTree,
+    loops: Vec<lir::licm::NaturalLoop>,
+    exact: Vec<lir::bce::ExactCountLoop>,
+    tier_candidate: bool,
+}
+
+fn fn_facts_for<'x>(
+    facts: &'x mut Vec<Option<FnFacts>>,
+    i: usize,
+    f: &Function,
+) -> &'x FnFacts {
+    if facts[i].is_none() {
+        let dom = lir::licm::compute_dominators(f);
+        let loops = lir::licm::find_natural_loops(f, &dom);
+        let tier_candidate = !loops.is_empty();
+        let exact = lir::bce::exact_count_loops_with_dom(f, &dom, &loops);
+        facts[i] = Some(FnFacts { dom, loops, exact, tier_candidate });
+    }
+    facts[i].as_ref().unwrap()
 }
 
 pub(super) fn build_module_subset<'ctx>(
@@ -40,13 +63,16 @@ pub(super) fn build_module_subset<'ctx>(
     debug: Option<&DebugInfo>,
     define: Option<&BTreeSet<usize>>,
     version: Option<&str>,
+    used_foreign_shared: Option<&BTreeSet<(String, String)>>,
 ) -> Result<(LlModule<'ctx>, BTreeMap<String, FunctionValue<'ctx>>), Diagnostic> {
     let module = context.create_module(name);
     let builder = context.create_builder();
     let mut funcs: BTreeMap<String, FunctionValue<'ctx>> = BTreeMap::new();
     let mut versioned: BTreeMap<String, FunctionValue<'ctx>> = BTreeMap::new();
     let tiered = version.is_some_and(version::triple_versions);
-    for f in &lir.functions {
+    let mut fn_facts: Vec<Option<FnFacts>> =
+        (0..lir.functions.len()).map(|_| None).collect();
+    for (fi, f) in lir.functions.iter().enumerate() {
         let i64t = context.i64_type();
         let v4f32 = context.f32_type().vec_type(4);
         let v4i32 = context.i32_type().vec_type(4);
@@ -92,7 +118,7 @@ pub(super) fn build_module_subset<'ctx>(
             fv.set_section(Some(&text_section(&f.name)));
         }
         funcs.insert(f.name.clone(), fv);
-        if tiered && version::candidate(f) {
+        if tiered && fn_facts_for(&mut fn_facts, fi, f).tier_candidate {
             let noinline_stub = context.create_enum_attribute(
                 inkwell::attributes::Attribute::get_named_enum_kind_id("noinline"),
                 0,
@@ -119,7 +145,14 @@ pub(super) fn build_module_subset<'ctx>(
             }
         }
     }
-    let used_foreign = lir::instr::used_native_symbols_pairs(lir);
+    let owned_used_foreign;
+    let used_foreign = match used_foreign_shared {
+        Some(shared) => shared,
+        None => {
+            owned_used_foreign = lir::instr::used_native_symbols_pairs(lir);
+            &owned_used_foreign
+        }
+    };
     for f in &lir.foreign {
         if funcs.contains_key(&f.symbol)
             || !used_foreign.contains(&(f.lib.clone(), f.symbol.clone()))
@@ -545,6 +578,7 @@ pub(super) fn build_module_subset<'ctx>(
         None,
     );
     module.add_function("rnx_io_winsize", ptr_t.fn_type(&[], false), None);
+    module.add_function("rnx_io_read_line", ptr_t.fn_type(&[], false), None);
     module.add_function(
         "rnx_io_set_raw",
         ptr_t.fn_type(&[i64t.into(), i64t.into()], false),
@@ -843,6 +877,11 @@ pub(super) fn build_module_subset<'ctx>(
     );
     module.add_function("rnx_env_get", ptr_t.fn_type(&[ptr_t.into()], false), None);
     module.add_function(
+        "rnx_env_has",
+        context.bool_type().fn_type(&[ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
         "rnx_env_set",
         void_t.fn_type(&[ptr_t.into(), ptr_t.into()], false),
         None,
@@ -878,6 +917,26 @@ pub(super) fn build_module_subset<'ctx>(
     module.add_function(
         "rnx_net_recv_get",
         i64t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_net_send_buf",
+        i64t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_net_recv_array",
+        ptr_t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_bytes_to_array",
+        ptr_t.fn_type(&[ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_bytes_from_array",
+        ptr_t.fn_type(&[ptr_t.into()], false),
         None,
     );
     module.add_function(
@@ -1589,6 +1648,7 @@ pub(super) fn build_module_subset<'ctx>(
         None,
     );
     module.add_function("rnx_genref_get", i64t.fn_type(&[i64t.into()], false), None);
+    module.add_function("rnx_genref_get_borrowed", i64t.fn_type(&[i64t.into()], false), None);
     module.add_function(
         "rnx_genref_invalidate",
         void_t.fn_type(&[i64t.into()], false),
@@ -1605,6 +1665,46 @@ pub(super) fn build_module_subset<'ctx>(
     if let Some(info) = debug {
         active = Some(start_debug(context, &module, lir, info, &funcs, define)?);
     }
+    let strings = Arc::new(declare_strings(context, &module, lir, release)?);
+    let bytes_fns = Arc::new(bytes_fns_map(&module));
+    let mut funcs_overlay: BTreeMap<String, FunctionValue<'ctx>> = BTreeMap::new();
+    for (key, sym) in [
+        ("__rnx_sched_register", "__rnx_sched_register"),
+        ("__rnx_sched_register3", "__rnx_sched_register3"),
+        ("__rnx_sched_signal", "__rnx_sched_signal"),
+        ("__rnx_sched_signal_error", "__rnx_sched_signal_error"),
+        ("__rnx_error_record_message", "rnx_error_message"),
+        ("__rnx_error_record_location", "rnx_error_location"),
+        ("__rnx_error_record_backtrace", "rnx_error_backtrace"),
+        ("__rnx_error_record_kind", "rnx_error_kind"),
+        ("__rnx_error_record_origin", "rnx_error_origin"),
+        ("__rnx_error_record_frame_count", "rnx_error_frame_count"),
+        ("__rnx_error_record_release", "rnx_error_record_release"),
+        ("__rnx_async_reject", "rnx_async_reject"),
+        ("__rnx_error_take_last", "rnx_error_take_last"),
+        ("__rnx_sched_after", "__rnx_sched_after"),
+        ("__rnx_sched_drain", "__rnx_sched_drain"),
+        ("__rnx_sched_cancel", "__rnx_sched_cancel"),
+        ("__rnx_future_start", "__rnx_future_start"),
+        ("__rnx_future_poll", "__rnx_future_poll"),
+        ("__rnx_future_cancel", "__rnx_future_cancel"),
+        ("__rnx_reactor_bind_connect", "__rnx_reactor_bind_connect"),
+        ("__rnx_reactor_bind_recv", "__rnx_reactor_bind_recv"),
+        ("__rnx_reactor_bind_send", "__rnx_reactor_bind_send"),
+        ("__rnx_reactor_bind_accept", "__rnx_reactor_bind_accept"),
+        ("__rnx_reactor_bind_dns", "__rnx_reactor_bind_dns"),
+        ("__rnx_reactor_bind_handshake", "__rnx_reactor_bind_handshake"),
+        ("__rnx_reactor_bind_tls_recv", "__rnx_reactor_bind_tls_recv"),
+        ("__rnx_reactor_bind_tls_send", "__rnx_reactor_bind_tls_send"),
+    ] {
+        let fv = module.get_function(sym).ok_or_else(|| {
+            Diagnostic::new(Code::E108, format!("llvm jit: missing runtime symbol `{sym}`"))
+        })?;
+        funcs_overlay.insert(key.to_string(), fv);
+    }
+    let funcs_overlay = Arc::new(funcs_overlay);
+    let funcs = Arc::new(funcs);
+    let symbols = resolve_runtime_symbols(&module)?;
     let mut tier_decl: Option<FunctionValue<'ctx>> = None;
     for (i, f) in lir.functions.iter().enumerate() {
         if !define.is_none_or(|d| d.contains(&i)) {
@@ -1630,7 +1730,8 @@ pub(super) fn build_module_subset<'ctx>(
         } else {
             None
         };
-        if tiered && version::candidate(f) {
+        let facts = fn_facts_for(&mut fn_facts, i, f);
+        if tiered && facts.tier_candidate {
             let tier_fn = match tier_decl {
                 Some(decl) => decl,
                 None => {
@@ -1644,30 +1745,32 @@ pub(super) fn build_module_subset<'ctx>(
                 }
             };
             let stub = funcs[&f.name];
-            let mut vfuncs = funcs.clone();
+            let mut vmap = (*funcs).clone();
             let mut targets = Vec::with_capacity(version::VERSIONS.len());
             for (suffix, _, _) in version::VERSIONS {
                 let vname = version::version_name(&f.name, suffix);
                 let vfv = versioned.get(&vname).copied().ok_or_else(|| {
                     Diagnostic::new(Code::E108, format!("tier codegen missing `{vname}`"))
                 })?;
-                vfuncs.insert(vname.clone(), vfv);
+                vmap.insert(vname.clone(), vfv);
                 let mut shadow = f.clone();
                 shadow.name = vname;
+                let vfuncs = Arc::new(vmap.clone());
                 lower_fn(
-                    context, &builder, &module, lir, &vfuncs, &shadow, release, loc,
+                    context, &builder, &module, lir, &vfuncs, &shadow, release, loc, &strings,
+                    &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops, &facts.exact,
                 )?;
                 targets.push(vfv);
             }
             version::synthesize_stub(context, stub, &targets, tier_fn)?;
             continue;
         }
-        lower_fn(context, &builder, &module, lir, &funcs, f, release, loc)?;
+        lower_fn(context, &builder, &module, lir, &funcs, f, release, loc, &strings, &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops, &facts.exact)?;
     }
     if let Some(dbg) = active {
         dbg.builder.finalize();
     }
-    Ok((module, funcs))
+    Ok((module, (*funcs).clone()))
 }
 
 pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnostic> {
@@ -2119,12 +2222,14 @@ const BYTES_WRITES: [&str; 11] = [
     "rnx_bytes_write_f64be",
 ];
 
-const BYTES_SINGLE: [&str; 10] = [
+const BYTES_SINGLE: [&str; 12] = [
     "rnx_bytes_alloc",
     "rnx_bytes_free",
     "rnx_bytes_len",
     "rnx_bytes_cap",
     "rnx_bytes_data",
+    "rnx_bytes_to_array",
+    "rnx_bytes_from_array",
     "rnx_bytes_copy_within",
     "rnx_bytes_read_string",
     "rnx_bytes_write_string",
@@ -2154,33 +2259,311 @@ fn bytes_fns_map<'ctx>(module: &LlModule<'ctx>) -> BTreeMap<String, FunctionValu
     out
 }
 
-fn lower_fn<'a>(
-    context: &'a Context,
-    _builder: &Builder,
+struct RuntimeSymbols<'a> {
+    alloc: FunctionValue<'a>,
+    release: FunctionValue<'a>,
+    genref_create: FunctionValue<'a>,
+    genref_get: FunctionValue<'a>,
+    genref_get_borrowed: FunctionValue<'a>,
+    genref_invalidate: FunctionValue<'a>,
+    retain: FunctionValue<'a>,
+    concat: FunctionValue<'a>,
+    string_split: FunctionValue<'a>,
+    streq: FunctionValue<'a>,
+    strcmp: FunctionValue<'a>,
+    print_val: FunctionValue<'a>,
+    print_str: FunctionValue<'a>,
+    int_to_str: FunctionValue<'a>,
+    uint_to_str: FunctionValue<'a>,
+    float_to_str: FunctionValue<'a>,
+    bool_to_str: FunctionValue<'a>,
+    any_to_str: FunctionValue<'a>,
+    eq_any_str: FunctionValue<'a>,
+    eq_any: FunctionValue<'a>,
+    release_str: FunctionValue<'a>,
+    array_new: FunctionValue<'a>,
+    array_push: FunctionValue<'a>,
+    array_get: FunctionValue<'a>,
+    array_set: FunctionValue<'a>,
+    array_get_unchecked: FunctionValue<'a>,
+    array_set_unchecked: FunctionValue<'a>,
+    array_len: FunctionValue<'a>,
+    string_len: FunctionValue<'a>,
+    string_slice: FunctionValue<'a>,
+    string_index_of: FunctionValue<'a>,
+    string_index_of_from: FunctionValue<'a>,
+    string_trim: FunctionValue<'a>,
+    string_char_code_at: FunctionValue<'a>,
+    string_from_char_code: FunctionValue<'a>,
+    array_pop_fn: FunctionValue<'a>,
+    any_box: FunctionValue<'a>,
+    any_unbox: FunctionValue<'a>,
+    any_unbox_heap: FunctionValue<'a>,
+    any_retain: FunctionValue<'a>,
+    any_release_box: FunctionValue<'a>,
+    any_release: FunctionValue<'a>,
+    any_release_ptr: FunctionValue<'a>,
+    heap_track: FunctionValue<'a>,
+    closure_new: FunctionValue<'a>,
+    closure_set: FunctionValue<'a>,
+    closure_release: FunctionValue<'a>,
+    spawn_closure: FunctionValue<'a>,
+    join_val: FunctionValue<'a>,
+    join_err: FunctionValue<'a>,
+    task_val: FunctionValue<'a>,
+    task_err: FunctionValue<'a>,
+    pool_new: FunctionValue<'a>,
+    submit_handle: FunctionValue<'a>,
+    submit_closure: FunctionValue<'a>,
+    parallel_closure: FunctionValue<'a>,
+    panic_str: FunctionValue<'a>,
+    fatal_span: FunctionValue<'a>,
+    release_array: FunctionValue<'a>,
+    thread_spawn: FunctionValue<'a>,
+    thread_join: FunctionValue<'a>,
+    clock_mono: FunctionValue<'a>,
+    dev_tick: FunctionValue<'a>,
+    crypto_random: FunctionValue<'a>,
+    prng_seed: FunctionValue<'a>,
+    prng_next: FunctionValue<'a>,
+    file_open: FunctionValue<'a>,
+    file_close: FunctionValue<'a>,
+    file_read: FunctionValue<'a>,
+    file_read_err: FunctionValue<'a>,
+    file_write: FunctionValue<'a>,
+    file_flush: FunctionValue<'a>,
+    file_seek: FunctionValue<'a>,
+    file_tell: FunctionValue<'a>,
+    file_from_handle: FunctionValue<'a>,
+    io_is_tty: FunctionValue<'a>,
+    io_winsize: FunctionValue<'a>,
+    io_read_line: FunctionValue<'a>,
+    io_set_raw: FunctionValue<'a>,
+    io_warn_missing_arg: FunctionValue<'a>,
+    uefi_println: FunctionValue<'a>,
+    uefi_write: FunctionValue<'a>,
+    wasi_println: FunctionValue<'a>,
+    wasi_eprintln: FunctionValue<'a>,
+    wasi_write: FunctionValue<'a>,
+    wasi_ewrite: FunctionValue<'a>,
+    path_exists: FunctionValue<'a>,
+    path_remove: FunctionValue<'a>,
+    fs_exists: FunctionValue<'a>,
+    fs_is_file: FunctionValue<'a>,
+    fs_is_dir: FunctionValue<'a>,
+    fs_stat: FunctionValue<'a>,
+    fs_stat_err: FunctionValue<'a>,
+    fs_read_dir: FunctionValue<'a>,
+    fs_read_dir_err: FunctionValue<'a>,
+    fs_glob: FunctionValue<'a>,
+    fs_glob_err: FunctionValue<'a>,
+    fs_read_link: FunctionValue<'a>,
+    fs_read_link_err: FunctionValue<'a>,
+    fs_remove: FunctionValue<'a>,
+    fs_remove_err: FunctionValue<'a>,
+    fs_remove_all: FunctionValue<'a>,
+    fs_remove_all_err: FunctionValue<'a>,
+    fs_mkdir_err: FunctionValue<'a>,
+    fs_copy_err: FunctionValue<'a>,
+    fs_move_err: FunctionValue<'a>,
+    fs_rename_err: FunctionValue<'a>,
+    fs_truncate_err: FunctionValue<'a>,
+    fs_chmod_err: FunctionValue<'a>,
+    fs_symlink_err: FunctionValue<'a>,
+    fs_fsync_err: FunctionValue<'a>,
+    fs_read_text: FunctionValue<'a>,
+    fs_read_text_err: FunctionValue<'a>,
+    fs_write_text: FunctionValue<'a>,
+    fs_write_text_err: FunctionValue<'a>,
+    fs_read_bytes: FunctionValue<'a>,
+    fs_read_bytes_err: FunctionValue<'a>,
+    fs_write_bytes: FunctionValue<'a>,
+    fs_write_bytes_err: FunctionValue<'a>,
+    fs_mmap: FunctionValue<'a>,
+    fs_mmap_err: FunctionValue<'a>,
+    fs_mmap_anon: FunctionValue<'a>,
+    fs_mmap_anon_err: FunctionValue<'a>,
+    fs_mmap_addr: FunctionValue<'a>,
+    fs_mmap_len: FunctionValue<'a>,
+    fs_mmap_flush: FunctionValue<'a>,
+    fs_mmap_close: FunctionValue<'a>,
+    test_assert: FunctionValue<'a>,
+    test_check: FunctionValue<'a>,
+    env_count: FunctionValue<'a>,
+    env_args_get: FunctionValue<'a>,
+    env_get: FunctionValue<'a>,
+    env_has: FunctionValue<'a>,
+    env_set: FunctionValue<'a>,
+    env_cwd: FunctionValue<'a>,
+    host_version: FunctionValue<'a>,
+    env_exit: FunctionValue<'a>,
+    net_connect: FunctionValue<'a>,
+    net_take_error: FunctionValue<'a>,
+    net_connect_wait: FunctionValue<'a>,
+    net_recv_wait: FunctionValue<'a>,
+    net_send_wait: FunctionValue<'a>,
+    net_recv_get: FunctionValue<'a>,
+    net_send_buf: FunctionValue<'a>,
+    net_recv_array: FunctionValue<'a>,
+    net_error_text: FunctionValue<'a>,
+    net_close: FunctionValue<'a>,
+    net_listener_bind: FunctionValue<'a>,
+    net_listener_port: FunctionValue<'a>,
+    net_listener_accept_start: FunctionValue<'a>,
+    net_listener_accept_wait: FunctionValue<'a>,
+    net_listener_close: FunctionValue<'a>,
+    tls_connect_start: FunctionValue<'a>,
+    tls_handshake_start: FunctionValue<'a>,
+    tls_handshake_wait: FunctionValue<'a>,
+    tls_recv_wait: FunctionValue<'a>,
+    tls_send_wait: FunctionValue<'a>,
+    tls_recv_get: FunctionValue<'a>,
+    tls_error_text: FunctionValue<'a>,
+    tls_close: FunctionValue<'a>,
+    proc_pid: FunctionValue<'a>,
+    proc_remove_env: FunctionValue<'a>,
+    proc_all_env_count: FunctionValue<'a>,
+    proc_all_env_get: FunctionValue<'a>,
+    proc_chdir: FunctionValue<'a>,
+    proc_spawn: FunctionValue<'a>,
+    proc_run: FunctionValue<'a>,
+    proc_pid_of: FunctionValue<'a>,
+    proc_write_stdin: FunctionValue<'a>,
+    proc_read_stdout: FunctionValue<'a>,
+    proc_read_stderr: FunctionValue<'a>,
+    proc_close_stdin: FunctionValue<'a>,
+    proc_wait: FunctionValue<'a>,
+    proc_try_wait: FunctionValue<'a>,
+    proc_kill: FunctionValue<'a>,
+    proc_take_stdout: FunctionValue<'a>,
+    proc_take_stderr: FunctionValue<'a>,
+    proc_exit_code: FunctionValue<'a>,
+    proc_forget: FunctionValue<'a>,
+    os_platform: FunctionValue<'a>,
+    os_arch: FunctionValue<'a>,
+    os_hostname: FunctionValue<'a>,
+    os_tmpdir: FunctionValue<'a>,
+    os_homedir: FunctionValue<'a>,
+    os_cpu_count: FunctionValue<'a>,
+    os_uptime: FunctionValue<'a>,
+    map_new: FunctionValue<'a>,
+    map_set: FunctionValue<'a>,
+    map_get: FunctionValue<'a>,
+    map_has: FunctionValue<'a>,
+    map_delete: FunctionValue<'a>,
+    map_len: FunctionValue<'a>,
+    map_clear: FunctionValue<'a>,
+    map_keys: FunctionValue<'a>,
+    map_values: FunctionValue<'a>,
+    gmap_new: FunctionValue<'a>,
+    gmap_free: FunctionValue<'a>,
+    gmap_set: FunctionValue<'a>,
+    gmap_get: FunctionValue<'a>,
+    gmap_has: FunctionValue<'a>,
+    gmap_delete: FunctionValue<'a>,
+    gmap_len: FunctionValue<'a>,
+    gmap_clear: FunctionValue<'a>,
+    gmap_keys: FunctionValue<'a>,
+    gmap_values: FunctionValue<'a>,
+    json_parse: FunctionValue<'a>,
+    json_parse_typed: FunctionValue<'a>,
+    json_stringify_into: FunctionValue<'a>,
+    json_stringify: FunctionValue<'a>,
+    json_unwrap: FunctionValue<'a>,
+    dns_lookup_start: FunctionValue<'a>,
+    dns_lookup_wait: FunctionValue<'a>,
+    dns_lookup_get: FunctionValue<'a>,
+    dns_lookup_error: FunctionValue<'a>,
+    sync_atomic_get: FunctionValue<'a>,
+    black_box: FunctionValue<'a>,
+    sync_atomic_set: FunctionValue<'a>,
+    sync_atomic_fetch_add: FunctionValue<'a>,
+    sync_atomic_cas: FunctionValue<'a>,
+    sync_channel_send: FunctionValue<'a>,
+    sync_channel_send_str: FunctionValue<'a>,
+    sync_channel_send_obj: FunctionValue<'a>,
+    sync_channel_send_array: FunctionValue<'a>,
+    sync_channel_recv: FunctionValue<'a>,
+    sync_channel_try_recv: FunctionValue<'a>,
+    sync_channel_len: FunctionValue<'a>,
+    fs_pool_depth: FunctionValue<'a>,
+    sync_channel_drop: FunctionValue<'a>,
+    debug_live: FunctionValue<'a>,
+    defer_push: FunctionValue<'a>,
+    defer_pop: FunctionValue<'a>,
+    defer_len: FunctionValue<'a>,
+    any_tag: FunctionValue<'a>,
+    obj_class: FunctionValue<'a>,
+    error_set: FunctionValue<'a>,
+    async_reject: FunctionValue<'a>,
+    error_take: FunctionValue<'a>,
+    error_take_last: FunctionValue<'a>,
+    error_class: FunctionValue<'a>,
+    error_unbox: FunctionValue<'a>,
+    error_str: FunctionValue<'a>,
+    error_release: FunctionValue<'a>,
+    note_type: FunctionValue<'a>,
+    type_name: FunctionValue<'a>,
+    typeof_any: FunctionValue<'a>,
+    io_pretty: FunctionValue<'a>,
+    note_array_kind: FunctionValue<'a>,
+    note_fields: FunctionValue<'a>,
+    note_enum: FunctionValue<'a>,
+    note_namespace: FunctionValue<'a>,
+    array_slice: FunctionValue<'a>,
+    mutex_lock: FunctionValue<'a>,
+    mutex_unlock: FunctionValue<'a>,
+    mutex_try_lock: FunctionValue<'a>,
+    rwlock_read_lock: FunctionValue<'a>,
+    rwlock_read_unlock: FunctionValue<'a>,
+    rwlock_write_lock: FunctionValue<'a>,
+    rwlock_write_unlock: FunctionValue<'a>,
+    rwlock_try_read_lock: FunctionValue<'a>,
+    rwlock_try_write_lock: FunctionValue<'a>,
+    condvar_wait: FunctionValue<'a>,
+    condvar_wait_timeout: FunctionValue<'a>,
+    condvar_notify_one: FunctionValue<'a>,
+    condvar_notify_all: FunctionValue<'a>,
+    barrier_wait: FunctionValue<'a>,
+    sched_register: FunctionValue<'a>,
+    sched_register3: FunctionValue<'a>,
+    sched_signal: FunctionValue<'a>,
+    sched_signal_error: FunctionValue<'a>,
+    error_message: FunctionValue<'a>,
+    error_location: FunctionValue<'a>,
+    error_backtrace: FunctionValue<'a>,
+    error_kind: FunctionValue<'a>,
+    error_origin: FunctionValue<'a>,
+    error_frame_count: FunctionValue<'a>,
+    error_record_release: FunctionValue<'a>,
+    sched_after: FunctionValue<'a>,
+    sched_drain: FunctionValue<'a>,
+    sched_cancel: FunctionValue<'a>,
+    future_start: FunctionValue<'a>,
+    future_poll: FunctionValue<'a>,
+    future_cancel: FunctionValue<'a>,
+    vec_minnum: FunctionValue<'a>,
+    vec_maxnum: FunctionValue<'a>,
+    vec_sqrt: FunctionValue<'a>,
+    pool_init: FunctionValue<'a>,
+    pool_parallel_for: FunctionValue<'a>,
+    pool_join: FunctionValue<'a>,
+    pool_shutdown: FunctionValue<'a>,
+    math_sqrt: FunctionValue<'a>,
+    math_sin: FunctionValue<'a>,
+    math_cos: FunctionValue<'a>,
+    math_tan: FunctionValue<'a>,
+    math_atan2: FunctionValue<'a>,
+    math_pow: FunctionValue<'a>,
+    math_floor: FunctionValue<'a>,
+    math_ceil: FunctionValue<'a>,
+    math_round: FunctionValue<'a>,
+    math_log: FunctionValue<'a>,
+}
+
+fn resolve_runtime_symbols<'a>(
     module: &LlModule<'a>,
-    lir: &Module,
-    funcs: &BTreeMap<String, FunctionValue<'a>>,
-    f_raw: &Function,
-    is_release: bool,
-    debug_loc: Option<inkwell::debug_info::DILocation<'a>>,
-) -> Result<(), Diagnostic> {
-    let normalized;
-    let f = {
-        let rets = f_raw
-            .blocks
-            .iter()
-            .filter(|b| matches!(b.term, Terminator::Ret(_)))
-            .count();
-        if rets >= 2 {
-            normalized = lir::opt::single_exit(f_raw);
-            &normalized
-        } else {
-            f_raw
-        }
-    };
-    let fv = funcs[&f.name];
-    let i64t = context.i64_type();
-    let entry = context.append_basic_block(fv, "entry");
+) -> Result<RuntimeSymbols<'a>, Diagnostic> {
     let runtime_fn = |name: &str| {
         module.get_function(name).ok_or_else(|| {
             Diagnostic::new(
@@ -2193,6 +2576,7 @@ fn lower_fn<'a>(
     let release = runtime_fn("rnx_release")?;
     let genref_create = runtime_fn("rnx_genref_create")?;
     let genref_get = runtime_fn("rnx_genref_get")?;
+    let genref_get_borrowed = runtime_fn("rnx_genref_get_borrowed")?;
     let genref_invalidate = runtime_fn("rnx_genref_invalidate")?;
     let retain = runtime_fn("rnx_retain")?;
     let concat = runtime_fn("rnx_string_concat")?;
@@ -2265,6 +2649,7 @@ fn lower_fn<'a>(
     let file_from_handle = runtime_fn("rnx_file_from_handle")?;
     let io_is_tty = runtime_fn("rnx_io_is_tty")?;
     let io_winsize = runtime_fn("rnx_io_winsize")?;
+    let io_read_line = runtime_fn("rnx_io_read_line")?;
     let io_set_raw = runtime_fn("rnx_io_set_raw")?;
     let io_warn_missing_arg = runtime_fn("rnx_io_warn_missing_arg")?;
     let uefi_println = runtime_fn("rnx_uefi_println")?;
@@ -2319,6 +2704,7 @@ fn lower_fn<'a>(
     let env_count = runtime_fn("rnx_env_args_count")?;
     let env_args_get = runtime_fn("rnx_env_args_get")?;
     let env_get = runtime_fn("rnx_env_get")?;
+    let env_has = runtime_fn("rnx_env_has")?;
     let env_set = runtime_fn("rnx_env_set")?;
     let env_cwd = runtime_fn("rnx_env_cwd")?;
     let host_version = runtime_fn("rnx_host_version")?;
@@ -2329,6 +2715,8 @@ fn lower_fn<'a>(
     let net_recv_wait = runtime_fn("rnx_net_recv_or_wait")?;
     let net_send_wait = runtime_fn("rnx_net_send_or_wait")?;
     let net_recv_get = runtime_fn("rnx_net_recv_get")?;
+    let net_send_buf = runtime_fn("rnx_net_send_buf")?;
+    let net_recv_array = runtime_fn("rnx_net_recv_array")?;
     let net_error_text = runtime_fn("rnx_net_error_text")?;
     let net_close = runtime_fn("rnx_net_close")?;
     let net_listener_bind = runtime_fn("rnx_net_listener_bind")?;
@@ -2466,16 +2854,6 @@ fn lower_fn<'a>(
     let future_start = runtime_fn("__rnx_future_start")?;
     let future_poll = runtime_fn("__rnx_future_poll")?;
     let future_cancel = runtime_fn("__rnx_future_cancel")?;
-    let reactor_binds: Vec<(&str, usize)> = vec![
-        ("__rnx_reactor_bind_connect", 2),
-        ("__rnx_reactor_bind_recv", 3),
-        ("__rnx_reactor_bind_send", 3),
-        ("__rnx_reactor_bind_accept", 2),
-        ("__rnx_reactor_bind_dns", 2),
-        ("__rnx_reactor_bind_handshake", 2),
-        ("__rnx_reactor_bind_tls_recv", 3),
-        ("__rnx_reactor_bind_tls_send", 3),
-    ];
     let vec_minnum = runtime_fn("llvm.minnum.v4f32")?;
     let vec_maxnum = runtime_fn("llvm.maxnum.v4f32")?;
     let vec_sqrt = runtime_fn("llvm.sqrt.v4f32")?;
@@ -2493,78 +2871,13 @@ fn lower_fn<'a>(
     let math_ceil = runtime_fn("rnx_math_ceil")?;
     let math_round = runtime_fn("rnx_math_round")?;
     let math_log = runtime_fn("rnx_math_log")?;
-    let strings = declare_strings(context, module, lir, is_release)?;
-    let fresh_roots = lir::escape::fresh_array_roots(f);
-    let access_group = if fresh_roots.is_empty() {
-        None
-    } else {
-        Some(context.metadata_node(&[]))
-    };
-    let mut induction_adds: BTreeSet<(usize, usize, Local, Local, Local)> = BTreeSet::new();
-    let mut induction_ranges: BTreeMap<Local, inkwell::values::MetadataValue> = BTreeMap::new();
-    let mut exact_trips: Vec<(usize, usize, u32)> = Vec::new();
-    for t in lir::bce::exact_count_loops(f) {
-        induction_adds.insert((t.add_block, t.add_idx, t.add_dst, t.add_lhs, t.add_rhs));
-        let lo = t.init.min(0);
-        let hi = t.init.max(t.bound);
-        // The range covers the bound itself: iv holds bound after the final
-        // increment, so narrowing hi to bound would let LLVM fold the loop
-        // exit check away.
-        if hi < i64::MAX {
-            let lot = context.i64_type().const_int(lo as u64, false);
-            let hit = context.i64_type().const_int(hi as u64 + 1, false);
-            induction_ranges.insert(t.iv, context.metadata_node(&[lot.into(), hit.into()]));
-        }
-        let trip: u64 = if t.init >= t.bound {
-            0
-        } else {
-            (t.bound as i128 - t.init as i128) as u64
-        };
-        if trip <= u32::MAX as u64 {
-            exact_trips.push((t.header, t.latch, trip as u32));
-        }
-    }
-    exact_trips.sort();
-    let mut cx = FnCx {
-        context,
-        sqrt_fn: {
-            use inkwell::intrinsics::Intrinsic;
-            Intrinsic::find("llvm.sqrt")
-                .and_then(|i| i.get_declaration(module, &[context.f64_type().into()]))
-        },
-        fma_fn: {
-            use inkwell::intrinsics::Intrinsic;
-            Intrinsic::find("llvm.fma")
-                .and_then(|i| i.get_declaration(module, &[context.f64_type().into()]))
-        },
-        tbaa_kind: context.get_kind_id("tbaa"),
-        tbaa_header: {
-            let zero = context.i64_type().const_int(0, false);
-            let root = context.metadata_node(&[context.metadata_string("rnx").into()]);
-            let ty =
-                context.metadata_node(&[context.metadata_string("rnx.header").into(), root.into()]);
-            context.metadata_node(&[ty.into(), ty.into(), zero.into()])
-        },
-        tbaa_payload: {
-            let zero = context.i64_type().const_int(0, false);
-            let root = context.metadata_node(&[context.metadata_string("rnx").into()]);
-            let ty = context
-                .metadata_node(&[context.metadata_string("rnx.payload").into(), root.into()]);
-            context.metadata_node(&[ty.into(), ty.into(), zero.into()])
-        },
-        range_kind: context.get_kind_id("range"),
-        acc_kind: context.get_kind_id("llvm.access.group"),
-        access_group,
-        fresh_array_root: fresh_roots,
-        induction_adds,
-        induction_ranges,
-        exact_trips,
-        builder: context.create_builder(),
-        funcs: funcs.clone(),
+
+    Ok(RuntimeSymbols {
         alloc,
         release,
         genref_create,
         genref_get,
+        genref_get_borrowed,
         genref_invalidate,
         retain,
         concat,
@@ -2637,6 +2950,7 @@ fn lower_fn<'a>(
         file_from_handle,
         io_is_tty,
         io_winsize,
+        io_read_line,
         io_set_raw,
         io_warn_missing_arg,
         uefi_println,
@@ -2691,6 +3005,7 @@ fn lower_fn<'a>(
         env_count,
         env_args_get,
         env_get,
+        env_has,
         env_set,
         env_cwd,
         host_version,
@@ -2701,6 +3016,454 @@ fn lower_fn<'a>(
         net_recv_wait,
         net_send_wait,
         net_recv_get,
+        net_send_buf,
+        net_recv_array,
+        net_error_text,
+        net_close,
+        net_listener_bind,
+        net_listener_port,
+        net_listener_accept_start,
+        net_listener_accept_wait,
+        net_listener_close,
+        tls_connect_start,
+        tls_handshake_start,
+        tls_handshake_wait,
+        tls_recv_wait,
+        tls_send_wait,
+        tls_recv_get,
+        tls_error_text,
+        tls_close,
+        proc_pid,
+        proc_remove_env,
+        proc_all_env_count,
+        proc_all_env_get,
+        proc_chdir,
+        proc_spawn,
+        proc_run,
+        proc_pid_of,
+        proc_write_stdin,
+        proc_read_stdout,
+        proc_read_stderr,
+        proc_close_stdin,
+        proc_wait,
+        proc_try_wait,
+        proc_kill,
+        proc_take_stdout,
+        proc_take_stderr,
+        proc_exit_code,
+        proc_forget,
+        os_platform,
+        os_arch,
+        os_hostname,
+        os_tmpdir,
+        os_homedir,
+        os_cpu_count,
+        os_uptime,
+        map_new,
+        map_set,
+        map_get,
+        map_has,
+        map_delete,
+        map_len,
+        map_clear,
+        map_keys,
+        map_values,
+        gmap_new,
+        gmap_free,
+        gmap_set,
+        gmap_get,
+        gmap_has,
+        gmap_delete,
+        gmap_len,
+        gmap_clear,
+        gmap_keys,
+        gmap_values,
+        json_parse,
+        json_parse_typed,
+        json_stringify_into,
+        json_stringify,
+        json_unwrap,
+        dns_lookup_start,
+        dns_lookup_wait,
+        dns_lookup_get,
+        dns_lookup_error,
+        sync_atomic_get,
+        black_box,
+        sync_atomic_set,
+        sync_atomic_fetch_add,
+        sync_atomic_cas,
+        sync_channel_send,
+        sync_channel_send_str,
+        sync_channel_send_obj,
+        sync_channel_send_array,
+        sync_channel_recv,
+        sync_channel_try_recv,
+        sync_channel_len,
+        fs_pool_depth,
+        sync_channel_drop,
+        debug_live,
+        defer_push,
+        defer_pop,
+        defer_len,
+        any_tag,
+        obj_class,
+        error_set,
+        async_reject,
+        error_take,
+        error_take_last,
+        error_class,
+        error_unbox,
+        error_str,
+        error_release,
+        note_type,
+        type_name,
+        typeof_any,
+        io_pretty,
+        note_array_kind,
+        note_fields,
+        note_enum,
+        note_namespace,
+        array_slice,
+        mutex_lock,
+        mutex_unlock,
+        mutex_try_lock,
+        rwlock_read_lock,
+        rwlock_read_unlock,
+        rwlock_write_lock,
+        rwlock_write_unlock,
+        rwlock_try_read_lock,
+        rwlock_try_write_lock,
+        condvar_wait,
+        condvar_wait_timeout,
+        condvar_notify_one,
+        condvar_notify_all,
+        barrier_wait,
+        sched_register,
+        sched_register3,
+        sched_signal,
+        sched_signal_error,
+        error_message,
+        error_location,
+        error_backtrace,
+        error_kind,
+        error_origin,
+        error_frame_count,
+        error_record_release,
+        sched_after,
+        sched_drain,
+        sched_cancel,
+        future_start,
+        future_poll,
+        future_cancel,
+        vec_minnum,
+        vec_maxnum,
+        vec_sqrt,
+        pool_init,
+        pool_parallel_for,
+        pool_join,
+        pool_shutdown,
+        math_sqrt,
+        math_sin,
+        math_cos,
+        math_tan,
+        math_atan2,
+        math_pow,
+        math_floor,
+        math_ceil,
+        math_round,
+        math_log,
+    })
+}
+
+fn lower_fn<'a>(
+    context: &'a Context,
+    _builder: &Builder,
+    module: &LlModule<'a>,
+    lir: &Module,
+    funcs: &Arc<BTreeMap<String, FunctionValue<'a>>>,
+    f_raw: &Function,
+    is_release: bool,
+    debug_loc: Option<inkwell::debug_info::DILocation<'a>>,
+    strings: &Arc<BTreeMap<String, inkwell::values::GlobalValue<'a>>>,
+    bytes_fns: &Arc<BTreeMap<String, FunctionValue<'a>>>,
+    symbols: &RuntimeSymbols<'a>,
+    funcs_overlay: &Arc<BTreeMap<String, FunctionValue<'a>>>,
+    dom: &lir::licm::DominatorTree,
+    loops: &[lir::licm::NaturalLoop],
+    exact_loops: &[lir::bce::ExactCountLoop],
+) -> Result<(), Diagnostic> {
+    let normalized;
+    let f = {
+        let rets = f_raw
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, Terminator::Ret(_)))
+            .count();
+        if rets >= 2 {
+            normalized = lir::opt::single_exit(f_raw);
+            &normalized
+        } else {
+            f_raw
+        }
+    };
+    let fv = funcs[&f.name];
+    let i64t = context.i64_type();
+    let entry = context.append_basic_block(fv, "entry");
+    let RuntimeSymbols {
+        alloc, release, genref_create, genref_get, genref_get_borrowed, genref_invalidate, retain, concat, string_split,
+        streq, strcmp, print_val, print_str, int_to_str, uint_to_str, float_to_str, bool_to_str,
+        any_to_str, eq_any_str, eq_any, release_str, array_new, array_push, array_get, array_set,
+        array_get_unchecked, array_set_unchecked, array_len, string_len, string_slice, string_index_of, string_index_of_from, string_trim,
+        string_char_code_at, string_from_char_code, array_pop_fn, any_box, any_unbox, any_unbox_heap, any_retain, any_release_box,
+        any_release, any_release_ptr, heap_track, closure_new, closure_set, closure_release, spawn_closure, join_val,
+        join_err, task_val, task_err, pool_new, submit_handle, submit_closure, parallel_closure, panic_str,
+        fatal_span, release_array, thread_spawn, thread_join, clock_mono, dev_tick, crypto_random, prng_seed,
+        prng_next, file_open, file_close, file_read, file_read_err, file_write, file_flush, file_seek,
+        file_tell, file_from_handle, io_is_tty, io_winsize, io_read_line, io_set_raw, io_warn_missing_arg, uefi_println,
+        uefi_write, wasi_println, wasi_eprintln, wasi_write, wasi_ewrite, path_exists, path_remove, fs_exists,
+        fs_is_file, fs_is_dir, fs_stat, fs_stat_err, fs_read_dir, fs_read_dir_err, fs_glob, fs_glob_err,
+        fs_read_link, fs_read_link_err, fs_remove, fs_remove_err, fs_remove_all, fs_remove_all_err, fs_mkdir_err, fs_copy_err,
+        fs_move_err, fs_rename_err, fs_truncate_err, fs_chmod_err, fs_symlink_err, fs_fsync_err, fs_read_text, fs_read_text_err,
+        fs_write_text, fs_write_text_err, fs_read_bytes, fs_read_bytes_err, fs_write_bytes, fs_write_bytes_err, fs_mmap, fs_mmap_err,
+        fs_mmap_anon, fs_mmap_anon_err, fs_mmap_addr, fs_mmap_len, fs_mmap_flush, fs_mmap_close, test_assert, test_check,
+        env_count, env_args_get, env_get, env_has, env_set, env_cwd, host_version, env_exit, net_connect,
+        net_take_error, net_connect_wait, net_recv_wait, net_send_wait, net_recv_get, net_send_buf, net_recv_array, net_error_text,
+        net_close, net_listener_bind, net_listener_port, net_listener_accept_start, net_listener_accept_wait, net_listener_close, tls_connect_start, tls_handshake_start,
+        tls_handshake_wait, tls_recv_wait, tls_send_wait, tls_recv_get, tls_error_text, tls_close, proc_pid, proc_remove_env,
+        proc_all_env_count, proc_all_env_get, proc_chdir, proc_spawn, proc_run, proc_pid_of, proc_write_stdin, proc_read_stdout,
+        proc_read_stderr, proc_close_stdin, proc_wait, proc_try_wait, proc_kill, proc_take_stdout, proc_take_stderr, proc_exit_code,
+        proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime,
+        map_new, map_set, map_get, map_has, map_delete, map_len, map_clear, map_keys,
+        map_values, gmap_new, gmap_free, gmap_set, gmap_get, gmap_has, gmap_delete, gmap_len,
+        gmap_clear, gmap_keys, gmap_values, json_parse, json_parse_typed, json_stringify_into, json_stringify, json_unwrap,
+        dns_lookup_start, dns_lookup_wait, dns_lookup_get, dns_lookup_error, sync_atomic_get, black_box, sync_atomic_set, sync_atomic_fetch_add,
+        sync_atomic_cas, sync_channel_send, sync_channel_send_str, sync_channel_send_obj, sync_channel_send_array, sync_channel_recv, sync_channel_try_recv, sync_channel_len,
+        fs_pool_depth, sync_channel_drop, debug_live, defer_push, defer_pop, defer_len, any_tag, obj_class,
+        error_set, async_reject, error_take, error_take_last, error_class, error_unbox, error_str, error_release,
+        note_type, type_name, typeof_any, io_pretty, note_array_kind, note_fields, note_enum, note_namespace,
+        array_slice, mutex_lock, mutex_unlock, mutex_try_lock, rwlock_read_lock, rwlock_read_unlock, rwlock_write_lock, rwlock_write_unlock,
+        rwlock_try_read_lock, rwlock_try_write_lock, condvar_wait, condvar_wait_timeout, condvar_notify_one, condvar_notify_all, barrier_wait, sched_register,
+        sched_register3, sched_signal, sched_signal_error, error_message, error_location, error_backtrace, error_kind, error_origin,
+        error_frame_count, error_record_release, sched_after, sched_drain, sched_cancel, future_start, future_poll, future_cancel,
+        vec_minnum, vec_maxnum, vec_sqrt, pool_init, pool_parallel_for, pool_join, pool_shutdown, math_sqrt,
+        math_sin, math_cos, math_tan, math_atan2, math_pow, math_floor, math_ceil, math_round,
+        math_log,
+    } = *symbols;
+    let fresh_roots = lir::escape::fresh_array_roots(f);
+    let access_group = if fresh_roots.is_empty() {
+        None
+    } else {
+        Some(context.metadata_node(&[]))
+    };
+    let mut induction_adds: BTreeSet<(usize, usize, Local, Local, Local)> = BTreeSet::new();
+    let mut induction_ranges: BTreeMap<Local, inkwell::values::MetadataValue> = BTreeMap::new();
+    let mut exact_trips: Vec<(usize, usize, u32)> = Vec::new();
+    for t in exact_loops {
+        induction_adds.insert((t.add_block, t.add_idx, t.add_dst, t.add_lhs, t.add_rhs));
+        let lo = t.init.min(0);
+        let hi = t.init.max(t.bound);
+        // The range covers the bound itself: iv holds bound after the final
+        // increment, so narrowing hi to bound would let LLVM fold the loop
+        // exit check away.
+        if hi < i64::MAX {
+            let lot = context.i64_type().const_int(lo as u64, false);
+            let hit = context.i64_type().const_int(hi as u64 + 1, false);
+            induction_ranges.insert(t.iv, context.metadata_node(&[lot.into(), hit.into()]));
+        }
+        let trip: u64 = if t.init >= t.bound {
+            0
+        } else {
+            (t.bound as i128 - t.init as i128) as u64
+        };
+        if trip <= u32::MAX as u64 {
+            exact_trips.push((t.header, t.latch, trip as u32));
+        }
+    }
+    exact_trips.sort();
+    let nonzero_divisors = lir::licm::proven_nonzero_locals(f);
+    let mut cx = FnCx {
+        context,
+        sqrt_fn: {
+            use inkwell::intrinsics::Intrinsic;
+            Intrinsic::find("llvm.sqrt")
+                .and_then(|i| i.get_declaration(module, &[context.f64_type().into()]))
+        },
+        fma_fn: {
+            use inkwell::intrinsics::Intrinsic;
+            Intrinsic::find("llvm.fma")
+                .and_then(|i| i.get_declaration(module, &[context.f64_type().into()]))
+        },
+        tbaa_kind: context.get_kind_id("tbaa"),
+        tbaa_header: {
+            let zero = context.i64_type().const_int(0, false);
+            let root = context.metadata_node(&[context.metadata_string("rnx").into()]);
+            let ty =
+                context.metadata_node(&[context.metadata_string("rnx.header").into(), root.into()]);
+            context.metadata_node(&[ty.into(), ty.into(), zero.into()])
+        },
+        tbaa_payload: {
+            let zero = context.i64_type().const_int(0, false);
+            let root = context.metadata_node(&[context.metadata_string("rnx").into()]);
+            let ty = context
+                .metadata_node(&[context.metadata_string("rnx.payload").into(), root.into()]);
+            context.metadata_node(&[ty.into(), ty.into(), zero.into()])
+        },
+        range_kind: context.get_kind_id("range"),
+        acc_kind: context.get_kind_id("llvm.access.group"),
+        access_group,
+        fresh_array_root: fresh_roots,
+        induction_adds,
+        induction_ranges,
+        nonzero_divisors,
+        exact_trips,
+        builder: context.create_builder(),
+        funcs: Arc::clone(funcs),
+        funcs_overlay: Arc::clone(funcs_overlay),
+        alloc,
+        release,
+        genref_create,
+        genref_get,
+        genref_get_borrowed,
+        genref_invalidate,
+        retain,
+        concat,
+        string_split,
+        streq,
+        strcmp,
+        print_val,
+        print_str,
+        int_to_str,
+        uint_to_str,
+        float_to_str,
+        bool_to_str,
+        any_to_str,
+        eq_any_str,
+        eq_any,
+        release_str,
+        array_new,
+        array_push,
+        array_get,
+        array_set,
+        array_get_unchecked,
+        array_set_unchecked,
+        array_len,
+        string_len,
+        string_slice,
+        string_index_of,
+        string_index_of_from,
+        string_trim,
+        string_char_code_at,
+        string_from_char_code,
+        array_pop_fn,
+        any_box,
+        any_unbox,
+        any_unbox_heap,
+        any_retain,
+        any_release_box,
+        any_release,
+        any_release_ptr,
+        heap_track,
+        closure_new,
+        closure_set,
+        closure_release,
+        spawn_closure,
+        join_val,
+        join_err,
+        task_val,
+        task_err,
+        pool_new,
+        submit_handle,
+        submit_closure,
+        parallel_closure,
+        panic_str,
+        fatal_span,
+        release_array,
+        thread_spawn,
+        thread_join,
+        clock_mono,
+        dev_tick,
+        crypto_random,
+        prng_seed,
+        prng_next,
+        file_open,
+        file_close,
+        file_read,
+        file_read_err,
+        file_write,
+        file_flush,
+        file_seek,
+        file_tell,
+        file_from_handle,
+        io_is_tty,
+        io_winsize,
+        io_read_line,
+        io_set_raw,
+        io_warn_missing_arg,
+        uefi_println,
+        uefi_write,
+        wasi_println,
+        wasi_eprintln,
+        wasi_write,
+        wasi_ewrite,
+        path_exists,
+        path_remove,
+        fs_exists,
+        fs_is_file,
+        fs_is_dir,
+        fs_stat,
+        fs_stat_err,
+        fs_read_dir,
+        fs_read_dir_err,
+        fs_glob,
+        fs_glob_err,
+        fs_read_link,
+        fs_read_link_err,
+        fs_remove,
+        fs_remove_err,
+        fs_remove_all,
+        fs_remove_all_err,
+        fs_mkdir_err,
+        fs_copy_err,
+        fs_move_err,
+        fs_rename_err,
+        fs_truncate_err,
+        fs_chmod_err,
+        fs_symlink_err,
+        fs_fsync_err,
+        fs_read_text,
+        fs_read_text_err,
+        fs_write_text,
+        fs_write_text_err,
+        fs_read_bytes,
+        fs_read_bytes_err,
+        fs_write_bytes,
+        fs_write_bytes_err,
+        fs_mmap,
+        fs_mmap_err,
+        fs_mmap_anon,
+        fs_mmap_anon_err,
+        fs_mmap_addr,
+        fs_mmap_len,
+        fs_mmap_flush,
+        fs_mmap_close,
+        test_assert,
+        test_check,
+        env_count,
+        env_args_get,
+        env_get,
+        env_has,
+        env_set,
+        env_cwd,
+        host_version,
+        env_exit,
+        net_connect,
+        net_take_error,
+        net_connect_wait,
+        net_recv_wait,
+        net_send_wait,
+        net_recv_get,
+        net_send_buf,
+        net_recv_array,
         net_error_text,
         net_close,
         net_listener_bind,
@@ -2836,8 +3599,8 @@ fn lower_fn<'a>(
         pool_parallel_for,
         pool_join,
         pool_shutdown,
-        strings,
-        bytes_fns: bytes_fns_map(&module),
+        strings: Arc::clone(strings),
+        bytes_fns: Arc::clone(bytes_fns),
         locals: Vec::with_capacity(f.locals.len()),
         blocks: Vec::with_capacity(f.blocks.len()),
         stack_slots: Vec::new(),
@@ -2849,7 +3612,7 @@ fn lower_fn<'a>(
         owned: BTreeSet::new(),
         ever_owned: BTreeSet::new(),
         nborrowed: f.params.len(),
-        dom: lir::licm::compute_dominators(f),
+        dom: dom.clone(),
         cur_block: 0,
         cur_instr: 0,
         writes: std::cell::RefCell::new(BTreeMap::new()),
@@ -2857,28 +3620,6 @@ fn lower_fn<'a>(
         defers: Vec::new(),
         defer_base: None,
     };
-    cx.funcs.insert("__rnx_sched_register".to_string(), sched_register);
-    cx.funcs.insert("__rnx_sched_register3".to_string(), sched_register3);
-    cx.funcs.insert("__rnx_sched_signal".to_string(), sched_signal);
-    cx.funcs.insert("__rnx_sched_signal_error".to_string(), sched_signal_error);
-    cx.funcs.insert("__rnx_error_record_message".to_string(), error_message);
-    cx.funcs.insert("__rnx_error_record_location".to_string(), error_location);
-    cx.funcs.insert("__rnx_error_record_backtrace".to_string(), error_backtrace);
-    cx.funcs.insert("__rnx_error_record_kind".to_string(), error_kind);
-    cx.funcs.insert("__rnx_error_record_origin".to_string(), error_origin);
-    cx.funcs.insert("__rnx_error_record_frame_count".to_string(), error_frame_count);
-    cx.funcs.insert("__rnx_error_record_release".to_string(), error_record_release);
-    cx.funcs.insert("__rnx_async_reject".to_string(), async_reject);
-    cx.funcs.insert("__rnx_error_take_last".to_string(), error_take_last);
-    cx.funcs.insert("__rnx_sched_after".to_string(), sched_after);
-    cx.funcs.insert("__rnx_sched_drain".to_string(), sched_drain);
-    cx.funcs.insert("__rnx_sched_cancel".to_string(), sched_cancel);
-    cx.funcs.insert("__rnx_future_start".to_string(), future_start);
-    cx.funcs.insert("__rnx_future_poll".to_string(), future_poll);
-    cx.funcs.insert("__rnx_future_cancel".to_string(), future_cancel);
-    for (name, _) in &reactor_binds {
-        cx.funcs.insert((*name).to_string(), runtime_fn(name)?);
-    }
     for b in &f.blocks {
         lir::instr::walk_instrs(&b.instrs, &mut |ins| {
             if let Instr::Defer { body, .. } = ins {
@@ -2961,7 +3702,10 @@ fn lower_fn<'a>(
         }
         lower_term(&mut cx, lir, &block.term)?;
     }
-    tag_loop_facts(&cx, f)?;
+    tag_loop_facts(&cx, f, loops, exact_loops)?;
+    if !(cfg!(debug_assertions) || llvm_verify_env()) {
+        return Ok(());
+    }
     if fv.verify(true) {
         Ok(())
     } else {
@@ -2970,6 +3714,16 @@ fn lower_fn<'a>(
             format!("llvm verify failed in `{}`", f.name),
         ))
     }
+}
+
+fn llvm_verify_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("RNX_LLVM_VERIFY").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
 }
 
 fn lower_term(cx: &mut FnCx, lir: &Module, term: &Terminator) -> Result<(), Diagnostic> {
@@ -3030,17 +3784,13 @@ fn lower_term(cx: &mut FnCx, lir: &Module, term: &Terminator) -> Result<(), Diag
                 LirType::Str | LirType::Error => {
                     let v = load(cx, *src)?;
                     let ptr = as_ptr(cx, v)?;
-                    cx.builder
-                        .build_call(cx.retain, &[ptr.into()], "")
-                        .map_err(err)?;
+                    emit_retain(cx, ptr)?;
                     v
                 }
                 LirType::Obj(_) => {
                     let v = load(cx, *src)?;
                     let ptr = as_ptr(cx, v)?;
-                    cx.builder
-                        .build_call(cx.retain, &[ptr.into()], "")
-                        .map_err(err)?;
+                    emit_retain(cx, ptr)?;
                     let one = cx.context.i64_type().const_int(1, false);
                     cx.builder.build_or(v, one, "errtag").map_err(err)?
                 }

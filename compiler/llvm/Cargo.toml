@@ -11,7 +11,7 @@ frontend = { path = "../frontend" }
 lir = { path = "../lir" }
 runtime = { path = "../runtime" }
 sysroot = { path = "../sysroot" }
-inkwell = { version = "=0.11.0", features = ["llvm23-1"] }
+inkwell = { version = "=0.11.0", default-features = false, features = ["llvm23-1", "target-x86", "target-aarch64", "target-webassembly"] }
 llvm-sys = { version = "=231.0.3", features = ["strict-versioning"] }
 
 [dev-dependencies]

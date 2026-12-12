@@ -413,8 +413,6 @@ impl<M: Module> FnLower<'_, M> {
                 let v = b.inst_results(inst)[0];
                 self.set(b, *dst, v);
                 if matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)) {
-                    let rcallee = self.module.declare_func_in_func(self.retain, &mut b.func);
-                    b.ins().call(rcallee, &[v]);
                     self.own(*dst);
                 }
         Ok(())

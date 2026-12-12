@@ -56,6 +56,7 @@ struct RtIds {
     release: FuncId,
     genref_create: FuncId,
     genref_get: FuncId,
+    genref_get_borrowed: FuncId,
     genref_invalidate: FuncId,
     retain: FuncId,
     concat: FuncId,
@@ -96,6 +97,7 @@ struct RtIds {
     file_from_handle: FuncId,
     io_is_tty: FuncId,
     io_winsize: FuncId,
+    io_read_line: FuncId,
     io_set_raw: FuncId,
     path_exists: FuncId,
     path_remove: FuncId,
@@ -104,6 +106,7 @@ struct RtIds {
     env_count: FuncId,
     env_args_get: FuncId,
     env_get: FuncId,
+    env_has: FuncId,
     env_set: FuncId,
     env_cwd: FuncId,
     host_version: FuncId,
@@ -114,6 +117,8 @@ struct RtIds {
     net_recv_wait: FuncId,
     net_send_wait: FuncId,
     net_recv_get: FuncId,
+    net_send_buf: FuncId,
+    net_recv_array: FuncId,
     net_error_text: FuncId,
     net_close: FuncId,
     net_listener_bind: FuncId,
@@ -360,14 +365,37 @@ impl Jit {
         self.slots.get(name).copied()
     }
 
+    pub fn intern_statics_for_reload(&mut self, lir: &LirModule) -> Result<(), JitError> {
+        self.intern_statics(lir)
+    }
+
     pub fn hot_swap_function(&mut self, slot: FunctionSlotId, new_module: &LirModule) -> Result<(), JitError> {
+        self.hot_swap_function_inner(slot, new_module, false)
+    }
+
+    pub fn hot_swap_function_preinterned(
+        &mut self,
+        slot: FunctionSlotId,
+        new_module: &LirModule,
+    ) -> Result<(), JitError> {
+        self.hot_swap_function_inner(slot, new_module, true)
+    }
+
+    fn hot_swap_function_inner(
+        &mut self,
+        slot: FunctionSlotId,
+        new_module: &LirModule,
+        statics_preinterned: bool,
+    ) -> Result<(), JitError> {
         if !self.hot {
             return Err(Diagnostic::new(Code::E108, "hot swap needs a hot JIT (compile_hot)"));
         }
         let name = self.slot_names.get(slot as usize).cloned().ok_or_else(|| {
             Diagnostic::new(Code::E108, format!("unknown dispatch slot {slot}"))
         })?;
-        self.intern_statics(new_module)?;
+        if !statics_preinterned {
+            self.intern_statics(new_module)?;
+        }
         let f_new = new_module.functions.iter().find(|f| f.name == name).ok_or_else(|| {
             Diagnostic::new(Code::E108, format!("hot swap: `{name}` missing from new module"))
         })?;
@@ -692,6 +720,10 @@ pub fn native_flags() -> settings::Flags {
 }
 
 pub(super) const SHARED_FLAGS: &[(&str, &str)] = &[
+    (
+        "enable_verifier",
+        if cfg!(debug_assertions) { "true" } else { "false" },
+    ),
     ("opt_level", "speed"),
     ("enable_nan_canonicalization", "false"),
     // Generated wrappers can return tuples wider than the available return

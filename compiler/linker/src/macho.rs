@@ -1,4 +1,20 @@
 use crate::LinkError;
+
+fn with_mapped_file<T>(
+    path: &Path,
+    f: impl FnOnce(&[u8]) -> Result<T, LinkError>,
+) -> Result<T, LinkError> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        LinkError::Native(format!("cannot read {}: {e}", path.display()))
+    })?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return f(&[]);
+    }
+    let map = unsafe { memmap2::Mmap::map(&file) }
+        .map_err(|e| LinkError::Native(format!("cannot read {}: {e}", path.display())))?;
+    f(&map)
+}
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -373,7 +389,7 @@ fn parse_object(label: &str, bytes: &[u8]) -> Result<Object, LinkError> {
     })
 }
 
-fn archive_members(bytes: &[u8], label: &str) -> Result<Vec<Vec<u8>>, LinkError> {
+fn archive_members<'a>(bytes: &'a [u8], label: &str) -> Result<Vec<&'a [u8]>, LinkError> {
     if !bytes.starts_with(b"!<arch>\n") {
         return Err(unsupported(format!("{label}: not an archive")));
     }
@@ -387,11 +403,10 @@ fn archive_members(bytes: &[u8], label: &str) -> Result<Vec<Vec<u8>>, LinkError>
             .parse::<usize>()
             .map_err(|_| unsupported(format!("{label}: bad archive member size")))?;
         let data_at = at + 60;
-        let mut data = bytes
+        let data = bytes
             .get(data_at..data_at + size)
-            .ok_or_else(|| unsupported(format!("{label}: archive member out of range")))?
-            .to_vec();
-        let name = if let Some(length) = raw_name
+            .ok_or_else(|| unsupported(format!("{label}: archive member out of range")))?;
+        let (name, skip) = if let Some(length) = raw_name
             .strip_prefix("#1/")
             .and_then(|n| n.trim().parse::<usize>().ok())
         {
@@ -399,13 +414,12 @@ fn archive_members(bytes: &[u8], label: &str) -> Result<Vec<Vec<u8>>, LinkError>
             let name = String::from_utf8_lossy(&data[..end])
                 .trim_end_matches('\0')
                 .to_string();
-            data.drain(..end);
-            name
+            (name, end)
         } else {
-            raw_name
+            (raw_name, 0)
         };
         if !name.starts_with("__.") && !name.starts_with('/') {
-            out.push(data);
+            out.push(&data[skip..]);
         }
         at = data_at + size;
         if at % 2 == 1 {
@@ -2059,39 +2073,38 @@ pub fn link(inputs: &[MachInput], output: &Path, entry: &str) -> Result<MachStat
         match input {
             MachInput::Object(bytes) => objects.push(parse_object("<object>", bytes)?),
             MachInput::ObjectPath(path) => {
-                let bytes = std::fs::read(path).map_err(|e| {
-                    LinkError::Native(format!("cannot read {}: {e}", path.display()))
-                })?;
-                objects.push(parse_object(&path.display().to_string(), &bytes)?);
+                let label = path.display().to_string();
+                let object = with_mapped_file(path, |bytes| parse_object(&label, bytes))?;
+                objects.push(object);
             }
             MachInput::Library(bytes) => {
                 let members = archive_members(bytes, "<library>")?;
                 let mut parsed = Vec::with_capacity(members.len());
                 for (index, member) in members.into_iter().enumerate() {
-                    if member.len() >= 4 && read_u32(&member, 0)? == MH_MAGIC_64 {
+                    if member.len() >= 4 && read_u32(member, 0)? == MH_MAGIC_64 {
                         parsed.push(Some(parse_object(
                             &format!("<library>(member {index})"),
-                            &member,
+                            member,
                         )?));
                     }
                 }
                 archives.push(ArchiveInput { members: parsed });
             }
             MachInput::LibraryPath(path) => {
-                let bytes = std::fs::read(path).map_err(|e| {
-                    LinkError::Native(format!("cannot read {}: {e}", path.display()))
-                })?;
                 let label = path.display().to_string();
-                let members = archive_members(&bytes, &label)?;
-                let mut parsed = Vec::with_capacity(members.len());
-                for (index, member) in members.into_iter().enumerate() {
-                    if member.len() >= 4 && read_u32(&member, 0)? == MH_MAGIC_64 {
-                        parsed.push(Some(parse_object(
-                            &format!("{label}(member {index})"),
-                            &member,
-                        )?));
+                let parsed = with_mapped_file(path, |bytes| {
+                    let members = archive_members(bytes, &label)?;
+                    let mut parsed = Vec::with_capacity(members.len());
+                    for (index, member) in members.into_iter().enumerate() {
+                        if member.len() >= 4 && read_u32(member, 0)? == MH_MAGIC_64 {
+                            parsed.push(Some(parse_object(
+                                &format!("{label}(member {index})"),
+                                &member,
+                            )?));
+                        }
                     }
-                }
+                    Ok::<Vec<Option<Object>>, LinkError>(parsed)
+                })?;
                 archives.push(ArchiveInput { members: parsed });
             }
             MachInput::Tbd(text, label) => tbds.push(parse_tbd(label, text)?),

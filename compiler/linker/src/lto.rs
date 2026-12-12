@@ -2,18 +2,26 @@ use crate::{LinkError, LinkInput, TargetTriple};
 use crate::native::{system_file_in, system_search_dirs_for};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use sysroot::Sysroot;
 
 fn rustc_sysroot() -> Result<PathBuf, LinkError> {
-    let output = Command::new("rustc")
-        .arg("--print")
-        .arg("sysroot")
-        .output()
-        .map_err(|e| LinkError::NoLinker(format!("cannot run rustc for LTO: {e}")))?;
-    if !output.status.success() {
-        return Err(LinkError::NoLinker("rustc --print sysroot failed".to_string()));
+    static CACHE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    let cached = CACHE.get_or_init(|| {
+        let output = Command::new("rustc")
+            .arg("--print")
+            .arg("sysroot")
+            .output()
+            .map_err(|e| format!("cannot run rustc for LTO: {e}"))?;
+        if !output.status.success() {
+            return Err("rustc --print sysroot failed".to_string());
+        }
+        Ok(PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
+    });
+    match cached {
+        Ok(path) => Ok(path.clone()),
+        Err(message) => Err(LinkError::NoLinker(message.clone())),
     }
-    Ok(PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()))
 }
 
 pub fn find_rust_lld() -> Result<PathBuf, LinkError> {

@@ -835,7 +835,7 @@ fn import_for(obj: &Obj, kind: u8, index: u32) -> Result<(String, String), LinkE
     )))
 }
 
-fn archive_members(bytes: &[u8]) -> Result<Vec<Vec<u8>>, LinkError> {
+fn archive_member_ranges(bytes: &[u8]) -> Result<Vec<(usize, usize)>, LinkError> {
     if bytes.len() < 8 || &bytes[..8] != b"!<arch>\n" {
         return Err(LinkError::Unsupported(
             "archive input is not an `ar` archive".to_string(),
@@ -869,10 +869,10 @@ fn archive_members(bytes: &[u8]) -> Result<Vec<Vec<u8>>, LinkError> {
                 && data.starts_with(WASM_MAGIC)
             {
                 let _name = &tail[..stop];
-                out.push(data.to_vec());
+                out.push((start, end));
             }
         } else if data.starts_with(WASM_MAGIC) {
-            out.push(data.to_vec());
+            out.push((start, end));
         }
         pos = end + (size & 1);
     }
@@ -1219,6 +1219,49 @@ enum Target {
 }
 
 /// Link the inputs into one WASI command module and write it to `output_path`.
+enum ArchiveStorage<'a> {
+    Borrowed(&'a [u8]),
+    Map(memmap2::Mmap),
+    Empty,
+}
+
+impl ArchiveStorage<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            ArchiveStorage::Borrowed(b) => b,
+            ArchiveStorage::Map(m) => m,
+            ArchiveStorage::Empty => &[],
+        }
+    }
+}
+
+fn map_archive_file(path: &Path) -> Result<ArchiveStorage<'static>, LinkError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| LinkError::Io(format!("cannot read {}: {e}", path.display())))?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return Ok(ArchiveStorage::Empty);
+    }
+    let map = unsafe { memmap2::Mmap::map(&file) }
+        .map_err(|e| LinkError::Io(format!("cannot read {}: {e}", path.display())))?;
+    Ok(ArchiveStorage::Map(map))
+}
+
+fn with_mapped_file<T>(
+    path: &Path,
+    f: impl FnOnce(&[u8]) -> Result<T, LinkError>,
+) -> Result<T, LinkError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| LinkError::Io(format!("cannot read {}: {e}", path.display())))?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return f(&[]);
+    }
+    let map = unsafe { memmap2::Mmap::map(&file) }
+        .map_err(|e| LinkError::Io(format!("cannot read {}: {e}", path.display())))?;
+    f(&map)
+}
+
 pub fn link(inputs: &[WasmInput], output_path: &Path) -> Result<(), LinkError> {
     let bytes = link_bytes(inputs)?;
     std::fs::write(output_path, bytes).map_err(|e| LinkError::Io(e.to_string()))
@@ -1228,7 +1271,7 @@ pub fn link(inputs: &[WasmInput], output_path: &Path) -> Result<(), LinkError> {
 pub fn link_bytes(inputs: &[WasmInput]) -> Result<Vec<u8>, LinkError> {
     let mut objects: Vec<Obj> = Vec::new();
     let mut labels: Vec<String> = Vec::new();
-    let mut archives: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut storages: Vec<ArchiveStorage<'_>> = Vec::new();
     for (index, input) in inputs.iter().enumerate() {
         match input {
             WasmInput::Object(bytes) => {
@@ -1236,19 +1279,23 @@ pub fn link_bytes(inputs: &[WasmInput]) -> Result<Vec<u8>, LinkError> {
                 labels.push(format!("object{index}"));
             }
             WasmInput::ObjectPath(path) => {
-                let bytes = std::fs::read(path)
-                    .map_err(|e| LinkError::Io(format!("cannot read {}: {e}", path.display())))?;
-                objects.push(parse_object(&bytes)?);
+                let object = with_mapped_file(path, parse_object)?;
+                objects.push(object);
                 labels.push(path.display().to_string());
             }
-            WasmInput::Archive(bytes) => archives.push(archive_members(bytes)?),
-            WasmInput::ArchivePath(path) => {
-                let bytes = std::fs::read(path)
-                    .map_err(|e| LinkError::Io(format!("cannot read {}: {e}", path.display())))?;
-                archives.push(archive_members(&bytes)?);
-            }
+            WasmInput::Archive(bytes) => storages.push(ArchiveStorage::Borrowed(bytes)),
+            WasmInput::ArchivePath(path) => storages.push(map_archive_file(path)?),
         }
     }
+    let archives: Vec<Vec<&[u8]>> = storages
+        .iter()
+        .map(|storage| {
+            let bytes = storage.bytes();
+            archive_member_ranges(bytes).map(|ranges| {
+                ranges.into_iter().map(|(start, end)| &bytes[start..end]).collect::<Vec<&[u8]>>()
+            })
+        })
+        .collect::<Result<Vec<_>, LinkError>>()?;
     if objects.is_empty() {
         return Err(LinkError::Unsupported(
             "wasm link: no object inputs".to_string(),
@@ -2715,6 +2762,6 @@ mod tests {
     #[test]
     fn reads_short_archive_names() {
         let members = archive(&[simple_start()]);
-        assert_eq!(archive_members(&members).unwrap().len(), 1);
+        assert_eq!(archive_member_ranges(&members).unwrap().len(), 1);
     }
 }

@@ -160,23 +160,33 @@ pub struct Pack {
 
 impl Pack {
     pub fn load(dir: &Path) -> Result<Pack, PackError> {
+        let pack = Self::load_structural(dir)?;
+        pack.verify_integrity()?;
+        Ok(pack)
+    }
+
+    pub fn load_structural(dir: &Path) -> Result<Pack, PackError> {
         let manifest = read_manifest(dir)?;
         let target = validate_manifest(dir, &manifest)?;
-        let computed = digest(dir)?;
-        if computed != manifest.integrity.digest {
-            return Err(PackError::new(
-                dir,
-                format!(
-                    "integrity digest mismatch: manifest records {}, files hash to {computed}",
-                    manifest.integrity.digest
-                ),
-            ));
-        }
         Ok(Pack {
             root: dir.to_path_buf(),
             manifest,
             target,
         })
+    }
+
+    pub fn verify_integrity(&self) -> Result<(), PackError> {
+        let computed = digest(&self.root)?;
+        if computed != self.manifest.integrity.digest {
+            return Err(PackError::new(
+                &self.root,
+                format!(
+                    "integrity digest mismatch: manifest records {}, files hash to {computed}",
+                    self.manifest.integrity.digest
+                ),
+            ));
+        }
+        Ok(())
     }
 
     pub fn digest(dir: &Path) -> Result<String, PackError> {

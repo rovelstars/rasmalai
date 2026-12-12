@@ -192,8 +192,29 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
+                    CallTarget::Builtin(n) if n == "__rnx_env_has" => {
+                        let callee = self.module.declare_func_in_func(self.env_has, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let r8 = b.inst_results(inst)[0];
+                        let r = b.ins().uextend(types::I64, r8);
+                        if let Some(d) = dst {
+                            self.set(b, *d, r);
+                        }
+                        return Ok(());
+                    }
                     CallTarget::Builtin(n) if n == "__rnx_io_winsize" => {
                         let callee = self.module.declare_func_in_func(self.io_winsize, &mut b.func);
+                        let inst = b.ins().call(callee, &[]);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, r);
+                            self.own(*d);
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if n == "__rnx_io_read_line" => {
+                        let callee = self.module.declare_func_in_func(self.io_read_line, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
@@ -323,8 +344,13 @@ impl<M: Module> FnLower<'_, M> {
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
                             self.set(b, *d, r);
-                            if sym == "rnx_bytes_read_string" {
+                            if sym == "rnx_bytes_read_string" || sym == "rnx_bytes_to_array" {
                                 self.own(*d);
+                                if sym == "rnx_bytes_to_array"
+                                    && let Some(LirType::Array(inner)) = self.ftypes.get(*d as usize).cloned()
+                                {
+                                    self.track_array(b, r, &inner)?;
+                                }
                             }
                         }
                         return Ok(());
@@ -825,8 +851,8 @@ impl<M: Module> FnLower<'_, M> {
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_net_connect_start" || n == "__rnx_net_recv_or_wait" || n == "__rnx_net_send_or_wait" || n == "__rnx_net_recv_get" || n == "__rnx_net_listener_bind" || n == "__rnx_tls_connect_start" || n == "__rnx_tls_recv_or_wait" || n == "__rnx_tls_send_or_wait" || n == "__rnx_tls_recv_get" => {
-                        let fid = if n == "__rnx_net_connect_start" { self.net_connect } else if n == "__rnx_net_recv_or_wait" { self.net_recv_wait } else if n == "__rnx_net_recv_get" { self.net_recv_get } else if n == "__rnx_net_listener_bind" { self.net_listener_bind } else if n == "__rnx_tls_connect_start" { self.tls_connect_start } else if n == "__rnx_tls_recv_or_wait" { self.tls_recv_wait } else if n == "__rnx_tls_recv_get" { self.tls_recv_get } else if n == "__rnx_tls_send_or_wait" { self.tls_send_wait } else { self.net_send_wait };
+                    CallTarget::Builtin(n) if n == "__rnx_net_connect_start" || n == "__rnx_net_recv_or_wait" || n == "__rnx_net_send_or_wait" || n == "__rnx_net_send_buf" || n == "__rnx_net_recv_get" || n == "__rnx_net_listener_bind" || n == "__rnx_tls_connect_start" || n == "__rnx_tls_recv_or_wait" || n == "__rnx_tls_send_or_wait" || n == "__rnx_tls_recv_get" => {
+                        let fid = if n == "__rnx_net_connect_start" { self.net_connect } else if n == "__rnx_net_recv_or_wait" { self.net_recv_wait } else if n == "__rnx_net_recv_get" { self.net_recv_get } else if n == "__rnx_net_send_buf" { self.net_send_buf } else if n == "__rnx_net_listener_bind" { self.net_listener_bind } else if n == "__rnx_tls_connect_start" { self.tls_connect_start } else if n == "__rnx_tls_recv_or_wait" { self.tls_recv_wait } else if n == "__rnx_tls_recv_get" { self.tls_recv_get } else if n == "__rnx_tls_send_or_wait" { self.tls_send_wait } else { self.net_send_wait };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
@@ -844,6 +870,22 @@ impl<M: Module> FnLower<'_, M> {
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
                             self.set(b, *d, r);
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if n == "__rnx_net_recv_array" => {
+                        let callee = self.module.declare_func_in_func(self.net_recv_array, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, r);
+                            let rc = self.module.declare_func_in_func(self.retain, &mut b.func);
+                            b.ins().call(rc, &[r]);
+                            self.own(*d);
+                            if let Some(LirType::Array(inner)) = self.ftypes.get(*d as usize).cloned() {
+                                self.track_array(b, r, &inner)?;
+                            }
                         }
                         return Ok(());
                     }
@@ -1450,7 +1492,7 @@ impl<M: Module> FnLower<'_, M> {
                         let val_off = b.ins().iadd_imm_u(cap_bytes, 16);
                         let val_addr = b.ins().iadd(bptr, val_off);
                         let packed = b.ins().load(types::I64, MemFlagsData::trusted(), val_addr, 0);
-                        let gcallee = self.module.declare_func_in_func(self.genref_get, &mut b.func);
+                        let gcallee = self.module.declare_func_in_func(self.genref_get_borrowed, &mut b.func);
                         let gin = b.ins().call(gcallee, &[packed]);
                         let gval = b.inst_results(gin)[0];
                         let resolved = b.ins().select(is_decay, gval, packed);

@@ -19,13 +19,16 @@ pub(super) struct FnCx<'ctx> {
     pub(super) fresh_array_root: BTreeMap<Local, Local>,
     pub(super) induction_adds: BTreeSet<(usize, usize, Local, Local, Local)>,
     pub(super) induction_ranges: BTreeMap<Local, inkwell::values::MetadataValue<'ctx>>,
+    pub(super) nonzero_divisors: BTreeSet<Local>,
     pub(super) exact_trips: Vec<(usize, usize, u32)>,
     pub(super) builder: Builder<'ctx>,
-    pub(super) funcs: BTreeMap<String, FunctionValue<'ctx>>,
+    pub(super) funcs: Arc<BTreeMap<String, FunctionValue<'ctx>>>,
+    pub(super) funcs_overlay: Arc<BTreeMap<String, FunctionValue<'ctx>>>,
     pub(super) alloc: FunctionValue<'ctx>,
     pub(super) release: FunctionValue<'ctx>,
     pub(super) genref_create: FunctionValue<'ctx>,
     pub(super) genref_get: FunctionValue<'ctx>,
+    pub(super) genref_get_borrowed: FunctionValue<'ctx>,
     pub(super) genref_invalidate: FunctionValue<'ctx>,
     pub(super) retain: FunctionValue<'ctx>,
     pub(super) concat: FunctionValue<'ctx>,
@@ -98,6 +101,7 @@ pub(super) struct FnCx<'ctx> {
     pub(super) file_from_handle: FunctionValue<'ctx>,
     pub(super) io_is_tty: FunctionValue<'ctx>,
     pub(super) io_winsize: FunctionValue<'ctx>,
+    pub(super) io_read_line: FunctionValue<'ctx>,
     pub(super) io_set_raw: FunctionValue<'ctx>,
     pub(super) io_warn_missing_arg: FunctionValue<'ctx>,
     pub(super) uefi_println: FunctionValue<'ctx>,
@@ -152,6 +156,7 @@ pub(super) struct FnCx<'ctx> {
     pub(super) env_count: FunctionValue<'ctx>,
     pub(super) env_args_get: FunctionValue<'ctx>,
     pub(super) env_get: FunctionValue<'ctx>,
+    pub(super) env_has: FunctionValue<'ctx>,
     pub(super) env_set: FunctionValue<'ctx>,
     pub(super) env_cwd: FunctionValue<'ctx>,
     pub(super) host_version: FunctionValue<'ctx>,
@@ -162,6 +167,8 @@ pub(super) struct FnCx<'ctx> {
     pub(super) net_recv_wait: FunctionValue<'ctx>,
     pub(super) net_send_wait: FunctionValue<'ctx>,
     pub(super) net_recv_get: FunctionValue<'ctx>,
+    pub(super) net_send_buf: FunctionValue<'ctx>,
+    pub(super) net_recv_array: FunctionValue<'ctx>,
     pub(super) net_error_text: FunctionValue<'ctx>,
     pub(super) net_close: FunctionValue<'ctx>,
     pub(super) net_listener_bind: FunctionValue<'ctx>,
@@ -297,8 +304,8 @@ pub(super) struct FnCx<'ctx> {
     pub(super) math_ceil: FunctionValue<'ctx>,
     pub(super) math_round: FunctionValue<'ctx>,
     pub(super) math_log: FunctionValue<'ctx>,
-    pub(super) strings: BTreeMap<String, inkwell::values::GlobalValue<'ctx>>,
-    pub(super) bytes_fns: BTreeMap<String, FunctionValue<'ctx>>,
+    pub(super) strings: Arc<BTreeMap<String, inkwell::values::GlobalValue<'ctx>>>,
+    pub(super) bytes_fns: Arc<BTreeMap<String, FunctionValue<'ctx>>>,
     pub(super) locals: Vec<inkwell::values::PointerValue<'ctx>>,
     pub(super) blocks: Vec<inkwell::basic_block::BasicBlock<'ctx>>,
     pub(super) stack_slots: Vec<inkwell::values::PointerValue<'ctx>>,
@@ -317,6 +324,15 @@ pub(super) struct FnCx<'ctx> {
     pub(super) in_enum_dtor: bool,
     pub(super) defers: Vec<Vec<Instr>>,
     pub(super) defer_base: Option<inkwell::values::PointerValue<'ctx>>,
+}
+
+impl<'ctx> FnCx<'ctx> {
+    pub(super) fn func_get(&self, name: &str) -> Option<FunctionValue<'ctx>> {
+        self.funcs_overlay
+            .get(name)
+            .copied()
+            .or_else(|| self.funcs.get(name).copied())
+    }
 }
 
 pub(super) fn lower_instr(

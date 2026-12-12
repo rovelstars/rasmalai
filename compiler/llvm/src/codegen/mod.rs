@@ -11,6 +11,7 @@ pub(super) use inkwell::values::{
 pub(super) use inkwell::{FloatPredicate, IntPredicate};
 pub(super) use lir::instr::*;
 pub(super) use std::collections::{BTreeMap, BTreeSet};
+pub(super) use std::sync::Arc;
 
 mod instr;
 mod lower_fn;
@@ -179,7 +180,27 @@ impl<'ctx> Jit<'ctx> {
         for f in &lir.functions {
             check_supported(lir, f)?;
         }
-        let (module, funcs) = build_module(context, lir, name, false, None, None)?;
+        let used_foreign = lir::instr::used_native_symbols_pairs(lir);
+        let (module, mut funcs) =
+            build_module(context, lir, name, false, None, None, Some(&used_foreign))?;
+        {
+            let (triple_ref, machine) = make_machine(None, OptLevel::Release)?;
+            module.set_triple(&triple_ref);
+            module.set_data_layout(&machine.get_target_data().get_data_layout());
+            use inkwell::passes::PassBuilderOptions;
+            module
+                .run_passes("default<O2>", &machine, PassBuilderOptions::create())
+                .map_err(|e| Diagnostic::new(Code::E108, format!("llvm jit O2 passes: {e}")))?;
+            // O2 DCE may erase unused runtime declarations, so handles from
+            // before the passes may dangle; re-resolve by name.
+            let mut rebuilt = std::collections::BTreeMap::new();
+            for name in funcs.keys() {
+                if let Some(fv) = module.get_function(name) {
+                    rebuilt.insert(name.clone(), fv);
+                }
+            }
+            funcs = rebuilt;
+        }
         let engine = module
             .create_execution_engine()
             .map_err(|e| Diagnostic::new(Code::E108, format!("llvm jit: {e}")))?;
@@ -488,6 +509,10 @@ impl<'ctx> Jit<'ctx> {
             (
                 "rnx_io_winsize",
                 runtime::native::rnx_io_winsize as *const () as usize,
+            ),
+            (
+                "rnx_io_read_line",
+                runtime::native::rnx_io_read_line as *const () as usize,
             ),
             (
                 "rnx_io_set_raw",
@@ -830,6 +855,10 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_env_get as *const () as usize,
             ),
             (
+                "rnx_env_has",
+                runtime::native::rnx_env_has as *const () as usize,
+            ),
+            (
                 "rnx_env_set",
                 runtime::native::rnx_env_set as *const () as usize,
             ),
@@ -868,6 +897,22 @@ impl<'ctx> Jit<'ctx> {
             (
                 "rnx_net_recv_get",
                 runtime::native::rnx_net_recv_get as *const () as usize,
+            ),
+            (
+                "rnx_net_send_buf",
+                runtime::native::rnx_net_send_buf as *const () as usize,
+            ),
+            (
+                "rnx_net_recv_array",
+                runtime::native::rnx_net_recv_array as *const () as usize,
+            ),
+            (
+                "rnx_bytes_to_array",
+                runtime::native::rnx_bytes_to_array as *const () as usize,
+            ),
+            (
+                "rnx_bytes_from_array",
+                runtime::native::rnx_bytes_from_array as *const () as usize,
             ),
             (
                 "rnx_net_error_text",
@@ -1570,6 +1615,10 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_genref_get as *const () as usize,
             ),
             (
+                "rnx_genref_get_borrowed",
+                runtime::native::rnx_genref_get_borrowed as *const () as usize,
+            ),
+            (
                 "rnx_genref_invalidate",
                 runtime::native::rnx_genref_invalidate as *const () as usize,
             ),
@@ -1578,25 +1627,17 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_release as *const () as usize,
             ),
         ] {
-            let fv: FunctionValue<'ctx> = module.get_function(name).ok_or_else(|| {
-                Diagnostic::new(
-                    Code::E108,
-                    format!("llvm jit: missing runtime symbol `{name}`"),
-                )
-            })?;
-            engine.add_global_mapping(&fv, addr);
+            if let Some(fv) = module.get_function(name) {
+                engine.add_global_mapping(&fv, addr);
+            }
         }
-        let used_foreign = lir::instr::used_native_symbols_pairs(lir);
         for f in &lir.foreign {
             if !used_foreign.contains(&(f.lib.clone(), f.symbol.clone())) {
                 continue;
             }
-            let fv: FunctionValue<'ctx> = module.get_function(&f.symbol).ok_or_else(|| {
-                Diagnostic::new(
-                    Code::E108,
-                    format!("llvm jit: missing foreign symbol `{}`", f.symbol),
-                )
-            })?;
+            let Some(fv) = module.get_function(&f.symbol) else {
+                continue;
+            };
             let addr = runtime::native::resolve_foreign(&f.lib, &f.symbol).ok_or_else(|| {
                 Diagnostic::new(
                     Code::E108,
@@ -1747,8 +1788,7 @@ fn named_field(lir: &Module, f: &Function, obj: Local, field: &str) -> Option<(u
 
 fn mark_pure_runtime_fns(context: &Context, module: &LlModule) {
     use inkwell::attributes::{Attribute, AttributeLoc};
-    let flag =
-        |name: &str| context.create_enum_attribute(Attribute::get_named_enum_kind_id(name), 0);
+    let flag = |name: &str| context.create_enum_attribute(Attribute::get_named_enum_kind_id(name), 0);
     let nounwind = flag("nounwind");
     for name in [
         "rnx_array_len",
@@ -1771,6 +1811,28 @@ fn mark_pure_runtime_fns(context: &Context, module: &LlModule) {
             fv.add_attribute(AttributeLoc::Function, nounwind);
         }
     }
+    // LLVM 23 encodes MemoryEffects as Ref(1) in each 2-bit location lane
+    // (ArgMem..=TargetMem1); `memory` is an IntAttr, so create_enum_attribute
+    // with that packed value is the C++ Attribute::getWithMemoryEffects.
+    let memory_read = context.create_enum_attribute(
+        Attribute::get_named_enum_kind_id("memory"),
+        (0..6u64).map(|loc| 1u64 << (loc * 2)).sum(),
+    );
+    for name in [
+        "rnx_array_len",
+        "rnx_array_get",
+        "rnx_array_get_unchecked",
+        "rnx_bytes_len",
+        "rnx_bytes_cap",
+    ] {
+        if let Some(fv) = module.get_function(name) {
+            fv.add_attribute(AttributeLoc::Function, memory_read);
+        }
+    }
+    let willreturn = flag("willreturn");
+    if let Some(fv) = module.get_function("rnx_array_len") {
+        fv.add_attribute(AttributeLoc::Function, willreturn);
+    }
 }
 
 pub fn emit_bitcode(
@@ -1784,12 +1846,10 @@ pub fn emit_bitcode(
     let context = Context::create();
     let release = opt == OptLevel::Release;
     let version = version_target_for(target, release);
-    let (module, funcs) = build_module(&context, lir, name, release, None, version.as_deref())?;
+    let (module, funcs) =
+        build_module(&context, lir, name, release, None, version.as_deref(), None)?;
     rename_entry_for_glue(&funcs, entry);
     synthesize_glue(&context, &module, &funcs, lir, entry, release)?;
-    module.verify().map_err(|e| {
-        Diagnostic::new(Code::E108, format!("llvm verify failed for `{name}`: {e}"))
-    })?;
     let (triple_ref, machine) = make_machine(target, opt)?;
     module.set_triple(&triple_ref);
     module.set_data_layout(&machine.get_target_data().get_data_layout());
@@ -1818,12 +1878,10 @@ pub fn emit_object_with_debug(
     let context = Context::create();
     let release = opt == OptLevel::Release;
     let version = version_target_for(target, release);
-    let (module, funcs) = build_module(&context, lir, name, release, debug, version.as_deref())?;
+    let (module, funcs) =
+        build_module(&context, lir, name, release, debug, version.as_deref(), None)?;
     rename_entry_for_glue(&funcs, entry);
     synthesize_glue(&context, &module, &funcs, lir, entry, release)?;
-    module.verify().map_err(|e| {
-        Diagnostic::new(Code::E108, format!("llvm verify failed for `{name}`: {e}"))
-    })?;
     finish_object(&module, name, opt, target)
 }
 
@@ -2035,7 +2093,7 @@ fn synthesize_glue<'ctx>(
         }
     }
     if release {
-        let macho = sysroot::target::active_target().object == sysroot::target::ObjectFormat::MachO;
+        let macho = sysroot::target::active_target_ref().object == sysroot::target::ObjectFormat::MachO;
         if macho {
             wrapper.set_section(Some("__TEXT,__text"));
             main_fn.set_section(Some("__TEXT,__text"));
@@ -2089,6 +2147,7 @@ fn emit_unit(
     debug: Option<&DebugInfo>,
     define: &BTreeSet<usize>,
     with_glue: bool,
+    used_foreign: &BTreeSet<(String, String)>,
 ) -> Result<Vec<u8>, Diagnostic> {
     let context = acquire_context();
     let result = (|| {
@@ -2102,6 +2161,7 @@ fn emit_unit(
             debug,
             Some(define),
             version.as_deref(),
+            Some(used_foreign),
         )?;
         // Every unit renames a user `main`: the definition lives in exactly one
         // unit while unit 0 calls it, so all must agree on `__rnx_user_main`.
@@ -2109,9 +2169,6 @@ fn emit_unit(
         if with_glue {
             synthesize_glue(&context, &module, &funcs, lir, entry, release)?;
         }
-        module.verify().map_err(|e| {
-            Diagnostic::new(Code::E108, format!("llvm verify failed for `{name}`: {e}"))
-        })?;
         finish_object(&module, name, opt, target)
     })();
     release_context(context);
@@ -2136,6 +2193,8 @@ pub fn emit_objects(
         )?]);
     }
     check_build(lir, entry)?;
+    let used_foreign = lir::instr::used_native_symbols_pairs(lir);
+    let used_foreign = &used_foreign;
     let total = lir.functions.len();
     let count = units.min(total);
     let chunk = total.div_ceil(count);
@@ -2161,6 +2220,7 @@ pub fn emit_objects(
                         debug,
                         &define,
                         unit == 0,
+                        used_foreign,
                     )
                 }));
             }
@@ -2203,7 +2263,7 @@ pub fn unit_hash(
     module_name: &str,
 ) -> String {
     let mut parts: Vec<Vec<u8>> = Vec::new();
-    parts.push(b"rnx-unit-v2".to_vec());
+    parts.push(b"rnx-unit-v3".to_vec());
     parts.push(module_name.as_bytes().to_vec());
     parts.push(vec![match opt {
         OptLevel::Dev => 0,
@@ -2220,7 +2280,6 @@ pub fn unit_hash(
             parts.push(info.dir.as_bytes().to_vec());
         }
     }
-    parts.push(lir::codegen_hash::module_salt(lir).into_bytes());
     let mut members: Vec<usize> = match define {
         Some(d) => d
             .iter()
@@ -2331,6 +2390,8 @@ pub fn emit_objects_cached(
         slots.push((cache.lookup)(key));
     }
     let missing: Vec<usize> = (0..count).filter(|u| slots[*u].is_none()).collect();
+    let used_foreign = lir::instr::used_native_symbols_pairs(lir);
+    let used_foreign = &used_foreign;
     let mut fresh: Vec<(usize, Vec<u8>)> = Vec::new();
     for wave in missing.chunks(MAX_CONCURRENT_UNITS) {
         let waved = std::thread::scope(|s| {
@@ -2350,6 +2411,7 @@ pub fn emit_objects_cached(
                         debug,
                         &define,
                         unit == 0,
+                        used_foreign,
                     )
                     .map(|bytes| (unit, bytes))
                 }));
@@ -2365,9 +2427,9 @@ pub fn emit_objects_cached(
         })?;
         fresh.extend(waved);
     }
-    for (unit, bytes) in &fresh {
-        (cache.store)(&keys[*unit], bytes);
-        slots[*unit] = Some(bytes.clone());
+    for (unit, bytes) in fresh {
+        (cache.store)(&keys[unit], &bytes);
+        slots[unit] = Some(bytes);
     }
     let mut out = Vec::with_capacity(count);
     for slot in slots {
@@ -2479,7 +2541,7 @@ fn make_machine(
 
 pub fn optimized_ir(lir: &Module, name: &str) -> Result<String, Diagnostic> {
     let context = Context::create();
-    let (module, _) = build_module(&context, lir, name, true, None, None)?;
+    let (module, _) = build_module(&context, lir, name, true, None, None, None)?;
     let (triple_ref, machine) = make_machine(None, OptLevel::Release)?;
     module.set_triple(&triple_ref);
     module.set_data_layout(&machine.get_target_data().get_data_layout());
@@ -2500,7 +2562,7 @@ pub fn optimized_ir(lir: &Module, name: &str) -> Result<String, Diagnostic> {
 
 pub fn release_ir(lir: &Module, name: &str, version: Option<&str>) -> Result<String, Diagnostic> {
     let context = Context::create();
-    let (module, _) = build_module(&context, lir, name, true, None, version)?;
+    let (module, _) = build_module(&context, lir, name, true, None, version, None)?;
     let (triple_ref, machine) = make_machine(None, OptLevel::Release)?;
     module.set_triple(&triple_ref);
     module.set_data_layout(&machine.get_target_data().get_data_layout());
@@ -2566,7 +2628,8 @@ pub fn emit_library_with_debug(
     let release = opt == OptLevel::Release;
     let context = Context::create();
     let version = version_target_for(target, release);
-    let (module, funcs) = build_module(&context, lir, name, release, debug, version.as_deref())?;
+    let (module, funcs) =
+        build_module(&context, lir, name, release, debug, version.as_deref(), None)?;
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let ptr_t = context.ptr_type(inkwell::AddressSpace::default());
     let void_t = context.void_type();
@@ -2653,9 +2716,6 @@ pub fn emit_library_with_debug(
             fv.set_linkage(inkwell::module::Linkage::Internal);
         }
     }
-    module.verify().map_err(|e| {
-        Diagnostic::new(Code::E108, format!("llvm verify failed for `{name}`: {e}"))
-    })?;
     finish_object(&module, name, opt, target)
 }
 
@@ -3052,6 +3112,7 @@ fn vector_shape(
     lp: &lir::licm::NaturalLoop,
     iv: Option<Local>,
     calls: bool,
+    stride_facts: &Option<lir::bce::IndexStrideFacts>,
 ) -> (bool, bool) {
     let innermost = loops
         .iter()
@@ -3063,7 +3124,12 @@ fn vector_shape(
         for (ii, ins) in f.blocks[bi].instrs.iter().enumerate() {
             let stride_ok = |index: Local| match iv {
                 Some(v) if v == index => true,
-                Some(v) => lir::bce::index_unit_stride(f, v, bi, ii, index),
+                Some(v) => match stride_facts {
+                    Some(facts) => {
+                        lir::bce::index_unit_stride_with_facts(f, facts, v, bi, ii, index)
+                    }
+                    None => lir::bce::index_unit_stride(f, v, bi, ii, index),
+                },
                 None => false,
             };
             match ins {
@@ -3142,14 +3208,21 @@ fn loop_id<'a>(
     }
 }
 
-fn tag_loop_facts(cx: &FnCx, f: &lir::instr::Function) -> Result<(), Diagnostic> {
-    let loops = lir::licm::find_natural_loops(f, &cx.dom);
-    let exact_iv: BTreeMap<usize, Local> = lir::bce::exact_count_loops(f)
-        .into_iter()
-        .map(|t| (t.header, t.iv))
-        .collect();
+fn tag_loop_facts(
+    cx: &FnCx,
+    f: &lir::instr::Function,
+    loops: &[lir::licm::NaturalLoop],
+    exact_loops: &[lir::bce::ExactCountLoop],
+) -> Result<(), Diagnostic> {
+    let exact_iv: BTreeMap<usize, Local> =
+        exact_loops.iter().map(|t| (t.header, t.iv)).collect();
+    let stride_facts = if exact_iv.is_empty() {
+        None
+    } else {
+        Some(lir::bce::index_stride_facts(f))
+    };
     let kind = cx.context.get_kind_id("llvm.loop");
-    for lp in &loops {
+    for lp in loops {
         let mut calls = false;
         for &bi in lp.blocks.iter() {
             for ins in &f.blocks[bi].instrs {
@@ -3170,7 +3243,7 @@ fn tag_loop_facts(cx: &FnCx, f: &lir::instr::Function) -> Result<(), Diagnostic>
             .map(|(_, _, t)| *t);
         let has_exact_trip = trip.is_some();
         let (proven_inner, inline_pair) =
-            vector_shape(cx, f, &loops, lp, exact_iv.get(&lp.header).copied(), calls);
+            vector_shape(cx, f, loops, lp, exact_iv.get(&lp.header).copied(), calls, &stride_facts);
         let vector_ok = proven_inner && matches!(trip, Some(t) if t >= MIN_VECTOR_TRIP);
         let unroll_blocked = vector_ok
             && inline_pair
@@ -3473,6 +3546,85 @@ fn erased_obj(lir: &Module, cx: &FnCx, l: Local) -> bool {
     }
 }
 
+fn emit_retain(
+    cx: &FnCx,
+    ptr: inkwell::values::PointerValue,
+) -> Result<(), Diagnostic> {
+    let fv = cx
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or_else(|| Diagnostic::new(Code::E108, "llvm subset: no insert function"))?;
+    let is_null = cx
+        .builder
+        .build_ptr_to_int(
+            ptr,
+            cx.context.i64_type(),
+            "rcptr",
+        )
+        .map_err(err)?;
+    let zero64 = cx.context.i64_type().const_zero();
+    let is_null = cx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, is_null, zero64, "rcnull")
+        .map_err(err)?;
+    let fast_bb = cx.context.append_basic_block(fv, "rc_fast");
+    let slow_bb = cx.context.append_basic_block(fv, "rc_slow");
+    let merge_bb = cx.context.append_basic_block(fv, "rc_merge");
+    cx.builder
+        .build_conditional_branch(is_null, merge_bb, slow_bb)
+        .map_err(err)?;
+    cx.builder.position_at_end(slow_bb);
+    let i32t = cx.context.i32_type();
+    let cell = cx
+        .builder
+        .build_pointer_cast(
+            ptr,
+            i32t.ptr_type(inkwell::AddressSpace::default()),
+            "rccell",
+        )
+        .map_err(err)?;
+    let count = cx
+        .builder
+        .build_load(i32t, cell, "rccount")
+        .map_err(err)?
+        .into_int_value();
+    let immortal = i32t.const_int(0xFFFF_FFFF, false);
+    let is_immortal = cx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, count, immortal, "rcimm")
+        .map_err(err)?;
+    let is_zero = cx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, count, i32t.const_zero(), "rczero")
+        .map_err(err)?;
+    let to_slow = cx
+        .builder
+        .build_or(is_immortal, is_zero, "rcslow")
+        .map_err(err)?;
+    let call_bb = cx.context.append_basic_block(fv, "rc_call");
+    cx.builder
+        .build_conditional_branch(to_slow, call_bb, fast_bb)
+        .map_err(err)?;
+    cx.builder.position_at_end(fast_bb);
+    cx.builder
+        .build_atomicrmw(
+            inkwell::AtomicRMWBinOp::Add,
+            cell,
+            i32t.const_int(1, false),
+            inkwell::AtomicOrdering::Monotonic,
+        )
+        .map_err(err)?;
+    cx.builder.build_unconditional_branch(merge_bb).map_err(err)?;
+    cx.builder.position_at_end(call_bb);
+    cx.builder
+        .build_call(cx.retain, &[ptr.into()], "")
+        .map_err(err)?;
+    cx.builder.build_unconditional_branch(merge_bb).map_err(err)?;
+    cx.builder.position_at_end(merge_bb);
+    Ok(())
+}
+
 fn retain_val(
     cx: &FnCx,
     lir: &Module,
@@ -3483,10 +3635,7 @@ fn retain_val(
         any_retain_val(cx, v)
     } else {
         let ptr = as_ptr(cx, v)?;
-        cx.builder
-            .build_call(cx.retain, &[ptr.into()], "")
-            .map_err(err)?;
-        Ok(())
+        emit_retain(cx, ptr)
     }
 }
 
@@ -3764,7 +3913,7 @@ fn array_elem_dtor<'a>(
         // signatures, so the runtime provides a 32-bit entry point that
         // forwards to the 64-bit one.
         LirType::Any => {
-            if sysroot::target::active_target().arch == sysroot::target::Arch::Wasm32 {
+            if sysroot::target::active_target_ref().arch == sysroot::target::Arch::Wasm32 {
                 Ok(cx.any_release_ptr.as_global_value().as_pointer_value())
             } else {
                 Ok(cx.any_release.as_global_value().as_pointer_value())

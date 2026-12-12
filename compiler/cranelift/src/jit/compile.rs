@@ -26,7 +26,7 @@ fn fast_regalloc_isa() -> Option<cranelift_codegen::isa::OwnedTargetIsa> {
 struct CompiledFn {
     id: FuncId,
     alignment: u64,
-    bytes: Vec<u8>,
+    ctx: Context,
     relocs: Vec<ModuleReloc>,
     size: usize,
 }
@@ -37,13 +37,12 @@ fn compile_context(
     mut codegen_ctx: Context,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
 ) -> Result<CompiledFn, Diagnostic> {
-    let (alignment, bytes, size) = {
+    let (alignment, size) = {
         let compiled = codegen_ctx
             .compile(isa, &mut ControlPlane::default())
             .map_err(|e| Diagnostic::new(Code::E108, format!("define {name}: {e:?}")))?;
         (
             compiled.buffer.alignment as u64,
-            compiled.code_buffer().to_vec(),
             compiled.code_info().total_size as usize,
         )
     };
@@ -58,7 +57,7 @@ fn compile_context(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(CompiledFn { id, alignment, bytes, relocs, size })
+    Ok(CompiledFn { id, alignment, ctx: codegen_ctx, relocs, size })
 }
 
 impl Jit {
@@ -109,6 +108,7 @@ impl Jit {
         builder.symbol("rnx_release", runtime::native::rnx_release as *const u8);
         builder.symbol("rnx_genref_create", runtime::native::rnx_genref_create as *const u8);
         builder.symbol("rnx_genref_get", runtime::native::rnx_genref_get as *const u8);
+        builder.symbol("rnx_genref_get_borrowed", runtime::native::rnx_genref_get_borrowed as *const u8);
         builder.symbol(
             "rnx_genref_invalidate",
             runtime::native::rnx_genref_invalidate as *const u8,
@@ -192,6 +192,7 @@ impl Jit {
         builder.symbol("rnx_note_fields", runtime::native::rnx_note_fields as *const u8);
         builder.symbol("rnx_note_enum", runtime::native::rnx_note_enum as *const u8);
         builder.symbol("rnx_io_winsize", runtime::native::rnx_io_winsize as *const u8);
+        builder.symbol("rnx_io_read_line", runtime::native::rnx_io_read_line as *const u8);
         builder.symbol("rnx_io_set_raw", runtime::native::rnx_io_set_raw as *const u8);
         builder.symbol(
             "rnx_io_warn_missing_arg",
@@ -307,6 +308,7 @@ impl Jit {
         builder.symbol("rnx_env_args_count", runtime::native::rnx_env_args_count as *const u8);
         builder.symbol("rnx_env_args_get", runtime::native::rnx_env_args_get as *const u8);
         builder.symbol("rnx_env_get", runtime::native::rnx_env_get as *const u8);
+        builder.symbol("rnx_env_has", runtime::native::rnx_env_has as *const u8);
         builder.symbol("rnx_env_set", runtime::native::rnx_env_set as *const u8);
         builder.symbol("rnx_env_cwd", runtime::native::rnx_env_cwd as *const u8);
         builder.symbol("rnx_host_version", runtime::native::rnx_host_version as *const u8);
@@ -317,6 +319,10 @@ impl Jit {
         builder.symbol("rnx_net_recv_or_wait", runtime::native::rnx_net_recv_or_wait as *const u8);
         builder.symbol("rnx_net_send_or_wait", runtime::native::rnx_net_send_or_wait as *const u8);
         builder.symbol("rnx_net_recv_get", runtime::native::rnx_net_recv_get as *const u8);
+        builder.symbol("rnx_net_send_buf", runtime::native::rnx_net_send_buf as *const u8);
+        builder.symbol("rnx_net_recv_array", runtime::native::rnx_net_recv_array as *const u8);
+        builder.symbol("rnx_bytes_to_array", runtime::native::rnx_bytes_to_array as *const u8);
+        builder.symbol("rnx_bytes_from_array", runtime::native::rnx_bytes_from_array as *const u8);
         builder.symbol("rnx_net_error_text", runtime::native::rnx_net_error_text as *const u8);
         builder.symbol("rnx_net_close", runtime::native::rnx_net_close as *const u8);
         builder.symbol("rnx_net_listener_bind", runtime::native::rnx_net_listener_bind as *const u8);
@@ -525,6 +531,9 @@ impl Jit {
         let genref_get = module
             .declare_function("rnx_genref_get", Linkage::Import, &genref_get_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_genref_get: {e}")))?;
+        let genref_get_borrowed = module
+            .declare_function("rnx_genref_get_borrowed", Linkage::Import, &genref_get_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_genref_get_borrowed: {e}")))?;
         let mut genref_inv_sig = Signature::new(host_call_conv());
         genref_inv_sig.params.push(AbiParam::new(types::I64));
         let genref_invalidate = module
@@ -861,6 +870,9 @@ impl Jit {
         let io_winsize = module
             .declare_function("rnx_io_winsize", Linkage::Import, &io_winsize_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_io_winsize: {e}")))?;
+        let io_read_line = module
+            .declare_function("rnx_io_read_line", Linkage::Import, &io_winsize_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_io_read_line: {e}")))?;
         let mut io_set_raw_sig = Signature::new(host_call_conv());
         io_set_raw_sig.params.push(AbiParam::new(types::I64));
         io_set_raw_sig.params.push(AbiParam::new(types::I64));
@@ -893,6 +905,8 @@ impl Jit {
             ("rnx_bytes_len", &str1_sig),
             ("rnx_bytes_cap", &str1_sig),
             ("rnx_bytes_data", &str1_sig),
+            ("rnx_bytes_to_array", &str1_sig),
+            ("rnx_bytes_from_array", &str1_sig),
             ("rnx_bytes_free", &file_close_sig),
             ("rnx_bytes_read_u8", &str2_sig),
             ("rnx_bytes_read_i8", &str2_sig),
@@ -1033,6 +1047,12 @@ impl Jit {
         let env_get = module
             .declare_function("rnx_env_get", Linkage::Import, &env_str_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_env_get: {e}")))?;
+        let mut env_has_sig = Signature::new(host_call_conv());
+        env_has_sig.params.push(AbiParam::new(types::I64));
+        env_has_sig.returns.push(AbiParam::new(types::I8));
+        let env_has = module
+            .declare_function("rnx_env_has", Linkage::Import, &env_has_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_env_has: {e}")))?;
         let mut env_set_sig = Signature::new(host_call_conv());
         env_set_sig.params.push(AbiParam::new(types::I64));
         env_set_sig.params.push(AbiParam::new(types::I64));
@@ -1075,6 +1095,12 @@ impl Jit {
         let net_recv_get = module
             .declare_function("rnx_net_recv_get", Linkage::Import, &file_open_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_net_recv_get: {e}")))?;
+        let net_send_buf = module
+            .declare_function("rnx_net_send_buf", Linkage::Import, &file_open_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_net_send_buf: {e}")))?;
+        let net_recv_array = module
+            .declare_function("rnx_net_recv_array", Linkage::Import, &file_open_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_net_recv_array: {e}")))?;
         let net_error_text = module
             .declare_function("rnx_net_error_text", Linkage::Import, &env_get_arg_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_net_error_text: {e}")))?;
@@ -1643,6 +1669,7 @@ impl Jit {
             release,
             genref_create,
             genref_get,
+            genref_get_borrowed,
             genref_invalidate,
             retain,
             concat,
@@ -1683,6 +1710,7 @@ impl Jit {
             file_from_handle,
             io_is_tty,
             io_winsize,
+            io_read_line,
             io_set_raw,
             path_exists,
             path_remove,
@@ -1691,6 +1719,7 @@ impl Jit {
             env_count,
             env_args_get,
             env_get,
+            env_has,
             env_set,
             env_cwd,
             host_version,
@@ -1701,6 +1730,8 @@ impl Jit {
             net_recv_wait,
             net_send_wait,
             net_recv_get,
+            net_send_buf,
+            net_recv_array,
             net_error_text,
             net_close,
             net_listener_bind,
@@ -1868,94 +1899,108 @@ impl Jit {
         };
         let table_base = table.as_ref().map(|t| t.as_ptr() as usize).unwrap_or(0);
         let hot_ctx = HotCtx { sigs: &sigs, slots: &slots, table_base };
-        let mut prepared: Vec<(usize, &str, FuncId, Context, bool)> = Vec::with_capacity(lir.functions.len());
-        for (index, f) in lir.functions.iter().enumerate() {
-            let id = ids[&f.name];
-            let mut codegen_ctx = module.make_context();
-            codegen_ctx.func =
-                ClFunction::with_name_signature(UserFuncName::user(0, id.as_u32()), sigs[&id].clone());
-            let inner = Instant::now();
-            lower_fn(lir, f, ids, foreign_ids, rt, hot.then_some(hot_ctx), bytes_fns, statics, module, &mut codegen_ctx.func, ctx)?;
-            timings.clif_lower += inner.elapsed();
-            let instrs: usize = f.blocks.iter().map(|b| b.instrs.len()).sum();
-            prepared.push((index, f.name.as_str(), id, codegen_ctx, instrs > LARGE_FUNCTION_INSTRS));
-        }
-        if precompiled {
-            let isa = module.isa();
-            let oversized = prepared.iter().any(|p| p.4);
-            let fast_owned = if oversized { fast_regalloc_isa() } else { None };
-            let fast_isa = fast_owned.as_deref().filter(|fast| fast.triple() == isa.triple());
-            let inner = Instant::now();
-            let mut compiled: Vec<Option<CompiledFn>> = (0..lir.functions.len()).map(|_| None).collect();
-            // One oversized function dominates backend time; worker threads would
-            // only add allocator arenas without shortening its critical path.
-            let workers = if oversized {
-                1
-            } else {
-                jobs.max(1).min(lir.functions.len().max(1))
-            };
-            if workers <= 1 {
-                for (index, name, id, codegen_ctx, large) in prepared {
-                    let isa = if large { fast_isa.unwrap_or(isa) } else { isa };
-                    compiled[index] = Some(compile_context(name, id, codegen_ctx, isa)?);
-                }
-            } else {
-                let mut buckets: Vec<Vec<(usize, &str, FuncId, Context, bool)>> =
-                    (0..workers).map(|_| Vec::new()).collect();
-                for (position, item) in prepared.into_iter().enumerate() {
-                    buckets[position % workers].push(item);
-                }
-                std::thread::scope(|scope| -> Result<(), Diagnostic> {
-                    let mut handles = Vec::with_capacity(buckets.len());
-                    for (slot, bucket) in buckets.into_iter().enumerate() {
-                        let builder = std::thread::Builder::new()
-                            .name(format!("rnx-jit-{slot}"))
-                            .stack_size(8 * 1024 * 1024);
-                        let handle = builder
-                            .spawn_scoped(scope, move || {
-                                let mut out = Vec::with_capacity(bucket.len());
-                                for (index, name, id, codegen_ctx, large) in bucket {
-                                    let isa = if large { fast_isa.unwrap_or(isa) } else { isa };
-                                    out.push((index, compile_context(name, id, codegen_ctx, isa)?));
-                                }
-                                Ok::<_, Diagnostic>(out)
-                            })
-                            .map_err(|e| Diagnostic::new(Code::E108, format!("jit worker: {e}")))?;
-                        handles.push(handle);
-                    }
-                    for handle in handles {
-                        let out = handle
-                            .join()
-                            .map_err(|_| Diagnostic::new(Code::E108, "jit worker panicked"))??;
-                        for (index, code) in out {
-                            compiled[index] = Some(code);
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-            timings.clif_backend += inner.elapsed();
-            for (f, code) in lir.functions.iter().zip(compiled) {
-                let code = code.ok_or_else(|| {
-                    Diagnostic::new(Code::E108, format!("define {}: missing compiled body", f.name))
-                })?;
-                module
-                    .define_function_bytes(code.id, code.alignment, &code.bytes, &code.relocs)
-                    .map_err(|e| Diagnostic::new(Code::E108, format!("define {}: {e}", f.name)))?;
-                sizes.insert(f.name.clone(), code.size);
-            }
-        } else {
-            for (_, name, id, mut codegen_ctx, _) in prepared {
+        let mut fast_owned: Option<Option<cranelift_codegen::isa::OwnedTargetIsa>> = None;
+        for (chunk_index, chunk) in lir.functions.chunks(64).enumerate() {
+            let chunk_start = chunk_index * 64;
+            let mut prepared: Vec<(usize, &str, FuncId, Context, bool)> = Vec::with_capacity(chunk.len());
+            for (offset, f) in chunk.iter().enumerate() {
+                let index = chunk_start + offset;
+                let id = ids[&f.name];
+                let mut codegen_ctx = module.make_context();
+                codegen_ctx.func =
+                    ClFunction::with_name_signature(UserFuncName::user(0, id.as_u32()), sigs[&id].clone());
                 let inner = Instant::now();
-                module
-                    .define_function(id, &mut codegen_ctx)
-                    .map_err(|e| Diagnostic::new(Code::E108, format!("define {name}: {e}")))?;
+                lower_fn(lir, f, ids, foreign_ids, rt, hot.then_some(hot_ctx), bytes_fns, statics, module, &mut codegen_ctx.func, ctx)?;
+                timings.clif_lower += inner.elapsed();
+                let instrs: usize = f.blocks.iter().map(|b| b.instrs.len()).sum();
+                prepared.push((index, f.name.as_str(), id, codegen_ctx, instrs > LARGE_FUNCTION_INSTRS));
+            }
+            if precompiled {
+                let isa = module.isa();
+                let oversized = prepared.iter().any(|p| p.4);
+                let fast_isa = if oversized {
+                    fast_owned
+                        .get_or_insert_with(fast_regalloc_isa)
+                        .as_deref()
+                        .filter(|fast| fast.triple() == isa.triple())
+                } else {
+                    None
+                };
+                let inner = Instant::now();
+                let mut compiled: Vec<Option<CompiledFn>> = (0..chunk.len()).map(|_| None).collect();
+                let workers = if oversized {
+                    1
+                } else {
+                    jobs.max(1).min(chunk.len().max(1))
+                };
+                if workers <= 1 {
+                    for (index, name, id, codegen_ctx, large) in prepared {
+                        let isa = if large { fast_isa.unwrap_or(isa) } else { isa };
+                        compiled[index - chunk_start] = Some(compile_context(name, id, codegen_ctx, isa)?);
+                    }
+                } else {
+                    let mut buckets: Vec<Vec<(usize, &str, FuncId, Context, bool)>> =
+                        (0..workers).map(|_| Vec::new()).collect();
+                    for (position, item) in prepared.into_iter().enumerate() {
+                        buckets[position % workers].push(item);
+                    }
+                    std::thread::scope(|scope| -> Result<(), Diagnostic> {
+                        let mut handles = Vec::with_capacity(buckets.len());
+                        for (slot, bucket) in buckets.into_iter().enumerate() {
+                            let builder = std::thread::Builder::new()
+                                .name(format!("rnx-jit-{slot}"))
+                                .stack_size(8 * 1024 * 1024);
+                            let handle = builder
+                                .spawn_scoped(scope, move || {
+                                    let mut out = Vec::with_capacity(bucket.len());
+                                    for (index, name, id, codegen_ctx, large) in bucket {
+                                        let isa = if large { fast_isa.unwrap_or(isa) } else { isa };
+                                        out.push((index, compile_context(name, id, codegen_ctx, isa)?));
+                                    }
+                                    Ok::<_, Diagnostic>(out)
+                                })
+                                .map_err(|e| Diagnostic::new(Code::E108, format!("jit worker: {e}")))?;
+                            handles.push(handle);
+                        }
+                        for handle in handles {
+                            let out = handle
+                                .join()
+                                .map_err(|_| Diagnostic::new(Code::E108, "jit worker panicked"))??;
+                            for (index, code) in out {
+                                compiled[index - chunk_start] = Some(code);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
                 timings.clif_backend += inner.elapsed();
-                let size = codegen_ctx
-                    .compiled_code()
-                    .map(|c| c.code_info().total_size as usize)
-                    .unwrap_or(0);
-                sizes.insert(name.to_string(), size);
+                for (offset, f) in chunk.iter().enumerate() {
+                    let code = compiled[offset].take().ok_or_else(|| {
+                        Diagnostic::new(Code::E108, format!("define {}: missing compiled body", f.name))
+                    })?;
+                    let buffer: &[u8] = code
+                        .ctx
+                        .compiled_code()
+                        .map(|compiled| compiled.code_buffer())
+                        .unwrap_or(&[]);
+                    module
+                        .define_function_bytes(code.id, code.alignment, buffer, &code.relocs)
+                        .map_err(|e| Diagnostic::new(Code::E108, format!("define {}: {e}", f.name)))?;
+                    sizes.insert(f.name.clone(), code.size);
+                }
+            } else {
+                for (_, name, id, mut codegen_ctx, _) in prepared {
+                    let inner = Instant::now();
+                    module
+                        .define_function(id, &mut codegen_ctx)
+                        .map_err(|e| Diagnostic::new(Code::E108, format!("define {name}: {e}")))?;
+                    timings.clif_backend += inner.elapsed();
+                    let size = codegen_ctx
+                        .compiled_code()
+                        .map(|c| c.code_info().total_size as usize)
+                        .unwrap_or(0);
+                    sizes.insert(name.to_string(), size);
+                }
             }
         }
         Ok((slots, slot_names, table, sizes))
@@ -2357,6 +2402,7 @@ pub(super) fn lower_fn<M: Module>(
         release: rt.release,
         genref_create: rt.genref_create,
         genref_get: rt.genref_get,
+        genref_get_borrowed: rt.genref_get_borrowed,
         genref_invalidate: rt.genref_invalidate,
         retain: rt.retain,
         concat: rt.concat,
@@ -2397,6 +2443,7 @@ pub(super) fn lower_fn<M: Module>(
         file_from_handle: rt.file_from_handle,
         io_is_tty: rt.io_is_tty,
         io_winsize: rt.io_winsize,
+        io_read_line: rt.io_read_line,
         io_set_raw: rt.io_set_raw,
         path_exists: rt.path_exists,
         path_remove: rt.path_remove,
@@ -2405,6 +2452,7 @@ pub(super) fn lower_fn<M: Module>(
         env_count: rt.env_count,
         env_args_get: rt.env_args_get,
         env_get: rt.env_get,
+        env_has: rt.env_has,
         env_set: rt.env_set,
         env_cwd: rt.env_cwd,
         host_version: rt.host_version,
@@ -2415,6 +2463,8 @@ pub(super) fn lower_fn<M: Module>(
         net_recv_wait: rt.net_recv_wait,
         net_send_wait: rt.net_send_wait,
         net_recv_get: rt.net_recv_get,
+        net_send_buf: rt.net_send_buf,
+        net_recv_array: rt.net_recv_array,
         net_error_text: rt.net_error_text,
         net_close: rt.net_close,
         net_listener_bind: rt.net_listener_bind,

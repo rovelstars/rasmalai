@@ -598,7 +598,16 @@ fn got_or_plt_addr(g: &Graph, layout: &Layout, t: &crate::core::graph::TargetSym
 }
 
 fn plt_entry_addr(g: &Graph, layout: &Layout, name: &str, ifunc: bool) -> u64 {
-    let pos = g.plt.iter().filter(|s| s.ifunc == ifunc).position(|s| s.name == name).unwrap_or(0) as u64;
+    let pos = match g.plt_pos.get(name) {
+        Some(&(p, f)) if f == ifunc => p as u64,
+        Some(_) => 0,
+        None => g
+            .plt
+            .iter()
+            .filter(|s| s.ifunc == ifunc)
+            .position(|s| s.name == name)
+            .unwrap_or(0) as u64,
+    };
     if ifunc {
         layout.iplt_addr + pos * 16
     } else {
@@ -1316,15 +1325,7 @@ pub fn emit_tables(
 }
 
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    fn process_block(h: &mut [u32; 5], chunk: &[u8]) {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
@@ -1357,6 +1358,21 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
         h[2] = h[2].wrapping_add(c);
         h[3] = h[3].wrapping_add(d);
         h[4] = h[4].wrapping_add(e);
+    }
+    let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks {
+        process_block(&mut h, chunk);
+    }
+    let rem = chunks.remainder();
+    let mut block = [0u8; 128];
+    block[..rem.len()].copy_from_slice(rem);
+    block[rem.len()] = 0x80;
+    let tail_len = if rem.len() < 56 { 64 } else { 128 };
+    block[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
+    for chunk in block[..tail_len].chunks_exact(64) {
+        process_block(&mut h, chunk);
     }
     let mut out = [0u8; 20];
     for (i, v) in h.iter().enumerate() {

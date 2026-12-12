@@ -279,6 +279,7 @@ pub(super) fn lower_arith(
                 let b = load(cx, *rhs)?;
                 let i64t = cx.context.i64_type();
                 let zero = i64t.const_zero();
+                if !cx.nonzero_divisors.contains(rhs) {
                 let is_zero = cx
                     .builder
                     .build_int_compare(IntPredicate::EQ, b, zero, "divz")
@@ -322,6 +323,7 @@ pub(super) fn lower_arith(
                     cx.builder.build_return(Some(&agg)).map_err(err)?;
                 }
                 cx.builder.position_at_end(cont_bb);
+                }
                 if matches!(kind, NumKind::UInt) {
                     let v = match op {
                         ArithOp::Div => cx

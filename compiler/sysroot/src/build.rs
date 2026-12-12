@@ -169,7 +169,7 @@ pub fn build(target: &Target, out: &Path, options: &BuildOptions) -> Result<Buil
     write_manifest(&manifest_path, &manifest(&placeholder()))?;
     let digest = pack::Pack::digest(out).map_err(|e| e.diagnostic())?;
     write_manifest(&manifest_path, &manifest(&digest))?;
-    let pack = Pack::load(out).map_err(|e| e.diagnostic())?;
+    let pack = Pack::load_structural(out).map_err(|e| e.diagnostic())?;
     Ok(BuiltPack {
         dir: out.to_path_buf(),
         digest,

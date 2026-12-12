@@ -369,7 +369,6 @@ const MACOS_CAPABILITIES: &[Capability] = &[
 const UEFI_CAPABILITIES: &[Capability] = &[
     Capability::Alloc,
     Capability::Console,
-    Capability::Clock,
     Capability::Firmware,
 ];
 
@@ -651,22 +650,34 @@ pub fn accepted_triples() -> Vec<&'static str> {
         .collect()
 }
 
-static ACTIVE_TARGET: Mutex<Option<Target>> = Mutex::new(None);
+static ACTIVE_TARGET: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+static TEST_ACTIVE_TARGET: Mutex<Option<Target>> = Mutex::new(None);
 
 pub fn set_active_target(target: Target) {
-    *ACTIVE_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
+    #[cfg(test)]
+    {
+        *TEST_ACTIVE_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(target.clone());
+    }
+    let _ = ACTIVE_TARGET.set(target);
+}
+
+pub fn active_target_ref() -> &'static Target {
+    #[cfg(test)]
+    {
+        let guard = TEST_ACTIVE_TARGET.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(target) = guard.as_ref() {
+            return Box::leak(Box::new(target.clone()));
+        }
+    }
+    ACTIVE_TARGET.get_or_init(|| {
+        Target::host().unwrap_or_else(|_| Target::all()[0].clone())
+    })
 }
 
 pub fn active_target() -> Target {
-    let mut active = ACTIVE_TARGET.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(target) = active.as_ref() {
-        return target.clone();
-    }
-    // The descriptor table is a fixed non-empty list, so the fallback only
-    // covers hosts without a built-in descriptor.
-    let target = Target::host().unwrap_or_else(|_| Target::all()[0].clone());
-    *active = Some(target.clone());
-    target
+    active_target_ref().clone()
 }
 
 pub fn select_target(
@@ -773,7 +784,7 @@ mod tests {
                 .iter()
                 .map(|c| c.as_str())
                 .collect::<Vec<_>>(),
-            vec!["alloc", "console", "clock", "firmware"]
+            vec!["alloc", "console", "firmware"]
         );
         let wasi = Target::parse("wasm32-unknown-wasi").unwrap();
         assert_eq!(wasi.tier, Tier::Three);

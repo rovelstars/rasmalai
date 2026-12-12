@@ -1,4 +1,20 @@
 use crate::LinkError;
+
+fn with_mapped_file<T>(
+    path: &Path,
+    f: impl FnOnce(&[u8]) -> Result<T, LinkError>,
+) -> Result<T, LinkError> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        LinkError::Native(format!("cannot read {}: {e}", path.display()))
+    })?;
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return f(&[]);
+    }
+    let map = unsafe { memmap2::Mmap::map(&file) }
+        .map_err(|e| LinkError::Native(format!("cannot read {}: {e}", path.display())))?;
+    f(&map)
+}
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -379,13 +395,13 @@ fn parse_object(label: &str, bytes: &[u8]) -> Result<Object, LinkError> {
     })
 }
 
-fn archive_members(bytes: &[u8], label: &str) -> Result<Vec<(String, Vec<u8>)>, LinkError> {
+fn archive_members<'a>(bytes: &'a [u8], label: &str) -> Result<Vec<(String, &'a [u8])>, LinkError> {
     if !bytes.starts_with(b"!<arch>\n") {
         return Err(unsupported(format!("{label}: not an archive")));
     }
     let mut out = Vec::new();
     let mut at = 8usize;
-    let mut long_names: Vec<u8> = Vec::new();
+    let mut long_names: &[u8] = &[];
     while at + 60 <= bytes.len() {
         let header = &bytes[at..at + 60];
         let raw_name = String::from_utf8_lossy(&header[0..16]).trim().to_string();
@@ -400,7 +416,7 @@ fn archive_members(bytes: &[u8], label: &str) -> Result<Vec<(String, Vec<u8>)>, 
         let name = if raw_name == "/" {
             String::new()
         } else if raw_name == "//" {
-            long_names = data.to_vec();
+            long_names = data;
             String::new()
         } else if let Some(off) = raw_name
             .strip_prefix('/')
@@ -416,7 +432,7 @@ fn archive_members(bytes: &[u8], label: &str) -> Result<Vec<(String, Vec<u8>)>, 
             raw_name.trim_end_matches('/').to_string()
         };
         if !name.is_empty() {
-            out.push((name, data.to_vec()));
+            out.push((name, data));
         }
         at = data_at + size;
         if at % 2 == 1 {
@@ -1740,28 +1756,23 @@ pub fn link(
     let mut pool = Vec::new();
     let mut imports = Vec::new();
     for input in inputs {
-        let (label, bytes) = match input {
-            PeInput::Object(bytes) => ("<object>".to_string(), bytes.clone()),
-            PeInput::ObjectPath(path) => (
-                path.display().to_string(),
-                std::fs::read(path).map_err(|e| {
-                    LinkError::Native(format!("cannot read {}: {e}", path.display()))
-                })?,
-            ),
-            PeInput::Library(bytes) => ("<library>".to_string(), bytes.clone()),
-            PeInput::LibraryPath(path) => (
-                path.display().to_string(),
-                std::fs::read(path).map_err(|e| {
-                    LinkError::Native(format!("cannot read {}: {e}", path.display()))
-                })?,
-            ),
-        };
         match input {
-            PeInput::Object(_) | PeInput::ObjectPath(_) => {
-                objects.push(parse_object(&label, &bytes)?);
+            PeInput::Object(bytes) => {
+                objects.push(parse_object("<object>", bytes)?);
             }
-            PeInput::Library(_) | PeInput::LibraryPath(_) => {
-                let library = parse_library(&label, &bytes)?;
+            PeInput::ObjectPath(path) => {
+                let label = path.display().to_string();
+                let object = with_mapped_file(path, |bytes| parse_object(&label, bytes))?;
+                objects.push(object);
+            }
+            PeInput::Library(bytes) => {
+                let library = parse_library("<library>", bytes)?;
+                imports.extend(library.imports);
+                pool.extend(library.objects);
+            }
+            PeInput::LibraryPath(path) => {
+                let label = path.display().to_string();
+                let library = with_mapped_file(path, |bytes| parse_library(&label, bytes))?;
                 imports.extend(library.imports);
                 pool.extend(library.objects);
             }

@@ -550,12 +550,16 @@ fn system_archive_in(sysroot: &Sysroot, triple: &str, family: Family, name: &str
 }
 
 fn load_archive_path_in(sysroot: &Sysroot, triple: &str, family: Family, path: &Path) -> Result<Vec<ArchiveInput<'static>>, LinkError> {
-    let bytes = std::fs::read(path).map_err(|e| LinkError::Io(format!("{}: {e}", path.display())))?;
-    if bytes.starts_with(b"!<arch>") {
-        let f = std::fs::File::open(path).map_err(|e| LinkError::Io(format!("{}: {e}", path.display())))?;
-        let map = unsafe { memmap2::Mmap::map(&f).map_err(|e| LinkError::Io(e.to_string()))? };
+    let f = std::fs::File::open(path).map_err(|e| LinkError::Io(format!("{}: {e}", path.display())))?;
+    if f.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
+        return Ok(Vec::new());
+    }
+    let map = unsafe { memmap2::Mmap::map(&f).map_err(|e| LinkError::Io(e.to_string()))? };
+    if map.starts_with(b"!<arch>") {
         return Ok(vec![ArchiveInput { label: path.display().to_string(), storage: Storage::Map(map), known_sha: None }]);
     }
+    drop(map);
+    let bytes = std::fs::read(path).map_err(|e| LinkError::Io(format!("{}: {e}", path.display())))?;
     let text = std::str::from_utf8(&bytes).map_err(|_| LinkError::Native(format!("{}: not an archive or linker script", path.display())))?;
     let mut out = Vec::new();
     for member in script_members(text, path)? {
@@ -628,7 +632,7 @@ fn script_members(text: &str, path: &Path) -> Result<Vec<String>, LinkError> {
     Ok(members)
 }
 
-fn member_symbols(bytes: &[u8], label: &str) -> Result<Vec<String>, LinkError> {
+pub(crate) fn member_symbols(bytes: &[u8], label: &str) -> Result<Vec<String>, LinkError> {
     let obj = Object::parse(bytes, label)?;
     let mut out = Vec::new();
     for (i, sym) in obj.symbols.iter().enumerate() {
@@ -985,10 +989,9 @@ fn static_link_inner(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cmdline_has_debug(objects: &[Input<'_>]) -> bool {
-    objects.iter().filter(|i| i.command_line).any(|input| {
-        Object::parse(input.storage.bytes(), &input.label).is_ok_and(|obj| {
+fn cmdline_has_debug_parsed(objects: &[Input<'_>], parsed: &BTreeMap<usize, Object>) -> bool {
+    objects.iter().enumerate().filter(|(_, i)| i.command_line).any(|(oi, _)| {
+        parsed.get(&oi).is_some_and(|obj| {
             (0..obj.sections.len())
                 .any(|si| obj.section_name(si).is_ok_and(|n| n.starts_with(".debug")))
         })
@@ -1023,9 +1026,17 @@ fn materialize_member<'a>(
 ) -> Result<(), LinkError> {
     let label = format!("{}({})", archives[ai].label, member_name);
     if live.is_none() {
-        let bytes = parsed_archives[ai].member_bytes(m)?.to_vec();
+        let (off, size) = parsed_archives[ai]
+            .member_range(m)
+            .ok_or_else(|| LinkError::Native(format!("{}: bad member index", archives[ai].label)))?;
+        let end = off.checked_add(size).ok_or_else(|| LinkError::Native(format!("{}: bad member size", archives[ai].label)))?;
+        let bytes: &'a [u8] = archives[ai]
+            .storage
+            .bytes()
+            .get(off..end)
+            .ok_or_else(|| LinkError::Native(format!("{}: member out of range", archives[ai].label)))?;
         let oi = objects.len();
-        let obj = Object::parse(&bytes, &label)?;
+        let obj = Object::parse(bytes, &label)?;
         if obj.machine != target.machine() {
             return Err(LinkError::Native(format!("{label}: unsupported machine type {}", obj.machine)));
         }
@@ -1040,7 +1051,8 @@ fn materialize_member<'a>(
                 }
             }
         }
-        objects.push(Input { label, command_line: false, storage: Storage::Heap(bytes) });
+        pulled_objs.insert(oi, obj);
+        objects.push(Input { label, command_line: false, storage: Storage::Borrowed(bytes) });
         obj_data.push(data);
         return Ok(());
     }
@@ -1098,18 +1110,33 @@ fn link_all<'a>(
     interp_path: &str,
     runpath: Option<&str>,
 ) -> Result<NativeStats, LinkError> {
-    let keep_debug = !strip && cmdline_has_debug(&objects);
+    let owned_bytes: Vec<Box<[u8]>> =
+        objects.iter().map(|input| input.storage.bytes().into()).collect();
+    let mut stored_objs: BTreeMap<usize, Object<'_>> = BTreeMap::new();
+    for (oi, input) in objects.iter().enumerate() {
+        if input.command_line
+            && let Ok(obj) = Object::parse(&owned_bytes[oi], &input.label)
+        {
+            stored_objs.insert(oi, obj);
+        }
+    }
+    let keep_debug = !strip && cmdline_has_debug_parsed(&objects, &stored_objs);
     let mut db = SymDb::new();
     seed_synthetics(&mut db);
     let mut winners: BTreeMap<String, usize> = BTreeMap::new();
     let mut obj_data = Vec::new();
+    let mut kept_objs: BTreeMap<usize, Object<'_>> = BTreeMap::new();
     let mut user_defined: BTreeSet<String> = BTreeSet::new();
     for (oi, input) in objects.iter().enumerate() {
-        let obj = Object::parse(input.storage.bytes(), &input.label)?;
+        let obj = match stored_objs.remove(&oi) {
+            Some(o) => o,
+            None => Object::parse(&owned_bytes[oi], &input.label)?,
+        };
         if obj.machine != target.machine() {
             return Err(LinkError::Native(format!("{}: unsupported machine type {}", input.label, obj.machine)));
         }
         let (data, defined, _) = graph::build_object(&obj, oi, &input.label, input.command_line, keep_debug, &mut db, &mut winners)?;
+        kept_objs.insert(oi, obj);
         obj_data.push(data);
         for d in defined {
             user_defined.insert(d);
@@ -1152,7 +1179,7 @@ fn link_all<'a>(
     let mut pulls: Vec<(u32, u32, usize, String)> = Vec::new();
     let mut pulled_objs: BTreeMap<usize, Object> = BTreeMap::new();
     let mut timers = PullTimers::default();
-    let mut pending: BTreeSet<String> = db.unresolved().into_iter().map(|(name, _)| name).collect();
+    let mut pending: BTreeSet<String> = user_unresolved.clone();
     let trusted: Option<Vec<(u32, u32, String)>> = match live.as_ref() {
         Some(plan) if plan.loaded => {
             let mut ord = Vec::with_capacity(plan.ordered_members().len());
@@ -1248,35 +1275,18 @@ fn link_all<'a>(
             timers.copy, timers.parse, timers.scan
         );
     }
-    let parsed: Vec<Object> = if pulled_objs.is_empty() {
-        tphase!("link-parse", {
-            use rayon::prelude::*;
-            objects
-                .par_iter()
-                .map(|input| Object::parse(input.storage.bytes(), &input.label))
-                .collect::<Result<Vec<_>, LinkError>>()
-        })?
-    } else {
-        tphase!("link-parse", {
-            use rayon::prelude::*;
-            let fresh_idx: Vec<usize> = (0..objects.len()).filter(|i| !pulled_objs.contains_key(i)).collect();
-            let fresh: Vec<(usize, Object)> = fresh_idx
-                .par_iter()
-                .map(|&i| Object::parse(objects[i].storage.bytes(), &objects[i].label).map(|o| (i, o)))
-                .collect::<Result<Vec<_>, LinkError>>()?;
-            let mut fresh_map: BTreeMap<usize, Object> = fresh.into_iter().collect();
-            let mut out: Vec<Object> = Vec::with_capacity(objects.len());
-            for i in 0..objects.len() {
-                if let Some(o) = pulled_objs.remove(&i) {
-                    out.push(o);
-                } else if let Some(o) = fresh_map.remove(&i) {
-                    out.push(o);
-                } else {
-                    return Err(LinkError::Native("linker: lost parsed object".to_string()));
-                }
+    let parsed: Vec<Object> = {
+        let mut out: Vec<Object> = Vec::with_capacity(objects.len());
+        for i in 0..objects.len() {
+            if let Some(o) = kept_objs.remove(&i) {
+                out.push(o);
+            } else if let Some(o) = pulled_objs.remove(&i) {
+                out.push(o);
+            } else {
+                out.push(Object::parse(objects[i].storage.bytes(), &objects[i].label)?);
             }
-            Ok::<Vec<Object>, LinkError>(out)
-        })?
+        }
+        out
     };
     let mut dyn_syms_map: BTreeMap<String, DynSym> = BTreeMap::new();
     if !shared.early.is_empty() || !shared.late.is_empty() {
@@ -2117,12 +2127,25 @@ pub fn native_link_dynamic_in(
         &x86
     };
     let (mut cmd_objects, archives, pending) = tphase!("link-load", load_inputs(objects)?);
-    let keep_debug = tphase!("link-debugscan", !opts.strip && cmdline_has_debug(&cmd_objects));
     let _ = pending;
     let mut prefixed = tphase!("link-crt", crt_objects_in(sysroot, &opts.target, CrtKind::DynPie)?);
+    let cmd_offset = prefixed.len();
+    let cmd_len = cmd_objects.len();
     prefixed.append(&mut cmd_objects);
     prefixed.extend(tphase!("link-crtend", crt_end_in(sysroot, &opts.target, CrtKind::DynPie)?));
     let mut objects = prefixed;
+    let owned_bytes: Vec<Box<[u8]>> =
+        objects.iter().map(|input| input.storage.bytes().into()).collect();
+    let mut stored_objs: BTreeMap<usize, Object<'_>> = BTreeMap::new();
+    for oi in cmd_offset..cmd_offset + cmd_len {
+        let input = &objects[oi];
+        if input.command_line
+            && let Ok(obj) = Object::parse(&owned_bytes[oi], &input.label)
+        {
+            stored_objs.insert(oi, obj);
+        }
+    }
+    let keep_debug = tphase!("link-debugscan", !opts.strip && cmdline_has_debug_parsed(&objects, &stored_objs));
     let mut lib_files: Vec<PathBuf> = Vec::new();
     for name in opts.libs.iter() {
         lib_files.push(find_shlib_in(&opts.lib_dirs, sysroot, &opts.target, name)?);
@@ -2153,14 +2176,20 @@ pub fn native_link_dynamic_in(
     let mut db = SymDb::new();
     seed_synthetics(&mut db);
     let mut winners: BTreeMap<String, usize> = BTreeMap::new();
+    let mut kept_objs: BTreeMap<usize, Object<'_>> = BTreeMap::new();
     let mut obj_data = tphase!("link-scan", {
         let mut obj_data = Vec::new();
         for (oi, input) in objects.iter().enumerate() {
-            let obj = Object::parse(input.storage.bytes(), &input.label)?;
+            let obj = match stored_objs.remove(&oi) {
+                Some(o) => o,
+                None => Object::parse(&owned_bytes[oi], &input.label)?,
+            };
             if obj.machine != target.machine() {
                 return Err(LinkError::Native(format!("{}: unsupported machine type {}", input.label, obj.machine)));
             }
-            obj_data.push(graph::build_object(&obj, oi, &input.label, input.command_line, keep_debug, &mut db, &mut winners)?.0);
+            let data = graph::build_object(&obj, oi, &input.label, input.command_line, keep_debug, &mut db, &mut winners)?.0;
+            kept_objs.insert(oi, obj);
+            obj_data.push(data);
         }
         Ok::<_, LinkError>(obj_data)
     })?;
@@ -2178,6 +2207,7 @@ pub fn native_link_dynamic_in(
         Ok::<(), LinkError>(())
     })?;
     let mut pulled: Vec<BTreeSet<usize>> = parsed_archives.iter().map(|_| BTreeSet::new()).collect();
+    let mut pulled_objs: BTreeMap<usize, Object> = BTreeMap::new();
     tphase!("link-pull", {
     let mut pending: BTreeSet<String> = db.unresolved().into_iter().map(|(name, _)| name).collect();
     while let Some(name) = pending.iter().next().cloned() {
@@ -2198,9 +2228,17 @@ pub fn native_link_dynamic_in(
         };
         pulled[ai].insert(m);
         let label = format!("{}({})", archives[ai].label, parsed_archives[ai].member_name(m));
-        let bytes = parsed_archives[ai].member_bytes(m)?.to_vec();
+        let (off, size) = parsed_archives[ai]
+            .member_range(m)
+            .ok_or_else(|| LinkError::Native(format!("{}: bad member index", archives[ai].label)))?;
+        let end = off.checked_add(size).ok_or_else(|| LinkError::Native(format!("{}: bad member size", archives[ai].label)))?;
+        let bytes: &[u8] = archives[ai]
+            .storage
+            .bytes()
+            .get(off..end)
+            .ok_or_else(|| LinkError::Native(format!("{}: member out of range", archives[ai].label)))?;
         let oi = objects.len();
-        let obj = Object::parse(&bytes, &label)?;
+        let obj = Object::parse(bytes, &label)?;
         if obj.machine != target.machine() {
             return Err(LinkError::Native(format!("{label}: unsupported machine type {}", obj.machine)));
         }
@@ -2213,7 +2251,8 @@ pub fn native_link_dynamic_in(
                 pending.insert(r);
             }
         }
-        objects.push(Input { label, command_line: false, storage: Storage::Heap(bytes) });
+        pulled_objs.insert(oi, obj);
+        objects.push(Input { label, command_line: false, storage: Storage::Borrowed(bytes) });
         obj_data.push(data);
     }
         Ok::<(), LinkError>(())
@@ -2239,11 +2278,17 @@ pub fn native_link_dynamic_in(
         }
     }
     let parsed: Vec<Object> = tphase!("link-parse", {
-        use rayon::prelude::*;
-        objects
-            .par_iter()
-            .map(|input| Object::parse(input.storage.bytes(), &input.label))
-            .collect::<Result<Vec<_>, _>>()
+        let mut out: Vec<Object> = Vec::with_capacity(objects.len());
+        for i in 0..objects.len() {
+            if let Some(o) = kept_objs.remove(&i) {
+                out.push(o);
+            } else if let Some(o) = pulled_objs.remove(&i) {
+                out.push(o);
+            } else {
+                out.push(Object::parse(objects[i].storage.bytes(), &objects[i].label)?);
+            }
+        }
+        Ok::<Vec<Object>, LinkError>(out)
     })?;
     let mut g = tphase!("link-resolve", graph::mark(&parsed, obj_data, &db, &dyn_syms_map, &opts.entry, keep_debug)?);
     if opts.icf {

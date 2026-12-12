@@ -39,7 +39,7 @@ pub(super) fn lower_calls(
                 return Ok(());
             }
             let fname = &lir.functions[*func].name;
-            let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+            let fv = cx.func_get(fname).ok_or_else(|| {
                 Diagnostic::new(
                     Code::E108,
                     format!("llvm subset: unknown thread fn `{fname}`"),
@@ -143,7 +143,7 @@ pub(super) fn lower_calls(
                 return Ok(());
             }
             let fname = &lir.functions[*func].name;
-            let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+            let fv = cx.func_get(fname).ok_or_else(|| {
                 Diagnostic::new(
                     Code::E108,
                     format!("llvm subset: unknown pool fn `{fname}`"),
@@ -216,7 +216,7 @@ pub(super) fn lower_calls(
                 return Ok(());
             }
             let fname = &lir.functions[*func].name;
-            let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+            let fv = cx.func_get(fname).ok_or_else(|| {
                 Diagnostic::new(
                     Code::E108,
                     format!("llvm subset: unknown pool fn `{fname}`"),
@@ -476,7 +476,11 @@ pub(super) fn lower_calls(
                     let arg1 = || load(cx, args[1]);
                     match (args.len(), dst) {
                         (1, Some(d)) => {
-                            if sym == "rnx_bytes_alloc" || sym == "rnx_bytes_data" {
+                            if sym == "rnx_bytes_alloc"
+                                || sym == "rnx_bytes_data"
+                                || sym == "rnx_bytes_to_array"
+                                || sym == "rnx_bytes_from_array"
+                            {
                                 let raw = load(cx, args[0])?;
                                 let argv: Vec<inkwell::values::BasicMetadataValueEnum> =
                                     if sym == "rnx_bytes_alloc" {
@@ -496,6 +500,29 @@ pub(super) fn lower_calls(
                                             )
                                             .map_err(err)?;
                                         store(cx, *d, h.into())?;
+                                        if sym == "rnx_bytes_to_array" {
+                                            own(cx, *d);
+                                            if let Some(LirType::Array(inner)) =
+                                                cx.ftypes.get(*d as usize).cloned()
+                                            {
+                                                let e = cx
+                                                    .context
+                                                    .i64_type()
+                                                    .const_int(lir::instr::elem_size(&inner) as u64, false);
+                                                let edtor = array_elem_dtor(cx, lir, &inner)?;
+                                                let ed = cx
+                                                    .builder
+                                                    .build_ptr_to_int(edtor, cx.context.i64_type(), "")
+                                                    .map_err(err)?;
+                                                track_heap(cx, h, runtime::native::HEAP_ARRAY, e, ed)?;
+                                                let (kind, aux) = lir::instr::pretty_kind_code(&inner);
+                                                let k = cx.context.i64_type().const_int(kind, false);
+                                                let a = cx.context.i64_type().const_int(aux, false);
+                                                cx.builder
+                                                    .build_call(cx.note_array_kind, &[h.into(), k.into(), a.into()], "")
+                                                    .map_err(err)?;
+                                            }
+                                        }
                                     }
                                     ValueKind::Instruction(_) => {
                                         return Err(Diagnostic::new(
@@ -1542,6 +1569,32 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
+                if n == "__rnx_env_has" {
+                    let raw = load(cx, args[0])?;
+                    let ptr = as_ptr(cx, raw)?;
+                    let site = cx
+                        .builder
+                        .build_call(cx.env_has, &[ptr.into()], "")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            let w = cx
+                                .builder
+                                .build_int_z_extend(v.into_int_value(), cx.context.i64_type(), "")
+                                .map_err(err)?;
+                            if let Some(d) = dst {
+                                store(cx, *d, w.into())?;
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: env has returned void",
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
                 if n == "__rnx_io_is_tty" {
                     let fd = load(cx, args[0])?;
                     let site = cx
@@ -1588,6 +1641,32 @@ pub(super) fn lower_calls(
                             return Err(Diagnostic::new(
                                 Code::E108,
                                 "llvm subset: io winsize returned void",
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
+                if n == "__rnx_io_read_line" {
+                    let site = cx.builder.build_call(cx.io_read_line, &[], "").map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                let h = cx
+                                    .builder
+                                    .build_ptr_to_int(
+                                        v.into_pointer_value(),
+                                        cx.context.i64_type(),
+                                        "",
+                                    )
+                                    .map_err(err)?;
+                                store(cx, *d, h.into())?;
+                                own(cx, *d);
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: io read line returned void",
                             ));
                         }
                     }
@@ -2342,6 +2421,7 @@ pub(super) fn lower_calls(
                 if n == "__rnx_net_recv_or_wait"
                     || n == "__rnx_net_recv_get"
                     || n == "__rnx_net_send_or_wait"
+                    || n == "__rnx_net_send_buf"
                     || n == "__rnx_tls_recv_or_wait"
                     || n == "__rnx_tls_recv_get"
                     || n == "__rnx_tls_send_or_wait"
@@ -2350,6 +2430,8 @@ pub(super) fn lower_calls(
                         cx.net_recv_wait
                     } else if n == "__rnx_net_recv_get" {
                         cx.net_recv_get
+                    } else if n == "__rnx_net_send_buf" {
+                        cx.net_send_buf
                     } else if n == "__rnx_tls_recv_or_wait" {
                         cx.tls_recv_wait
                     } else if n == "__rnx_tls_recv_get" {
@@ -2375,6 +2457,56 @@ pub(super) fn lower_calls(
                             return Err(Diagnostic::new(
                                 Code::E108,
                                 "llvm subset: net call returned void",
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
+                if n == "__rnx_net_recv_array" {
+                    let a = load(cx, args[0])?;
+                    let b = load(cx, args[1])?;
+                    let site = cx
+                        .builder
+                        .build_call(cx.net_recv_array, &[a.into(), b.into()], "")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                let h = cx
+                                    .builder
+                                    .build_ptr_to_int(
+                                        v.into_pointer_value(),
+                                        cx.context.i64_type(),
+                                        "",
+                                    )
+                                    .map_err(err)?;
+                                store(cx, *d, h.into())?;
+                                crate::codegen::emit_retain(cx, v.into_pointer_value())?;
+                                own(cx, *d);
+                                if let Some(LirType::Array(inner)) = cx.ftypes.get(*d as usize).cloned() {
+                                    let e = cx
+                                        .context
+                                        .i64_type()
+                                        .const_int(lir::instr::elem_size(&inner) as u64, false);
+                                    let edtor = array_elem_dtor(cx, lir, &inner)?;
+                                    let ed = cx
+                                        .builder
+                                        .build_ptr_to_int(edtor, cx.context.i64_type(), "")
+                                        .map_err(err)?;
+                                    track_heap(cx, h, runtime::native::HEAP_ARRAY, e, ed)?;
+                                    let (kind, aux) = lir::instr::pretty_kind_code(&inner);
+                                    let k = cx.context.i64_type().const_int(kind, false);
+                                    let a = cx.context.i64_type().const_int(aux, false);
+                                    cx.builder
+                                        .build_call(cx.note_array_kind, &[h.into(), k.into(), a.into()], "")
+                                        .map_err(err)?;
+                                }
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: net recv array returned void",
                             ));
                         }
                     }
@@ -2910,7 +3042,7 @@ pub(super) fn lower_calls(
                     || n == "__rnx_async_reject"
                     || n == "__rnx_error_take_last"
                 {
-                    let callee = *cx.funcs.get(n.as_str()).ok_or_else(|| {
+                    let callee = cx.func_get(n.as_str()).ok_or_else(|| {
                         Diagnostic::new(Code::E108, format!("llvm subset: missing {n}"))
                     })?;
                     let argv: Vec<_> = args
@@ -3656,7 +3788,7 @@ pub(super) fn lower_calls(
                     if !f.is_closure {
                         continue;
                     }
-                    let callee = cx.funcs.get(&f.name).copied().ok_or_else(|| {
+                    let callee = cx.func_get(&f.name).ok_or_else(|| {
                         Diagnostic::new(
                             Code::E108,
                             format!("llvm subset: unknown closure `{}`", f.name),
@@ -3761,7 +3893,7 @@ pub(super) fn lower_calls(
                 };
                 let gsite = cx
                     .builder
-                    .build_call(cx.genref_get, &[packed.into()], "genref")
+                    .build_call(cx.genref_get_borrowed, &[packed.into()], "genref")
                     .map_err(err)?;
                 let gval = match gsite.try_as_basic_value() {
                     ValueKind::Basic(v) => v.into_int_value(),
@@ -3897,7 +4029,7 @@ pub(super) fn lower_calls(
                                 format!("llvm subset: unknown foreign `{symbol}`"),
                             )
                         })?;
-                    let callee = cx.funcs.get(symbol).copied().ok_or_else(|| {
+                    let callee = cx.func_get(symbol).ok_or_else(|| {
                         Diagnostic::new(
                             Code::E108,
                             format!("llvm subset: undeclared foreign `{symbol}`"),
@@ -4007,7 +4139,7 @@ pub(super) fn lower_calls(
                 .get(id)
                 .ok_or_else(|| Diagnostic::new(Code::E108, "llvm subset: bad callee"))?
                 .name;
-            let callee = cx.funcs.get(name).copied().ok_or_else(|| {
+            let callee = cx.func_get(name).ok_or_else(|| {
                 Diagnostic::new(Code::E108, format!("llvm subset: unknown callee `{name}`"))
             })?;
             let argv: Vec<_> = args

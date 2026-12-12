@@ -69,7 +69,7 @@ pub(super) fn lower_mem(
                 let dtor = match desc.dtor {
                     Some(fid) => {
                         let fname = &lir.functions[fid].name;
-                        let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+                        let fv = cx.func_get(fname).ok_or_else(|| {
                             Diagnostic::new(
                                 Code::E108,
                                 format!("llvm subset: unknown dtor `{fname}`"),
@@ -237,9 +237,7 @@ pub(super) fn lower_mem(
                 };
                 if declared_heap {
                     let p = as_ptr(cx, v)?;
-                    cx.builder
-                        .build_call(cx.retain, &[p.into()], "")
-                        .map_err(err)?;
+                    crate::codegen::emit_retain(cx, p)?;
                 }
                 if matches!(ty, LirType::Any) || matches!(ty, LirType::Obj(_)) && !declared_heap {
                     if matches!(
@@ -680,11 +678,6 @@ pub(super) fn lower_mem(
                 ValueKind::Basic(v) => {
                     store(cx, *dst, v)?;
                     if matches!(cx.ftypes.get(*dst as usize), Some(LirType::Obj(_))) {
-                        let got = v.into_int_value();
-                        let ptr = as_ptr(cx, got)?;
-                        cx.builder
-                            .build_call(cx.retain, &[ptr.into()], "")
-                            .map_err(err)?;
                         own(cx, *dst);
                     }
                 }
@@ -705,9 +698,7 @@ pub(super) fn lower_mem(
         Instr::Retain { obj, .. } => {
             let raw = load(cx, *obj)?;
             let ptr = as_ptr(cx, raw)?;
-            cx.builder
-                .build_call(cx.retain, &[ptr.into()], "")
-                .map_err(err)?;
+            crate::codegen::emit_retain(cx, ptr)?;
         }
         Instr::ClosureNew {
             dst,
@@ -1146,7 +1137,7 @@ pub(super) fn lower_mem(
             let dtor = match desc.dtor {
                 Some(fid) => {
                     let fname = &lir.functions[fid].name;
-                    let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+                    let fv = cx.func_get(fname).ok_or_else(|| {
                         Diagnostic::new(Code::E108, format!("llvm subset: unknown dtor `{fname}`"))
                     })?;
                     fv.as_global_value().as_pointer_value()
