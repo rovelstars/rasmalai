@@ -2,9 +2,16 @@
 	"iconDefinitions": {
 		"_f_rnx": {
 			"iconPath": "./rasmalai.svg"
+		},
+		"_f_rnx_config": {
+			"iconPath": "./rasmalai-config.svg"
 		}
 	},
 	"fileExtensions": {
 		"rnx": "_f_rnx"
+	},
+	"fileNames": {
+		"Project.config": "_f_rnx_config",
+		"Project.deplock": "_f_rnx_config"
 	}
 }

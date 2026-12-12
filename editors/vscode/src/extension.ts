@@ -19,7 +19,11 @@ export function activate(context: vscode.ExtensionContext): void {
     const clientOptions: LanguageClientOptions = {
         documentSelector: [{ scheme: "file", language: "rasmalai" }],
         synchronize: {
-            fileEvents: vscode.workspace.createFileSystemWatcher("**/*.rnx"),
+            fileEvents: [
+                vscode.workspace.createFileSystemWatcher("**/*.rnx"),
+                vscode.workspace.createFileSystemWatcher("**/Project.config"),
+                vscode.workspace.createFileSystemWatcher("**/Project.deplock"),
+            ],
         },
     };
     client = new LanguageClient("rasmalai", "Rasmalai Language Server", serverOptions, clientOptions);

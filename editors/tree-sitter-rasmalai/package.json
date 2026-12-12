@@ -7,7 +7,7 @@
     "tree-sitter": [
         {
             "scope": "source.rnx",
-            "file-types": ["rnx"],
+            "file-types": ["rnx", "Project.config", "Project.deplock"],
             "highlights": "queries/highlights.scm",
             "locals": "queries/locals.scm",
             "folds": "queries/folds.scm"

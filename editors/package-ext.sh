@@ -8,7 +8,7 @@ root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 
 rm -rf "$out"
 mkdir -p "$out/grammars/rasmalai"
-for item in Cargo.lock Cargo.toml extension.toml languages src; do
+for item in Cargo.lock Cargo.toml extension.toml languages src icon_themes icons; do
     cp -R "$root/editors/zed/$item" "$out/"
 done
 cp -R "$root/editors/tree-sitter-rasmalai/." "$out/grammars/rasmalai/"

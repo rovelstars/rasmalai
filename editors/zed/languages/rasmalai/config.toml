@@ -1,6 +1,6 @@
 name = "Rasmalai"
 grammar = "rasmalai"
-path_suffixes = ["rnx"]
+path_suffixes = ["rnx", "Project.config", "Project.deplock"]
 line_comments = ["// "]
 block_comment = ["/*", "*/"]
 brackets = [

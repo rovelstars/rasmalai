@@ -1,0 +1,37 @@
+{
+	"$schema": "https://zed.dev/schema/icon_themes/v0.3.0.json",
+	"name": "Rasmalai",
+	"author": "Rasmalai contributors",
+	"themes": [
+		{
+			"name": "Rasmalai",
+			"appearance": "dark",
+			"file_stems": {
+				"Project.config": "rasmalai-config",
+				"Project.deplock": "rasmalai-config"
+			},
+			"file_suffixes": {
+				"rnx": "rasmalai"
+			},
+			"file_icons": {
+				"rasmalai": { "path": "./icons/rasmalai.svg" },
+				"rasmalai-config": { "path": "./icons/rasmalai-config.svg" }
+			}
+		},
+		{
+			"name": "Rasmalai Light",
+			"appearance": "light",
+			"file_stems": {
+				"Project.config": "rasmalai-config",
+				"Project.deplock": "rasmalai-config"
+			},
+			"file_suffixes": {
+				"rnx": "rasmalai"
+			},
+			"file_icons": {
+				"rasmalai": { "path": "./icons/rasmalai.svg" },
+				"rasmalai-config": { "path": "./icons/rasmalai-config.svg" }
+			}
+		}
+	]
+}

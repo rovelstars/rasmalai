@@ -22,6 +22,7 @@
                 "id": "rasmalai",
                 "aliases": ["Rasmalai", "rnx"],
                 "extensions": [".rnx"],
+                "filenames": ["Project.config", "Project.deplock"],
                 "configuration": "./language-configuration.json"
             }
         ],

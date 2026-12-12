@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style>
+    .bg { fill: #15141b; }
+    .glyph { fill: #a277ff; font-family: ui-monospace, Menlo, Consolas, monospace; font-weight: bold; }
+    .caret { fill: #ffca85; }
+    .badge { fill: #ffca85; }
+    .badge-line { fill: #15141b; }
+    @media (prefers-color-scheme: light) {
+      .bg { fill: #f4f3f7; }
+      .glyph { fill: #6d3fd4; }
+      .caret { fill: #925a00; }
+      .badge { fill: #925a00; }
+      .badge-line { fill: #f4f3f7; }
+    }
+  </style>
+  <rect class="bg" x="0" y="0" width="64" height="64" rx="12"/>
+  <text class="glyph" x="30" y="38" font-size="22" text-anchor="middle">rnx</text>
+  <rect class="caret" x="14" y="44" width="32" height="4" rx="2"/>
+  <circle class="badge" cx="51" cy="51" r="11"/>
+  <rect class="badge-line" x="44" y="46" width="14" height="2.5" rx="1.25"/>
+  <rect class="badge-line" x="44" y="51" width="14" height="2.5" rx="1.25"/>
+  <rect class="badge-line" x="44" y="56" width="14" height="2.5" rx="1.25"/>
+</svg>
