@@ -23,14 +23,18 @@ exclude = [
 
 [profile.release]
 lto = "thin"
+strip = "debuginfo"
 
-# Dev builds run at release-like speed: optimized code with debuginfo and
-# incremental compilation, no LTO. First-party and dependency crates alike
-# (serde_json dominates rustdoc parsing), so local iteration does not pay
-# the plain-dev runtime penalty; clean-build cost is paid once per target dir.
+# Dev builds run at release-like speed: optimized code with line-table
+# debuginfo (debug = 1: file/line and function names survive, variable
+# and type info does not) and incremental compilation, no LTO.
+# First-party and dependency crates alike (serde_json dominates rustdoc
+# parsing), so local iteration does not pay the plain-dev runtime
+# penalty; clean-build cost is paid once per target dir.
 [profile.dev]
 opt-level = 2
 codegen-units = 16
+debug = 1
 
 [workspace.package]
 edition = "2024"

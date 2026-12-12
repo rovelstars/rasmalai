@@ -63,6 +63,26 @@ retries = 0
 filter = 'binary(/^(app_|rust_|cpu_rust_backend|dev_bridge_autobuild)/)'
 test-group = "serial"
 
+# Local fast loop (tools/test-local.sh only, never CI): same semantics
+# as `ci` above (no fail-fast, no retries, same serial bridge group,
+# same hmr exclusion) but the default cargo profile is dev (opt-level
+# 2, line-table debuginfo, lld via .cargo/config.toml), so a warm
+# incremental run does not pay release link costs. The release `ci`
+# profile remains the gate; do not merge the two.
+[profile.local]
+default-filter = "not (binary(rust_dev_hmr) | binary(app_dev_hmr_ui))"
+fail-fast = false
+slow-timeout = { period = "15m", terminate-after = 1 }
+retries = 0
+
+[[profile.local.scripts]]
+filter = "all()"
+setup = "test-env"
+
+[[profile.local.overrides]]
+filter = 'binary(/^(app_|rust_|cpu_rust_backend|dev_bridge_autobuild)/)'
+test-group = "serial"
+
 [profile.hmr]
 fail-fast = false
 slow-timeout = { period = "15m", terminate-after = 1 }
