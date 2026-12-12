@@ -30,63 +30,65 @@ fn expand_tabs(line: &str) -> String {
 
 pub fn render(theme: &AuraTheme, hook: &TreeHook) -> String {
     let mut out = String::new();
-    let muted = |s: &str| theme.paint(AuraColor::Muted, s);
-    out.push_str(&muted("┌─ "));
+    theme.paint_into(AuraColor::Muted, "┌─ ", &mut out);
     out.push_str(&hook.title);
     out.push('\n');
     if let Some(location) = &hook.location {
-        out.push_str(&muted("│  "));
-        out.push_str(&theme.paint(AuraColor::Cyan, location));
+        theme.paint_into(AuraColor::Muted, "│  ", &mut out);
+        theme.paint_into(AuraColor::Cyan, location, &mut out);
         out.push('\n');
     }
     if hook.location.is_some() || !hook.context.is_empty() {
-        out.push_str(&muted("│"));
+        theme.paint_into(AuraColor::Muted, "│", &mut out);
         out.push('\n');
     }
     let width = gutter_width(hook);
     let blanks = " ".repeat(width);
     for (lineno, text) in &hook.context {
-        let text = expand_tabs(text);
-        out.push_str(&muted(&format!("│  {lineno:>width$} │  ")));
-        out.push_str(&text);
+        theme.paint_into(AuraColor::Muted, &format!("│  {lineno:>width$} │  "), &mut out);
+        if text.contains('\t') {
+            out.push_str(&expand_tabs(text));
+        } else {
+            out.push_str(text);
+        }
         out.push('\n');
         if *lineno == hook.pointer_line {
             let pad = " ".repeat(hook.pointer_col);
-            out.push_str(&muted(&format!("·  {blanks} │  {pad}")));
-            out.push_str(&theme.paint(AuraColor::Red, "▲"));
+            theme.paint_into(AuraColor::Muted, &format!("·  {blanks} │  {pad}"), &mut out);
+            theme.paint_into(AuraColor::Red, "▲", &mut out);
             out.push('\n');
             if hook.got.is_some() || hook.expected.is_some() {
-                out.push_str(&muted(&format!("·  {blanks} │  {pad}└──┬── ")));
+                theme.paint_into(AuraColor::Muted, &format!("·  {blanks} │  {pad}└──┬── "), &mut out);
                 if let Some(got) = &hook.got {
-                    out.push_str(&theme.paint(AuraColor::Pink, "got:"));
+                    theme.paint_into(AuraColor::Pink, "got:", &mut out);
                     out.push_str("      ");
-                    out.push_str(&theme.paint(AuraColor::Text, got));
+                    theme.paint_into(AuraColor::Text, got, &mut out);
                     out.push('\n');
                     if hook.expected.is_some() {
-                        out.push_str(&muted(&format!("·  {blanks} │  {pad}    └── ")));
+                        theme.paint_into(AuraColor::Muted, &format!("·  {blanks} │  {pad}    └── "), &mut out);
                     }
                 } else {
-                    out.push_str(&muted(&format!("·  {blanks} │  {pad}└── ")));
+                    theme.paint_into(AuraColor::Muted, &format!("·  {blanks} │  {pad}└── "), &mut out);
                 }
                 if let Some(expected) = &hook.expected {
-                    out.push_str(&theme.paint(AuraColor::Pink, "expected:"));
+                    theme.paint_into(AuraColor::Pink, "expected:", &mut out);
                     out.push(' ');
-                    out.push_str(&theme.paint(AuraColor::Text, expected));
+                    theme.paint_into(AuraColor::Text, expected, &mut out);
                     out.push('\n');
                 }
             }
         }
     }
     if !hook.trace.is_empty() {
-        out.push_str(&muted("│"));
+        theme.paint_into(AuraColor::Muted, "│", &mut out);
         out.push('\n');
-        out.push_str(&muted("├─ stack trace (rnx, innermost first):"));
+        theme.paint_into(AuraColor::Muted, "├─ stack trace (rnx, innermost first):", &mut out);
         out.push('\n');
         for (i, frame) in hook.trace.iter().enumerate() {
-            out.push_str(&muted(&format!("│  #{i}  ")));
+            theme.paint_into(AuraColor::Muted, &format!("│  #{i}  "), &mut out);
             match frame.origin {
                 FrameOrigin::Rnx => {
-                    out.push_str(&theme.paint(AuraColor::Text, &frame.name));
+                    theme.paint_into(AuraColor::Text, &frame.name, &mut out);
                     if let Some(file) = &frame.file {
                         out.push(' ');
                         let location = match (frame.line, frame.col) {
@@ -94,13 +96,13 @@ pub fn render(theme: &AuraTheme, hook: &TreeHook) -> String {
                             (Some(line), None) => format!("{file}:{line}"),
                             _ => file.clone(),
                         };
-                        out.push_str(&theme.paint(AuraColor::Cyan, &location));
+                        theme.paint_into(AuraColor::Cyan, &location, &mut out);
                     }
                 }
                 FrameOrigin::Native => {
-                    out.push_str(&theme.paint(AuraColor::Orange, "[native]"));
+                    theme.paint_into(AuraColor::Orange, "[native]", &mut out);
                     out.push(' ');
-                    out.push_str(&theme.paint(AuraColor::Muted, &frame.name));
+                    theme.paint_into(AuraColor::Muted, &frame.name, &mut out);
                 }
             }
             out.push('\n');
@@ -118,20 +120,20 @@ pub fn render(theme: &AuraTheme, hook: &TreeHook) -> String {
         } else {
             "└─ "
         };
-        out.push_str(&muted(&format!("{prefix}{tail}")));
+        theme.paint_into(AuraColor::Muted, &format!("{prefix}{tail}"), &mut out);
         out.push('\n');
     }
     if hook.footer.is_some() || hook.footer2.is_some() {
-        out.push_str(&muted("│"));
+        theme.paint_into(AuraColor::Muted, "│", &mut out);
         out.push('\n');
     }
     if let Some(footer) = &hook.footer {
-        out.push_str(&muted("└─ "));
+        theme.paint_into(AuraColor::Muted, "└─ ", &mut out);
         out.push_str(footer);
         out.push('\n');
     }
     if let Some(footer2) = &hook.footer2 {
-        out.push_str(&muted("└─ "));
+        theme.paint_into(AuraColor::Muted, "└─ ", &mut out);
         out.push_str(footer2);
         out.push('\n');
     }

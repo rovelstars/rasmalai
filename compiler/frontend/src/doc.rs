@@ -122,7 +122,7 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
         docs: module.docs.clone(),
         ..Default::default()
     };
-    let mut extensions: Vec<(A::Type, Vec<A::Spanned<A::ClassMember>>)> = Vec::new();
+    let mut extensions: Vec<(&A::Type, &Vec<A::Spanned<A::ClassMember>>)> = Vec::new();
     let mut export_lists: Vec<Vec<A::ExportSpecifier>> = Vec::new();
     for decl in &module.decls {
         match &decl.node {
@@ -161,7 +161,7 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
                 doc.consts.push(DocConst { name: name.clone(), ty, docs: docs.clone() });
             }
             A::Decl::Extension { target, members, .. } => {
-                extensions.push((target.clone(), members.clone()));
+                extensions.push((target, members));
             }
             A::Decl::ExportList(specs) => {
                 export_lists.push(specs.clone());
@@ -219,7 +219,7 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
         let Some(cls) = doc.classes.iter_mut().find(|c| &c.name == base) else {
             continue;
         };
-        for mem in &members {
+        for mem in members {
             if let A::ClassMember::Method(f) = &mem.node {
                 if !include_private && !is_pub(&f.access) {
                     continue;

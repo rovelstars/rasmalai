@@ -63,6 +63,7 @@ fn expr_has_await(e: &Expr) -> bool {
             InterpPart::Expr(x) => expr_has_await(&x.node),
             _ => false,
         }),
+        Expr::Bytes(_) => false,
         Expr::Array(items) => items.iter().any(|i| expr_has_await(&i.expr.node)),
         Expr::Record(fields) => fields.iter().any(|e| expr_has_await(&e.value().node)),
         Expr::MapLiteral(entries) => entries.iter().any(|e| expr_has_await(&e.value().node)),
@@ -277,6 +278,7 @@ fn direct_awaits(e: &Expr, out: &mut Vec<Spanned<Expr>>) {
             direct_awaits(&index.node, out);
         }
         Expr::Member { base, .. } => direct_awaits(&base.node, out),
+        Expr::Bytes(_) => {}
         Expr::Array(items) => {
             for i in items {
                 direct_awaits(&i.expr.node, out);
@@ -400,6 +402,7 @@ fn subst_direct_awaits(e: Spanned<Expr>, tmps: &mut Vec<String>) -> Spanned<Expr
             let base = subst_direct_awaits(*base, tmps);
             sp(Expr::Member { base: Box::new(base), field }, span)
         }
+        Expr::Bytes(b) => sp(Expr::Bytes(b), span),
         Expr::Array(items) => {
             sp(
                 Expr::Array(
@@ -495,11 +498,11 @@ pub fn expand_async(module: &mut Module, diags: &mut Vec<Diagnostic>) {
         return;
     }
     lift_async_closures(module);
-    let asyncs: Vec<FnDecl> = module
+    let asyncs: Vec<String> = module
         .decls
         .iter()
         .filter_map(|d| match &d.node {
-            Decl::Fn(f) if f.is_async => Some(f.clone()),
+            Decl::Fn(f) if f.is_async => Some(f.name.clone()),
             _ => None,
         })
         .collect();
@@ -531,9 +534,9 @@ pub fn expand_async(module: &mut Module, diags: &mut Vec<Diagnostic>) {
     }
     let mut alloc = NameAllocator::new();
     for f in &asyncs {
-        let is_entry = f.name == "Main" || f.name == "main";
+        let is_entry = f == "Main" || f == "main";
         let out_name = if is_entry {
-            Some(format!("__{}_async", f.name))
+            Some(format!("__{}_async", f))
         } else {
             None
         };
@@ -789,6 +792,7 @@ fn await_tmps_to_unwrap(e: Spanned<Expr>, tmps: &[String]) -> Spanned<Expr> {
         Expr::Member { base, field } => {
             sp(Expr::Member { base: Box::new(await_tmps_to_unwrap(*base, tmps)), field }, span)
         }
+        Expr::Bytes(b) => sp(Expr::Bytes(b), span),
         Expr::Array(items) => sp(
             Expr::Array(
                 items
@@ -1106,7 +1110,7 @@ fn infer_expr_type(e: &Expr, locals: &TypeMap, fns: &FnSignatures) -> Option<Typ
         Expr::Interp(_) => Some(Type::named("String")),
         Expr::Null => None,
         Expr::Ident(n) => locals.get(n).cloned().flatten(),
-        Expr::Cast { ty, .. } => Some(ty.clone()),
+        Expr::Cast { ty, .. } => Some((**ty).clone()),
         Expr::Await(inner) => infer_expr_type(&inner.node, locals, fns).and_then(|t| promise_inner(&t)),
         Expr::Call { callee, args, .. } => match &callee.node {
             Expr::Ident(n) => fns.get(n).map(|(ret, is_async)| {
@@ -1386,6 +1390,7 @@ impl<'a> AwaitPlacement<'a> {
                     }
                 }
             }
+            Expr::Bytes(_) => {}
             Expr::Array(items) => {
                 for i in items {
                     self.expr(&i.expr.node);
@@ -1495,7 +1500,7 @@ fn is_array_type(t: &Type) -> bool {
 
 fn for_iter_supported(iter: &Expr, types: &TypeMap, fns: &FnSignatures) -> bool {
     match iter {
-        Expr::Array(_) => true,
+        Expr::Array(_) | Expr::Bytes(_) => true,
         Expr::Ident(n) => types.get(n).and_then(|t| t.as_ref()).is_some_and(is_array_type),
         _ => infer_expr_type(iter, types, fns).is_some_and(|t| is_array_type(&t)),
     }
@@ -2350,6 +2355,7 @@ fn lower_expr_for_frame(e: Spanned<Expr>, ctx: &mut FrameContext) -> Spanned<Exp
             let base = lower_expr_for_frame(*base, ctx);
             sp(Expr::Member { base: Box::new(base), field }, span)
         }
+        Expr::Bytes(b) => sp(Expr::Bytes(b), span),
         Expr::Array(items) => {
             let items = items
                 .into_iter()
@@ -2714,7 +2720,7 @@ fn build_attach(
             default: None,
             promote: false,
         }],
-        ret: Some(ty_void()),
+        ret: Some(Box::new(ty_void())),
         throws: false,
         body: FnBody::Block(Block {
             stmts: vec![
@@ -2736,7 +2742,7 @@ fn build_attach(
             default: None,
             promote: false,
         }],
-        ret: Some(ty_void()),
+        ret: Some(Box::new(ty_void())),
         throws: false,
         body: FnBody::Block(Block {
             stmts: vec![
@@ -2878,7 +2884,7 @@ fn expand_v2(
 
 fn expand_promise_fn(
     module: &mut Module,
-    f: &FnDecl,
+    fname: &str,
     out_name: Option<&str>,
     spawn: bool,
     diags: &mut Vec<Diagnostic>,
@@ -2887,7 +2893,7 @@ fn expand_promise_fn(
     fns: &FnSignatures,
 ) {
     let pos = match module.decls.iter().position(|d| match &d.node {
-        Decl::Fn(x) if x.name == f.name && x.is_async => true,
+        Decl::Fn(x) if x.name == fname && x.is_async => true,
         _ => false,
     }) {
         Some(i) => i,
@@ -2911,7 +2917,7 @@ fn expand_promise_fn(
                 Code::E108,
                 format!(
                     "async fn `{}` cannot return Void; declare a value type T (use Int for status codes)",
-                    f.name
+                    fname
                 ),
             )
             .with_span(span),
@@ -2931,7 +2937,7 @@ fn expand_promise_fn(
                 Code::E108,
                 format!(
                     "async fn `{}` may complete without returning a value, leaving its Promise unsettled; add a `return` on all paths",
-                    f.name
+                    fname
                 ),
             )
             .with_span(span),
@@ -2947,7 +2953,23 @@ fn expand_promise_fn(
     collect_types_block(&body, &mut pre_types, fns);
     if spawn && v2_eligible(&body, &pre_types, fns) {
         let f = match &module.decls[pos].node {
-            Decl::Fn(fd) => fd.clone(),
+            Decl::Fn(fd) => FnDecl {
+                docs: fd.docs.clone(),
+                access: fd.access.clone(),
+                name: fd.name.clone(),
+                type_params: fd.type_params.clone(),
+                params: fd.params.clone(),
+                ret: fd.ret.clone(),
+                throws: fd.throws,
+                is_unsafe: fd.is_unsafe,
+                is_async: fd.is_async,
+                is_static: fd.is_static,
+                is_test: fd.is_test,
+                is_bench: fd.is_bench,
+                is_macro: fd.is_macro,
+                body: FnBody::Block(Block { stmts: Vec::new() }),
+                attrs: fd.attrs.clone(),
+            },
             _ => return,
         };
         if !expand_v2(module, pos, &f, &t, box_tag, body, implicit_int, diags, alloc, fns) {
@@ -2973,19 +2995,19 @@ fn expand_promise_fn(
         // Entry bodies run inline on the caller's thread so their prints
         // land in the caller's output buffer; the promise is settled
         // before `__wr.promise` is returned.
-        return inline_entry_body(module, pos, f, t, try_stmt, wr);
+        return inline_entry_body(module, pos, fname, t, try_stmt, wr);
     }
     let worker = ex(Expr::Closure {
         decay: false,
         is_async: false,
         params: Vec::new(),
-        ret: Some(Type {
+        ret: Some(Box::new(Type {
             path: vec!["std.prelude.Void".to_string()],
             args: Vec::new(),
             nullable: false,
             fn_sig: None,
             tuple: Vec::new(),
-        }),
+        })),
         throws: false,
         body: FnBody::Block(Block { stmts: vec![try_stmt] }),
     });
@@ -3041,7 +3063,7 @@ fn expand_promise_fn(
             field: "promise".to_string(),
         })))),
     ];
-    let name = out_name.unwrap_or(&f.name).to_string();
+    let name = out_name.unwrap_or(fname).to_string();
     if let Decl::Fn(fd) = &mut module.decls[pos].node {
         fd.name = name;
         fd.is_async = false;
@@ -3053,7 +3075,7 @@ fn expand_promise_fn(
 fn inline_entry_body(
     module: &mut Module,
     pos: usize,
-    f: &FnDecl,
+    fname: &str,
     t: Type,
     try_stmt: Spanned<Stmt>,
     wr: &str,
@@ -3081,7 +3103,7 @@ fn inline_entry_body(
             field: "promise".to_string(),
         })))),
     ];
-    let name = format!("__{}_async", f.name);
+    let name = format!("__{}_async", fname);
     if let Decl::Fn(fd) = &mut module.decls[pos].node {
         fd.name = name;
         fd.is_async = false;
@@ -3506,6 +3528,7 @@ impl FreeVars {
                     }
                 }
             }
+            Expr::Bytes(_) => {}
             Expr::Array(items) => {
                 for i in items {
                     self.walk_expr(&i.expr.node);
@@ -3588,20 +3611,24 @@ struct ClosureLifter {
 impl ClosureLifter {
     fn lift_module(&mut self, module: &mut Module) {
         for decl in &mut module.decls {
-            match &mut decl.node {
-                Decl::Fn(f) => self.lift_fnbody(&mut f.body),
-                Decl::Const { value, .. } => self.lift_expr(&mut value.node),
-                Decl::Class { members, .. }
-                | Decl::Struct { members, .. }
-                | Decl::Trait { members, .. }
-                | Decl::Interface { members, .. }
-                | Decl::Extension { members, .. } => {
-                    for m in members {
-                        self.lift_member(&mut m.node);
-                    }
+            self.lift_decl(decl);
+        }
+    }
+
+    fn lift_decl(&mut self, decl: &mut Spanned<Decl>) {
+        match &mut decl.node {
+            Decl::Fn(f) => self.lift_fnbody(&mut f.body),
+            Decl::Const { value, .. } => self.lift_expr(&mut value.node),
+            Decl::Class { members, .. }
+            | Decl::Struct { members, .. }
+            | Decl::Trait { members, .. }
+            | Decl::Interface { members, .. }
+            | Decl::Extension { members, .. } => {
+                for m in members {
+                    self.lift_member(&mut m.node);
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
 
@@ -3751,6 +3778,7 @@ impl ClosureLifter {
                     }
                 }
             }
+            Expr::Bytes(_) => {}
             Expr::Array(items) => {
                 for i in items {
                     self.lift_expr(&mut i.expr.node);
@@ -3867,7 +3895,7 @@ impl ClosureLifter {
                 name,
                 type_params: Vec::new(),
                 params: lam_params,
-                ret,
+                ret: ret.clone().map(|t| *t),
                 throws: false,
                 is_unsafe: false,
                 is_async: true,
@@ -3885,21 +3913,27 @@ impl ClosureLifter {
 }
 
 fn lift_async_closures(module: &mut Module) {
-    let mut counter = 0usize;
+    let mut lifter = ClosureLifter {
+        counter: 0,
+        lifted: 0,
+        new_decls: Vec::new(),
+        globals: module_names(module),
+    };
+    lifter.lift_module(module);
     loop {
-        let globals = module_names(module);
-        let mut lifter = ClosureLifter {
-            counter,
-            lifted: 0,
-            new_decls: Vec::new(),
-            globals,
-        };
-        lifter.lift_module(module);
-        counter = lifter.counter;
-        if lifter.lifted == 0 {
+        if lifter.new_decls.is_empty() {
             break;
         }
-        module.decls.append(&mut lifter.new_decls);
+        let mut batch = std::mem::take(&mut lifter.new_decls);
+        for decl in &batch {
+            if let Decl::Fn(f) = &decl.node {
+                lifter.globals.insert(f.name.clone());
+            }
+        }
+        for decl in &mut batch {
+            lifter.lift_decl(decl);
+        }
+        module.decls.append(&mut batch);
     }
 }
 
@@ -4044,6 +4078,7 @@ fn expr_has_sync_wait(e: &Expr) -> bool {
             InterpPart::Expr(x) => expr_has_sync_wait(&x.node),
             _ => false,
         }),
+        Expr::Bytes(_) => false,
         Expr::Array(items) => items.iter().any(|i| expr_has_sync_wait(&i.expr.node)),
         Expr::Record(fields) => fields.iter().any(|e| expr_has_sync_wait(&e.value().node)),
         Expr::MapLiteral(entries) => entries.iter().any(|e| expr_has_sync_wait(&e.value().node)),

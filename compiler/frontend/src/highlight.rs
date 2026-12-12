@@ -168,6 +168,9 @@ fn token_color(kind: &TokenKind) -> Option<AuraColor> {
 }
 
 pub fn highlight_line(theme: &AuraTheme, line: &str) -> String {
+    if !theme.enabled {
+        return line.to_string();
+    }
     let toks = match lex(line) {
         Ok(toks) => toks,
         Err(_) => return line.to_string(),

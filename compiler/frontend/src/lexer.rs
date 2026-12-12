@@ -1,5 +1,14 @@
 use crate::token::{Token, TokenKind, keyword};
 use diagnostics::{Code, Diagnostic, Span};
+use std::borrow::Cow;
+
+fn clean_digits(s: &str) -> Cow<'_, str> {
+    if s.contains('_') {
+        Cow::Owned(s.bytes().filter(|&b| b != b'_').map(|b| b as char).collect())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
 
 enum Frame {
     Code,
@@ -9,7 +18,7 @@ enum Frame {
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
     let bytes = src.as_bytes();
-    let mut toks: Vec<Token> = Vec::new();
+    let mut toks: Vec<Token> = Vec::with_capacity(src.len() / 4);
     let mut frames: Vec<Frame> = vec![Frame::Code];
     let mut i = 0usize;
     let mut text = String::new();
@@ -169,8 +178,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                         .with_span(span(i, bytes.len())));
                 }
                 if doc {
-                    let raw = String::from_utf8_lossy(&bytes[content_start..j]).into_owned();
-                    let mut lines = Vec::new();
+                    let raw = &src[content_start..j];
+                    let mut lines: Vec<&str> = Vec::new();
                     for (n, line) in raw.split('\n').enumerate() {
                         let trimmed = line.trim_end();
                         if n == 0 && trimmed.trim().is_empty() {
@@ -178,28 +187,38 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                         }
                         let no_star = trimmed.trim_start();
                         let no_star = no_star.strip_prefix('*').unwrap_or(no_star);
-                        lines.push(no_star.strip_prefix(' ').unwrap_or(no_star).to_string());
+                        lines.push(no_star.strip_prefix(' ').unwrap_or(no_star));
                     }
-                    while lines.last().is_some_and(|l| l.is_empty()) {
+                    while lines.last().is_some_and(|l: &&str| l.is_empty()) {
                         lines.pop();
                     }
-                    push(&mut toks, TokenKind::DocComment(lines.join("\n")), i, j + 2);
+                    let mut out = String::with_capacity(raw.len());
+                    for (idx, l) in lines.iter().enumerate() {
+                        if idx > 0 {
+                            out.push('\n');
+                        }
+                        out.push_str(l);
+                    }
+                    push(&mut toks, TokenKind::DocComment(out), i, j + 2);
                 }
                 i = j + 2;
             }
             '/' if bytes.get(i + 1) == Some(&b'/') => {
                 if bytes.get(i + 2) == Some(&b'!') {
-                    let mut parts = Vec::new();
+                    let mut out = String::new();
+                    let mut first = true;
                     loop {
                         let mut j = i + 3;
                         while j < bytes.len() && bytes[j] != b'\n' {
                             j += 1;
                         }
-                        let mut line = bytes[i + 3..j].to_vec();
-                        if line.first() == Some(&b' ') {
-                            line.remove(0);
+                        let line = &src[i + 3..j];
+                        let line = line.strip_prefix(' ').unwrap_or(line);
+                        if !first {
+                            out.push('\n');
                         }
-                        parts.push(String::from_utf8_lossy(&line).into_owned());
+                        first = false;
+                        out.push_str(line);
                         i = j;
                         if i < bytes.len() && bytes[i] == b'\n' {
                             i += 1;
@@ -212,7 +231,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                             break;
                         }
                     }
-                    push(&mut toks, TokenKind::DocModule(parts.join("\n")), i, i);
+                    push(&mut toks, TokenKind::DocModule(out), i, i);
                 } else {
                     while i < bytes.len() && bytes[i] != b'\n' {
                         i += 1;
@@ -469,7 +488,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     {
                         i += 1;
                     }
-                    let raw: String = src[d..i].bytes().filter(|&b| b != b'_').map(|b| b as char).collect();
+                    let raw = clean_digits(&src[d..i]);
                     if raw.is_empty() {
                         return Err(Diagnostic::new(Code::E108, "bad hex literal").with_span(span(s, i)));
                     }
@@ -491,7 +510,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     {
                         i += 1;
                     }
-                    let raw: String = src[d..i].bytes().filter(|&b| b != b'_').map(|b| b as char).collect();
+                    let raw = clean_digits(&src[d..i]);
                     if raw.is_empty() {
                         return Err(Diagnostic::new(Code::E108, "bad binary literal").with_span(span(s, i)));
                     }
@@ -536,13 +555,13 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 }
                 if is_float_dot || exp_end.is_some() {
                     i = exp_end.unwrap_or(frac_end);
-                    let raw: String = src[s..i].bytes().filter(|&b| b != b'_').map(|b| b as char).collect();
+                    let raw = clean_digits(&src[s..i]);
                     let v: f64 = raw.parse().map_err(|_| {
                         Diagnostic::new(Code::E108, "bad float literal").with_span(span(s, i))
                     })?;
                     push(&mut toks, TokenKind::Float(v), s, i);
                 } else {
-                    let raw: String = src[s..i].bytes().filter(|&b| b != b'_').map(|b| b as char).collect();
+                    let raw = clean_digits(&src[s..i]);
                     let v: i128 = raw.parse().map_err(|_| {
                         Diagnostic::new(Code::E108, "bad int literal").with_span(span(s, i))
                     })?;

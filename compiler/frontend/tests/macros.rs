@@ -111,7 +111,22 @@ fn syntax_embed_bytes_splices_ints() {
     assert!(hard_errors(&diags).is_empty(), "{diags:?}");
     assert!(!has_macro(&m, "EmbedBytes"));
     let text = format!("{m:?}");
-    assert!(text.contains("Int(7)") && text.contains("Int(8)") && text.contains("Int(9)"), "{text}");
+    assert!(text.contains("Bytes([7, 8, 9])"), "{text}");
+}
+
+#[test]
+fn syntax_embed_large_asset_is_one_bytes_node() {
+    let dir = tmp();
+    let bytes: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(37) % 256) as u8).collect();
+    assert!(bytes.iter().any(|b| *b >= 128));
+    std::fs::write(dir.join("big.bin"), &bytes).unwrap();
+    let (m, diags) = expand_a(
+        "fn Main(): Int { let b = EmbedBytes!(\"big.bin\"); return b[0]; }",
+        &dir,
+    );
+    assert!(hard_errors(&diags).is_empty(), "{diags:?}");
+    let text = format!("{m:?}");
+    assert!(text.contains(&format!("Bytes({bytes:?})")), "expanded form is not the byte-identical Bytes node");
 }
 
 #[test]
@@ -123,7 +138,7 @@ fn syntax_embed_cache_key_includes_file_hash() {
     let d1 = macros::expand_syntax(&mut m1, &mut opts);
     assert!(hard_errors(&d1).is_empty(), "{d1:?}");
     let first = format!("{m1:?}");
-    assert!(first.contains("Int(1)"), "{first}");
+    assert!(first.contains("Bytes([1])"), "{first}");
     let cached = opts.cache.len();
 
     std::fs::write(dir.join("a.bin"), [2u8]).unwrap();
@@ -131,7 +146,7 @@ fn syntax_embed_cache_key_includes_file_hash() {
     let d2 = macros::expand_syntax(&mut m2, &mut opts);
     assert!(hard_errors(&d2).is_empty(), "{d2:?}");
     let second = format!("{m2:?}");
-    assert!(second.contains("Int(2)"), "{second}");
+    assert!(second.contains("Bytes([2])"), "{second}");
     assert!(opts.cache.len() > cached);
 
     std::fs::write(dir.join("a.bin"), [2u8]).unwrap();

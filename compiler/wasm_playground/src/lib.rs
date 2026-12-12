@@ -11,31 +11,28 @@ fn expand_macros(module: &mut A::Module) -> Vec<Diagnostic> {
     frontend::macros::expand_module(module, base)
 }
 
-fn prepare(source: &str) -> Result<A::Module, Diagnostic> {
-    let mut module = frontend::modules::ModuleGraph::from_source(source)?;
-    if let Some(diag) = expand_macros(&mut module)
-        .into_iter()
-        .find(|d| !d.code.is_warning())
-    {
-        return Err(diag);
-    }
-    Ok(module)
-}
-fn check_merged(source: &str) -> Result<(Vec<Diagnostic>, Vec<Diagnostic>), Diagnostic> {
+fn check_and_prepare(
+    source: &str,
+) -> Result<(Vec<Diagnostic>, Vec<Diagnostic>, Option<A::Module>), Diagnostic> {
     let graph = frontend::modules::ModuleGraph::from_source_graph(source)?;
-    let mut module = graph.resolve()?;
+    let decl_files = frontend::modules::merged_decl_files(&graph);
+    let runtime_diags = frontend::security::verify_runtime_imports(&graph);
+    let mut module = graph.resolve_owned()?;
     let mut diags = expand_macros(&mut module);
     if diags.iter().any(|d| !d.code.is_warning()) {
         let (warnings, errors) = split_diags(diags);
-        return Ok((warnings, errors));
+        return Ok((warnings, errors, None));
     }
     diags.extend(frontend::desugar::desugar(&mut module));
-    diags.extend(frontend::semantic::check_with_files(
-        &module,
-        &frontend::modules::merged_decl_files(&graph),
-    ));
-    diags.extend(frontend::security::verify_runtime_imports(&graph));
-    Ok(split_diags(diags))
+    diags.extend(frontend::semantic::check_with_files(&module, &decl_files));
+    diags.extend(runtime_diags);
+    let (warnings, errors) = split_diags(diags);
+    Ok((warnings, errors, Some(module)))
+}
+
+fn check_merged(source: &str) -> Result<(Vec<Diagnostic>, Vec<Diagnostic>), Diagnostic> {
+    let (warnings, errors, _) = check_and_prepare(source)?;
+    Ok((warnings, errors))
 }
 
 fn split_diags(diags: Vec<Diagnostic>) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
@@ -142,16 +139,21 @@ fn token_text<'a>(src: &'a str, start: u32, end: u32) -> &'a str {
 }
 
 fn diag_hook(src: &str, diag: &Diagnostic) -> String {
+    diag_hook_indexed(src, &diagnostics::LineIndex::new(src), diag)
+}
+
+fn diag_hook_indexed(src: &str, index: &diagnostics::LineIndex, diag: &Diagnostic) -> String {
     let theme = AuraTheme::plain();
     let kind = if diag.code.is_warning() { "warning" } else { "error" };
-    let (line, col) = diag.span.map(|s| line_col(src, s.start)).unwrap_or((1, 1));
-    let lines: Vec<&str> = src.lines().collect();
+    let (line, col) = diag.span.map(|s| index.line_col(src, s.start)).unwrap_or((1, 1));
     let mut context = Vec::new();
-    if !lines.is_empty() {
+    {
         let lo = line.saturating_sub(2).max(1);
-        let hi = (line + 1).min(lines.len());
+        let hi = line + 1;
         for n in lo..=hi {
-            context.push((n, lines[n - 1].to_string()));
+            if let Some(text) = index.line_at(src, n) {
+                context.push((n, text.to_string()));
+            }
         }
     }
     render(
@@ -183,18 +185,21 @@ pub fn tokenize(source: &str) -> String {
             );
         }
     };
-    let mut out = String::from("{\"tokens\":[");
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(16 + toks.len() * 48 + source.len());
+    out.push_str("{\"tokens\":[");
     for (i, tok) in toks.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "{{\"role\":\"{}\",\"text\":\"{}\",\"start\":{},\"end\":{}}}",
             role_of(&tok.kind),
             diagnostics::escape_json(token_text(source, tok.span.start, tok.span.end)),
             tok.span.start,
             tok.span.end,
-        ));
+        );
     }
     out.push_str("]}");
     out
@@ -210,30 +215,30 @@ pub fn check(source: &str) -> String {
         return String::new();
     }
     let mut out = String::new();
+    let index = diagnostics::LineIndex::new(source);
     for diag in errors.iter().chain(warnings.iter()) {
-        out.push_str(&diag_hook(source, diag));
+        out.push_str(&diag_hook_indexed(source, &index, diag));
     }
     out
 }
 
 #[wasm_bindgen]
 pub fn run(source: &str) -> String {
-    let (warnings, errors) = match check_merged(source) {
-        Ok(pair) => pair,
+    let (warnings, errors, prepared) = match check_and_prepare(source) {
+        Ok(triple) => triple,
         Err(e) => return diag_hook(source, &e),
     };
     if !errors.is_empty() {
         let mut out = String::new();
+        let index = diagnostics::LineIndex::new(source);
         for diag in errors.iter().chain(warnings.iter()) {
-            out.push_str(&diag_hook(source, diag));
+            out.push_str(&diag_hook_indexed(source, &index, diag));
         }
         return out;
     }
-    let mut module = match prepare(source) {
-        Ok(m) => m,
-        Err(e) => return diag_hook(source, &e),
+    let Some(module) = prepared else {
+        return String::new();
     };
-    frontend::desugar::desugar(&mut module);
     let mut lowered = match lir::lower::lower(&module) {
         Ok(l) => l,
         Err(e) => return diag_hook(source, &e),
@@ -244,8 +249,7 @@ pub fn run(source: &str) -> String {
         "main"
     };
     lir::opt::optimize_lir(&mut lowered, 1, entry);
-    let leaked: &'static lir::instr::Module = Box::leak(Box::new(lowered));
-    let mut machine = Machine::new(leaked);
+    let mut machine = Machine::new(&lowered);
     let mut out = String::new();
     match machine.call(entry, Vec::new()) {
         Ok(v) => {
@@ -637,18 +641,20 @@ fn project_merged(
             let diag = errs.remove(0);
             project_hook(files, entry_fallback, &diag)
         })?;
-        let mut merged = graph
-            .resolve()
-            .map_err(|diag| project_hook(files, entry_fallback, &diag))?;
         let files_map = frontend::modules::merged_decl_files(&graph);
+        let runtime_diags = frontend::security::verify_runtime_imports(&graph);
+        let isolation_diags = graph.isolation_errors();
+        let mut merged = graph
+            .resolve_owned()
+            .map_err(|diag| project_hook(files, entry_fallback, &diag))?;
         let mut diags = merged.warnings.clone();
         diags.extend(expand_macros(&mut merged));
         if diags.iter().all(|d| d.code.is_warning()) {
             diags.extend(frontend::desugar::desugar_with_files(&mut merged, &files_map));
             diags.extend(frontend::semantic::check_with_files(&merged, &files_map));
-            diags.extend(frontend::security::verify_runtime_imports(&graph));
+            diags.extend(runtime_diags);
             if diags.iter().all(|d| d.code.is_warning()) {
-                diags.extend(graph.isolation_errors());
+                diags.extend(isolation_diags);
             }
         }
         Ok((merged, diags))
@@ -751,8 +757,7 @@ pub fn check_project(files_json: &str, entry: &str) -> String {
 fn lower_and_run(merged: &frontend::ast::Module, entry_fn: &str) -> Result<(String, Vec<String>), Diagnostic> {
     let mut lowered = lir::lower::lower(merged)?;
     lir::opt::optimize_lir(&mut lowered, 1, entry_fn);
-    let leaked: &'static lir::instr::Module = Box::leak(Box::new(lowered));
-    let mut machine = Machine::new(leaked);
+    let mut machine = Machine::new(&lowered);
     match machine.call(entry_fn, Vec::new()) {
         Ok(v) => Ok((format!("=> {}", v.display()), machine.output.clone())),
         Err(ExecError::Throw(v)) => Err(Diagnostic::new(
@@ -804,8 +809,7 @@ pub fn run_project(files_json: &str, entry: &str) -> String {
     };
     let mut owned = lowered;
     lir::opt::optimize_lir(&mut owned, 1, entry_fn);
-    let leaked: &'static lir::instr::Module = Box::leak(Box::new(owned));
-    let mut machine = Machine::new(leaked);
+    let mut machine = Machine::new(&owned);
     let mut out = String::new();
     match machine.call(entry_fn, Vec::new()) {
         Ok(v) => {
@@ -1079,15 +1083,15 @@ pub fn analyze_project(files_json: &str, entries_json: &str) -> String {
             return server_err(project_hook(&files, entry_src, &diag));
         }
     };
-    if let Err(e) = graph.resolve() {
-        let entry_src = files.get(&main_norm).map(|s| s.as_str()).unwrap_or("");
-        return server_err(project_hook(&files, entry_src, &e));
-    }
     let reachable: std::collections::BTreeSet<String> = graph
         .files
         .iter()
         .map(|f| project_display(&f.path))
         .collect();
+    if let Err(e) = graph.resolve_owned() {
+        let entry_src = files.get(&main_norm).map(|s| s.as_str()).unwrap_or("");
+        return server_err(project_hook(&files, entry_src, &e));
+    }
     let package_name = entries
         .get("packageName")
         .and_then(|v| v.as_str())

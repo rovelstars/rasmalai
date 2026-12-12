@@ -93,8 +93,33 @@ fn reset_stdlib_digest_memo() {
 struct StdlibDigestKey {
     pin_path: PathBuf,
     pin_bytes: Option<Vec<u8>>,
-    files: Vec<(String, String, u64, u64, u64)>,
+    stamp: Vec<u8>,
     local_modules: Vec<(String, Option<PathBuf>)>,
+}
+
+fn stdlib_meta_stamp(files: &[(String, String, u64, u64, u64)]) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(&(files.len() as u64).to_le_bytes());
+    for (pkg, rel, len, secs, nanos) in files {
+        hasher.update(&(pkg.len() as u64).to_le_bytes());
+        hasher.update(pkg.as_bytes());
+        hasher.update(&(rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update(&len.to_le_bytes());
+        hasher.update(&secs.to_le_bytes());
+        hasher.update(&nanos.to_le_bytes());
+    }
+    hasher.finalize().to_vec()
+}
+
+fn is_stdlib_digest_source(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "Project.config")
+        || path.extension().is_some_and(|e| e == "rnx")
+}
+
+fn is_generated_dir(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n == "target" || n == ".git" || n == ".rnx-cache")
 }
 
 fn stdlib_digest_key() -> StdlibDigestKey {
@@ -124,10 +149,11 @@ fn stdlib_digest_key() -> StdlibDigestKey {
         }
     }
     files.sort();
+    let stamp = stdlib_meta_stamp(&files);
     StdlibDigestKey {
         pin_path,
         pin_bytes,
-        files,
+        stamp,
         local_modules,
     }
 }
@@ -163,26 +189,30 @@ fn collect_cached_meta(
     skip_build_dirs: bool,
     out: &mut Vec<(String, String, u64, u64, u64)>,
 ) {
+    let _ = skip_build_dirs;
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for path in paths {
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_symlink() {
+    let mut items: Vec<(PathBuf, std::fs::FileType)> = entries
+        .flatten()
+        .filter_map(|e| e.file_type().ok().map(|t| (e.path(), t)))
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, file_type) in items {
+        if file_type.is_symlink() {
             continue;
         }
-        if meta.file_type().is_dir() {
-            if skip_build_dirs && is_build_dir(&path) {
+        if file_type.is_dir() {
+            if is_generated_dir(&path) || is_build_dir(&path) {
                 continue;
             }
             collect_cached_meta(root, &path, pkg, skip_build_dirs, out);
-        } else if meta.file_type().is_file() {
+        } else if file_type.is_file() && is_stdlib_digest_source(&path) {
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
             let rel = match path.strip_prefix(root) {
                 Ok(r) => r.to_string_lossy().replace('\\', "/"),
                 Err(_) => continue,
@@ -255,26 +285,26 @@ fn collect_cached_files(
     skip_build_dirs: bool,
     out: &mut Vec<(String, Vec<u8>)>,
 ) {
+    let _ = skip_build_dirs;
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for path in paths {
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_symlink() {
+    let mut items: Vec<(PathBuf, std::fs::FileType)> = entries
+        .flatten()
+        .filter_map(|e| e.file_type().ok().map(|t| (e.path(), t)))
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, file_type) in items {
+        if file_type.is_symlink() {
             continue;
         }
-        if meta.file_type().is_dir() {
-            if skip_build_dirs && is_build_dir(&path) {
+        if file_type.is_dir() {
+            if is_generated_dir(&path) || is_build_dir(&path) {
                 continue;
             }
             collect_cached_files(root, &path, skip_build_dirs, out);
-        } else if meta.file_type().is_file() {
+        } else if file_type.is_file() && is_stdlib_digest_source(&path) {
             let rel = match path.strip_prefix(root) {
                 Ok(r) => r.to_string_lossy().replace('\\', "/"),
                 Err(_) => continue,
@@ -340,38 +370,75 @@ fn collect_rnx(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn file_digest_memo() -> &'static std::sync::Mutex<
+    std::collections::BTreeMap<(PathBuf, u64, std::time::SystemTime), (Vec<u8>, std::sync::Arc<[u8]>)>,
+> {
+    static MEMO: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::BTreeMap<
+                (PathBuf, u64, std::time::SystemTime),
+                (Vec<u8>, std::sync::Arc<[u8]>),
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
 pub fn hash_src_tree_files(root: &Path) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
-    // Every `.rnx` file under the project root feeds the fingerprint, not
-    // just `src/`: relative file imports (`./m2`, `../lib/m2`, nested
-    // `./a/b/c`) resolve next to their importer, and any of those files
-    // can sit outside `src/`. Missing one lets an edited dependency serve
-    // a stale binary. Unrelated `.rnx` files over-invalidate (a rebuild,
-    // never a stale binary): correctness over hit rate, always.
     let mut found = Vec::new();
     collect_rnx(root, &mut found);
-    let mut rels: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut rels: Vec<(String, Vec<u8>, std::sync::Arc<[u8]>)> = Vec::new();
     for path in found {
         let rel = match path.strip_prefix(root) {
             Ok(r) => r.to_string_lossy().replace('\\', "/"),
             Err(_) => continue,
         };
-        rels.push((rel, std::fs::read(&path).unwrap_or_default()));
+        let meta = std::fs::metadata(&path).ok();
+        let key = meta.as_ref().map(|m| {
+            (
+                path.clone(),
+                m.len(),
+                m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+            )
+        });
+        let cached = key.as_ref().and_then(|k| {
+            file_digest_memo()
+                .lock()
+                .ok()
+                .and_then(|memo| memo.get(k).cloned())
+        });
+        let (digest, bytes): (Vec<u8>, std::sync::Arc<[u8]>) = match cached {
+            Some(v) => v,
+            None => {
+                let raw = std::fs::read(&path).unwrap_or_default();
+                let rel_bytes = rel.as_bytes();
+                let mut entry = Sha256::new();
+                entry.update(&(rel_bytes.len() as u64).to_le_bytes());
+                entry.update(rel_bytes);
+                entry.update(&(raw.len() as u64).to_le_bytes());
+                entry.update(&raw);
+                let digest = entry.finalize().to_vec();
+                let bytes: std::sync::Arc<[u8]> = raw.into();
+                if let Some(k) = &key {
+                    if let Ok(mut memo) = file_digest_memo().lock() {
+                        memo.insert(k.clone(), (digest.clone(), bytes.clone()));
+                    }
+                }
+                (digest, bytes)
+            }
+        };
+        rels.push((rel, digest, bytes));
     }
     rels.sort_by(|a, b| a.0.cmp(&b.0));
     let mut files = Vec::with_capacity(rels.len());
     let mut hasher = Sha256::new();
-    for (rel, bytes) in &rels {
+    for (rel, digest, bytes) in &rels {
         let rel_bytes = rel.as_bytes();
         hasher.update(&(rel_bytes.len() as u64).to_le_bytes());
         hasher.update(rel_bytes);
         hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
-        let mut entry = Sha256::new();
-        entry.update(&(rel_bytes.len() as u64).to_le_bytes());
-        entry.update(rel_bytes);
-        entry.update(&(bytes.len() as u64).to_le_bytes());
-        entry.update(bytes);
-        files.push((rel.clone(), entry.finalize().to_vec()));
+        hasher.update(bytes.as_ref());
+        files.push((rel.clone(), digest.clone()));
     }
     (hasher.finalize().to_vec(), files)
 }
@@ -732,6 +799,39 @@ mod tests {
         }
         reset_stdlib_digest_memo();
         assert_eq!(stdlib_sources_digest(), first);
+    }
+
+    #[test]
+    fn vendored_stdlib_digest_ignores_generated_rnx_but_tracks_sources() {
+        use crate::fetch::testkit;
+
+        let (_guard, _dir) = testkit::isolate_cache("digestvendorgen");
+        let tree = crate::scratch::dir("vendor");
+        let prelude = write_vendor_module(
+            &tree,
+            "prelude",
+            "export fn stub(): Int { return 1; }\n",
+        );
+        let _vendor = testkit::set_vendor_dir(&tree);
+        reset_stdlib_digest_memo();
+        let first = stdlib_sources_digest();
+
+        for rel in ["wrappers/target/junk.rnx", "target/junk.rnx"] {
+            let path = prelude.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "fn Junk(): Int { return 9; }\n").unwrap();
+        }
+        std::fs::write(prelude.join("notes.txt"), "ignored").unwrap();
+        reset_stdlib_digest_memo();
+        assert_eq!(stdlib_sources_digest(), first);
+
+        std::fs::write(
+            prelude.join("src").join("lib.rnx"),
+            "export fn stub(): Int { return 12345; }\n",
+        )
+        .unwrap();
+        reset_stdlib_digest_memo();
+        assert_ne!(stdlib_sources_digest(), first);
     }
 
     #[test]

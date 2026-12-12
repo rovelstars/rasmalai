@@ -11,10 +11,26 @@ pub struct TraceEvent {
     pub tid: u32,
 }
 
+#[cfg(unix)]
+fn peak_rss_kb() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    if rc != 0 {
+        return 0;
+    }
+    unsafe { usage.assume_init() }.ru_maxrss.max(0) as u64
+}
+
+#[cfg(not(unix))]
+fn peak_rss_kb() -> u64 {
+    0
+}
+
 pub struct PassProfiler {
     enabled: bool,
     trace_file: Option<PathBuf>,
     records: Vec<(&'static str, u64, u64)>,
+    peaks: Vec<u64>,
     sub_records: Vec<(&'static str, &'static str, u64, u64)>,
     notes: Vec<(&'static str, usize)>,
     current: Option<(&'static str, Instant, u64)>,
@@ -28,6 +44,7 @@ impl PassProfiler {
             enabled,
             trace_file,
             records: Vec::new(),
+            peaks: Vec::new(),
             sub_records: Vec::new(),
             notes: Vec::new(),
             current: None,
@@ -53,6 +70,7 @@ impl PassProfiler {
         if let Some((name, instant, start_ns)) = self.current.take() {
             let dur_ns = instant.elapsed().as_nanos() as u64;
             self.records.push((name, start_ns, dur_ns));
+            self.peaks.push(if self.enabled { peak_rss_kb() } else { 0 });
         }
     }
 
@@ -98,11 +116,17 @@ impl PassProfiler {
             0.0
         };
         eprintln!("pass timings ({} lines):", total_lines);
-        eprintln!("{:<14} {:>10} {:>6}", "pass", "ms", "%");
-        for (name, _, dur_ns) in &self.records {
+        eprintln!("{:<14} {:>10} {:>6} {:>8}", "pass", "ms", "%", "peakMB");
+        for (idx, (name, _, dur_ns)) in self.records.iter().enumerate() {
             let ms = *dur_ns as f64 / 1_000_000.0;
             let pct = if total_ns > 0 { *dur_ns as f64 * 100.0 / total_ns as f64 } else { 0.0 };
-            eprintln!("{:<14} {:>10.3} {:>5.1}%", name, ms, pct);
+            let peak_kb = self.peaks.get(idx).copied().unwrap_or(0);
+            let peak = if peak_kb > 0 {
+                format!("{:.2}", peak_kb as f64 / 1024.0)
+            } else {
+                "-".to_string()
+            };
+            eprintln!("{:<14} {:>10.3} {:>5.1}% {:>8}", name, ms, pct, peak);
             for (parent, sub, _, sub_dur_ns) in &self.sub_records {
                 if *parent != *name {
                     continue;
@@ -113,7 +137,11 @@ impl PassProfiler {
                 eprintln!("  {:<12} {:>10.3} {:>5.1}%", sub, sub_ms, sub_pct);
             }
         }
-        eprintln!("{:<14} {:>10.3}  ({:.0} lines/sec)", "total", total_ms, rate);
+        if total_lines > 0 && total_ms > 0.0 {
+            eprintln!("{:<14} {:>10.3}  ({:.0} lines/sec)", "total", total_ms, rate);
+        } else {
+            eprintln!("{:<14} {:>10.3}", "total", total_ms);
+        }
         for (key, value) in &self.notes {
             eprintln!("note: {key} = {value}");
         }

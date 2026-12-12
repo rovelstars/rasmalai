@@ -7,6 +7,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const MANIFEST_FILE: &str = "Project.config";
+
+fn config_cache() -> &'static std::sync::Mutex<std::collections::BTreeMap<(PathBuf, Option<std::time::SystemTime>, u64), ProjectConfig>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<(PathBuf, Option<std::time::SystemTime>, u64), ProjectConfig>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn project_root_cache() -> &'static std::sync::Mutex<std::collections::BTreeMap<PathBuf, PathBuf>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<PathBuf, PathBuf>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
 pub const DEFAULT_ENTRY: &str = "src/main.rnx";
 
 pub type OpaqueConstructors = BTreeMap<String, BTreeMap<String, String>>;
@@ -307,8 +317,8 @@ pub struct ProjectConfig {
 impl ProjectConfig {
     pub fn load_from_dir(dir: &Path) -> Result<Option<ProjectConfig>, Diagnostic> {
         let path = dir.join(MANIFEST_FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(Diagnostic::new(
@@ -317,8 +327,26 @@ impl ProjectConfig {
                 ));
             }
         };
+        let key = (
+            std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+            meta.modified().ok(),
+            meta.len(),
+        );
+        if let Some(cached) = config_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            Diagnostic::new(Code::E108, format!("cannot read {}: {e}", path.display()))
+        })?;
         match parse_config(&text) {
-            Ok(c) => Ok(Some(c)),
+            Ok(c) => {
+                let mut cache = config_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(key, c.clone());
+                Ok(Some(c))
+            }
             Err(msg) => {
                 let mut diagnostic = Diagnostic::new(
                     Code::E108,
@@ -485,11 +513,21 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
     if dir.is_relative() {
         dir = std::env::current_dir().ok()?.join(dir);
     }
+    if let Some(hit) = project_root_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&dir) {
+        return Some(hit.clone());
+    }
+    let mut walk = dir.clone();
     loop {
-        if dir.join(MANIFEST_FILE).is_file() {
-            return Some(std::fs::canonicalize(&dir).unwrap_or(dir));
+        if walk.join(MANIFEST_FILE).is_file() {
+            let found = std::fs::canonicalize(&walk).unwrap_or(walk);
+            let mut cache = project_root_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if cache.len() >= 512 {
+                cache.clear();
+            }
+            cache.insert(dir, found.clone());
+            return Some(found);
         }
-        dir = dir.parent()?.to_path_buf();
+        walk = walk.parent()?.to_path_buf();
     }
 }
 

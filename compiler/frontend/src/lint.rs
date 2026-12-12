@@ -128,6 +128,7 @@ impl Walker {
                     }
                 }
             }
+            A::Expr::Bytes(_) => {}
             A::Expr::Array(items) => {
                 for item in items {
                     self.walk_expr(&item.expr);
@@ -580,28 +581,36 @@ pub fn lint_source(src: &str) -> Vec<LintDiagnostic> {
     lint_module_source(src, None)
 }
 
-fn lint_module_source(src: &str, file: Option<PathBuf>) -> Vec<LintDiagnostic> {
-    let module = match Parser::parse_module(src) {
-        Ok(m) => m,
-        Err(e) => {
-            return vec![LintDiagnostic {
-                code: e.code.as_str(),
-                message: format!("cannot lint: {}. Run `rnx check` for details", e.message),
-                span: e.span.unwrap_or(Span { start: 0, end: 0 }),
-                file,
-                severity: LintSeverity::Error,
-                fix_hint: None,
-            }];
-        }
-    };
+pub(crate) fn lint_parse_error(e: &diagnostics::Diagnostic, file: Option<PathBuf>) -> LintDiagnostic {
+    LintDiagnostic {
+        code: e.code.as_str(),
+        message: format!("cannot lint: {}. Run `rnx check` for details", e.message),
+        span: e.span.unwrap_or(Span { start: 0, end: 0 }),
+        file,
+        severity: LintSeverity::Error,
+        fix_hint: None,
+    }
+}
+
+pub fn lint_parsed_module(module: &A::Module, file: Option<PathBuf>) -> Vec<LintDiagnostic> {
     let mut walker = Walker {
         file,
         out: Vec::new(),
         frames: Vec::new(),
     };
-    walker.walk_module(&module);
+    walker.walk_module(module);
     walker.out.sort_by(|a, b| a.span.start.cmp(&b.span.start).then(a.code.cmp(b.code)));
     walker.out
+}
+
+fn lint_module_source(src: &str, file: Option<PathBuf>) -> Vec<LintDiagnostic> {
+    let module = match Parser::parse_module(src) {
+        Ok(m) => m,
+        Err(e) => {
+            return vec![lint_parse_error(&e, file)];
+        }
+    };
+    lint_parsed_module(&module, file)
 }
 
 fn discover_rnx(root: &Path) -> Vec<PathBuf> {

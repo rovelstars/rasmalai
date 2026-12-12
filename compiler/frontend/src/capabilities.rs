@@ -1414,6 +1414,7 @@ fn walk_expr(
                 }
             }
         }
+        Expr::Bytes(_) => {}
         Expr::Array(elems) => {
             for e in elems {
                 an.burn()?;

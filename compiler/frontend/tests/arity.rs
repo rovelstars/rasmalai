@@ -221,6 +221,48 @@ fn index_receiver_unannotated_stays_clean() {
     assert!(got.is_empty(), "{got:?}");
 }
 
+const BAG: &str = "class Bag { let n: Int = 0; fn delete(k: Int): Bool { return true; } fn get(k: Int): Int { return this.n; } } class Holder { let bag: Bag = new Bag(); }";
+
+#[test]
+fn this_field_receiver_unknown_method_is_e108() {
+    let got = messages(&format!(
+        "{BAG} class H2 {{ let bag: Bag = new Bag(); fn remove(k: Int) {{ this.bag.remove(k); }} }}"
+    ));
+    assert!(
+        got.iter()
+            .any(|(c, m)| c == "E108" && m.contains("unknown method `remove` on `Bag`")),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn typed_object_field_receiver_unknown_method_is_e108() {
+    let got = messages(&format!(
+        "{BAG} fn Main(): Int {{ let h = new Holder(); h.bag.remove(1); return 0; }}"
+    ));
+    assert!(
+        got.iter()
+            .any(|(c, m)| c == "E108" && m.contains("unknown method `remove` on `Bag`")),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn field_receiver_known_method_is_clean() {
+    let got = codes(&format!(
+        "{BAG} class H2 {{ let bag: Bag = new Bag(); fn dele(k: Int): Bool {{ return this.bag.delete(k); }} fn getv(k: Int): Int {{ return this.bag.get(k); }} }} fn Main(): Int {{ let h = new H2(); if h.dele(1) {{ return h.getv(1); }} return 0; }}"
+    ));
+    assert!(got.is_empty(), "{got:?}");
+}
+
+#[test]
+fn field_receiver_known_method_on_typed_object_is_clean() {
+    let got = codes(&format!(
+        "{BAG} fn Main(): Int {{ let h = new Holder(); if h.bag.delete(1) {{ return h.bag.get(1); }} return 0; }}"
+    ));
+    assert!(got.is_empty(), "{got:?}");
+}
+
 const GALLERY: &str = "enum Color { Red, Green, Blue } class Canvas { let mode: Int = 0; fn setMode(c: Color): Int { return this.mode; } }";
 
 #[test]

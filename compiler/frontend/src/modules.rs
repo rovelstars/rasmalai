@@ -4,7 +4,7 @@ use diagnostics::{Code, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub struct ModuleFile {
     pub path: PathBuf,
@@ -255,7 +255,7 @@ impl ModuleGraph {
     /// lowering (Option/Result methods, `task.await()`, `Promise`)
     /// fails with `missing std.prelude.*`.
     pub fn from_source(src: &str) -> Result<A::Module, Diagnostic> {
-        Ok(Self::from_source_graph(src)?.resolve()?)
+        Ok(Self::from_source_graph(src)?.resolve_owned()?)
     }
 
     pub fn from_source_graph(src: &str) -> Result<ModuleGraph, Diagnostic> {
@@ -529,7 +529,9 @@ impl ModuleGraph {
             restore_overlay(&discover.overlay_base);
             assemble_graph(&root, &base, entry_root, &extra_canon, want_prelude, &LiveBackend, dep_gen)
         } else {
-            let backend = ReplayBackend { files: &discover.files };
+            let backend = ReplayBackend {
+                files: std::cell::RefCell::new(std::mem::take(&mut discover.files)),
+            };
             assemble_graph(&root, &base, entry_root, &extra_canon, want_prelude, &backend, dep_gen)
         }
     }
@@ -552,18 +554,25 @@ impl ModuleGraph {
             }
         }
         let base = self.root.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-        let index: BTreeMap<&PathBuf, usize> =
-            self.files.iter().enumerate().map(|(i, f)| (&f.path, i)).collect();
+        let index: BTreeMap<PathBuf, usize> =
+            self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
         let mut exports = self.export_tables(&base, &index)?;
+        let prelude_idx = prelude_index(&self.files);
         let mut merged: Vec<A::Spanned<A::Decl>> = Vec::new();
         let mut root_attrs = Vec::new();
         let mut all_ns: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         for (i, f) in self.files.iter().enumerate() {
             if f.path == self.root {
                 root_attrs = f.module.inner_attrs.clone();
             }
+            // One file can be reached by two routes (real vendor path and
+            // virtual "@std/<pkg>/<subpath>" spec) that now share a key.
+            // Emit its declarations once; keep the duplicate entry in
+            // `files` so path-based import resolution still finds it.
+            let duplicate_file = !seen_keys.insert(f.key.clone());
             let (own, aliases, namespaces, macros) =
-                self.file_scope(i, &mut exports, &index, &base)?;
+                self.file_scope(i, &mut exports, &index, &base, prelude_idx)?;
             let mut rw = Rewriter {
                 own: &own,
                 aliases: &aliases,
@@ -576,6 +585,9 @@ impl ModuleGraph {
                     continue;
                 }
                 all_ns.entry(ns_class_name(alias, key)).or_insert((alias.clone(), key.clone()));
+            }
+            if duplicate_file {
+                continue;
             }
             for decl in &f.module.decls {
                 if is_erasable_decl(&decl.node) {
@@ -649,10 +661,127 @@ impl ModuleGraph {
         })
     }
 
+    pub fn resolve_owned(mut self) -> Result<A::Module, Diagnostic> {
+        for f in &self.files {
+            if f.kind != ModuleKind::Imported || is_virtual(&f.path) {
+                continue;
+            }
+            for decl in &f.module.decls {
+                if let A::Decl::Stmt(_) = &decl.node {
+                    return Err(Diagnostic::new(
+                        Code::E112,
+                        "top-level imperative statements and top-level 'await' are only permitted in the root entrypoint file",
+                    )
+                    .with_span(decl.span)
+                    .with_file(f.path.clone())
+                    .with_hint("move execution logic into a function or class method"));
+                }
+            }
+        }
+        let base = self.root.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+        let explicit_std_collections = self.reachable_packages(&base).contains("@std/collections");
+        let prelude_graph = self.check_prelude_graph(&base);
+        let index: BTreeMap<PathBuf, usize> =
+            self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+        let mut exports = self.export_tables(&base, &index)?;
+        let prelude_idx = prelude_index(&self.files);
+        let mut merged: Vec<A::Spanned<A::Decl>> = Vec::new();
+        let mut root_attrs = Vec::new();
+        let mut all_ns: BTreeMap<String, (String, String)> = BTreeMap::new();
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+        for i in 0..self.files.len() {
+            if self.files[i].path == self.root {
+                root_attrs = std::mem::take(&mut self.files[i].module.inner_attrs);
+            }
+            let duplicate_file = !seen_keys.insert(self.files[i].key.clone());
+            let (own, aliases, namespaces, macros) =
+                self.file_scope(i, &mut exports, &index, &base, prelude_idx)?;
+            let mut rw = Rewriter {
+                own: &own,
+                aliases: &aliases,
+                namespaces: &namespaces,
+                macros: &macros,
+                locals: Vec::new(),
+            };
+            for (alias, key) in &namespaces {
+                if key.is_empty() {
+                    continue;
+                }
+                all_ns.entry(ns_class_name(alias, key)).or_insert((alias.clone(), key.clone()));
+            }
+            if duplicate_file {
+                let _ = std::mem::take(&mut self.files[i].module.decls);
+                continue;
+            }
+            let decls = std::mem::take(&mut self.files[i].module.decls);
+            for mut decl in decls {
+                if is_erasable_decl(&decl.node) {
+                    if let A::Decl::ExportDefault(d) = decl.node {
+                        let span = decl.span;
+                        merged.push(A::sp(
+                            A::Decl::Const {
+                                access: A::Access::Internal,
+                                name: "__default_export".to_string(),
+                                ty: None,
+                                value: d.expr,
+                                docs: String::new(),
+                            },
+                            span,
+                        ));
+                    }
+                    continue;
+                }
+                rename_decl(&mut decl.node, &own);
+                rw.decl(&mut decl.node);
+                merged.push(decl);
+            }
+        }
+        prelude_graph?;
+        for synth in all_ns.keys() {
+            merged.push(A::sp(
+                A::Decl::Class {
+                    access: A::Access::Internal,
+                    name: synth.clone(),
+                    type_params: Vec::new(),
+                    extends: None,
+                    with: Vec::new(),
+                    members: Vec::new(),
+                    attrs: Vec::new(),
+                    docs: String::new(),
+                },
+                diagnostics::Span { start: 0, end: 0 },
+            ));
+        }
+        let mut docs = Vec::new();
+        let mut warnings = Vec::new();
+        for f in &mut self.files {
+            if is_virtual(&f.path) {
+                continue;
+            }
+            let file_docs = std::mem::take(&mut f.module.docs);
+            if !file_docs.is_empty() {
+                docs.push(file_docs);
+            }
+            let mut w = std::mem::take(&mut f.module.warnings);
+            diagnostics::tag_new(&mut w, 0, Some(f.path.clone()));
+            warnings.extend(w);
+        }
+        docs.sort();
+        docs.dedup();
+        crate::fetch::warn_local_overrides();
+        Ok(A::Module {
+            inner_attrs: root_attrs,
+            decls: merged,
+            docs: docs.join("\n\n"),
+            warnings,
+            explicit_std_collections,
+        })
+    }
+
     fn export_tables(
         &self,
         base: &Path,
-        index: &BTreeMap<&PathBuf, usize>,
+        index: &BTreeMap<PathBuf, usize>,
     ) -> Result<Vec<BTreeMap<String, ExportEntry>>, Diagnostic> {
         let mut exports: Vec<BTreeMap<String, ExportEntry>> = Vec::new();
         for f in &self.files {
@@ -917,11 +1046,7 @@ impl ModuleGraph {
     }
 
     fn check_prelude_graph(&self, base: &Path) -> Result<(), Diagnostic> {
-        let Some(root_idx) = self
-            .files
-            .iter()
-            .position(|f| is_virtual(&f.path) && f.key == "std.prelude")
-        else {
+        let Some(root_idx) = prelude_index(&self.files) else {
             return Ok(());
         };
         let root = package_label(&self.files[root_idx].path);
@@ -967,8 +1092,9 @@ impl ModuleGraph {
         &self,
         idx: usize,
         exports: &mut Vec<BTreeMap<String, ExportEntry>>,
-        index: &BTreeMap<&PathBuf, usize>,
+        index: &BTreeMap<PathBuf, usize>,
         base: &Path,
+        prelude_idx: Option<usize>,
     ) -> Result<
         (
             BTreeMap<String, String>,
@@ -1158,7 +1284,7 @@ impl ModuleGraph {
             }
         }
         if f.key != "std.prelude" {
-            if let Some(pi) = self.files.iter().position(|o| is_virtual(&o.path) && o.key == "std.prelude") {
+            if let Some(pi) = prelude_idx {
                 for (plain, entry) in &exports[pi] {
                     if entry.private {
                         continue;
@@ -1184,12 +1310,13 @@ impl ModuleGraph {
     /// UpperCamel reference and attributes lowercase misses to no file.
     pub fn isolation_errors(&self) -> Vec<Diagnostic> {
         let base = self.root.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-        let index: BTreeMap<&PathBuf, usize> =
-            self.files.iter().enumerate().map(|(i, f)| (&f.path, i)).collect();
+        let index: BTreeMap<PathBuf, usize> =
+            self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
         let mut exports = match self.export_tables(&base, &index) {
             Ok(e) => e,
             Err(e) => return vec![e],
         };
+        let prelude_idx = prelude_index(&self.files);
         let mut out = Vec::new();
         let mut traits = BTreeSet::new();
         let mut variants = BTreeSet::new();
@@ -1212,7 +1339,7 @@ impl ModuleGraph {
             if is_virtual(&self.files[i].path) {
                 continue;
             }
-            let (own, aliases, namespaces, _) = match self.file_scope(i, &mut exports, &index, &base) {
+            let (own, aliases, namespaces, _) = match self.file_scope(i, &mut exports, &index, &base, prelude_idx) {
                 Ok(s) => s,
                 Err(e) => {
                     out.push(e);
@@ -1242,9 +1369,10 @@ const AMBIENT_TYS: &[&str] = &[
     "Byte", "Float32", "FastFloat32", "Vec4f", "Vec4i", "Range",
 ];
 
-fn prelude_variants() -> BTreeSet<String> {
-    static MEMBERS: std::sync::Mutex<Option<(String, BTreeSet<String>)>> =
-        std::sync::Mutex::new(None);
+fn prelude_variants() -> std::sync::Arc<BTreeSet<String>> {
+    static MEMBERS: std::sync::Mutex<
+        Option<(String, std::sync::Arc<BTreeSet<String>>)>,
+    > = std::sync::Mutex::new(None);
     let (spec, src) = selected_prelude().unwrap_or_else(|| {
         let spec = prelude_spec(None);
         let src = load_prelude_source(&spec).unwrap_or_default();
@@ -1277,12 +1405,12 @@ fn prelude_variants() -> BTreeSet<String> {
                 }
             }
         }
-        *guard = Some((spec, out));
+        *guard = Some((spec, std::sync::Arc::new(out)));
     }
     guard
         .as_ref()
         .map(|(_, members)| members.clone())
-        .unwrap_or_default()
+        .unwrap_or_else(|| std::sync::Arc::new(BTreeSet::new()))
 }
 
 fn check_file_isolation(
@@ -1294,12 +1422,11 @@ fn check_file_isolation(
     project_variants: &BTreeSet<String>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut variants = prelude_variants();
-    variants.extend(project_variants.iter().cloned());
+    let mut extra_variants: BTreeSet<String> = project_variants.clone();
     for decl in &file.module.decls {
         if let A::Decl::Enum { members, .. } = &decl.node {
             for m in members {
-                variants.insert(m.name.clone());
+                extra_variants.insert(m.name.clone());
             }
         }
     }
@@ -1308,7 +1435,8 @@ fn check_file_isolation(
         own,
         aliases,
         namespaces,
-        variants,
+        variants: prelude_variants(),
+        extra_variants: &extra_variants,
         traits,
         type_params: Vec::new(),
         locals: Vec::new(),
@@ -1325,7 +1453,8 @@ struct IsoCheck<'a> {
     own: &'a BTreeMap<String, String>,
     aliases: &'a BTreeMap<String, String>,
     namespaces: &'a BTreeMap<String, String>,
-    variants: BTreeSet<String>,
+    variants: std::sync::Arc<BTreeSet<String>>,
+    extra_variants: &'a BTreeSet<String>,
     traits: &'a BTreeSet<String>,
     type_params: Vec<BTreeSet<String>>,
     locals: Vec<BTreeSet<String>>,
@@ -1349,7 +1478,10 @@ impl IsoCheck<'_> {
         {
             return true;
         }
-        if self.variants.contains(name) || self.traits.contains(name) {
+        if self.variants.contains(name)
+            || self.extra_variants.contains(name)
+            || self.traits.contains(name)
+        {
             return true;
         }
         if crate::prelude::provides(name) {
@@ -1844,6 +1976,7 @@ impl IsoCheck<'_> {
                     }
                 }
             }
+            A::Expr::Bytes(_) => {}
             A::Expr::Array(items) => {
                 for i in items {
                     self.expr(&i.expr);
@@ -2051,7 +2184,7 @@ pub fn std_rest(source: &str) -> &str {
 }
 pub const PRELUDE_SPEC: &str = "@std/prelude";
 
-static SELECTED_PRELUDE: std::sync::Mutex<Option<(String, String)>> =
+static SELECTED_PRELUDE: std::sync::Mutex<Option<Arc<(String, String)>>> =
     std::sync::Mutex::new(None);
 
 fn project_scope_root(project_root: &Path) -> PathBuf {
@@ -2088,13 +2221,22 @@ pub(crate) fn selected_prelude() -> Option<(String, String)> {
     SELECTED_PRELUDE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .cloned()
+}
+
+pub(crate) fn selected_prelude_entry() -> Option<Arc<(String, String)>> {
+    SELECTED_PRELUDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
 
 fn install_prelude_source(spec: &str, source: &str) {
     *SELECTED_PRELUDE
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some((spec.to_string(), source.to_string()));
+        .unwrap_or_else(|e| e.into_inner()) =
+        Some(Arc::new((spec.to_string(), source.to_string())));
 }
 
 fn prelude_virtual_path(_spec: &str) -> PathBuf {
@@ -2182,42 +2324,54 @@ fn mount_lock() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, String>> {
 }
 
 fn normalize_mount(path: &Path) -> PathBuf {
-    let mut parts: Vec<String> = Vec::new();
+    let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if parts.pop().is_none() {
-                    parts.push("..".to_string());
+                if !out.pop() {
+                    out.push("..");
                 }
             }
-            std::path::Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            std::path::Component::Normal(s) => out.push(s),
             std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
         }
     }
-    let mut out = PathBuf::new();
-    out.extend(parts);
     out
+}
+
+static MOUNT_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn mount_nonempty() -> bool {
+    MOUNT_NONEMPTY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn project_mount(path: &Path, source: String) {
     mount_lock().insert(normalize_mount(path), source);
+    MOUNT_NONEMPTY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn project_unmount_all() {
     mount_lock().clear();
+    MOUNT_NONEMPTY.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn project_get(path: &Path) -> Option<String> {
+    if !mount_nonempty() {
+        return None;
+    }
     mount_lock().get(&normalize_mount(path)).cloned()
 }
 
 fn project_has(path: &Path) -> bool {
+    if !mount_nonempty() {
+        return false;
+    }
     mount_lock().contains_key(&normalize_mount(path))
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, Diagnostic> {
-    if project_has(path) {
+    if mount_nonempty() && project_has(path) {
         return Ok(normalize_mount(path));
     }
     std::fs::canonicalize(path)
@@ -2225,7 +2379,11 @@ fn canonical(path: &Path) -> Result<PathBuf, Diagnostic> {
 }
 
 fn is_virtual(path: &Path) -> bool {
-    path.to_string_lossy().starts_with(STD_SCOPE)
+    path.as_os_str().as_encoded_bytes().starts_with(STD_SCOPE.as_bytes())
+}
+
+fn prelude_index(files: &[ModuleFile]) -> Option<usize> {
+    files.iter().position(|f| f.key == "std.prelude" && is_virtual(&f.path))
 }
 
 fn std_key(path: &Path) -> String {
@@ -2255,7 +2413,7 @@ pub(crate) fn trace_step(step: &mut Option<std::time::Instant>, label: &str) {
 const PARSE_CACHE_MAX: usize = 64;
 
 struct ParseCache {
-    map: BTreeMap<[u8; 32], (A::Module, u64)>,
+    map: BTreeMap<[u8; 32], (std::sync::Arc<A::Module>, u64)>,
     tick: u64,
 }
 
@@ -2274,24 +2432,28 @@ fn parse_cached(src: &str) -> Result<A::Module, Vec<Diagnostic>> {
         let tick = cache.tick;
         if let Some((module, used)) = cache.map.get_mut(&key) {
             *used = tick;
-            return Ok(module.clone());
+            let module = std::sync::Arc::clone(module);
+            drop(cache);
+            return Ok((*module).clone());
         }
     }
-    let module = crate::parser::Parser::parse_module_all(src)?;
-    let mut cache = parse_cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.tick += 1;
-    let tick = cache.tick;
-    cache.map.insert(key, (module.clone(), tick));
-    if cache.map.len() > PARSE_CACHE_MAX
-        && let Some(old) = cache
-            .map
-            .iter()
-            .min_by_key(|(_, (_, used))| *used)
-            .map(|(key, _)| *key)
+    let module = std::sync::Arc::new(crate::parser::Parser::parse_module_all(src)?);
     {
-        cache.map.remove(&old);
+        let mut cache = parse_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.tick += 1;
+        let tick = cache.tick;
+        cache.map.insert(key, (std::sync::Arc::clone(&module), tick));
+        if cache.map.len() > PARSE_CACHE_MAX
+            && let Some(old) = cache
+                .map
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| *key)
+        {
+            cache.map.remove(&old);
+        }
     }
-    Ok(module)
+    Ok((*module).clone())
 }
 
 fn parse_cached_one(src: &str) -> Result<A::Module, Diagnostic> {
@@ -2324,7 +2486,7 @@ fn read_source(path: &Path) -> Result<String, Diagnostic> {
         let rest = std_submodule(path);
         let name = format!("@std/{rest}");
         if let Some(cached) = crate::depcache::bytes_get(path) {
-            return Ok(cached);
+            return Ok((*cached).clone());
         }
         if let Some(src) = crate::stdvfs::std_source_result(&rest)? {
             return Ok(src);
@@ -2344,7 +2506,7 @@ fn read_source(path: &Path) -> Result<String, Diagnostic> {
         return Ok(src);
     }
     if let Some(src) = crate::depcache::bytes_get(path) {
-        return Ok(src);
+        return Ok((*src).clone());
     }
     std::fs::read_to_string(path)
         .map_err(|e| Diagnostic::new(Code::E108, format!("cannot read `{}`: {e}", path.display())))
@@ -2543,6 +2705,17 @@ fn resolve_std_with_registries(
     let pin_ver = crate::stdlib_seed::read_std_pin()
         .and_then(|pin| pin.packages.get(&pkg).cloned());
     let fallback = crate::stdvfs::pin_version();
+    if explicit.is_none()
+        && locked.is_none()
+        && default_ref.is_none()
+        && merged.is_empty()
+        && overrides.is_empty()
+        && pin_ver.as_deref().is_none_or(|v| v == fallback)
+        && crate::stdvfs::std_source_result(rest)?.is_some()
+    {
+        clear_std_overlay(&virtual_path);
+        return Ok((virtual_path, None, meta));
+    }
     let requirement = explicit.clone().or_else(|| pin_ver.clone()).unwrap_or(fallback);
     let pinned = locked.or_else(|| match &explicit {
         None => pin_ver.or_else(|| exact_version(&requirement)),
@@ -3789,9 +3962,15 @@ pub fn product_statuses(entry_root: &Path) -> Vec<crate::products::ProductStatus
     out
 }
 
-fn read_product_current(files: &[crate::depcache::DepFile]) -> Option<Vec<(String, Vec<u8>)>> {
-    let mut out = Vec::with_capacity(files.len());
-    for f in files {
+fn read_product_current(
+    files: &[crate::depcache::DepFile],
+) -> Option<(String, BTreeMap<String, Vec<u8>>)> {
+    let mut order: Vec<&crate::depcache::DepFile> = files.iter().collect();
+    order.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut hasher = Sha256::new();
+    hasher.update(&(order.len() as u64).to_le_bytes());
+    let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for f in order {
         let path = PathBuf::from(&f.path);
         let bytes = if is_virtual(&path) {
             // Bypass the resolve overlay: restore runs before any resolve
@@ -3802,10 +3981,16 @@ fn read_product_current(files: &[crate::depcache::DepFile]) -> Option<Vec<(Strin
         } else {
             std::fs::read(&path).ok()?
         };
-        out.push((f.path.clone(), bytes));
+        let nb = f.path.as_bytes();
+        hasher.update(&(nb.len() as u64).to_le_bytes());
+        hasher.update(nb);
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        if out.insert(f.path.clone(), bytes).is_some() {
+            return None;
+        }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Some(out)
+    Some((crate::depcache::hex_bytes(&hasher.finalize()), out))
 }
 
 fn validate_dep_product(
@@ -3896,10 +4081,10 @@ fn validate_dep_product(
     if expected_dep_set != product.dep_set {
         return false;
     }
-    let Some(current) = read_product_current(&product.files) else {
+    let Some((digest, mut current)) = read_product_current(&product.files) else {
         return false;
     };
-    if crate::depcache::content_digest_hex(&current) != product.content {
+    if digest != product.content {
         return false;
     }
     let mut edges = Vec::with_capacity(product.edges.len());
@@ -3914,11 +4099,9 @@ fn validate_dep_product(
     }
     let mut blobs = Vec::with_capacity(product.files.len());
     for f in &product.files {
-        let bytes = current
-            .iter()
-            .find(|(p, _)| p == &f.path)
-            .map(|(_, b)| b.clone())
-            .unwrap_or_default();
+        let Some(bytes) = current.remove(&f.path) else {
+            continue;
+        };
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
@@ -4130,7 +4313,11 @@ fn build_dep_product(
     if path.parent().is_some_and(|p| std::fs::create_dir_all(p).is_err()) {
         return;
     }
-    if std::fs::write(&path, encode_product(&product)).is_ok() {
+    let encoded = encode_product(&product);
+    if std::fs::read(&path).is_ok_and(|existing| existing == encoded) {
+        return;
+    }
+    if std::fs::write(&path, &encoded).is_ok() {
         note_populated();
         crate::products::mirror_product(&product);
     }
@@ -4176,6 +4363,16 @@ struct LiveBackend;
 
 impl VisitBackend for LiveBackend {
     fn load(&self, path: &Path) -> LoadResult {
+        if is_virtual(path)
+            && overlay_value(path).is_none()
+            && crate::depcache::bytes_get(path).is_none()
+            && let Some(src) = crate::stdvfs::std_source_arc(&std_submodule(path))
+        {
+            return match parse_cached(&src) {
+                Ok(module) => LoadResult::Ready(module),
+                Err(errs) => LoadResult::ParseErrs(tag_file(errs, path)),
+            };
+        }
         match read_source(path) {
             Err(e) => LoadResult::Fatal(e),
             Ok(src) => match parse_cached(&src) {
@@ -4207,18 +4404,16 @@ struct CachedFile {
     load: LoadResult,
 }
 
-struct ReplayBackend<'a> {
-    files: &'a BTreeMap<PathBuf, CachedFile>,
+struct ReplayBackend {
+    files: std::cell::RefCell<BTreeMap<PathBuf, CachedFile>>,
 }
 
-impl VisitBackend for ReplayBackend<'_> {
+impl VisitBackend for ReplayBackend {
     fn load(&self, path: &Path) -> LoadResult {
-        match self.files.get(path) {
-            Some(f) => match &f.load {
-                LoadResult::Ready(m) => LoadResult::Ready(m.clone()),
-                LoadResult::ParseErrs(e) => LoadResult::ParseErrs(e.clone()),
-                LoadResult::Fatal(e) => LoadResult::Fatal(e.clone()),
-            },
+        // visit_impl loads each path at most once (state guard), so the
+        // cached entry can be moved out instead of cloned.
+        match self.files.borrow_mut().remove(path) {
+            Some(f) => f.load,
             None => LiveBackend.load(path),
         }
     }
@@ -4549,7 +4744,29 @@ fn visit_impl<B: VisitBackend>(
 }
 
 fn package_key(path: &Path, base: &Path, entry_root: Option<&PathBuf>) -> Result<String, Diagnostic> {
-    match package_ctx_of(path)? {
+    // @std/* packages load through both real vendor paths and virtual
+    // "@std/<pkg>/<subpath>" specs (subpath is relative to src/). Both
+    // routes must mint the same key so a type has one mangled identity.
+    if let Some((pkg_root, cfg)) = package_ctx_of(path)?
+        && let Some(short) = cfg.name.strip_prefix("@std/")
+    {
+        let rel = path.strip_prefix(&pkg_root).unwrap_or(path);
+        let mut parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if parts.first().is_some_and(|first| first == "src") {
+            parts.remove(0);
+        }
+        if let Some(last) = parts.last_mut() {
+            *last = last.strip_suffix(".rnx").unwrap_or(last).to_string();
+        }
+        if parts == ["lib"] {
+            return Ok(format!("std.{short}"));
+        }
+        return Ok(format!("std.{}.{}", short, parts.join(".")));
+    }
+    let out = match package_ctx_of(path)? {
         Some((pkg_root, cfg)) if Some(&pkg_root) != entry_root => {
             let rel = path.strip_prefix(&pkg_root).unwrap_or(path);
             let mut parts: Vec<String> = rel
@@ -4577,7 +4794,8 @@ fn package_key(path: &Path, base: &Path, entry_root: Option<&PathBuf>) -> Result
             }
             Ok(module_key(base, path))
         }
-    }
+    };
+    out
 }
 
 fn rename_decl(decl: &mut A::Decl, own: &BTreeMap<String, String>) {
@@ -5006,6 +5224,7 @@ impl Rewriter<'_> {
                 }
                 self.ident(n)
             }
+            A::Expr::Bytes(_) => {}
             A::Expr::Array(items) => {
                 for i in items.iter_mut() {
                     self.expr(&mut i.expr.node);
@@ -5209,6 +5428,61 @@ mod tests {
         rw.pattern(&mut qualified);
         let A::Pattern::Enum { path, .. } = qualified else { panic!("enum pattern expected") };
         assert_eq!(path, vec!["AccesskitAriaCurrent".to_string(), "Date".to_string()]);
+    }
+
+    #[test]
+    fn std_package_real_and_virtual_routes_share_one_key() {
+        let root = crate::scratch::dir("pkg-key-std");
+        std::fs::create_dir_all(root.join("src/host")).unwrap();
+        std::fs::write(
+            root.join("Project.config"),
+            "export default {\n    project: { name: \"@std/app\", version: \"0.4.0\" },\n    entries: { main: \"lib.rnx\" },\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/host/a11y.rnx"), "pub class A11yNode {}\n").unwrap();
+        std::fs::write(root.join("lib.rnx"), "pub fn main(): Int { return 0 }\n").unwrap();
+        let base = root.parent().unwrap().to_path_buf();
+        let entry_root = root.parent().unwrap().join("consumer");
+        let real = package_key(&root.join("src/host/a11y.rnx"), &base, Some(&entry_root)).unwrap();
+        let virtual_key = std_key(Path::new("@std/app/host/a11y"));
+        assert_eq!(real, virtual_key);
+        assert_eq!(real, "std.app.host.a11y");
+        let real_lib = package_key(&root.join("lib.rnx"), &base, Some(&entry_root)).unwrap();
+        assert_eq!(real_lib, std_key(Path::new("@std/app")));
+        assert_eq!(real_lib, "std.app");
+    }
+
+    #[test]
+    fn same_file_via_two_routes_emits_declarations_once() {
+        let src = "pub class A11yNode {\n    let id: Int\n    init(id: Int) { this.id = id }\n}\n";
+        let graph = ModuleGraph {
+            root: PathBuf::from("main.rnx"),
+            files: vec![
+                graph_file("main.rnx", "", "pub fn main(): Int { return 0 }\n"),
+                graph_file("/vendor/app/src/host/a11y.rnx", "std.app.host.a11y", src),
+                graph_file("@std/app/host/a11y", "std.app.host.a11y", src),
+                graph_file("@std/time/host/a11y", "std.time.host.a11y", src),
+            ],
+        };
+        let merged = graph.resolve().unwrap();
+        let classes: Vec<&String> = merged
+            .decls
+            .iter()
+            .filter_map(|decl| match &decl.node {
+                A::Decl::Class { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            classes.iter().filter(|name| name.as_str() == "std.app.host.a11y.A11yNode").count(),
+            1,
+            "{classes:?}"
+        );
+        assert_eq!(
+            classes.iter().filter(|name| name.as_str() == "std.time.host.a11y.A11yNode").count(),
+            1,
+            "{classes:?}"
+        );
     }
 
     #[test]

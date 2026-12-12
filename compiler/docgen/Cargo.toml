@@ -10,6 +10,7 @@ name = "docgen"
 path = "src/main.rs"
 
 [dependencies]
+rayon = "1.12"
 diagnostics = { path = "../diagnostics" }
 frontend = { path = "../frontend" }
 stdlib = { path = "../stdlib" }

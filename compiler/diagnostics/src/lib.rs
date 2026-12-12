@@ -383,15 +383,48 @@ impl fmt::Display for Diagnostic {
     }
 }
 
-pub fn line_col(src: &str, offset: u32) -> (usize, usize) {
-    let mut off = (offset as usize).min(src.len());
-    while off > 0 && !src.is_char_boundary(off) {
-        off -= 1;
+pub struct LineIndex {
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub fn new(src: &str) -> LineIndex {
+        let mut starts = vec![0usize];
+        for (i, b) in src.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push(i + 1);
+            }
+        }
+        LineIndex { starts }
     }
-    let head = &src[..off];
-    let line = head.bytes().filter(|&b| b == b'\n').count() + 1;
-    let col = off - head.rfind('\n').map(|i| i + 1).unwrap_or(0) + 1;
-    (line, col)
+
+    pub fn line_col(&self, src: &str, offset: u32) -> (usize, usize) {
+        let mut off = (offset as usize).min(src.len());
+        while off > 0 && !src.is_char_boundary(off) {
+            off -= 1;
+        }
+        let line = self.starts.partition_point(|&s| s <= off);
+        let line = line.max(1);
+        let start = self.starts[line - 1];
+        (line, off - start + 1)
+    }
+
+    pub fn line_at<'a>(&self, src: &'a str, line: usize) -> Option<&'a str> {
+        if line == 0 {
+            return None;
+        }
+        let start = *self.starts.get(line - 1)?;
+        if start >= src.len() {
+            return None;
+        }
+        let end = self.starts.get(line).map(|s| s - 1).unwrap_or(src.len());
+        let text = &src[start..end];
+        Some(text.strip_suffix('\r').unwrap_or(text))
+    }
+}
+
+pub fn line_col(src: &str, offset: u32) -> (usize, usize) {
+    LineIndex::new(src).line_col(src, offset)
 }
 
 pub type DeclFiles = std::collections::BTreeMap<(u32, u32), std::path::PathBuf>;

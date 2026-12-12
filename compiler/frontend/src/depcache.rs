@@ -123,14 +123,14 @@ pub fn encode_product(p: &DepProduct) -> Vec<u8> {
     put_str(&mut out, &p.root);
     put_str(&mut out, &p.base);
     put_str(&mut out, &p.commit);
-    let mut files = p.files.clone();
+    let mut files: Vec<&DepFile> = p.files.iter().collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     out.extend_from_slice(&(files.len() as u64).to_le_bytes());
     for f in &files {
         put_str(&mut out, &f.path);
         put_blob(&mut out, &f.bytes);
     }
-    let mut edges = p.edges.clone();
+    let mut edges: Vec<&DepEdge> = p.edges.iter().collect();
     edges.sort_by(|a, b| {
         (&a.from, &a.source, &a.target, &a.dep_root, &a.meta)
             .cmp(&(&b.from, &b.source, &b.target, &b.dep_root, &b.meta))
@@ -356,9 +356,9 @@ struct Stamped<T> {
 
 static GLOBAL_GEN: AtomicU64 = AtomicU64::new(1);
 static MEMO: Mutex<
-    BTreeMap<(PathBuf, String), Stamped<(PathBuf, Option<PathBuf>, Option<(String, String)>)>>,
+    BTreeMap<PathBuf, BTreeMap<String, Stamped<(PathBuf, Option<PathBuf>, Option<(String, String)>)>>>,
 > = Mutex::new(BTreeMap::new());
-static BYTES: Mutex<BTreeMap<PathBuf, Stamped<String>>> = Mutex::new(BTreeMap::new());
+static BYTES: Mutex<BTreeMap<PathBuf, Stamped<std::sync::Arc<String>>>> = Mutex::new(BTreeMap::new());
 
 thread_local! {
     static BUILD_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -424,13 +424,16 @@ where
 }
 
 fn evict_stale_memo(
-    map: &mut BTreeMap<(PathBuf, String), Stamped<(PathBuf, Option<PathBuf>, Option<(String, String)>)>>,
+    map: &mut BTreeMap<PathBuf, BTreeMap<String, Stamped<(PathBuf, Option<PathBuf>, Option<(String, String)>)>>>,
     build_gen: u64,
 ) {
     if map.len() <= MAP_CAP {
         return;
     }
-    map.retain(|_, v| v.build_gen == build_gen);
+    map.retain(|_, inner| {
+        inner.retain(|_, v| v.build_gen == build_gen);
+        !inner.is_empty()
+    });
 }
 
 pub fn memo_lookup(
@@ -438,11 +441,11 @@ pub fn memo_lookup(
     source: &str,
 ) -> Option<(PathBuf, Option<PathBuf>, Option<(String, String)>)> {
     let build_gen = active_gen()?;
-    let key = (from.to_path_buf(), source.to_string());
     let hit = MEMO
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
+        .get(from)
+        .and_then(|inner| inner.get(source))
         .filter(|s| s.build_gen == build_gen)
         .map(|s| s.val.clone());
     if hit.is_some() {
@@ -461,14 +464,14 @@ pub fn memo_install(
     let mut map = MEMO.lock().unwrap_or_else(|e| e.into_inner());
     evict_stale_memo(&mut map, build_gen);
     for (from, source, target, dep_root, meta) in edges {
-        map.insert(
-            (from.clone(), source.clone()),
+        map.entry(from.clone()).or_default().insert(
+            source.clone(),
             Stamped { build_gen, val: (target.clone(), dep_root.clone(), meta.clone()) },
         );
     }
 }
 
-pub fn bytes_get(path: &Path) -> Option<String> {
+pub fn bytes_get(path: &Path) -> Option<std::sync::Arc<String>> {
     let build_gen = active_gen()?;
     BYTES
         .lock()
@@ -485,7 +488,7 @@ pub fn bytes_install(build_gen: u64, files: &[(PathBuf, String)]) {
     let mut map = BYTES.lock().unwrap_or_else(|e| e.into_inner());
     evict_stale(&mut map, build_gen);
     for (path, src) in files {
-        map.insert(path.clone(), Stamped { build_gen, val: src.clone() });
+        map.insert(path.clone(), Stamped { build_gen, val: std::sync::Arc::new(src.clone()) });
     }
 }
 

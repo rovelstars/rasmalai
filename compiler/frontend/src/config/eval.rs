@@ -179,6 +179,9 @@ pub fn eval_expr(ctx: &mut ConfigContext, e: &A::Spanned<A::Expr>) -> Result<Con
                 _ => Err(err(span, "member access on non-objects")),
             }
         }
+        A::Expr::Bytes(bytes) => Ok(ConfigValue::Array(
+            bytes.iter().map(|b| ConfigValue::Int(i64::from(*b))).collect(),
+        )),
         A::Expr::Array(elems) => {
             let mut out = Vec::with_capacity(elems.len());
             for el in elems {

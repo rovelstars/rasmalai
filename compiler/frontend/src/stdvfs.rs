@@ -1,9 +1,9 @@
 use diagnostics::{Code, Diagnostic};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
-static VFS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+static VFS: Mutex<BTreeMap<String, Arc<str>>> = Mutex::new(BTreeMap::new());
 
 // TODO: lower this once account management is real and the analyzer can
 // stream a package instead of holding the whole tree in memory.
@@ -14,27 +14,33 @@ pub fn pin_version() -> String {
 }
 
 pub fn normalize_rest(name: &str) -> String {
-    let rest = name
-        .strip_prefix("@std/")
-        .or_else(|| name.strip_prefix("std/"))
-        .unwrap_or(name);
-    rest.to_string()
+    rest_key(name).to_string()
 }
 
-fn vfs() -> std::sync::MutexGuard<'static, BTreeMap<String, String>> {
+fn rest_key(name: &str) -> &str {
+    name.strip_prefix("@std/")
+        .or_else(|| name.strip_prefix("std/"))
+        .unwrap_or(name)
+}
+
+fn vfs() -> std::sync::MutexGuard<'static, BTreeMap<String, Arc<str>>> {
     VFS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn set(rest: &str, source: String) {
-    vfs().insert(normalize_rest(rest), source);
+    vfs().insert(normalize_rest(rest), Arc::from(source));
 }
 
 pub fn get(rest: &str) -> Option<String> {
-    vfs().get(&normalize_rest(rest)).cloned()
+    get_arc(rest).map(|s| s.to_string())
+}
+
+pub fn get_arc(rest: &str) -> Option<Arc<str>> {
+    vfs().get(rest_key(rest)).cloned()
 }
 
 pub fn contains(rest: &str) -> bool {
-    vfs().contains_key(&normalize_rest(rest))
+    vfs().contains_key(rest_key(rest))
 }
 
 pub fn list() -> Vec<String> {
@@ -47,17 +53,21 @@ pub fn clear() {
 
 #[cfg(target_arch = "wasm32")]
 pub fn is_known_module(rest: &str) -> bool {
-    !normalize_rest(rest).is_empty()
+    !rest_key(rest).is_empty()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn is_known_module(rest: &str) -> bool {
-    stdlib::MODULES.contains(&normalize_rest(rest).as_str())
-        || vendored_module(rest).is_some()
+    known_module_set().contains(rest_key(rest)) || vendored_module(rest).is_some()
+}
+
+fn known_module_set() -> &'static BTreeSet<&'static str> {
+    static SET: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| stdlib::MODULES.iter().copied().collect())
 }
 
 fn vendored_module(rest: &str) -> Option<std::path::PathBuf> {
-    let key = normalize_rest(rest);
+    let key = rest_key(rest);
     if key.is_empty() {
         return None;
     }
@@ -83,15 +93,19 @@ pub fn std_source(rest: &str) -> Option<String> {
     std_source_result(rest).ok().flatten()
 }
 
+pub fn std_source_arc(rest: &str) -> Option<Arc<str>> {
+    get_arc(rest)
+}
+
 pub fn std_source_result(rest: &str) -> Result<Option<String>, Diagnostic> {
-    let key = normalize_rest(rest);
-    if let Some(src) = vfs().get(&key).cloned() {
-        return Ok(Some(src));
+    let key = rest_key(rest);
+    if let Some(src) = get_arc(key) {
+        return Ok(Some(src.to_string()));
     }
     if cfg!(target_arch = "wasm32") {
         return Ok(None);
     }
-    cached_std_source_result(&key)
+    cached_std_source_result(key)
 }
 
 enum LocalModule {

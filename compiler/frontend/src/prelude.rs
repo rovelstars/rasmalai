@@ -1,9 +1,16 @@
-use crate::ast::{Decl, ExportClause, ImportSource};
+use crate::ast::{Decl, ExportClause, ImportSource, Module};
 use diagnostics::{Code, Diagnostic};
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-static CATALOG: Mutex<Option<(String, BTreeSet<String>)>> = Mutex::new(None);
+struct PreludeEntry {
+    spec: String,
+    source_id: usize,
+    names: Arc<BTreeSet<String>>,
+    module: Option<Arc<Module>>,
+}
+
+static CATALOG: Mutex<Option<Arc<PreludeEntry>>> = Mutex::new(None);
 
 const REQUIRED: &[&str] = &[
     "Int",
@@ -51,52 +58,83 @@ fn collect_export_from(clause: &ExportClause, names: &mut BTreeSet<String>) {
     }
 }
 
-pub(crate) fn load_names(src: &str) -> BTreeSet<String> {
+fn names_of(module: &Module) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    if let Ok(module) = crate::parser::Parser::parse_module(src) {
-        for decl in &module.decls {
-            match &decl.node {
-                Decl::Fn(f) => {
-                    names.insert(f.name.clone());
-                }
-                Decl::Class { name, .. }
-                | Decl::Struct { name, .. }
-                | Decl::Enum { name, .. }
-                | Decl::Interface { name, .. }
-                | Decl::Record { name, .. } => {
-                    names.insert(name.clone());
-                }
-                Decl::Const { name, .. } => {
-                    names.insert(name.clone());
-                }
-                Decl::ExportFrom(d) => collect_export_from(&d.clause, &mut names),
-                _ => {}
+    for decl in &module.decls {
+        match &decl.node {
+            Decl::Fn(f) => {
+                names.insert(f.name.clone());
             }
+            Decl::Class { name, .. }
+            | Decl::Struct { name, .. }
+            | Decl::Enum { name, .. }
+            | Decl::Interface { name, .. }
+            | Decl::Record { name, .. } => {
+                names.insert(name.clone());
+            }
+            Decl::Const { name, .. } => {
+                names.insert(name.clone());
+            }
+            Decl::ExportFrom(d) => collect_export_from(&d.clause, &mut names),
+            _ => {}
         }
     }
     names
 }
 
-fn selected_source() -> (String, String) {
-    if let Some((spec, src)) = crate::modules::selected_prelude() {
-        return (spec, src);
+pub(crate) fn load_names(src: &str) -> BTreeSet<String> {
+    match crate::parser::Parser::parse_module(src) {
+        Ok(module) => names_of(&module),
+        Err(_) => BTreeSet::new(),
     }
-    let spec = crate::modules::prelude_spec(None);
-    let src = crate::modules::load_prelude_source(&spec).unwrap_or_default();
-    (spec, src)
 }
 
-fn catalog() -> BTreeSet<String> {
-    let (spec, src) = selected_source();
-    let mut guard = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
-    let stale = guard.as_ref().is_none_or(|(cached, _)| cached != &spec);
-    if stale {
-        *guard = Some((spec, load_names(&src)));
+fn build_entry(spec: &str, source_id: usize, src: &str) -> Arc<PreludeEntry> {
+    let module = crate::parser::Parser::parse_module(src).ok().map(Arc::new);
+    let names = match &module {
+        Some(parsed) => names_of(parsed),
+        None => BTreeSet::new(),
+    };
+    Arc::new(PreludeEntry {
+        spec: spec.to_string(),
+        source_id,
+        names: Arc::new(names),
+        module,
+    })
+}
+
+fn entry() -> Arc<PreludeEntry> {
+    if let Some(selected) = crate::modules::selected_prelude_entry() {
+        let source_id = Arc::as_ptr(&selected) as usize;
+        {
+            let guard = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.spec == selected.0
+                && cached.source_id == source_id
+            {
+                return cached.clone();
+            }
+        }
+        let built = build_entry(&selected.0, source_id, &selected.1);
+        let mut guard = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(built.clone());
+        return built;
     }
-    guard
-        .as_ref()
-        .map(|(_, names)| names.clone())
-        .unwrap_or_default()
+    let spec = crate::modules::prelude_spec(None);
+    {
+        let guard = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.spec == spec
+            && cached.source_id == 0
+        {
+            return cached.clone();
+        }
+    }
+    let src = crate::modules::load_prelude_source(&spec).unwrap_or_default();
+    let built = build_entry(&spec, 0, &src);
+    let mut guard = CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(built.clone());
+    built
 }
 
 fn contains(names: &BTreeSet<String>, name: &str) -> bool {
@@ -110,12 +148,12 @@ fn contains(names: &BTreeSet<String>, name: &str) -> bool {
 }
 
 pub fn provides(name: &str) -> bool {
-    contains(&catalog(), name)
+    contains(&entry().names, name)
 }
 
 pub fn canonical_path(name: &str) -> Option<String> {
-    let (_, src) = selected_source();
-    let module = crate::parser::Parser::parse_module(&src).ok()?;
+    let cached = entry();
+    let module = cached.module.as_ref()?;
     for decl in &module.decls {
         match &decl.node {
             Decl::Fn(f) if f.name == name => return Some(format!("std.prelude.{name}")),
@@ -161,7 +199,7 @@ pub fn canonical_path(name: &str) -> Option<String> {
             _ => {}
         }
     }
-    if contains(&load_names(&src), name) {
+    if contains(&cached.names, name) {
         return Some(format!("std.prelude.{name}"));
     }
     None
@@ -176,7 +214,7 @@ pub fn short_name(name: &str) -> &str {
 }
 
 pub fn symbol_count() -> usize {
-    catalog().len()
+    entry().names.len()
 }
 
 pub fn validate_catalog(names: &BTreeSet<String>) -> Result<(), Diagnostic> {

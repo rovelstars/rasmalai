@@ -65,6 +65,7 @@ fn top_expr_has_await(e: &Expr) -> bool {
             InterpPart::Expr(x) => ex(x),
             _ => false,
         }),
+        Expr::Bytes(_) => false,
         Expr::Array(items) => items.iter().any(|i| ex(&i.expr)),
         Expr::Record(fields) => fields.iter().any(|e| ex(e.value())),
         Expr::MapLiteral(entries) => entries.iter().any(|e| ex(e.value())),
@@ -617,6 +618,7 @@ fn rewrite_propagates_expr(e: &mut Expr, fin: &Block, span: Span) {
                 }
             }
         }
+        Expr::Bytes(_) => {}
         Expr::Array(items) => {
             for i in items {
                 rewrite_propagates_expr(&mut i.expr.node, fin, i.expr.span);
@@ -914,6 +916,7 @@ fn desugar_expr(e: &mut Expr, diags: &mut Vec<Diagnostic>) {
                 }
             }
         }
+        Expr::Bytes(_) => {}
         Expr::Array(items) => {
             for i in items {
                 desugar_expr(&mut i.expr.node, diags);

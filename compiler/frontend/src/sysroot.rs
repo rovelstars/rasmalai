@@ -32,12 +32,27 @@ pub fn active_root() -> Option<PathBuf> {
     configured_root()
 }
 
+static VALIDATION_CACHE: Mutex<Option<(Option<PathBuf>, Option<String>)>> = Mutex::new(None);
+
 pub fn validation_error() -> Option<String> {
-    let sysroot = active_sysroot();
-    if sysroot.is_host() {
-        return None;
+    let root = configured_root();
+    {
+        let cache = VALIDATION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_root, cached)) = cache.as_ref()
+            && cached_root == &root
+        {
+            return cached.clone();
+        }
     }
-    sysroot.validate().err()
+    let sysroot = active_sysroot();
+    let result = if sysroot.is_host() {
+        None
+    } else {
+        sysroot.validate().err()
+    };
+    let mut cache = VALIDATION_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some((root, result.clone()));
+    result
 }
 
 pub struct TestRootGuard;

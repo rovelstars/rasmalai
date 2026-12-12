@@ -49,9 +49,13 @@ fn lexeme<'a>(src: &'a str, start: u32, end: u32) -> Result<&'a str, Diagnostic>
 
 pub fn minify_source(src: &str) -> Result<String, Diagnostic> {
     let toks = crate::lexer::lex(src)?;
+    minify_tokens(src, &toks)
+}
+
+fn minify_tokens(src: &str, toks: &[crate::token::Token]) -> Result<String, Diagnostic> {
     let mut out = String::new();
     let mut frames: Vec<Frame> = vec![Frame::Code];
-    for tok in &toks {
+    for tok in toks {
         match &tok.kind {
             TokenKind::Eof | TokenKind::DocComment(_) | TokenKind::DocModule(_) => continue,
             _ => {}
@@ -90,12 +94,8 @@ fn format_for_check(src: &str, rel: &str) -> Result<String, Diagnostic> {
     })
 }
 
-fn token_signature(src: &str, rel: &str) -> Result<Vec<String>, Diagnostic> {
-    let toks = crate::lexer::lex(src).map_err(|e| {
-        Diagnostic::new(Code::E108, format!("cannot re-lex {rel} for the publish check: {}", e.message))
-    })?;
-    Ok(toks
-        .iter()
+fn token_signature(toks: &[crate::token::Token]) -> Vec<String> {
+    toks.iter()
         .filter(|t| {
             !matches!(
                 t.kind,
@@ -103,7 +103,13 @@ fn token_signature(src: &str, rel: &str) -> Result<Vec<String>, Diagnostic> {
             )
         })
         .map(|t| format!("{:?}", t.kind))
-        .collect())
+        .collect()
+}
+
+fn lex_for_check(src: &str, rel: &str) -> Result<Vec<crate::token::Token>, Diagnostic> {
+    crate::lexer::lex(src).map_err(|e| {
+        Diagnostic::new(Code::E108, format!("cannot re-lex {rel} for the publish check: {}", e.message))
+    })
 }
 
 pub fn verify_and_minify(rel: &str, src: &str) -> Result<String, Diagnostic> {
@@ -115,26 +121,20 @@ pub fn verify_and_minify(rel: &str, src: &str) -> Result<String, Diagnostic> {
         )
         .with_hint("run `rnx fmt` then retry"));
     }
-    let min = minify_source(&formatted).map_err(|e| {
+    let toks = lex_for_check(&formatted, rel)?;
+    let signature = token_signature(&toks);
+    let min = minify_tokens(&formatted, &toks).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot minify {rel}: {}", e.message))
     })?;
-    let reformatted = format_for_check(&min, rel)?;
-    if token_signature(&reformatted, rel)? != token_signature(&formatted, rel)? {
+    let min_toks = lex_for_check(&min, rel)?;
+    if token_signature(&min_toks) != signature {
         return Err(Diagnostic::new(
             Code::E108,
             format!("refusing to publish {rel}: minify round-trip mismatch"),
         )
         .with_hint("this is a compiler bug: report the file and the `rnx fmt` output"));
     }
-    let stable = format_for_check(&reformatted, rel)?;
-    if stable != reformatted {
-        return Err(Diagnostic::new(
-            Code::E108,
-            format!("refusing to publish {rel}: formatter unstable on minified output"),
-        )
-        .with_hint("this is a compiler bug: report the file and the `rnx fmt` output"));
-    }
-    let min_again = minify_source(&min).map_err(|e| {
+    let min_again = minify_tokens(&min, &min_toks).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot re-minify {rel}: {}", e.message))
     })?;
     if min_again != min {

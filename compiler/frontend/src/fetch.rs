@@ -10,6 +10,7 @@ pub const LOCAL_VENDOR_ENV: &str = "RNX_VENDOR_DIR";
 pub const VENDOR_DIR: &str = ".vendor";
 const RESOLVE_INLINE_CHUNKS: &str = "resolve-inline-chunks";
 const REQUEST_TIMEOUT_SECS: u64 = 30;
+const CONNECT_TIMEOUT_SECS: u64 = 5;
 const MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_CHUNK_ENTRIES: usize = 4096;
@@ -1459,11 +1460,41 @@ fn http2_transport() -> std::sync::Arc<dyn RegistryTransport> {
 }
 
 fn transport() -> std::sync::Arc<dyn RegistryTransport> {
-    let slot = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(active) = slot.clone() {
-        return active;
+    {
+        let slot = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.clone() {
+            return active;
+        }
     }
-    std::sync::Arc::new(StdTransport)
+    let lazy = http2_transport();
+    let mut slot = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    slot.get_or_insert_with(|| lazy.clone()).clone()
+}
+
+fn unreachable_registries() -> &'static std::sync::Mutex<BTreeSet<String>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(|| std::sync::Mutex::new(BTreeSet::new()))
+}
+
+fn registry_unreachable(base: &str) -> bool {
+    unreachable_registries()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(base)
+}
+
+fn mark_registry_unreachable(base: &str) {
+    unreachable_registries()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(base.to_string());
+}
+
+fn is_unreachable_error(error: &Diagnostic) -> bool {
+    error.code == Code::E113
+        || is_fast_fail_offline(&error.message)
+        || error.message.contains("timed out")
 }
 
 struct StdTransport;
@@ -1676,6 +1707,7 @@ static CA_CLIENTS: std::sync::Mutex<BTreeMap<String, reqwest::blocking::Client>>
 fn build_registry_client(ca_cert: Option<&str>) -> Result<reqwest::blocking::Client, Diagnostic> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .user_agent("rnx");
     if let Some(raw) = ca_cert {
         builder = builder.add_root_certificate(load_ca_cert(raw)?);
@@ -1860,7 +1892,7 @@ fn connect_new(host: &str, port: u16) -> Result<std::net::TcpStream, Diagnostic>
         .ok_or_else(|| Diagnostic::new(Code::E108, format!("cannot reach registry `{addr}`")))?;
     std::net::TcpStream::connect_timeout(
         &target,
-        std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS),
+        std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS),
     )
     .map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot reach registry `{addr}`: {e}"))
@@ -1963,6 +1995,9 @@ fn offline_package_error(pkg: &str, base: &str, detail: &str) -> Diagnostic {
 }
 
 fn with_offline_package_context(err: Diagnostic, pkg: &str, base: &str) -> Diagnostic {
+    if err.message.contains("while offline:") {
+        return err;
+    }
     if err.code == Code::E113 || is_fast_fail_offline(&err.message) {
         return offline_package_error(pkg, base, &err.message);
     }
@@ -1996,7 +2031,7 @@ fn http_get_via(
             }
             Err(e) => {
                 if is_fast_fail_offline(&e.message) {
-                    return Err(offline_diagnostic(what, &e.message));
+                    return Err(offline_diagnostic(what, &e.message.replace(url, "<registry>")));
                 }
                 if attempt < 3 {
                     std::thread::sleep(std::time::Duration::from_millis(resolve_retry_delay_ms(attempt)));
@@ -2032,7 +2067,7 @@ fn http_manifest_get_via(
             }
             Err(e) => {
                 if is_fast_fail_offline(&e.message) {
-                    return Err(offline_diagnostic(what, &e.message));
+                    return Err(offline_diagnostic(what, &e.message.replace(url, "<registry>")));
                 }
                 if attempt < 3 {
                     std::thread::sleep(std::time::Duration::from_millis(resolve_retry_delay_ms(attempt)));
@@ -2069,7 +2104,7 @@ fn http_post_json_via(
             }
             Err(e) => {
                 if is_fast_fail_offline(&e.message) {
-                    return Err(offline_diagnostic(what, &e.message));
+                    return Err(offline_diagnostic(what, &e.message.replace(url, "<registry>")));
                 }
                 if attempt < 3 {
                     std::thread::sleep(std::time::Duration::from_millis(resolve_retry_delay_ms(attempt)));
@@ -2764,26 +2799,6 @@ fn set_store_file_mode(path: &Path) {
 #[cfg(not(unix))]
 fn set_store_file_mode(_path: &Path) {}
 
-fn write_store_modes(root: &Path) {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        set_store_file_mode(&dir);
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for path in paths {
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                set_store_file_mode(&path);
-            }
-        }
-    }
-}
-
 pub fn cas_put(hash: &str, bytes: &[u8]) -> Result<(), Diagnostic> {
     let Some(path) = cas_blob_path(hash) else {
         return Err(Diagnostic::new(Code::E108, format!("bad chunk hash `{hash}`")));
@@ -3027,7 +3042,44 @@ pub fn find_store_pkg(base: &str, full: &str, version: &str) -> Option<PathBuf> 
     None
 }
 
+fn store_have_memo() -> &'static std::sync::Mutex<
+    Option<(PathBuf, u64, u64, Option<(u64, u64, u64)>, Vec<HaveEntry>)>,
+> {
+    static MEMO: std::sync::OnceLock<
+        std::sync::Mutex<Option<(PathBuf, u64, u64, Option<(u64, u64, u64)>, Vec<HaveEntry>)>>,
+    > = std::sync::OnceLock::new();
+    MEMO.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn store_have_stamp(root: &Path) -> Option<(PathBuf, u64, u64, Option<(u64, u64, u64)>)> {
+    let (secs, nanos, _) = store_index_stamp(root)?;
+    Some((
+        root.to_path_buf(),
+        secs,
+        nanos,
+        store_index_stamp(&store_index_path()),
+    ))
+}
+
 pub fn store_have() -> Vec<HaveEntry> {
+    let root = store_pkgs_dir();
+    let stamp = store_have_stamp(&root);
+    if let Some((path, secs, nanos, index_stamp)) = &stamp {
+        if let Some(hit) = store_have_memo().lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if &hit.0 == path && hit.1 == *secs && hit.2 == *nanos && &hit.3 == index_stamp {
+                return hit.4.clone();
+            }
+        }
+    }
+    let out = store_have_uncached();
+    if let Some((path, secs, nanos, index_stamp)) = stamp {
+        *store_have_memo().lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((path, secs, nanos, index_stamp, out.clone()));
+    }
+    out
+}
+
+fn store_have_uncached() -> Vec<HaveEntry> {
     let root = store_pkgs_dir();
     let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
@@ -3835,11 +3887,18 @@ fn assemble_direct_tree(
     Ok(DirectTree { files, dirs, digest: crate::checksum::hex_of(&hash.finish()) })
 }
 
-fn write_direct_tree(tree: &DirectTree, full: &str, dest: &Path) -> Result<(), Diagnostic> {
+fn write_direct_tree(tree: &DirectTree, full: &str, dest: &Path, store_modes: bool) -> Result<(), Diagnostic> {
+    if store_modes {
+        let _ = std::fs::create_dir_all(dest);
+        set_store_file_mode(dest);
+    }
     for dir in &tree.dirs {
         std::fs::create_dir_all(dest.join(dir)).map_err(|e| {
             Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", dest.display()))
         })?;
+        if store_modes {
+            set_store_file_mode(&dest.join(dir));
+        }
     }
     let mut parents: BTreeSet<&str> = BTreeSet::new();
     for path in tree.files.keys() {
@@ -3851,6 +3910,9 @@ fn write_direct_tree(tree: &DirectTree, full: &str, dest: &Path) -> Result<(), D
         std::fs::create_dir_all(dest.join(parent)).map_err(|e| {
             Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", dest.display()))
         })?;
+        if store_modes {
+            set_store_file_mode(&dest.join(parent));
+        }
     }
     for (path, data) in &tree.files {
         std::fs::write(dest.join(path), data).map_err(|e| {
@@ -3859,6 +3921,9 @@ fn write_direct_tree(tree: &DirectTree, full: &str, dest: &Path) -> Result<(), D
                 format!("cannot write `{}`: {e}", dest.join(path).display()),
             )
         })?;
+        if store_modes {
+            set_store_file_mode(&dest.join(path));
+        }
     }
     if !dest.join(crate::project::MANIFEST_FILE).is_file() {
         let _ = std::fs::remove_dir_all(dest);
@@ -3993,14 +4058,53 @@ fn install_store_tree(node: &ResolveNode, tree: &DirectTree, base: &str) -> Resu
             format!("registry sent a bad integrity digest for `{}@{}`", node.full, node.version),
         ));
     };
+    if let Some(hit) = store_hit_for_node(node) {
+        return canonical_cached(&hit);
+    }
+    let parent = store_pkgs_dir();
+    std::fs::create_dir_all(&parent).map_err(|e| {
+        Diagnostic::new(Code::E108, format!("cannot create `{}`: {e}", parent.display()))
+    })?;
+    let adoptable = dest.is_dir()
+        && matches!(
+            read_store_identity(&dest),
+            Some((ref full, _, ref integrity))
+                if integrity.eq_ignore_ascii_case(&node.integrity)
+                    && *full == node.full
+                    && dest.join(crate::project::MANIFEST_FILE).is_file()
+        );
+    let mut tmp: Option<PathBuf> = None;
+    if !adoptable {
+        let staged = parent.join(unique_tmp_name("pkg"));
+        write_direct_tree(tree, &node.full, &staged, true)?;
+        rehydrate_manifest_version(&staged, &node.full, &node.version)?;
+        std::fs::write(integrity_path(&staged), format!("{}\n{}\n{}\n", node.full, node.version, node.integrity))
+            .map_err(|e| {
+                Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", staged.display()))
+            })?;
+        set_store_file_mode(&integrity_path(&staged));
+        if node.yanked {
+            std::fs::write(yanked_marker_path(&staged), "yanked\n").map_err(|e| {
+                Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", staged.display()))
+            })?;
+            set_store_file_mode(&yanked_marker_path(&staged));
+        }
+        tmp = Some(staged);
+    }
     let _guard = install_lock().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = store_hit_for_node(node) {
+        if let Some(staged) = &tmp {
+            let _ = std::fs::remove_dir_all(staged);
+        }
         return canonical_cached(&hit);
     }
     if dest.is_dir() {
         match read_store_identity(&dest) {
             Some((full, _, integrity)) if integrity.eq_ignore_ascii_case(&node.integrity) => {
                 if full != node.full {
+                    if let Some(staged) = &tmp {
+                        let _ = std::fs::remove_dir_all(staged);
+                    }
                     return Err(Diagnostic::new(
                         Code::E108,
                         format!(
@@ -4010,6 +4114,9 @@ fn install_store_tree(node: &ResolveNode, tree: &DirectTree, base: &str) -> Resu
                     ));
                 }
                 if dest.join(crate::project::MANIFEST_FILE).is_file() {
+                    if let Some(staged) = &tmp {
+                        let _ = std::fs::remove_dir_all(staged);
+                    }
                     return adopt_store_tree(node, &dest, base);
                 }
             }
@@ -4017,23 +4124,26 @@ fn install_store_tree(node: &ResolveNode, tree: &DirectTree, base: &str) -> Resu
         }
         let _ = std::fs::remove_dir_all(&dest);
     }
-    let parent = store_pkgs_dir();
-    std::fs::create_dir_all(&parent).map_err(|e| {
-        Diagnostic::new(Code::E108, format!("cannot create `{}`: {e}", parent.display()))
-    })?;
-    let tmp = parent.join(unique_tmp_name("pkg"));
-    write_direct_tree(tree, &node.full, &tmp)?;
-    rehydrate_manifest_version(&tmp, &node.full, &node.version)?;
-    std::fs::write(integrity_path(&tmp), format!("{}\n{}\n{}\n", node.full, node.version, node.integrity))
-        .map_err(|e| {
-            Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", tmp.display()))
-        })?;
-    if node.yanked {
-        std::fs::write(yanked_marker_path(&tmp), "yanked\n").map_err(|e| {
-            Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", tmp.display()))
-        })?;
-    }
-    write_store_modes(&tmp);
+    let tmp = match tmp {
+        Some(staged) => staged,
+        None => {
+            let staged = parent.join(unique_tmp_name("pkg"));
+            write_direct_tree(tree, &node.full, &staged, true)?;
+            rehydrate_manifest_version(&staged, &node.full, &node.version)?;
+            std::fs::write(integrity_path(&staged), format!("{}\n{}\n{}\n", node.full, node.version, node.integrity))
+                .map_err(|e| {
+                    Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", staged.display()))
+                })?;
+            set_store_file_mode(&integrity_path(&staged));
+            if node.yanked {
+                std::fs::write(yanked_marker_path(&staged), "yanked\n").map_err(|e| {
+                    Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", staged.display()))
+                })?;
+                set_store_file_mode(&yanked_marker_path(&staged));
+            }
+            staged
+        }
+    };
     if store_hit_for_node(node).is_some() {
         let _ = std::fs::remove_dir_all(&tmp);
         return canonical_cached(&dest);
@@ -4178,7 +4288,7 @@ fn ensure_node(
             Diagnostic::new(Code::E108, format!("cannot create `{}`: {e}", parent.display()))
         })?;
     }
-    write_direct_tree(&downloaded, &node.full, &dir)?;
+    write_direct_tree(&downloaded, &node.full, &dir, false)?;
     rehydrate_manifest_version(&dir, &node.full, &node.version)?;
     std::fs::write(integrity_path(&dir), format!("{}\n{}\n{}\n", node.full, node.version, node.integrity))
         .map_err(|e| {
@@ -4226,6 +4336,16 @@ pub fn ensure_registry_requirements_in(
     have: &[HaveEntry],
     on_fetched: &(dyn Fn(&str, &str) + Send + Sync),
 ) -> Result<Vec<FetchedPackage>, Diagnostic> {
+    if sysroot::store::offline_flag()
+        && let Some(full) = requirements.keys().next()
+    {
+        let base = registry_base_for(full, default_registry, overrides);
+        return Err(offline_package_error(
+            full,
+            &base,
+            "offline mode is set (RNX_OFFLINE)",
+        ));
+    }
     let mut by_base: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (full, range) in requirements {
         if !is_valid_range(range) {
@@ -4244,9 +4364,33 @@ pub fn ensure_registry_requirements_in(
     let mut out: BTreeMap<String, FetchedPackage> = BTreeMap::new();
     for (base, reqs) in &by_base {
         let auth = registry_auth_for_base(base, default_registry, overrides);
-        let discovery = discover(base, &auth)?;
+        if registry_unreachable(base) {
+            let pkg = reqs.keys().next().cloned().unwrap_or_default();
+            return Err(offline_package_error(
+                &pkg,
+                base,
+                "registry was unreachable earlier in this process",
+            ));
+        }
+        let discovery = match discover(base, &auth) {
+            Ok(found) => found,
+            Err(e) => {
+                if is_unreachable_error(&e) {
+                    mark_registry_unreachable(base);
+                }
+                return Err(e);
+            }
+        };
         let inline_chunks = discovery.capabilities.iter().any(|c| c == RESOLVE_INLINE_CHUNKS);
-        let mut response = resolve_requirements(base, reqs, have, inline_chunks, &auth)?;
+        let mut response = match resolve_requirements(base, reqs, have, inline_chunks, &auth) {
+            Ok(found) => found,
+            Err(e) => {
+                if is_unreachable_error(&e) {
+                    mark_registry_unreachable(base);
+                }
+                return Err(e);
+            }
+        };
         if !inline_chunks {
             for level in &mut response.levels {
                 for node in level {
@@ -9123,12 +9267,19 @@ mod tests {
                     }
                 }
                 let mut auth = String::new();
+                let mut content_len = 0usize;
                 for line in String::from_utf8_lossy(&head).lines().skip(1) {
                     if let Some(i) = line.find(':') {
                         if line[..i].trim().eq_ignore_ascii_case("authorization") {
                             auth = line[i + 1..].trim().to_string();
+                        } else if line[..i].trim().eq_ignore_ascii_case("content-length") {
+                            content_len = line[i + 1..].trim().parse().unwrap_or(0);
                         }
                     }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = stream.read_exact(&mut body);
                 }
                 logged.lock().unwrap_or_else(|e| e.into_inner()).push(auth);
                 let body = b"{\"code\": \"unauthorized\", \"message\": \"invalid token\"}";

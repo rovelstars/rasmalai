@@ -1,8 +1,9 @@
 use crate::ast::*;
 use diagnostics::{Code, Diagnostic, Span};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use super::{ScopeCheck, VarInfo, array_elem, builtin_method_sig, canon_ty, is_higher_order, is_removed_poll_base, promise_inner, removed_replacement, scope_builtin, starts_uppercase, ty_name};
+use super::{ScopeCheck, VarInfo, array_elem, array_element, builtin_method_sig, canon_ty, is_higher_order, is_removed_poll_base, promise_inner, removed_replacement, scope_builtin, starts_uppercase, ty_name};
 
 // The parser bounds nested expressions, but member, index, call, and cast
 // chains are built iteratively and can be arbitrarily long. The walker
@@ -267,8 +268,8 @@ impl<'a> ScopeCheck<'a> {
             return;
         }
         let Some((arity, params, _)) = builtin_method_sig(base_ty, method) else {
-            if let Some((mandatory, total)) = self.extensions.get(&(base.to_string(), method.to_string())) {
-                if args.len() < *mandatory || args.len() > *total {
+            if let Some((mandatory, total)) = self.ext_arity(base, method) {
+                if args.len() < mandatory || args.len() > total {
                     self.diags.push(
                         Diagnostic::new(Code::E108, format!("`{base}.{method}` takes {mandatory}..{total} args"))
                             .with_span(self.span(span)),
@@ -335,6 +336,26 @@ impl<'a> ScopeCheck<'a> {
             .is_some_and(|t| t.contains("Array"))
     }
 
+    fn method_arity(&self, base: &str, method: &str) -> Option<(usize, usize)> {
+        self.methods.get(base).and_then(|m| m.get(method)).copied()
+    }
+
+    fn ext_arity(&self, base: &str, method: &str) -> Option<(usize, usize)> {
+        self.extensions.get(base).and_then(|m| m.get(method)).copied()
+    }
+
+    fn method_or_ext_params(
+        &self,
+        base: &str,
+        method: &str,
+    ) -> Option<Vec<(String, Option<String>)>> {
+        self.method_params
+            .get(base)
+            .and_then(|m| m.get(method))
+            .cloned()
+            .or_else(|| self.ext_params.get(base).and_then(|m| m.get(method)).cloned())
+    }
+
     fn check_class_method(
         &mut self,
         base_ty: &str,
@@ -347,11 +368,11 @@ impl<'a> ScopeCheck<'a> {
         if base == "Any" {
             return;
         }
-        if let Some((mandatory, total)) = self.methods.get(&(base.clone(), method.to_string())).cloned()
-        {
+        if let Some((mandatory, total)) = self.method_arity(&base, method) {
             let extra = if has_block
-                && Self::block_fills_array(self.method_params.get(&(base.clone(), method.to_string())))
-            {
+                && Self::block_fills_array(
+                    self.method_params.get(base.as_str()).and_then(|m| m.get(method)),
+                ) {
                 1
             } else {
                 0
@@ -369,12 +390,11 @@ impl<'a> ScopeCheck<'a> {
             }
             return;
         }
-        if let Some((mandatory, total)) =
-            self.extensions.get(&(base.clone(), method.to_string())).cloned()
-        {
+        if let Some((mandatory, total)) = self.ext_arity(&base, method) {
             let extra = if has_block
-                && Self::block_fills_array(self.ext_params.get(&(base.clone(), method.to_string())))
-            {
+                && Self::block_fills_array(
+                    self.ext_params.get(base.as_str()).and_then(|m| m.get(method)),
+                ) {
                 1
             } else {
                 0
@@ -388,11 +408,8 @@ impl<'a> ScopeCheck<'a> {
             }
             return;
         }
-        if self.classes.contains(&base)
-            || self.methods.keys().any(|(c, _)| c == &base)
-            || self.fields.iter().any(|(c, _)| c == &base)
-        {
-            if self.fields.contains(&(base.clone(), method.to_string())) {
+        if self.known_types.contains(&base) {
+            if self.fields.get(base.as_str()).is_some_and(|f| f.contains(method)) {
                 return;
             }
             self.diags.push(
@@ -563,7 +580,7 @@ impl<'a> ScopeCheck<'a> {
                     return;
                 }
                 if expect_bool {
-                    let ret_ty = ret.as_ref().and_then(ty_name).or_else(|| match body {
+                    let ret_ty = ret.as_ref().and_then(|t| ty_name(t).map(Cow::Owned)).or_else(|| match body {
                         FnBody::Block(_) => None,
                         FnBody::Expr(e) => self.infer(&e.node),
                     });
@@ -614,57 +631,74 @@ impl<'a> ScopeCheck<'a> {
         }
     }
 
-    fn promise_call_ret(declared: Option<String>, is_async: bool) -> Option<String> {
+    fn promise_call_ret(declared: Option<String>, is_async: bool) -> Option<Cow<'static, str>> {
         if !is_async {
-            return declared;
+            return declared.map(Cow::Owned);
         }
         match declared {
-            None => Some("Promise<Int>".to_string()),
-            Some(t) if crate::prelude::short_name(&t) == "Promise" => Some(t),
-            Some(t) => Some(format!("Promise<{t}>")),
+            None => Some(Cow::Borrowed("Promise<Int>")),
+            Some(t) if crate::prelude::short_name(&t) == "Promise" => Some(Cow::Owned(t)),
+            Some(t) => Some(Cow::Owned(format!("Promise<{t}>"))),
         }
     }
 
-    fn infer(&self, e: &Expr) -> Option<String> {
+    fn member_receiver_ty(&self, e: &Expr) -> Option<Cow<'static, str>> {
+        match e {
+            Expr::This => self.current_class.clone().map(Cow::Owned),
+            Expr::Member { base, field } => {
+                let base_ty = self.member_receiver_ty(&base.node)?;
+                let short = crate::prelude::short_name(&base_ty);
+                self.field_types
+                    .get(short)
+                    .and_then(|fields| fields.get(field))
+                    .cloned()
+                    .map(Cow::Owned)
+            }
+            _ => self.infer(e),
+        }
+    }
+
+    fn infer(&self, e: &Expr) -> Option<Cow<'static, str>> {
         // `infer` recurses through index and member chains on its own, so it
         // shares the walker budget; an unbounded chain must not overflow the
         // stack just because the type of its tail cannot be known.
         let _depth = enter_walk()?;
         match e {
-            Expr::Int(v) => Some(if *v > i64::MAX as i128 { "UInt" } else { "Int" }.to_string()),
-            Expr::Float(_) => Some("Float".to_string()),
-            Expr::Bool(_) => Some("Bool".to_string()),
-            Expr::Interp(_) => Some("String".to_string()),
+            Expr::Int(v) => Some(Cow::Borrowed(if *v > i64::MAX as i128 { "UInt" } else { "Int" })),
+            Expr::Float(_) => Some(Cow::Borrowed("Float")),
+            Expr::Bool(_) => Some(Cow::Borrowed("Bool")),
+            Expr::Interp(_) => Some(Cow::Borrowed("String")),
             Expr::Null => None,
-            Expr::Array(_) => Some("Array".to_string()),
-            Expr::MapLiteral(_) => Some("Map".to_string()),
+            Expr::Array(_) | Expr::Bytes(_) => Some(Cow::Borrowed("Array")),
+            Expr::MapLiteral(_) => Some(Cow::Borrowed("Map")),
             Expr::Tuple(_) | Expr::TupleGet { .. } => None,
-            Expr::Ident(n) => self.lookup(n).flatten(),
+            Expr::Ident(n) => self.lookup(n).flatten().map(Cow::Owned),
             Expr::Index { base, .. } => self
                 .infer(&base.node)
                 .as_deref()
-                .and_then(super::array_element)
+                .and_then(array_element)
+                .map(Cow::Owned)
                 .or_else(|| match &base.node {
-                    Expr::Ident(n) => self.lookup_elem(n),
+                    Expr::Ident(n) => self.lookup_elem(n).map(Cow::Owned),
                     _ => None,
                 }),
             Expr::Binary { op, lhs, rhs } => match op {
                 BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq
-                | BinOp::And | BinOp::Or => Some("Bool".to_string()),
+                | BinOp::And | BinOp::Or => Some(Cow::Borrowed("Bool")),
                 _ => {
                     let l = self.infer(&lhs.node);
                     let r = self.infer(&rhs.node);
                     match (l.as_deref(), r.as_deref()) {
-                        (Some("Vec4f"), Some("Vec4f")) => Some("Vec4f".to_string()),
-                        (Some("Vec4i"), Some("Vec4i")) => Some("Vec4i".to_string()),
-                        (Some("Float"), _) | (_, Some("Float")) => Some("Float".to_string()),
-                        (Some("Int"), Some("Int")) => Some("Int".to_string()),
+                        (Some("Vec4f"), Some("Vec4f")) => Some(Cow::Borrowed("Vec4f")),
+                        (Some("Vec4i"), Some("Vec4i")) => Some(Cow::Borrowed("Vec4i")),
+                        (Some("Float"), _) | (_, Some("Float")) => Some(Cow::Borrowed("Float")),
+                        (Some("Int"), Some("Int")) => Some(Cow::Borrowed("Int")),
                         _ => None,
                     }
                 }
             },
             Expr::Unary { op, rhs } => match op {
-                UnOp::Not => Some("Bool".to_string()),
+                UnOp::Not => Some(Cow::Borrowed("Bool")),
                 UnOp::BitNot => self.infer(&rhs.node),
                 UnOp::Neg => self.infer(&rhs.node),
                 UnOp::PreInc | UnOp::PreDec => self.infer(&rhs.node),
@@ -682,7 +716,7 @@ impl<'a> ScopeCheck<'a> {
                 match &callee.node {
                     Expr::Ident(n) => {
                         if n == "typeOf" {
-                            return Some("String".to_string());
+                            return Some(Cow::Borrowed("String"));
                         }
                         if self.runtime_any.contains(n) {
                             return None;
@@ -691,24 +725,24 @@ impl<'a> ScopeCheck<'a> {
                             return Self::promise_call_ret(ret, self.async_fns.contains(n));
                         }
                         if self.globals.contains(n) {
-                            return Some(n.clone());
+                            return Some(Cow::Owned(n.clone()));
                         }
                         match crate::prelude::short_name(n.as_str()) {
-                            "Int" => Some("Int".to_string()),
-                            "Float" => Some("Float".to_string()),
-                            "Bool" => Some("Bool".to_string()),
-                            "String" => Some("String".to_string()),
+                            "Int" => Some(Cow::Borrowed("Int")),
+                            "Float" => Some(Cow::Borrowed("Float")),
+                            "Bool" => Some(Cow::Borrowed("Bool")),
+                            "String" => Some(Cow::Borrowed("String")),
                             _ => None,
                         }
                     }
                     Expr::Member { base, field } => {
                         if let Some(base_ty) = self.infer(&base.node) {
                             if let Some((_, _, ret)) = builtin_method_sig(&base_ty, field) {
-                                return ret;
+                                return ret.map(Cow::Owned);
                             }
                             if field == "wait" {
                                 if let Some(inner) = promise_inner(&base_ty) {
-                                    return Some(format!("Result<{inner}, String>"));
+                                    return Some(Cow::Owned(format!("Result<{inner}, String>")));
                                 }
                             }
                         }
@@ -721,8 +755,11 @@ impl<'a> ScopeCheck<'a> {
                             if let Some(ret) = self.fn_rets.get(field).cloned() {
                                 return Self::promise_call_ret(ret, self.async_fns.contains(field));
                             }
-                            let key = (short, field.clone());
-                            if self.async_methods.contains(&key) {
+                            if self
+                                .async_methods
+                                .get(short.as_str())
+                                .is_some_and(|m| m.contains(field.as_str()))
+                            {
                                 return Self::promise_call_ret(None, true);
                             }
                         }
@@ -731,12 +768,12 @@ impl<'a> ScopeCheck<'a> {
                     _ => None,
                 }
             }
-            Expr::Cast { ty, .. } => ty_name(ty),
-            Expr::Is { .. } => Some("Bool".to_string()),
+            Expr::Cast { ty, .. } => ty_name(ty).map(Cow::Owned),
+            Expr::Is { .. } => Some(Cow::Borrowed("Bool")),
             Expr::New { target, .. } => {
-                Some(crate::prelude::short_name(target).to_string())
+                Some(Cow::Owned(crate::prelude::short_name(target).to_string()))
             }
-            Expr::Await(inner) => self.infer(&inner.node).and_then(|t| promise_inner(&t)),
+            Expr::Await(inner) => self.infer(&inner.node).and_then(|t| promise_inner(&t).map(Cow::Owned)),
             _ => None,
         }
     }
@@ -807,12 +844,12 @@ impl<'a> ScopeCheck<'a> {
         );
     }
 
-    fn check_return(&mut self, expected: &Option<String>, value: &Spanned<Expr>) {        let exp = match expected {
+    fn check_return(&mut self, expected: &Option<String>, value: &Spanned<Expr>, got_ty: Option<Cow<'static, str>>) {        let exp = match expected {
             Some(e) if e != "Void" => canon_ty(e),
             _ => return,
         };
-        let got = match self.infer(&value.node) {
-            Some(g) => canon_ty(&g),
+        let got = match got_ty {
+            Some(g) => Cow::Owned(canon_ty(&g).into_owned()),
             None => return,
         };
         if got == exp {
@@ -887,6 +924,12 @@ impl<'a> ScopeCheck<'a> {
         }
     }
 
+    fn walk_expr_typed(&mut self, e: &Spanned<Expr>) -> Option<Cow<'static, str>> {
+        let ty = self.infer(&e.node);
+        self.walk_expr(e);
+        ty
+    }
+
     pub(super) fn walk_expr(&mut self, e: &Spanned<Expr>) {
         let Some(_depth) = enter_walk() else {
             self.diags.push(
@@ -914,6 +957,7 @@ impl<'a> ScopeCheck<'a> {
                     }
                 }
             }
+            Expr::Bytes(_) => {}
             Expr::Array(items) => {
                 for it in items {
                     if it.spread {
@@ -964,11 +1008,10 @@ impl<'a> ScopeCheck<'a> {
             Expr::Call { callee, args, trailing, .. } => {
                 if let Expr::ImplicitMember(path) = &callee.node {
                     let cspan = callee.span;
-                    let payload = args.clone();
                     self.check_implicit_member(path, cspan);
                     let outer = self.enum_hint.clone();
                     self.enum_hint = None;
-                    for a in &payload {
+                    for a in args.iter() {
                         self.walk_expr(&a.value);
                     }
                     self.enum_hint = outer;
@@ -1061,7 +1104,7 @@ impl<'a> ScopeCheck<'a> {
                                 self.check_float_static(field, args, callee.span);
                             }
                         }
-                        if let Some(base_ty) = self.infer(&base.node) {
+                        if let Some(base_ty) = self.member_receiver_ty(&base.node) {
                             let short = crate::prelude::short_name(&base_ty);
                             if short == "String"
                                 || short == "Array"
@@ -1073,15 +1116,7 @@ impl<'a> ScopeCheck<'a> {
                                 self.check_builtin_method(&base_ty, field, args, callee.span);
                             } else {
                                 self.check_class_method(&base_ty, field, args, callee.span, trailing.is_some());
-                                params = self
-                                    .method_params
-                                    .get(&(short.to_string(), field.clone()))
-                                    .cloned()
-                                    .or_else(|| {
-                                        self.ext_params
-                                            .get(&(short.to_string(), field.clone()))
-                                            .cloned()
-                                    });
+                                params = self.method_or_ext_params(short, field);
                             }
                         } else if let Expr::Ident(root) = &base.node {
                             let short = crate::prelude::short_name(root).to_string();
@@ -1089,19 +1124,23 @@ impl<'a> ScopeCheck<'a> {
                                 || self.classes.contains(&short)
                                 || self.globals.contains(root)
                             {
-                                let key = (short.clone(), field.clone());
                                 let q = format!("{short}.{field}");
-                                if self.statics.contains(&key) || self.fn_arity.contains_key(&q) {
+                                let is_static = self
+                                    .statics
+                                    .get(short.as_str())
+                                    .is_some_and(|m| m.contains(field.as_str()));
+                                if is_static || self.fn_arity.contains_key(&q) {
                                     if !self.shadowed_local(root) {
                                         self.check_fn_arity(&q, args, e.span, trailing.is_some());
                                     }
                                     params = self
                                         .method_params
-                                        .get(&key)
+                                        .get(short.as_str())
+                                        .and_then(|m| m.get(field.as_str()))
                                         .cloned()
                                         .or_else(|| self.fn_params.get(&q).cloned());
-                                } else if self.methods.contains_key(&key)
-                                    || self.extensions.contains_key(&key)
+                                } else if self.method_arity(&short, field).is_some()
+                                    || self.ext_arity(&short, field).is_some()
                                 {
                                     if !self.shadowed_local(root) {
                                         self.diags.push(
@@ -1113,20 +1152,12 @@ impl<'a> ScopeCheck<'a> {
                                             .with_hint(format!("call it on an instance, e.g. `new {short}(..).{field}(..)`")),
                                         );
                                     }
-                                    params = self
-                                        .method_params
-                                        .get(&key)
-                                        .cloned()
-                                        .or_else(|| {
-                                            self.ext_params
-                                                .get(&key)
-                                                .cloned()
-                                        });
+                                    params = self.method_or_ext_params(&short, field);
                                 }
                             }
                         }
                     }
-                    other => self.walk_expr(&Spanned { node: other.clone(), span: callee.span }),
+                    _other => self.walk_expr(callee),
                 }
                 self.walk_args_with(params, args);
                 if let Some(b) = trailing {
@@ -1211,21 +1242,13 @@ impl<'a> ScopeCheck<'a> {
                 }
                 self.walk_expr(base);
                 let mut oparams: Option<Vec<(String, Option<String>)>> = None;
-                if let Some(base_ty) = self.infer(&base.node) {
+                if let Some(base_ty) = self.member_receiver_ty(&base.node) {
                     let short = crate::prelude::short_name(&base_ty);
                     if short == "String" || short == "Array" {
                         self.check_builtin_method(&base_ty, field, args, e.span);
                     } else {
                         self.check_class_method(&base_ty, field, args, e.span, false);
-                        oparams = self
-                            .method_params
-                            .get(&(short.to_string(), field.clone()))
-                            .cloned()
-                            .or_else(|| {
-                                self.ext_params
-                                    .get(&(short.to_string(), field.clone()))
-                                    .cloned()
-                            });
+                        oparams = self.method_or_ext_params(short, field);
                     }
                 }
                 self.walk_args_with(oparams, args);
@@ -1259,10 +1282,11 @@ impl<'a> ScopeCheck<'a> {
                         self.deny_removed_ty(t, e.span);
                     }
                 }
-                if let Some(t) = ret.as_ref() {
+                if let Some(t) = ret.as_deref() {
                     self.deny_removed_ty(t, e.span);
                 }
-                self.expected = body_return_type(ret, *is_async);
+                let ret_ty: Option<Type> = ret.as_ref().map(|t| (**t).clone());
+                self.expected = body_return_type(&ret_ty, *is_async);
                 self.scopes.push(BTreeMap::new());
                 for p in params {
                     self.declare(p.name.clone(), p.ty.as_ref().and_then(ty_name), true);
@@ -1271,9 +1295,9 @@ impl<'a> ScopeCheck<'a> {
                 match body {
                     FnBody::Block(b) => self.walk_block(b),
                     FnBody::Expr(inner) => {
-                        self.walk_expr(inner);
+                        let got = self.walk_expr_typed(inner);
                         let exp = self.expected.clone();
-                        self.check_return(&exp, inner);
+                        self.check_return(&exp, inner, got);
                     }
                 }
                 self.scopes.pop();
@@ -1400,7 +1424,7 @@ impl<'a> ScopeCheck<'a> {
         self.scopes.pop();
     }
 
-    pub(super) fn walk_fn_body(&mut self, params: &[Param], ret: &Option<Type>, body: &FnBody, allow_this: bool, is_async: bool, sig_span: Span) {
+    fn begin_fn(&mut self, params: &[Param], ret: &Option<Type>, allow_this: bool, is_async: bool, sig_span: Span) -> (bool, Option<String>) {
         let outer = self.allow_this;
         let outer_exp = self.expected.clone();
         self.allow_this = allow_this;
@@ -1420,17 +1444,32 @@ impl<'a> ScopeCheck<'a> {
             self.declare(p.name.clone(), p.ty.as_ref().and_then(ty_name), true);
             self.declare_elem(&p.name, p.ty.as_ref().and_then(array_elem));
         }
-        match body {
-            FnBody::Block(b) => self.walk_block(b),
-            FnBody::Expr(e) => {
-                self.walk_expr(e);
-                let exp = self.expected.clone();
-                self.check_return(&exp, e);
-            }
-        }
+        (outer, outer_exp)
+    }
+
+    fn end_fn(&mut self, outer: bool, outer_exp: Option<String>) {
         self.scopes.pop();
         self.allow_this = outer;
         self.expected = outer_exp;
+    }
+
+    pub(super) fn walk_block_body(&mut self, params: &[Param], ret: &Option<Type>, block: &Block, allow_this: bool, is_async: bool, sig_span: Span) {
+        let (outer, outer_exp) = self.begin_fn(params, ret, allow_this, is_async, sig_span);
+        self.walk_block(block);
+        self.end_fn(outer, outer_exp);
+    }
+
+    pub(super) fn walk_fn_body(&mut self, params: &[Param], ret: &Option<Type>, body: &FnBody, allow_this: bool, is_async: bool, sig_span: Span) {
+        let (outer, outer_exp) = self.begin_fn(params, ret, allow_this, is_async, sig_span);
+        match body {
+            FnBody::Block(b) => self.walk_block(b),
+            FnBody::Expr(e) => {
+                let got = self.walk_expr_typed(e);
+                let exp = self.expected.clone();
+                self.check_return(&exp, e, got);
+            }
+        }
+        self.end_fn(outer, outer_exp);
     }
 
     fn walk_stmt(&mut self, s: &Stmt, span: Span) {
@@ -1454,17 +1493,19 @@ impl<'a> ScopeCheck<'a> {
                 self.enum_hint = ty.as_ref().and_then(ty_name);
                 self.walk_expr(value);
                 self.enum_hint = outer_hint;
-                let inferred = ty.as_ref().and_then(ty_name).or_else(|| self.infer(&value.node));
-                if let Some(t) = ty.as_ref().and_then(ty_name) {
-                    let literal_ok = self.check_unsigned_literal(&t, value);
+                let declared = ty.as_ref().and_then(ty_name);
+                let value_ty = self.infer(&value.node);
+                if let Some(t) = declared.as_ref() {
+                    let literal_ok = self.check_unsigned_literal(t, value);
                     if !literal_ok {
-                        if let Some(v) = self.infer(&value.node) {
-                            if !self.assignable(&t, &v) {
-                                self.err_assign_mismatch(name, &t, &v, value.span);
+                        if let Some(v) = value_ty.as_ref() {
+                            if !self.assignable(t, v) {
+                                self.err_assign_mismatch(name, t, v, value.span);
                             }
                         }
                     }
                 }
+                let inferred = declared.or_else(|| value_ty.map(|c| c.into_owned()));
                 self.declare(name.clone(), inferred, *mutable);
                 self.declare_elem(name, ty.as_ref().and_then(array_elem));
             }
@@ -1544,7 +1585,7 @@ impl<'a> ScopeCheck<'a> {
                     IfCond::Let { name, value } => {
                         self.walk_expr(value);
                         self.scopes.push(BTreeMap::new());
-                        let ty = self.infer(&value.node);
+                        let ty = self.infer(&value.node).map(|c| c.into_owned());
                         self.declare(name.clone(), ty, true);
                         self.walk_block(then);
                         self.scopes.pop();
@@ -1619,16 +1660,16 @@ impl<'a> ScopeCheck<'a> {
             }
             Stmt::Return(opt) => {
                 if let Some(e) = opt {
-                    self.walk_expr(e);
+                    let got = self.walk_expr_typed(e);
                     let exp = self.expected.clone();
-                    self.check_return(&exp, e);
+                    self.check_return(&exp, e, got);
                 }
             }
             Stmt::Assert(e) => self.walk_expr(e),
             Stmt::Defer(b) => self.walk_block(b),
             Stmt::Guard { name, value, otherwise } => {
                 self.walk_expr(value);
-                let ty = self.infer(&value.node);
+                let ty = self.infer(&value.node).map(|c| c.into_owned());
                 self.declare(name.clone(), ty, true);
                 self.walk_block(otherwise);
             }

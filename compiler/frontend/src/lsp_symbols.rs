@@ -1,5 +1,5 @@
 use crate::ast as A;
-use crate::lsp_nav::{decl_name_span, next_ident, offset_to_position};
+use crate::lsp_nav::{decl_name_span, next_ident, offset_to_position_indexed};
 use diagnostics::{escape_json, Span};
 
 pub struct DocumentSymbol {
@@ -162,15 +162,15 @@ fn next_field_name(src: &str, cursor: &mut usize, name: &str, end: usize) -> Opt
     None
 }
 
-fn range_json(src: &str, span: Span) -> String {
-    let (sl, sc) = offset_to_position(src, span.start as usize);
-    let (el, ec) = offset_to_position(src, span.end as usize);
+fn range_json(index: &diagnostics::LineIndex, src: &str, span: Span) -> String {
+    let (sl, sc) = offset_to_position_indexed(index, src, span.start as usize);
+    let (el, ec) = offset_to_position_indexed(index, src, span.end as usize);
     format!(
         "{{\"start\":{{\"line\":{sl},\"character\":{sc}}},\"end\":{{\"line\":{el},\"character\":{ec}}}}}"
     )
 }
 
-fn symbol_json(src: &str, symbol: &DocumentSymbol) -> String {
+fn symbol_json(index: &diagnostics::LineIndex, src: &str, symbol: &DocumentSymbol) -> String {
     let mut out = format!(
         "{{\"name\":\"{}\",\"kind\":{}",
         escape_json(&symbol.name),
@@ -182,15 +182,15 @@ fn symbol_json(src: &str, symbol: &DocumentSymbol) -> String {
     }
     out.push_str(&format!(
         ",\"range\":{},\"selectionRange\":{}",
-        range_json(src, symbol.range),
-        range_json(src, symbol.selection)
+        range_json(index, src, symbol.range),
+        range_json(index, src, symbol.selection)
     ));
     out.push_str(",\"children\":[");
     for (i, child) in symbol.children.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&symbol_json(src, child));
+        out.push_str(&symbol_json(index, src, child));
     }
     out.push_str("]}");
     out
@@ -198,12 +198,13 @@ fn symbol_json(src: &str, symbol: &DocumentSymbol) -> String {
 
 pub fn symbols_json(module: &A::Module, src: &str) -> String {
     let symbols = build_document_symbols(module, src);
+    let index = diagnostics::LineIndex::new(src);
     let mut out = String::from("[");
     for (i, symbol) in symbols.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&symbol_json(src, symbol));
+        out.push_str(&symbol_json(&index, src, symbol));
     }
     out.push(']');
     out

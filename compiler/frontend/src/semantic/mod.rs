@@ -1,5 +1,6 @@
 use crate::ast::*;
 use diagnostics::{decl_file, tag_new, Code, DeclFiles, Diagnostic, Span};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -126,10 +127,10 @@ fn starts_uppercase(name: &str) -> bool {
     name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
 }
 
-fn canon_ty(name: &str) -> String {
+fn canon_ty<'a>(name: &'a str) -> Cow<'a, str> {
     match crate::prelude::short_name(name) {
-        "Char" => "String".to_string(),
-        short => short.to_string(),
+        "Char" => Cow::Borrowed("String"),
+        short => Cow::Borrowed(short),
     }
 }
 
@@ -178,6 +179,7 @@ pub(crate) fn array_element(ty: &str) -> Option<String> {
     }
     generic_args(ty)?.into_iter().next()
 }
+
 
 fn result_payload(ty: &str) -> Option<String> {
     if crate::prelude::short_name(ty) != "Result" {
@@ -283,22 +285,25 @@ struct ScopeCheck<'a> {
     consts: BTreeSet<String>,
     let_names: BTreeSet<String>,
     classes: BTreeSet<String>,
-    methods: BTreeMap<(String, String), (usize, usize)>,
-    statics: BTreeSet<(String, String)>,
-    fields: BTreeSet<(String, String)>,
+    methods: BTreeMap<String, BTreeMap<String, (usize, usize)>>,
+    statics: BTreeMap<String, BTreeSet<String>>,
+    fields: BTreeMap<String, BTreeSet<String>>,
+    field_types: BTreeMap<String, BTreeMap<String, String>>,
+    current_class: Option<String>,
+    known_types: BTreeSet<String>,
     fn_rets: BTreeMap<String, Option<String>>,
     runtime_any: BTreeSet<String>,
     fn_arity: BTreeMap<String, (usize, usize)>,
     ctors: BTreeMap<String, (usize, usize)>,
     fn_params: BTreeMap<String, Vec<(String, Option<String>)>>,
-    method_params: BTreeMap<(String, String), Vec<(String, Option<String>)>>,
+    method_params: BTreeMap<String, BTreeMap<String, Vec<(String, Option<String>)>>>,
     ctor_params: BTreeMap<String, Vec<(String, Option<String>)>>,
-    ext_params: BTreeMap<(String, String), Vec<(String, Option<String>)>>,
-    extensions: BTreeMap<(String, String), (usize, usize)>,
+    ext_params: BTreeMap<String, BTreeMap<String, Vec<(String, Option<String>)>>>,
+    extensions: BTreeMap<String, BTreeMap<String, (usize, usize)>>,
     conforms: BTreeMap<String, Vec<String>>,
     variants: BTreeMap<String, String>,
     async_fns: BTreeSet<String>,
-    async_methods: BTreeSet<(String, String)>,
+    async_methods: BTreeMap<String, BTreeSet<String>>,
     scopes: Vec<BTreeMap<String, VarInfo>>,
     used_prelude: BTreeSet<String>,
     allow_this: bool,
@@ -319,119 +324,115 @@ fn check_returns_for_fn(
     checker.walk_fn_body(params, ret, body, allow_this, is_async, sig_span);
 }
 
-fn collect_let_names(module: &Module) -> BTreeSet<String> {
-    fn block(b: &Block, out: &mut BTreeSet<String>) {
-        for s in &b.stmts {
-            stmt(&s.node, out);
+fn let_names_decl(decl: &Decl, out: &mut BTreeSet<String>) {
+    match decl {
+        Decl::Fn(f) => let_names_body(&f.body, out),
+        Decl::Class { members, .. } | Decl::Struct { members, .. } => {
+            for m in members {
+                match &m.node {
+                    ClassMember::Method(f) => let_names_body(&f.body, out),
+                    ClassMember::Init { body: b, .. } => let_names_block(b, out),
+                    ClassMember::Deinit(b) => let_names_block(b, out),
+                    ClassMember::OnReload { body: b, .. } => let_names_block(b, out),
+                    _ => {}
+                }
+            }
         }
+        Decl::Stmt(st) => let_names_stmt(&st.node, out),
+        _ => {}
     }
-    fn body(b: &FnBody, out: &mut BTreeSet<String>) {
-        match b {
-            FnBody::Block(b) => block(b, out),
-            FnBody::Expr(_) => {}
-        }
-    }
-    fn stmt(s: &Stmt, out: &mut BTreeSet<String>) {
-        match s {
-            Stmt::Var { name, .. } => {
-                out.insert(name.clone());
-            }
-            Stmt::DestructureTuple { names, .. } => {
-                for n in names {
-                    out.insert(n.clone());
-                }
-            }
-            Stmt::DestructureArray { names, rest, .. } => {
-                for n in names {
-                    out.insert(n.clone());
-                }
-                if let Some(r) = rest {
-                    out.insert(r.clone());
-                }
-            }
-            Stmt::DestructureRecord { fields, rest, .. } => {
-                for (_, local) in fields {
-                    out.insert(local.clone());
-                }
-                if let Some(r) = rest {
-                    out.insert(r.clone());
-                }
-            }
-            Stmt::If { then, otherwise, .. } => {
-                block(then, out);
-                if let Some(e) = otherwise {
-                    match e {
-                        Else::Block(b) => block(b, out),
-                        Else::If(s) => stmt(&s.node, out),
-                    }
-                }
-            }
-            Stmt::For { binding, body: b, .. } => {
-                match binding {
-                    ForBinding::One(n) => {
-                        out.insert(n.clone());
-                    }
-                    ForBinding::Many(ns) => {
-                        for n in ns {
-                            out.insert(n.clone());
-                        }
-                    }
-                }
-                block(b, out);
-            }
-            Stmt::While { body: b, .. } | Stmt::DoWhile { body: b, .. } => block(b, out),
-            Stmt::Switch { cases, default, .. } => {
-                for c in cases {
-                    for s in &c.body {
-                        stmt(&s.node, out);
-                    }
-                }
-                if let Some(d) = default {
-                    for s in d {
-                        stmt(&s.node, out);
-                    }
-                }
-            }
-            Stmt::Defer(b) | Stmt::UnsafeBlock(b) => block(b, out),
-            Stmt::Guard { name, otherwise, .. } => {
-                out.insert(name.clone());
-                block(otherwise, out);
-            }
-            Stmt::Try { body: b, catch, finally, .. } => {
-                block(b, out);
-                if let Some((n, cb)) = catch {
-                    out.insert(n.clone());
-                    block(cb, out);
-                }
-                if let Some(f) = finally {
-                    block(f, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = BTreeSet::new();
-    for decl in &module.decls {
-        match &decl.node {
-            Decl::Fn(f) => body(&f.body, &mut out),
-            Decl::Class { members, .. } | Decl::Struct { members, .. } => {
-                for m in members {
-                    match &m.node {
-                        ClassMember::Method(f) => body(&f.body, &mut out),
-                        ClassMember::Init { body: b, .. } => block(b, &mut out),
-                        ClassMember::Deinit(b) => block(b, &mut out),
-                        ClassMember::OnReload { body: b, .. } => block(b, &mut out),
-                        _ => {}
-                    }
-                }
-            }
-            Decl::Stmt(s) => stmt(&s.node, &mut out),
-            _ => {}
-        }
-    }
-    out
 }
 
+fn let_names_block(b: &Block, out: &mut BTreeSet<String>) {
+    for s in &b.stmts {
+        let_names_stmt(&s.node, out);
+    }
+}
+fn let_names_body(b: &FnBody, out: &mut BTreeSet<String>) {
+    match b {
+        FnBody::Block(b) => let_names_block(b, out),
+        FnBody::Expr(_) => {}
+    }
+}
+fn let_names_stmt(s: &Stmt, out: &mut BTreeSet<String>) {
+    match s {
+        Stmt::Var { name, .. } => {
+            out.insert(name.clone());
+        }
+        Stmt::DestructureTuple { names, .. } => {
+            for n in names {
+                out.insert(n.clone());
+            }
+        }
+        Stmt::DestructureArray { names, rest, .. } => {
+            for n in names {
+                out.insert(n.clone());
+            }
+            if let Some(r) = rest {
+                out.insert(r.clone());
+            }
+        }
+        Stmt::DestructureRecord { fields, rest, .. } => {
+            for (_, local) in fields {
+                out.insert(local.clone());
+            }
+            if let Some(r) = rest {
+                out.insert(r.clone());
+            }
+        }
+        Stmt::If { then, otherwise, .. } => {
+            let_names_block(then, out);
+            if let Some(e) = otherwise {
+                match e {
+                    Else::Block(b) => let_names_block(b, out),
+                    Else::If(s) => let_names_stmt(&s.node, out),
+                }
+            }
+        }
+        Stmt::For { binding, body: b, .. } => {
+            match binding {
+                ForBinding::One(n) => {
+                    out.insert(n.clone());
+                }
+                ForBinding::Many(ns) => {
+                    for n in ns {
+                        out.insert(n.clone());
+                    }
+                }
+            }
+            let_names_block(b, out);
+        }
+        Stmt::While { body: b, .. } | Stmt::DoWhile { body: b, .. } => let_names_block(b, out),
+        Stmt::Switch { cases, default, .. } => {
+            for c in cases {
+                for s in &c.body {
+                    let_names_stmt(&s.node, out);
+                }
+            }
+            if let Some(d) = default {
+                for s in d {
+                    let_names_stmt(&s.node, out);
+                }
+            }
+        }
+        Stmt::Defer(b) | Stmt::UnsafeBlock(b) => let_names_block(b, out),
+        Stmt::Guard { name, otherwise, .. } => {
+            out.insert(name.clone());
+            let_names_block(otherwise, out);
+        }
+        Stmt::Try { body: b, catch, finally, .. } => {
+            let_names_block(b, out);
+            if let Some((n, cb)) = catch {
+                out.insert(n.clone());
+                let_names_block(cb, out);
+            }
+            if let Some(f) = finally {
+                let_names_block(f, out);
+            }
+        }
+        _ => {}
+    }
+}
 fn run_scope_check<'m>(module: &'m Module, files: &DeclFiles) -> ScopeCheck<'m> {
     run_scope_check_with(module, files, None)
 }
@@ -447,19 +448,49 @@ fn run_scope_check_with<'m>(
     let mut fn_rets: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut runtime_any: BTreeSet<String> = BTreeSet::new();
     let mut async_fns: BTreeSet<String> = BTreeSet::new();
-    let mut async_methods: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut async_methods: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut conforms: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut runtime_issues: Vec<Diagnostic> = Vec::new();
+    let mut variants: BTreeMap<String, String> = BTreeMap::new();
+    let mut links: Vec<(String, String)> = Vec::new();
+    let mut fn_arity: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut fn_params: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+    let mut methods: BTreeMap<String, BTreeMap<String, (usize, usize)>> = BTreeMap::new();
+    let mut statics: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut method_params: BTreeMap<String, BTreeMap<String, Vec<(String, Option<String>)>>> =
+        BTreeMap::new();
+    let mut fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut field_types: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut ctors: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut ctor_params: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
+    let mut let_names: BTreeSet<String> = BTreeSet::new();
+    let mut extensions: BTreeMap<String, BTreeMap<String, (usize, usize)>> = BTreeMap::new();
+    let mut ext_params: BTreeMap<String, BTreeMap<String, Vec<(String, Option<String>)>>> =
+        BTreeMap::new();
     for decl in &module.decls {
         match &decl.node {
             Decl::Fn(f) => {
                 globals.insert(f.name.clone());
                 fn_rets.insert(f.name.clone(), f.ret.as_ref().and_then(ty_name));
+                fn_arity.insert(
+                    f.name.clone(),
+                    (
+                        f.params.iter().filter(|p| p.default.is_none()).count(),
+                        f.params.len(),
+                    ),
+                );
+                fn_params.insert(
+                    f.name.clone(),
+                    f.params
+                        .iter()
+                        .map(|p| (p.name.clone(), p.ty.as_ref().and_then(ty_name)))
+                        .collect(),
+                );
                 if f.is_async {
                     async_fns.insert(f.name.clone());
                 }
             }
-            Decl::Class { name, with, .. } => {
+            Decl::Class { name, extends, with, .. } => {
                 globals.insert(name.clone());
                 classes.insert(name.clone());
                 let cshort = crate::prelude::short_name(name).to_string();
@@ -470,11 +501,38 @@ fn run_scope_check_with<'m>(
                         conforms.entry(cshort.clone()).or_default().push(ishort);
                     }
                 }
+                if let Some(p) = extends {
+                    if let Some(last) = p.path.last() {
+                        links.push((
+                            cshort.clone(),
+                            crate::prelude::short_name(last).to_string(),
+                        ));
+                    }
+                }
+                for t in with {
+                    if let Some(last) = t.path.last() {
+                        links.push((
+                            cshort.clone(),
+                            crate::prelude::short_name(last).to_string(),
+                        ));
+                    }
+                }
             }
             Decl::Struct { name, .. } => {
                 globals.insert(name.clone());
             }
-            Decl::Enum { name, .. } | Decl::Record { name, .. } => {
+            Decl::Enum { name, members, .. } => {
+                globals.insert(name.clone());
+                let eshort = crate::prelude::short_name(name).to_string();
+                for m in members {
+                    globals.insert(m.name.clone());
+                    variants.insert(
+                        crate::prelude::short_name(&m.name).to_string(),
+                        eshort.clone(),
+                    );
+                }
+            }
+            Decl::Record { name, .. } => {
                 globals.insert(name.clone());
             }
             Decl::Const { name, .. } => {
@@ -519,6 +577,25 @@ fn run_scope_check_with<'m>(
                                     let local =
                                         sig.alias.clone().unwrap_or_else(|| sig.name.clone());
                                     fn_rets.insert(local.clone(), sig.ret.as_ref().and_then(ty_name));
+                                    fn_arity.insert(
+                                        local.clone(),
+                                        (
+                                            sig.params
+                                                .iter()
+                                                .filter(|p| p.default.is_none())
+                                                .count(),
+                                            sig.params.len(),
+                                        ),
+                                    );
+                                    fn_params.insert(
+                                        local.clone(),
+                                        sig.params
+                                            .iter()
+                                            .map(|p| {
+                                                (p.name.clone(), p.ty.as_ref().and_then(ty_name))
+                                            })
+                                            .collect(),
+                                    );
                                     if crate::runtime::lookup(&sig.name)
                                         .is_some_and(|d| d.ret == "Any")
                                     {
@@ -570,77 +647,11 @@ fn run_scope_check_with<'m>(
             }
             _ => {}
         }
-    }
-    for decl in &module.decls {
-        if let Decl::Enum { members, .. } = &decl.node {
-            for m in members {
-                globals.insert(m.name.clone());
-            }
-        }
-    }
-    let mut variants: BTreeMap<String, String> = BTreeMap::new();
-    for decl in &module.decls {
-        if let Decl::Enum { name, members, .. } = &decl.node {
-            let eshort = crate::prelude::short_name(name).to_string();
-            for m in members {
-                variants.insert(
-                    crate::prelude::short_name(&m.name).to_string(),
-                    eshort.clone(),
-                );
-            }
-        }
-    }
-    let mut methods: BTreeMap<(String, String), (usize, usize)> = BTreeMap::new();
-    let mut statics: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut method_params: BTreeMap<(String, String), Vec<(String, Option<String>)>> =
-        BTreeMap::new();
-    let mut fields: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut fn_arity: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let mut ctors: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let mut fn_params: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
-    let mut ctor_params: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
-    for decl in &module.decls {
-        if let Decl::Fn(f) = &decl.node {
-            let total = f.params.len();
-            let mandatory = f.params.iter().filter(|p| p.default.is_none()).count();
-            fn_arity.insert(f.name.clone(), (mandatory, total));
-            fn_params.insert(
-                f.name.clone(),
-                f.params
-                    .iter()
-                    .map(|p| (p.name.clone(), p.ty.as_ref().and_then(ty_name)))
-                    .collect(),
-            );
-        }
-        if let Decl::Import(d) = &decl.node
-            && matches!(d.source, ImportSource::Runtime(_))
-            && let ImportClause::Named(specs) = &d.clause
-        {
-            for spec in specs {
-                if let Some(sig) = &spec.native_fn {
-                    let local = sig.alias.clone().unwrap_or_else(|| sig.name.clone());
-                    let total = sig.params.len();
-                    let mandatory = sig.params.iter().filter(|p| p.default.is_none()).count();
-                    fn_arity.insert(local.clone(), (mandatory, total));
-                    fn_params.insert(
-                        local,
-                        sig.params
-                            .iter()
-                            .map(|p| (p.name.clone(), p.ty.as_ref().and_then(ty_name)))
-                            .collect(),
-                    );
-                }
-            }
-        }
-    }
-    for decl in &module.decls {
-        let (name, members) = match &decl.node {
+        match &decl.node {
             Decl::Class { name, members, .. }
             | Decl::Struct { name, members, .. }
             | Decl::Trait { name, members, .. }
-            | Decl::Interface { name, members, .. } => (name, members),
-            _ => continue,
-        };
+            | Decl::Interface { name, members, .. } => {
         let cshort = crate::prelude::short_name(name).to_string();
         for m in members {
             match &m.node {
@@ -648,22 +659,31 @@ fn run_scope_check_with<'m>(
                     let total = f.params.len();
                     let mandatory = f.params.iter().filter(|p| p.default.is_none()).count();
                     if f.is_static {
-                        statics.insert((cshort.clone(), f.name.clone()));
+                        statics.entry(cshort.clone()).or_default().insert(f.name.clone());
                     }
-                    methods.insert((cshort.clone(), f.name.clone()), (mandatory, total));
-                    method_params.insert(
-                        (cshort.clone(), f.name.clone()),
+                    methods
+                        .entry(cshort.clone())
+                        .or_default()
+                        .insert(f.name.clone(), (mandatory, total));
+                    method_params.entry(cshort.clone()).or_default().insert(
+                        f.name.clone(),
                         f.params
                             .iter()
                             .map(|p| (p.name.clone(), p.ty.as_ref().and_then(ty_name)))
                             .collect(),
                     );
                     if f.is_async {
-                        async_methods.insert((cshort.clone(), f.name.clone()));
+                        async_methods.entry(cshort.clone()).or_default().insert(f.name.clone());
                     }
                 }
                 ClassMember::Field(f) => {
-                    fields.insert((cshort.clone(), f.name.clone()));
+                    fields.entry(cshort.clone()).or_default().insert(f.name.clone());
+                    if let Some(t) = f.ty.as_ref().and_then(ty_name) {
+                        field_types
+                            .entry(cshort.clone())
+                            .or_default()
+                            .insert(f.name.clone(), t);
+                    }
                 }
                 ClassMember::Init { params, .. } => {
                     let total = params.len();
@@ -680,56 +700,130 @@ fn run_scope_check_with<'m>(
                 _ => {}
             }
         }
-    }
-    let mut links: Vec<(String, String)> = Vec::new();
-    for decl in &module.decls {
-        if let Decl::Class { name, extends, with, .. } = &decl.node {
-            let cshort = crate::prelude::short_name(name).to_string();
-            if let Some(p) = extends {
-                if let Some(last) = p.path.last() {
-                    links.push((cshort.clone(), crate::prelude::short_name(last).to_string()));
-                }
             }
-            for t in with {
-                if let Some(last) = t.path.last() {
-                    links.push((cshort.clone(), crate::prelude::short_name(last).to_string()));
-                }
-            }
+            _ => {}
         }
+        match &decl.node {
+            Decl::Extension { target, members, .. } => {
+            let tname = target
+                .path
+                .last()
+                .map(|s| s.rsplit('.').next().unwrap_or(s).to_string())
+                .unwrap_or_default();
+            for m in members {
+                if let ClassMember::Method(f) = &m.node {
+                    let total = f.params.len();
+                    let mandatory = f.params.iter().filter(|p| p.default.is_none()).count();
+                    extensions
+                        .entry(tname.clone())
+                        .or_default()
+                        .insert(f.name.clone(), (mandatory, total));
+                    ext_params.entry(tname.clone()).or_default().insert(
+                        f.name.clone(),
+                        f.params
+                            .iter()
+                            .map(|p| (p.name.clone(), p.ty.as_ref().and_then(ty_name)))
+                            .collect(),
+                    );
+                }
+            }
+            }
+            _ => {}
+        }
+        let_names_decl(&decl.node, &mut let_names);
     }
     links.sort();
     links.dedup();
-    loop {
-        let mut changed = false;
-        for (child, parent) in &links {
-            if child == parent {
-                continue;
-            }
-            for ((c, m), sig) in methods.clone() {
-                if &c == parent && !methods.contains_key(&(child.clone(), m.clone())) {
-                    methods.insert((child.clone(), m), sig);
-                    changed = true;
-                }
-            }
-            for (c, f) in fields.clone() {
-                if &c == parent {
-                    changed = fields.insert((child.clone(), f)) || changed;
-                }
-            }
-        }
-        if !changed {
-            break;
+    let mut children_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (child, parent) in &links {
+        if child != parent {
+            children_of.entry(parent.clone()).or_default().push(child.clone());
         }
     }
+    let mut queue: Vec<(String, String)> =
+        links.iter().filter(|(child, parent)| child != parent).cloned().collect();
+    let mut head = 0;
+    while head < queue.len() {
+        let (child, parent) = queue[head].clone();
+        head += 1;
+        let mut changed = false;
+        let additions: Vec<(String, (usize, usize))> = methods
+            .get(&parent)
+            .map(|parent_methods| {
+                let child_map = methods.get(&child);
+                parent_methods
+                    .iter()
+                    .filter(|(m, _)| child_map.is_none_or(|c| !c.contains_key(*m)))
+                    .map(|(m, sig)| (m.clone(), *sig))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !additions.is_empty() {
+            let child_map = methods.entry(child.clone()).or_default();
+            for (m, sig) in additions {
+                child_map.entry(m).or_insert(sig);
+            }
+            changed = true;
+        }
+        let field_additions: Vec<String> = fields
+            .get(&parent)
+            .map(|parent_fields| {
+                let child_set = fields.get(&child);
+                parent_fields
+                    .iter()
+                    .filter(|f| child_set.is_none_or(|c| !c.contains(*f)))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !field_additions.is_empty() {
+            let child_set = fields.entry(child.clone()).or_default();
+            for f in field_additions {
+                child_set.insert(f);
+            }
+            changed = true;
+        }
+        let field_type_additions: Vec<(String, String)> = field_types
+            .get(&parent)
+            .map(|parent_fields| {
+                let child_map = field_types.get(&child);
+                parent_fields
+                    .iter()
+                    .filter(|(f, _)| child_map.is_none_or(|c| !c.contains_key(*f)))
+                    .map(|(f, t)| (f.clone(), t.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !field_type_additions.is_empty() {
+            let child_map = field_types.entry(child.clone()).or_default();
+            for (f, t) in field_type_additions {
+                child_map.entry(f).or_insert(t);
+            }
+            changed = true;
+        }
+        if changed {
+            if let Some(kids) = children_of.get(&child) {
+                for kid in kids {
+                    queue.push((kid.clone(), child.clone()));
+                }
+            }
+        }
+    }
+    let mut known_types = classes.clone();
+    known_types.extend(methods.keys().cloned());
+    known_types.extend(fields.keys().cloned());
     let mut checker = ScopeCheck {
         module,
         globals,
         consts,
-        let_names: collect_let_names(module),
+        let_names,
         classes,
         methods,
         statics,
         fields,
+        field_types,
+        current_class: None,
+        known_types,
         fn_rets,
         runtime_any,
         fn_arity,
@@ -737,8 +831,8 @@ fn run_scope_check_with<'m>(
         fn_params,
         method_params,
         ctor_params,
-        ext_params: BTreeMap::new(),
-        extensions: BTreeMap::new(),
+        ext_params,
+        extensions,
         conforms,
         variants,
         async_fns,
@@ -753,29 +847,6 @@ fn run_scope_check_with<'m>(
     };
     for diag in runtime_issues {
         checker.diags.push(diag);
-    }
-    for decl in &module.decls {
-        if let Decl::Extension { target, members, .. } = &decl.node {
-            let tname = target
-                .path
-                .last()
-                .map(|s| s.rsplit('.').next().unwrap_or(s).to_string())
-                .unwrap_or_default();
-            for m in members {
-                if let ClassMember::Method(f) = &m.node {
-                    let total = f.params.len();
-                    let mandatory = f.params.iter().filter(|p| p.default.is_none()).count();
-                    checker.extensions.insert((tname.clone(), f.name.clone()), (mandatory, total));
-                    checker.ext_params.insert(
-                        (tname.clone(), f.name.clone()),
-                        f.params
-                            .iter()
-                            .map(|p| (p.name.clone(), p.ty.as_ref().and_then(ty_name)))
-                            .collect(),
-                    );
-                }
-            }
-        }
     }
     for decl in &module.decls {
         let key = scope_decl_key(&decl.node);
@@ -794,7 +865,10 @@ fn run_scope_check_with<'m>(
             Decl::Fn(f) => {
                 check_returns_for_fn(&mut checker, &f.params, &f.ret, &f.body, false, f.is_async, decl.span);
             }
-            Decl::Class { members, .. } | Decl::Struct { members, .. } => {
+            Decl::Class { name, members, .. } | Decl::Struct { name, members, .. } => {
+                let outer_class = checker.current_class.take();
+                checker.current_class =
+                    Some(crate::prelude::short_name(name).to_string());
                 let ctors = members
                     .iter()
                     .filter(|m| {
@@ -825,7 +899,7 @@ fn run_scope_check_with<'m>(
                             }
                         }
                         ClassMember::Init { params, body } => {
-                            checker.walk_fn_body(params, &None, &FnBody::Block(body.clone()), true, false, m.span);
+                            checker.walk_block_body(params, &None, body, true, false, m.span);
                         }
                         ClassMember::Deinit(b) => {
                             checker.scopes.push(BTreeMap::new());
@@ -836,10 +910,11 @@ fn run_scope_check_with<'m>(
                             checker.scopes.pop();
                         }
                         ClassMember::OnReload { params, body } => {
-                            checker.walk_fn_body(params, &None, &FnBody::Block(body.clone()), true, false, m.span);
+                            checker.walk_block_body(params, &None, body, true, false, m.span);
                         }
                     }
                 }
+                checker.current_class = outer_class;
             }
             Decl::Const { ty, value, .. } => {
                 if let Some(t) = ty {
@@ -877,12 +952,6 @@ pub fn prelude_uses(module: &Module) -> BTreeSet<String> {
 
 const CABI_SIGNATURE_HINT: &str = "change the signature to a C-representable one (Int, Float, Byte, Bool, String params, Pointer<Byte> with a `_len: Int` sibling, Int/Float/Bool/Void returns), pass the value as a `Pointer<Byte>` handle, or move this declaration out of the cabi file. `export struct`, `export class`, and `export enum` in the cabi file are package API and never become symbols.";
 
-fn same_file(a: &Path, b: &Path) -> bool {
-    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
-    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
-    ca == cb
-}
-
 fn check_export_cabi(
     module: &Module,
     diags: &mut Vec<Diagnostic>,
@@ -893,10 +962,19 @@ fn check_export_cabi(
     use crate::header::CABI;
     let mut seen = BTreeSet::new();
     let mut surface_fns = 0usize;
+    // Canonicalize the surface once; decl files are canonicalized lazily
+    // through this cache (many decls share one file).
+    let surface_canon = cabi_surface
+        .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.to_path_buf()));
+    let mut surface_cache: BTreeMap<std::path::PathBuf, bool> = BTreeMap::new();
     for decl in &module.decls {
         let file = decl_file(files, decl.span);
-        let in_surface = match (cabi_surface, file.as_deref()) {
-            (Some(surface), Some(path)) => same_file(path, surface),
+        let in_surface = match (&surface_canon, file.as_deref()) {
+            (Some(surface), Some(path)) => {
+                *surface_cache.entry(path.to_path_buf()).or_insert_with(|| {
+                    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()) == *surface
+                })
+            }
             _ => false,
         };
         if let Decl::ExportFrom(_) = &decl.node {
@@ -932,11 +1010,8 @@ fn check_export_cabi(
         {
             continue;
         }
-        if let Some(surface) = cabi_surface {
-            let in_surface = file.as_deref().is_some_and(|p| same_file(p, surface));
-            if !in_surface {
-                continue;
-            }
+        if cabi_surface.is_some() && !in_surface {
+            continue;
         }
         let from = diags.len();
         let short = f.name.rsplit('.').next().unwrap_or(&f.name).to_string();

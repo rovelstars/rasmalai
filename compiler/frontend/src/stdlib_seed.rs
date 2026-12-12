@@ -187,9 +187,46 @@ pub fn project_pin_path(scope_root: &Path) -> PathBuf {
     scope_root.join(crate::cache::PROJECT_CACHE_DIR).join(STD_PIN_FILE)
 }
 
+type PinStamp = (PathBuf, u64, u64);
+
+fn pin_stamp(path: &Path) -> Option<PinStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)?;
+    Some((path.to_path_buf(), mtime, meta.len()))
+}
+
+static PIN_CACHE: std::sync::Mutex<BTreeMap<PathBuf, (u64, u64, Option<StdPin>)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn read_pin_cached(path: &Path) -> Option<StdPin> {
+    let stamp = pin_stamp(path);
+    if let Some((_, mtime, len)) = &stamp {
+        let guard = PIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cm, cl, cached)) = guard.get(path)
+            && cm == mtime
+            && cl == len
+        {
+            return cached.clone();
+        }
+    }
+    let body = std::fs::read(path).ok()?;
+    let parsed = parse_pin(&body);
+    if let Some((path_buf, mtime, len)) = stamp {
+        let mut guard = PIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(path_buf, (mtime, len, parsed.clone()));
+    }
+    parsed
+}
+
 pub fn read_project_pin(scope_root: &Path) -> Option<StdPin> {
-    let body = std::fs::read(project_pin_path(scope_root)).ok()?;
-    parse_pin(&body)
+    read_pin_cached(&project_pin_path(scope_root))
 }
 
 pub fn unpinned_std_version_for(scope_root: Option<&Path>, pkg: &str) -> String {
@@ -203,8 +240,7 @@ pub fn unpinned_std_version_for(scope_root: Option<&Path>, pkg: &str) -> String 
     unpinned_std_version(pkg)
 }
 pub fn read_std_pin() -> Option<StdPin> {
-    let body = std::fs::read(std_pin_path()).ok()?;
-    parse_pin(&body)
+    read_pin_cached(&std_pin_path())
 }
 
 fn parse_pin(body: &[u8]) -> Option<StdPin> {
@@ -276,8 +312,12 @@ pub fn vendor_covers_std() -> bool {
     let anchor = std::env::current_dir()
         .map(|cwd| fetch::cache_anchor(&cwd))
         .unwrap_or_else(|_| PathBuf::from("."));
+    let pin = read_std_pin();
     std_package_names().iter().all(|pkg| {
-        let version = unpinned_std_version(pkg);
+        let version = pin
+            .as_ref()
+            .and_then(|pin| pin.packages.get(pkg).cloned())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
         match fetch::local_override_dir(pkg, &anchor) {
             Some(dir) => {
                 fetch::check_local_override_silent(pkg, &dir, &version, Some(&version))

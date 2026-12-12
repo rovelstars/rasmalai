@@ -29,11 +29,16 @@ pub fn position_to_offset(source: &str, line: usize, character: usize) -> Option
 }
 
 pub fn offset_to_position(source: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(source.len());
-    let head = &source[..offset];
-    let line = head.bytes().filter(|&b| b == b'\n').count();
-    let col = head.rfind('\n').map(|i| offset - i - 1).unwrap_or(offset);
-    (line, col)
+    offset_to_position_indexed(&diagnostics::LineIndex::new(source), source, offset)
+}
+
+pub fn offset_to_position_indexed(
+    index: &diagnostics::LineIndex,
+    source: &str,
+    offset: usize,
+) -> (usize, usize) {
+    let (line, col) = index.line_col(source, offset.min(source.len()) as u32);
+    (line.saturating_sub(1), col.saturating_sub(1))
 }
 
 pub(crate) fn is_word_char(b: u8) -> bool {
@@ -106,7 +111,7 @@ fn infer_literal(expr: &A::Expr) -> Option<&'static str> {
         A::Expr::Float(_) => Some("Float"),
         A::Expr::Bool(_) => Some("Bool"),
         A::Expr::Null => Some("null"),
-        A::Expr::Array(_) => Some("Array"),
+        A::Expr::Array(_) | A::Expr::Bytes(_) => Some("Array"),
         A::Expr::Interp(_) => Some("String"),
         _ => None,
     }
@@ -212,7 +217,7 @@ impl<'a> Collector<'a> {
     fn add_use(&mut self, name: &str) {
         let mut from = self.cursor;
         let mut found = None;
-        while let Some((word, span)) = next_ident(self.src, from) {
+        while let Some((word, span)) = next_ident_ref(self.src, from) {
             from = span.end as usize;
             if word != name {
                 continue;
@@ -249,50 +254,10 @@ impl<'a> Collector<'a> {
         });
     }
 
-    fn visible(&self, name: &str, scope: usize) -> Option<&Def> {
-        let mut scope = Some(scope);
-        while let Some(id) = scope {
-            if let Some(def) = self.defs.iter().rev().find(|d| {
-                d.name == name
-                    && d.scope == id
-                    && !matches!(d.kind, DefKind::Field | DefKind::Method)
-            }) {
-                return Some(def);
-            }
-            scope = self.parents.get(id).copied().flatten();
-        }
-        None
-    }
-
-    fn find_member(&self, field: &str, class_ctx: Option<usize>) -> Option<&Def> {
-        match class_ctx {
-            Some(class) => self.defs.iter().rev().find(|d| {
-                d.name == field
-                    && d.class_idx == Some(class)
-                    && matches!(d.kind, DefKind::Field | DefKind::Method)
-            }),
-            None => {
-                let mut found = None;
-                for def in self.defs.iter().rev() {
-                    if def.name == field
-                        && matches!(def.kind, DefKind::Field | DefKind::Method)
-                        && def.class_idx.is_some()
-                    {
-                        match found {
-                            Some(_) => return None,
-                            None => found = Some(def),
-                        }
-                    }
-                }
-                found
-            }
-        }
-    }
-
     fn scan_dotted(&mut self, name: &str) -> Span {
         let mut from = self.cursor;
         let mut found = Span { start: 0, end: 0 };
-        while let Some((word, span)) = next_ident(self.src, from) {
+        while let Some((word, span)) = next_ident_ref(self.src, from) {
             from = span.end as usize;
             if word != name {
                 continue;
@@ -325,7 +290,7 @@ impl<'a> Collector<'a> {
     fn scan_this(&mut self) -> Span {
         let mut from = self.cursor;
         let mut found = Span { start: 0, end: 0 };
-        while let Some((word, span)) = next_ident(self.src, from) {
+        while let Some((word, span)) = next_ident_ref(self.src, from) {
             from = span.end as usize;
             if word != "this" {
                 continue;
@@ -352,7 +317,7 @@ impl<'a> Collector<'a> {
         let mut from = region_start.min(self.src.len());
         let end = region_end.min(self.src.len());
         while !pending.is_empty() {
-            match next_ident(self.src, from) {
+            match next_ident_ref(self.src, from) {
                 Some((word, span)) if (span.end as usize) <= end => {
                     from = span.end as usize;
                     if pending.first().is_some_and(|n| n.as_str() == word) {
@@ -376,6 +341,7 @@ impl<'a> Collector<'a> {
                     }
                 }
             }
+            A::Expr::Bytes(_) => {}
             A::Expr::Array(items) => {
                 for item in items {
                     self.collect_expr(&item.expr);
@@ -992,7 +958,7 @@ fn skip_trivia_text(bytes: &[u8], i: &mut usize) -> bool {
     false
 }
 
-pub(crate) fn next_ident(src: &str, from: usize) -> Option<(String, Span)> {
+pub(crate) fn next_ident_ref(src: &str, from: usize) -> Option<(&str, Span)> {
     let bytes = src.as_bytes();
     let mut i = from.min(bytes.len());
     while i < bytes.len() {
@@ -1005,11 +971,15 @@ pub(crate) fn next_ident(src: &str, from: usize) -> Option<(String, Span)> {
                 i += 1;
             }
             let span = Span::new(s as u32, i as u32)?;
-            return Some((src[s..i].to_string(), span));
+            return Some((&src[s..i], span));
         }
         i += 1;
     }
     None
+}
+
+pub(crate) fn next_ident(src: &str, from: usize) -> Option<(String, Span)> {
+    next_ident_ref(src, from).map(|(word, span)| (word.to_string(), span))
 }
 
 fn word_at(src: &str, offset: usize) -> Option<(String, Span)> {    let bytes = src.as_bytes();
@@ -1027,64 +997,169 @@ fn word_at(src: &str, offset: usize) -> Option<(String, Span)> {    let bytes = 
     Span::new(s as u32, e as u32).map(|span| (src[s..e].to_string(), span))
 }
 
-pub fn find_symbol_at(module: &A::Module, src: &str, offset: usize) -> Option<SymbolTarget> {
-    let mut collector = Collector {
-        src,
-        defs: Vec::new(),
-        uses: Vec::new(),
-        member_uses: Vec::new(),
-        this_uses: Vec::new(),
-        classes: Vec::new(),
-        class_stack: Vec::new(),
-        parents: vec![None],
-        stack: vec![0],
-        cursor: 0,
-    };
-    collector.collect_module(module);
-    let offset = offset as u32;
-    let mut best_def: Option<&Def> = None;
-    for def in &collector.defs {
-        if def.span.start <= offset && offset < def.span.end {
-            let replace = match &best_def {
-                Some(current) => {
-                    let current_len = current.span.end - current.span.start;
-                    let def_len = def.span.end - def.span.start;
-                    def_len < current_len || (def_len == current_len && def.scope > current.scope)
+pub struct NavIndex {
+    src: String,
+    defs: Vec<Def>,
+    uses: Vec<Use>,
+    member_uses: Vec<MemberUse>,
+    this_uses: Vec<ThisUse>,
+    classes: Vec<ClassInfo>,
+    parents: Vec<Option<usize>>,
+    def_order: Vec<usize>,
+    seg_max_end: Vec<u32>,
+    seg_base: usize,
+}
+
+impl NavIndex {
+    pub fn new(module: &A::Module, src: &str) -> NavIndex {
+        let mut collector = Collector {
+            src,
+            defs: Vec::new(),
+            uses: Vec::new(),
+            member_uses: Vec::new(),
+            this_uses: Vec::new(),
+            classes: Vec::new(),
+            class_stack: Vec::new(),
+            parents: vec![None],
+            stack: vec![0],
+            cursor: 0,
+        };
+        collector.collect_module(module);
+        let mut def_order: Vec<usize> = (0..collector.defs.len()).collect();
+        def_order.sort_by_key(|&ix| {
+            let span = collector.defs[ix].span;
+            (span.start, span.end, ix)
+        });
+        let seg_base = def_order.len().next_power_of_two().max(1);
+        let mut seg_max_end = vec![0u32; seg_base * 2];
+        for (pos, &ix) in def_order.iter().enumerate() {
+            seg_max_end[seg_base + pos] = collector.defs[ix].span.end;
+        }
+        for node in (1..seg_base).rev() {
+            seg_max_end[node] = seg_max_end[node * 2].max(seg_max_end[node * 2 + 1]);
+        }
+        NavIndex {
+            src: src.to_string(),
+            defs: collector.defs,
+            uses: collector.uses,
+            member_uses: collector.member_uses,
+            this_uses: collector.this_uses,
+            classes: collector.classes,
+            parents: collector.parents,
+            def_order,
+            seg_max_end,
+            seg_base,
+        }
+    }
+
+    fn def_at(&self, offset: u32) -> Option<&Def> {
+        fn visit(
+            index: &NavIndex,
+            node: usize,
+            lo: usize,
+            hi: usize,
+            upper: usize,
+            offset: u32,
+            best: &mut Option<usize>,
+        ) {
+            if lo >= upper || index.seg_max_end[node] <= offset {
+                return;
+            }
+            if hi - lo == 1 {
+                if lo < index.def_order.len() {
+                    let ix = index.def_order[lo];
+                    let def = &index.defs[ix];
+                    if def.span.start <= offset && offset < def.span.end {
+                        let replace = match *best {
+                            None => true,
+                            Some(cur) => {
+                                let cur_def = &index.defs[cur];
+                                let len = def.span.end - def.span.start;
+                                let cur_len = cur_def.span.end - cur_def.span.start;
+                                len < cur_len
+                                    || (len == cur_len && def.scope > cur_def.scope)
+                                    || (len == cur_len
+                                        && def.scope == cur_def.scope
+                                        && ix < cur)
+                            }
+                        };
+                        if replace {
+                            *best = Some(ix);
+                        }
+                    }
                 }
-                None => true,
-            };
-            if replace {
-                best_def = Some(def);
+                return;
+            }
+            let mid = (lo + hi) / 2;
+            visit(index, node * 2, lo, mid, upper, offset, best);
+            visit(index, node * 2 + 1, mid, hi, upper, offset, best);
+        }
+        let upper = self
+            .def_order
+            .partition_point(|&ix| self.defs[ix].span.start <= offset);
+        let mut best = None;
+        visit(self, 1, 0, self.seg_base, upper, offset, &mut best);
+        best.map(|ix| &self.defs[ix])
+    }
+
+    fn visible(&self, name: &str, scope: usize) -> Option<&Def> {
+        let mut scope = Some(scope);
+        while let Some(id) = scope {
+            if let Some(def) = self.defs.iter().rev().find(|d| {
+                d.name == name
+                    && d.scope == id
+                    && !matches!(d.kind, DefKind::Field | DefKind::Method)
+            }) {
+                return Some(def);
+            }
+            scope = self.parents.get(id).copied().flatten();
+        }
+        None
+    }
+
+    fn find_member(&self, field: &str, class_ctx: Option<usize>) -> Option<&Def> {
+        match class_ctx {
+            Some(class) => self.defs.iter().rev().find(|d| {
+                d.name == field
+                    && d.class_idx == Some(class)
+                    && matches!(d.kind, DefKind::Field | DefKind::Method)
+            }),
+            None => {
+                let mut found = None;
+                for def in self.defs.iter().rev() {
+                    if def.name == field
+                        && matches!(def.kind, DefKind::Field | DefKind::Method)
+                        && def.class_idx.is_some()
+                    {
+                        match found {
+                            Some(_) => return None,
+                            None => found = Some(def),
+                        }
+                    }
+                }
+                found
             }
         }
     }
-    if let Some(def) = best_def {
-        return Some(SymbolTarget {
-            span: def.span,
-            signature: def.signature.clone(),
-            docs: def.docs.clone(),
-        });
-    }
-    let mut best_use: Option<&Use> = None;
-    for use_node in &collector.uses {
-        if use_node.span.start <= offset && offset < use_node.span.end {
-            best_use = Some(use_node);
-            break;
+
+    pub fn find_symbol_at(&self, offset: usize) -> Option<SymbolTarget> {
+        let offset = offset as u32;
+        if let Some(def) = self.def_at(offset) {
+            return Some(SymbolTarget {
+                span: def.span,
+                signature: def.signature.clone(),
+                docs: def.docs.clone(),
+            });
         }
-    }
-    if let Some(use_node) = best_use
-        && let Some(def) = collector.visible(&use_node.name, use_node.scope)
-    {
-        return Some(SymbolTarget {
-            span: def.span,
-            signature: def.signature.clone(),
-            docs: def.docs.clone(),
-        });
-    }
-    for mu in &collector.member_uses {
-        if mu.span.start <= offset
-            && offset < mu.span.end
-            && let Some(def) = collector.find_member(&mu.field, mu.class_ctx)
+        let mut best_use: Option<&Use> = None;
+        for use_node in &self.uses {
+            if use_node.span.start <= offset && offset < use_node.span.end {
+                best_use = Some(use_node);
+                break;
+            }
+        }
+        if let Some(use_node) = best_use
+            && let Some(def) = self.visible(&use_node.name, use_node.scope)
         {
             return Some(SymbolTarget {
                 span: def.span,
@@ -1092,40 +1167,55 @@ pub fn find_symbol_at(module: &A::Module, src: &str, offset: usize) -> Option<Sy
                 docs: def.docs.clone(),
             });
         }
-    }
-    for tu in &collector.this_uses {
-        if tu.span.start <= offset
-            && offset < tu.span.end
-            && let Some(ci) = tu.class_ctx
-            && let Some(info) = collector.classes.get(ci)
-        {
-            let target = collector.defs.iter().rev().find(|d| {
-                d.name == info.name && matches!(d.kind, DefKind::Type) && d.scope == 0
-            });
-            let (span, signature, docs) = match target {
-                Some(def) => (def.span, def.signature.clone(), def.docs.clone()),
-                None => (
-                    Span { start: tu.span.start, end: tu.span.end },
-                    format!("class {}", info.name),
-                    info.docs.clone(),
-                ),
-            };
-            return Some(SymbolTarget {
-                span,
-                signature,
-                docs,
-            });
+        for mu in &self.member_uses {
+            if mu.span.start <= offset
+                && offset < mu.span.end
+                && let Some(def) = self.find_member(&mu.field, mu.class_ctx)
+            {
+                return Some(SymbolTarget {
+                    span: def.span,
+                    signature: def.signature.clone(),
+                    docs: def.docs.clone(),
+                });
+            }
         }
+        for tu in &self.this_uses {
+            if tu.span.start <= offset
+                && offset < tu.span.end
+                && let Some(ci) = tu.class_ctx
+                && let Some(info) = self.classes.get(ci)
+            {
+                let target = self.defs.iter().rev().find(|d| {
+                    d.name == info.name && matches!(d.kind, DefKind::Type) && d.scope == 0
+                });
+                let (span, signature, docs) = match target {
+                    Some(def) => (def.span, def.signature.clone(), def.docs.clone()),
+                    None => (
+                        Span { start: tu.span.start, end: tu.span.end },
+                        format!("class {}", info.name),
+                        info.docs.clone(),
+                    ),
+                };
+                return Some(SymbolTarget {
+                    span,
+                    signature,
+                    docs,
+                });
+            }
+        }
+        let (word, _) = word_at(&self.src, offset as usize)?;
+        self.defs
+            .iter()
+            .rev()
+            .find(|d| d.name == word && d.scope == 0 && !matches!(d.kind, DefKind::Field | DefKind::Method))
+            .map(|def| SymbolTarget {
+                span: def.span,
+                signature: def.signature.clone(),
+                docs: def.docs.clone(),
+            })
     }
-    let (word, _) = word_at(src, offset as usize)?;
-    collector
-        .defs
-        .iter()
-        .rev()
-        .find(|d| d.name == word && d.scope == 0 && !matches!(d.kind, DefKind::Field | DefKind::Method))
-        .map(|def| SymbolTarget {
-            span: def.span,
-            signature: def.signature.clone(),
-            docs: def.docs.clone(),
-        })
+}
+
+pub fn find_symbol_at(module: &A::Module, src: &str, offset: usize) -> Option<SymbolTarget> {
+    NavIndex::new(module, src).find_symbol_at(offset)
 }

@@ -147,16 +147,27 @@ impl AuraTheme {
         }
     }
 
-    pub fn paint(&self, color: AuraColor, text: &str) -> String {
+    pub fn paint_into(&self, color: AuraColor, text: &str, out: &mut String) {
         if !self.enabled {
-            return text.to_string();
+            out.push_str(text);
+            return;
         }
         if self.truecolor {
             let (r, g, b) = color.rgb();
-            format!("\x1b[38;2;{r};{g};{b}m{text}\x1b[0m")
+            out.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
+            out.push_str(text);
+            out.push_str("\x1b[0m");
         } else {
-            format!("\x1b[38;5;{}m{text}\x1b[0m", color.ansi256())
+            out.push_str(&format!("\x1b[38;5;{}m", color.ansi256()));
+            out.push_str(text);
+            out.push_str("\x1b[0m");
         }
+    }
+
+    pub fn paint(&self, color: AuraColor, text: &str) -> String {
+        let mut out = String::with_capacity(text.len() + 24);
+        self.paint_into(color, text, &mut out);
+        out
     }
 }
 

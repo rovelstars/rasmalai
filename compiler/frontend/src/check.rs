@@ -23,20 +23,39 @@ fn split(diags: Vec<Diagnostic>) -> Result<Vec<Diagnostic>, Vec<Diagnostic>> {
     }
 }
 
-pub fn check_source_all(src: &str) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
-    let mut module = match Parser::parse_module_all(src) {
-        Ok(m) => m,
-        Err(errs) => return (Vec::new(), errs),
-    };
+fn check_parsed_module(module: &mut crate::ast::Module) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
     let mut diags = module.warnings.clone();
-    diags.extend(desugar(&mut module));
-    diags.extend(semantic::check(&module));
-    for r in crate::security::collect_runtime_imports(&module) {
+    diags.extend(desugar(module));
+    diags.extend(semantic::check(module));
+    for r in crate::security::collect_runtime_imports(module) {
         diags.push(crate::security::runtime_frame_rejection(
             &r.module, &r.symbol, r.span,
         ));
     }
     partition(diags)
+}
+
+pub fn check_source_all(src: &str) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    let mut module = match Parser::parse_module_all(src) {
+        Ok(m) => m,
+        Err(errs) => return (Vec::new(), errs),
+    };
+    check_parsed_module(&mut module)
+}
+
+pub fn check_and_lint_source(
+    src: &str,
+) -> ((Vec<Diagnostic>, Vec<Diagnostic>), Vec<crate::lint::LintDiagnostic>) {
+    let mut module = match Parser::parse_module_all(src) {
+        Ok(m) => m,
+        Err(errs) => {
+            let lint = crate::lint::lint_source(src);
+            return ((Vec::new(), errs), lint);
+        }
+    };
+    let lint = crate::lint::lint_parsed_module(&module, None);
+    let checked = check_parsed_module(&mut module);
+    (checked, lint)
 }
 
 fn partition(diags: Vec<Diagnostic>) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
@@ -87,10 +106,60 @@ fn cabi_surface(root: &Path) -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
+pub struct PackageCheckResult {
+    pub result: Result<Vec<Diagnostic>, Vec<Diagnostic>>,
+    pub graph: Option<PackageCheckGraph>,
+    pub module: Option<crate::ast::Module>,
+}
+
+pub struct PackageCheckGraph {
+    pub root: std::path::PathBuf,
+    pub files: Vec<(std::path::PathBuf, Vec<diagnostics::Span>)>,
+    pub decl_files: diagnostics::DeclFiles,
+}
+
+fn package_check_graph(graph: &ModuleGraph, decl_files: diagnostics::DeclFiles) -> PackageCheckGraph {
+    PackageCheckGraph {
+        root: graph.root.clone(),
+        files: graph
+            .files
+            .iter()
+            .map(|f| {
+                let mut spans = Vec::new();
+                for decl in &f.module.decls {
+                    spans.push(decl.span);
+                    match &decl.node {
+                        crate::ast::Decl::Import(d) => spans.push(d.source_span),
+                        crate::ast::Decl::ExportFrom(d) => spans.push(d.source_span),
+                        _ => {}
+                    }
+                }
+                (f.path.clone(), spans)
+            })
+            .collect(),
+        decl_files,
+    }
+}
+
 pub fn check_package_with_dump(
     root: &Path,
     dump: Option<std::path::PathBuf>,
 ) -> Result<Vec<Diagnostic>, Vec<Diagnostic>> {
+    check_package_inner(root, dump, false).result
+}
+
+pub fn check_package_with_dump_and_graph(
+    root: &Path,
+    dump: Option<std::path::PathBuf>,
+) -> PackageCheckResult {
+    check_package_inner(root, dump, true)
+}
+
+fn check_package_inner(
+    root: &Path,
+    dump: Option<std::path::PathBuf>,
+    keep_graph: bool,
+) -> PackageCheckResult {
     use crate::modules::merged_decl_files;
     let cabi = cabi_surface(root);
     let graph = match cabi.as_deref() {
@@ -99,25 +168,16 @@ pub fn check_package_with_dump(
     };
     let graph = match graph {
         Ok(g) => g,
-        Err(errs) => return Err(errs),
+        Err(errs) => {
+            return PackageCheckResult {
+                result: Err(errs),
+                graph: None,
+                module: None,
+            }
+        }
     };
     let files = merged_decl_files(&graph);
-    let mut module = match graph.resolve() {
-        Ok(m) => m,
-        Err(e) => return Err(vec![e]),
-    };
-    let base = root
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let mut opts = crate::macros::MacroOptions::new(base);
-    opts.dump_dir = dump;
-    let mut diags = module.warnings.clone();
-    diags.extend(crate::macros::expand_syntax(&mut module, &mut opts));
-    if diags.iter().any(|d| !d.code.is_warning()) {
-        return split(diags);
-    }
-    diags.extend(crate::macros::expand_comptime(&mut module, &mut opts, None));
+    let mut surface_diags: Vec<Diagnostic> = Vec::new();
     let mut surface_misuse = false;
     if let Some(surface) = cabi.as_deref() {
         for f in &graph.files {
@@ -139,7 +199,7 @@ pub fn check_package_with_dump(
                 };
                 if let Some(message) = message {
                     surface_misuse = true;
-                    diags.push(
+                    surface_diags.push(
                         Diagnostic::new(Code::E108, message)
                             .with_span(decl.span)
                             .with_file(f.path.clone())
@@ -151,6 +211,37 @@ pub fn check_package_with_dump(
             }
         }
     }
+    let runtime_diags = crate::security::verify_runtime_imports(&graph);
+    let isolation_diags = graph.isolation_errors();
+    let graph_snapshot = keep_graph.then(|| package_check_graph(&graph, files.clone()));
+    let (mut module, graph) = match graph.resolve_owned() {
+        Ok(m) => (m, graph_snapshot),
+        Err(e) => {
+            return PackageCheckResult {
+                result: Err(vec![e]),
+                graph: graph_snapshot,
+                module: None,
+            }
+        }
+    };
+    let lower_module = keep_graph.then(|| module.clone());
+    let base = root
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let mut opts = crate::macros::MacroOptions::new(base);
+    opts.dump_dir = dump;
+    let mut diags = module.warnings.clone();
+    diags.extend(crate::macros::expand_syntax(&mut module, &mut opts));
+    if diags.iter().any(|d| !d.code.is_warning()) {
+        return PackageCheckResult {
+            result: split(diags),
+            graph,
+            module: lower_module,
+        };
+    }
+    diags.extend(crate::macros::expand_comptime(&mut module, &mut opts, None));
+    diags.extend(surface_diags);
     diags.extend(crate::desugar::desugar_with_files(&mut module, &files));
     diags.extend(semantic::check_with_files_surface_misuse(
         &module,
@@ -158,9 +249,13 @@ pub fn check_package_with_dump(
         cabi.as_deref(),
         surface_misuse,
     ));
-    diags.extend(crate::security::verify_runtime_imports(&graph));
+    diags.extend(runtime_diags);
     if diags.iter().all(|d| d.code.is_warning()) {
-        diags.extend(graph.isolation_errors());
+        diags.extend(isolation_diags);
     }
-    split(diags)
+    PackageCheckResult {
+        result: split(diags),
+        graph,
+        module: lower_module,
+    }
 }

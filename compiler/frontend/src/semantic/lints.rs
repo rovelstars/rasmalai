@@ -102,6 +102,7 @@ fn find_this_closures(e: &Expr, span: Span, out: &mut Vec<Span>) {
                 }
             }
         }
+        Expr::Bytes(_) => {}
         Expr::Array(items) => {
             for i in items {
                 find_this_closures(&i.expr.node, i.expr.span, out);
@@ -273,6 +274,7 @@ fn expr_uses_this(e: &Expr) -> bool {
             InterpPart::Text(_) => false,
             InterpPart::Expr(e) => expr_uses_this(&e.node),
         }),
+        Expr::Bytes(_) => false,
         Expr::Array(items) => items.iter().any(|i| expr_uses_this(&i.expr.node)),
         Expr::Record(fields) => fields.iter().any(|e| expr_uses_this(&e.value().node)),
         Expr::MapLiteral(entries) => entries.iter().any(|e| expr_uses_this(&e.value().node)),
@@ -367,17 +369,18 @@ pub(super) fn check_w108(module: &Module, diags: &mut Vec<Diagnostic>, files: &D
             }
         }
     }
-    let names: Vec<String> = edges.keys().cloned().collect();
-    for (i, a) in names.iter().enumerate() {
-        for b in &names[i + 1..] {
-            let ab = edges.get(a).map(|m| m.contains_key(b)).unwrap_or(false);
-            let ba = edges.get(b).map(|m| m.contains_key(a)).unwrap_or(false);
-            if ab && ba {
-                let (span, file) = edges[a][b].clone();
-                let (first, second) = if a < b { (a, b) } else { (b, a) };
+    for (a, targets) in &edges {
+        for (b, (span, file)) in targets {
+            let ba = a < b
+                && edges
+                    .get(b)
+                    .map(|m| m.contains_key(a))
+                    .unwrap_or(false);
+            if ba {
+                let (span, file) = (*span, file.clone());
                 let mut d = Diagnostic::new(
                     Code::W108,
-                    format!("mutual strong fields `{first}` <-> `{second}`"),
+                    format!("mutual strong fields `{a}` <-> `{b}`"),
                 )
                 .with_span(span)
                 .with_hint("make one side `GenRef` or add `#[Allow(CyclicReference)]`");
@@ -399,6 +402,7 @@ fn default_news_expr(e: &Expr, out: &mut Vec<String>) {
             }
         }
         Expr::Closure { .. } => {}
+        Expr::Bytes(_) => {}
         Expr::Array(items) => {
             for i in items {
                 default_news_expr(&i.expr.node, out);
@@ -533,10 +537,10 @@ pub(super) fn check_cyclic_defaults(module: &Module, diags: &mut Vec<Diagnostic>
         let mut gray: BTreeSet<String> = BTreeSet::new();
         gray.insert(start.clone());
         while let Some((top, idx)) = stack.last().cloned() {
-            let nexts = edges.get(&top).cloned().unwrap_or_default();
-            if idx < nexts.len() {
+            let next_item = edges.get(&top).and_then(|nexts| nexts.get(idx)).cloned();
+            if let Some((nxt_owned, span_owned, file_owned)) = next_item {
+                let (nxt, span, file) = (&nxt_owned, &span_owned, &file_owned);
                 stack.last_mut().expect("dfs stack").1 += 1;
-                let (nxt, span, file) = &nexts[idx];
                 if gray.contains(nxt) {
                     let pos = stack.iter().position(|(n, _)| n == nxt).unwrap_or(0);
                     let mut cycle: Vec<String> =

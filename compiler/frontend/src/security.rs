@@ -642,31 +642,44 @@ fn git_cache_dir(root: &Path, name: &str) -> Option<PathBuf> {
     hits.into_iter().next()
 }
 
-pub fn verify_entry(entry: &Path) -> Vec<Diagnostic> {    let start = if entry.is_file() {
+fn verify_entry_context(
+    entry: &Path,
+) -> Option<(PathBuf, PathBuf, ProjectConfig, Option<ProjectDepLock>)> {
+    let start = if entry.is_file() {
         entry.parent().unwrap_or(Path::new(".")).to_path_buf()
     } else {
         entry.to_path_buf()
     };
-    let Some(proj_root) = project::find_project_root(&start) else {
-        return Vec::new();
-    };
+    let proj_root = project::find_project_root(&start)?;
     let boundary = project::find_workspace_root(&start).unwrap_or_else(|| proj_root.clone());
     let manifest = match project::load_manifest(&proj_root) {
         Ok(Some(m)) => m,
-        _ => return Vec::new(),
+        _ => return None,
     };
-    let Some(config) = manifest.project else {
-        return Vec::new();
-    };
+    let config = manifest.project?;
     let lock = match ProjectDepLock::load(&boundary) {
         Ok(l) => l,
-        Err(_) => return Vec::new(),
+        Err(_) => return None,
+    };
+    Some((boundary, proj_root, config, lock))
+}
+
+pub fn verify_entry(entry: &Path) -> Vec<Diagnostic> {
+    let Some((boundary, proj_root, config, lock)) = verify_entry_context(entry) else {
+        return Vec::new();
     };
     let graph = match ModuleGraph::build(entry) {
         Ok(g) => g,
         Err(_) => return Vec::new(),
     };
     verify_graph(&boundary, &proj_root, &config, lock.as_ref(), &graph)
+}
+
+pub fn verify_entry_with_graph(entry: &Path, graph: &ModuleGraph) -> Vec<Diagnostic> {
+    let Some((boundary, proj_root, config, lock)) = verify_entry_context(entry) else {
+        return Vec::new();
+    };
+    verify_graph(&boundary, &proj_root, &config, lock.as_ref(), graph)
 }
 
 fn verify_graph(

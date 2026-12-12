@@ -334,3 +334,45 @@ fn uninit_let_sync_reaches_second_broken_decl() {
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].code, diagnostics::Code::E108);
 }
+
+#[test]
+fn parses_nested_generic_close_angles() {
+    for src in [
+        "fn F(x: Array<Array<Int>>): Int { return 0; }",
+        "fn F(x: Array<Array<Array<Int>>>): Int { return 0; }",
+        "fn F(x: A<B<C<D<Int>>>>): Int { return 0; }",
+        "fn F(x: Map<String, Array<Array<Int>>>): Int { return 0; }",
+        "fn F(x: Array<Array<Int>>?): Int { return 0; }",
+        "fn F(): Int { let m: Map<String, Array<Array<Int>>> = pick(); return 0; }",
+        "fn F(): Int { return foo<Array<Array<Int>>>(1); }",
+        "fn F(): Int { return foo<Array<Array<Array<Int>>>>(1); }",
+        "fn F(): Int { let b = new Box<Array<Array<Int>>>(); return 0; }",
+        "fn F(x: (Array<Array<Int>>, Int)): Int { return 0; }",
+        "fn F(): Array<Array<Int>> { return pick(); }",
+    ] {
+        Parser::parse_module(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+}
+
+#[test]
+fn nested_generic_type_shape() {
+    let m = Parser::parse_module("fn F(x: Array<Array<Int>>): Int { return 0; }").unwrap();
+    let decl = &m.decls[0].node;
+    let ast::Decl::Fn(f) = decl else { panic!("fn decl") };
+    let ty = f.params[0].ty.as_ref().expect("param type");
+    assert_eq!(ty.path, vec!["Array".to_string()]);
+    assert_eq!(ty.args.len(), 1);
+    assert_eq!(ty.args[0].path, vec!["Array".to_string()]);
+    assert_eq!(ty.args[0].args.len(), 1);
+    assert_eq!(ty.args[0].args[0].path, vec!["Int".to_string()]);
+}
+
+#[test]
+fn shift_operators_still_parse_as_operators() {
+    for src in [
+        "fn F(a: Int, b: Int): Int { return a >> b; }",
+        "fn F(a: Int, b: Int): Int { let x = a >> b; return x; }",
+    ] {
+        Parser::parse_module(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+    }
+}

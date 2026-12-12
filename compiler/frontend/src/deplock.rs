@@ -729,6 +729,48 @@ impl ProjectDepLock {
 
     pub fn load(root: &Path) -> Result<Option<ProjectDepLock>, Diagnostic> {
         let path = root.join(LOCK_FILE);
+        let stamp = std::fs::metadata(&path).ok().and_then(|meta| {
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_nanos() as u64, meta.len()))
+        });
+        if let Some((mtime, len)) = stamp {
+            static CACHE: std::sync::Mutex<BTreeMap<PathBuf, (u64, u64, ProjectDepLock)>> =
+                std::sync::Mutex::new(BTreeMap::new());
+            let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cm, cl, cached)) = guard.get(&path)
+                && *cm == mtime
+                && *cl == len
+            {
+                return Ok(Some(cached.clone()));
+            }
+            drop(guard);
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        format!("cannot read {}: {e}", path.display()),
+                    ));
+                }
+            };
+            return match ProjectDepLock::parse(&text) {
+                Ok(l) => {
+                    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() >= 32 {
+                        guard.clear();
+                    }
+                    guard.insert(path, (mtime, len, l.clone()));
+                    Ok(Some(l))
+                }
+                Err(msg) => Err(Diagnostic::new(
+                    Code::E108,
+                    format!("{}: {msg}", path.display()),
+                )),
+            };
+        }
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

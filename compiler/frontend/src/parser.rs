@@ -5,9 +5,86 @@ use diagnostics::{Code, Diagnostic, Span};
 pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    pending: Option<Token>,
     brace_ok: bool,
     errors: Vec<Diagnostic>,
     depth: u32,
+    matching: Vec<Option<usize>>,
+    paren_matching: Vec<Option<usize>>,
+    str_close: Vec<Option<usize>>,
+}
+
+fn bracket_matches(toks: &[Token]) -> Vec<Option<usize>> {
+    let mut matching: Vec<Option<usize>> = vec![None; toks.len()];
+    let mut stack: Vec<(TokenKind, usize)> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        match &t.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                stack.push((t.kind.clone(), i));
+            }
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                let want = match t.kind {
+                    TokenKind::RParen => TokenKind::LParen,
+                    TokenKind::RBracket => TokenKind::LBracket,
+                    _ => TokenKind::LBrace,
+                };
+                if let Some((open, oi)) = stack.last() {
+                    if *open == want {
+                        let oi = *oi;
+                        stack.pop();
+                        matching[oi] = Some(i);
+                        matching[i] = Some(oi);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    matching
+}
+
+fn paren_matches(toks: &[Token]) -> Vec<Option<usize>> {
+    let mut matching: Vec<Option<usize>> = vec![None; toks.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        match t.kind {
+            TokenKind::LParen => stack.push(i),
+            TokenKind::RParen => {
+                if let Some(oi) = stack.pop() {
+                    matching[oi] = Some(i);
+                    matching[i] = Some(oi);
+                }
+            }
+            _ => {}
+        }
+    }
+    matching
+}
+
+fn string_closes(toks: &[Token]) -> Vec<Option<usize>> {
+    let mut closes: Vec<Option<usize>> = vec![None; toks.len()];
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].kind == TokenKind::StrOpen {
+            let mut j = i + 1;
+            let mut found = None;
+            while j < toks.len() {
+                match &toks[j].kind {
+                    TokenKind::StrText(_) => j += 1,
+                    TokenKind::StrClose => {
+                        found = Some(j);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            closes[i] = found;
+            i = found.map(|j| j + 1).unwrap_or(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    closes
 }
 
 const MAX_PARSE_DEPTH: u32 = 64;
@@ -16,12 +93,19 @@ type PR<T> = Result<T, Diagnostic>;
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Parser {
+        let matching = bracket_matches(&toks);
+        let paren_matching = paren_matches(&toks);
+        let str_close = string_closes(&toks);
         Parser {
             toks,
             pos: 0,
+            pending: None,
             brace_ok: true,
             errors: Vec::new(),
             depth: 0,
+            matching,
+            paren_matching,
+            str_close,
         }
     }
 
@@ -63,19 +147,64 @@ impl Parser {
     }
 
     fn peek(&self) -> &TokenKind {
-        &self.toks[self.pos].kind
+        if let Some(t) = &self.pending {
+            &t.kind
+        } else {
+            &self.toks[self.pos].kind
+        }
     }
 
     fn peek_span(&self) -> Span {
-        self.toks[self.pos].span
+        if let Some(t) = &self.pending {
+            t.span
+        } else {
+            self.toks[self.pos].span
+        }
     }
 
-    fn bump(&mut self) -> Token {
+    fn bump(&mut self) {
+        if self.pending.take().is_some() {
+            return;
+        }
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1;
+        }
+    }
+
+    fn bump_tok(&mut self) -> Token {
+        if let Some(t) = self.pending.take() {
+            return t;
+        }
         let t = self.toks[self.pos].clone();
         if self.pos + 1 < self.toks.len() {
             self.pos += 1;
         }
         t
+    }
+
+    fn snapshot(&self) -> (usize, Option<Token>) {
+        (self.pos, self.pending.clone())
+    }
+
+    fn restore(&mut self, save: (usize, Option<Token>)) {
+        self.pos = save.0;
+        self.pending = save.1;
+    }
+
+    fn at_snapshot(&self, save: &(usize, Option<Token>)) -> bool {
+        self.pos == save.0 && self.pending == save.1
+    }
+
+    fn kind_at_offset(&self, offset: usize) -> Option<&TokenKind> {
+        if self.pending.is_some() {
+            match offset {
+                0 => self.pending.as_ref().map(|t| &t.kind),
+                1 => self.toks.get(self.pos).map(|t| &t.kind),
+                n => self.toks.get(self.pos + n - 1).map(|t| &t.kind),
+            }
+        } else {
+            self.toks.get(self.pos + offset).map(|t| &t.kind)
+        }
     }
 
     fn at(&self, k: &TokenKind) -> bool {
@@ -93,7 +222,7 @@ impl Parser {
 
     fn expect(&mut self, k: &TokenKind, what: &str) -> PR<Token> {
         if self.at(k) {
-            Ok(self.bump())
+            Ok(self.bump_tok())
         } else {
             Err(Diagnostic::new(
                 Code::E108,
@@ -115,38 +244,24 @@ impl Parser {
             return Ok(());
         }
         let span = self.peek_span();
-        match self.peek() {
-            TokenKind::Shr => {
-                self.toks[self.pos] = Token {
-                    kind: TokenKind::Gt,
-                    span: Span { start: span.start, end: span.start + 1 },
-                };
-                self.toks.insert(
-                    self.pos + 1,
-                    Token {
-                        kind: TokenKind::Gt,
-                        span: Span { start: span.start + 1, end: span.end },
-                    },
-                );
-                self.bump();
-                Ok(())
-            }
-            TokenKind::Zshr => {
-                self.toks[self.pos] = Token {
-                    kind: TokenKind::Gt,
-                    span: Span { start: span.start, end: span.start + 1 },
-                };
-                self.toks.insert(
-                    self.pos + 1,
-                    Token {
-                        kind: TokenKind::Shr,
-                        span: Span { start: span.start + 1, end: span.end },
-                    },
-                );
-                self.bump();
-                Ok(())
-            }
-            _ => self.expect(&TokenKind::Gt, "`>`").map(|_| ()),
+        let is_shr = matches!(self.peek(), TokenKind::Shr);
+        let is_zshr = matches!(self.peek(), TokenKind::Zshr);
+        if is_shr {
+            self.bump();
+            self.pending = Some(Token {
+                kind: TokenKind::Gt,
+                span: Span { start: span.start + 1, end: span.end },
+            });
+            Ok(())
+        } else if is_zshr {
+            self.bump();
+            self.pending = Some(Token {
+                kind: TokenKind::Shr,
+                span: Span { start: span.start + 1, end: span.end },
+            });
+            Ok(())
+        } else {
+            self.expect(&TokenKind::Gt, "`>`").map(|_| ())
         }
     }
 
@@ -353,7 +468,8 @@ impl Parser {
     }
 
     fn record_key(&mut self) -> PR<String> {
-        if let TokenKind::Ident(s) = self.peek().clone() {
+        if let TokenKind::Ident(s) = self.peek() {
+            let s = s.clone();
             self.bump();
             return Ok(s);
         }
@@ -361,7 +477,8 @@ impl Parser {
     }
 
     fn member_name(&mut self) -> PR<String> {
-        if let TokenKind::Ident(s) = self.peek().clone() {
+        if let TokenKind::Ident(s) = self.peek() {
+            let s = s.clone();
             self.bump();
             return Ok(s);
         }
@@ -403,9 +520,10 @@ impl Parser {
     }
 
     fn ident(&mut self) -> PR<(String, Span)> {
-        match self.peek().clone() {
+        match self.peek() {
             TokenKind::Ident(s) => {
                 let sp = self.peek_span();
+                let s = s.clone();
                 self.bump();
                 Ok((s, sp))
             }
@@ -439,7 +557,8 @@ impl Parser {
 
     fn doc_prefix(&mut self) -> String {
         let mut parts = Vec::new();
-        while let TokenKind::DocComment(t) = self.peek().clone() {
+        while let TokenKind::DocComment(t) = self.peek() {
+            let t = t.clone();
             self.bump();
             parts.push(t);
         }
@@ -465,8 +584,9 @@ impl Parser {
                 self.bump();
                 continue;
             }
-            match self.peek().clone() {
+            match self.peek() {
                 TokenKind::DocModule(t) => {
+                    let t = t.clone();
                     self.bump();
                     if !module_docs.is_empty() {
                         module_docs.push_str("\n\n");
@@ -475,6 +595,7 @@ impl Parser {
                     continue;
                 }
                 TokenKind::DocComment(t) => {
+                    let t = t.clone();
                     self.bump();
                     pending.push(t);
                     continue;
@@ -483,7 +604,7 @@ impl Parser {
             }
             let docs = pending.join("\n\n");
             pending.clear();
-            let save = self.pos;
+            let save = self.snapshot();
             let s = self.peek_span().start;
             match self.decl() {
                 Ok(mut d) => {
@@ -494,7 +615,7 @@ impl Parser {
                 Err(e) => {
                     self.errors.push(e);
                     self.synchronize(Self::is_decl_start);
-                    if self.pos == save {
+                    if self.at_snapshot(&save) {
                         self.bump();
                     }
                 }
@@ -647,7 +768,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         }
         let attrs = self.outer_attrs()?;
         let access = self.access();
-        match self.peek().clone() {
+        match self.peek() {
             TokenKind::Class => {
                 self.bump();
                 let (name, _) = self.ident()?;
@@ -682,7 +803,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                             .with_span(self.peek_span()));
                     }
                     let pending = self.doc_prefix();
-                    let save = self.pos;
+                    let save = self.snapshot();
                     let s = self.peek_span().start;
                     match self.class_member() {
                         Ok(mut m) => {
@@ -693,7 +814,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         Err(e) => {
                             self.errors.push(e);
                             self.synchronize(Self::is_member_start);
-                            if self.pos == save {
+                            if self.at_snapshot(&save) {
                                 self.bump();
                             }
                         }
@@ -723,7 +844,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                             .with_span(self.peek_span()));
                     }
                     let pending = self.doc_prefix();
-                    let save = self.pos;
+                    let save = self.snapshot();
                     let s = self.peek_span().start;
                     match self.class_member() {
                         Ok(mut m) => {
@@ -734,7 +855,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         Err(e) => {
                             self.errors.push(e);
                             self.synchronize(Self::is_member_start);
-                            if self.pos == save {
+                            if self.at_snapshot(&save) {
                                 self.bump();
                             }
                         }
@@ -790,7 +911,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                             .with_span(self.peek_span()));
                     }
                     let pending = self.doc_prefix();
-                    let save = self.pos;
+                    let save = self.snapshot();
                     let s = self.peek_span().start;
                     match self.class_member() {
                         Ok(mut m) => {
@@ -802,7 +923,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                                             .with_span(self.peek_span()),
                                     );
                                     self.synchronize(Self::is_member_start);
-                                    if self.pos == save {
+                                    if self.at_snapshot(&save) {
                                         self.bump();
                                     }
                                     continue;
@@ -815,7 +936,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         Err(e) => {
                             self.errors.push(e);
                             self.synchronize(Self::is_member_start);
-                            if self.pos == save {
+                            if self.at_snapshot(&save) {
                                 self.bump();
                             }
                         }
@@ -842,7 +963,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     }
                     let pending = self.doc_prefix();
                     let s = self.peek_span().start;
-                    match self.peek().clone() {
+                    match self.peek() {
                         TokenKind::Fn => {
                             self.bump();
                             let (mname, _) = self.ident()?;
@@ -911,7 +1032,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                             .with_span(self.peek_span()));
                     }
                     let pending = self.doc_prefix();
-                    let save = self.pos;
+                    let save = self.snapshot();
                     let s = self.peek_span().start;
                     match self.class_member() {
                         Ok(mut m) => {
@@ -922,7 +1043,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         Err(e) => {
                             self.errors.push(e);
                             self.synchronize(Self::is_member_start);
-                            if self.pos == save {
+                            if self.at_snapshot(&save) {
                                 self.bump();
                             }
                         }
@@ -948,13 +1069,13 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         return Err(Diagnostic::new(Code::E108, "unterminated enum")
                             .with_span(self.peek_span()));
                     }
-                    let save = self.pos;
+                    let save = self.snapshot();
                     match self.enum_member() {
                         Ok(m) => members.push(m),
                         Err(e) => {
                             self.errors.push(e);
                             self.synchronize(Self::is_enum_start);
-                            if self.pos == save {
+                            if self.at_snapshot(&save) {
                                 self.bump();
                             }
                         }
@@ -1018,7 +1139,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 if self.pos + 1 < self.toks.len()
                     && !matches!(self.toks[self.pos + 1].kind, TokenKind::Fn)
                 {
-                    let save = self.pos;
+                    let save = self.snapshot();
                     let s = self.peek_span().start;
                     match self.stmt() {
                         Ok(st) => {
@@ -1027,7 +1148,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                             return Ok(Decl::Stmt(Box::new(sp(st, Span { start: s, end: e }))));
                         }
                         Err(_) => {
-                            self.pos = save;
+                            self.restore(save);
                         }
                     }
                 }
@@ -1083,7 +1204,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             }
             TokenKind::Let => self.let_decl_as_decl(),
             _ => {
-                let save = self.pos;
+                let save = self.snapshot();
                 let s = self.peek_span().start;
                 match self.stmt() {
                     Ok(st) => {
@@ -1092,16 +1213,21 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         Ok(Decl::Stmt(Box::new(sp(st, Span { start: s, end: e }))))
                     }
                     Err(e) => {
+                        let save_kind = |offset: usize| -> Option<TokenKind> {
+                            match (&save.1, offset) {
+                                (Some(p), 0) => Some(p.kind.clone()),
+                                (Some(_), n) => self.toks.get(save.0 + n - 1).map(|t| t.kind.clone()),
+                                (None, n) => self.toks.get(save.0 + n).map(|t| t.kind.clone()),
+                            }
+                        };
                         let committed = matches!(
-                            self.toks.get(save).map(|t| &t.kind),
+                            save_kind(0),
                             Some(TokenKind::Let) | Some(TokenKind::Const)
-                        ) || (matches!(
-                            self.toks.get(save).map(|t| &t.kind),
-                            Some(TokenKind::Static)
-                        ) && matches!(
-                            self.toks.get(save + 1).map(|t| &t.kind),
-                            Some(TokenKind::Let) | Some(TokenKind::Const)
-                        ));
+                        ) || (matches!(save_kind(0), Some(TokenKind::Static))
+                            && matches!(
+                                save_kind(1),
+                                Some(TokenKind::Let) | Some(TokenKind::Const)
+                            ));
                         if committed {
                             if e.code == Code::E206 {
                                 self.errors.push(e);
@@ -1114,7 +1240,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                             }
                             return Err(e);
                         }
-                        self.pos = save;
+                        self.restore(save);
                         Err(Diagnostic::new(
                             Code::E108,
                             format!("expected declaration, found {}", describe(self.peek())),
@@ -1138,7 +1264,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             let span = Span { start: str_start, end: self.peek_span().start };
             return Ok((ImportSource::Runtime(module), span));
         }
-        match self.peek().clone() {
+        match self.peek() {
             TokenKind::StrOpen => {
                 let path = self.plain_string()?;
                 let span = Span { start: str_start, end: self.peek_span().start };
@@ -1501,7 +1627,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
     }
 
     fn export_default(&mut self, start: u32) -> PR<Decl> {
-        match self.peek().clone() {
+        match self.peek() {
             TokenKind::Fn
             | TokenKind::Class
             | TokenKind::Struct
@@ -1556,9 +1682,9 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         self.expect(&TokenKind::StrOpen, "string")?;
         let mut out = String::new();
         loop {
-            match self.peek().clone() {
+            match self.peek() {
                 TokenKind::StrText(t) => {
-                    out.push_str(&t);
+                    out.push_str(t);
                     self.bump();
                 }
                 TokenKind::StrClose => {
@@ -1581,7 +1707,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         let attrs = self.outer_attrs()?;
         let access = self.access();
         let is_static = self.eat(&TokenKind::Static);
-        match self.peek().clone() {
+        match self.peek() {
             TokenKind::Init => {
                 if is_static {
                     return Err(Diagnostic::new(Code::E108, "`static init` is not supported")
@@ -1612,6 +1738,10 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 Ok(ClassMember::Method(f))
             }
             TokenKind::Unsafe => {
+                if is_static {
+                    return Err(Diagnostic::new(Code::E108, "`static unsafe fn` is not supported")
+                        .with_span(self.peek_span()));
+                }
                 self.bump();
                 let mut f = self.fn_decl(Access::Internal, attrs)?;
                 if access != Access::Internal {
@@ -1621,6 +1751,10 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 Ok(ClassMember::Method(f))
             }
             TokenKind::Let | TokenKind::Const => {
+                if is_static {
+                    return Err(Diagnostic::new(Code::E108, "`static` class fields are not supported; use a module-level variable or an instance field")
+                        .with_span(self.peek_span()));
+                }
                 let mut f = self.field_decl()?;
                 if access != Access::Internal {
                     f.access = access;
@@ -1631,7 +1765,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             TokenKind::Ident(_) => {
                 let (name, name_span) = self.ident()?;
                 if name == "constructor"
-                    && self.toks.get(self.pos).map(|t| &t.kind) == Some(&TokenKind::LParen)
+                    && self.kind_at_offset(0) == Some(&TokenKind::LParen)
                 {
                     return Err(Diagnostic::new(
                         Code::E108,
@@ -1930,7 +2064,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 return Err(Diagnostic::new(Code::E108, "unterminated block")
                     .with_span(self.peek_span()));
             }
-            let save = self.pos;
+            let save = self.snapshot();
             let s = self.peek_span().start;
             let parsed = if self.at(&TokenKind::Ellipsis) {
                 self.bump();
@@ -1952,7 +2086,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 Err(e) => {
                     self.errors.push(e);
                     self.synchronize(Self::is_stmt_start);
-                    if self.pos == save {
+                    if self.at_snapshot(&save) {
                         self.bump();
                     }
                 }
@@ -1965,7 +2099,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
     fn slot_ahead(&self) -> bool {
         matches!(self.peek(), TokenKind::Ident(_))
             && matches!(
-                self.toks.get(self.pos + 1).map(|t| &t.kind),
+                self.kind_at_offset(1),
                 Some(TokenKind::Colon)
             )
     }
@@ -2169,7 +2303,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             self.eat_semi();
             return Ok(Stmt::Pass);
         }
-        match self.peek().clone() {
+        match self.peek() {
             TokenKind::Semi => {
                 self.bump();
                 Ok(Stmt::Empty)
@@ -2320,7 +2454,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                             self.peek(),
                             TokenKind::Case | TokenKind::Default | TokenKind::RBrace | TokenKind::Eof
                         ) {
-                            let save = self.pos;
+                            let save = self.snapshot();
                             let s = self.peek_span().start;
                             match self.stmt() {
                                 Ok(st) => {
@@ -2330,7 +2464,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                                 Err(e) => {
                                     self.errors.push(e);
                                     self.synchronize(Self::is_stmt_start);
-                                    if self.pos == save {
+                                    if self.at_snapshot(&save) {
                                         self.bump();
                                     }
                                 }
@@ -2345,7 +2479,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         self.expect(&TokenKind::Colon, "`:`")?;
                         let mut body = Vec::new();
                         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
-                            let save = self.pos;
+                            let save = self.snapshot();
                             let s = self.peek_span().start;
                             match self.stmt() {
                                 Ok(st) => {
@@ -2355,7 +2489,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                                 Err(e) => {
                                     self.errors.push(e);
                                     self.synchronize(Self::is_stmt_start);
-                                    if self.pos == save {
+                                    if self.at_snapshot(&save) {
                                         self.bump();
                                     }
                                 }
@@ -2625,7 +2759,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             return Ok(Pattern::Enum { path, args });
         }
         if matches!(self.peek(), TokenKind::Ident(_))
-            && self.toks.get(self.pos + 1).map(|t| &t.kind) == Some(&TokenKind::Dot)
+            && self.kind_at_offset(1) == Some(&TokenKind::Dot)
         {
             let mut path = Vec::new();
             let (n, _) = self.ident()?;
@@ -2659,8 +2793,8 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             let hi = self.add()?;
             let e = self.peek_span().start;
             return Ok(Pattern::Range {
-                lo,
-                hi: sp(hi, Span { start: s, end: e }),
+                lo: Box::new(lo),
+                hi: Box::new(sp(hi, Span { start: s, end: e })),
                 inclusive: false,
             });
         }
@@ -2669,8 +2803,8 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             let hi = self.add()?;
             let e = self.peek_span().start;
             return Ok(Pattern::Range {
-                lo,
-                hi: sp(hi, Span { start: s, end: e }),
+                lo: Box::new(lo),
+                hi: Box::new(sp(hi, Span { start: s, end: e })),
                 inclusive: true,
             });
         }
@@ -2856,7 +2990,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             let e = self.peek_span().start;
             lhs = Expr::Is {
                 base: Box::new(sp(lhs, Span { start: s, end: e })),
-                target,
+                target: Box::new(target),
             };
         }
         Ok(lhs)
@@ -3048,7 +3182,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             let t = self.ty()?;
             e = Expr::Cast {
                 expr: Box::new(sp(e, Span { start: s, end: ee })),
-                ty: t,
+                ty: Box::new(t),
             };
         }
         Ok(e)
@@ -3067,7 +3201,15 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         let mut j = self.pos + 1;
         while j < self.toks.len() {
             match &self.toks[j].kind {
-                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                    if depth == 0 {
+                        if let Some(m) = self.matching[j] {
+                            j = m + 1;
+                            continue;
+                        }
+                    }
+                    depth += 1;
+                }
                 TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
                     if depth == 0 {
                         return false;
@@ -3133,10 +3275,10 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 self.bump();
                 e = Expr::Propagate(Box::new(sp(e, Span { start: es, end: ee })));
             } else if self.at(&TokenKind::Dot) {
-                if matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Int(_))) {
+                if matches!(self.kind_at_offset(1), Some(TokenKind::Int(_))) {
                     self.bump();
-                    let idx = match self.peek().clone() {
-                        TokenKind::Int(v) => v as usize,
+                    let idx = match self.peek() {
+                        TokenKind::Int(v) => *v as usize,
                         _ => {
                             return Err(Diagnostic::new(Code::E108, "expected tuple index")
                                 .with_span(self.peek_span()));
@@ -3381,7 +3523,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
 
     fn record_ahead(&self) -> bool {
         let is_key = matches!(
-            self.toks.get(self.pos + 1).map(|t| &t.kind),
+            self.kind_at_offset(1),
             Some(TokenKind::Ident(_))
                 | Some(TokenKind::Default)
                 | Some(TokenKind::Case)
@@ -3409,7 +3551,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 | Some(TokenKind::Static)
         );
         is_key
-            && self.toks.get(self.pos + 2).map(|t| &t.kind) == Some(&TokenKind::Colon)
+            && self.kind_at_offset(2) == Some(&TokenKind::Colon)
     }
 
     fn map_ahead(&self) -> bool {
@@ -3423,7 +3565,15 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         let mut depth = 0usize;
         while i < self.toks.len() {
             match &self.toks[i].kind {
-                TokenKind::LBrace | TokenKind::LBracket | TokenKind::LParen => depth += 1,
+                TokenKind::LBrace | TokenKind::LBracket | TokenKind::LParen => {
+                    if depth == 0 {
+                        if let Some(m) = self.matching[i] {
+                            i = m + 1;
+                            continue;
+                        }
+                    }
+                    depth += 1;
+                }
                 TokenKind::RBrace | TokenKind::RBracket | TokenKind::RParen => {
                     if depth == 0 {
                         return false;
@@ -3431,17 +3581,9 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     depth -= 1;
                 }
                 TokenKind::StrOpen if depth == 0 => {
-                    let mut j = i + 1;
-                    while j < self.toks.len() {
-                        match &self.toks[j].kind {
-                            TokenKind::StrText(_) => j += 1,
-                            TokenKind::StrClose => break,
-                            _ => return false,
-                        }
-                    }
-                    if self.toks.get(j).map(|t| &t.kind) != Some(&TokenKind::StrClose) {
+                    let Some(j) = self.str_close[i] else {
                         return false;
-                    }
+                    };
                     if self.toks.get(j + 1).map(|t| &t.kind) == Some(&TokenKind::Colon) {
                         return true;
                     }
@@ -3457,8 +3599,9 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
     }
 
     fn map_key(&mut self) -> PR<String> {
-        match self.peek().clone() {
+        match self.peek() {
             TokenKind::Ident(n) => {
+                let n = n.clone();
                 self.bump();
                 Ok(n)
             }
@@ -3523,7 +3666,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             }
         }
         if matches!(self.peek(), TokenKind::Ident(_)) {
-            if let Some(TokenKind::Colon) = self.toks.get(self.pos + 1).map(|t| &t.kind) {
+            if let Some(TokenKind::Colon) = self.kind_at_offset(1) {
                 let (n, _) = self.ident()?;
                 self.expect(&TokenKind::Colon, "`:`")?;
                 let s = self.peek_span().start;
@@ -3576,26 +3719,13 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
     }
 
     fn lambda_ahead(&self) -> bool {
-        let mut depth = 0usize;
-        let mut i = self.pos;
-        while i < self.toks.len() {
-            match &self.toks[i].kind {
-                TokenKind::LParen => depth += 1,
-                TokenKind::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return matches!(
-                            self.toks.get(i + 1).map(|t| &t.kind),
-                            Some(TokenKind::FatArrow) | Some(TokenKind::Colon)
-                        );
-                    }
-                }
-                TokenKind::Eof => return false,
-                _ => {}
-            }
-            i += 1;
+        match self.paren_matching.get(self.pos).copied().flatten() {
+            Some(close) => matches!(
+                self.toks.get(close + 1).map(|t| &t.kind),
+                Some(TokenKind::FatArrow) | Some(TokenKind::Colon)
+            ),
+            None => false,
         }
-        false
     }
 
     fn arrow_body(&mut self) -> PR<FnBody> {
@@ -3622,7 +3752,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             decay: false,
             is_async: false,
             params,
-            ret,
+            ret: ret.map(Box::new),
             throws: false,
             body,
         })
@@ -3688,13 +3818,13 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             if self.record_ahead() {
                 return Ok(self.record()?.node);
             }
-            if matches!(self.toks.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Ellipsis)) {
-                let save = self.pos;
+            if matches!(self.kind_at_offset(1), Some(TokenKind::Ellipsis)) {
+                let save = self.snapshot();
                 let errlen = self.errors.len();
                 match self.record() {
                     Ok(v) => return Ok(v.node),
                     Err(_) => {
-                        self.pos = save;
+                        self.restore(save);
                         self.errors.truncate(errlen);
                         return Ok(self.map_literal()?.node);
                     }
@@ -3704,7 +3834,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         if self.at(&TokenKind::Switch) {
             return self.switch_expr();
         }
-        match self.peek().clone() {
+        match self.peek() {
             TokenKind::Import => {
                 return Err(Diagnostic::new(
                     Code::E108,
@@ -3714,6 +3844,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             }
             TokenKind::Ident(name) => {
                 let name_span = self.peek_span();
+                let name = name.clone();
                 self.bump();
                 if self.eat(&TokenKind::FatArrow) {
                     let body = self.arrow_body()?;
@@ -3772,7 +3903,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 let mut path = vec![(name, name_span)];
                 while self.at(&TokenKind::Dot)
                     && !matches!(
-                        self.toks.get(self.pos + 1).map(|t| &t.kind),
+                        self.kind_at_offset(1),
                         Some(TokenKind::Int(_))
                     )
                 {
@@ -3805,10 +3936,12 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 Ok(Expr::Null)
             }
             TokenKind::Int(v) => {
+                let v = *v;
                 self.bump();
                 Ok(Expr::Int(v))
             }
             TokenKind::Float(v) => {
+                let v = *v;
                 self.bump();
                 Ok(Expr::Float(v))
             }
@@ -3816,9 +3949,9 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 self.bump();
                 let mut parts = Vec::new();
                 loop {
-                    match self.peek().clone() {
+                    match self.peek() {
                         TokenKind::StrText(t) => {
-                            parts.push(InterpPart::Text(t));
+                            parts.push(InterpPart::Text(t.clone()));
                             self.bump();
                         }
                         TokenKind::InterpOpen => {
@@ -3861,11 +3994,11 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             }
             TokenKind::LParen => {
                 if self.lambda_ahead() {
-                    let save = self.pos;
+                    let save = self.snapshot();
                     match self.arrow_closure_paren() {
                         Ok(e) => return Ok(e),
                         Err(_) => {
-                            self.pos = save;
+                            self.restore(save);
                         }
                     }
                 }
@@ -3967,7 +4100,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     decay,
                     is_async: false,
                     params,
-                    ret,
+                    ret: ret.map(Box::new),
                     throws,
                     body,
                 })
@@ -3991,14 +4124,15 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         decay: false,
                         is_async: true,
                         params,
-                        ret,
+                        ret: ret.map(Box::new),
                         throws: false,
                         body,
                     });
                 }
-                match self.peek().clone() {
+                match self.peek() {
                     TokenKind::Ident(name) => {
                         let name_span = self.peek_span();
+                        let name = name.clone();
                         self.bump();
                         self.expect(&TokenKind::FatArrow, "`=>`")?;
                         let body = self.arrow_body()?;
@@ -4053,6 +4187,32 @@ fn is_brace_callee(e: &Expr) -> bool {
             | Expr::ImplicitMember(_)
             | Expr::Call { trailing: None, .. }
     )
+}
+
+#[cfg(test)]
+mod static_reject_tests {
+    use super::*;
+
+    #[test]
+    fn static_class_field_is_rejected_loudly() {
+        let errs = Parser::parse_module_all("class Holder {\n    static let value: Int = 1\n}\nfn Main(): Int { return 0 }\n")
+            .unwrap_err();
+        assert!(errs.iter().any(|e| e.message.contains("static") && e.message.contains("class fields")), "{errs:?}");
+    }
+
+    #[test]
+    fn static_unsafe_fn_is_rejected_loudly() {
+        let errs = Parser::parse_module_all("class Holder {\n    static unsafe fn make(): Int { return 0 }\n}\nfn Main(): Int { return 0 }\n")
+            .unwrap_err();
+        assert!(errs.iter().any(|e| e.message.contains("static unsafe fn")), "{errs:?}");
+    }
+
+    #[test]
+    fn statement_level_static_let_still_parses() {
+        let module = Parser::parse_module_all("fn Main(): Int {\n    static let counter: Int = 1\n    return counter\n}\n")
+            .expect("statement static let parses");
+        assert!(!module.decls.is_empty());
+    }
 }
 
 pub fn describe(k: &TokenKind) -> String {

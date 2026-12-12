@@ -399,8 +399,341 @@ fn validate_macro_decls(module: &A::Module, diags: &mut Vec<Diagnostic>) {
     }
 }
 
+fn hash_tag(h: &mut Sha256, tag: u8) {
+    h.update([tag]);
+}
+
+fn hash_len_str(h: &mut Sha256, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn hash_debug<T: std::fmt::Debug>(h: &mut Sha256, value: &T) {
+    let text = format!("{value:?}");
+    hash_len_str(h, &text);
+}
+
+fn hash_span(h: &mut Sha256, span: Span) {
+    h.update(&span.start.to_le_bytes());
+    h.update(&span.end.to_le_bytes());
+}
+
+fn hash_spanned(h: &mut Sha256, e: &A::Spanned<A::Expr>) {
+    hash_span(h, e.span);
+    hash_expr(h, &e.node);
+}
+
+fn hash_call_args(h: &mut Sha256, args: &[A::CallArg]) {
+    h.update(&(args.len() as u64).to_le_bytes());
+    for a in args {
+        match &a.name {
+            Some(n) => {
+                hash_tag(h, 1);
+                hash_len_str(h, n);
+            }
+            None => hash_tag(h, 0),
+        }
+        hash_spanned(h, &a.value);
+    }
+}
+
+fn hash_pattern(h: &mut Sha256, p: &A::Pattern) {
+    match p {
+        A::Pattern::Literal(e) => {
+            hash_tag(h, 0);
+            hash_spanned(h, e);
+        }
+        A::Pattern::Range { lo, hi, inclusive } => {
+            hash_tag(h, 1);
+            h.update([u8::from(*inclusive)]);
+            hash_spanned(h, lo);
+            hash_spanned(h, hi);
+        }
+        A::Pattern::Is(t) => {
+            hash_tag(h, 2);
+            hash_debug(h, t);
+        }
+        A::Pattern::Enum { path, args } => {
+            hash_tag(h, 3);
+            h.update(&(path.len() as u64).to_le_bytes());
+            for s in path {
+                hash_len_str(h, s);
+            }
+            h.update(&(args.len() as u64).to_le_bytes());
+            for a in args {
+                hash_pattern(h, a);
+            }
+        }
+        A::Pattern::Wildcard => hash_tag(h, 4),
+    }
+}
+
+fn hash_expr(h: &mut Sha256, e: &A::Expr) {
+    use A::Expr::*;
+    match e {
+        Ident(s) => {
+            hash_tag(h, 0);
+            hash_len_str(h, s);
+        }
+        This => hash_tag(h, 1),
+        Super => hash_tag(h, 2),
+        Bool(b) => {
+            hash_tag(h, 3);
+            h.update([u8::from(*b)]);
+        }
+        Null => hash_tag(h, 4),
+        Int(v) => {
+            hash_tag(h, 5);
+            h.update(&v.to_le_bytes());
+        }
+        Float(v) => {
+            hash_tag(h, 6);
+            h.update(&v.to_bits().to_le_bytes());
+        }
+        Interp(parts) => {
+            hash_tag(h, 7);
+            h.update(&(parts.len() as u64).to_le_bytes());
+            for part in parts {
+                match part {
+                    A::InterpPart::Text(s) => {
+                        hash_tag(h, 0);
+                        hash_len_str(h, s);
+                    }
+                    A::InterpPart::Expr(x) => {
+                        hash_tag(h, 1);
+                        hash_spanned(h, x);
+                    }
+                }
+            }
+        }
+        Array(items) => {
+            hash_tag(h, 8);
+            h.update(&(items.len() as u64).to_le_bytes());
+            for it in items {
+                h.update([u8::from(it.spread)]);
+                hash_spanned(h, &it.expr);
+            }
+        }
+        Record(entries) => {
+            hash_tag(h, 9);
+            h.update(&(entries.len() as u64).to_le_bytes());
+            for entry in entries {
+                match entry {
+                    A::RecordEntry::Field(name, v) => {
+                        hash_tag(h, 0);
+                        hash_len_str(h, name);
+                        hash_spanned(h, v);
+                    }
+                    A::RecordEntry::Spread(v) => {
+                        hash_tag(h, 1);
+                        hash_spanned(h, v);
+                    }
+                }
+            }
+        }
+        MapLiteral(entries) => {
+            hash_tag(h, 10);
+            h.update(&(entries.len() as u64).to_le_bytes());
+            for entry in entries {
+                match entry {
+                    A::MapEntry::Field(name, v) => {
+                        hash_tag(h, 0);
+                        hash_len_str(h, name);
+                        hash_spanned(h, v);
+                    }
+                    A::MapEntry::Spread(v) => {
+                        hash_tag(h, 1);
+                        hash_spanned(h, v);
+                    }
+                }
+            }
+        }
+        Binary { op, lhs, rhs } => {
+            hash_tag(h, 11);
+            hash_debug(h, op);
+            hash_spanned(h, lhs);
+            hash_spanned(h, rhs);
+        }
+        Unary { op, rhs } => {
+            hash_tag(h, 12);
+            hash_debug(h, op);
+            hash_spanned(h, rhs);
+        }
+        Postfix { op, expr } => {
+            hash_tag(h, 13);
+            hash_debug(h, op);
+            hash_spanned(h, expr);
+        }
+        Ternary { cond, then, otherwise } => {
+            hash_tag(h, 14);
+            hash_spanned(h, cond);
+            hash_spanned(h, then);
+            hash_spanned(h, otherwise);
+        }
+        Coalesce { lhs, rhs } => {
+            hash_tag(h, 15);
+            hash_spanned(h, lhs);
+            hash_spanned(h, rhs);
+        }
+        OptChain { base, field } => {
+            hash_tag(h, 16);
+            hash_spanned(h, base);
+            hash_len_str(h, field);
+        }
+        OptCall { base, field, args } => {
+            hash_tag(h, 17);
+            hash_spanned(h, base);
+            hash_len_str(h, field);
+            hash_call_args(h, args);
+        }
+        Range { lo, hi, inclusive } => {
+            hash_tag(h, 18);
+            h.update([u8::from(*inclusive)]);
+            hash_spanned(h, lo);
+            hash_spanned(h, hi);
+        }
+        Call { callee, type_args, args, trailing } => {
+            hash_tag(h, 19);
+            hash_spanned(h, callee);
+            hash_debug(h, type_args);
+            hash_call_args(h, args);
+            match trailing {
+                Some(b) => {
+                    hash_tag(h, 1);
+                    hash_debug(h, b);
+                }
+                None => hash_tag(h, 0),
+            }
+        }
+        New { target, type_args, args } => {
+            hash_tag(h, 20);
+            hash_len_str(h, target);
+            hash_debug(h, type_args);
+            hash_call_args(h, args);
+        }
+        Index { base, index } => {
+            hash_tag(h, 21);
+            hash_spanned(h, base);
+            hash_spanned(h, index);
+        }
+        Member { base, field } => {
+            hash_tag(h, 22);
+            hash_spanned(h, base);
+            hash_len_str(h, field);
+        }
+        Cast { expr, ty } => {
+            hash_tag(h, 23);
+            hash_spanned(h, expr);
+            hash_debug(h, ty);
+        }
+        Is { base, target } => {
+            hash_tag(h, 24);
+            hash_spanned(h, base);
+            hash_debug(h, target);
+        }
+        ImplicitMember(path) => {
+            hash_tag(h, 25);
+            h.update(&(path.len() as u64).to_le_bytes());
+            for s in path {
+                hash_len_str(h, s);
+            }
+        }
+        Macro { name, args, bracket } => {
+            hash_tag(h, 26);
+            hash_len_str(h, name);
+            h.update([u8::from(*bracket)]);
+            h.update(&(args.len() as u64).to_le_bytes());
+            for a in args {
+                hash_spanned(h, a);
+            }
+        }
+        Closure { decay, is_async, params, ret, throws, body } => {
+            hash_tag(h, 27);
+            h.update([u8::from(*decay), u8::from(*is_async), u8::from(*throws)]);
+            hash_debug(h, params);
+            hash_debug(h, ret);
+            hash_debug(h, body);
+        }
+        UnsafeBlock(b) => {
+            hash_tag(h, 28);
+            hash_debug(h, b);
+        }
+        Await(x) => {
+            hash_tag(h, 29);
+            hash_spanned(h, x);
+        }
+        Propagate(x) => {
+            hash_tag(h, 30);
+            hash_spanned(h, x);
+        }
+        Tuple(items) => {
+            hash_tag(h, 31);
+            h.update(&(items.len() as u64).to_le_bytes());
+            for it in items {
+                hash_spanned(h, it);
+            }
+        }
+        TupleGet { base, index } => {
+            hash_tag(h, 32);
+            hash_spanned(h, base);
+            h.update(&index.to_le_bytes());
+        }
+        Bytes(bytes) => {
+            hash_tag(h, 34);
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(bytes);
+        }
+        Switch { scrutinee, cases, default } => {
+            hash_tag(h, 33);
+            hash_spanned(h, scrutinee);
+            h.update(&(cases.len() as u64).to_le_bytes());
+            for c in cases {
+                hash_pattern(h, &c.pattern);
+                match &c.guard {
+                    Some(g) => {
+                        hash_tag(h, 1);
+                        hash_spanned(h, g);
+                    }
+                    None => hash_tag(h, 0),
+                }
+                match &c.body {
+                    A::SwitchExprBody::Expr(x) => {
+                        hash_tag(h, 0);
+                        hash_spanned(h, x);
+                    }
+                    A::SwitchExprBody::Block(b) => {
+                        hash_tag(h, 1);
+                        hash_debug(h, b);
+                    }
+                }
+            }
+            match default {
+                Some(d) => {
+                    hash_tag(h, 1);
+                    match d {
+                        A::SwitchExprBody::Expr(x) => {
+                            hash_tag(h, 0);
+                            hash_spanned(h, x);
+                        }
+                        A::SwitchExprBody::Block(b) => {
+                            hash_tag(h, 1);
+                            hash_debug(h, b);
+                        }
+                    }
+                }
+                None => hash_tag(h, 0),
+            }
+        }
+    }
+}
+
 fn macro_key_args(args: &[A::Spanned<A::Expr>]) -> String {
-    format!("{args:?}")
+    let mut h = Sha256::new();
+    h.update(&(args.len() as u64).to_le_bytes());
+    for a in args {
+        hash_spanned(&mut h, a);
+    }
+    hex_bytes(&h.finalize())
 }
 
 struct PassCtx<'a> {
@@ -734,6 +1067,7 @@ fn rewrite_expr_a(expr: &mut A::Expr, span: Span, ctx: &mut PassCtx) {
 
 fn recurse_expr_a(expr: &mut A::Expr, ctx: &mut PassCtx) {
     match expr {
+        A::Expr::Bytes(_) => {}
         A::Expr::Array(items) => {
             for i in items {
                 rewrite_expr_a(&mut i.expr.node, i.expr.span, ctx);
@@ -927,11 +1261,7 @@ fn expand_builtin_a(
             if let Some(hit) = opts.cache_get(&key).cloned() {
                 return Ok(Some(hit.expr));
             }
-            let items: Vec<A::Spanned<A::Expr>> = bytes
-                .iter()
-                .map(|b| A::sp(A::Expr::Int(*b as i128), use_span))
-                .collect();
-            let expanded = array_of(items);
+            let expanded = A::Expr::Bytes(bytes);
             opts.cache_insert(
                 key,
                 CachedExpansion { expr: expanded.clone(), span: use_span },
@@ -1215,6 +1545,7 @@ fn clone_method(shape: &TypeShape, use_span: Span, is_class: bool) -> A::FnDecl 
 
 fn retag_expr(expr: &mut A::Expr, span: Span) {
     match expr {
+        A::Expr::Bytes(_) => {}
         A::Expr::Array(items) => {
             for i in items {
                 i.expr.span = span;
@@ -1441,6 +1772,7 @@ fn hygienize_expr(
                 *n = fresh;
             }
         }
+        A::Expr::Bytes(_) => {}
         A::Expr::Array(items) => {
             for i in items {
                 hygienize_expr(&mut i.expr.node, scopes, gensym);
@@ -2084,6 +2416,7 @@ impl PhaseBCtx<'_> {
             }
         }
         match expr {
+            A::Expr::Bytes(_) => {}
             A::Expr::Array(items) => {
                 for i in items {
                     let s = i.expr.span;

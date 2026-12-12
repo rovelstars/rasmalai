@@ -377,8 +377,8 @@ pub enum SwitchExprBody {
 pub enum Pattern {
     Literal(Spanned<Expr>),
     Range {
-        lo: Spanned<Expr>,
-        hi: Spanned<Expr>,
+        lo: Box<Spanned<Expr>>,
+        hi: Box<Spanned<Expr>>,
         inclusive: bool,
     },
     Is(Type),
@@ -470,6 +470,7 @@ pub enum Expr {
     Bool(bool),
     Null,
     Int(i128),
+    Bytes(Vec<u8>),
     Float(f64),
     Interp(Vec<InterpPart>),
     Array(Vec<ArrayElem>),
@@ -532,11 +533,11 @@ pub enum Expr {
     },
     Cast {
         expr: Box<Spanned<Expr>>,
-        ty: Type,
+        ty: Box<Type>,
     },
     Is {
         base: Box<Spanned<Expr>>,
-        target: Type,
+        target: Box<Type>,
     },
     ImplicitMember(Vec<String>),
     Macro {
@@ -548,7 +549,7 @@ pub enum Expr {
         decay: bool,
         is_async: bool,
         params: Vec<Param>,
-        ret: Option<Type>,
+        ret: Option<Box<Type>>,
         throws: bool,
         body: FnBody,
     },
@@ -566,6 +567,8 @@ pub enum Expr {
         default: Option<SwitchExprBody>,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<Expr>() <= 80);
 
 #[derive(Clone, Debug)]
 pub enum InterpPart {

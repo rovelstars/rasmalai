@@ -425,6 +425,7 @@ fn walk_expr(
                 }
             }
         }
+        Expr::Bytes(_) => {}
         Expr::Array(elems) => {
             for e in elems {
                 walk_expr(facts, uses, owner, &e.expr, depth);

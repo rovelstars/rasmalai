@@ -12,11 +12,58 @@
 //! mod pack_fixture;
 //! ```
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+fn tree_stamp(dir: &Path) -> Option<Vec<(PathBuf, u128, u64)>> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).ok()? {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let meta = std::fs::metadata(&path).ok()?;
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                let ticks = meta
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos();
+                out.push((path, ticks, meta.len()));
+            }
+        }
+    }
+    out.sort();
+    Some(out)
+}
 
 #[allow(dead_code)]
 pub fn digest_of(dir: &Path) -> String {
-    sysroot::pack::Pack::digest(dir).unwrap_or_else(|e| panic!("pack fixture digest: {e}"))
+    type Key = (PathBuf, Vec<(PathBuf, u128, u64)>);
+    static CACHE: Mutex<Option<BTreeMap<Key, String>>> = Mutex::new(None);
+    let key = tree_stamp(dir).map(|stamp| {
+        (
+            std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
+            stamp,
+        )
+    });
+    if let Some(key) = &key {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.as_ref().and_then(|m| m.get(key)) {
+            return cached.clone();
+        }
+    }
+    let digest =
+        sysroot::pack::Pack::digest(dir).unwrap_or_else(|e| panic!("pack fixture digest: {e}"));
+    if let Some(key) = key {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get_or_insert_with(BTreeMap::new).insert(key, digest.clone());
+    }
+    digest
 }
 
 #[allow(dead_code)]

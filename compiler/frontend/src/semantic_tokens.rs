@@ -234,6 +234,7 @@ fn expr_nodes(expr: &Expr) -> usize {
                 }
             }
         }
+        Expr::Bytes(_) => {}
         Expr::Array(items) => {
             for i in items {
                 n += expr_nodes(&i.expr.node);
@@ -372,6 +373,7 @@ fn visit_expr(out: &mut Vec<Span>, expr: &Expr) {
                 }
             }
         }
+        Expr::Bytes(_) => {}
         Expr::Array(items) => { for i in items { visit_expr(out, &i.expr.node); } }
         Expr::Record(fields) => {
             for e in fields {

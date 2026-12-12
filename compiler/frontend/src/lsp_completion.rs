@@ -68,15 +68,8 @@ fn collect_vars(block: &A::Block, out: &mut Vec<(String, Option<String>)>) {
 fn collect_stmt_vars(stmt: &A::Spanned<A::Stmt>, out: &mut Vec<(String, Option<String>)>) {
     match &stmt.node {
         A::Stmt::Var { name, ty, value, .. } => {
-            let ty = ty.as_ref().map(|t| t.path.join(".")).or_else(|| match &value.node {
-                A::Expr::Array(_) => Some("Array".to_string()),
-                A::Expr::Int(_) => Some("Int".to_string()),
-                A::Expr::Float(_) => Some("Float".to_string()),
-                A::Expr::Bool(_) => Some("Bool".to_string()),
-                A::Expr::Interp(_) => Some("String".to_string()),
-                _ => None,
-            });
-            out.push((name.clone(), ty));
+            let _ = (ty, value);
+            out.push((name.clone(), var_ty(stmt)));
         }
         A::Stmt::If { then, otherwise, .. } => {
             collect_vars(then, out);
@@ -113,6 +106,85 @@ fn collect_stmt_vars(stmt: &A::Spanned<A::Stmt>, out: &mut Vec<(String, Option<S
     }
 }
 
+fn var_ty(stmt: &A::Spanned<A::Stmt>) -> Option<String> {
+    match &stmt.node {
+        A::Stmt::Var { ty, value, .. } => ty.as_ref().map(|t| t.path.join(".")).or_else(|| match &value.node {
+            A::Expr::Array(_) | A::Expr::Bytes(_) => Some("Array".to_string()),
+            A::Expr::Int(_) => Some("Int".to_string()),
+            A::Expr::Float(_) => Some("Float".to_string()),
+            A::Expr::Bool(_) => Some("Bool".to_string()),
+            A::Expr::Interp(_) => Some("String".to_string()),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
+fn find_var(block: &A::Block, name: &str) -> Option<Option<String>> {
+    for stmt in &block.stmts {
+        if let Some(found) = find_var_stmt(stmt, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_var_stmt(stmt: &A::Spanned<A::Stmt>, name: &str) -> Option<Option<String>> {
+    match &stmt.node {
+        A::Stmt::Var { name: var_name, .. } => {
+            (var_name == name).then(|| var_ty(stmt))
+        }
+        A::Stmt::If { then, otherwise, .. } => {
+            if let Some(found) = find_var(then, name) {
+                return Some(found);
+            }
+            match otherwise {
+                Some(A::Else::Block(block)) => find_var(block, name),
+                _ => None,
+            }
+        }
+        A::Stmt::For { body, .. } | A::Stmt::While { body, .. } | A::Stmt::DoWhile { body, .. } => {
+            find_var(body, name)
+        }
+        A::Stmt::Switch { cases, default, .. } => {
+            for case in cases {
+                for inner in &case.body {
+                    if let Some(found) = find_var_stmt(inner, name) {
+                        return Some(found);
+                    }
+                }
+            }
+            match default {
+                Some(stmts) => {
+                    for inner in stmts {
+                        if let Some(found) = find_var_stmt(inner, name) {
+                            return Some(found);
+                        }
+                    }
+                    None
+                }
+                None => None,
+            }
+        }
+        A::Stmt::Defer(block) | A::Stmt::UnsafeBlock(block) => find_var(block, name),
+        A::Stmt::Try { body, catch, finally } => {
+            if let Some(found) = find_var(body, name) {
+                return Some(found);
+            }
+            if let Some((_, block)) = catch
+                && let Some(found) = find_var(block, name)
+            {
+                return Some(found);
+            }
+            match finally {
+                Some(block) => find_var(block, name),
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn receiver_type(module: &A::Module, offset: usize, name: &str) -> Option<String> {
     let func = enclosing_fn(module, offset)?;
     for param in &func.params {
@@ -120,11 +192,10 @@ fn receiver_type(module: &A::Module, offset: usize, name: &str) -> Option<String
             return param.ty.as_ref().map(|t| t.path.join("."));
         }
     }
-    let mut vars = Vec::new();
     if let A::FnBody::Block(block) = &func.body {
-        collect_vars(block, &mut vars);
+        return find_var(block, name).flatten();
     }
-    vars.into_iter().find(|(n, _)| n == name).and_then(|(_, ty)| ty)
+    None
 }
 
 fn member_items(module: &A::Module, offset: usize, receiver: &str) -> Vec<CompletionItem> {
