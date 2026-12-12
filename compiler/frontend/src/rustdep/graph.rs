@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const BRIDGE_ABI_VERSION: u32 = 9;
+/// Stamps generated-wrapper cache keys. Bump whenever generator output
+/// changes without an ABI change so stale cached wrappers are not reused.
+pub const GENERATION_SEQUENCE: u32 = 12;
 pub const RUST_GRAPH_VERSION: u32 = 1;
 pub const BRIDGE_CRATE_NAME: &str = "rnx_rust_bridge";
 
@@ -87,7 +90,7 @@ pub fn decode_opaque_methods(text: &str) -> OpaqueMethods {
     decode_opaque_constructors(text)
 }
 
-fn canonical_lock_digest(key: &str, lock_bytes: &[u8]) -> String {
+pub(crate) fn canonical_lock_digest(key: &str, lock_bytes: &[u8]) -> String {
     let key_name = bridge::bridge_package_name(key);
     let lock_text = String::from_utf8_lossy(lock_bytes).replace(&key_name, "rnx_bridge");
     format!("sha256:{}", Sha256::hexdigest(lock_text.as_bytes()))
@@ -311,9 +314,14 @@ pub fn resolve_rust_graph_with_requests(
     let timing = std::env::var_os("RNX_TIMING").is_some();
     let inputs = cargo_args(&requests, toolchain);
     let key = bridge::bridge_cache_key(&inputs);
+    let bridge_started = std::time::Instant::now();
     let files = bridge::generate_bridge(root, &key, &inputs).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot generate Rust bridge: {e}"))
     })?;
+    if timing {
+        eprintln!("[rnx-timing] lock bridge-generate: {:.3}s", bridge_started.elapsed().as_secs_f64());
+    }
+    let metadata_started = std::time::Instant::now();
     let output = Command::new(&toolchain.cargo_path)
         .arg("metadata")
         .arg("--format-version")
@@ -330,6 +338,10 @@ pub fn resolve_rust_graph_with_requests(
         )
         .with_hint("check the `rust:` declarations in Project.config"));
     }
+    if timing {
+        eprintln!("[rnx-timing] lock cargo-metadata: {:.3}s", metadata_started.elapsed().as_secs_f64());
+    }
+    let metadata_parse_started = std::time::Instant::now();
     let meta: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| Diagnostic::new(Code::E108, format!("cannot parse cargo metadata: {e}")))?;
     let mut msrv: Option<String> = None;
@@ -390,6 +402,9 @@ pub fn resolve_rust_graph_with_requests(
     }
     toolchain::check_msrv(msrv.as_deref(), &toolchain.rustc)
         .map_err(|e| Diagnostic::new(Code::E108, e))?;
+    if timing {
+        eprintln!("[rnx-timing] lock cargo-metadata-parse: {:.3}s", metadata_parse_started.elapsed().as_secs_f64());
+    }
     let (doc_items, doc_traits, defaults, dropped_by_module) = crate::rustdep::rustdoc::generate_rustdoc_json(root, &key, &inputs, toolchain)?;
     if timing {
         eprintln!("[rnx-timing] lock rustdoc: {:.3}s", lock_started.elapsed().as_secs_f64());
@@ -429,7 +444,7 @@ pub fn resolve_rust_graph_with_requests(
         eprintln!("[rnx-timing] lock check_call_sites: {:.3}s", check_started.elapsed().as_secs_f64());
     }
     let surfaces_started = std::time::Instant::now();
-    let surface_digests = crate::rustdep::surface::generate_surfaces(&key, &doc_items, &doc_traits)?;
+    let surface_digests = crate::rustdep::surface::generate_surfaces(&key, &doc_items, &doc_traits, &inputs)?;
     if timing {
         eprintln!("[rnx-timing] lock surfaces: {:.3}s", surfaces_started.elapsed().as_secs_f64());
     }

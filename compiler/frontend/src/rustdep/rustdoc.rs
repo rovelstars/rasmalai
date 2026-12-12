@@ -33,7 +33,59 @@ fn capitalize(word: &str) -> String {
     }
 }
 
-fn opaque_belongs_to_group(
+fn unclaimed_owner_fns<'a>(
+    all_fns: &'a [abi::BridgeFn],
+    claimed_fn_symbols: &BTreeSet<String>,
+    emitted_class_names: &BTreeSet<String>,
+) -> Vec<&'a abi::BridgeFn> {
+    all_fns.iter()
+        .filter(|function| {
+            function.owner.as_ref().is_some_and(|owner| {
+                !claimed_fn_symbols.contains(&function.symbol)
+                    && !emitted_class_names.contains(owner)
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn class_opaque_emitted(
+    info: &abi::OpaqueInfo,
+    facades: &BTreeSet<String>,
+    referenced: &BTreeSet<String>,
+    group_structs: &BTreeMap<String, abi::StructInfo>,
+    global_referenced: &BTreeSet<String>,
+) -> bool {
+    if info.from_config {
+        return true;
+    }
+    if !facades.contains(&info.facade_name) && !referenced.contains(&info.rnx_name) {
+        return false;
+    }
+    let struct_suppresses = group_structs.values().any(|struct_info| {
+        struct_info.rnx_name == info.rnx_name
+            && !struct_info.generic_args.is_empty()
+            && !struct_info.rnx_name.ends_with(
+                &struct_info.generic_args.iter().map(|arg| {
+                    arg.rsplit("::").next().unwrap_or(arg).to_string()
+                }).collect::<String>()
+            )
+    });
+    if !struct_suppresses {
+        return true;
+    }
+    if info.facade_name == info.rnx_name || info.generic_types.is_empty() {
+        return false;
+    }
+    match abi::facade_suffix(info) {
+        Some(suffix) => {
+            let specialized = format!("{}{suffix}", info.facade_name);
+            referenced.contains(&specialized) || global_referenced.contains(&specialized)
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn opaque_belongs_to_group(
     info: &abi::OpaqueInfo,
     group: &[String],
     group_paths: &[Vec<String>],
@@ -266,7 +318,10 @@ fn prune_wrappers_at(root: &Path, keep_bytes: u64) -> u64 {
 }
 
 fn wrappers_digest(generated: &[(PathBuf, String)]) -> String {
-    let mut material = format!("abi:{BRIDGE_ABI_VERSION}\n");
+    let mut material = format!(
+        "abi:{BRIDGE_ABI_VERSION}|gen:{}\n",
+        crate::rustdep::graph::GENERATION_SEQUENCE
+    );
     for (path, source) in generated {
         material.push_str(&format!("path:{}\nbytes:{}\n{source}\n", path.display(), source.len()));
     }
@@ -330,6 +385,7 @@ fn rustdoc_request_result(
     bitflags_by_module: &BTreeMap<String, BTreeSet<String>>,
     external_values_by_module: &BTreeMap<String, BTreeSet<String>>,
     monomorphs_by_module: &BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    referenced_precomputed: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Result<(String, Vec<RustItem>, Vec<TraitDef>, BTreeMap<String, Vec<String>>, Vec<docs::DroppedItem>), Diagnostic> {
     {
         let parse_error = |e: String| Diagnostic::new(
@@ -337,8 +393,9 @@ fn rustdoc_request_result(
             format!("cannot parse rustdoc JSON for `{}`: {e}", request.name),
         );
         let (mut items, mut dropped) = docs::parse_rustdoc_json_with_dropped(text).map_err(parse_error)?;
+        let raw_root: serde_json::Value = serde_json::from_str(text).unwrap_or(serde_json::Value::Null);
         if let Some(names) = bitflags_by_module.get(&request.name) {
-            docs::promote_declared_bitflags(&text, names, &mut items);
+            docs::promote_declared_bitflags_value(&raw_root, names, &mut items);
         }
         let declared_crate = request.cargo_name.replace('-', "_");
         let mut merged: BTreeSet<String> = items.iter().map(|item| item.name.clone()).collect();
@@ -346,7 +403,7 @@ fn rustdoc_request_result(
             .filter(|item| item.kind == RustItemKind::TypeAlias)
             .map(|item| item.name.clone())
             .collect();
-        let referenced = docs::referenced_external_values(&text);
+        let referenced = referenced_precomputed.clone();
         for (crate_name, wanted) in &referenced {
             if wanted.is_empty() {
                 continue;
@@ -364,11 +421,16 @@ fn rustdoc_request_result(
                     Err(_) => continue,
                 },
             };
-            if let Some(names) = bitflags_by_module.get(&request.name) {
-                docs::promote_declared_bitflags(&ext_text, names, &mut ext_items);
+            let ext_root = serde_json::from_str::<serde_json::Value>(&ext_text).ok();
+            if let Some(names) = bitflags_by_module.get(&request.name)
+                && let Some(ext_root) = &ext_root
+            {
+                docs::promote_declared_bitflags_value(ext_root, names, &mut ext_items);
             }
-            docs::resolve_aliases_from_json(&mut ext_items, &text);
-            docs::resolve_aliases_from_json(&mut items, &ext_text);
+            docs::resolve_aliases_from_value(&mut ext_items, &raw_root);
+            if let Some(ext_root) = &ext_root {
+                docs::resolve_aliases_from_value(&mut items, ext_root);
+            }
             docs::mark_external_items(&mut ext_items, crate_name);
             let value_items: BTreeMap<String, RustItem> = ext_items
                 .iter()
@@ -475,6 +537,7 @@ fn rustdoc_request_result(
                     let Some(found) = value_items.get(name) else { continue };
                     let mut item = found.clone();
                     let mut promote_to_opaque = false;
+                    let mut deferred = false;
                     let (type_params, deps, supported) = match &item.shape {
                         Some(docs::TypeShape::Struct { type_params, fields, all_public: true }) => {
                             let mut deps = Vec::new();
@@ -485,9 +548,12 @@ fn rustdoc_request_result(
                             let unresolved = deps.iter().any(|dep| {
                                 !known.contains(dep) && !type_params.contains(dep)
                             });
-                            if (!fields_supported || unresolved) && type_params.is_empty() {
+                            if !fields_supported && type_params.is_empty() {
                                 promote_to_opaque = true;
                                 (type_params.clone(), Vec::new(), true)
+                            } else if unresolved && type_params.is_empty() {
+                                deferred = true;
+                                (type_params.clone(), Vec::new(), false)
                             } else {
                                 let kept = deps
                                     .into_iter()
@@ -515,7 +581,7 @@ fn rustdoc_request_result(
                             all_public: false,
                         });
                     }
-                    if supported && deps.iter().all(|dep| known.contains(dep) || type_params.contains(dep)) {
+                    if !deferred && supported && deps.iter().all(|dep| known.contains(dep) || type_params.contains(dep)) {
                         let inserted = merged.insert(name.clone());
                         if inserted || local_aliases.contains(name) && alias_merges.insert(name.clone()) {
                             items.push(item);
@@ -526,6 +592,26 @@ fn rustdoc_request_result(
                 }
                 if !progress {
                     break;
+                }
+            }
+            for (name, kind) in &ext_wanted {
+                if kind != "struct" || merged.contains(name) {
+                    continue;
+                }
+                let Some(found) = value_items.get(name) else { continue };
+                let mut item = found.clone();
+                if let Some(docs::TypeShape::Struct { type_params, all_public: true, .. }) = &item.shape {
+                    let type_params = type_params.clone();
+                    item.shape = Some(docs::TypeShape::Struct {
+                        type_params,
+                        fields: Vec::new(),
+                        all_public: false,
+                    });
+                } else {
+                    continue;
+                }
+                if merged.insert(name.clone()) {
+                    items.push(item);
                 }
             }
             fn mentions_iterator(ty: &RnxTy) -> bool {
@@ -581,8 +667,8 @@ fn rustdoc_request_result(
                 items.push(item.clone());
             }
         }
-        let module_traits = docs::parse_trait_defs(text).map_err(parse_error)?;
-        let mut defaults = docs::parse_type_param_defaults(text);
+        let module_traits = docs::parse_trait_defs_from_value(raw_root.clone()).map_err(parse_error)?;
+        let mut defaults = docs::parse_type_param_defaults_from_value(raw_root);
         for (name, types) in monomorphs_by_module.get(&request.name).into_iter().flatten() {
             defaults.entry(name.clone()).or_insert_with(|| types.clone());
         }
@@ -600,6 +686,119 @@ fn timing_point(label: &str, started: std::time::Instant) {
     }
 }
 
+const RUSTDOC_CACHE_VERSION: u32 = 1;
+
+fn rustdoc_cache_dir() -> PathBuf {
+    wrappers_root().join("_rustdoc")
+}
+
+struct LockPackage {
+    name: String,
+    source: Option<String>,
+    checksum: Option<String>,
+}
+
+fn parse_lock_packages(lock_text: &str) -> Vec<LockPackage> {
+    let mut out = Vec::new();
+    for block in lock_text.split("[[package]]").skip(1) {
+        let mut pkg = LockPackage {
+            name: String::new(),
+            source: None,
+            checksum: None,
+        };
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                break;
+            }
+            let Some((field, value)) = trimmed.split_once(" = ") else { continue };
+            let value = value.trim().trim_matches('"');
+            match field.trim() {
+                "name" => pkg.name = value.to_string(),
+                "source" => pkg.source = Some(value.to_string()),
+                "checksum" => pkg.checksum = Some(value.to_string()),
+                _ => {}
+            }
+        }
+        if !pkg.name.is_empty() {
+            out.push(pkg);
+        }
+    }
+    out
+}
+
+fn rustdoc_cacheable(packages: &[LockPackage], package: &str) -> bool {
+    let wanted = normalized_crate_name(package);
+    let mut any = false;
+    for pkg in packages {
+        if normalized_crate_name(&pkg.name) != wanted {
+            continue;
+        }
+        any = true;
+        let pinned = pkg.checksum.is_some()
+            || pkg.source.as_deref().is_some_and(|source| source.starts_with("git+"));
+        if !pinned {
+            return false;
+        }
+    }
+    any
+}
+
+fn rustdoc_cache_fingerprint(
+    key: &str,
+    rustc_version: &str,
+    host: &str,
+    package: &str,
+    lock_bytes: &[u8],
+    path_manifest_digest: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(format!(
+        "rustdoc-cache:{RUSTDOC_CACHE_VERSION}\nkey:{key}\nrustc:{rustc_version}\nhost:{host}\npkg:{}\npath-manifests:{path_manifest_digest}\n",
+        normalized_crate_name(package),
+    ).as_bytes());
+    h.update(crate::rustdep::graph::canonical_lock_digest(key, lock_bytes).as_bytes());
+    crate::checksum::hex_of(&h.finish())
+}
+
+fn rustdoc_cache_load(dir: &Path, fingerprint: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(format!("{fingerprint}.json"))).ok()
+}
+
+fn rustdoc_cache_store(dir: &Path, fingerprint: &str, text: &str) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let staged = staging_path(dir, fingerprint);
+    if std::fs::write(&staged, text).is_ok() {
+        let _ = std::fs::rename(&staged, dir.join(format!("{fingerprint}.json")));
+        std::fs::remove_file(&staged).ok();
+    }
+}
+
+fn install_rustdoc_cache_hit(cache_dir: &Path, fingerprint: &str, doc_dir: &Path, package: &str) -> bool {
+    let Some(text) = rustdoc_cache_load(cache_dir, fingerprint) else {
+        return false;
+    };
+    if std::fs::create_dir_all(doc_dir).is_err() {
+        return false;
+    }
+    let mut names = vec![format!("{package}.json")];
+    let underscored = format!("{}.json", normalized_crate_name(package));
+    if underscored != names[0] {
+        names.push(underscored);
+    }
+    let mut installed = false;
+    for name in names {
+        let staged = staging_path(doc_dir, fingerprint);
+        if std::fs::write(&staged, &text).is_ok() {
+            installed |= std::fs::rename(&staged, doc_dir.join(&name)).is_ok();
+            std::fs::remove_file(&staged).ok();
+        }
+    }
+    installed
+}
+
 pub fn generate_rustdoc_json(
     root: &Path,
     key: &str,
@@ -611,8 +810,10 @@ pub fn generate_rustdoc_json(
     BTreeMap<String, BTreeMap<String, Vec<String>>>,
     BTreeMap<String, Vec<docs::DroppedItem>>,
 ), Diagnostic> {
+    let bridge_started = std::time::Instant::now();
     let files = bridge::generate_bridge(root, key, inputs)
         .map_err(|e| Diagnostic::new(Code::E108, format!("cannot generate Rust bridge: {e}")))?;
+    timing_point("rustdoc bridge-generate", bridge_started);
     let mut all = BTreeMap::new();
     let mut all_traits = BTreeMap::new();
     let mut all_defaults = BTreeMap::new();
@@ -631,6 +832,69 @@ pub fn generate_rustdoc_json(
         candidates
             .iter()
             .find_map(|name| std::fs::read_to_string(doc_dir.join(name)).ok())
+    };
+    let cache_dir = rustdoc_cache_dir();
+    let lock_prep_started = std::time::Instant::now();
+    let lock_bytes: Option<Vec<u8>> = std::fs::read(files.dir.join("Cargo.lock")).ok();
+    let lock_packages: Vec<LockPackage> = lock_bytes
+        .as_deref()
+        .map(|bytes| parse_lock_packages(&String::from_utf8_lossy(bytes)))
+        .unwrap_or_default();
+    let direct_path_names: BTreeSet<String> = inputs
+        .requests
+        .iter()
+        .filter(|request| matches!(request.source, crate::project::RustSource::Path { .. }))
+        .map(|request| normalized_crate_name(&request.cargo_name))
+        .collect();
+    let bridge_name = normalized_crate_name(&bridge::bridge_package_name(key));
+    let has_transitive_path = lock_packages.iter().any(|pkg| {
+        pkg.source.is_none()
+            && pkg.checksum.is_none()
+            && normalized_crate_name(&pkg.name) != bridge_name
+            && !direct_path_names.contains(&normalized_crate_name(&pkg.name))
+    });
+    let path_manifest_digest: Option<String> = if has_transitive_path {
+        None
+    } else {
+        let mut material = String::new();
+        let mut readable = true;
+        let mut path_requests: Vec<&RustGraphRequest> = inputs
+            .requests
+            .iter()
+            .filter(|request| matches!(request.source, crate::project::RustSource::Path { .. }))
+            .collect();
+        path_requests.sort_by(|a, b| a.cargo_name.cmp(&b.cargo_name));
+        for request in path_requests {
+            let crate::project::RustSource::Path { path } = &request.source else { continue };
+            match std::fs::read(request.root.join(path).join("Cargo.toml")) {
+                Ok(bytes) => {
+                    material.push_str(&format!("{}:{}:", path.display(), bytes.len()));
+                    material.push_str(&crate::checksum::Sha256::hexdigest(&bytes));
+                    material.push('\n');
+                }
+                Err(_) => {
+                    readable = false;
+                    break;
+                }
+            }
+        }
+        readable.then(|| crate::checksum::Sha256::hexdigest(material.as_bytes()))
+    };
+    timing_point("rustdoc lock+fingerprint-prep", lock_prep_started);
+    let rustdoc_fingerprint = |package: &str| -> Option<String> {
+        let lock_bytes = lock_bytes.as_ref()?;
+        let digest = path_manifest_digest.as_ref()?;
+        if !rustdoc_cacheable(&lock_packages, package) {
+            return None;
+        }
+        Some(rustdoc_cache_fingerprint(
+            key,
+            &toolchain.rustc,
+            &toolchain.host,
+            package,
+            lock_bytes,
+            digest,
+        ))
     };
     let run_rustdoc = |package: &str, isolated_dir: &Path| -> Result<std::process::Output, Diagnostic> {
         let mut cmd = Command::new(&toolchain.cargo_path);
@@ -674,17 +938,38 @@ pub fn generate_rustdoc_json(
         }
     }
     if !batch_packages.is_empty() {
-        let outputs = run_rustdoc_many(&batch_packages, "declared+media")?;
-        for (package, output) in outputs {
-            if !output.status.success() && read_doc(&package).is_none() {
-                return Err(Diagnostic::new(
-                    Code::E108,
-                    format!(
-                        "cargo rustdoc failed for `{package}`: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ),
-                ));
+        let install_started = std::time::Instant::now();
+        let mut spawn_packages: Vec<String> = Vec::new();
+        for package in &batch_packages {
+            let hit = rustdoc_fingerprint(package)
+                .is_some_and(|fp| install_rustdoc_cache_hit(&cache_dir, &fp, &doc_dir, package));
+            if !hit {
+                spawn_packages.push(package.clone());
             }
+        }
+        timing_point(&format!("rustdoc cache-install declared ({})", batch_packages.len()), install_started);
+        if !spawn_packages.is_empty() {
+            let outputs = run_rustdoc_many(&spawn_packages, "declared+media")?;
+            for (package, output) in &outputs {
+                if !output.status.success() && read_doc(package).is_none() {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        format!(
+                            "cargo rustdoc failed for `{package}`: {}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        ),
+                    ));
+                }
+            }
+            let store_started = std::time::Instant::now();
+            for package in &spawn_packages {
+                if let Some(fp) = rustdoc_fingerprint(package)
+                    && let Some(text) = read_doc(package)
+                {
+                    rustdoc_cache_store(&cache_dir, &fp, &text);
+                }
+            }
+            timing_point(&format!("rustdoc cache-store declared ({})", spawn_packages.len()), store_started);
         }
     }
     let missing_media = missing_media_rustdoc_json(&doc_dir, &declared_media);
@@ -696,10 +981,14 @@ pub fn generate_rustdoc_json(
             &toolchain.host,
         ));
     }
+    let referenced_started = std::time::Instant::now();
     let mut external_names: Vec<String> = Vec::new();
+    let mut referenced_by_request: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>> = BTreeMap::new();
     for request in &inputs.requests {
         let Some(text) = read_doc(&request.cargo_name) else { continue };
-        for (crate_name, wanted) in docs::referenced_external_values(&text) {
+        let referenced = docs::referenced_external_values(&text);
+        referenced_by_request.insert(request.name.clone(), referenced.clone());
+        for (crate_name, wanted) in referenced {
             if wanted.is_empty() || matches!(crate_name.as_str(), "std" | "core" | "alloc") {
                 continue;
             }
@@ -708,18 +997,35 @@ pub fn generate_rustdoc_json(
             }
         }
     }
+    timing_point(&format!("rustdoc referenced-scan requests={}", inputs.requests.len()), referenced_started);
     if !external_names.is_empty() {
-        let _ = run_rustdoc_many(&external_names, "external")?;
+        let install_started = std::time::Instant::now();
+        let mut spawn_external: Vec<String> = Vec::new();
+        for package in &external_names {
+            let hit = rustdoc_fingerprint(package)
+                .is_some_and(|fp| install_rustdoc_cache_hit(&cache_dir, &fp, &doc_dir, package));
+            if !hit {
+                spawn_external.push(package.clone());
+            }
+        }
+        timing_point(&format!("rustdoc cache-install external ({})", external_names.len()), install_started);
+        if !spawn_external.is_empty() {
+            let _ = run_rustdoc_many(&spawn_external, "external")?;
+        }
     }
+    let external_read_started = std::time::Instant::now();
     let mut external_texts: BTreeMap<String, Option<String>> = BTreeMap::new();
     for crate_name in &external_names {
-        external_texts.insert(
-            crate_name.clone(),
-            read_doc(crate_name).or_else(|| {
-                generate_external_rustdoc(&toolchain.cargo_path, &files.manifest_path, &target_dir, &toolchain.host, crate_name)
-            }),
-        );
+        let text = read_doc(crate_name).or_else(|| {
+            generate_external_rustdoc(&toolchain.cargo_path, &files.manifest_path, &target_dir, &toolchain.host, crate_name)
+        });
+        if let (Some(fp), Some(text)) = (rustdoc_fingerprint(crate_name), &text) {
+            rustdoc_cache_store(&cache_dir, &fp, text);
+        }
+        external_texts.insert(crate_name.clone(), text);
     }
+    timing_point(&format!("rustdoc external-read+store crates={}", external_names.len()), external_read_started);
+    let external_parse_started = std::time::Instant::now();
     let external_entries: Vec<(&String, &Option<String>)> = external_texts.iter().collect();
     let external_workers = bridge_worker_count(jobs, external_entries.len().max(1));
     let external_parsed: BTreeMap<String, std::sync::Arc<Vec<RustItem>>> = if external_workers > 1 {
@@ -751,6 +1057,8 @@ pub fn generate_rustdoc_json(
         }
         parsed
     };
+    timing_point(&format!("rustdoc external-parse crates={}", external_entries.len()), external_parse_started);
+    let request_read_started = std::time::Instant::now();
     let bitflags_by_module = inputs.bitflags_by_module();
     let external_values_by_module = inputs.external_values_by_module();
     let monomorphs_by_module = inputs.monomorphs_by_module();
@@ -759,6 +1067,7 @@ pub fn generate_rustdoc_json(
         .iter()
         .map(|request| read_doc(&request.cargo_name))
         .collect();
+    timing_point(&format!("rustdoc request-reads ({})", inputs.requests.len()), request_read_started);
     let doc_workers = bridge_worker_count(jobs, inputs.requests.len().max(1));
     let parse_started = std::time::Instant::now();
     let results: Vec<Result<(String, Vec<RustItem>, Vec<TraitDef>, BTreeMap<String, Vec<String>>, Vec<docs::DroppedItem>), Diagnostic>> = if doc_workers > 1 && inputs.requests.len() > 1 {
@@ -771,21 +1080,27 @@ pub fn generate_rustdoc_json(
                 let bitflags_by_module = &bitflags_by_module;
                 let external_values_by_module = &external_values_by_module;
                 let monomorphs_by_module = &monomorphs_by_module;
+                let referenced_by_request = &referenced_by_request;
                 pool.install(|| {
                     inputs
                         .requests
                         .par_iter()
                         .zip(request_texts.par_iter())
                         .map(|(request, text)| match text {
-                            Some(text) => rustdoc_request_result(
-                                request,
-                                text,
-                                external_texts,
-                                &external_parsed,
-                                bitflags_by_module,
-                                external_values_by_module,
-                                monomorphs_by_module,
-                            ),
+                            Some(text) => {
+                                let empty_referenced: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+                                let referenced = referenced_by_request.get(&request.name).unwrap_or(&empty_referenced);
+                                rustdoc_request_result(
+                                    request,
+                                    text,
+                                    external_texts,
+                                    &external_parsed,
+                                    bitflags_by_module,
+                                    external_values_by_module,
+                                    monomorphs_by_module,
+                                    referenced,
+                                )
+                            }
                             None => Err(Diagnostic::new(
                                 Code::E108,
                                 format!("cannot read rustdoc JSON for `{}` in {}", request.cargo_name, doc_dir.display()),
@@ -807,15 +1122,20 @@ pub fn generate_rustdoc_json(
             .iter()
             .zip(request_texts.iter())
             .map(|(request, text)| match text {
-                Some(text) => rustdoc_request_result(
-                    request,
-                    text,
-                    &external_texts,
-                    &external_parsed,
-                    &bitflags_by_module,
-                    &external_values_by_module,
-                    &monomorphs_by_module,
-                ),
+                Some(text) => {
+                    let empty_referenced: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+                    let referenced = referenced_by_request.get(&request.name).unwrap_or(&empty_referenced);
+                    rustdoc_request_result(
+                        request,
+                        text,
+                        &external_texts,
+                        &external_parsed,
+                        &bitflags_by_module,
+                        &external_values_by_module,
+                        &monomorphs_by_module,
+                        referenced,
+                    )
+                }
                 None => Err(Diagnostic::new(
                     Code::E108,
                     format!("cannot read rustdoc JSON for `{}` in {}", request.cargo_name, doc_dir.display()),
@@ -823,7 +1143,10 @@ pub fn generate_rustdoc_json(
             })
             .collect()
     };
+    drop(request_texts);
+    drop(external_texts);
     timing_point(&format!("rustdoc parse+merge requests={} workers={doc_workers}", inputs.requests.len()), parse_started);
+    let traits_started = std::time::Instant::now();
     let mut declared_traits: BTreeMap<String, Vec<TraitDef>> = BTreeMap::new();
     let mut dropped_by_module: BTreeMap<String, Vec<docs::DroppedItem>> = BTreeMap::new();
     for result in results {
@@ -863,6 +1186,7 @@ pub fn generate_rustdoc_json(
             }
         }
     }
+    timing_point("rustdoc traits-merge", traits_started);
     Ok((all, all_traits, all_defaults, dropped_by_module))
 }
 
@@ -874,7 +1198,7 @@ fn generate_external_rustdoc(
     crate_name: &str,
 ) -> Option<String> {
     let doc_dir = target_dir.join(host).join("doc");
-    let mut packages = vec![crate_name.to_string()];
+    let mut packages = Vec::new();
     let hyphenated = crate_name.replace('_', "-");
     if hyphenated != crate_name {
         packages.push(hyphenated);
@@ -1207,13 +1531,54 @@ struct PreparedWorkspace {
     preserved: BTreeSet<String>,
 }
 
+fn rust_path_segments(rust_path: &str) -> Vec<String> {
+    let base = rust_path.split('<').next().unwrap_or(rust_path);
+    let base = base.strip_prefix("crate::").unwrap_or(base);
+    let base = base
+        .strip_prefix(&format!("{}::", crate::rustdep::docs::EXTERNAL_PREFIX))
+        .unwrap_or(base);
+    base.split("::")
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn collect_struct_field_rust_paths(info: &abi::StructInfo, out: &mut BTreeSet<String>) {
+    fn kind_paths(kind: &abi::StructFieldKind, out: &mut BTreeSet<String>) {
+        match kind {
+            abi::StructFieldKind::Opaque { rust_path }
+            | abi::StructFieldKind::BorrowedOpaque { rust_path } => {
+                out.insert(rust_path.clone());
+            }
+            abi::StructFieldKind::Struct { rust_path, fields }
+            | abi::StructFieldKind::BorrowedStruct { rust_path, fields } => {
+                out.insert(rust_path.clone());
+                for field in fields {
+                    kind_paths(&field.kind, out);
+                }
+            }
+            abi::StructFieldKind::Optional { inner } => kind_paths(inner, out),
+            abi::StructFieldKind::Tuple { fields } => {
+                for field in fields {
+                    kind_paths(&field.kind, out);
+                }
+            }
+            abi::StructFieldKind::PayloadSlice { elem, .. } => kind_paths(elem, out),
+            _ => {}
+        }
+    }
+    for field in &info.fields {
+        kind_paths(&field.kind, out);
+    }
+}
+
 fn prepare_workspace(
     items: &BTreeMap<String, Vec<RustItem>>,
     traits: &BTreeMap<String, Vec<TraitDef>>,
     externals: &BTreeMap<String, BTreeMap<String, String>>,
     module_crates: &BTreeMap<String, String>,
 ) -> PreparedWorkspace {
-    let mut registry = crate::rustdep::registry::WorkspaceRegistry::build(items, traits, module_crates);
+    let mut registry = crate::rustdep::registry::WorkspaceRegistry::build(items, traits, module_crates, externals);
     abi::set_type_identities(registry.type_identities());
     let mut resolved_items: BTreeMap<String, Vec<RustItem>> = items.clone();
     let mut resolved_externals = externals.clone();
@@ -1261,10 +1626,7 @@ fn prepare_workspace(
         for item in module_items.iter().filter(|item| {
             crate::rustdep::docs::item_external_crate(item).is_some()
         }) {
-            if module == "vello" && item.name == "ImageData" {
-            } else {
-                registry.promote_reexport(module, item);
-            }
+            registry.promote_reexport(module, item);
         }
         let mut substitutions = registry.collect_borrows(module, module_items);
         crate::rustdep::registry::apply_substitutions(module_items, &substitutions);
@@ -1414,6 +1776,16 @@ fn prepare_workspace(
             let mut aliased = info;
             aliased.rnx_name = canonical.clone();
             all_struct_aliases.insert(canonical, aliased);
+            continue;
+        }
+        for (key, info) in &workspace_structs {
+            let Some(suffix) = key.strip_prefix(local.as_str()) else { continue };
+            if suffix.is_empty() || !suffix.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+                continue;
+            }
+            let mut aliased = info.clone();
+            aliased.rnx_name = format!("{canonical}{suffix}");
+            all_struct_aliases.entry(format!("{canonical}{suffix}")).or_insert(aliased);
         }
     }
     let mut needed = borrowed_canonicals.clone();
@@ -1425,13 +1797,55 @@ fn prepare_workspace(
                     crate::rustdep::registry::collect_ty_local_names(ty, &mut names);
                 }
             }
-            needed.extend(names.into_iter().filter(|name| all_struct_aliases.contains_key(name)));
+            for name in names {
+                if all_struct_aliases.contains_key(&name) {
+                    needed.insert(name);
+                } else {
+                    needed.extend(all_struct_aliases.keys().filter(|key| key.starts_with(&name)).cloned());
+                }
+            }
         }
     }
     let canonical_structs: BTreeMap<String, crate::rustdep::abi::StructInfo> = all_struct_aliases
         .into_iter()
         .filter(|(name, _)| needed.contains(name))
         .collect();
+    for module in &module_order {
+        for info in workspace_structs.values().chain(canonical_structs.values()) {
+            let mut rust_paths = BTreeSet::new();
+            collect_struct_field_rust_paths(info, &mut rust_paths);
+            for rust_path in rust_paths {
+                let segments = rust_path_segments(&rust_path);
+                let Some(last) = segments.last() else { continue };
+                let base = crate::rustdep::docs::rnx_type_name(last);
+                let collides = (0..segments.len().saturating_sub(1)).any(|start| {
+                    registry.has_local_type_with_different_path(module, &base, &segments[start..])
+                });
+                if !collides {
+                    continue;
+                }
+                let owner_hint = info.module_path.first()
+                    .filter(|root| module_order.contains(root))
+                    .cloned()
+                    .unwrap_or_else(|| info.module_path.first().cloned().unwrap_or_default());
+                for start in 0..segments.len().saturating_sub(1) {
+                    if registry.borrow(module, &segments[start..]).is_some() {
+                        break;
+                    }
+                    if !owner_hint.is_empty()
+                        && registry.register_external_path(&owner_hint, &segments[start..]).is_some()
+                        && registry.borrow(module, &segments[start..]).is_some()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let borrowed = registry.borrowed_externals(module);
+        if !borrowed.is_empty() {
+            resolved_externals.entry(module.clone()).or_default().extend(borrowed);
+        }
+    }
     PreparedWorkspace {
         module_order,
         resolved_items,
@@ -1444,6 +1858,33 @@ fn prepare_workspace(
         local_canonical: local_names,
         registry,
         preserved,
+    }
+}
+
+fn add_config_method_enums(
+    module_enums: &mut BTreeMap<String, abi::EnumInfo>,
+    workspace_enums: &BTreeMap<String, abi::EnumInfo>,
+    module_externals: &BTreeMap<String, String>,
+    module_methods: &crate::project::OpaqueMethods,
+) {
+    for (_, methods) in module_methods {
+        for signature in methods.values() {
+            let Ok(parsed) = abi::parse_method_signature(signature) else { continue };
+            let result_name = match &parsed.result {
+                abi::MethodResult::Opaque { type_name }
+                | abi::MethodResult::Optional { type_name, .. } => type_name.clone(),
+                _ => continue,
+            };
+            if result_name == "Self" || result_name == "String" {
+                continue;
+            }
+            let Some(path) = module_externals.get(&result_name) else { continue };
+            for (name, info) in workspace_enums {
+                if abi::same_rust_type_path_strict(path, &info.rust_path) {
+                    module_enums.entry(name.clone()).or_insert_with(|| info.clone());
+                }
+            }
+        }
     }
 }
 
@@ -1492,11 +1933,12 @@ fn lower_one_module(
     let all_items: Vec<RustItem> = items.iter().cloned().collect();
     let abi_items = abi_items_for_module(module, &all_items);
     let module_traits = traits.get(module).map(Vec::as_slice).unwrap_or(&[]);
-    let module_enums: BTreeMap<String, abi::EnumInfo> = registry.borrowed_entries(module)
+    let mut module_enums: BTreeMap<String, abi::EnumInfo> = registry.borrowed_entries(module)
         .into_iter()
         .filter(|entry| entry.is_enum && entry.is_value)
         .filter_map(|entry| workspace_enums.get(&entry.name).cloned().map(|info| (entry.name.clone(), info)))
         .collect();
+    add_config_method_enums(&mut module_enums, workspace_enums, module_externals, module_methods);
     let external_names: BTreeSet<String> = items.iter()
         .filter(|item| crate::rustdep::docs::item_external_crate(item).is_some())
         .map(|item| item.name.clone())
@@ -1601,7 +2043,10 @@ pub fn generate_wrappers_with_digest_promise_methods_jobs(
         std::fs::create_dir_all(target)
             .map_err(|e| Diagnostic::new(Code::E108, format!("cannot create {}: {e}", target.display())))?;
     }
+    let prepare_started = std::time::Instant::now();
     let prepared_ws = prepare_workspace(items, traits, externals, module_crates);
+    timing_point(&format!("layout wrappers prepare_workspace modules={}", prepared_ws.module_order.len()), prepare_started);
+    let lower_started = std::time::Instant::now();
     let PreparedWorkspace {
         module_order,
         resolved_items,
@@ -1672,9 +2117,13 @@ pub fn generate_wrappers_with_digest_promise_methods_jobs(
         }
     }
     if prepared.len() == module_order.len() {
+        timing_point(&format!("layout wrappers lower modules={} workers={workers}", prepared.len()), lower_started);
         drop(resolved_items);
         drop(resolved_externals);
-        return finish_wrappers(root, key, prepared, native_trace, &registry, &mut preserved);
+        let finish_started = std::time::Instant::now();
+        let out = finish_wrappers(root, key, prepared, native_trace, &registry, &mut preserved);
+        timing_point("layout wrappers finish", finish_started);
+        return out;
     }
     for module in &module_order {
         let entry = lower_one_module(
@@ -1687,9 +2136,13 @@ pub fn generate_wrappers_with_digest_promise_methods_jobs(
         entry.all_items = Vec::new();
         prepared.insert(module.clone(), entry);
     }
+    timing_point(&format!("layout wrappers lower modules={} workers={workers}", prepared.len()), lower_started);
     drop(resolved_items);
     drop(resolved_externals);
-    finish_wrappers(root, key, prepared, native_trace, &registry, &mut preserved)
+    let finish_started = std::time::Instant::now();
+    let out = finish_wrappers(root, key, prepared, native_trace, &registry, &mut preserved);
+    timing_point("layout wrappers finish", finish_started);
+    out
 }
 
 fn finish_wrappers(
@@ -1710,19 +2163,29 @@ fn finish_wrappers(
             }
         }
     }
-    let mut export_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let finish_started = std::time::Instant::now();
+    let mut exported_cache: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
     for (module, entry) in &prepared {
-        for function in &entry.all_fns {
-            for name in exported_fn_names(&function.wrapper_body) {
-                export_owners.entry(name).or_default().insert(module.clone());
+        exported_cache.insert(
+            module.clone(),
+            entry.all_fns.iter().map(|function| exported_fn_names(&function.wrapper_body)).collect(),
+        );
+    }
+    let mut export_owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (module, names_by_fn) in &exported_cache {
+        for names in names_by_fn {
+            for name in names {
+                export_owners.entry(name.clone()).or_default().insert(module.clone());
             }
         }
     }
     let mut reexports: BTreeMap<String, BTreeMap<Vec<String>, Vec<String>>> = BTreeMap::new();
     for (module, entry) in prepared.iter_mut() {
         let tag: String = module.split('_').map(capitalize).collect();
-        for function in &mut entry.all_fns {
-            for name in exported_fn_names(&function.wrapper_body) {
+        let cached_names = exported_cache.get(module).cloned().unwrap_or_default();
+        for (index, function) in entry.all_fns.iter_mut().enumerate() {
+            let fn_names = cached_names.get(index).cloned().unwrap_or_default();
+            for name in fn_names {
                 if !export_owners.get(&name).is_some_and(|owners| owners.len() > 1) {
                     continue;
                 }
@@ -1739,6 +2202,8 @@ fn finish_wrappers(
             }
         }
     }
+    timing_point("layout wrappers finish prepass (exports/reexports)", finish_started);
+    let emit_started = std::time::Instant::now();
     let mut paths = BTreeMap::new();
     let mut generated: Vec<(PathBuf, String)> = Vec::new();
     let mut manifest: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
@@ -1774,54 +2239,91 @@ fn finish_wrappers(
         for item in &all_fns {
             groups.entry(item.module_path.clone()).or_default().push(item.clone());
         }
-        let enums = lowered.enums.clone();
-        let structs = lowered.structs.clone();
         groups.entry(vec![module.clone()]).or_default();
         let group_paths: Vec<Vec<String>> = groups.keys().cloned().collect();
+        let declarations_full = abi::type_declarations(&lowered.structs, &lowered.enums, &lowered.opaques);
+        let base_view_types = view_types_in_source(&declarations_full);
+        let declarations_base = declarations_full
+            .strip_prefix("// Generated by rnx from rustdoc JSON. Do not edit.\n")
+            .unwrap_or(&declarations_full)
+            .to_string();
+        let mut destroy_imports: BTreeMap<String, String> = BTreeMap::new();
+        let mut lowered_aliases_all: BTreeMap<String, String> = BTreeMap::new();
+        let mut owner_index: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut create_tokens: BTreeSet<String> = BTreeSet::new();
+        for (index, function) in all_fns.iter().enumerate() {
+            if function.symbol.ends_with("_destroy") {
+                destroy_imports.insert(function.symbol.clone(), function.import_line.clone());
+                if let Some(alias) = import_alias(&function.import_line) {
+                    lowered_aliases_all.insert(function.rnx_name.clone(), alias);
+                }
+            }
+            if let Some(owner) = &function.owner {
+                owner_index.entry(owner.clone()).or_default().push(index);
+            }
+            if function.rnx_name == "create"
+                && function.owner.as_deref().is_some_and(|owner| owner.ends_with("Impl"))
+            {
+                create_tokens.extend(function.wrapper_body.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').map(str::to_string));
+            }
+        }
+        let mut opaques_by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for info in lowered.opaques.values() {
+            opaques_by_name.entry(info.rnx_name.clone()).or_default().push((info.rnx_name.clone(), info.facade_name.clone()));
+            opaques_by_name.entry(info.facade_name.clone()).or_default().push((info.rnx_name.clone(), info.facade_name.clone()));
+        }
+        let mut emitted_config_facades: BTreeSet<String> = BTreeSet::new();
+        let mut claimed_fn_symbols: BTreeSet<String> = BTreeSet::new();
+        let mut emitted_class_names: BTreeSet<String> = BTreeSet::new();
+        let global_referenced: BTreeSet<String> = all_fns.iter()
+            .flat_map(|item| item.wrapper_body.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
+            .map(str::to_string)
+            .collect();
         for (group, fns) in groups {
-            let group_structs: BTreeMap<String, abi::StructInfo> = structs.clone();
-            let group_enums: BTreeMap<String, abi::EnumInfo> = enums.clone();
-            let group_opaques: BTreeMap<String, abi::OpaqueInfo> = lowered.opaques.clone();
-            let declared_fns: &[abi::BridgeFn] = if group.len() == 1 { &all_fns } else { &fns };
-            let declarations = abi::type_declarations(&group_structs, &group_enums, &group_opaques);
             let declared_fns: &[abi::BridgeFn] = if group.len() == 1 { &all_fns } else { &fns };
             let facades: BTreeSet<String> = lowered.opaques.values()
                 .filter(|info| opaque_belongs_to_group(info, &group, &group_paths))
                 .map(|info| info.facade_name.clone())
                 .collect();
-            let referenced: BTreeSet<String> = all_fns.iter()
-                .filter(|item| item.rnx_name == "create"
-                    && item.owner.as_deref().is_some_and(|owner| owner.ends_with("Impl")))
-                .chain(fns.iter())
+            let mut referenced: BTreeSet<String> = create_tokens.clone();
+            referenced.extend(fns.iter()
                 .flat_map(|item| item.wrapper_body.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
-                .map(str::to_string)
-                .collect();
+                .map(str::to_string));
             let class_opaques: BTreeMap<String, abi::OpaqueInfo> = lowered.opaques.iter()
-                .filter(|(_, info)| facades.contains(&info.facade_name) || referenced.contains(&info.rnx_name))
-                .filter(|(_, info)| !group_structs.values().any(|struct_info| {
-                    struct_info.rnx_name == info.rnx_name
-                        && !struct_info.generic_args.is_empty()
-                        && !struct_info.rnx_name.ends_with(
-                            &struct_info.generic_args.iter().map(|arg| {
-                                arg.rsplit("::").next().unwrap_or(arg).to_string()
-                            }).collect::<String>()
-                        )
-                }))
+                .filter(|(_, info)| class_opaque_emitted(info, &facades, &referenced, &lowered.structs, &global_referenced))
                 .map(|(key, info)| (key.clone(), info.clone()))
                 .collect();
+            for info in class_opaques.values().filter(|info| info.from_config) {
+                emitted_config_facades.insert(info.facade_name.clone());
+            }
             let class_names: BTreeSet<String> = class_opaques.values()
                 .flat_map(|info| [info.rnx_name.clone(), info.facade_name.clone()])
                 .collect();
             let mut seen_methods: BTreeSet<(String, String)> = BTreeSet::new();
-            let class_fns: Vec<abi::BridgeFn> = all_fns.iter()
-                .filter(|item| item.owner.as_ref().is_some_and(|owner| class_names.contains(owner)))
-                .filter(|item| seen_methods.insert((
-                    item.owner.clone().unwrap_or_default(),
-                    item.rnx_name.clone(),
-                )))
-                .cloned()
+            let mut candidate_idx: Vec<usize> = Vec::new();
+            for name in &class_names {
+                if let Some(indices) = owner_index.get(name) {
+                    candidate_idx.extend(indices.iter().copied());
+                }
+            }
+            candidate_idx.sort_unstable();
+            let class_fns: Vec<abi::BridgeFn> = candidate_idx.into_iter()
+                .filter_map(|index| {
+                    let item = &all_fns[index];
+                    seen_methods.insert((
+                        item.owner.clone().unwrap_or_default(),
+                        item.rnx_name.clone(),
+                    ))
+                    .then(|| item.clone())
+                })
                 .collect();
-            let classes = abi::class_declarations(&class_opaques, &class_fns, &group_enums, &group_structs);
+            for function in &class_fns {
+                claimed_fn_symbols.insert(function.symbol.clone());
+            }
+            for name in &class_names {
+                emitted_class_names.insert(name.clone());
+            }
+            let classes = abi::class_declarations(&class_opaques, &class_fns, &lowered.enums, &lowered.structs);
             let mut imports: BTreeMap<String, String> = BTreeMap::new();
             for item in declared_fns {
                 imports.insert(item.symbol.clone(), item.import_line.clone());
@@ -1829,10 +2331,8 @@ fn finish_wrappers(
             for item in &class_fns {
                 imports.insert(item.symbol.clone(), item.import_line.clone());
             }
-            for item in &all_fns {
-                if item.symbol.ends_with("_destroy") {
-                    imports.insert(item.symbol.clone(), item.import_line.clone());
-                }
+            for (symbol, import_line) in &destroy_imports {
+                imports.insert(symbol.clone(), import_line.clone());
             }
             let relative: Vec<&String> = group.iter().skip(1).collect();
             let file_name = match relative.last() {
@@ -1846,8 +2346,7 @@ fn finish_wrappers(
                     buffer_types.insert(ty.clone());
                 }
             }
-            for view in view_types_in_source(&declarations)
-                .into_iter()
+            for view in base_view_types.iter().cloned()
                 .chain(view_types_in_source(&classes))
             {
                 buffer_types.insert(view);
@@ -1876,13 +2375,9 @@ fn finish_wrappers(
                 }
                 source.push_str("} from native \"rnx_rust_bridge\"\n\n");
             }
-            let mut declarations = declarations
-                .strip_prefix("// Generated by rnx from rustdoc JSON. Do not edit.\n")
-                .unwrap_or(&declarations)
-                .to_string();
-            declarations.push_str(&abi::tuple_result_declarations(declared_fns));
-            declarations.push_str(&abi::missing_handle_declarations(&group_structs, &group_enums, &group_opaques, declared_fns));
-            source.push_str(&declarations);
+            source.push_str(&declarations_base);
+            source.push_str(&abi::tuple_result_declarations(declared_fns));
+            source.push_str(&abi::missing_handle_declarations(&lowered.structs, &lowered.enums, &lowered.opaques, declared_fns));
             source.push_str(&classes);
             for item in &fns {
                 if item.owner.is_none() && !item.wrapper_body.is_empty() {
@@ -1909,29 +2404,41 @@ fn finish_wrappers(
             };
             let mut types: BTreeSet<String> = crate::rustdep::build_layout::declared_type_names(&source);
             let owner_name = module_key.rsplit('/').next().unwrap_or(&module_key).to_string();
-            for info in lowered.opaques.values() {
-                if info.rnx_name == owner_name || info.facade_name == owner_name {
-                    types.insert(info.rnx_name.clone());
-                    types.insert(info.facade_name.clone());
+            if let Some(infos) = opaques_by_name.get(&owner_name) {
+                for (rnx_name, facade_name) in infos {
+                    types.insert(rnx_name.clone());
+                    types.insert(facade_name.clone());
                 }
             }
             let types: Vec<String> = types.into_iter().collect();
             manifest.insert(module_key, (module.clone(), types));
-            let mut lowered_aliases: BTreeMap<String, String> = BTreeMap::new();
-            for function in &all_fns {
-                if function.symbol.ends_with("_destroy")
-                    && let Some(alias) = import_alias(&function.import_line)
-                {
-                    lowered_aliases.insert(function.rnx_name.clone(), alias);
-                }
-            }
-            let mut combined_aliases = lowered_aliases;
+            let mut combined_aliases = lowered_aliases_all.clone();
             combined_aliases.extend(renamed_aliases.clone());
             source = replace_call_aliases(source, &combined_aliases);
             let relative_path = path.strip_prefix(&dir).unwrap_or(&path).to_path_buf();
             generated.push((relative_path, source));
             if group.len() == 1 {
                 paths.insert(module.clone(), path);
+            }
+        }
+        for function in unclaimed_owner_fns(&all_fns, &claimed_fn_symbols, &emitted_class_names) {
+            let owner = function.owner.as_deref().unwrap_or_default();
+            if unsupported.iter().any(|entry| entry.name == function.rnx_name) {
+                continue;
+            }
+            unsupported.push(abi::UnsupportedItem {
+                module_path: vec![module.clone()],
+                name: function.rnx_name.clone(),
+                reason: format!("owner class `{owner}` was not emitted for method `{}`", function.rnx_name),
+            });
+        }
+        for info in lowered.opaques.values().filter(|info| info.from_config) {
+            if !emitted_config_facades.contains(&info.facade_name) {
+                unsupported.push(abi::UnsupportedItem {
+                    module_path: vec![module.clone()],
+                    name: info.rnx_name.clone(),
+                    reason: "config-declared opaque class was suppressed during wrapper emission".to_string(),
+                });
             }
         }
         if !unsupported.is_empty() || !legacy_unsupported.is_empty() {
@@ -1951,8 +2458,11 @@ fn finish_wrappers(
             .map(|(module, (owner, types))| format!("{module}\t{owner}\t{}\n", types.join(",")))
             .collect(),
     ));
+    timing_point("layout wrappers finish emit modules", emit_started);
+    let stage_started = std::time::Instant::now();
     let digest = wrappers_digest(&generated);
     stage_generated(&generated, &digest, &[&dir, &stable_dir])?;
+    timing_point(&format!("layout wrappers finish digest+stage files={}", generated.len()), stage_started);
     for entries in registry.borrowed().values() {
         for entry in entries.values().filter(|entry| entry.is_enum && entry.is_value) {
             preserved.insert(entry.name.clone());
@@ -2042,11 +2552,12 @@ fn lower_one_module_exports(
     let module_methods = methods.get(module).unwrap_or(&no_methods);
     let abi_items = abi_items_for_module(module, items);
     let module_traits = traits.get(module).map(Vec::as_slice).unwrap_or(&[]);
-    let module_enums: BTreeMap<String, abi::EnumInfo> = prepared.registry.borrowed_entries(module)
+    let mut module_enums: BTreeMap<String, abi::EnumInfo> = prepared.registry.borrowed_entries(module)
         .into_iter()
         .filter(|entry| entry.is_enum && entry.is_value)
         .filter_map(|entry| prepared.workspace_enums.get(&entry.name).cloned().map(|info| (entry.name.clone(), info)))
         .collect();
+    add_config_method_enums(&mut module_enums, &prepared.workspace_enums, module_externals, module_methods);
     let external_names: BTreeSet<String> = items.iter()
         .filter(|item| crate::rustdep::docs::item_external_crate(item).is_some())
         .map(|item| item.name.clone())
@@ -2213,6 +2724,59 @@ mod tests {
     use super::*;
     use crate::rustdep::docs::{FnSig, RnxTy, RustItemKind, TraitMethodDef, TypeShape};
 
+    const CACHE_LOCK: &str = "version = 4\n\n[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"ffmpeg-next\"\nversion = \"9.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"aaaa\"\n\n[[package]]\nname = \"path-pkg\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"some-git-dep\"\nversion = \"0.2.0\"\nsource = \"git+https://example.com/repo#0123abcd\"\n";
+
+    #[test]
+    fn rustdoc_cache_only_pins_checksum_and_git_packages() {
+        let packages = parse_lock_packages(CACHE_LOCK);
+        assert_eq!(packages.len(), 4);
+        assert!(rustdoc_cacheable(&packages, "ffmpeg-next"));
+        assert!(rustdoc_cacheable(&packages, "ffmpeg_next"));
+        assert!(rustdoc_cacheable(&packages, "some-git-dep"));
+        assert!(!rustdoc_cacheable(&packages, "path-pkg"));
+        assert!(!rustdoc_cacheable(&packages, "missing-dep"));
+    }
+
+    #[test]
+    fn rustdoc_cache_fingerprint_tracks_lock_and_toolchain() {
+        let lock = CACHE_LOCK.as_bytes();
+        let base = rustdoc_cache_fingerprint("key-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", lock, "manifests");
+        assert_eq!(
+            base,
+            rustdoc_cache_fingerprint("key-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg_next", lock, "manifests")
+        );
+        let changed_lock = CACHE_LOCK.replace("9.1.0", "9.2.0");
+        assert_ne!(
+            base,
+            rustdoc_cache_fingerprint("key-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", changed_lock.as_bytes(), "manifests")
+        );
+        assert_ne!(
+            base,
+            rustdoc_cache_fingerprint("key-b", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", lock, "manifests")
+        );
+        assert_ne!(
+            base,
+            rustdoc_cache_fingerprint("key-a", "rustc 2.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", lock, "manifests")
+        );
+        assert_ne!(
+            base,
+            rustdoc_cache_fingerprint("key-a", "rustc 1.0", "x86_64-unknown-linux-gnu", "ffmpeg-next", lock, "other-manifests")
+        );
+    }
+
+    #[test]
+    fn rustdoc_cache_store_installs_a_complete_hit() {
+        let cache_dir = crate::scratch::dir("rustdoc-cache-store");
+        let doc_dir = crate::scratch::dir("rustdoc-cache-doc");
+        let fingerprint = "ab12";
+        assert!(!install_rustdoc_cache_hit(&cache_dir, fingerprint, &doc_dir, "ffmpeg-next"));
+        rustdoc_cache_store(&cache_dir, fingerprint, "{\"crate\":{}}");
+        assert_eq!(rustdoc_cache_load(&cache_dir, fingerprint).as_deref(), Some("{\"crate\":{}}"));
+        assert!(install_rustdoc_cache_hit(&cache_dir, fingerprint, &doc_dir, "ffmpeg-next"));
+        assert_eq!(std::fs::read_to_string(doc_dir.join("ffmpeg_next.json")).unwrap(), "{\"crate\":{}}");
+        assert_eq!(std::fs::read_to_string(doc_dir.join("ffmpeg-next.json")).unwrap(), "{\"crate\":{}}");
+    }
+
     #[test]
     fn local_alias_imports_the_aliased_external_enum() {
         let mut local = crate::rustdep::docs::RustItem::default();
@@ -2281,6 +2845,122 @@ mod tests {
         assert_eq!(unsupported.len(), 1);
         assert_eq!(unsupported[0].name, "vanished_fn");
         assert!(unsupported[0].reason.contains("produced no generated fn"), "{}", unsupported[0].reason);
+    }
+
+    #[test]
+    fn config_declared_twin_emits_even_when_unreferenced_and_generic_struct_exists() {
+        let config_info = abi::OpaqueInfo {
+            rnx_name: "Color".to_string(),
+            rust_path: "crate::vello::peniko::Color".to_string(),
+            module_path: vec!["vello".to_string()],
+            destroy_symbol: "rnx_vello_Color_destroy".to_string(),
+            destroy_alias: "rustColorDestroy".to_string(),
+            doc: String::new(),
+            has_default_ctor: false,
+            facade_name: "Color".to_string(),
+            facade_suffix_override: None,
+            variant_index: 0,
+            generic_types: Vec::new(),
+            type_params: Vec::new(),
+            from_config: true,
+        };
+        let mut plain_info = config_info.clone();
+        plain_info.from_config = false;
+        let structs: BTreeMap<String, abi::StructInfo> = BTreeMap::from([(
+            "Color".to_string(),
+            abi::StructInfo {
+                rnx_name: "Color".to_string(),
+                rust_path: "crate::vello::peniko::Color".to_string(),
+                module_path: vec!["vello".to_string()],
+                fields: Vec::new(),
+                convert: None,
+                bitflags: None,
+                doc: String::new(),
+                generic_args: vec!["Srgb".to_string()],
+                has_default_ctor: false,
+            },
+        )]);
+        let empty: BTreeSet<String> = BTreeSet::new();
+        assert!(class_opaque_emitted(&config_info, &empty, &empty, &structs, &empty));
+        assert!(!class_opaque_emitted(&plain_info, &empty, &empty, &structs, &empty));
+        let facades: BTreeSet<String> = BTreeSet::from(["Color".to_string()]);
+        assert!(!class_opaque_emitted(&plain_info, &facades, &empty, &structs, &empty));
+    }
+
+    #[test]
+    fn scalar_facade_class_emits_when_generated_bodies_reference_the_facade_name() {
+        let info = abi::OpaqueInfo {
+            rnx_name: "PointF32".to_string(),
+            rust_path: "crate::geometry::Point<f32>".to_string(),
+            module_path: vec!["taffy".to_string()],
+            destroy_symbol: "rnx_taffy_PointF32_destroy".to_string(),
+            destroy_alias: "rustPointF32Destroy".to_string(),
+            doc: String::new(),
+            has_default_ctor: false,
+            facade_name: "Point".to_string(),
+            facade_suffix_override: None,
+            variant_index: 0,
+            generic_types: vec!["f32".to_string()],
+            type_params: Vec::new(),
+            from_config: false,
+        };
+        let structs: BTreeMap<String, abi::StructInfo> = BTreeMap::from([(
+            "PointF32".to_string(),
+            abi::StructInfo {
+                rnx_name: "PointF32".to_string(),
+                rust_path: "crate::geometry::Point<f32>".to_string(),
+                module_path: vec!["taffy".to_string()],
+                fields: Vec::new(),
+                convert: None,
+                bitflags: None,
+                doc: String::new(),
+                generic_args: vec!["f32".to_string()],
+                has_default_ctor: false,
+            },
+        )]);
+        let facades: BTreeSet<String> = BTreeSet::from(["Point".to_string()]);
+        let empty: BTreeSet<String> = BTreeSet::new();
+        assert!(!class_opaque_emitted(&info, &facades, &empty, &structs, &empty));
+        let referenced: BTreeSet<String> = BTreeSet::from(["PointFloat32".to_string()]);
+        assert!(class_opaque_emitted(&info, &facades, &empty, &structs, &referenced));
+    }
+
+    #[test]
+    fn unclaimed_owner_fns_are_reported() {
+        let make = |symbol: &str, rnx_name: &str, owner: Option<&str>| abi::BridgeFn {
+            symbol: symbol.to_string(),
+            rnx_name: rnx_name.to_string(),
+            module_path: vec!["probe".to_string()],
+            owner: owner.map(str::to_string),
+            doc: String::new(),
+            bridge_code: String::new(),
+            import_line: String::new(),
+            wrapper_body: String::new(),
+            keep_symbols: Vec::new(),
+            buffer_types: Vec::new(),
+            needs_plain_fn: false,
+            needs_async_shim: false,
+            is_static: false,
+            facade_params: Vec::new(),
+            facade_type_params: BTreeMap::new(),
+            facade_result_type_param: None,
+            facade_result_type: "Void".to_string(),
+            native_alias: String::new(),
+            native_args: Vec::new(),
+            prelude_lines: Vec::new(),
+            tuple_result: None,
+            is_async_promise: false,
+        };
+        let fns = vec![
+            make("sym_claimed", "claimed", Some("Widget")),
+            make("sym_lost", "lostMethod", Some("Gadget")),
+            make("sym_free", "freeFn", None),
+        ];
+        let claimed: BTreeSet<String> = BTreeSet::from(["sym_claimed".to_string()]);
+        let emitted: BTreeSet<String> = BTreeSet::from(["Widget".to_string()]);
+        let lost: Vec<&str> = unclaimed_owner_fns(&fns, &claimed, &emitted)
+            .iter().map(|f| f.rnx_name.as_str()).collect();
+        assert_eq!(lost, vec!["lostMethod"]);
     }
 
     #[test]
@@ -3020,5 +3700,85 @@ mod tests {
             "{source}"
         );
         assert!(source.contains("fn rnx_wgpu_create_surface_unsafe"), "{source}");
+    }
+
+    #[test]
+    fn borrowed_struct_nested_field_types_are_seeded_into_the_borrower() {
+        let mut items = BTreeMap::new();
+        items.insert("alpha".to_string(), vec![
+            value_struct("Settings", "alpha", vec![
+                ("level", named(&["third", "Level"])),
+                ("count", RnxTy::I64),
+            ]),
+        ]);
+        items.insert("beta".to_string(), vec![
+            value_enum("Level", "beta", vec![("Quiet", vec![])]),
+            function(
+                "use_settings",
+                vec![("settings".to_string(), named(&["alpha", "Settings"]))],
+                None,
+            ),
+        ]);
+        let module_crates = BTreeMap::from([
+            ("alpha".to_string(), "alpha".to_string()),
+            ("beta".to_string(), "beta".to_string()),
+        ]);
+        let prepared = prepare_workspace(&items, &BTreeMap::new(), &BTreeMap::new(), &module_crates);
+        assert_eq!(
+            prepared.resolved_externals.get("beta")
+                .and_then(|externals| externals.get("ThirdLevel"))
+                .map(String::as_str),
+            Some("crate::third::Level"),
+            "externals: {:?}",
+            prepared.resolved_externals
+        );
+        let beta_items = &prepared.resolved_items["beta"];
+        let settings = beta_items.iter().find(|item| item.name == "AlphaSettings")
+            .unwrap_or_else(|| panic!("imported AlphaSettings missing from beta items: {beta_items:?}"));
+        let Some(TypeShape::Struct { fields, .. }) = &settings.shape else {
+            panic!("AlphaSettings shape missing: {settings:?}");
+        };
+        assert_eq!(fields[0].1.ty_text(), "ThirdLevel", "{fields:?}");
+        let entry = prepared.registry.borrowed_entries("beta").into_iter()
+            .find(|entry| entry.name == "ThirdLevel")
+            .unwrap_or_else(|| panic!("ThirdLevel borrow missing for beta"));
+        assert!(!entry.is_value && !entry.is_enum, "{entry:?}");
+    }
+
+    #[test]
+    fn broadcast_struct_nested_field_types_are_seeded_into_every_module() {
+        let mut items = BTreeMap::new();
+        items.insert("alpha".to_string(), vec![
+            value_struct("Inner", "alpha", vec![("level", named(&["third", "Level"]))]),
+            value_struct("Settings", "alpha", vec![
+                ("inner", named(&["alpha", "Inner"])),
+                ("count", RnxTy::I64),
+            ]),
+        ]);
+        items.insert("beta".to_string(), vec![
+            value_enum("Level", "beta", vec![("Quiet", vec![])]),
+        ]);
+        items.insert("gamma".to_string(), vec![
+            function(
+                "use_settings",
+                vec![("settings".to_string(), named(&["alpha", "Settings"]))],
+                None,
+            ),
+        ]);
+        let module_crates = BTreeMap::from([
+            ("alpha".to_string(), "alpha".to_string()),
+            ("beta".to_string(), "beta".to_string()),
+            ("gamma".to_string(), "gamma".to_string()),
+        ]);
+        let prepared = prepare_workspace(&items, &BTreeMap::new(), &BTreeMap::new(), &module_crates);
+        assert_eq!(
+            prepared.resolved_externals.get("beta")
+                .and_then(|externals| externals.get("ThirdLevel"))
+                .map(String::as_str),
+            Some("crate::third::Level"),
+            "beta externals: {:?}",
+            prepared.resolved_externals
+        );
+        assert!(prepared.canonical_structs.contains_key("AlphaSettings"), "{:?}", prepared.canonical_structs.keys().collect::<Vec<_>>());
     }
 }

@@ -1543,6 +1543,13 @@ pub fn promote_declared_bitflags(text: &str, names: &BTreeSet<String>, items: &m
         return;
     }
     let Ok(root) = serde_json::from_str::<Value>(text) else { return; };
+    promote_declared_bitflags_value(&root, names, items);
+}
+
+pub fn promote_declared_bitflags_value(root: &Value, names: &BTreeSet<String>, items: &mut [RustItem]) {
+    if names.is_empty() {
+        return;
+    }
     let Some(index) = root.get("index").and_then(Value::as_object) else { return; };
     for item in items.iter_mut() {
         if !names.contains(&item.name) {
@@ -1570,6 +1577,10 @@ pub fn promote_declared_bitflags(text: &str, names: &BTreeSet<String>, items: &m
 
 pub fn resolve_aliases_from_json(items: &mut [RustItem], declared_text: &str) {
     let Ok(root) = serde_json::from_str::<Value>(declared_text) else { return; };
+    resolve_aliases_from_value(items, &root);
+}
+
+pub fn resolve_aliases_from_value(items: &mut [RustItem], root: &Value) {
     let Some(index) = root.get("index").and_then(Value::as_object) else { return; };
     let root_value = root.get("root").unwrap_or(&Value::Null);
     let paths = collect_public_paths(index, root_value);
@@ -1700,7 +1711,11 @@ pub fn item_external_crate(item: &RustItem) -> Option<&str> {
 }
 
 pub fn referenced_external_values(text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
-    let Ok(root) = serde_json::from_str::<Value>(text) else { return BTreeMap::new(); };
+    let Ok(root) = serde_json::from_str::<Value>(text) else { return BTreeMap::new() };
+    referenced_external_values_value(&root)
+}
+
+pub fn referenced_external_values_value(root: &Value) -> BTreeMap<String, BTreeMap<String, String>> {
     let Some(paths) = root.get("paths").and_then(Value::as_object) else { return BTreeMap::new(); };
     let Some(external) = root.get("external_crates").and_then(Value::as_object) else { return BTreeMap::new(); };
     let Some(index) = root.get("index").and_then(Value::as_object) else { return BTreeMap::new(); };
@@ -2465,7 +2480,11 @@ pub struct TraitDef {
 }
 
 pub fn parse_trait_defs(text: &str) -> Result<Vec<TraitDef>, String> {
-    let mut root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
+    let root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
+    parse_trait_defs_from_value(root)
+}
+
+pub fn parse_trait_defs_from_value(mut root: Value) -> Result<Vec<TraitDef>, String> {
     resolve_external_type_paths(&mut root);
     let Some(index) = root.get("index").and_then(Value::as_object) else {
         return Err("rustdoc JSON has no `index` object".to_string());
@@ -3024,24 +3043,33 @@ fn substitute_associated_types(ty: &mut RnxTy, bindings: &BTreeMap<String, RnxTy
     }
 }
 
+fn opaque_struct_owners(index: &serde_json::Map<String, Value>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for value in index.values() {
+        let stripped = value.get("inner").and_then(|inner| inner.get("struct"))
+            .and_then(|structure| structure.get("kind"))
+            .and_then(|kind| kind.get("plain"))
+            .and_then(|plain| plain.get("has_stripped_fields"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if stripped && let Some(name) = value.get("name").and_then(Value::as_str) {
+            out.insert(name.to_string());
+        }
+    }
+    out
+}
+
 fn handle_shaped_trait_impl(
     index: &serde_json::Map<String, Value>,
     imp: &Value,
+    opaque_owners: &BTreeSet<String>,
 ) -> bool {
     let Some(owner_value) = imp.get("for") else { return false; };
     let owner_value = owner_value.get("resolved_path").unwrap_or(owner_value);
     let Some(owner_name) = owner_value.get("path").and_then(Value::as_str)
         .or_else(|| owner_value.get("name").and_then(Value::as_str)) else { return false; };
     let owner_name = owner_name.rsplit("::").next().unwrap_or(owner_name).replace(['<', '>'], "");
-    let opaque_owner = index.values().any(|value| {
-        value.get("name").and_then(Value::as_str) == Some(owner_name.as_str())
-            && value.get("inner").and_then(|inner| inner.get("struct"))
-                .and_then(|structure| structure.get("kind"))
-                .and_then(|kind| kind.get("plain"))
-                .and_then(|plain| plain.get("has_stripped_fields"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-    });
+    let opaque_owner = opaque_owners.contains(&owner_name);
     if !opaque_owner {
         return false;
     }
@@ -3063,8 +3091,9 @@ fn trait_impl_info(
     canonical: &BTreeMap<String, Vec<String>>,
     has_root: bool,
     imp: &Value,
+    opaque_owners: &BTreeSet<String>,
 ) -> Option<TraitImplInfo> {
-    trait_impl_info_dropped(index, paths, canonical, has_root, imp, None)
+    trait_impl_info_dropped(index, paths, canonical, has_root, imp, opaque_owners, None)
 }
 
 fn trait_impl_info_dropped(
@@ -3073,6 +3102,7 @@ fn trait_impl_info_dropped(
     canonical: &BTreeMap<String, Vec<String>>,
     has_root: bool,
     imp: &Value,
+    opaque_owners: &BTreeSet<String>,
     mut dropped: Option<&mut Vec<DroppedItem>>,
 ) -> Option<TraitImplInfo> {
     let trait_value = imp.get("trait")?;
@@ -3089,7 +3119,7 @@ fn trait_impl_info_dropped(
         .and_then(|id| paths.get(&id).or_else(|| canonical.get(&id)));
     let local = local_trait.is_some();
     let iter_trait = matches!(trait_path.rsplit("::").next(), Some("Iterator" | "IntoIterator" | "ExactSizeIterator" | "DoubleEndedIterator"));
-    let handle_trait = !local && handle_shaped_trait_impl(index, imp);
+    let handle_trait = !local && !is_default && !iter_trait && handle_shaped_trait_impl(index, imp, opaque_owners);
     if !local && !is_default && !iter_trait && !handle_trait {
         return None;
     }
@@ -3179,10 +3209,11 @@ fn trait_method_ids(
     canonical: &BTreeMap<String, Vec<String>>,
     has_root: bool,
 ) -> BTreeSet<String> {
+    let opaque_owners = opaque_struct_owners(index);
     let mut out = BTreeSet::new();
     for value in index.values() {
         let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
-        if trait_impl_info(index, paths, canonical, has_root, imp).is_none() {
+        if trait_impl_info(index, paths, canonical, has_root, imp, &opaque_owners).is_none() {
             continue;
         }
         let Some(methods) = imp.get("items").and_then(Value::as_array) else { continue };
@@ -3244,12 +3275,13 @@ fn trait_method_items_for_impl(
     canonical: &BTreeMap<String, Vec<String>>,
     has_root: bool,
     class_owners: &BTreeSet<String>,
+    opaque_owners: &BTreeSet<String>,
     imp: Option<&Value>,
 ) -> (Vec<((String, String, String, String), RustItem)>, Vec<DroppedItem>) {
     let mut collected: Vec<((String, String, String, String), RustItem)> = Vec::new();
     let mut local_dropped: Vec<DroppedItem> = Vec::new();
     let Some(imp) = imp else { return (collected, local_dropped) };
-    let Some(info) = trait_impl_info_dropped(index, paths, canonical, has_root, imp, Some(&mut local_dropped)) else { return (collected, local_dropped) };
+    let Some(info) = trait_impl_info_dropped(index, paths, canonical, has_root, imp, opaque_owners, Some(&mut local_dropped)) else { return (collected, local_dropped) };
     if !class_owners.contains(&info.owner) {
         return (collected, local_dropped);
     }
@@ -3328,6 +3360,7 @@ fn trait_method_items_dropped(
     class_owners: &BTreeSet<String>,
     mut dropped: Option<&mut Vec<DroppedItem>>,
 ) -> (Vec<RustItem>, Option<Vec<DroppedItem>>) {
+    let opaque_owners = opaque_struct_owners(index);
     let impls: Vec<Option<&Value>> = index
         .values()
         .map(|value| value.get("inner").and_then(|inner| inner.get("impl")))
@@ -3340,7 +3373,7 @@ fn trait_method_items_dropped(
         use rayon::prelude::*;
         let parts: Vec<(Vec<((String, String, String, String), RustItem)>, Vec<DroppedItem>)> = impls
             .par_iter()
-            .map(|imp| trait_method_items_for_impl(index, paths, canonical, has_root, class_owners, *imp))
+            .map(|imp| trait_method_items_for_impl(index, paths, canonical, has_root, class_owners, &opaque_owners, *imp))
             .collect();
         for (part, dropped_part) in parts {
             if let Some(dropped) = dropped.as_deref_mut() {
@@ -3359,7 +3392,7 @@ fn trait_method_items_dropped(
         return (out, None);
     }
     for imp in impls {
-        let (part, dropped_part) = trait_method_items_for_impl(index, paths, canonical, has_root, class_owners, imp);
+        let (part, dropped_part) = trait_method_items_for_impl(index, paths, canonical, has_root, class_owners, &opaque_owners, imp);
         if let Some(dropped) = dropped.as_deref_mut() {
             for record in dropped_part {
                 if !dropped.contains(&record) {
@@ -3836,9 +3869,24 @@ pub fn parse_rustdoc_json_with_dropped(text: &str) -> Result<(Vec<RustItem>, Vec
     parse_rustdoc_json_inner(text)
 }
 
+fn parse_timing_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RNX_TIMING").is_some())
+}
+
+fn parse_timing_point(label: &str, entries: usize, bytes: usize, started: std::time::Instant) {
+    if parse_timing_enabled() {
+        eprintln!("[rnx-timing] rustdoc-json {label} entries={entries} bytes={bytes}: {:.3}s", started.elapsed().as_secs_f64());
+    }
+}
+
 fn parse_rustdoc_json_inner(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedItem>), String> {
+    let json_started = std::time::Instant::now();
     let mut root: Value = serde_json::from_str(text).map_err(|e| format!("invalid rustdoc JSON: {e}"))?;
     resolve_external_type_paths(&mut root);
+    let json_entries = root.get("index").and_then(Value::as_object).map(|index| index.len()).unwrap_or(0);
+    parse_timing_point("json+external-rewrite", json_entries, text.len(), json_started);
+    let paths_started = std::time::Instant::now();
     let (paths, canonical, has_root) = {
         let Some(index) = root.get("index").and_then(Value::as_object) else {
             return Err("rustdoc JSON has no `index` object".to_string());
@@ -3849,6 +3897,8 @@ fn parse_rustdoc_json_inner(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedIte
         let canonical = collect_canonical_paths(index, root_value, root.get("paths").and_then(Value::as_object));
         (paths, canonical, has_root)
     };
+    parse_timing_point("paths", json_entries, text.len(), paths_started);
+    let rewrite_started = std::time::Instant::now();
     let root_id = root.get("root").and_then(id_of);
     let local_qualified: BTreeMap<String, String> = canonical
         .iter()
@@ -3861,6 +3911,8 @@ fn parse_rustdoc_json_inner(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedIte
     if !local_qualified.is_empty() {
         rewrite_resolved_paths(&mut root, &local_qualified);
     }
+    parse_timing_point("local-rewrite", json_entries, text.len(), rewrite_started);
+    let impl_scan_started = std::time::Instant::now();
     let Some(index) = root.get("index").and_then(Value::as_object) else {
         return Err("rustdoc JSON has no `index` object".to_string());
     };
@@ -3868,6 +3920,8 @@ fn parse_rustdoc_json_inner(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedIte
     let mut method_ids = method_item_ids(index, &paths, &canonical, has_root);
     method_ids.extend(trait_method_ids(index, &paths, &canonical, has_root));
     let aliases = type_aliases_with_paths(index, Some(&paths), Some(&canonical));
+    parse_timing_point("impl-scan+aliases", json_entries, text.len(), impl_scan_started);
+    let main_items_started = std::time::Instant::now();
     const PARALLEL_PARSE_MIN_BYTES: usize = 1 << 20;
     let parallel_items = text.len() >= PARALLEL_PARSE_MIN_BYTES
         && crate::config::resolve::current().jobs().unwrap_or(usize::MAX) > 1;
@@ -3888,11 +3942,17 @@ fn parse_rustdoc_json_inner(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedIte
             }
         }
     }
+    parse_timing_point("main-items", json_entries, text.len(), main_items_started);
+    let method_items_started = std::time::Instant::now();
     let mut dropped: Vec<DroppedItem> = Vec::new();
     let (method_items_out, _) = method_items_dropped(index, &paths, &canonical, has_root, Some(&mut dropped));
     items.extend(method_items_out);
+    parse_timing_point("method-items", json_entries, text.len(), method_items_started);
+    let trait_items_started = std::time::Instant::now();
     let (trait_items_out, _) = trait_method_items_dropped(index, &paths, &canonical, has_root, &class_owners, Some(&mut dropped));
     items.extend(trait_items_out);
+    parse_timing_point("trait-items", json_entries, text.len(), trait_items_started);
+    let collects_started = std::time::Instant::now();
     let assoc_bindings = collect_assoc_bindings(index);
     let owner_ids: BTreeMap<String, String> = items
         .iter()
@@ -3926,9 +3986,13 @@ fn parse_rustdoc_json_inner(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedIte
             }
         }
     }
+    parse_timing_point("assoc+projection", json_entries, text.len(), collects_started);
+    let impl_collects_started = std::time::Instant::now();
     let trait_impls = Arc::new(collect_trait_impls(index));
     let trait_assoc_impls = Arc::new(collect_trait_assoc_impls(index));
     let deref_targets = collect_deref_targets(index);
+    parse_timing_point("impl-collects", json_entries, text.len(), impl_collects_started);
+    let final_started = std::time::Instant::now();
     for item in &mut items {
         item.trait_impls = trait_impls.clone();
         item.trait_assoc_impls = trait_assoc_impls.clone();
@@ -3983,6 +4047,7 @@ fn parse_rustdoc_json_inner(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedIte
             .then(a.name.cmp(&b.name))
             .then(a.owner.cmp(&b.owner))
     });
+    parse_timing_point("final-mutations+sort", json_entries, text.len(), final_started);
     Ok((items, dropped))
 }
 
@@ -4015,10 +4080,13 @@ fn default_type_text(ty: &RnxTy) -> Option<String> {
 /// defaults let the bridge instantiate generic Rust APIs without the project
 /// declaring monomorphs by hand.
 pub fn parse_type_param_defaults(text: &str) -> BTreeMap<String, Vec<String>> {
-    let mut root: Value = match serde_json::from_str(text) {
-        Ok(value) => value,
-        Err(_) => return BTreeMap::new(),
-    };
+    match serde_json::from_str(text) {
+        Ok(value) => parse_type_param_defaults_from_value(value),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+pub fn parse_type_param_defaults_from_value(mut root: Value) -> BTreeMap<String, Vec<String>> {
     resolve_external_type_paths(&mut root);
     let Some(index) = root.get("index").and_then(Value::as_object) else {
         return BTreeMap::new();
@@ -4642,13 +4710,13 @@ mod tests {
           "for": {"resolved_path": {"path": "Window", "id": "0:1"}},
           "items": ["0:2"], "generics": {"params": []}
         }"##).unwrap();
-        assert!(handle_shaped_trait_impl(&index, &imp));
+        assert!(handle_shaped_trait_impl(&index, &imp, &opaque_struct_owners(&index)));
         let non_handle: serde_json::Value = serde_json::from_str(r##"{
           "trait": {"path": "rwh_06::HasWindowHandle", "id": "0:3"},
           "for": {"resolved_path": {"path": "Window", "id": "0:1"}},
           "items": [], "generics": {"params": []}
         }"##).unwrap();
-        assert!(!handle_shaped_trait_impl(&index, &non_handle));
+        assert!(!handle_shaped_trait_impl(&index, &non_handle, &opaque_struct_owners(&index)));
     }
 
     #[test]

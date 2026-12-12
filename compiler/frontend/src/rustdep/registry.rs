@@ -52,6 +52,7 @@ pub struct WorkspaceRegistry {
     borrowed: BTreeMap<String, BTreeMap<String, BorrowedType>>,
     preserved_names: BTreeSet<String>,
     value_enums: BTreeSet<(String, String)>,
+    config_opaque_paths: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 pub fn canonical_tag(crate_name: &str) -> String {
@@ -70,6 +71,151 @@ pub fn canonical_tag(crate_name: &str) -> String {
 
 fn rnx_name(name: &str) -> String {
     crate::rustdep::docs::rnx_type_name(name)
+}
+
+fn public_module_ident(name: &str) -> String {
+    let ident: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+        .collect();
+    if ident.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("_{ident}")
+    } else {
+        ident
+    }
+}
+
+fn is_direct_crate(qualified: &str, module_crates: &BTreeMap<String, String>) -> bool {
+    module_crates.keys().any(|module| public_module_ident(module) == qualified)
+        || module_crates.values().any(|crate_name| crate_name.replace('-', "_") == qualified)
+}
+
+fn reexport_evidence_owner(
+    items: &BTreeMap<String, Vec<RustItem>>,
+    qualified: &str,
+    segments: &[String],
+) -> Option<String> {
+    let mut full = vec![qualified.to_string()];
+    full.extend(segments.iter().cloned());
+    let ends_with_full = |segments: &[String]| {
+        segments.len() >= full.len() && segments[segments.len() - full.len()..] == full[..]
+    };
+    for (module, module_items) in items {
+        if module_items.iter().any(|item| {
+            item.name == qualified
+                && item.rust_def_path.first().map(String::as_str)
+                    != Some(crate::rustdep::docs::EXTERNAL_PREFIX)
+                && (item.path == [qualified.to_string()]
+                    || item.rust_def_path == [qualified.to_string()]
+                    || item.rust_def_path == [module.clone(), qualified.to_string()])
+        }) {
+            return Some(module.clone());
+        }
+    }
+    for marked in [false, true] {
+        for (module, module_items) in items {
+            if module_items.iter().any(|item| {
+                (item.rust_def_path.first().map(String::as_str)
+                    == Some(crate::rustdep::docs::EXTERNAL_PREFIX))
+                    == marked
+                    && ends_with_full(&item.rust_def_path)
+            }) {
+                return Some(module.clone());
+            }
+        }
+    }
+    for (module, module_items) in items {
+        if module_items.iter().any(|item| item.path == full) {
+            return Some(module.clone());
+        }
+    }
+    None
+}
+
+fn reachable_rust_path(
+    qualified: &str,
+    segments: &[String],
+    owner_module: &str,
+    module_crates: &BTreeMap<String, String>,
+) -> String {
+    let tail = segments.join("::");
+    let owner_known = module_crates
+        .keys()
+        .any(|module| public_module_ident(module) == public_module_ident(owner_module));
+    if tail.is_empty() {
+        return format!("crate::{qualified}");
+    }
+    if is_direct_crate(qualified, module_crates) || !owner_known {
+        format!("crate::{qualified}::{tail}")
+    } else {
+        format!("crate::{}::{qualified}::{tail}", public_module_ident(owner_module))
+    }
+}
+
+fn config_path_segments(raw: &str) -> Option<Vec<String>> {
+    if raw.contains('<') {
+        return None;
+    }
+    let mut segments: Vec<String> = raw
+        .trim()
+        .trim_start_matches("::")
+        .split("::")
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    while matches!(
+        segments.first().map(String::as_str),
+        Some("crate") | Some(crate::rustdep::docs::EXTERNAL_PREFIX)
+    ) {
+        segments.remove(0);
+    }
+    if segments.is_empty()
+        || matches!(segments[0].as_str(), "std" | "core" | "alloc")
+    {
+        return None;
+    }
+    Some(segments)
+}
+
+fn config_evidence_for(
+    paths: &BTreeMap<String, BTreeMap<String, String>>,
+    module_crates: &BTreeMap<String, String>,
+    qualified: &str,
+    tail: &[String],
+) -> Option<(String, String)> {
+    let last = tail.last()?;
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    for (module, entries) in paths {
+        let owner_crate = module_crates
+            .get(module)
+            .map(|name| name.replace('-', "_"))
+            .unwrap_or_else(|| public_module_ident(module));
+        for raw in entries.values() {
+            let Some(segments) = config_path_segments(raw) else { continue };
+            if segments.last().map(String::as_str) != Some(last.as_str()) {
+                continue;
+            }
+            let first = &segments[0];
+            if first != &public_module_ident(module) && first != &owner_crate {
+                continue;
+            }
+            let before_last = segments.len().checked_sub(2).map(|index| segments[index].as_str());
+            if before_last != Some(qualified) && qualified != owner_crate {
+                continue;
+            }
+            let rust_path = if raw.trim_start().starts_with("crate::") {
+                raw.trim().to_string()
+            } else {
+                format!("crate::{}", raw.trim().trim_start_matches("::"))
+            };
+            found.entry(module.clone()).or_insert(rust_path);
+        }
+    }
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
 }
 
 fn public_segments(item: &RustItem, crate_name: &str) -> Vec<String> {
@@ -94,8 +240,10 @@ impl WorkspaceRegistry {
         items: &BTreeMap<String, Vec<RustItem>>,
         traits: &BTreeMap<String, Vec<TraitDef>>,
         module_crates: &BTreeMap<String, String>,
+        config_opaque_paths: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Self {
         let mut registry = Self::default();
+        registry.config_opaque_paths = config_opaque_paths.clone();
         for (module, module_items) in items {
             let crate_name = module_crates
                 .get(module)
@@ -123,6 +271,22 @@ impl WorkspaceRegistry {
                 }
                 let name = rnx_name(&item.name);
                 let canonical = format!("{}{}", canonical_tag(&qualified), name);
+                let mut owner_module = module.clone();
+                let mut rust_path = match reexport_evidence_owner(items, &qualified, &segments) {
+                    Some(evidence_owner) => {
+                        reachable_rust_path(&qualified, &segments, &evidence_owner, module_crates)
+                    }
+                    None => format!("crate::{qualified}::{}", segments.join("::")),
+                };
+                if let Some((config_owner, config_path)) = config_evidence_for(
+                    config_opaque_paths,
+                    module_crates,
+                    &qualified,
+                    &segments,
+                ) {
+                    owner_module = config_owner;
+                    rust_path = config_path;
+                }
                 registry.types.insert(
                     key,
                     RegisteredType {
@@ -130,10 +294,10 @@ impl WorkspaceRegistry {
                             crate_name: qualified.clone(),
                             path: segments.clone(),
                         },
-                        owner_module: module.clone(),
+                        owner_module,
                         rnx_name: name,
                         canonical_name: canonical,
-                        rust_path: format!("crate::{qualified}::{}", segments.join("::")),
+                        rust_path,
                         is_value: matches!(
                             &item.shape,
                             Some(TypeShape::Struct { all_public: true, .. })
@@ -162,6 +326,106 @@ impl WorkspaceRegistry {
                     });
             }
         }
+        for (module, module_items) in items {
+            let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
+            for item in module_items.iter().filter(|item| item.reachable) {
+                match &item.shape {
+                    Some(TypeShape::Struct { fields, .. }) => {
+                        for (_, ty) in fields {
+                            collect_ty_paths(ty, &mut paths);
+                        }
+                    }
+                    Some(TypeShape::Enum { variants, .. }) => {
+                        for (_, fields) in variants {
+                            for ty in fields {
+                                collect_ty_paths(ty, &mut paths);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for path in paths {
+                let path: &[String] = match path.first().map(String::as_str) {
+                    Some(prefix) if prefix == crate::rustdep::docs::EXTERNAL_PREFIX => &path[1..],
+                    _ => &path,
+                };
+                let Some((first, tail)) = path.split_first() else { continue };
+                if matches!(first.as_str(), "std" | "core" | "alloc" | "crate" | "self" | "super") {
+                    continue;
+                }
+                let Some(last) = tail.last() else { continue };
+                if !last.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+                    continue;
+                }
+                if registry.resolve_named(module, &path).is_some() {
+                    continue;
+                }
+                let qualified = first.replace('-', "_");
+                let key = SymbolKey {
+                    crate_name: qualified.clone(),
+                    path: tail.to_vec(),
+                };
+                if registry.types.contains_key(&key) {
+                    continue;
+                }
+                let name = rnx_name(last);
+                let canonical = format!("{}{}", canonical_tag(&qualified), name);
+                let mut owner_module = module.clone();
+                let mut is_value = false;
+                let mut is_enum = false;
+                for (def_module, def_items) in items.iter() {
+                    let def_crate = module_crates
+                        .get(def_module)
+                        .cloned()
+                        .unwrap_or_else(|| def_module.clone())
+                        .replace('-', "_");
+                    let found = def_items.iter().find(|def| {
+                        if !matches!(def.shape, Some(TypeShape::Struct { .. } | TypeShape::Enum { .. })) {
+                            return false;
+                        }
+                        let def_qualified = item_external_crate(def)
+                            .map(|ext| ext.replace('-', "_"))
+                            .unwrap_or_else(|| def_crate.clone());
+                        def_qualified == qualified
+                            && public_segments(def, &def_crate).as_slice() == tail
+                    });
+                    if let Some(def) = found {
+                        owner_module = def_module.clone();
+                        is_value = matches!(&def.shape, Some(TypeShape::Struct { all_public: true, .. }));
+                        is_enum = matches!(&def.shape, Some(TypeShape::Enum { .. }));
+                        break;
+                    }
+                }
+                let mut rust_path = match reexport_evidence_owner(items, &qualified, tail) {
+                    Some(evidence_owner) => {
+                        reachable_rust_path(&qualified, tail, &evidence_owner, module_crates)
+                    }
+                    None => format!("crate::{qualified}::{}", tail.join("::")),
+                };
+                if let Some((config_owner, config_path)) =
+                    config_evidence_for(config_opaque_paths, module_crates, &qualified, tail)
+                {
+                    owner_module = config_owner;
+                    rust_path = config_path;
+                }
+                registry.types.insert(
+                    key,
+                    RegisteredType {
+                        key: SymbolKey {
+                            crate_name: qualified.clone(),
+                            path: tail.to_vec(),
+                        },
+                        owner_module,
+                        rnx_name: name,
+                        canonical_name: canonical,
+                        rust_path,
+                        is_value,
+                        is_enum,
+                    },
+                );
+            }
+        }
         registry
     }
 
@@ -172,10 +436,20 @@ impl WorkspaceRegistry {
             crate_name: crate_name.clone(),
             path: tail.to_vec(),
         };
-        if let Some(found) = self.types.get(&key) {
+        let exact = self.types.get(&key);
+        if exact.is_some_and(|found| found.owner_module == from_module) {
+            return exact;
+        }
+        if let Some(found) = self
+            .types
+            .values()
+            .find(|entry| entry.owner_module == from_module && entry.key.path.as_slice() == path)
+        {
             return Some(found);
         }
-        let _ = from_module;
+        if let Some(found) = exact {
+            return Some(found);
+        }
         let last = tail.last()?;
         let mut candidates: Vec<&RegisteredType> = self
             .types
@@ -476,7 +750,7 @@ impl WorkspaceRegistry {
             .types
             .values()
             .filter(|entry| {
-                entry.rnx_name == name && entry.owner_module != from_module && !entry.is_enum
+                entry.rnx_name == name && entry.owner_module != from_module
             })
             .cloned()
             .collect();
@@ -487,11 +761,14 @@ impl WorkspaceRegistry {
         }
         let canonical = canonicals.iter().next().cloned().unwrap_or_default();
         let resolved = matched.iter().find(|entry| entry.canonical_name == canonical)?;
+        let is_value = resolved.is_value
+            || (resolved.is_enum
+                && self.value_enums.contains(&(resolved.owner_module.clone(), resolved.rnx_name.clone())));
         let info = BorrowedType {
             name: resolved.canonical_name.clone(),
             owner_module: resolved.owner_module.clone(),
             rust_path: resolved.rust_path.clone(),
-            is_value: resolved.is_value,
+            is_value,
             is_enum: resolved.is_enum,
             local_name: resolved.rnx_name.clone(),
         };
@@ -531,6 +808,86 @@ impl WorkspaceRegistry {
         self.borrow(from_module, &path)
     }
 
+    pub fn has_local_type_with_different_path(&self, module: &str, base: &str, path: &[String]) -> bool {
+        let Some((first, tail)) = path.split_first() else { return false };
+        let own = self.types.values().any(|entry| {
+            entry.owner_module == module
+                && entry.rnx_name == base
+                && (entry.key.crate_name != *first || entry.key.path != tail)
+        });
+        if own {
+            return true;
+        }
+        let wanted = format!("crate::{}", path.join("::"));
+        self.borrowed.get(module).is_some_and(|entries| {
+            entries.values().any(|entry| entry.local_name == base && entry.rust_path != wanted)
+        })
+    }
+
+    pub fn register_external_path(&mut self, owner_module: &str, path: &[String]) -> Option<String> {
+        let mut path = path;
+        while let Some((first, rest)) = path.split_first()
+            && (first == crate::rustdep::docs::EXTERNAL_PREFIX || first == "crate")
+        {
+            path = rest;
+        }
+        if path.len() < 2 {
+            return None;
+        }
+        let first = &path[0];
+        if matches!(first.as_str(), "std" | "core" | "alloc" | "self" | "super") {
+            return None;
+        }
+        let last = path.last()?;
+        if !last.chars().next().is_some_and(|ch| ch.is_ascii_uppercase()) {
+            return None;
+        }
+        if let Some(found) = self.resolve_named(owner_module, path) {
+            return Some(found.canonical_name.clone());
+        }
+        let qualified = first.replace('-', "_");
+        let key = SymbolKey {
+            crate_name: qualified.clone(),
+            path: path[1..].to_vec(),
+        };
+        if let Some(found) = self.types.get(&key) {
+            return Some(found.canonical_name.clone());
+        }
+        let name = rnx_name(last);
+        let canonical = format!("{}{}", canonical_tag(&qualified), name);
+        let mut rust_path = self
+            .types
+            .values()
+            .find(|entry| entry.key.path.as_slice() == path)
+            .map(|entry| entry.rust_path.clone())
+            .unwrap_or_else(|| {
+                reachable_rust_path(&qualified, &path[1..], owner_module, &self.module_crates)
+            });
+        let mut entry_owner = owner_module.to_string();
+        if let Some((config_owner, config_path)) = config_evidence_for(
+            &self.config_opaque_paths,
+            &self.module_crates,
+            &qualified,
+            &path[1..],
+        ) {
+            entry_owner = config_owner;
+            rust_path = config_path;
+        }
+        self.types.insert(
+            key.clone(),
+            RegisteredType {
+                key,
+                owner_module: entry_owner,
+                rnx_name: name,
+                canonical_name: canonical.clone(),
+                rust_path,
+                is_value: false,
+                is_enum: false,
+            },
+        );
+        Some(canonical)
+    }
+
     /// Promotes a non-value external struct reached through a public re-export
     /// into a registered opaque owned by the re-exporting module.
     pub fn promote_reexport(&mut self, module: &str, item: &RustItem) -> Option<RegisteredType> {
@@ -549,15 +906,37 @@ impl WorkspaceRegistry {
         };
         let name = rnx_name(&item.name);
         let canonical = format!("{}{}", canonical_tag(&qualified), name);
+        if let Some(existing) = self.types.get(&key).cloned() {
+            self.preserved_names.insert(canonical);
+            return Some(existing);
+        }
+        let mut full_path = vec![qualified.clone()];
+        full_path.extend(segments.iter().cloned());
+        let mut rust_path = self
+            .types
+            .values()
+            .find(|entry| entry.key.path == full_path)
+            .map(|entry| entry.rust_path.clone())
+            .unwrap_or_else(|| reachable_rust_path(&qualified, &segments, module, &self.module_crates));
+        let mut entry_owner = module.to_string();
+        if let Some((config_owner, config_path)) = config_evidence_for(
+            &self.config_opaque_paths,
+            &self.module_crates,
+            &qualified,
+            &segments,
+        ) {
+            entry_owner = config_owner;
+            rust_path = config_path;
+        }
         let entry = RegisteredType {
             key: SymbolKey {
                 crate_name: qualified.clone(),
                 path: segments.clone(),
             },
-            owner_module: module.to_string(),
+            owner_module: entry_owner,
             rnx_name: name,
             canonical_name: canonical.clone(),
-            rust_path: format!("crate::{qualified}::{}", segments.join("::")),
+            rust_path,
             is_value: false,
             is_enum: false,
         };
@@ -905,7 +1284,7 @@ mod tests {
             ("vello".to_string(), "vello".to_string()),
             ("wgpu".to_string(), "wgpu".to_string()),
         ]);
-        let registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map);
+        let registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map, &BTreeMap::new());
         let order = registry.module_order(&items);
         assert!(
             order.iter().position(|module| module == "wgpu")
@@ -920,7 +1299,7 @@ mod tests {
             "alpha".to_string(),
             vec![item("Window", &["window", "Window"], false)],
         )]);
-        let registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map());
+        let registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map(), &BTreeMap::new());
         let path = vec!["alpha".to_string(), "window".to_string(), "Window".to_string()];
         let resolved = registry.resolve_named("beta", &path).unwrap();
         assert_eq!(resolved.canonical_name, "AlphaWindow");
@@ -942,7 +1321,7 @@ mod tests {
             doc: String::new(),
         };
         let traits = BTreeMap::from([("alpha".to_string(), vec![def])]);
-        let registry = WorkspaceRegistry::build(&BTreeMap::new(), &traits, &crate_map());
+        let registry = WorkspaceRegistry::build(&BTreeMap::new(), &traits, &crate_map(), &BTreeMap::new());
         let resolved = registry.resolve_trait("ActivationHandler").unwrap();
         assert_eq!(resolved.canonical_name, "AlphaActivationHandler");
         assert_eq!(resolved.owner_module, "alpha");
@@ -966,7 +1345,7 @@ mod tests {
             ("alpha".to_string(), vec![def.clone()]),
             ("beta".to_string(), vec![def]),
         ]);
-        let registry = WorkspaceRegistry::build(&BTreeMap::new(), &traits, &crate_map());
+        let registry = WorkspaceRegistry::build(&BTreeMap::new(), &traits, &crate_map(), &BTreeMap::new());
         assert!(registry.resolve_trait("Handler").is_none());
     }
 
@@ -988,6 +1367,101 @@ mod tests {
     }
 
     #[test]
+    fn transitive_type_paths_route_through_the_direct_reexporting_crate() {
+        let mut affine = item("Affine", &["affine", "Affine"], false);
+        affine.rust_def_path = vec![
+            "$external".to_string(),
+            "kurbo".to_string(),
+            "affine".to_string(),
+            "Affine".to_string(),
+        ];
+        let crates = BTreeMap::from([("vello_cpu".to_string(), "vello_cpu".to_string())]);
+        let items = BTreeMap::from([("vello_cpu".to_string(), vec![affine.clone()])]);
+        let registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crates, &BTreeMap::new());
+        let path = vec!["kurbo".to_string(), "affine".to_string(), "Affine".to_string()];
+        let resolved = registry.resolve_named("vello_cpu", &path).unwrap();
+        assert_eq!(resolved.canonical_name, "KurboAffine");
+        assert_eq!(resolved.rust_path, "crate::vello_cpu::kurbo::affine::Affine");
+
+        let mut promoted_registry = WorkspaceRegistry::default();
+        promoted_registry.module_crates.insert("vello_cpu".to_string(), "vello_cpu".to_string());
+        let promoted = promoted_registry.promote_reexport("vello_cpu", &affine).unwrap();
+        assert_eq!(promoted.rust_path, "crate::vello_cpu::kurbo::affine::Affine");
+
+        let mut external_registry = WorkspaceRegistry::default();
+        external_registry.module_crates.insert("vello_cpu".to_string(), "vello_cpu".to_string());
+        let canonical = external_registry.register_external_path("vello_cpu", &path).unwrap();
+        assert_eq!(canonical, "KurboAffine");
+        let registered = external_registry.resolve_named("vello_cpu", &path).unwrap();
+        assert_eq!(registered.rust_path, "crate::vello_cpu::kurbo::affine::Affine");
+
+        let mut scene_affine = affine.clone();
+        scene_affine.path = vec![
+            "kurbo".to_string(),
+            "affine".to_string(),
+            "Affine".to_string(),
+        ];
+        let mut vello_affine = affine.clone();
+        vello_affine.path = vec![
+            "kurbo".to_string(),
+            "affine".to_string(),
+            "Affine".to_string(),
+        ];
+        vello_affine.rust_def_path = vec![
+            "vello_cpu".to_string(),
+            "kurbo".to_string(),
+            "affine".to_string(),
+            "Affine".to_string(),
+        ];
+        let both_crates = BTreeMap::from([
+            ("scene".to_string(), "scene".to_string()),
+            ("vello_cpu".to_string(), "vello_cpu".to_string()),
+        ]);
+        let both_items = BTreeMap::from([
+            ("scene".to_string(), vec![scene_affine]),
+            ("vello_cpu".to_string(), vec![vello_affine]),
+        ]);
+        let both = WorkspaceRegistry::build(&both_items, &BTreeMap::new(), &both_crates, &BTreeMap::new());
+        let resolved = both.resolve_named("scene", &path).unwrap();
+        assert_eq!(resolved.rust_path, "crate::vello_cpu::kurbo::affine::Affine");
+    }
+
+    #[test]
+    fn config_opaque_paths_choose_the_owner_for_shape_identical_externals() {
+        let mut widget = item("Widget", &["extmod", "Widget"], false);
+        widget.rust_def_path = vec![
+            "$external".to_string(),
+            "ext".to_string(),
+            "extmod".to_string(),
+            "Widget".to_string(),
+        ];
+        let crates = BTreeMap::from([
+            ("borrower".to_string(), "borrower".to_string()),
+            ("owner".to_string(), "owner".to_string()),
+        ]);
+        let items = BTreeMap::from([
+            ("borrower".to_string(), vec![widget.clone()]),
+            ("owner".to_string(), vec![widget]),
+        ]);
+        let config = BTreeMap::from([(
+            "owner".to_string(),
+            BTreeMap::from([("Widget".to_string(), "crate::owner::ext::Widget".to_string())]),
+        )]);
+        let mut registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crates, &config);
+        let path = vec!["ext".to_string(), "extmod".to_string(), "Widget".to_string()];
+        let resolved = registry.resolve_named("borrower", &path).unwrap();
+        assert_eq!(resolved.canonical_name, "ExtWidget");
+        assert_eq!(resolved.owner_module, "owner");
+        assert_eq!(resolved.rust_path, "crate::owner::ext::Widget");
+        let borrowed = registry.borrow("borrower", &path).unwrap();
+        assert_eq!(borrowed, "ExtWidget");
+        assert_eq!(
+            registry.borrowed_externals("borrower").get("ExtWidget").unwrap(),
+            "crate::owner::ext::Widget"
+        );
+    }
+
+    #[test]
     fn borrowed_types_use_owner_names_and_are_collision_safe() {
         let items = BTreeMap::from([
             (
@@ -999,7 +1473,7 @@ mod tests {
                 vec![item("Widget", &["Widget"], false)],
             ),
         ]);
-        let mut registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map());
+        let mut registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map(), &BTreeMap::new());
         let path = vec!["alpha".to_string(), "Widget".to_string()];
         let canonical = registry.borrow("beta", &path).unwrap();
         assert_eq!(canonical, "AlphaWidget");
@@ -1025,14 +1499,14 @@ mod tests {
         let items = BTreeMap::from([("alpha".to_string(), vec![enum_item])]);
         let path = vec!["alpha".to_string(), "Event".to_string()];
 
-        let mut opaque = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map());
+        let mut opaque = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map(), &BTreeMap::new());
         assert_eq!(opaque.borrow("beta", &path).as_deref(), Some("AlphaEvent"));
         let entry = opaque.borrowed_entries("beta").into_iter()
             .find(|entry| entry.name == "AlphaEvent").unwrap();
         assert!(entry.is_enum && !entry.is_value, "{entry:?}");
         assert!(opaque.borrowed_externals("beta").contains_key("AlphaEvent"));
 
-        let mut shared = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map());
+        let mut shared = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map(), &BTreeMap::new());
         shared.mark_value_enums("alpha", &BTreeSet::from(["Event".to_string()]));
         assert_eq!(shared.borrow("beta", &path).as_deref(), Some("AlphaEvent"));
         let entry = shared.borrowed_entries("beta").into_iter()
@@ -1042,12 +1516,57 @@ mod tests {
     }
 
     #[test]
+    fn local_enum_names_borrow_the_owner_canonical_name() {
+        let enum_item = RustItem {
+            name: "Event".to_string(),
+            path: vec!["Event".to_string()],
+            kind: RustItemKind::Enum,
+            reachable: true,
+            shape: Some(TypeShape::Enum {
+                type_params: Vec::new(),
+                variants: vec![("Quit".to_string(), Vec::new())],
+                field_names: BTreeMap::new(),
+            }),
+            ..Default::default()
+        };
+        let items = BTreeMap::from([("alpha".to_string(), vec![enum_item])]);
+        let mut registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map(), &BTreeMap::new());
+        registry.mark_value_enums("alpha", &BTreeSet::from(["Event".to_string()]));
+        let mut beta_items = vec![RustItem {
+            name: "raw".to_string(),
+            path: vec!["Event".to_string()],
+            rust_def_path: vec![
+                "$external".to_string(),
+                "alpha".to_string(),
+                "Event".to_string(),
+            ],
+            kind: RustItemKind::Method,
+            reachable: true,
+            typed_signature: Some(FnSig {
+                params: Vec::new(),
+                result: Some(RnxTy::Named {
+                    path: vec!["Event".to_string()],
+                    args: Vec::new(),
+                }),
+            }),
+            ..Default::default()
+        }];
+        let substitutions = registry.collect_borrows("beta", &beta_items);
+        apply_substitutions(&mut beta_items, &substitutions);
+        let sig = beta_items[0].typed_signature.as_ref().unwrap();
+        assert_eq!(sig.result.as_ref().unwrap().ty_text(), "AlphaEvent");
+        let entry = registry.borrowed_entries("beta").into_iter()
+            .find(|entry| entry.name == "AlphaEvent").unwrap();
+        assert!(entry.is_enum && entry.is_value, "{entry:?}");
+    }
+
+    #[test]
     fn value_structs_borrow_the_owner_canonical_name_without_becoming_opaques() {
         let items = BTreeMap::from([(
             "alpha".to_string(),
             vec![item("Box", &["Box"], true)],
         )]);
-        let mut registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map());
+        let mut registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map(), &BTreeMap::new());
         let path = vec!["alpha".to_string(), "Box".to_string()];
         assert_eq!(registry.borrow("beta", &path).as_deref(), Some("AlphaBox"));
         assert!(registry.borrowed_externals("beta").is_empty());
@@ -1060,7 +1579,7 @@ mod tests {
             "alpha".to_string(),
             vec![item("Window", &["window", "Window"], false)],
         )]);
-        let mut registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map());
+        let mut registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map(), &BTreeMap::new());
         let mut items = BTreeMap::from([(
             "beta".to_string(),
             vec![RustItem {
@@ -1116,5 +1635,38 @@ mod tests {
         ]);
         apply_substitutions(std::slice::from_mut(&mut ambiguous), &substitutions);
         assert_eq!(ambiguous.owner.as_deref(), Some("Window"));
+    }
+
+    #[test]
+    fn nested_struct_field_type_from_an_undeclared_crate_is_registered() {
+        let mut settings = item("Settings", &["Settings"], true);
+        settings.shape = Some(TypeShape::Struct {
+            type_params: Vec::new(),
+            fields: vec![
+                ("level".to_string(), RnxTy::Named {
+                    path: vec!["third".to_string(), "Level".to_string()],
+                    args: Vec::new(),
+                }),
+                ("cause".to_string(), RnxTy::Named {
+                    path: vec!["std".to_string(), "io".to_string(), "Error".to_string()],
+                    args: Vec::new(),
+                }),
+            ],
+            all_public: true,
+        });
+        let items = BTreeMap::from([("alpha".to_string(), vec![settings])]);
+        let mut registry = WorkspaceRegistry::build(&items, &BTreeMap::new(), &crate_map(), &BTreeMap::new());
+        let path = vec!["third".to_string(), "Level".to_string()];
+        let resolved = registry.resolve_named("beta", &path).unwrap();
+        assert_eq!(resolved.canonical_name, "ThirdLevel");
+        assert_eq!(resolved.owner_module, "alpha");
+        assert_eq!(resolved.rust_path, "crate::third::Level");
+        let std_path = vec!["std".to_string(), "io".to_string(), "Error".to_string()];
+        assert!(registry.resolve_named("beta", &std_path).is_none());
+        assert_eq!(registry.borrow("beta", &path).as_deref(), Some("ThirdLevel"));
+        assert_eq!(
+            registry.borrowed_externals("beta").get("ThirdLevel").unwrap(),
+            "crate::third::Level"
+        );
     }
 }

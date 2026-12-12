@@ -341,7 +341,20 @@ fn call_result_type(
                 .or_else(|| owner_path(ctx, module, target))?;
             let types = call_arg_types(type_args, args, ctx, bindings);
             if types.is_empty() {
-                return None;
+                if let Some(result) = found.typed_signature.as_ref().and_then(|sig| sig.result.as_ref())
+                    && let RnxTy::Named { path, args: result_args } = result
+                    && result_args.is_empty()
+                    && let Some(name) = path.last()
+                    && (name != "Self")
+                {
+                    if let Some(path) = ctx.owner_paths.get(&(module.to_string(), name.clone())) {
+                        return Some(path.clone());
+                    }
+                    if let Some(path) = ctx.opaque_paths.get(name) {
+                        return Some(path.clone());
+                    }
+                }
+                return Some(base);
             }
             Some(format!("{base}<{}>", types.join(", ")))
         }
@@ -1123,10 +1136,28 @@ pub fn infer_from_rnx_sources_with_opaques(
     let mut files = Vec::new();
     let mut visited = BTreeSet::new();
     rnx_files(root, &mut files, &mut visited);
+    let infer_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let parse_batch = |files: &[PathBuf]| -> Vec<Option<crate::ast::Module>> {
+        let parse_one = |file: &PathBuf| -> Option<crate::ast::Module> {
+            let source = std::fs::read_to_string(file).ok()?;
+            Parser::parse_module_all(&source).ok()
+        };
+        if infer_workers > 1 && files.len() >= 4 {
+            use rayon::prelude::*;
+            files.par_iter().map(parse_one).collect()
+        } else {
+            files.iter().map(parse_one).collect()
+        }
+    };
     let mut parsed_files: Vec<(PathBuf, crate::ast::Module)> = Vec::new();
-    for file in &files {
-        let Ok(source) = std::fs::read_to_string(file) else { continue };
-        if let Ok(module) = Parser::parse_module_all(&source) {
+    fn absorb(
+        files: &[PathBuf],
+        modules: Vec<Option<crate::ast::Module>>,
+        parsed_files: &mut Vec<(PathBuf, crate::ast::Module)>,
+        imports: &mut BTreeMap<String, String>,
+    ) {
+        for (file, module) in files.iter().zip(modules) {
+            let Some(module) = module else { continue };
             for decl in &module.decls {
                 if let crate::ast::Decl::Import(import) = &decl.node
                     && let crate::ast::ImportSource::Module(source) = &import.source
@@ -1145,6 +1176,15 @@ pub fn infer_from_rnx_sources_with_opaques(
                 }
             }
             parsed_files.push((file.clone(), module));
+        }
+    }
+    absorb(&files, parse_batch(&files), &mut parsed_files, &mut imports);
+    let dep_sources: BTreeSet<String> = imports.values().cloned().collect();
+    for source in &dep_sources {
+        if let Some(dir) = crate::fetch::local_override_dir(source, root) {
+            let mut dep_files = Vec::new();
+            rnx_files(&dir, &mut dep_files, &mut visited);
+            absorb(&dep_files, parse_batch(&dep_files), &mut parsed_files, &mut imports);
         }
     }
     let ctx = CallSiteContext {
@@ -1171,7 +1211,10 @@ pub fn infer_from_rnx_sources_with_opaques(
         .collect();
     crate::rustdep::abi::set_call_site_hints(hints);
     let trait_call_sites = trait_keyed_call_site_tuples(items, &observed);
-    for (module, module_items) in items {
+    let module_entries: Vec<(&String, &Vec<RustItem>)> = items.iter().collect();
+    let compute_module = |(module, module_items): &(&String, &Vec<RustItem>)| -> (String, Vec<Vec<String>>) {
+        let module: &String = module;
+        let module_items: &Vec<RustItem> = module_items;
         let mut tuples: BTreeSet<Vec<String>> = result
             .get(module)
             .cloned()
@@ -1287,13 +1330,22 @@ pub fn infer_from_rnx_sources_with_opaques(
                 }
             }
         }
-        result.insert(
+        (
             module.clone(),
             tuples
                 .into_iter()
                 .filter(|tuple| tuple.iter().all(|name| is_concrete_rust_type(name)))
                 .collect(),
-        );
+        )
+    };
+    let computed: Vec<(String, Vec<Vec<String>>)> = if infer_workers > 1 && module_entries.len() >= 4 {
+        use rayon::prelude::*;
+        module_entries.par_iter().map(compute_module).collect()
+    } else {
+        module_entries.iter().map(compute_module).collect()
+    };
+    for (module, tuples) in computed {
+        result.insert(module, tuples);
     }
     result
 }
@@ -1580,6 +1632,103 @@ mod tests {
         let decoder = "rodio::decoder::Decoder<std::io::BufReader<std::fs::File>>".to_string();
         let reader = "std::io::BufReader<std::fs::File>".to_string();
         assert_eq!(inferred["rodio"], vec![vec![decoder], vec![reader]]);
+    }
+
+    #[test]
+    fn dependency_package_sources_feed_call_site_inference() {
+        let base = crate::scratch::dir("infer-dep-scan");
+        let vendor = base.join("vendor");
+        let dep = vendor.join("dep-pkg").join("src");
+        std::fs::create_dir_all(&dep).unwrap();
+        std::fs::write(
+            vendor.join("dep-pkg").join("Project.config"),
+            "export default { project: { name: \"dep-pkg\", version: \"0.1.0\" } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dep.join("lib.rnx"),
+            "import { File, BufReader, Decoder, Player } from \"rodio\"\n\
+             fn go(): Int {\n\
+                 let file = File.open(\"tone.wav\").unwrap()\n\
+                 let reader = BufReader.create(file)\n\
+                 let d = Decoder.newWav(reader)\n\
+                 let p = Player.connectNew(0)\n\
+                 p.append(d)\n\
+                 return 0\n\
+             }\n",
+        )
+        .unwrap();
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("main.rnx"),
+            "import { go } from \"dep-pkg\"\nfn Main(): Int { return go() }\n",
+        )
+        .unwrap();
+        let previous = std::env::var(crate::fetch::LOCAL_VENDOR_ENV).ok();
+        unsafe { std::env::set_var(crate::fetch::LOCAL_VENDOR_ENV, &vendor) };
+        let inferred = infer_from_rnx_sources_with_opaques(
+            &root,
+            &decoder_like_items(),
+            BTreeMap::new(),
+            &decoder_opaque_paths(),
+        );
+        match previous {
+            Some(value) => unsafe { std::env::set_var(crate::fetch::LOCAL_VENDOR_ENV, value) },
+            None => unsafe { std::env::remove_var(crate::fetch::LOCAL_VENDOR_ENV) },
+        }
+        let decoder = "rodio::decoder::Decoder<std::io::BufReader<std::fs::File>>".to_string();
+        let reader = "std::io::BufReader<std::fs::File>".to_string();
+        assert_eq!(inferred["rodio"], vec![vec![decoder], vec![reader]]);
+    }
+
+    #[test]
+    fn no_arg_method_call_binds_the_let_variable_type() {
+        use crate::rustdep::docs::RustItemKind;
+        let dir = crate::scratch::dir("infer-noarg-binding");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "fn Main(el: ActiveEventLoop): Int {\n\
+                 let owned = el.ownedDisplayHandle()\n\
+                 return consume(owned)\n\
+             }\n",
+        )
+        .unwrap();
+        let event_loop = crate::rustdep::docs::RustItem {
+            name: "ActiveEventLoop".to_string(),
+            path: vec!["winit".into(), "event_loop".into(), "ActiveEventLoop".into()],
+            kind: RustItemKind::Struct,
+            ..Default::default()
+        };
+        let owned_method = crate::rustdep::docs::RustItem {
+            name: "owned_display_handle".to_string(),
+            path: vec!["winit".into(), "event_loop".into(), "ActiveEventLoop".into()],
+            owner: Some("ActiveEventLoop".to_string()),
+            kind: RustItemKind::Method,
+            typed_signature: Some(crate::rustdep::docs::FnSig {
+                params: Vec::new(),
+                result: Some(RnxTy::Named {
+                    path: vec!["OwnedDisplayHandle".to_string()],
+                    args: Vec::new(),
+                }),
+            }),
+            ..Default::default()
+        };
+        let owned_handle = crate::rustdep::docs::RustItem {
+            name: "OwnedDisplayHandle".to_string(),
+            path: vec!["winit".into(), "event_loop".into(), "OwnedDisplayHandle".into()],
+            kind: RustItemKind::Struct,
+            ..Default::default()
+        };
+        let items = BTreeMap::from([("winit".to_string(), vec![event_loop, owned_method, owned_handle])]);
+        let _ = infer_from_rnx_sources(&dir, &items, BTreeMap::new());
+        let hints = crate::rustdep::abi::call_site_hints_snapshot();
+        let tuples = hints.get("consume").expect("consume hint recorded");
+        assert!(
+            tuples.iter().any(|tuple| tuple.iter().any(|ty| ty.ends_with("OwnedDisplayHandle"))),
+            "{tuples:?}"
+        );
+        crate::rustdep::abi::set_call_site_hints(BTreeMap::new());
     }
 
     #[test]

@@ -351,7 +351,7 @@ pub fn build_bridge(
         std::fs::write(&files.manifest_path, merged)
             .map_err(|e| Diagnostic::new(Code::E108, format!("cannot write bridge manifest: {e}")))?;
     }
-    let surface_digests = crate::rustdep::surface::generate_surfaces(key, &items, &traits)?;
+    let surface_digests = crate::rustdep::surface::generate_surfaces(key, &items, &traits, inputs)?;
     crate::rustdep::build_layout::ensure_layout(root, key, &surface_digests, &monomorphs, inputs, &items, &traits, &dropped_by_module)?;
     // Only the prune, Cargo build and staging need the shared-target lock.
     // Holding it across rustdoc serializes independent bridge builds.
