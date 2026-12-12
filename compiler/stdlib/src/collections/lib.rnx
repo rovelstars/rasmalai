@@ -140,10 +140,7 @@ class Map<K, V> with Iterable<K> {
     * println!(m.get("coal") ?? 0);
     */
     get(key: K): V? {
-        if __rnx_gmap_has(this.handle, key) {
-            return __rnx_gmap_get(this.handle, key);
-        }
-        return null;
+        return __rnx_gmap_get(this.handle, key);
     }
 
     /**

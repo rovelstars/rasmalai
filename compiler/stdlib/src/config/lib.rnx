@@ -608,6 +608,7 @@ export class Config {
 
 private class ConfigParser {
     let src: String;
+    let codes: Array<Int> = [];
     let pos: Int = 0;
     let constants: Map<String, Any> = new Map<String, Any>();
     let os: String;
@@ -619,6 +620,12 @@ private class ConfigParser {
         this.os = os;
         this.arch = arch;
         this.env = env;
+        let chars = src.split("");
+        let i = 0;
+        while i < chars.length() {
+            this.codes.push(chars[i].charCodeAt(0));
+            i = i + 1;
+        }
     }
 
     fn parseDocument(): ConfigObject throws {
@@ -672,8 +679,8 @@ private class ConfigParser {
         let line = 1;
         let column = 1;
         let i = 0;
-        while i < this.pos && i < this.src.length() {
-            if this.src.charCodeAt(i) == 10 {
+        while i < this.pos && i < this.codes.length() {
+            if this.codes[i] == 10 {
                 line = line + 1;
                 column = 1;
             } else {
@@ -692,15 +699,15 @@ private class ConfigParser {
         if this.eof() {
             return -1;
         }
-        return this.src.charCodeAt(this.pos);
+        return this.codes[this.pos];
     }
 
     private fn peek(offset: Int): Int {
         let at = this.pos + offset;
-        if at < 0 || at >= this.src.length() {
+        if at < 0 || at >= this.codes.length() {
             return -1;
         }
-        return this.src.charCodeAt(at);
+        return this.codes[at];
     }
 
     private fn at(code: Int): Bool {
@@ -784,7 +791,7 @@ private class ConfigParser {
         if this.src.slice(this.pos, end) != word {
             return false;
         }
-        if end < this.src.length() && this.identPart(this.src.charCodeAt(end)) {
+        if end < this.codes.length() && this.identPart(this.codes[end]) {
             return false;
         }
         return true;

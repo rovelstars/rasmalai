@@ -22,6 +22,7 @@ import {
     fn __rnx_env_cwd(): String,
     fn __rnx_env_exit(code: Int): Void,
     fn __rnx_env_get(key: String): String,
+    fn __rnx_env_has(key: String): Bool,
     fn __rnx_env_set(key: String, val: String): Void,
 } from runtime "env";
 
@@ -90,6 +91,21 @@ class Env {
     */
     static get(key: String): String {
         return __rnx_env_get(key);
+    }
+
+    /**
+    * Test whether a variable is set, including set to the empty string.
+    *
+    * @param key variable name, matched exactly and case-sensitively.
+    * @returns true when the name is present in the environment.
+    * @example
+    * import { Env } from "@std/env";
+    *
+    * println!(Env.has("PATH"));
+    * println!(Env.has("NOT_SET_ANYWHERE"));
+    */
+    static has(key: String): Bool {
+        return __rnx_env_has(key);
     }
 
     /**

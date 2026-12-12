@@ -328,16 +328,16 @@ class ChildProcess {
     *  println!(child.wait());
     */
     fn readStdoutText(): String {
-        let out = "";
+        let parts: Array<String> = [];
         let chunk = ByteBuffer.allocate(4096);
         while true {
             let n = this.readStdout(chunk);
             if n <= 0 {
-                return out;
+                return parts.join("");
             }
-            out = out + chunk.readString(0, n);
+            parts.push(chunk.readString(0, n));
         }
-        return out;
+        return parts.join("");
     }
 
     /**
@@ -353,16 +353,16 @@ class ChildProcess {
     *  println!(child.wait());
     */
     fn readStderrText(): String {
-        let out = "";
+        let parts: Array<String> = [];
         let chunk = ByteBuffer.allocate(4096);
         while true {
             let n = this.readStderr(chunk);
             if n <= 0 {
-                return out;
+                return parts.join("");
             }
-            out = out + chunk.readString(0, n);
+            parts.push(chunk.readString(0, n));
         }
-        return out;
+        return parts.join("");
     }
 
     /**
@@ -457,8 +457,10 @@ class Process {
     * println!(Process.env("DEMO"));
     */
     static env(key: String): String? {
-        let table = Process.allEnv();
-        return table.get(key);
+        if Env.has(key) {
+            return Env.get(key);
+        }
+        return null;
     }
 
     /**

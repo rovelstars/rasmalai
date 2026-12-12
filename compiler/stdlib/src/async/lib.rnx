@@ -598,7 +598,7 @@ pub class Promise<T> {
                 }
                 done = true;
             } else {
-                __rnx_condvar_wait_timeout(this._syncId, this._syncId, 1);
+                __rnx_condvar_wait_timeout(this._syncId, this._syncId, 10);
                 __rnx_mutex_unlock(this._syncId);
             }
         }
@@ -640,13 +640,7 @@ pub class Promise<T> {
             slots[idx] = __rnx_any_unbox_heap(v);
             let left = __rnx_sync_atomic_fetch_add(counterId, -1) - 1;
             if left == 0 {
-                let ordered: Array<U> = [];
-                let j = 0;
-                while j < n {
-                    ordered.push(slots[j]);
-                    j = j + 1;
-                }
-                out.fulfill(ordered);
+                out.fulfill(slots);
             }
         };
     }
@@ -674,10 +668,11 @@ pub class Promise<T> {
         let counterId = Promise.freshId();
         __rnx_sync_atomic_set(counterId, n);
         let slots: Array<T> = [];
+        let rej = Promise.allRej<T>(out);
         let k = 0;
         while k < n {
             slots.push(null);
-            promises[k].attach(Promise.allSlot<T>(slots, out, counterId, n, k), Promise.allRej<T>(out));
+            promises[k].attach(Promise.allSlot<T>(slots, out, counterId, n, k), rej);
             k = k + 1;
         }
         return out;
@@ -730,9 +725,11 @@ pub class Promise<T> {
      */
     static race<T>(promises: Array<Promise<T>>): Promise<T> {
         let out: Promise<T> = new Promise<T>(0, null, "", Promise.freshId());
+        let fwd = Promise.raceFwd<T>(out);
+        let rej = Promise.raceRej<T>(out);
         let i = 0;
         while i < promises.length() {
-            promises[i].attach(Promise.raceFwd<T>(out), Promise.raceRej<T>(out));
+            promises[i].attach(fwd, rej);
             i = i + 1;
         }
         return out;
@@ -762,13 +759,7 @@ pub class Promise<T> {
             }
             let left = __rnx_sync_atomic_fetch_add(counterId, -1) - 1;
             if left == 0 {
-                let ordered: Array<PromiseResult<U>> = [];
-                let j = 0;
-                while j < n {
-                    ordered.push(slots[j]);
-                    j = j + 1;
-                }
-                out.fulfill(ordered);
+                out.fulfill(slots);
             }
         };
     }
@@ -794,13 +785,7 @@ pub class Promise<T> {
             slots[idx] = new PromiseResult<U>("rejected", null, e);
             let left = __rnx_sync_atomic_fetch_add(counterId, -1) - 1;
             if left == 0 {
-                let ordered: Array<PromiseResult<U>> = [];
-                let j = 0;
-                while j < n {
-                    ordered.push(slots[j]);
-                    j = j + 1;
-                }
-                out.fulfill(ordered);
+                out.fulfill(slots);
             }
         };
     }
@@ -894,9 +879,11 @@ pub class Promise<T> {
         }
         let counterId = Promise.freshId();
         __rnx_sync_atomic_set(counterId, n);
+        let fwd = Promise.anyFwd<T>(out);
+        let rej = Promise.anyRej<T>(out, counterId);
         let i = 0;
         while i < n {
-            promises[i].attach(Promise.anyFwd<T>(out), Promise.anyRej<T>(out, counterId));
+            promises[i].attach(fwd, rej);
             i = i + 1;
         }
         return out;

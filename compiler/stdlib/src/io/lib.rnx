@@ -29,12 +29,12 @@ import {
     File,
     OpenMode
 } from "@std/fs";
-import { Map } from "@std/collections";
 
 import {
     fn __rnx_io_is_tty(fd: Int): Bool,
     fn __rnx_io_pretty(value: Any, fd: Int): String,
     fn __rnx_io_set_raw(fd: Int, enabled: Int): String,
+    fn __rnx_io_read_line(): String,
     fn __rnx_io_warn_missing_arg(): Void,
     fn __rnx_io_winsize(): Array<Int>,
 } from runtime "io";
@@ -231,8 +231,8 @@ fn read(): Result<String, String> {
 *
 * Writes `prompt` to stdout with no newline first, reads until a newline
 * or EOF, and strips the trailing newline (a carriage return before it
-* goes too, so CRLF input reads cleanly). Reads one byte at a time, so a
-* second call never loses bytes buffered past the newline.
+* goes too, so CRLF input reads cleanly). Input is read in chunks by the
+* runtime, which keeps bytes past the newline for the next call.
 *
 * @param prompt text written to stdout with no newline, defaults to "".
 * @returns Ok(line) without the newline, Err(message) on EOF with no
@@ -255,38 +255,16 @@ fn readLine(prompt: String = ""): Result<String, String> {
     if !inn.isOpen {
         return Result.Err<String, String>("readLine failed: stdin is not available");
     }
-    let buf = ByteBuffer.allocate(256);
-    let len = 0;
-    let saw_nl = false;
-    while true {
-        if len >= buf.capacity() {
-            let bigger = ByteBuffer.allocate(buf.capacity() * 2);
-            let i = 0;
-            while i < len {
-                bigger.writeUInt8(i, buf.readUInt8(i));
-                i = i + 1;
-            }
-            buf = bigger;
-        }
-        let r = inn.readBytes(buf, len, 1);
-        if r.isErr() {
-            inn.close();
-            return Result.Err<String, String>("readLine failed: stdin is not readable");
-        }
-        if r.unwrapOr(0) == 0 {
-            break;
-        }
-        if buf.readUInt8(len) == 10 {
-            saw_nl = true;
-            break;
-        }
-        len = len + 1;
-    }
     inn.close();
-    if !saw_nl && len == 0 {
+    let raw = __rnx_io_read_line();
+    let tag = raw.slice(0, 1);
+    if tag == "R" {
+        return Result.Err<String, String>("readLine failed: stdin is not readable");
+    }
+    if tag == "E" {
         return Result.Err<String, String>("readLine failed: end of input");
     }
-    let line = buf.readString(0, len);
+    let line = raw.slice(1, raw.length());
     if line.len() != 0 && line.charCodeAt(line.len() - 1) == 13 {
         line = line.slice(0, line.len() - 1);
     }
@@ -449,15 +427,18 @@ fn ioFormatFill(fmt: String, args: Array<Any>, start: Int, fd: Int): String {
     let i = 0;
     let next = start;
     let missing = false;
+    let run = 0;
     while i < fmt.len() {
         let c = fmt.charCodeAt(i);
         if c == 123 {
             if i + 1 < fmt.len() && fmt.charCodeAt(i + 1) == 123 {
-                out = out + "\{";
+                out = out + fmt.slice(run, i) + "\{";
                 i = i + 2;
+                run = i;
                 continue;
             }
             if i + 1 < fmt.len() && fmt.charCodeAt(i + 1) == 125 {
+                out = out + fmt.slice(run, i);
                 if next < args.len() {
                     out = out + __rnx_io_pretty(args[next], fd);
                     next = next + 1;
@@ -466,17 +447,19 @@ fn ioFormatFill(fmt: String, args: Array<Any>, start: Int, fd: Int): String {
                     missing = true;
                 }
                 i = i + 2;
+                run = i;
                 continue;
             }
         }
         if c == 125 && i + 1 < fmt.len() && fmt.charCodeAt(i + 1) == 125 {
-            out = out + "}";
+            out = out + fmt.slice(run, i) + "}";
             i = i + 2;
+            run = i;
             continue;
         }
-        out = out + fmt.slice(i, i + 1);
         i = i + 1;
     }
+    out = out + fmt.slice(run, fmt.len());
     if missing {
         __rnx_io_warn_missing_arg();
     }

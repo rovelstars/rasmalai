@@ -1249,15 +1249,15 @@ class Path {
     * println!(Path.dir("solo.txt"));
     */
     static dir(p: String): String {
-        let n = p.length();
-        let end = n;
-        while end > 1 && p.charCodeAt(end - 1) == 47 {
+        let chars = p.split("");
+        let end = chars.length();
+        while end > 1 && chars[end - 1].charCodeAt(0) == 47 {
             end = end - 1;
         }
         let cut = -1;
         let i = 0;
         while i < end {
-            if p.charCodeAt(i) == 47 {
+            if chars[i].charCodeAt(0) == 47 {
                 cut = i;
             }
             i = i + 1;
@@ -1282,20 +1282,21 @@ class Path {
     * println!(Path.base("/"));
     */
     static base(p: String): String {
-        let end = p.length();
-        while end > 1 && p.charCodeAt(end - 1) == 47 {
+        let chars = p.split("");
+        let end = chars.length();
+        while end > 1 && chars[end - 1].charCodeAt(0) == 47 {
             end = end - 1;
         }
         if end == 0 {
             return "";
         }
-        if end == 1 && p.charCodeAt(0) == 47 {
+        if end == 1 && chars[0].charCodeAt(0) == 47 {
             return "/";
         }
         let cut = -1;
         let i = 0;
         while i < end {
-            if p.charCodeAt(i) == 47 {
+            if chars[i].charCodeAt(0) == 47 {
                 cut = i;
             }
             i = i + 1;
@@ -1315,14 +1316,15 @@ class Path {
     * println!(Path.ext("a/README"));
     */
     static ext(p: String): String {
-        let end = p.length();
-        while end > 1 && p.charCodeAt(end - 1) == 47 {
+        let chars = p.split("");
+        let end = chars.length();
+        while end > 1 && chars[end - 1].charCodeAt(0) == 47 {
             end = end - 1;
         }
         let cut = -1;
         let i = 0;
         while i < end {
-            if p.charCodeAt(i) == 47 {
+            if chars[i].charCodeAt(0) == 47 {
                 cut = i;
             }
             i = i + 1;
@@ -1330,7 +1332,7 @@ class Path {
         let dot = -1;
         let j = cut + 1;
         while j < end {
-            if p.charCodeAt(j) == 46 {
+            if chars[j].charCodeAt(0) == 46 {
                 dot = j;
             }
             j = j + 1;
@@ -1768,17 +1770,12 @@ fn writeBytesAsync(path: String, buf: ByteBuffer, mode: WriteMode): Promise<Resu
     if mode == WriteMode.Append {
         m = 3;
     }
-    let data: Array<Int> = [];
-    let i = 0;
-    while i < buf.length() {
-        data.push(buf.readUInt8(i));
-        i = i + 1;
-    }
     let wr = Promise.withResolvers<Result<Int, String>>();
     if __rnx_fs_pool_depth(0) > 0 {
         wr.resolve(writeBytes(path, buf, mode));
         return wr.promise;
     }
+    let data: Array<Int> = buf.toArray();
     Channel.byId(710000014).send(new FsWriteBytesReq(path, data, m, wr));
     let pool = ThreadPool.byId(710000001, fsWorkers());
     pool.submit((): Int => {

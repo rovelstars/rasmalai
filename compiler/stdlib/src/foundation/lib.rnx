@@ -441,7 +441,7 @@ extension String {
     * println!("rasmalai".startsWith("ras"));
     */
     fn startsWith(prefix: String): Bool {
-        return this.slice(0, prefix.length()) == prefix;
+        return this.indexOf(prefix) == 0;
     }
 
     /**
@@ -452,7 +452,8 @@ extension String {
     * println!("rasmalai".endsWith("ai"));
     */
     fn endsWith(suffix: String): Bool {
-        return this.slice(this.length() - suffix.length(), this.length()) == suffix;
+        let at = this.length() - suffix.length();
+        return at >= 0 && this.indexOf(suffix, at) == at;
     }
 
     /**
@@ -497,17 +498,19 @@ extension String {
         if target == "" {
             return this;
         }
-        let out = "";
+        let parts: Array<String> = [];
         let start = 0;
         while true {
             let at = this.indexOf(target, start);
             if at == -1 {
-                return out + this.slice(start, this.length());
+                parts.push(this.slice(start, this.length()));
+                return parts.join("");
             }
-            out = out + this.slice(start, at) + replacement;
+            parts.push(this.slice(start, at));
+            parts.push(replacement);
             start = at + target.length();
         }
-        return out;
+        return parts.join("");
     }
 
     /**
@@ -522,10 +525,16 @@ extension String {
             return "";
         }
         let out = "";
-        let i = 0;
-        while i < count {
-            out = out + this;
-            i = i + 1;
+        let piece = this;
+        let n = count;
+        while n > 0 {
+            if n % 2 == 1 {
+                out = out + piece;
+            }
+            n = n / 2;
+            if n > 0 {
+                piece = piece + piece;
+            }
         }
         return out;
     }
@@ -539,18 +548,20 @@ extension String {
     * println!("hello".toUpperCase());
     */
     fn toUpperCase(): String {
-        let out = "";
+        let parts: Array<String> = [];
+        let chars = this.split("");
         let i = 0;
-        while i < this.length() {
-            let c = this.charCodeAt(i);
+        while i < chars.length() {
+            let ch = chars[i];
+            let c = ch.charCodeAt(0);
             if c >= 97 && c <= 122 {
-                out = out + "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(c - 97, c - 96);
+                parts.push("ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(c - 97, c - 96));
             } else {
-                out = out + this.slice(i, i + 1);
+                parts.push(ch);
             }
             i = i + 1;
         }
-        return out;
+        return parts.join("");
     }
 
     /**
@@ -562,17 +573,19 @@ extension String {
     * println!("HeLLo".toLowerCase());
     */
     fn toLowerCase(): String {
-        let out = "";
+        let parts: Array<String> = [];
+        let chars = this.split("");
         let i = 0;
-        while i < this.length() {
-            let c = this.charCodeAt(i);
+        while i < chars.length() {
+            let ch = chars[i];
+            let c = ch.charCodeAt(0);
             if c >= 65 && c <= 90 {
-                out = out + "abcdefghijklmnopqrstuvwxyz".slice(c - 65, c - 64);
+                parts.push("abcdefghijklmnopqrstuvwxyz".slice(c - 65, c - 64));
             } else {
-                out = out + this.slice(i, i + 1);
+                parts.push(ch);
             }
             i = i + 1;
         }
-        return out;
+        return parts.join("");
     }
 }

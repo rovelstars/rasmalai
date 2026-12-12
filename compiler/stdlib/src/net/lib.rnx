@@ -65,7 +65,9 @@ import {
     fn __rnx_net_listener_close(handle: Int): Int,
     fn __rnx_net_listener_port(handle: Int): Int,
     fn __rnx_net_recv_get(handle: Int, idx: Int): Int,
+    fn __rnx_net_recv_array(handle: Int, n: Int): Array<Int>,
     fn __rnx_net_recv_or_wait(handle: Int, max: Int): Int,
+    fn __rnx_net_send_buf(handle: Int, bytes: Array<Int>): Int,
     fn __rnx_net_send_or_wait(handle: Int, byte: Int): Int,
     fn __rnx_net_take_error(handle: Int): Int,
     fn __rnx_reactor_bind_accept(handle: Int, task: Int): Int,
@@ -222,12 +224,7 @@ class TcpStream {
                 wr.reject("recv failed: " + __rnx_net_error_text(h));
                 return;
             }
-            let out: Array<Int> = [];
-            let i = 0;
-            while i < n {
-                out.push(__rnx_net_recv_get(h, i));
-                i = i + 1;
-            }
+            let out: Array<Int> = __rnx_net_recv_array(h, n);
             wr.resolve(out);
         };
         let task = __rnx_sched_register(done);
@@ -266,15 +263,10 @@ class TcpStream {
         let h = this.handle;
         let wr = Promise.withResolvers<Int>();
         let done = (unused: Any, flag: Int): Void => {
-            let total = 0;
-            let n = bytes.length();
-            while total < n {
-                let r = __rnx_net_send_or_wait(h, bytes[total]);
-                if r < 0 {
-                    wr.reject("send failed: " + __rnx_net_error_text(h));
-                    return;
-                }
-                total = total + 1;
+            let total = __rnx_net_send_buf(h, bytes);
+            if total < 0 {
+                wr.reject("send failed: " + __rnx_net_error_text(h));
+                return;
             }
             wr.resolve(total);
         };
