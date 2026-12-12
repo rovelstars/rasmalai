@@ -89,6 +89,10 @@ export default {
 }
 ```
 
+`target.*` reads the target selected for the operation. `rnx build --target <triple>` and `rnx lock --target <triple>` evaluate the manifest for that triple, so `target.os == "windows"` follows the triple being built or locked, not the machine running `rnx`. When no target is selected, the manifest evaluates for the host target: the single entry in `project.targets` when there is one, otherwise the host triple. `rnx check` and the language server validate the manifest for every built-in target, and a problem that only appears for one target is reported with that target's triple in the message.
+
+Commands that edit a manifest keep the source text. `rnx add` inserts or replaces the one dependency entry it changes and leaves computed expressions, comments, and formatting in place. When the entry it must change is computed (for example `dependencies` is a `const` reference rather than an object literal), the command fails with `E108` and leaves the file untouched instead of rewriting it to plain values. The generated form is still used for a brand-new manifest from `rnx init`, and publishing removes the generated `tasks` and `bindgen` fields from the source text, keeping everything else as written.
+
 ### Profiles
 
 The top-level `profiles` key holds build settings for one invocation. It is not called `env`, because `env` already means the target ABI environment (`target.env`) and the process environment. A manifest without `profiles` behaves as `default: {}`, so existing projects keep their current settings.
@@ -274,20 +278,20 @@ export default {
 }
 ```
 
-After publishing, run `rnx bridge pin <digest>` to write the index digest into `rust.artifactDigest` in `Project.deplock`. On the next build rnx checks the local cache first, then fetches the index by that digest, selects the layer set by full target triple, and verifies every manifest and blob hash. A matching artifact supplies the static archive, the dev shared library, and the generated wrappers. No local `cargo` or `rustc` is needed. If the recorded rustc version, LLVM version, request set, lock digest, or surface digests differ, rnx prints a notice and builds the bridge locally instead. The CLI and JIT paths do not need a system LLVM install; released binaries bundle it.
+After publishing, run `rnx lock --pin-bridge <digest>` to write the index digest into `rust.artifactDigest` in `Project.deplock`. On the next build rnx checks the local cache first, then fetches the index by that digest, selects the layer set by full target triple, and verifies every manifest and blob hash. A matching artifact supplies the static archive, the dev shared library, and the generated wrappers. No local `cargo` or `rustc` is needed. If the recorded rustc version, LLVM version, request set, lock digest, or surface digests differ, rnx prints a notice and builds the bridge locally instead. The CLI and JIT paths do not need a system LLVM install; released binaries bundle it.
 
 Bridge indexes carry one manifest per target and four layers per target: `librnx_rust_bridge.a`, `librnx_rust_bridge.so`, `wrappers.tar.gz`, and `bridge.json`. The annotations are `kind=binary`, `role=rust-bridge`, the full target triple, a generator string, an upstream request/lock digest, and a target-independent graph digest used to reject mixed builds.
 
 Publishers stage and publish with these commands:
 
 ```sh
-rnx bridge stage --target x86_64-unknown-linux-gnu
-rnx bridge publish --repo ghcr.io/org/rust-bridge
-rnx bridge pin <digest printed by publish>
-rnx bridge verify ./bridge-index
+rnx publish bridge --stage-only --target x86_64-unknown-linux-gnu
+rnx publish bridge --repo ghcr.io/org/rust-bridge
+rnx lock --pin-bridge <digest printed by publish bridge>
+rnx publish bridge --verify-only ./bridge-index
 ```
 
-`rnx bridge stage` builds the canonical release bridge and stages the four layers. `rnx bridge publish` requires one complete layer set for each of the five v1 targets; `--allow-partial` is for local testing only. It accepts `--push-url`, `--token`, and `--username`, or the matching `RNX_OCI_PUSH_*` environment variables. `--dry-run` writes the assembled index under `.rnx-cache/publish-bridge/index/` instead of pushing. `rnx bridge verify <dir>` needs `index.json` and `digest.txt` in that directory and checks the index offline; `--target` checks one target. The CI farm builds and verifies every target, publishes the index to `ghcr.io/rovelstars/rnx-bridge`, and makes that image public. The publish step reports the index digest, which consumers record with `rnx bridge pin`.
+`rnx publish bridge --stage-only` builds the canonical release bridge for one target and stages the four layers. `rnx publish bridge` stages any target that is not already staged, assembles and verifies the index, then pushes it. It requires one complete layer set for each of the five v1 targets; `--allow-partial` publishes only the staged targets and is for local testing only, and `--target` stages and publishes only that one target. It accepts `--push-url`, `--token`, and `--username`, or the matching `RNX_OCI_PUSH_*` environment variables. `--dry-run` writes the assembled index under `.rnx-cache/publish-bridge/index/` instead of pushing, and `--pin` records the resulting index digest in this project's `Project.deplock`. `rnx publish bridge --verify-only <dir>` needs `index.json` and `digest.txt` in that directory and checks the index offline; `--target` checks one target. The CI farm builds and verifies every target, publishes the index to `ghcr.io/rovelstars/rnx-bridge`, and makes that image public. The publish step reports the index digest, which consumers record with `rnx lock --pin-bridge`.
 
 rustdoc JSON supplies the public surface and inline doc comments. Function and method names convert to camelCase, types to PascalCase, and monomorphizations get deterministic suffixes on bridge symbols and free functions. The monomorph set is inferred from rustdoc JSON before wrappers are generated, so no manual declaration is needed. `rnx build` then emits C exports only for the native symbols the compiled program calls, which keeps the generated bridge shim small. All bridge builds share one global Cargo target directory, so upstream crates compile once per machine and only the shim changes when a program uses a different set of Rust calls. Generic opaque classes are different: when more than one monomorph is available, rnx generates one generic class and the call site picks the monomorph from the argument types. Generated wrapper files are content-addressed in the global cache: generic surfaces under `~/.cache/rnx/bridge-surfaces/<digest>/` and per-build namespaces under `~/.cache/rnx/bridge-builds/<digest>/`. The project cache holds a `wrapper-layout` marker at `.rnx-cache/rust-bridge/<key>/wrapper-layout` that records which build digest that key uses; `Project.deplock` records the surface digests. An import of a `rust:` dependency name resolves to its thin shim in `bridge-builds/<digest>/`, which re-exports from the merged `bridge.rnx` for that digest. The raw per-module fragments in `bridge-wrappers/<digest>/` are not valid modules on their own, because they call names declared in sibling modules. `rnx lock` marks every declared `rust:` dependency as used, so adding a dependency after lock still gives `rnx build` a shim to resolve. So `import { addNumbers } from "probe"` calls the Rust function directly.
 
@@ -620,6 +624,51 @@ println!(m.get("ore"), v.length());
 ```
 
 Bare and scoped specifiers name registry or path dependencies from the nearest `Project.config`: `"pkg"` loads that package's entry, `"pkg/sub"` loads `src/sub.rnx` inside it, and `"@scope/pkg"` checks the matching scoped registry first. Transitive dependencies resolve against each package's own manifest; diamond imports parse once, deduplicated by canonical path.
+
+### Data imports
+
+A default import can also bind a parsed JSON or TOML file, read once at build time:
+
+```rnx
+import settings from json "./settings.json";
+import cfg from toml "./cfg.toml";
+
+println!(settings.get("port") ?? 0, cfg.get("title") ?? "?");
+```
+
+The file is parsed during compilation and the binding holds the parsed value. No file is opened when the program runs, and editing the data file rebuilds the importing module. JSON objects become `Map` values with byte-sorted keys, arrays become arrays, and a repeated key keeps its last value, matching `JSON.parse` from `@std/json`. A JSON number with no fraction and no exponent is an `Int` up to the signed 64-bit range; every other number is a `Float`. TOML tables become `Map` values, and TOML datetimes become `String` values in their written form. Non-finite TOML floats (`inf`, `nan`) are rejected.
+
+Only the default form works: `import { x } from json ...`, `import * ...`, and re-exports of a data file are `E108` errors, and a data import in `Project.config` stays an error, since configuration files take no imports at all. The binding is local to the importing file, so another file that needs the same data imports it again. Paths are relative to the importing file. Absolute paths, paths that escape the package root, missing files, files over 1 MiB, documents nested deeper than 64 levels, and parse errors all fail the build with `E108` at the import. There is no `.json` or `.toml` module probing: the path names the data file itself.
+
+### Shim files and Rust imports
+
+A project can declare one shim file in `Project.config`:
+
+```text
+shims: "src/shims.rnx"
+```
+
+The shim file is an ordinary Rasmalai module. Its extra feature is one more import source, `rust`, which names a Rust crate path instead of a file:
+
+```rnx
+import { Rect, Affine } from rust "vello_cpu::kurbo"
+import { fn fromRgba8(r: U8, g: U8, b: U8, a: U8): Color as Color.fromRgba8 } from rust "vello_cpu::peniko"
+export * from rust "vello_cpu::kurbo"
+```
+
+`rust` is a contextual word in import sources only; it reserves nothing, so `let rust = 1` still works anywhere else. A type import (first form) asks the bridge harvest to include that Rust type under the imported name (`Rect as Square` renames it). A function import (second form) is a signature only: there are no bodies in a shim file. When the alias contains a dot, the function becomes a member of the named type and must return that type (or `Option` or `Result` of it). Without a dotted alias the import names a free function. `export * from rust "..."` asks for the public items reachable through that re-export path.
+
+`rnx lock` loads the shim file (the path stays inside the project tree) and validates every import against the rustdoc of the declared `rust:` dependencies before generating the bridge. An unknown crate path, a type that does not exist through that path, a missing Rust function, or a signature whose parameter or return types differ from rustdoc is an `E108` at the shim import. Valid imports feed the same harvest as the `opaquePaths` and constructor entries in `Project.config`, so a shim import and a config entry for the same type name the same generated class. The shim file also compiles as part of the project, and user code can import it like any other module in the package.
+
+Three commands work on the shim file:
+
+```text
+rnx bridge shim check       validate the imports against rustdoc, one line per import
+rnx bridge shim suggest     print candidate imports for unsupported bridge items
+rnx bridge shim draft       append those candidates to the shim file
+```
+
+`check` prints `OK` per import and exits non-zero on the first error. `suggest` and `draft` read the unsupported records from the last `rnx lock` (`.rnx-cache/rust-bridge`); with no records they tell you to run `rnx lock` first. `draft` takes optional crate paths to limit which items it appends, and it never appends an import that is already declared.
 
 ## Lockfiles and workspaces
 

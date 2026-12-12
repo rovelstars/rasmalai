@@ -31,6 +31,7 @@ const STD_TOPS = [
 	'web',
 	'net',
 	'json',
+	'regex',
 	'io',
 	'log',
 	'uefi',

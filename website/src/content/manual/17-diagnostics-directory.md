@@ -131,6 +131,7 @@ After, with `native_trace` on and `--backtrace=on`, the same failure shows both 
 | `E122` | error | comptime sandbox or file-input violation (`EmbedBytes!` path, foreign call, I/O in build-time code) | keep comptime pure: literals, type info, and `EmbedBytes!` bytes only |
 | `E123` | error | a `StaticAssert!` condition is false or not constant | fix the asserted expression or drop the assertion |
 | `E124` | error | a target pack is missing, corrupt, or does not match the lock | run `rnx sysroot add <triple>` to install the target pack, or `rnx sysroot verify <triple>` to rehash an installed one |
+| `E125` | error | a string literal passed to `Pattern.compile` or `Pattern.tryCompile` is not a valid regular expression | fix the pattern, or build it at run time and check the `Err` from `tryCompile` |
 
 The `E108` declaration rule, corrected:
 

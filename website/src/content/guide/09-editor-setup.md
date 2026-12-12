@@ -6,7 +6,7 @@ icon: "Monitor"
 
 # Editor setup
 
-Reading code in a plain text box gets old fast. Every editor integration talks to the same server (`rnx lsp` over stdio), which typechecks your open files on every change and pushes back errors and lint warnings with their `E`/`L` codes. The fastest way to get it running is the setup command:
+Reading code in a plain text box gets old fast. Every editor integration talks to the same server (`rnx lsp` over stdio), which typechecks your open files on every change and pushes back errors and lint warnings with their `E`/`L` codes. Start with the setup command for your editor, which configures VS Code, Helix, and Neovim for you and prints the manual steps for Zed:
 
 ```sh
 rnx setup vscode   # or: zed, helix, neovim
@@ -18,7 +18,7 @@ rnx setup vscode   # or: zed, helix, neovim
 rnx --version
 ```
 
-Each `rnx setup <editor>` prints exactly what it changed and what to do next. Unknown names fail with the supported list, so `rnx setup emacs` tells you the four it knows. The rest of this page shows what the command does per editor, so you can also do it by hand, or understand what the command did to your config.
+Each `rnx setup <editor>` prints what it changed (or, for Zed, the steps to follow) and what to do next. Unknown names fail with the supported list, so `rnx setup emacs` tells you the four it knows. The rest of this page shows what the command does per editor, so you can also do it by hand, or understand what the command did to your config.
 
 Before blaming the editor, check that the server answers on its own. Typecheck a file straight from the terminal:
 
@@ -50,7 +50,7 @@ npx vsce package
 code --install-extension rasmalai-*.vsix
 ```
 
-The extension activates on `*.rnx` files and starts `rnx lsp` with `rnx` from `PATH`. If your binary lives elsewhere, point it at the right one in settings:
+The extension activates on `*.rnx`, `Project.config`, and `Project.deplock` files and starts `rnx lsp` with `rnx` from `PATH`. If your binary lives elsewhere, point it at the right one in settings:
 
 ```json
 {
@@ -63,12 +63,12 @@ Reload the window after installing, then open a `.rnx` file. Hover, go-to-defini
 ## <img src="https://zed.dev/favicon_black_64.png" alt="Zed" width="20" height="20" class="harness-logo harness-only-light" /><img src="https://zed.dev/favicon_white_64.png" alt="Zed" width="20" height="20" class="harness-logo harness-only-dark" /> Zed
 
 ```sh
-rnx setup zed
+git clone https://github.com/renhiyama/rasmalai-ext
 ```
 
-Zed has no registry package for Rasmalai, so setup is a dev extension. The command prints these steps with the exact checkout path:
+The Zed extension lives in its own repository, `renhiyama/rasmalai-ext` (version 0.4.0), and it is not in the Zed registry. Install it as a dev extension from a clone of that repository:
 
-1. Open Zed, then Extensions → Install Dev Extension, and select `editors/zed` in your Rasmalai checkout.
+1. Clone the repository (above), then open the Extensions page in Zed (Ctrl+Shift+X, or Zed → Extensions from the menu bar). Click **Install Dev Extension** (or run the `zed: install dev extension` action) and select the root folder of the clone, the directory that contains `extension.toml`. Building it the first time needs Rust from rustup; Zed downloads the wasm target and wasi-sdk on its own. If you already have a Rasmalai checkout, its `editors/zed` directory is the same extension.
 2. Add the language server to `~/.config/zed/settings.json`:
 
 ```json
@@ -78,7 +78,10 @@ Zed has no registry package for Rasmalai, so setup is a dev extension. The comma
 }
 ```
 
-3. Confirm `rnx` is on `PATH`, restart Zed, and open a `.rnx` file.
+3. Confirm `rnx` is on `PATH`, restart Zed, and open a `.rnx` file. `.rnx`, `Project.config`, and `Project.deplock` all open as Rasmalai, with syntax highlighting and the `rnx lsp` language server attached.
+4. File icons are opt-in. Run `icon theme selector: toggle` from the command palette and pick `Rasmalai` (dark) or `Rasmalai Light`. Until you pick one, Rasmalai files show Zed's default icon; highlighting and the language server work either way.
+
+`rnx setup zed` still prints the older checkout steps, pointing at `editors/zed` in a Rasmalai checkout. The steps above install the published extension source instead.
 
 ## File icons
 
@@ -88,15 +91,20 @@ website logo (`website/static/favicon.svg`, copied for packaging into
 Rasmalai fall back as follows:
 
 - **VS Code**: the Rasmalai extension ships a minimal `Rasmalai Icons`
-  file-icon theme covering `.rnx` only. Pick it in
-  File → Preferences → File Icon Theme when your main theme shows a
-  generic icon. It is a fallback, not a full theme: it styles `.rnx`
-  files and leaves everything else to VS Code defaults.
-- **Zed**: extensions cannot ship custom file icons. Zed renders its
-  built-in generic icon and there is nothing to configure. Upstream
-  icon support is the only fix; the canonical SVG above is what to
-  point it at.
-- **Helix / Neovim**: terminal UIs have no file icons to theme.
+  file-icon theme covering `.rnx` files and, with a small sliders badge
+  added to the same artwork, `Project.config` and `Project.deplock`.
+  Pick it in File → Preferences → File Icon Theme when your main theme
+  shows a generic icon. It is a fallback, not a full theme: it styles
+  Rasmalai files and leaves everything else to VS Code defaults.
+- **Zed**: the extension ships a `Rasmalai` icon theme (dark and light)
+  with the same two icons. Icon themes are opt-in: run
+  `icon theme selector: toggle` from the command palette and pick
+  `Rasmalai` (dark) or `Rasmalai Light`. Files the theme does not cover
+  fall back to Zed's built-in default icons.
+- **Helix**: no file icon system, so Rasmalai files show without a
+  special icon.
+- **Neovim**: the plugin registers icons with `nvim-web-devicons` when
+  that plugin is installed; without it, no file icons.
 
 ## <img src="https://cdn.jsdelivr.net/npm/simple-icons@latest/icons/helix.svg" alt="Helix" width="20" height="20" class="harness-logo harness-inv" /> Helix
 

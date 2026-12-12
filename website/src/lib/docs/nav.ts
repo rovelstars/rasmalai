@@ -199,6 +199,7 @@ export const STDLIB = [
 	'web',
 	'net',
 	'json',
+	'regex',
 	'io',
 	'log',
 	'uefi',

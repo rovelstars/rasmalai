@@ -33,7 +33,7 @@ You should see `rnx <version>` on the first line, followed by the build record: 
 The installer also seeds the standard library into the global cache (`~/.cache/rnx`, or `$RNX_CACHE_HOME` when set) by running `rnx download` for you. The `rnx` binary itself carries no library sources: every `@std/*` import resolves from that cache, so the first build after a fresh install works with no extra step. If you installed while offline, the installer warns instead of failing. Run `rnx download` once you are online, or `rnx doctor --repair-std` to check and repair the cache at any time.
 
 > [!TIP]
-> Not ready to install? Every example in this guide runs in the browser Playground with no setup at all. Installing is still worth it: the real toolchain adds files, packages, and tests.
+> Not ready to install? Almost every example in this guide runs in the browser Playground with no setup at all. A few need a local install because the playground cannot start child processes or use the network; those examples say so where they appear. Installing is still worth it: the real toolchain adds files, packages, and tests.
 
 ## Your first program
 

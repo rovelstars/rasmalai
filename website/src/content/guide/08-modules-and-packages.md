@@ -118,7 +118,7 @@ let out = Process.run("echo", ["hello"]);
 println!(out.exitCode, out.stdoutText().contains("hello"));
 ```
 
-On a Linux box that prints something like `linux 16` followed by `0 true`. That is exit code zero, and yes, the output contained "hello".
+This example is local-only. The browser playground cannot start child processes, so `Process.run` does not work there (a full OS mode for the playground is not yet available). Run it with a local install instead. On a Linux box that prints something like `linux 16` followed by `0 true`. That is exit code zero, and yes, the output contained "hello".
 
 ## The project manifest
 
@@ -174,5 +174,5 @@ tests: 1 passed, 0 failed in 0.14 ms
 
 You now have the whole working language. Two directions remain:
 
-- **Build something real**: the [standard library docs](/docs/@std/simd/overview) cover every module, and the [Playground](/playground) runs everything in your browser.
+- **Build something real**: the [standard library docs](/docs/@std/simd/overview) cover every module, and the [Playground](/playground) runs code in your browser. Process-spawning examples such as the one above still need a local install.
 - **Understand the machinery**: the [Language Manual](/manual) covers the numeric model, deterministic ARC, protocols, concurrency, and the toolchain spec, normatively.

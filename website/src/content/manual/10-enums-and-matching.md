@@ -86,6 +86,31 @@ println!(area(Shape.Rect(3.0, 4.0)));
 
 Guards narrow a case further (`case .Circle(r) if r > 0`) and observe payload bindings; `default` catches everything the listed patterns miss. Payload arity is checked at construction: `Circle(1.0, 2.0)` against a one-payload variant fails immediately.
 
+## Union types
+
+`A | B` in a type position is shorthand for a small generated enum. It works in parameter, return, `let`, and field annotations, and inside `Array<...>`. The `|` operator in an expression still means bitwise or.
+
+Each distinct member list in a program becomes one generated enum. Its variants are named after the member types: `String | Int | Bool` gets variants `String`, `Int`, and `Bool`, each carrying a value of that type. Assigning a member value to a union variable wraps it in the matching variant, and `switch` unwraps it again. Member order matters for identity: `Int | String` and `String | Int` are different generated enums. Nested unions flatten, so `(Int | String) | Bool` is the same generated enum as `Int | String | Bool`.
+
+```rnx
+fn describe(v: String | Int | Bool): String {
+    switch v {
+        case .String(s): return "text:" + s;
+        case .Int(n): return "int";
+        case .Bool(b): return "bool";
+    }
+}
+
+println!(describe("cfg"), describe(42), describe(true));
+if describe(42) is String {
+    println!("text");
+}
+```
+
+Pattern bindings carry the member type, so `n` in `.Int(n)` is an `Int` and arithmetic works on it directly. `case is Int:` matches the same variant, and `x is Int` narrows `x` to `Int` in the guarded block. A `switch` that misses a variant fails at compile time naming the missing case, exactly as with a declared enum.
+
+There are limits. A union member cannot be a function type, a tuple type, a nullable type, `Void`, or `Any`. A union cannot appear inside a generic declaration or inside another type's arguments, `Array<...>` aside: `Map<String, Int | String>` is an error, while `Array<Int | Float>` is fine. There is no syntax for naming a union and reusing the name; when a shape needs a name, declare an enum. Each assignment into a union allocates one enum value to hold the tag and payload, so this form suits values that cross boundaries, such as configuration and parsed input. Inside a hot loop over plain numbers, a member-typed array does the same work without the allocation.
+
 ## Matching beyond enums
 
 The same statement matches literal ranges and dispatches on error values. Type tests use `if value is Type`, which branches on the runtime type, including the payload bound in a `catch` block, where a passing test narrows the binding so fields are accessible:
