@@ -1,7 +1,7 @@
 use super::*;
 use diagnostics::{Code, Diagnostic, Span};
 use frontend::ast as A;
-use std::collections::{BTreeMap};
+use std::collections::BTreeMap;
 
 impl<'a> Builder<'a> {
     pub(super) fn closure_ret_seed(
@@ -36,7 +36,10 @@ impl<'a> Builder<'a> {
             && g.ret.args[0].tuple.is_empty()
             && g.ret.args[0].path.len() == 1
             && g.tparams.iter().any(|p| p == &g.ret.args[0].path[0])
-            && !matches!(r, LirType::Any | LirType::Array(_) | LirType::Tuple(_) | LirType::Enum(_))
+            && !matches!(
+                r,
+                LirType::Any | LirType::Array(_) | LirType::Tuple(_) | LirType::Enum(_)
+            )
             && seed.get(&g.ret.args[0].path[0]).is_none()
         {
             seed.insert(g.ret.args[0].path[0].clone(), r);
@@ -90,7 +93,12 @@ impl<'a> Builder<'a> {
         };
         for (i, (_, pt)) in g.params.iter().enumerate() {
             let Some(a) = argv.get(i + off) else { continue };
-            let actual = self.func.locals.get(*a as usize).cloned().unwrap_or(LirType::Any);
+            let actual = self
+                .func
+                .locals
+                .get(*a as usize)
+                .cloned()
+                .unwrap_or(LirType::Any);
             if let Err(msg) = self.unify_generic(&g.tparams, pt, &actual, &mut subst) {
                 return Err(self.err(Code::E108, msg, span));
             }
@@ -122,10 +130,33 @@ impl<'a> Builder<'a> {
             let short = n.rsplit('.').next().unwrap_or(n);
             let known_prim = matches!(
                 short,
-                "Int" | "Int64" | "Int32" | "Int16" | "Int8" | "UInt" | "UInt64" | "UInt32"
-                    | "UInt16" | "UInt8" | "Byte" | "Short" | "Float" | "Float32" | "FastFloat"
-                    | "FastFloat32" | "Bool" | "String" | "Char" | "Array" | "Range" | "Any"
-                    | "Pointer" | "Address" | "Void" | "Vec4f" | "Vec4i"
+                "Int"
+                    | "Int64"
+                    | "Int32"
+                    | "Int16"
+                    | "Int8"
+                    | "UInt"
+                    | "UInt64"
+                    | "UInt32"
+                    | "UInt16"
+                    | "UInt8"
+                    | "Byte"
+                    | "Short"
+                    | "Float"
+                    | "Float32"
+                    | "FastFloat"
+                    | "FastFloat32"
+                    | "Bool"
+                    | "String"
+                    | "Char"
+                    | "Array"
+                    | "Range"
+                    | "Any"
+                    | "Pointer"
+                    | "Address"
+                    | "Void"
+                    | "Vec4f"
+                    | "Vec4i"
             );
             let known = known_prim
                 || self.module.class_index.contains_key(n)
@@ -199,9 +230,18 @@ impl<'a> Builder<'a> {
         for (a, want) in args.iter().zip(f.params.iter()) {
             let (v, _) = self.lower_expr(&a.value.node, a.value.span)?;
             self.deny_tuple(v, "as a foreign call argument", a.value.span)?;
-            let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+            let vt = self
+                .func
+                .locals
+                .get(v as usize)
+                .cloned()
+                .unwrap_or(LirType::Any);
             match &vt {
-                LirType::I64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Pointer(_) => {}
+                LirType::I64
+                | LirType::I8
+                | LirType::F64(_)
+                | LirType::Bool
+                | LirType::Pointer(_) => {}
                 LirType::Closure if matches!(want, LirType::Any) => {}
                 _ => {
                     return self.fail(self.err(
@@ -214,21 +254,33 @@ impl<'a> Builder<'a> {
             argv.push(self.coerce_to_slot(v, want, a.value.span));
         }
         if f.ret == LirType::Void {
-            self.emit(Instr::Call { span,
+            self.emit(Instr::Call {
+                span,
                 dsts: vec![],
                 err: None,
-                target: CallTarget::Foreign { lib: f.lib.clone(), symbol: f.symbol.clone() },
+                target: CallTarget::Foreign {
+                    lib: f.lib.clone(),
+                    symbol: f.symbol.clone(),
+                },
                 args: argv,
             });
             let dst = self.local(LirType::Null);
-            self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+            self.emit(Instr::Const {
+                span,
+                dst,
+                lit: Lit::Null,
+            });
             return Ok((dst, Simple::Other));
         }
         let dst = self.local(f.ret.clone());
-        self.emit(Instr::Call { span,
+        self.emit(Instr::Call {
+            span,
             dsts: vec![dst],
             err: None,
-            target: CallTarget::Foreign { lib: f.lib.clone(), symbol: f.symbol.clone() },
+            target: CallTarget::Foreign {
+                lib: f.lib.clone(),
+                symbol: f.symbol.clone(),
+            },
             args: argv,
         });
         Ok((dst, simple_of(&f.ret)))
@@ -238,12 +290,14 @@ impl<'a> Builder<'a> {
         ci: usize,
         args: &[A::CallArg],
         span: Span,
-    ) -> Result<(Local, Simple), Diagnostic> {        let obj = self.local(LirType::Obj(self.module.classes[ci].name.clone()));
-        self.emit(Instr::ObjNew { span, 
-                    dst: obj,
-                    class: ci,
-                    instance_size: instance_size(self.module.classes[ci].fields.len()),
-                });
+    ) -> Result<(Local, Simple), Diagnostic> {
+        let obj = self.local(LirType::Obj(self.module.classes[ci].name.clone()));
+        self.emit(Instr::ObjNew {
+            span,
+            dst: obj,
+            class: ci,
+            instance_size: instance_size(self.module.classes[ci].fields.len()),
+        });
         let cname = self.module.classes[ci].name.clone();
         let save_self = self.self_local;
         self.self_local = Some(obj);
@@ -255,7 +309,10 @@ impl<'a> Builder<'a> {
             if let Some(pi) = self.module.classes[ci].parent {
                 let pname = self.module.classes[pi].name.clone();
                 if let Some(pid) = self.module.fn_index.get(&format!("{pname}.init")).copied() {
-                    let n = self.module.functions[pid].sig_params.len().saturating_sub(1);
+                    let n = self.module.functions[pid]
+                        .sig_params
+                        .len()
+                        .saturating_sub(1);
                     if n > 0 {
                         r = Err(self.err(Code::E108, format!("`{cname}` must define `init` calling `super(...)`: base `{pname}.init` requires arguments"), span));
                     } else {
@@ -295,7 +352,10 @@ impl<'a> Builder<'a> {
                     if fi >= nfields {
                         r = Err(self.err(
                             Code::E108,
-                            format!("`{cname}` takes {nfields} arguments but {} were given", args.len()),
+                            format!(
+                                "`{cname}` takes {nfields} arguments but {} were given",
+                                args.len()
+                            ),
                             a.value.span,
                         ));
                         break;
@@ -303,7 +363,10 @@ impl<'a> Builder<'a> {
                     if mapped[fi].is_some() {
                         r = Err(self.err(
                             Code::E108,
-                            format!("`{cname}` field `{}` is set twice", self.module.classes[ci].fields[fi].name),
+                            format!(
+                                "`{cname}` field `{}` is set twice",
+                                self.module.classes[ci].fields[fi].name
+                            ),
                             a.value.span,
                         ));
                         break;
@@ -334,7 +397,12 @@ impl<'a> Builder<'a> {
                         match self.lower_arg_with_slot(&slot, a) {
                             Ok((v, _)) => {
                                 let v = self.coerce_to_slot(v, &slot, a.value.span);
-                                self.emit(Instr::SetField { span,  obj, field: fi, value: v })
+                                self.emit(Instr::SetField {
+                                    span,
+                                    obj,
+                                    field: fi,
+                                    value: v,
+                                })
                             }
                             Err(e) => {
                                 r = Err(e);
@@ -360,7 +428,11 @@ impl<'a> Builder<'a> {
         if let Some(id) = self.module.fn_index.get(&format!("{cname}.init")).copied() {
             let mname = format!("{cname}.init");
             let needs_resolve = args.iter().any(|a| a.name.is_some())
-                || self.param_info.get(&mname).map(|p| p.iter().any(|(_, d)| d.is_some())).unwrap_or(false);
+                || self
+                    .param_info
+                    .get(&mname)
+                    .map(|p| p.iter().any(|(_, d)| d.is_some()))
+                    .unwrap_or(false);
             let mut argv = vec![obj];
             if needs_resolve {
                 let (rv, _) = self.resolve_call_args(id, args, span)?;
@@ -533,17 +605,32 @@ impl<'a> Builder<'a> {
         }
         Ok((obj, Simple::Other))
     }
-    pub(super) fn lower_field_defaults(&mut self, cname: &str, obj: Local) -> Result<(), Diagnostic> {
+    pub(super) fn lower_field_defaults(
+        &mut self,
+        cname: &str,
+        obj: Local,
+    ) -> Result<(), Diagnostic> {
         let defaults = self.defaults.get(cname).cloned().unwrap_or_default();
         for (field, expr) in defaults {
             let (v, _) = self.lower_expr(&expr.node, expr.span)?;
-            let (fi, slot) = self.module.classes
+            let (fi, slot) = self
+                .module
+                .classes
                 .iter()
                 .find(|c| c.name == cname)
-                .and_then(|c| c.field_index.get(&field).map(|fi| (*fi, c.fields[*fi].ty.clone())))
+                .and_then(|c| {
+                    c.field_index
+                        .get(&field)
+                        .map(|fi| (*fi, c.fields[*fi].ty.clone()))
+                })
                 .ok_or_else(|| self.err(Code::E108, format!("lost field `{field}`"), expr.span))?;
             let v = self.coerce_to_slot(v, &slot, expr.span);
-            self.emit(Instr::SetField { span: expr.span, obj, field: fi, value: v });
+            self.emit(Instr::SetField {
+                span: expr.span,
+                obj,
+                field: fi,
+                value: v,
+            });
         }
         Ok(())
     }
@@ -560,12 +647,12 @@ impl<'a> Builder<'a> {
                 }
                 let (o, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
                 let dst = self.local(LirType::GenRef(None));
-                self.emit(Instr::GenRefOf { span,  dst, obj: o });
+                self.emit(Instr::GenRefOf { span, dst, obj: o });
                 Ok((dst, Simple::Other))
             }
             "empty" => {
                 let dst = self.local(LirType::GenRef(None));
-                self.emit(Instr::GenRefEmpty { span,  dst });
+                self.emit(Instr::GenRefEmpty { span, dst });
                 Ok((dst, Simple::Other))
             }
             _ => self.fail(self.err(Code::E108, format!("unknown `GenRef.{field}`"), span)),
@@ -586,7 +673,11 @@ impl<'a> Builder<'a> {
             lanes.push(self.lower_expr(&a.value.node, a.value.span)?.0);
         }
         for (i, l) in lanes.iter().enumerate() {
-            let want = if kind == VecKind::F { LirType::F64(FloatKind::Strict) } else { LirType::I64 };
+            let want = if kind == VecKind::F {
+                LirType::F64(FloatKind::Strict)
+            } else {
+                LirType::I64
+            };
             let got = self.func.locals[*l as usize].clone();
             let ok = match (&want, &got) {
                 (LirType::F64(_), LirType::F64(_)) => true,
@@ -596,13 +687,23 @@ impl<'a> Builder<'a> {
             if !ok {
                 return self.fail(self.err(
                     Code::E108,
-                    format!("`{name}` lane {} needs {}, got {}", i, lane_ty_name(kind), ty_name(&got)),
+                    format!(
+                        "`{name}` lane {} needs {}, got {}",
+                        i,
+                        lane_ty_name(kind),
+                        ty_name(&got)
+                    ),
                     args[i].value.span,
                 ));
             }
         }
-        let dst = self.local(if kind == VecKind::F { LirType::Vec4f } else { LirType::Vec4i });
-        self.emit(Instr::VecNew { span, 
+        let dst = self.local(if kind == VecKind::F {
+            LirType::Vec4f
+        } else {
+            LirType::Vec4i
+        });
+        self.emit(Instr::VecNew {
+            span,
             dst,
             kind,
             x: lanes[0],
@@ -631,7 +732,13 @@ impl<'a> Builder<'a> {
         };
         let builtin = |this: &mut Self, name: &str, argv: Vec<Local>| {
             let dst = this.local(LirType::F64(FloatKind::Strict));
-            this.emit(Instr::Call { span,  dsts: vec![dst], err: None, target: CallTarget::Builtin(name.to_string()), args: argv });
+            this.emit(Instr::Call {
+                span,
+                dsts: vec![dst],
+                err: None,
+                target: CallTarget::Builtin(name.to_string()),
+                args: argv,
+            });
             (dst, Simple::Strict)
         };
         match field {
@@ -641,7 +748,14 @@ impl<'a> Builder<'a> {
                 }
                 let v = float_arg(self, &args[0])?;
                 let dst = self.local(LirType::Bool);
-                self.emit(Instr::Cmp { span,  op: CmpOp::NotEq, kind: NumKind::Float(FloatKind::Strict), dst, lhs: v, rhs: v });
+                self.emit(Instr::Cmp {
+                    span,
+                    op: CmpOp::NotEq,
+                    kind: NumKind::Float(FloatKind::Strict),
+                    dst,
+                    lhs: v,
+                    rhs: v,
+                });
                 Ok((dst, Simple::Other))
             }
             "nan" => {
@@ -700,12 +814,25 @@ impl<'a> Builder<'a> {
         if !ok {
             return self.fail(self.err(
                 Code::E108,
-                format!("`{name}.splat` needs {}, got {}", lane_ty_name(kind), ty_name(&got)),
+                format!(
+                    "`{name}.splat` needs {}, got {}",
+                    lane_ty_name(kind),
+                    ty_name(&got)
+                ),
                 args[0].value.span,
             ));
         }
-        let dst = self.local(if kind == VecKind::F { LirType::Vec4f } else { LirType::Vec4i });
-        self.emit(Instr::VecSplat { span,  dst, kind, val: v });
+        let dst = self.local(if kind == VecKind::F {
+            LirType::Vec4f
+        } else {
+            LirType::Vec4i
+        });
+        self.emit(Instr::VecSplat {
+            span,
+            dst,
+            kind,
+            val: v,
+        });
         Ok((dst, Simple::Other))
     }
     pub(super) fn lower_string_method(
@@ -715,17 +842,39 @@ impl<'a> Builder<'a> {
         argv: Vec<Local>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
-        let builtin = |this: &mut Self, name: &str, args: Vec<Local>, ret: LirType, simple: Simple, span: Span| {
+        let builtin = |this: &mut Self,
+                       name: &str,
+                       args: Vec<Local>,
+                       ret: LirType,
+                       simple: Simple,
+                       span: Span| {
             let dst = this.local(ret);
-            this.emit(Instr::Call { span,  dsts: vec![dst], err: None, target: CallTarget::Builtin(name.to_string()), args });
+            this.emit(Instr::Call {
+                span,
+                dsts: vec![dst],
+                err: None,
+                target: CallTarget::Builtin(name.to_string()),
+                args,
+            });
             Ok((dst, simple))
         };
         match field {
             "length" | "len" => {
                 if !argv.is_empty() {
-                    return self.fail(self.err(Code::E108, format!("`{field}` takes no args"), span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{field}` takes no args"),
+                        span,
+                    ));
                 }
-                builtin(self, "__rnx_string_len", vec![obj], LirType::I64, Simple::Int, span)
+                builtin(
+                    self,
+                    "__rnx_string_len",
+                    vec![obj],
+                    LirType::I64,
+                    Simple::Int,
+                    span,
+                )
             }
             "slice" => {
                 if argv.len() != 2 {
@@ -736,48 +885,110 @@ impl<'a> Builder<'a> {
                         return self.fail(self.err(Code::E108, "`slice` needs Int bounds", span));
                     }
                 }
-                builtin(self, "__rnx_string_slice", vec![obj, argv[0], argv[1]], LirType::Str, Simple::Other, span)
+                builtin(
+                    self,
+                    "__rnx_string_slice",
+                    vec![obj, argv[0], argv[1]],
+                    LirType::Str,
+                    Simple::Other,
+                    span,
+                )
             }
             "indexOf" => {
                 if argv.len() != 1 && argv.len() != 2 {
                     return self.fail(self.err(Code::E108, "`indexOf` takes 1..2 args", span));
                 }
                 if self.func.locals[argv[0] as usize] != LirType::Str {
-                    return self.fail(self.err(Code::E108, "`indexOf` needs a String needle", span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        "`indexOf` needs a String needle",
+                        span,
+                    ));
                 }
                 if argv.len() == 2 {
                     if self.func.locals[argv[1] as usize] != LirType::I64 {
-                        return self.fail(self.err(Code::E108, "`indexOf` needs an Int start index", span));
+                        return self.fail(self.err(
+                            Code::E108,
+                            "`indexOf` needs an Int start index",
+                            span,
+                        ));
                     }
-                    return builtin(self, "__rnx_string_index_of_from", vec![obj, argv[0], argv[1]], LirType::I64, Simple::Int, span);
+                    return builtin(
+                        self,
+                        "__rnx_string_index_of_from",
+                        vec![obj, argv[0], argv[1]],
+                        LirType::I64,
+                        Simple::Int,
+                        span,
+                    );
                 }
-                builtin(self, "__rnx_string_index_of", vec![obj, argv[0]], LirType::I64, Simple::Int, span)
+                builtin(
+                    self,
+                    "__rnx_string_index_of",
+                    vec![obj, argv[0]],
+                    LirType::I64,
+                    Simple::Int,
+                    span,
+                )
             }
             "trim" => {
                 if !argv.is_empty() {
                     return self.fail(self.err(Code::E108, "`trim` takes no args", span));
                 }
-                builtin(self, "__rnx_string_trim", vec![obj], LirType::Str, Simple::Other, span)
+                builtin(
+                    self,
+                    "__rnx_string_trim",
+                    vec![obj],
+                    LirType::Str,
+                    Simple::Other,
+                    span,
+                )
             }
             "concat" => {
                 if argv.len() != 1 {
                     return self.fail(self.err(Code::E108, "`concat` takes 1 arg", span));
                 }
                 if self.func.locals[argv[0] as usize] != LirType::Str {
-                    return self.fail(self.err(Code::E108, "`concat` needs a String argument", span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        "`concat` needs a String argument",
+                        span,
+                    ));
                 }
-                builtin(self, "__rnx_string_concat", vec![obj, argv[0]], LirType::Str, Simple::Other, span)
+                builtin(
+                    self,
+                    "__rnx_string_concat",
+                    vec![obj, argv[0]],
+                    LirType::Str,
+                    Simple::Other,
+                    span,
+                )
             }
             "charCodeAt" => {
                 if argv.len() != 1 {
                     return self.fail(self.err(Code::E108, "`charCodeAt` takes 1 arg", span));
                 }
                 if self.func.locals[argv[0] as usize] != LirType::I64 {
-                    return self.fail(self.err(Code::E108, "`charCodeAt` needs an Int index", span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        "`charCodeAt` needs an Int index",
+                        span,
+                    ));
                 }
-                builtin(self, "__rnx_string_char_code_at", vec![obj, argv[0]], LirType::I64, Simple::Int, span)
+                builtin(
+                    self,
+                    "__rnx_string_char_code_at",
+                    vec![obj, argv[0]],
+                    LirType::I64,
+                    Simple::Int,
+                    span,
+                )
             }
-            _ => self.fail(self.err(Code::E108, format!("unknown method `{field}` on `String`"), span)),
+            _ => self.fail(self.err(
+                Code::E108,
+                format!("unknown method `{field}` on `String`"),
+                span,
+            )),
         }
     }
     pub(super) fn lower_pointer_method(
@@ -816,11 +1027,7 @@ impl<'a> Builder<'a> {
             }
             "write" | "writeVolatile" => {
                 if args.len() != 1 {
-                    return self.fail(self.err(
-                        Code::E108,
-                        format!("`{field}` takes 1 arg"),
-                        span,
-                    ));
+                    return self.fail(self.err(Code::E108, format!("`{field}` takes 1 arg"), span));
                 }
                 let (v, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
                 self.deny_tuple(v, "in a pointer write", args[0].value.span)?;
@@ -832,7 +1039,11 @@ impl<'a> Builder<'a> {
                     volatile: field == "writeVolatile",
                 });
                 let dst = self.local(LirType::Null);
-                self.emit(Instr::Const { span, dst, lit: Lit::Null });
+                self.emit(Instr::Const {
+                    span,
+                    dst,
+                    lit: Lit::Null,
+                });
                 Ok((dst, Simple::Other))
             }
             _ => self.fail(self.err(
@@ -857,11 +1068,7 @@ impl<'a> Builder<'a> {
             ));
         }
         if args.len() != 1 {
-            return self.fail(self.err(
-                Code::E108,
-                "`fromAddress` takes 1 arg",
-                span,
-            ));
+            return self.fail(self.err(Code::E108, "`fromAddress` takes 1 arg", span));
         }
         if self.unsafe_depth == 0 {
             return self.fail(self.err(
@@ -872,7 +1079,12 @@ impl<'a> Builder<'a> {
         }
         let (a, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
         self.deny_tuple(a, "in `fromAddress`", args[0].value.span)?;
-        let at = self.func.locals.get(a as usize).cloned().unwrap_or(LirType::Any);
+        let at = self
+            .func
+            .locals
+            .get(a as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         let bits = match at {
             LirType::I64 => a,
             LirType::Any => self.unbox_to_int(a, args[0].value.span),
@@ -905,7 +1117,13 @@ impl<'a> Builder<'a> {
                 return self.fail(self.err(Code::E108, "`toBits` takes no args", span));
             }
             let dst = self.local(LirType::I64);
-            self.emit(Instr::Call { span,  dsts: vec![dst], err: None, target: CallTarget::Builtin("__rnx_float_to_bits".to_string()), args: vec![obj] });
+            self.emit(Instr::Call {
+                span,
+                dsts: vec![dst],
+                err: None,
+                target: CallTarget::Builtin("__rnx_float_to_bits".to_string()),
+                args: vec![obj],
+            });
             return Ok((dst, Simple::Other));
         }
         if field != "toString" {
@@ -922,7 +1140,13 @@ impl<'a> Builder<'a> {
             _ => return self.fail(self.err(Code::E108, format!("unknown method `{field}`"), span)),
         };
         let dst = self.local(LirType::Str);
-        self.emit(Instr::Call { span,  dsts: vec![dst], err: None, target: CallTarget::Builtin(name.to_string()), args: vec![obj] });
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![dst],
+            err: None,
+            target: CallTarget::Builtin(name.to_string()),
+            args: vec![obj],
+        });
         Ok((dst, Simple::Other))
     }
     pub(super) fn lower_array_method(
@@ -937,10 +1161,18 @@ impl<'a> Builder<'a> {
         match field {
             "length" | "len" => {
                 if !argv.is_empty() {
-                    return self.fail(self.err(Code::E108, format!("`{field}` takes no args"), span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{field}` takes no args"),
+                        span,
+                    ));
                 }
                 let dst = self.local(LirType::I64);
-                self.emit(Instr::ArrayLen { span,  dst, arr: obj });
+                self.emit(Instr::ArrayLen {
+                    span,
+                    dst,
+                    arr: obj,
+                });
                 Ok((dst, Simple::Int))
             }
             "isEmpty" => {
@@ -948,11 +1180,26 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(Code::E108, "`isEmpty` takes no args", span));
                 }
                 let len = self.local(LirType::I64);
-                self.emit(Instr::ArrayLen { span,  dst: len, arr: obj });
+                self.emit(Instr::ArrayLen {
+                    span,
+                    dst: len,
+                    arr: obj,
+                });
                 let zero = self.local(LirType::I64);
-                self.emit(Instr::Const { span,  dst: zero, lit: Lit::Int(0) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: zero,
+                    lit: Lit::Int(0),
+                });
                 let dst = self.local(LirType::Bool);
-                self.emit(Instr::Cmp { span,  op: CmpOp::Eq, kind: NumKind::Int, dst, lhs: len, rhs: zero });
+                self.emit(Instr::Cmp {
+                    span,
+                    op: CmpOp::Eq,
+                    kind: NumKind::Int,
+                    dst,
+                    lhs: len,
+                    rhs: zero,
+                });
                 Ok((dst, Simple::Other))
             }
             "pop" => {
@@ -961,29 +1208,63 @@ impl<'a> Builder<'a> {
                 }
                 let es = self.elem_size_of(obj);
                 let len = self.local(LirType::I64);
-                self.emit(Instr::ArrayLen { span,  dst: len, arr: obj });
+                self.emit(Instr::ArrayLen {
+                    span,
+                    dst: len,
+                    arr: obj,
+                });
                 let zero = self.local(LirType::I64);
-                self.emit(Instr::Const { span,  dst: zero, lit: Lit::Int(0) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: zero,
+                    lit: Lit::Int(0),
+                });
                 let empty = self.local(LirType::Bool);
-                self.emit(Instr::Cmp { span,  op: CmpOp::Eq, kind: NumKind::Int, dst: empty, lhs: len, rhs: zero });
+                self.emit(Instr::Cmp {
+                    span,
+                    op: CmpOp::Eq,
+                    kind: NumKind::Int,
+                    dst: empty,
+                    lhs: len,
+                    rhs: zero,
+                });
                 let empty_bb = self.new_block();
                 let full_bb = self.new_block();
                 let merge = self.new_block();
-                self.set_term(Terminator::BrIf { span,  cond: empty, then_bb: empty_bb, else_bb: full_bb });
+                self.set_term(Terminator::BrIf {
+                    span,
+                    cond: empty,
+                    then_bb: empty_bb,
+                    else_bb: full_bb,
+                });
                 let dst = self.local(elem.clone());
                 if matches!(elem, LirType::I64 | LirType::Bool | LirType::F64(_)) {
                     self.nub_mark(dst);
                 }
                 self.set_current(empty_bb);
                 let null = self.local(LirType::Null);
-                self.emit(Instr::Const { span,  dst: null, lit: Lit::Null });
+                self.emit(Instr::Const {
+                    span,
+                    dst: null,
+                    lit: Lit::Null,
+                });
                 self.emit_copy(dst, null, span);
                 self.set_term(Terminator::Br(merge));
                 self.set_current(full_bb);
                 let esc = self.local(LirType::I64);
-                self.emit(Instr::Const { span,  dst: esc, lit: Lit::Int(es as i64) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: esc,
+                    lit: Lit::Int(es as i64),
+                });
                 let got = self.local(LirType::Any);
-                self.emit(Instr::Call { span,  dsts: vec![got], err: None, target: CallTarget::Builtin("__rnx_array_pop".to_string()), args: vec![obj, esc] });
+                self.emit(Instr::Call {
+                    span,
+                    dsts: vec![got],
+                    err: None,
+                    target: CallTarget::Builtin("__rnx_array_pop".to_string()),
+                    args: vec![obj, esc],
+                });
                 if let Some(tag) = Self::any_box_tag(&elem) {
                     if matches!(elem, LirType::I64 | LirType::Bool | LirType::F64(_)) {
                         self.emit_any_box(dst, tag, got, span);
@@ -1005,12 +1286,18 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(Code::E108, format!("`{field}` takes 1 arg"), span));
                 }
                 if self.func.locals.get(argv[0] as usize) != Some(&LirType::Closure) {
-                    return self.fail(self.err(Code::E108, format!("`Array.{field}` needs a closure"), span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`Array.{field}` needs a closure"),
+                        span,
+                    ));
                 }
                 let is_map = field == "map";
                 let out_elem = if is_map {
                     match args.first().map(|a| &a.value.node) {
-                        Some(A::Expr::Closure { ret, body, params, .. }) => ret
+                        Some(A::Expr::Closure {
+                            ret, body, params, ..
+                        }) => ret
                             .as_ref()
                             .map(|t| resolve_ty(self.module, t))
                             .or_else(|| {
@@ -1020,9 +1307,7 @@ impl<'a> Builder<'a> {
                                 } else {
                                     Vec::new()
                                 };
-                                infer_closure_ret(body, params, &hint, &|n| {
-                                    scope_ty_of(scopes, n)
-                                })
+                                infer_closure_ret(body, params, &hint, &|n| scope_ty_of(scopes, n))
                             })
                             .unwrap_or(LirType::Any),
                         _ => LirType::Any,
@@ -1033,60 +1318,149 @@ impl<'a> Builder<'a> {
                 let es_in = elem_size(&elem);
                 let es_out = elem_size(&out_elem);
                 let len = self.local(LirType::I64);
-                self.emit(Instr::ArrayLen { span,  dst: len, arr: obj });
+                self.emit(Instr::ArrayLen {
+                    span,
+                    dst: len,
+                    arr: obj,
+                });
                 let out = self.local(LirType::Array(Box::new(out_elem.clone())));
-                self.emit(Instr::ArrayNew { span,  dst: out, cap: 0, elem_size: es_out });
+                self.emit(Instr::ArrayNew {
+                    span,
+                    dst: out,
+                    cap: 0,
+                    elem_size: es_out,
+                });
                 let idx = self.local(LirType::I64);
                 let zero = self.local(LirType::I64);
-                self.emit(Instr::Const { span,  dst: zero, lit: Lit::Int(0) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: zero,
+                    lit: Lit::Int(0),
+                });
                 self.emit_copy(idx, zero, span);
                 let one = self.local(LirType::I64);
-                self.emit(Instr::Const { span,  dst: one, lit: Lit::Int(1) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: one,
+                    lit: Lit::Int(1),
+                });
                 let header = self.new_block();
                 let lbody = self.new_block();
                 let merge = self.new_block();
                 self.set_term(Terminator::Br(header));
                 self.set_current(header);
                 let cmp = self.local(LirType::Bool);
-                self.emit(Instr::Cmp { span,  op: CmpOp::Lt, kind: NumKind::Int, dst: cmp, lhs: idx, rhs: len });
-                self.set_term(Terminator::BrIf { span,  cond: cmp, then_bb: lbody, else_bb: merge });
+                self.emit(Instr::Cmp {
+                    span,
+                    op: CmpOp::Lt,
+                    kind: NumKind::Int,
+                    dst: cmp,
+                    lhs: idx,
+                    rhs: len,
+                });
+                self.set_term(Terminator::BrIf {
+                    span,
+                    cond: cmp,
+                    then_bb: lbody,
+                    else_bb: merge,
+                });
                 self.set_current(lbody);
                 let item = self.local(elem.clone());
-                self.emit(Instr::ArrayGet { span,  dst: item, arr: obj, index: idx, elem_size: es_in, unchecked: true });
+                self.emit(Instr::ArrayGet {
+                    span,
+                    dst: item,
+                    arr: obj,
+                    index: idx,
+                    elem_size: es_in,
+                    unchecked: true,
+                });
                 if is_map {
                     let res = self.local(out_elem.clone());
-                    if matches!(out_elem, LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str) {
+                    if matches!(
+                        out_elem,
+                        LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str
+                    ) {
                         let tmp = self.local(LirType::Any);
-                        self.emit(Instr::Call { span,  dsts: vec![tmp], err: None, target: CallTarget::Value(argv[0]), args: vec![item] });
+                        self.emit(Instr::Call {
+                            span,
+                            dsts: vec![tmp],
+                            err: None,
+                            target: CallTarget::Value(argv[0]),
+                            args: vec![item],
+                        });
                         self.emit_any_unbox(res, tmp, span);
                     } else if let Some(st) = self.closure_call_ret(argv[0]) {
                         let tmp = self.local(st);
-                        self.emit(Instr::Call { span,  dsts: vec![tmp], err: None, target: CallTarget::Value(argv[0]), args: vec![item] });
+                        self.emit(Instr::Call {
+                            span,
+                            dsts: vec![tmp],
+                            err: None,
+                            target: CallTarget::Value(argv[0]),
+                            args: vec![item],
+                        });
                         let boxed = self.coerce_to_slot(tmp, &out_elem, span);
                         self.emit_copy(res, boxed, span);
                     } else {
-                        self.emit(Instr::Call { span,  dsts: vec![res], err: None, target: CallTarget::Value(argv[0]), args: vec![item] });
+                        self.emit(Instr::Call {
+                            span,
+                            dsts: vec![res],
+                            err: None,
+                            target: CallTarget::Value(argv[0]),
+                            args: vec![item],
+                        });
                     }
-                    self.emit(Instr::ArrayPush { span,  arr: out, value: res, elem_size: es_out });
+                    self.emit(Instr::ArrayPush {
+                        span,
+                        arr: out,
+                        value: res,
+                        elem_size: es_out,
+                    });
                 } else {
                     let keep = self.local(LirType::Bool);
                     let tmp = self.local(LirType::Any);
-                    self.emit(Instr::Call { span,  dsts: vec![tmp], err: None, target: CallTarget::Value(argv[0]), args: vec![item] });
+                    self.emit(Instr::Call {
+                        span,
+                        dsts: vec![tmp],
+                        err: None,
+                        target: CallTarget::Value(argv[0]),
+                        args: vec![item],
+                    });
                     self.emit_any_unbox(keep, tmp, span);
                     let push_bb = self.new_block();
                     let next_bb = self.new_block();
-                    self.set_term(Terminator::BrIf { span,  cond: keep, then_bb: push_bb, else_bb: next_bb });
+                    self.set_term(Terminator::BrIf {
+                        span,
+                        cond: keep,
+                        then_bb: push_bb,
+                        else_bb: next_bb,
+                    });
                     self.set_current(push_bb);
-                    self.emit(Instr::ArrayPush { span,  arr: out, value: item, elem_size: es_out });
+                    self.emit(Instr::ArrayPush {
+                        span,
+                        arr: out,
+                        value: item,
+                        elem_size: es_out,
+                    });
                     self.set_term(Terminator::Br(next_bb));
                     self.set_current(next_bb);
                 }
-                self.emit(Instr::Arith { span,  op: ArithOp::Add, kind: NumKind::Int, dst: idx, lhs: idx, rhs: one });
+                self.emit(Instr::Arith {
+                    span,
+                    op: ArithOp::Add,
+                    kind: NumKind::Int,
+                    dst: idx,
+                    lhs: idx,
+                    rhs: one,
+                });
                 self.set_term(Terminator::Br(header));
                 self.set_current(merge);
                 Ok((out, Simple::Other))
             }
-            _ => self.fail(self.err(Code::E108, format!("unknown method `{field}` on `Array`"), span)),
+            _ => self.fail(self.err(
+                Code::E108,
+                format!("unknown method `{field}` on `Array`"),
+                span,
+            )),
         }
     }
     fn param_payload_type(&self, obj: Local) -> Option<LirType> {
@@ -1141,73 +1515,153 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         let (some_name, none_name) = ("Ok", "Err");
-        let desc = self.module.enums.get(ei).ok_or_else(|| {
-            self.err(Code::E108, format!("unknown enum `{ename}`"), span)
-        })?;
-        let some_vi = *desc.variant_index.get(some_name).ok_or_else(|| {
-            self.err(Code::E108, format!("`{ename}` has no `{some_name}`"), span)
-        })?;
-        let none_vi = *desc.variant_index.get(none_name).ok_or_else(|| {
-            self.err(Code::E108, format!("`{ename}` has no `{none_name}`"), span)
-        })?;
+        let desc = self
+            .module
+            .enums
+            .get(ei)
+            .ok_or_else(|| self.err(Code::E108, format!("unknown enum `{ename}`"), span))?;
+        let some_vi = *desc
+            .variant_index
+            .get(some_name)
+            .ok_or_else(|| self.err(Code::E108, format!("`{ename}` has no `{some_name}`"), span))?;
+        let none_vi = *desc
+            .variant_index
+            .get(none_name)
+            .ok_or_else(|| self.err(Code::E108, format!("`{ename}` has no `{none_name}`"), span))?;
         let type_name = "Result";
         match field {
             "isOk" | "isErr" => {
                 let expect_some = field == "isOk";
                 if !argv.is_empty() {
-                    return self.fail(self.err(Code::E108, format!("`{field}` takes no args"), span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{field}` takes no args"),
+                        span,
+                    ));
                 }
                 let tag = self.local(LirType::I64);
-                self.emit(Instr::EnumTag { span,  dst: tag, scrut: obj });
+                self.emit(Instr::EnumTag {
+                    span,
+                    dst: tag,
+                    scrut: obj,
+                });
                 let want = self.local(LirType::I64);
                 let vi = if expect_some { some_vi } else { none_vi };
-                self.emit(Instr::Const { span,  dst: want, lit: Lit::Int(vi as i64) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: want,
+                    lit: Lit::Int(vi as i64),
+                });
                 let dst = self.local(LirType::Bool);
-                self.emit(Instr::Cmp { span,  op: CmpOp::Eq, kind: NumKind::Int, dst, lhs: tag, rhs: want });
+                self.emit(Instr::Cmp {
+                    span,
+                    op: CmpOp::Eq,
+                    kind: NumKind::Int,
+                    dst,
+                    lhs: tag,
+                    rhs: want,
+                });
                 Ok((dst, Simple::Other))
             }
             "unwrap" => {
                 if !argv.is_empty() {
                     return self.fail(self.err(Code::E108, "`unwrap` takes no args", span));
                 }
-                let payload_ty = self.module.enums[ei].variants[some_vi].payload.first().cloned().unwrap_or(LirType::Any);
+                let payload_ty = self.module.enums[ei].variants[some_vi]
+                    .payload
+                    .first()
+                    .cloned()
+                    .unwrap_or(LirType::Any);
                 let tag = self.local(LirType::I64);
-                self.emit(Instr::EnumTag { span,  dst: tag, scrut: obj });
+                self.emit(Instr::EnumTag {
+                    span,
+                    dst: tag,
+                    scrut: obj,
+                });
                 let want = self.local(LirType::I64);
-                self.emit(Instr::Const { span,  dst: want, lit: Lit::Int(some_vi as i64) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: want,
+                    lit: Lit::Int(some_vi as i64),
+                });
                 let is_some = self.local(LirType::Bool);
-                self.emit(Instr::Cmp { span,  op: CmpOp::Eq, kind: NumKind::Int, dst: is_some, lhs: tag, rhs: want });
+                self.emit(Instr::Cmp {
+                    span,
+                    op: CmpOp::Eq,
+                    kind: NumKind::Int,
+                    dst: is_some,
+                    lhs: tag,
+                    rhs: want,
+                });
                 let panic_bb = self.new_block();
                 let cont = self.new_block();
-                self.set_term(Terminator::BrIf { span,  cond: is_some, then_bb: cont, else_bb: panic_bb });
+                self.set_term(Terminator::BrIf {
+                    span,
+                    cond: is_some,
+                    then_bb: cont,
+                    else_bb: panic_bb,
+                });
                 self.set_current(panic_bb);
                 let msg = self.local(LirType::Str);
                 let prefix = self.local(LirType::Str);
-                self.emit(Instr::Const { span,  dst: prefix, lit: Lit::Str("unwrap of Err: ".to_string()) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: prefix,
+                    lit: Lit::Str("unwrap of Err: ".to_string()),
+                });
                 let reason_ty = self.module.enums[ei].variants[none_vi]
                     .payload
                     .first()
                     .cloned()
                     .unwrap_or(LirType::Str);
                 let reason_raw = self.local(reason_ty);
-                self.emit(Instr::EnumPayload { span,  dst: reason_raw, scrut: obj, index: 0 });
+                self.emit(Instr::EnumPayload {
+                    span,
+                    dst: reason_raw,
+                    scrut: obj,
+                    index: 0,
+                });
                 let reason = self.local(LirType::Str);
                 self.emit_to_str(reason, reason_raw, span);
-                self.emit(Instr::Concat { span,  dst: msg, lhs: prefix, rhs: reason });
-                let catch = self.catch_stack.iter().rev().find_map(|c| {
-                    c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth))
+                self.emit(Instr::Concat {
+                    span,
+                    dst: msg,
+                    lhs: prefix,
+                    rhs: reason,
                 });
-                self.set_term(Terminator::Throw { span,  src: msg, catch });
+                let catch = self
+                    .catch_stack
+                    .iter()
+                    .rev()
+                    .find_map(|c| c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth)));
+                self.set_term(Terminator::Throw {
+                    span,
+                    src: msg,
+                    catch,
+                });
                 self.set_current(cont);
                 let inner_ty = self.payload_type(obj, None, &payload_ty);
                 let dst = self.local(inner_ty.clone());
-                let boxable = matches!(inner_ty, LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str);
+                let boxable = matches!(
+                    inner_ty,
+                    LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str
+                );
                 if boxable && inner_ty != payload_ty {
                     let tmp = self.local(payload_ty.clone());
-                    self.emit(Instr::EnumPayload { span,  dst: tmp, scrut: obj, index: 0 });
+                    self.emit(Instr::EnumPayload {
+                        span,
+                        dst: tmp,
+                        scrut: obj,
+                        index: 0,
+                    });
                     self.emit_any_unbox(dst, tmp, span);
                 } else {
-                    self.emit(Instr::EnumPayload { span,  dst, scrut: obj, index: 0 });
+                    self.emit(Instr::EnumPayload {
+                        span,
+                        dst,
+                        scrut: obj,
+                        index: 0,
+                    });
                 }
                 self.emit_retain(dst, span);
                 self.precise.insert(dst, inner_ty.clone());
@@ -1217,27 +1671,64 @@ impl<'a> Builder<'a> {
                 if argv.len() != 1 {
                     return self.fail(self.err(Code::E108, "`unwrapOr` takes 1 arg", span));
                 }
-                let payload_ty = self.module.enums[ei].variants[some_vi].payload.first().cloned().unwrap_or(LirType::Any);
+                let payload_ty = self.module.enums[ei].variants[some_vi]
+                    .payload
+                    .first()
+                    .cloned()
+                    .unwrap_or(LirType::Any);
                 let tag = self.local(LirType::I64);
-                self.emit(Instr::EnumTag { span,  dst: tag, scrut: obj });
+                self.emit(Instr::EnumTag {
+                    span,
+                    dst: tag,
+                    scrut: obj,
+                });
                 let want = self.local(LirType::I64);
-                self.emit(Instr::Const { span,  dst: want, lit: Lit::Int(some_vi as i64) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: want,
+                    lit: Lit::Int(some_vi as i64),
+                });
                 let is_some = self.local(LirType::Bool);
-                self.emit(Instr::Cmp { span,  op: CmpOp::Eq, kind: NumKind::Int, dst: is_some, lhs: tag, rhs: want });
+                self.emit(Instr::Cmp {
+                    span,
+                    op: CmpOp::Eq,
+                    kind: NumKind::Int,
+                    dst: is_some,
+                    lhs: tag,
+                    rhs: want,
+                });
                 let some_bb = self.new_block();
                 let none_bb = self.new_block();
                 let merge = self.new_block();
-                self.set_term(Terminator::BrIf { span,  cond: is_some, then_bb: some_bb, else_bb: none_bb });
+                self.set_term(Terminator::BrIf {
+                    span,
+                    cond: is_some,
+                    then_bb: some_bb,
+                    else_bb: none_bb,
+                });
                 self.set_current(some_bb);
                 let inner_ty = self.payload_type(obj, argv.first().copied(), &payload_ty);
                 let got = self.local(inner_ty.clone());
-                let boxable = matches!(inner_ty, LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str);
+                let boxable = matches!(
+                    inner_ty,
+                    LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str
+                );
                 if boxable && inner_ty != payload_ty {
                     let tmp = self.local(payload_ty.clone());
-                    self.emit(Instr::EnumPayload { span,  dst: tmp, scrut: obj, index: 0 });
+                    self.emit(Instr::EnumPayload {
+                        span,
+                        dst: tmp,
+                        scrut: obj,
+                        index: 0,
+                    });
                     self.emit_any_unbox(got, tmp, span);
                 } else {
-                    self.emit(Instr::EnumPayload { span,  dst: got, scrut: obj, index: 0 });
+                    self.emit(Instr::EnumPayload {
+                        span,
+                        dst: got,
+                        scrut: obj,
+                        index: 0,
+                    });
                 }
                 self.emit_retain(got, span);
                 self.set_term(Terminator::Br(merge));
@@ -1251,42 +1742,104 @@ impl<'a> Builder<'a> {
             }
             "map" => {
                 if argv.len() != 1 {
-                    return self.fail(self.err(Code::E108, format!("`{type_name}.map` takes 1 arg"), span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{type_name}.map` takes 1 arg"),
+                        span,
+                    ));
                 }
                 if self.func.locals.get(argv[0] as usize) != Some(&LirType::Closure) {
-                    return self.fail(self.err(Code::E108, format!("`{type_name}.map` needs a closure"), span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{type_name}.map` needs a closure"),
+                        span,
+                    ));
                 }
                 let cb = match args.first().map(|a| &a.value.node) {
                     Some(A::Expr::Closure { params, .. }) if params.len() == 1 => argv[0],
                     _ => {
-                        return self.fail(self.err(Code::E108, format!("`{type_name}.map` needs a one-parameter closure"), span));
+                        return self.fail(self.err(
+                            Code::E108,
+                            format!("`{type_name}.map` needs a one-parameter closure"),
+                            span,
+                        ));
                     }
                 };
                 let tag = self.local(LirType::I64);
-                self.emit(Instr::EnumTag { span,  dst: tag, scrut: obj });
+                self.emit(Instr::EnumTag {
+                    span,
+                    dst: tag,
+                    scrut: obj,
+                });
                 let want = self.local(LirType::I64);
-                self.emit(Instr::Const { span,  dst: want, lit: Lit::Int(some_vi as i64) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: want,
+                    lit: Lit::Int(some_vi as i64),
+                });
                 let is_some = self.local(LirType::Bool);
-                self.emit(Instr::Cmp { span,  op: CmpOp::Eq, kind: NumKind::Int, dst: is_some, lhs: tag, rhs: want });
+                self.emit(Instr::Cmp {
+                    span,
+                    op: CmpOp::Eq,
+                    kind: NumKind::Int,
+                    dst: is_some,
+                    lhs: tag,
+                    rhs: want,
+                });
                 let some_bb = self.new_block();
                 let none_bb = self.new_block();
                 let merge = self.new_block();
-                self.set_term(Terminator::BrIf { span,  cond: is_some, then_bb: some_bb, else_bb: none_bb });
+                self.set_term(Terminator::BrIf {
+                    span,
+                    cond: is_some,
+                    then_bb: some_bb,
+                    else_bb: none_bb,
+                });
                 self.set_current(some_bb);
                 let inner = self.local(LirType::Any);
-                self.emit(Instr::EnumPayload { span,  dst: inner, scrut: obj, index: 0 });
+                self.emit(Instr::EnumPayload {
+                    span,
+                    dst: inner,
+                    scrut: obj,
+                    index: 0,
+                });
                 let mapped = self.emit_value_call(cb, vec![inner], span);
-                let mapped_ty = self.closure_call_ret(cb).or_else(|| {
-                    let t = self.func.locals.get(mapped as usize).cloned().unwrap_or(LirType::Any);
-                    (!matches!(t, LirType::Any | LirType::Null)).then_some(t)
-                }).unwrap_or(LirType::Any);
+                let mapped_ty = self
+                    .closure_call_ret(cb)
+                    .or_else(|| {
+                        let t = self
+                            .func
+                            .locals
+                            .get(mapped as usize)
+                            .cloned()
+                            .unwrap_or(LirType::Any);
+                        (!matches!(t, LirType::Any | LirType::Null)).then_some(t)
+                    })
+                    .unwrap_or(LirType::Any);
                 let dst = self.local(LirType::Enum(ei));
-                self.emit(Instr::EnumNew { span,  dst, enu: ei, variant: some_vi, payload: vec![mapped] });
+                self.emit(Instr::EnumNew {
+                    span,
+                    dst,
+                    enu: ei,
+                    variant: some_vi,
+                    payload: vec![mapped],
+                });
                 self.set_term(Terminator::Br(merge));
                 self.set_current(none_bb);
                 let kept = self.local(LirType::Any);
-                self.emit(Instr::EnumPayload { span,  dst: kept, scrut: obj, index: 0 });
-                self.emit(Instr::EnumNew { span,  dst, enu: ei, variant: none_vi, payload: vec![kept] });
+                self.emit(Instr::EnumPayload {
+                    span,
+                    dst: kept,
+                    scrut: obj,
+                    index: 0,
+                });
+                self.emit(Instr::EnumNew {
+                    span,
+                    dst,
+                    enu: ei,
+                    variant: none_vi,
+                    payload: vec![kept],
+                });
                 self.set_term(Terminator::Br(merge));
                 self.set_current(merge);
                 if !matches!(mapped_ty, LirType::Any | LirType::Null) {
@@ -1294,7 +1847,11 @@ impl<'a> Builder<'a> {
                 }
                 Ok((dst, Simple::Other))
             }
-            _ => self.fail(self.err(Code::E108, format!("unknown method `{field}` on `{type_name}`"), span)),
+            _ => self.fail(self.err(
+                Code::E108,
+                format!("unknown method `{field}` on `{type_name}`"),
+                span,
+            )),
         }
     }
     pub(super) fn thread_wrap_class(&self) -> Option<(usize, String)> {
@@ -1311,14 +1868,25 @@ impl<'a> Builder<'a> {
         let Ok(fi) = self.check_field(ci, "id", span) else {
             return (handle, Simple::Other);
         };
-        let nfields = self.module.classes.get(ci).map(|c| c.fields.len()).unwrap_or(1);
+        let nfields = self
+            .module
+            .classes
+            .get(ci)
+            .map(|c| c.fields.len())
+            .unwrap_or(1);
         let obj = self.local(LirType::Obj(cname));
-        self.emit(Instr::ObjNew { span,
+        self.emit(Instr::ObjNew {
+            span,
             dst: obj,
             class: ci,
             instance_size: instance_size(nfields),
         });
-        self.emit(Instr::SetField { span, obj, field: fi, value: handle });
+        self.emit(Instr::SetField {
+            span,
+            obj,
+            field: fi,
+            value: handle,
+        });
         (obj, Simple::Other)
     }
     pub(super) fn lower_thread(
@@ -1337,26 +1905,40 @@ impl<'a> Builder<'a> {
         if let A::Expr::Ident(n) = &args[0].value.node {
             let name = n.clone();
             let id = self.module.fn_index.get(&name).copied().ok_or_else(|| {
-                self.err(Code::E108, format!("unknown function `{name}`"), args[0].value.span)
+                self.err(
+                    Code::E108,
+                    format!("unknown function `{name}`"),
+                    args[0].value.span,
+                )
             })?;
-        let target = &self.module.functions[id];
-        if !target.params.is_empty() || target.throws {
-            return self.fail(self.err(
-                Code::E108,
-                "`Thread.spawn` needs a zero-arg non-throwing function",
-                args[0].value.span,
-            ));
-        }
-        let ret_tag = result_tag(&target.ret).ok_or_else(|| {
-            self.err(Code::E108, "spawned functions must return Int/Bool/Float/String/Null", args[0].value.span)
-        })?;
-        let dst = self.local(LirType::I64);
-        self.emit(Instr::ThreadSpawn { span,  dst, func: id, closure: None, ret_tag });
-        if !wrap {
-            return Ok((dst, Simple::Other));
-        }
-        let (out, s) = self.wrap_thread_handle(dst, span);
-        return Ok((out, s));
+            let target = &self.module.functions[id];
+            if !target.params.is_empty() || target.throws {
+                return self.fail(self.err(
+                    Code::E108,
+                    "`Thread.spawn` needs a zero-arg non-throwing function",
+                    args[0].value.span,
+                ));
+            }
+            let ret_tag = result_tag(&target.ret).ok_or_else(|| {
+                self.err(
+                    Code::E108,
+                    "spawned functions must return Int/Bool/Float/String/Null",
+                    args[0].value.span,
+                )
+            })?;
+            let dst = self.local(LirType::I64);
+            self.emit(Instr::ThreadSpawn {
+                span,
+                dst,
+                func: id,
+                closure: None,
+                ret_tag,
+            });
+            if !wrap {
+                return Ok((dst, Simple::Other));
+            }
+            let (out, s) = self.wrap_thread_handle(dst, span);
+            return Ok((out, s));
         }
         let (cb, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
         if self.func.locals.get(cb as usize) != Some(&LirType::Closure) {
@@ -1367,7 +1949,9 @@ impl<'a> Builder<'a> {
             ));
         }
         let ret_ty = match &args[0].value.node {
-            A::Expr::Closure { ret, body, params, .. } => {
+            A::Expr::Closure {
+                ret, body, params, ..
+            } => {
                 if !params.is_empty() {
                     return self.fail(self.err(
                         Code::E108,
@@ -1379,9 +1963,14 @@ impl<'a> Builder<'a> {
                     Some(ty) => ty,
                     None => {
                         let scopes = &self.scopes;
-                        infer_closure_ret(body, params, &[], &|n| scope_ty_of(scopes, n)).ok_or_else(|| {
-                            self.err(Code::E108, "annotate the spawned closure return type", args[0].value.span)
-                        })?
+                        infer_closure_ret(body, params, &[], &|n| scope_ty_of(scopes, n))
+                            .ok_or_else(|| {
+                                self.err(
+                                    Code::E108,
+                                    "annotate the spawned closure return type",
+                                    args[0].value.span,
+                                )
+                            })?
                     }
                 }
             }
@@ -1394,10 +1983,20 @@ impl<'a> Builder<'a> {
             }
         };
         let ret_tag = result_tag(&ret_ty).ok_or_else(|| {
-            self.err(Code::E108, "spawned closures must return Int/Bool/Float/String/Null", args[0].value.span)
+            self.err(
+                Code::E108,
+                "spawned closures must return Int/Bool/Float/String/Null",
+                args[0].value.span,
+            )
         })?;
         let dst = self.local(LirType::I64);
-        self.emit(Instr::ThreadSpawn { span,  dst, func: usize::MAX, closure: Some(cb), ret_tag });
+        self.emit(Instr::ThreadSpawn {
+            span,
+            dst,
+            func: usize::MAX,
+            closure: Some(cb),
+            ret_tag,
+        });
         if !wrap {
             return Ok((dst, Simple::Other));
         }
@@ -1416,7 +2015,13 @@ impl<'a> Builder<'a> {
             }
             let (workers, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
             let dst = self.local(LirType::Pool);
-            self.emit(Instr::Call { span,  dsts: vec![dst], err: None, target: CallTarget::Builtin("__rnx_pool_new".to_string()), args: vec![workers] });
+            self.emit(Instr::Call {
+                span,
+                dsts: vec![dst],
+                err: None,
+                target: CallTarget::Builtin("__rnx_pool_new".to_string()),
+                args: vec![workers],
+            });
             return Ok((dst, Simple::Other));
         }
         if field != "byId" {
@@ -1428,7 +2033,12 @@ impl<'a> Builder<'a> {
         let (id, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
         let (workers, _) = self.lower_expr(&args[1].value.node, args[1].value.span)?;
         let dst = self.local(LirType::Pool);
-        self.emit(Instr::PoolInit { span,  dst, id, workers });
+        self.emit(Instr::PoolInit {
+            span,
+            dst,
+            id,
+            workers,
+        });
         Ok((dst, Simple::Other))
     }
     pub(super) fn pool_task_target(
@@ -1437,25 +2047,46 @@ impl<'a> Builder<'a> {
         what: &str,
         need_params: usize,
         need_tag: bool,
-    ) -> Result<(usize, Option<Local>, u32), Diagnostic> {        if let A::Expr::Ident(n) = &arg.value.node {
+    ) -> Result<(usize, Option<Local>, u32), Diagnostic> {
+        if let A::Expr::Ident(n) = &arg.value.node {
             let name = n.clone();
             let id = self.module.fn_index.get(&name).copied().ok_or_else(|| {
-                self.err(Code::E108, format!("unknown function `{name}`"), arg.value.span)
+                self.err(
+                    Code::E108,
+                    format!("unknown function `{name}`"),
+                    arg.value.span,
+                )
             })?;
             let target = &self.module.functions[id];
             if target.throws {
-                return self.fail(self.err(Code::E108, format!("`{what}` needs a non-throwing function"), arg.value.span));
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`{what}` needs a non-throwing function"),
+                    arg.value.span,
+                ));
             }
             if target.params.len() != need_params {
-                return self.fail(self.err(Code::E108, format!("`{what}` needs a {need_params}-arg function"), arg.value.span));
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`{what}` needs a {need_params}-arg function"),
+                    arg.value.span,
+                ));
             }
             if need_params == 1 && target.params[0] != LirType::I64 {
-                return self.fail(self.err(Code::E108, format!("`{what}` needs a one-Int-arg function"), arg.value.span));
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`{what}` needs a one-Int-arg function"),
+                    arg.value.span,
+                ));
             }
             let tag = match result_tag(&target.ret) {
                 Some(tag) => tag,
                 None if need_tag => {
-                    return self.fail(self.err(Code::E108, "tasks must return Int/Bool/Float/String/Null", arg.value.span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        "tasks must return Int/Bool/Float/String/Null",
+                        arg.value.span,
+                    ));
                 }
                 None => 6,
             };
@@ -1463,12 +2094,22 @@ impl<'a> Builder<'a> {
         }
         let (cb, _) = self.lower_expr(&arg.value.node, arg.value.span)?;
         if self.func.locals.get(cb as usize) != Some(&LirType::Closure) {
-            return self.fail(self.err(Code::E108, format!("`{what}` needs a function name or closure literal"), arg.value.span));
+            return self.fail(self.err(
+                Code::E108,
+                format!("`{what}` needs a function name or closure literal"),
+                arg.value.span,
+            ));
         }
         let ret_ty = match &arg.value.node {
-            A::Expr::Closure { ret, body, params, .. } => {
+            A::Expr::Closure {
+                ret, body, params, ..
+            } => {
                 if params.len() != need_params {
-                    return self.fail(self.err(Code::E108, format!("`{what}` needs a {need_params}-arg closure"), arg.value.span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{what}` needs a {need_params}-arg closure"),
+                        arg.value.span,
+                    ));
                 }
                 if !need_tag {
                     LirType::Null
@@ -1477,21 +2118,34 @@ impl<'a> Builder<'a> {
                         Some(ty) => ty,
                         None => {
                             let scopes = &self.scopes;
-                            infer_closure_ret(body, params, &[], &|n| scope_ty_of(scopes, n)).ok_or_else(|| {
-                                self.err(Code::E108, "annotate the task closure return type", arg.value.span)
-                            })?
+                            infer_closure_ret(body, params, &[], &|n| scope_ty_of(scopes, n))
+                                .ok_or_else(|| {
+                                    self.err(
+                                        Code::E108,
+                                        "annotate the task closure return type",
+                                        arg.value.span,
+                                    )
+                                })?
                         }
                     }
                 }
             }
             _ => {
-                return self.fail(self.err(Code::E108, format!("`{what}` needs a function name or closure literal"), arg.value.span));
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("`{what}` needs a function name or closure literal"),
+                    arg.value.span,
+                ));
             }
         };
         let tag = match result_tag(&ret_ty) {
             Some(tag) => tag,
             None if need_tag => {
-                return self.fail(self.err(Code::E108, "tasks must return Int/Bool/Float/String/Null", arg.value.span));
+                return self.fail(self.err(
+                    Code::E108,
+                    "tasks must return Int/Bool/Float/String/Null",
+                    arg.value.span,
+                ));
             }
             None => 6,
         };
@@ -1511,7 +2165,15 @@ impl<'a> Builder<'a> {
                 }
                 let (func, closure, tag) = self.pool_task_target(&args[0], "submit", 0, true)?;
                 let dst = self.local(LirType::Pointer(Box::new(LirType::Any)));
-                self.emit(Instr::PoolSubmit { span,  dst, pool: obj, func, arg: None, closure, ret_tag: tag });
+                self.emit(Instr::PoolSubmit {
+                    span,
+                    dst,
+                    pool: obj,
+                    func,
+                    arg: None,
+                    closure,
+                    ret_tag: tag,
+                });
                 return Ok((dst, Simple::Other));
             }
             "submitArg" => {
@@ -1521,37 +2183,62 @@ impl<'a> Builder<'a> {
                 let (func, closure, tag) = self.pool_task_target(&args[0], "submitArg", 1, true)?;
                 let (av, _) = self.lower_expr(&args[1].value.node, args[1].value.span)?;
                 let dst = self.local(LirType::Pointer(Box::new(LirType::Any)));
-                self.emit(Instr::PoolSubmit { span,  dst, pool: obj, func, arg: Some(av), closure, ret_tag: tag });
+                self.emit(Instr::PoolSubmit {
+                    span,
+                    dst,
+                    pool: obj,
+                    func,
+                    arg: Some(av),
+                    closure,
+                    ret_tag: tag,
+                });
                 return Ok((dst, Simple::Other));
             }
             "parallelFor" => {
                 if args.len() != 4 {
                     return self.fail(self.err(Code::E108, "`parallelFor` takes 4 args", span));
                 }
-                let (func, closure, _) = self.pool_task_target(&args[3], "parallelFor", 1, false)?;
+                let (func, closure, _) =
+                    self.pool_task_target(&args[3], "parallelFor", 1, false)?;
                 let (start, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
                 let (end, _) = self.lower_expr(&args[1].value.node, args[1].value.span)?;
                 let (chunk, _) = self.lower_expr(&args[2].value.node, args[2].value.span)?;
-                self.emit(Instr::PoolParallelFor { span,  pool: obj, start, end, chunk, func, closure });
+                self.emit(Instr::PoolParallelFor {
+                    span,
+                    pool: obj,
+                    start,
+                    end,
+                    chunk,
+                    func,
+                    closure,
+                });
             }
             "join" => {
                 if !args.is_empty() {
                     return self.fail(self.err(Code::E108, "`join` takes no args", span));
                 }
-                self.emit(Instr::PoolJoin { span,  pool: obj });
+                self.emit(Instr::PoolJoin { span, pool: obj });
             }
             "shutdown" => {
                 if !args.is_empty() {
                     return self.fail(self.err(Code::E108, "`shutdown` takes no args", span));
                 }
-                self.emit(Instr::PoolShutdown { span,  pool: obj });
+                self.emit(Instr::PoolShutdown { span, pool: obj });
             }
             _ => {
-                return self.fail(self.err(Code::E108, format!("unknown pool method `{field}`"), span));
+                return self.fail(self.err(
+                    Code::E108,
+                    format!("unknown pool method `{field}`"),
+                    span,
+                ));
             }
         }
         let dst = self.local(LirType::Null);
-        self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Null,
+        });
         Ok((dst, Simple::Other))
     }
     pub(super) fn lower_channel_send(
@@ -1566,11 +2253,18 @@ impl<'a> Builder<'a> {
         }
         let v = argv[0];
         self.deny_tuple(v, "in a channel send", span)?;
-        let vty = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+        let vty = self
+            .func
+            .locals
+            .get(v as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         let builtin = match &vty {
-            LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Null | LirType::Pointer(_) => {
-                "__rnx_sync_channel_send"
-            }
+            LirType::I64
+            | LirType::Bool
+            | LirType::F64(_)
+            | LirType::Null
+            | LirType::Pointer(_) => "__rnx_sync_channel_send",
             LirType::Str => "__rnx_sync_channel_send_str",
             LirType::Obj(_) => "__rnx_sync_channel_send_obj",
             LirType::Array(_) => "__rnx_sync_channel_send_array",
@@ -1590,20 +2284,30 @@ impl<'a> Builder<'a> {
         };
         let fi = self.check_field(ci, "id", span)?;
         let idl = self.local(LirType::I64);
-        self.emit(Instr::GetField { span,  dst: idl, obj, field: fi });
+        self.emit(Instr::GetField {
+            span,
+            dst: idl,
+            obj,
+            field: fi,
+        });
         let v = if builtin == "__rnx_sync_channel_send" {
             self.coerce_to_slot(v, &LirType::Any, span)
         } else {
             v
         };
-        self.emit(Instr::Call { span, 
+        self.emit(Instr::Call {
+            span,
             dsts: vec![],
             err: None,
             target: CallTarget::Builtin(builtin.to_string()),
             args: vec![idl, v],
         });
         let dst = self.local(LirType::Null);
-        self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Null,
+        });
         Ok((dst, Simple::Other))
     }
 }

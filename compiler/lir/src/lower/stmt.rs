@@ -26,8 +26,13 @@ impl<'a> Builder<'a> {
             A::FnBody::Expr(e) => {
                 let (v, _) = self.lower_expr(&e.node, e.span)?;
                 let rt = self.func.ret.clone();
-                let rvt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
-                let fresh = matches!(e.node, A::Expr::Array(_));
+                let rvt = self
+                    .func
+                    .locals
+                    .get(v as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any);
+                let fresh = matches!(e.node, A::Expr::Array(_) | A::Expr::Bytes(_));
                 self.check_array_view(&rvt, &rt, fresh, e.span, "return value")?;
                 let vals = self.lower_return_value(v, e.span)?;
                 self.emit_run_defers(0);
@@ -37,7 +42,11 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub(super) fn lower_init_body(&mut self, params: &[A::Param], body: &A::Block) -> Result<(), Diagnostic> {
+    pub(super) fn lower_init_body(
+        &mut self,
+        params: &[A::Param],
+        body: &A::Block,
+    ) -> Result<(), Diagnostic> {
         self.is_init = true;
         self.throws_fn = self.func.throws;
         self.bind_params(params)?;
@@ -56,7 +65,11 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    pub(super) fn lower_bare_body(&mut self, params: &[A::Param], body: &A::Block) -> Result<(), Diagnostic> {
+    pub(super) fn lower_bare_body(
+        &mut self,
+        params: &[A::Param],
+        body: &A::Block,
+    ) -> Result<(), Diagnostic> {
         self.bind_params(params)?;
         self.lower_block(body)?;
         Ok(())
@@ -66,7 +79,10 @@ impl<'a> Builder<'a> {
         let skip = if self.self_local.is_some() { 1 } else { 0 };
         let mut idx = skip as Local;
         for p in params.iter() {
-            let ty = p.ty.as_ref().map(|t| self.resolve_here(t)).unwrap_or(LirType::Any);
+            let ty =
+                p.ty.as_ref()
+                    .map(|t| self.resolve_here(t))
+                    .unwrap_or(LirType::Any);
             let flat = crate::instr::flat_sig(&ty);
             if flat.len() == 1 {
                 self.def(p.name.clone(), idx, simple_of(&flat[0]), flat[0].clone());
@@ -117,7 +133,10 @@ impl<'a> Builder<'a> {
 
     pub(super) fn emit_run_defers(&mut self, keep: usize) {
         if self.defer_count > keep {
-            self.emit(Instr::RunDefers { span: crate::instr::UNKNOWN_SPAN, keep });
+            self.emit(Instr::RunDefers {
+                span: crate::instr::UNKNOWN_SPAN,
+                keep,
+            });
         }
     }
 
@@ -131,7 +150,10 @@ impl<'a> Builder<'a> {
             if self.failed {
                 match self.diags.last().cloned() {
                     Some(d) => return Err(d),
-                    None => return self.ice("lowering failed with no diagnostic recorded", Some(st.span)),
+                    None => {
+                        return self
+                            .ice("lowering failed with no diagnostic recorded", Some(st.span));
+                    }
                 }
             }
         }
@@ -232,7 +254,12 @@ impl<'a> Builder<'a> {
             ));
         };
         let (v, _) = self.lower_expr(&value.node, value.span)?;
-        let have = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+        let have = self
+            .func
+            .locals
+            .get(v as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         let LirType::Array(inner) = have else {
             return self.fail(self.err(
                 Code::E108,
@@ -260,33 +287,55 @@ impl<'a> Builder<'a> {
         match st {
             A::Stmt::Var {
                 name, ty, value, ..
-            }  => self.lower_stmt_var(name, ty, value, span),
-            A::Stmt::DestructureTuple { names, ty, value }  => self.lower_stmt_destructure_tuple(names, ty, value),
-            A::Stmt::DestructureRecord { fields, rest, value }  => self.lower_stmt_destructure_record(fields, rest, value),
-            A::Stmt::DestructureArray { names, rest, value }  => self.lower_stmt_destructure_array(names, rest, value),
-            A::Stmt::Assign { target, op, value }  => self.lower_stmt_assign(target, op, value, span),
-            A::Stmt::Expr(e)  => self.lower_stmt_expr(e),
-            A::Stmt::Assert(e)  => self.lower_stmt_assert(e, span),
-            A::Stmt::If { cond, then, otherwise }  => self.lower_stmt_if(cond, then, otherwise, span),
-            A::Stmt::While { cond, body }  => self.lower_stmt_while(cond, body, span),
-            A::Stmt::DoWhile { body, cond }  => self.lower_stmt_do_while(body, cond, span),
-            A::Stmt::For { binding, iter, body }  => self.lower_for(binding, iter, body, span),
+            } => self.lower_stmt_var(name, ty, value, span),
+            A::Stmt::DestructureTuple { names, ty, value } => {
+                self.lower_stmt_destructure_tuple(names, ty, value)
+            }
+            A::Stmt::DestructureRecord {
+                fields,
+                rest,
+                value,
+            } => self.lower_stmt_destructure_record(fields, rest, value),
+            A::Stmt::DestructureArray { names, rest, value } => {
+                self.lower_stmt_destructure_array(names, rest, value)
+            }
+            A::Stmt::Assign { target, op, value } => {
+                self.lower_stmt_assign(target, op, value, span)
+            }
+            A::Stmt::Expr(e) => self.lower_stmt_expr(e),
+            A::Stmt::Assert(e) => self.lower_stmt_assert(e, span),
+            A::Stmt::If {
+                cond,
+                then,
+                otherwise,
+            } => self.lower_stmt_if(cond, then, otherwise, span),
+            A::Stmt::While { cond, body } => self.lower_stmt_while(cond, body, span),
+            A::Stmt::DoWhile { body, cond } => self.lower_stmt_do_while(body, cond, span),
+            A::Stmt::For {
+                binding,
+                iter,
+                body,
+            } => self.lower_for(binding, iter, body, span),
             A::Stmt::Switch {
                 scrutinee,
                 cases,
                 default,
-            }  => self.lower_switch(scrutinee, cases, default),
-            A::Stmt::Return(v)  => self.lower_stmt_return(v, span),
-            A::Stmt::Break  => self.lower_stmt_break(span),
-            A::Stmt::Continue  => self.lower_stmt_continue(span),
+            } => self.lower_switch(scrutinee, cases, default),
+            A::Stmt::Return(v) => self.lower_stmt_return(v, span),
+            A::Stmt::Break => self.lower_stmt_break(span),
+            A::Stmt::Continue => self.lower_stmt_continue(span),
             A::Stmt::Pass => Self::lower_stmt_pass(),
             A::Stmt::Empty => Self::lower_stmt_empty(),
-            A::Stmt::Fallthrough  => self.lower_stmt_fallthrough(span),
-            A::Stmt::Defer(b)  => self.lower_stmt_defer(b, span),
-            A::Stmt::Guard { name, value, otherwise }  => self.lower_stmt_guard(name, value, otherwise, span),
-            A::Stmt::Try { body, catch, .. }  => self.lower_stmt_try(body, catch),
-            A::Stmt::UnsafeBlock(b)  => self.lower_stmt_unsafe(b),
-            A::Stmt::Throw(v)  => self.lower_stmt_throw(v, span),
+            A::Stmt::Fallthrough => self.lower_stmt_fallthrough(span),
+            A::Stmt::Defer(b) => self.lower_stmt_defer(b, span),
+            A::Stmt::Guard {
+                name,
+                value,
+                otherwise,
+            } => self.lower_stmt_guard(name, value, otherwise, span),
+            A::Stmt::Try { body, catch, .. } => self.lower_stmt_try(body, catch),
+            A::Stmt::UnsafeBlock(b) => self.lower_stmt_unsafe(b),
+            A::Stmt::Throw(v) => self.lower_stmt_throw(v, span),
             A::Stmt::Slot { .. } => self.fail(self.err(
                 Code::E108,
                 "a slot is only valid directly inside a collection block",
@@ -296,8 +345,13 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub(super) fn lower_stmt_var(&mut self, name: &String, ty: &Option<A::Type>, value: &A::Spanned<A::Expr>, span: Span) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_var(
+        &mut self,
+        name: &String,
+        ty: &Option<A::Type>,
+        value: &A::Spanned<A::Expr>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         if let Some(t) = ty.as_ref() {
             if let LirType::Enum(ei) = self.resolve_here(t) {
                 if let Some((v, simple)) = self.try_lower_expected_enum(ei, value)? {
@@ -313,7 +367,12 @@ impl<'a> Builder<'a> {
                         let pt = self.resolve_here(arg);
                         self.precise_err.insert(dst, pt);
                     }
-                    self.def(name.clone(), dst, if s == Simple::Other { simple } else { s }, t);
+                    self.def(
+                        name.clone(),
+                        dst,
+                        if s == Simple::Other { simple } else { s },
+                        t,
+                    );
                     return Ok(());
                 }
             }
@@ -332,7 +391,11 @@ impl<'a> Builder<'a> {
         let (v, simple) = match ty.as_ref().and_then(unsigned_width) {
             Some(width) => match &value.node {
                 A::Expr::Int(n) => {
-                    let max = if width == 64 { u64::MAX as i128 } else { (1i128 << width) - 1 };
+                    let max = if width == 64 {
+                        u64::MAX as i128
+                    } else {
+                        (1i128 << width) - 1
+                    };
                     if *n < 0 || *n > max {
                         return self.fail(self.err(
                             Code::E306,
@@ -341,23 +404,30 @@ impl<'a> Builder<'a> {
                         ));
                     }
                     let dst = self.local(LirType::U64);
-                    self.emit(Instr::Const { span: value.span, dst, lit: Lit::UInt(*n as u64) });
+                    self.emit(Instr::Const {
+                        span: value.span,
+                        dst,
+                        lit: Lit::UInt(*n as u64),
+                    });
                     (dst, Simple::UInt)
                 }
                 _ => (v, simple),
             },
             None => (v, simple),
         };
-        let t = ty.as_ref().map(|t| self.resolve_here(t)).unwrap_or_else(|| {
-            // infer from value local type when known
-            match self.func.locals[v as usize].clone() {
-                // Uninitialized `let x;` (and explicit `let x = null;`)
-                // is dynamically typed: an Any slot holding null keeps
-                // later stores and null checks sound.
-                LirType::Null => LirType::Any,
-                other => other,
-            }
-        });
+        let t = ty
+            .as_ref()
+            .map(|t| self.resolve_here(t))
+            .unwrap_or_else(|| {
+                // infer from value local type when known
+                match self.func.locals[v as usize].clone() {
+                    // Uninitialized `let x;` (and explicit `let x = null;`)
+                    // is dynamically typed: an Any slot holding null keeps
+                    // later stores and null checks sound.
+                    LirType::Null => LirType::Any,
+                    other => other,
+                }
+            });
         let t = ty
             .as_ref()
             .and_then(|at| self.specialized_class_for_type(at))
@@ -366,7 +436,10 @@ impl<'a> Builder<'a> {
         let s = simple_of(&t);
         if let Some(elems) = self.tuples.get(&v) {
             let vt = LirType::Tuple(
-                elems.iter().map(|e| self.func.locals[*e as usize].clone()).collect(),
+                elems
+                    .iter()
+                    .map(|e| self.func.locals[*e as usize].clone())
+                    .collect(),
             );
             if t != vt {
                 return self.fail(self.err(
@@ -381,12 +454,28 @@ impl<'a> Builder<'a> {
             self.local_targs.insert(dst, targs);
         }
         if ty.as_ref().is_some() {
-            let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
-            let fresh = matches!(value.node, A::Expr::Array(_));
-            self.check_array_view(&vt, &t, fresh, value.span, &format!("initializer of `{name}`"))?;
+            let vt = self
+                .func
+                .locals
+                .get(v as usize)
+                .cloned()
+                .unwrap_or(LirType::Any);
+            let fresh = matches!(value.node, A::Expr::Array(_) | A::Expr::Bytes(_));
+            self.check_array_view(
+                &vt,
+                &t,
+                fresh,
+                value.span,
+                &format!("initializer of `{name}`"),
+            )?;
         }
         let v = if ty.as_ref().is_some() {
-            let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+            let vt = self
+                .func
+                .locals
+                .get(v as usize)
+                .cloned()
+                .unwrap_or(LirType::Any);
             if matches!(vt, LirType::Null)
                 && matches!(t, LirType::I64 | LirType::Bool | LirType::F64(_))
                 && !ty.as_ref().is_some_and(|at| nub_ty(at))
@@ -406,7 +495,12 @@ impl<'a> Builder<'a> {
             v
         };
         if ty.as_ref().is_some_and(|at| nub_ty(at)) {
-            let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+            let vt = self
+                .func
+                .locals
+                .get(v as usize)
+                .cloned()
+                .unwrap_or(LirType::Any);
             if self.nub_has(v) {
                 self.nub_store(dst, v, span);
             } else if matches!(vt, LirType::I64 | LirType::Bool | LirType::F64(_)) {
@@ -424,14 +518,17 @@ impl<'a> Builder<'a> {
                 };
                 self.emit_copy(dst, u, span);
             }
-        } else if self.nub_has(v)
-            && matches!(t, LirType::I64 | LirType::Bool | LirType::F64(_))
-        {
+        } else if self.nub_has(v) && matches!(t, LirType::I64 | LirType::Bool | LirType::F64(_)) {
             self.nub_store(dst, v, span);
         } else {
             self.emit_copy(dst, v, span);
         }
-        self.def(name.clone(), dst, if s == Simple::Other { simple } else { s }, t);
+        self.def(
+            name.clone(),
+            dst,
+            if s == Simple::Other { simple } else { s },
+            t,
+        );
         if let Some(throws) = self.closure_throws.get(&v).copied() {
             self.closure_throws.insert(dst, throws);
         }
@@ -449,11 +546,14 @@ impl<'a> Builder<'a> {
         }
         self.record_construct_targs(name, &value.node);
         Ok(())
-
     }
 
-    pub(super) fn lower_stmt_destructure_tuple(&mut self, names: &Vec<String>, ty: &Option<A::Type>, value: &A::Spanned<A::Expr>) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_destructure_tuple(
+        &mut self,
+        names: &Vec<String>,
+        ty: &Option<A::Type>,
+        value: &A::Spanned<A::Expr>,
+    ) -> Result<(), Diagnostic> {
         let (v, _) = self.lower_expr(&value.node, value.span)?;
         let elems = self.tuples.get(&v).cloned().ok_or_else(|| {
             self.err(Code::E108, "cannot destructure non-tuple value", value.span)
@@ -469,10 +569,11 @@ impl<'a> Builder<'a> {
                 value.span,
             ));
         }
-        let declared: Option<Vec<LirType>> = ty.as_ref().map(|t| match resolve_ty(self.module, t) {
-            LirType::Tuple(items) => items,
-            _ => Vec::new(),
-        });
+        let declared: Option<Vec<LirType>> =
+            ty.as_ref().map(|t| match resolve_ty(self.module, t) {
+                LirType::Tuple(items) => items,
+                _ => Vec::new(),
+            });
         if let Some(t) = ty {
             match resolve_ty(self.module, t) {
                 LirType::Tuple(items) if items.len() == names.len() => {}
@@ -490,19 +591,23 @@ impl<'a> Builder<'a> {
             _ => vec![LirType::Any; names.len()],
         };
         for (i, (name, src)) in names.iter().zip(elems.iter()).enumerate() {
-            let want = declared.as_ref().and_then(|d| d.get(i).cloned()).unwrap_or_else(|| {
-                elem_tys.get(i).cloned().unwrap_or(LirType::Any)
-            });
+            let want = declared
+                .as_ref()
+                .and_then(|d| d.get(i).cloned())
+                .unwrap_or_else(|| elem_tys.get(i).cloned().unwrap_or(LirType::Any));
             let dst = self.local(want.clone());
             self.emit_copy(dst, *src, value.span);
             self.def(name.clone(), dst, simple_of(&want), want);
         }
         Ok(())
-
     }
 
-    pub(super) fn lower_stmt_destructure_record(&mut self, fields: &Vec<(String, String)>, rest: &Option<String>, value: &A::Spanned<A::Expr>) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_destructure_record(
+        &mut self,
+        fields: &Vec<(String, String)>,
+        rest: &Option<String>,
+        value: &A::Spanned<A::Expr>,
+    ) -> Result<(), Diagnostic> {
         let (v, _) = self.lower_expr(&value.node, value.span)?;
         if let Some(rec) = self.records.get(&v).cloned() {
             for (field, local) in fields {
@@ -511,11 +616,7 @@ impl<'a> Builder<'a> {
                     .find(|(n, _)| n == field)
                     .map(|(_, l)| *l)
                     .ok_or_else(|| {
-                        self.err(
-                            Code::E108,
-                            format!("unknown field `{field}`"),
-                            value.span,
-                        )
+                        self.err(Code::E108, format!("unknown field `{field}`"), value.span)
                     })?;
                 let fty = self.func.locals[src as usize].clone();
                 let dst = self.local(fty.clone());
@@ -523,8 +624,7 @@ impl<'a> Builder<'a> {
                 self.def(local.clone(), dst, simple_of(&fty), fty);
             }
             if let Some(r) = rest {
-                let taken: BTreeSet<&String> =
-                    fields.iter().map(|(f, _)| f).collect();
+                let taken: BTreeSet<&String> = fields.iter().map(|(f, _)| f).collect();
                 let mut tys = Vec::new();
                 let mut named = Vec::new();
                 for (name, src) in &rec {
@@ -552,9 +652,18 @@ impl<'a> Builder<'a> {
                 ));
             }
         };
-        let ci = self.module.class_index.get(&class_name).copied().ok_or_else(|| {
-            self.err(Code::E108, format!("unknown class `{class_name}`"), value.span)
-        })?;
+        let ci = self
+            .module
+            .class_index
+            .get(&class_name)
+            .copied()
+            .ok_or_else(|| {
+                self.err(
+                    Code::E108,
+                    format!("unknown class `{class_name}`"),
+                    value.span,
+                )
+            })?;
         for (field, local) in fields {
             let fi = match self.module.classes[ci].field_index.get(field) {
                 Some(fi) => {
@@ -571,12 +680,16 @@ impl<'a> Builder<'a> {
             };
             let fty = self.module.classes[ci].fields[fi].ty.clone();
             let dst = self.local(fty.clone());
-            self.emit(Instr::GetField { span: value.span, dst, obj: v, field: fi });
+            self.emit(Instr::GetField {
+                span: value.span,
+                dst,
+                obj: v,
+                field: fi,
+            });
             self.def(local.clone(), dst, simple_of(&fty), fty);
         }
         if let Some(r) = rest {
-            let taken: BTreeSet<&String> =
-                fields.iter().map(|(f, _)| f).collect();
+            let taken: BTreeSet<&String> = fields.iter().map(|(f, _)| f).collect();
             let remaining: Vec<(usize, String, LirType)> = self.module.classes[ci]
                 .fields
                 .iter()
@@ -589,7 +702,12 @@ impl<'a> Builder<'a> {
             for (fi, name, fty) in remaining {
                 self.check_field(ci, &name, value.span)?;
                 let dst = self.local(fty.clone());
-                self.emit(Instr::GetField { span: value.span, dst, obj: v, field: fi });
+                self.emit(Instr::GetField {
+                    span: value.span,
+                    dst,
+                    obj: v,
+                    field: fi,
+                });
                 tys.push(fty);
                 named.push((name, dst));
             }
@@ -599,11 +717,14 @@ impl<'a> Builder<'a> {
             self.def(r.clone(), marker, Simple::Other, rty);
         }
         Ok(())
-
     }
 
-    pub(super) fn lower_stmt_destructure_array(&mut self, names: &Vec<String>, rest: &Option<String>, value: &A::Spanned<A::Expr>) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_destructure_array(
+        &mut self,
+        names: &Vec<String>,
+        rest: &Option<String>,
+        value: &A::Spanned<A::Expr>,
+    ) -> Result<(), Diagnostic> {
         let (v, _) = self.lower_expr(&value.node, value.span)?;
         self.deny_tuple(v, "as an array", value.span)?;
         let elem_ty = match self.func.locals.get(v as usize).cloned() {
@@ -618,18 +739,41 @@ impl<'a> Builder<'a> {
         };
         let es = self.elem_size_of(v);
         let len = self.local(LirType::I64);
-        self.emit(Instr::ArrayLen { span: value.span, dst: len, arr: v });
+        self.emit(Instr::ArrayLen {
+            span: value.span,
+            dst: len,
+            arr: v,
+        });
         for (i, name) in names.iter().enumerate() {
             let idx = self.const_int(i as i64, value.span);
             let inb = self.local(LirType::Bool);
-            self.emit(Instr::Cmp { span: value.span, op: CmpOp::Lt, kind: NumKind::Int, dst: inb, lhs: idx, rhs: len });
+            self.emit(Instr::Cmp {
+                span: value.span,
+                op: CmpOp::Lt,
+                kind: NumKind::Int,
+                dst: inb,
+                lhs: idx,
+                rhs: len,
+            });
             let get_bb = self.new_block();
             let else_bb = self.new_block();
             let merge = self.new_block();
-            self.set_term(Terminator::BrIf { span: value.span, cond: inb, then_bb: get_bb, else_bb });
+            self.set_term(Terminator::BrIf {
+                span: value.span,
+                cond: inb,
+                then_bb: get_bb,
+                else_bb,
+            });
             let dst = self.local(elem_ty.clone());
             self.set_current(get_bb);
-            self.emit(Instr::ArrayGet { span: value.span, dst, arr: v, index: idx, elem_size: es, unchecked: false });
+            self.emit(Instr::ArrayGet {
+                span: value.span,
+                dst,
+                arr: v,
+                index: idx,
+                elem_size: es,
+                unchecked: false,
+            });
             self.set_term(Terminator::Br(merge));
             self.set_current(else_bb);
             let null_lit = match &elem_ty {
@@ -639,7 +783,11 @@ impl<'a> Builder<'a> {
                 LirType::Str => Lit::Str(String::new()),
                 _ => Lit::Null,
             };
-            self.emit(Instr::Const { span: value.span, dst, lit: null_lit });
+            self.emit(Instr::Const {
+                span: value.span,
+                dst,
+                lit: null_lit,
+            });
             self.set_term(Terminator::Br(merge));
             self.set_current(merge);
             self.def(name.clone(), dst, simple_of(&elem_ty), elem_ty.clone());
@@ -647,17 +795,31 @@ impl<'a> Builder<'a> {
         if let Some(r) = rest {
             let rdst = self.local(LirType::Array(Box::new(elem_ty.clone())));
             let res = elem_size(&elem_ty);
-            self.emit(Instr::ArrayNew { span: value.span, dst: rdst, cap: 0, elem_size: res });
+            self.emit(Instr::ArrayNew {
+                span: value.span,
+                dst: rdst,
+                cap: 0,
+                elem_size: res,
+            });
             let from = self.const_int(names.len() as i64, value.span);
             self.emit_array_extend(rdst, v, &elem_ty, from, value.span)?;
-            self.def(r.clone(), rdst, Simple::Other, LirType::Array(Box::new(elem_ty)));
+            self.def(
+                r.clone(),
+                rdst,
+                Simple::Other,
+                LirType::Array(Box::new(elem_ty)),
+            );
         }
         Ok(())
-
     }
 
-    pub(super) fn lower_stmt_assign(&mut self, target: &A::Spanned<A::Expr>, op: &A::AssignOp, value: &A::Spanned<A::Expr>, span: Span) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_assign(
+        &mut self,
+        target: &A::Spanned<A::Expr>,
+        op: &A::AssignOp,
+        value: &A::Spanned<A::Expr>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         let (v, _) = self.lower_expr(&value.node, value.span)?;
         match &target.node {
             A::Expr::Ident(n) => {
@@ -672,12 +834,33 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(Code::E108, format!("unknown `{n}`"), target.span));
                 };
                 if *op == A::AssignOp::Eq {
-                    let dt = self.func.locals.get(dst as usize).cloned().unwrap_or(LirType::Any);
-                    let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
-                    let fresh = matches!(value.node, A::Expr::Array(_));
-                    self.check_array_view(&vt, &dt, fresh, value.span, &format!("value assigned to `{n}`"))?;
+                    let dt = self
+                        .func
+                        .locals
+                        .get(dst as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
+                    let vt = self
+                        .func
+                        .locals
+                        .get(v as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
+                    let fresh = matches!(value.node, A::Expr::Array(_) | A::Expr::Bytes(_));
+                    self.check_array_view(
+                        &vt,
+                        &dt,
+                        fresh,
+                        value.span,
+                        &format!("value assigned to `{n}`"),
+                    )?;
                     if self.nub_has(dst) {
-                        let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+                        let vt = self
+                            .func
+                            .locals
+                            .get(v as usize)
+                            .cloned()
+                            .unwrap_or(LirType::Any);
                         if self.nub_has(v) {
                             if v != dst {
                                 self.nub_release(dst, span);
@@ -719,20 +902,27 @@ impl<'a> Builder<'a> {
                         A::AssignOp::ShrEq => ArithOp::Shr,
                         A::AssignOp::ZshrEq => ArithOp::Zshr,
                         _ => {
-                            return self.ice(
-                                "unhandled compound assignment operator",
-                                Some(span),
-                            );
+                            return self.ice("unhandled compound assignment operator", Some(span));
                         }
                     };
                     let v = self.unbox_operand(v, span);
-                    let dt = self.func.locals.get(dst as usize).cloned().unwrap_or(LirType::Any);
+                    let dt = self
+                        .func
+                        .locals
+                        .get(dst as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
                     let v = if dt == LirType::U64 {
                         self.coerce_literal_uint(v, value, span)?
                     } else {
                         v
                     };
-                    let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+                    let vt = self
+                        .func
+                        .locals
+                        .get(v as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
                     if *op == A::AssignOp::PlusEq && (dt == LirType::Str || vt == LirType::Str) {
                         let sum = self.str_concat(dst, v, span);
                         if self.nub_has(dst) {
@@ -744,7 +934,8 @@ impl<'a> Builder<'a> {
                     if dt == LirType::Any {
                         let ldu = self.unbox_operand(dst, span);
                         let tmp = self.local(LirType::I64);
-                        self.emit(Instr::Arith { span,
+                        self.emit(Instr::Arith {
+                            span,
                             op: arith,
                             kind: NumKind::Int,
                             dst: tmp,
@@ -754,13 +945,22 @@ impl<'a> Builder<'a> {
                         self.emit_copy(dst, tmp, span);
                     } else {
                         if matches!(dt, LirType::Pointer(_)) && self.unsafe_depth == 0 {
-                            return self.fail(self.err(Code::E202, "pointer arithmetic needs `unsafe`", span));
+                            return self.fail(self.err(
+                                Code::E202,
+                                "pointer arithmetic needs `unsafe`",
+                                span,
+                            ));
                         }
                         let kind = self.compound_kind(&dt, &vt, span)?;
                         if matches!(dt, LirType::Pointer(_)) && !matches!(kind, NumKind::Int) {
-                            return self.fail(self.err(Code::E108, "pointer arithmetic supports `+` and `-` only", span));
+                            return self.fail(self.err(
+                                Code::E108,
+                                "pointer arithmetic supports `+` and `-` only",
+                                span,
+                            ));
                         }
-                        self.emit(Instr::Arith { span,
+                        self.emit(Instr::Arith {
+                            span,
                             op: arith,
                             kind,
                             dst,
@@ -793,10 +993,21 @@ impl<'a> Builder<'a> {
                     }
                 }
                 if *op == A::AssignOp::Eq {
-                    let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+                    let vt = self
+                        .func
+                        .locals
+                        .get(v as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
                     if let Some(ft) = fty.clone() {
-                        let fresh = matches!(value.node, A::Expr::Array(_));
-                        self.check_array_view(&vt, &ft, fresh, value.span, &format!("value assigned to field `{field}`"))?;
+                        let fresh = matches!(value.node, A::Expr::Array(_) | A::Expr::Bytes(_));
+                        self.check_array_view(
+                            &vt,
+                            &ft,
+                            fresh,
+                            value.span,
+                            &format!("value assigned to field `{field}`"),
+                        )?;
                     }
                     let fkey = match &oty {
                         LirType::Obj(name) => Some(format!("{name}.{field}")),
@@ -804,13 +1015,19 @@ impl<'a> Builder<'a> {
                     };
                     if fkey.as_ref().is_some_and(|k| self.nub_fields.contains(k)) {
                         let old = self.local(LirType::Any);
-                        self.emit(Instr::GetFieldByName { span,
+                        self.emit(Instr::GetFieldByName {
+                            span,
                             dst: old,
                             obj,
                             field: field.clone(),
                         });
                         self.nub_release(old, span);
-                        let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+                        let vt = self
+                            .func
+                            .locals
+                            .get(v as usize)
+                            .cloned()
+                            .unwrap_or(LirType::Any);
                         let v = if self.nub_has(v) {
                             if self.nub_scope_has(v) {
                                 self.nub_retain(v, span);
@@ -830,7 +1047,8 @@ impl<'a> Builder<'a> {
                         } else {
                             v
                         };
-                        self.emit(Instr::SetFieldByName { span,
+                        self.emit(Instr::SetFieldByName {
+                            span,
                             obj,
                             field: field.clone(),
                             value: v,
@@ -850,7 +1068,8 @@ impl<'a> Builder<'a> {
                                 None => v,
                             }
                         };
-                        self.emit(Instr::SetFieldByName { span,
+                        self.emit(Instr::SetFieldByName {
+                            span,
                             obj,
                             field: field.clone(),
                             value: v,
@@ -867,15 +1086,12 @@ impl<'a> Builder<'a> {
                         A::AssignOp::ShrEq => ArithOp::Shr,
                         A::AssignOp::ZshrEq => ArithOp::Zshr,
                         A::AssignOp::Eq => {
-                            return self.fail(self.err(
-                                Code::E108,
-                                "bad assign",
-                                span,
-                            ));
+                            return self.fail(self.err(Code::E108, "bad assign", span));
                         }
                     };
                     let cur = self.local(LirType::Any);
-                    self.emit(Instr::GetFieldByName { span, 
+                    self.emit(Instr::GetFieldByName {
+                        span,
                         dst: cur,
                         obj,
                         field: field.clone(),
@@ -889,10 +1105,16 @@ impl<'a> Builder<'a> {
                         let cur2 = self.local(fts.clone());
                         self.emit_any_unbox(cur2, cur, span);
                         let v = self.nub_use(v, span);
-                        let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+                        let vt = self
+                            .func
+                            .locals
+                            .get(v as usize)
+                            .cloned()
+                            .unwrap_or(LirType::Any);
                         let kind = self.compound_kind(&fts, &vt, span)?;
                         let nv = self.local(fts.clone());
-                        self.emit(Instr::Arith { span,
+                        self.emit(Instr::Arith {
+                            span,
                             op: arith,
                             kind,
                             dst: nv,
@@ -903,7 +1125,8 @@ impl<'a> Builder<'a> {
                         let nb = self.local(fts);
                         self.emit_any_box(nb, tag, nv, span);
                         self.nub_release(cur, span);
-                        self.emit(Instr::SetFieldByName { span,
+                        self.emit(Instr::SetFieldByName {
+                            span,
                             obj,
                             field: field.clone(),
                             value: nb,
@@ -913,7 +1136,8 @@ impl<'a> Builder<'a> {
                     if *op == A::AssignOp::PlusEq && fty == Some(LirType::Str) {
                         let vv = self.unbox_operand(v, span);
                         let sum = self.str_concat(cur, vv, span);
-                        self.emit(Instr::SetFieldByName { span,
+                        self.emit(Instr::SetFieldByName {
+                            span,
                             obj,
                             field: field.clone(),
                             value: sum,
@@ -925,17 +1149,24 @@ impl<'a> Builder<'a> {
                             let cur2 = self.local(ft.clone());
                             self.emit_any_unbox(cur2, cur, span);
                             let v = self.unbox_operand(v, span);
-                            let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+                            let vt = self
+                                .func
+                                .locals
+                                .get(v as usize)
+                                .cloned()
+                                .unwrap_or(LirType::Any);
                             let kind = self.compound_kind(&ft, &vt, span)?;
                             let nv = self.local(ft);
-                            self.emit(Instr::Arith { span,
+                            self.emit(Instr::Arith {
+                                span,
                                 op: arith,
                                 kind,
                                 dst: nv,
                                 lhs: cur2,
                                 rhs: v,
                             });
-                            self.emit(Instr::SetFieldByName { span,
+                            self.emit(Instr::SetFieldByName {
+                                span,
                                 obj,
                                 field: field.clone(),
                                 value: nv,
@@ -944,14 +1175,16 @@ impl<'a> Builder<'a> {
                         }
                     }
                     let nv = self.local(LirType::Any);
-                    self.emit(Instr::Arith { span, 
+                    self.emit(Instr::Arith {
+                        span,
                         op: arith,
                         kind: NumKind::Int,
                         dst: nv,
                         lhs: cur,
                         rhs: v,
                     });
-                    self.emit(Instr::SetFieldByName { span, 
+                    self.emit(Instr::SetFieldByName {
+                        span,
                         obj,
                         field: field.clone(),
                         value: nv,
@@ -975,18 +1208,33 @@ impl<'a> Builder<'a> {
                     ));
                 }
                 let (p, _) = self.lower_expr(&rhs.node, rhs.span)?;
-                let pty = self.func.locals.get(p as usize).cloned().unwrap_or(LirType::Any);
+                let pty = self
+                    .func
+                    .locals
+                    .get(p as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any);
                 let scalar = self.pointer_scalar(&pty, target.span)?;
                 self.deny_tuple(v, "in a pointer store", value.span)?;
                 let v = self.coerce_to_slot(v, &scalar, value.span);
-                self.emit(Instr::PtrStore { span, ptr: p, val: v, volatile: false });
+                self.emit(Instr::PtrStore {
+                    span,
+                    ptr: p,
+                    val: v,
+                    volatile: false,
+                });
                 Ok(())
             }
             A::Expr::Index { base, index } => {
                 let (arr, _) = self.lower_expr(&base.node, base.span)?;
                 let (ix, _) = self.lower_expr(&index.node, index.span)?;
                 if *op == A::AssignOp::Eq {
-                    let arr_ty = self.func.locals.get(arr as usize).cloned().unwrap_or(LirType::Any);
+                    let arr_ty = self
+                        .func
+                        .locals
+                        .get(arr as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
                     if matches!(arr_ty, LirType::Obj(_)) {
                         self.deny_tuple(v, "in an index store", value.span)?;
                         self.lower_op_hook(
@@ -1018,12 +1266,20 @@ impl<'a> Builder<'a> {
                             _ => LirType::Any,
                         };
                         let tmp = self.local(inner);
-                        self.emit(Instr::ArrayGet { span,  dst: tmp, arr, index: ix, elem_size: es, unchecked: false });
+                        self.emit(Instr::ArrayGet {
+                            span,
+                            dst: tmp,
+                            arr,
+                            index: ix,
+                            elem_size: es,
+                            unchecked: false,
+                        });
                         Some(tmp)
                     } else {
                         None
                     };
-                    self.emit(Instr::ArraySet { span, 
+                    self.emit(Instr::ArraySet {
+                        span,
                         arr,
                         index: ix,
                         value: v,
@@ -1031,7 +1287,7 @@ impl<'a> Builder<'a> {
                         unchecked: false,
                     });
                     if let Some(tmp) = old {
-                        self.emit(Instr::Release { span,  obj: tmp });
+                        self.emit(Instr::Release { span, obj: tmp });
                     }
                 } else {
                     let arith = match op {
@@ -1047,9 +1303,18 @@ impl<'a> Builder<'a> {
                             return self.fail(self.err(Code::E108, "bad assign", span));
                         }
                     };
-                    let arr_ty = self.func.locals.get(arr as usize).cloned().unwrap_or(LirType::Any);
+                    let arr_ty = self
+                        .func
+                        .locals
+                        .get(arr as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
                     if matches!(arr_ty, LirType::Obj(_)) {
-                        return self.fail(self.err(Code::E108, "compound assignment on an overloaded `[]` target is not supported", span));
+                        return self.fail(self.err(
+                            Code::E108,
+                            "compound assignment on an overloaded `[]` target is not supported",
+                            span,
+                        ));
                     }
                     let es = self.elem_size_of(arr);
                     let slot = match self.func.locals.get(arr as usize) {
@@ -1058,14 +1323,32 @@ impl<'a> Builder<'a> {
                     };
                     let ix = self.unbox_operand(ix, index.span);
                     let cur = self.local(slot.clone());
-                    self.emit(Instr::ArrayGet { span, dst: cur, arr, index: ix, elem_size: es, unchecked: false });
+                    self.emit(Instr::ArrayGet {
+                        span,
+                        dst: cur,
+                        arr,
+                        index: ix,
+                        elem_size: es,
+                        unchecked: false,
+                    });
                     let curu = self.unbox_operand(cur, span);
                     let v = self.unbox_operand(v, span);
-                    let lt = self.func.locals.get(curu as usize).cloned().unwrap_or(LirType::Any);
-                    let rt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+                    let lt = self
+                        .func
+                        .locals
+                        .get(curu as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
+                    let rt = self
+                        .func
+                        .locals
+                        .get(v as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
                     if *op == A::AssignOp::PlusEq && (lt == LirType::Str || rt == LirType::Str) {
                         let sum = self.str_concat(cur, v, span);
-                        self.emit(Instr::ArraySet { span,
+                        self.emit(Instr::ArraySet {
+                            span,
                             arr,
                             index: ix,
                             value: sum,
@@ -1077,15 +1360,28 @@ impl<'a> Builder<'a> {
                     }
                     let kind = self.compound_kind(&lt, &rt, span)?;
                     let nv = self.local(lt);
-                    self.emit(Instr::Arith { span, op: arith, kind, dst: nv, lhs: curu, rhs: v });
+                    self.emit(Instr::Arith {
+                        span,
+                        op: arith,
+                        kind,
+                        dst: nv,
+                        lhs: curu,
+                        rhs: v,
+                    });
                     let nv = self.coerce_to_slot(nv, &slot, span);
-                    self.emit(Instr::ArraySet { span, arr, index: ix, value: nv, elem_size: es, unchecked: false });
+                    self.emit(Instr::ArraySet {
+                        span,
+                        arr,
+                        index: ix,
+                        value: nv,
+                        elem_size: es,
+                        unchecked: false,
+                    });
                 }
                 Ok(())
             }
             _ => self.fail(self.err(Code::E108, "bad assign target", target.span)),
         }
-
     }
 
     fn is_explicit_child_attach(&mut self, e: &A::Expr) -> bool {
@@ -1105,10 +1401,14 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn lower_stmt_expr(&mut self, e: &A::Spanned<A::Expr>) -> Result<(), Diagnostic> {
-
         let (v, _) = self.lower_expr(&e.node, e.span)?;
         if let Some((arr, elem)) = self.collect_sink.clone() {
-            let have = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+            let have = self
+                .func
+                .locals
+                .get(v as usize)
+                .cloned()
+                .unwrap_or(LirType::Any);
             if !Self::collection_elem_ok(&have, &elem) {
                 return self.fail(self.err(
                     Code::E108,
@@ -1130,11 +1430,19 @@ impl<'a> Builder<'a> {
                 elem_size: es,
             });
             if v != before && matches!(elem, LirType::Any) {
-                self.emit(Instr::Release { span: e.span, obj: v });
+                self.emit(Instr::Release {
+                    span: e.span,
+                    obj: v,
+                });
             }
             return Ok(());
         }
-        let ty = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Void);
+        let ty = self
+            .func
+            .locals
+            .get(v as usize)
+            .cloned()
+            .unwrap_or(LirType::Void);
         if self.is_explicit_child_attach(&e.node) && matches!(ty, LirType::Void) {
             return Ok(());
         }
@@ -1149,25 +1457,36 @@ impl<'a> Builder<'a> {
             self.lower_add_child(sink, v, e.span)?;
         }
         Ok(())
-
     }
 
-    pub(super) fn lower_stmt_assert(&mut self, e: &A::Spanned<A::Expr>, span: Span) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_assert(
+        &mut self,
+        e: &A::Spanned<A::Expr>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         let (c, _) = self.lower_expr(&e.node, e.span)?;
         self.deny_tuple(c, "as an assertion", e.span)?;
         let msg = self.local(LirType::Str);
-        self.emit(Instr::Const { span, 
+        self.emit(Instr::Const {
+            span,
             dst: msg,
             lit: Lit::Str("assertion failed".to_string()),
         });
-        self.emit(Instr::Assert { span,  cond: c, message: msg });
+        self.emit(Instr::Assert {
+            span,
+            cond: c,
+            message: msg,
+        });
         Ok(())
-
     }
 
-    pub(super) fn lower_stmt_if(&mut self, cond: &A::IfCond, then: &A::Block, otherwise: &Option<A::Else>, span: Span) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_if(
+        &mut self,
+        cond: &A::IfCond,
+        then: &A::Block,
+        otherwise: &Option<A::Else>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         let merge = self.new_block();
         match cond {
             A::IfCond::Expr(e) => {
@@ -1176,7 +1495,8 @@ impl<'a> Builder<'a> {
                 let c = self.nub_cond(c, e.span);
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
-                self.set_term(Terminator::BrIf { span, 
+                self.set_term(Terminator::BrIf {
+                    span,
                     cond: c,
                     then_bb,
                     else_bb,
@@ -1219,8 +1539,13 @@ impl<'a> Builder<'a> {
                 let (v, _) = self.lower_expr(&value.node, value.span)?;
                 let is_some = self.local(LirType::Bool);
                 let null = self.local(LirType::Null);
-                self.emit(Instr::Const { span,  dst: null, lit: Lit::Null });
-                self.emit(Instr::Cmp { span, 
+                self.emit(Instr::Const {
+                    span,
+                    dst: null,
+                    lit: Lit::Null,
+                });
+                self.emit(Instr::Cmp {
+                    span,
                     op: CmpOp::NotEq,
                     kind: NumKind::Int,
                     dst: is_some,
@@ -1229,7 +1554,8 @@ impl<'a> Builder<'a> {
                 });
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
-                self.set_term(Terminator::BrIf { span, 
+                self.set_term(Terminator::BrIf {
+                    span,
                     cond: is_some,
                     then_bb,
                     else_bb,
@@ -1263,11 +1589,14 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
         }
-
     }
 
-    pub(super) fn lower_stmt_while(&mut self, cond: &A::Spanned<A::Expr>, body: &A::Block, span: Span) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_while(
+        &mut self,
+        cond: &A::Spanned<A::Expr>,
+        body: &A::Block,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         let header = self.new_block();
         let lbody = self.new_block();
         let merge = self.new_block();
@@ -1275,7 +1604,8 @@ impl<'a> Builder<'a> {
         self.set_current(header);
         let (c, _) = self.lower_expr(&cond.node, cond.span)?;
         let c = self.nub_cond(c, cond.span);
-        self.set_term(Terminator::BrIf { span, 
+        self.set_term(Terminator::BrIf {
+            span,
             cond: c,
             then_bb: lbody,
             else_bb: merge,
@@ -1294,11 +1624,14 @@ impl<'a> Builder<'a> {
         self.loop_stack.pop();
         self.set_current(merge);
         Ok(())
-
     }
 
-    pub(super) fn lower_stmt_do_while(&mut self, body: &A::Block, cond: &A::Spanned<A::Expr>, span: Span) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_do_while(
+        &mut self,
+        body: &A::Block,
+        cond: &A::Spanned<A::Expr>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         let lbody = self.new_block();
         let header = self.new_block();
         let merge = self.new_block();
@@ -1317,7 +1650,8 @@ impl<'a> Builder<'a> {
         self.set_current(header);
         let (c, _) = self.lower_expr(&cond.node, cond.span)?;
         let c = self.nub_cond(c, cond.span);
-        self.set_term(Terminator::BrIf { span, 
+        self.set_term(Terminator::BrIf {
+            span,
             cond: c,
             then_bb: lbody,
             else_bb: merge,
@@ -1325,10 +1659,13 @@ impl<'a> Builder<'a> {
         self.loop_stack.pop();
         self.set_current(merge);
         Ok(())
-
     }
 
-    pub(super) fn lower_stmt_return(&mut self, v: &Option<A::Spanned<A::Expr>>, span: Span) -> Result<(), Diagnostic> {
+    pub(super) fn lower_stmt_return(
+        &mut self,
+        v: &Option<A::Spanned<A::Expr>>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         if self.collect_sink.is_some() {
             return self.fail(self.err(
                 Code::E108,
@@ -1347,8 +1684,13 @@ impl<'a> Builder<'a> {
                     },
                     _ => self.lower_expr(&e.node, e.span)?,
                 };
-                let rvt = self.func.locals.get(r as usize).cloned().unwrap_or(LirType::Any);
-                let fresh = matches!(e.node, A::Expr::Array(_));
+                let rvt = self
+                    .func
+                    .locals
+                    .get(r as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any);
+                let fresh = matches!(e.node, A::Expr::Array(_) | A::Expr::Bytes(_));
                 self.check_array_view(&rvt, &rt, fresh, e.span, "return value")?;
                 self.lower_return_value(r, e.span)?
             }
@@ -1386,15 +1728,14 @@ impl<'a> Builder<'a> {
             self.nub_release(*l, span);
         }
         if self.is_init {
-            let slf = self.self_local.ok_or_else(|| {
-                self.err(Code::E108, "init without self", span)
-            })?;
+            let slf = self
+                .self_local
+                .ok_or_else(|| self.err(Code::E108, "init without self", span))?;
             self.set_term(Terminator::Ret(vec![slf]));
         } else {
             self.set_term(Terminator::Ret(vals));
         }
         Ok(())
-
     }
 
     pub(super) fn lower_stmt_break(&mut self, span: Span) -> Result<(), Diagnostic> {
@@ -1417,7 +1758,6 @@ impl<'a> Builder<'a> {
         self.emit_run_defers(depth);
         self.set_term(Terminator::Br(bb));
         Ok(())
-
     }
 
     pub(super) fn lower_stmt_continue(&mut self, span: Span) -> Result<(), Diagnostic> {
@@ -1442,7 +1782,6 @@ impl<'a> Builder<'a> {
         self.emit_run_defers(depth);
         self.set_term(Terminator::Br(bb));
         Ok(())
-
     }
 
     pub(super) fn lower_stmt_pass() -> Result<(), Diagnostic> {
@@ -1454,16 +1793,15 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn lower_stmt_fallthrough(&mut self, span: Span) -> Result<(), Diagnostic> {
-
-        let (targets, pos) = self.fallthrough.as_ref().ok_or_else(|| {
-            self.err(Code::E108, "`fallthrough` outside `switch`", span)
-        })?;
-        let next = *targets.get(pos + 1).ok_or_else(|| {
-            self.err(Code::E108, "`fallthrough` on last case", span)
-        })?;
+        let (targets, pos) = self
+            .fallthrough
+            .as_ref()
+            .ok_or_else(|| self.err(Code::E108, "`fallthrough` outside `switch`", span))?;
+        let next = *targets
+            .get(pos + 1)
+            .ok_or_else(|| self.err(Code::E108, "`fallthrough` on last case", span))?;
         self.set_term(Terminator::Br(next));
         Ok(())
-
     }
 
     pub(super) fn lower_stmt_defer(&mut self, b: &A::Block, span: Span) -> Result<(), Diagnostic> {
@@ -1497,19 +1835,28 @@ impl<'a> Builder<'a> {
         self.terms.pop();
         self.set_current(save_cur);
         self.terminated = save_term;
-        self.emit(Instr::Defer { span,  body });
+        self.emit(Instr::Defer { span, body });
         self.defer_count += 1;
         Ok(())
-
     }
 
-    pub(super) fn lower_stmt_guard(&mut self, name: &String, value: &A::Spanned<A::Expr>, otherwise: &A::Block, span: Span) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_guard(
+        &mut self,
+        name: &String,
+        value: &A::Spanned<A::Expr>,
+        otherwise: &A::Block,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         let (v, _) = self.lower_expr(&value.node, value.span)?;
         let is_some = self.local(LirType::Bool);
         let null = self.local(LirType::Null);
-        self.emit(Instr::Const { span,  dst: null, lit: Lit::Null });
-        self.emit(Instr::Cmp { span, 
+        self.emit(Instr::Const {
+            span,
+            dst: null,
+            lit: Lit::Null,
+        });
+        self.emit(Instr::Cmp {
+            span,
             op: CmpOp::NotEq,
             kind: NumKind::Int,
             dst: is_some,
@@ -1518,7 +1865,8 @@ impl<'a> Builder<'a> {
         });
         let cont = self.new_block();
         let else_bb = self.new_block();
-        self.set_term(Terminator::BrIf { span, 
+        self.set_term(Terminator::BrIf {
+            span,
             cond: is_some,
             then_bb: cont,
             else_bb,
@@ -1536,11 +1884,13 @@ impl<'a> Builder<'a> {
         let t = self.func.locals[v as usize].clone();
         self.def(name.clone(), v, simple_of(&t), t);
         Ok(())
-
     }
 
-    pub(super) fn lower_stmt_try(&mut self, body: &A::Block, catch: &Option<(String, A::Block)>) -> Result<(), Diagnostic> {
-
+    pub(super) fn lower_stmt_try(
+        &mut self,
+        body: &A::Block,
+        catch: &Option<(String, A::Block)>,
+    ) -> Result<(), Diagnostic> {
         let merge = self.new_block();
         match catch {
             None => {
@@ -1583,19 +1933,20 @@ impl<'a> Builder<'a> {
                 Ok(())
             }
         }
-
     }
 
     pub(super) fn lower_stmt_unsafe(&mut self, b: &A::Block) -> Result<(), Diagnostic> {
-
         self.unsafe_depth += 1;
         let r = self.lower_block(b);
         self.unsafe_depth -= 1;
         r
-
     }
 
-    pub(super) fn lower_stmt_throw(&mut self, v: &Option<A::Spanned<A::Expr>>, span: Span) -> Result<(), Diagnostic> {
+    pub(super) fn lower_stmt_throw(
+        &mut self,
+        v: &Option<A::Spanned<A::Expr>>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         if self.collect_sink.is_some() {
             return self.fail(self.err(
                 Code::E108,
@@ -1612,13 +1963,13 @@ impl<'a> Builder<'a> {
                     .iter()
                     .rev()
                     .find_map(|c| c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth)));
-                let depth = self
-                    .catch_stack
-                    .last()
-                    .map(|c| c.defer_depth)
-                    .unwrap_or(0);
+                let depth = self.catch_stack.last().map(|c| c.defer_depth).unwrap_or(0);
                 self.emit_run_defers(depth);
-                self.set_term(Terminator::Throw { span,  src: err, catch });
+                self.set_term(Terminator::Throw {
+                    span,
+                    src: err,
+                    catch,
+                });
                 Ok(())
             }
             None => {
@@ -1629,25 +1980,21 @@ impl<'a> Builder<'a> {
                         let catch = self.catch_stack[..self.catch_stack.len() - 1]
                             .iter()
                             .rev()
-                            .find_map(|o| {
-                                o.catch_bb.map(|bb| (bb, o.err_local, o.defer_depth))
-                            });
+                            .find_map(|o| o.catch_bb.map(|bb| (bb, o.err_local, o.defer_depth)));
                         let _ = c;
                         self.emit_run_defers(depth);
-                        self.set_term(Terminator::Throw { span,  src: err, catch });
+                        self.set_term(Terminator::Throw {
+                            span,
+                            src: err,
+                            catch,
+                        });
                         Ok(())
                     }
-                    _ => self.fail(self.err(
-                        Code::E108,
-                        "bare `throw` only inside `catch`",
-                        span,
-                    )),
+                    _ => self.fail(self.err(Code::E108, "bare `throw` only inside `catch`", span)),
                 }
             }
         }
-
     }
-
 
     pub(super) fn lower_for_iter(
         &mut self,
@@ -1694,11 +2041,17 @@ impl<'a> Builder<'a> {
         let iter_var = format!("$for_iter{seq}");
         let next_var = format!("$for_next{seq}");
         let zspan = crate::instr::UNKNOWN_SPAN;
-        let ident = |n: &str| A::Spanned { node: A::Expr::Ident(n.to_string()), span: zspan };
+        let ident = |n: &str| A::Spanned {
+            node: A::Expr::Ident(n.to_string()),
+            span: zspan,
+        };
         let method_call = |base: A::Expr, field: &str| A::Expr::Call {
             callee: Box::new(A::Spanned {
                 node: A::Expr::Member {
-                    base: Box::new(A::Spanned { node: base, span: zspan }),
+                    base: Box::new(A::Spanned {
+                        node: base,
+                        span: zspan,
+                    }),
                     field: field.to_string(),
                 },
                 span: zspan,
@@ -1710,7 +2063,10 @@ impl<'a> Builder<'a> {
         let it_simple = simple_of(it_ty);
         self.def(iter_var.clone(), it, it_simple, it_ty.clone());
         let (iter_l, _) = if has_iterator {
-            self.lower_expr(&method_call(A::Expr::Ident(iter_var.clone()), "iterator"), zspan)?
+            self.lower_expr(
+                &method_call(A::Expr::Ident(iter_var.clone()), "iterator"),
+                zspan,
+            )?
         } else {
             (it, Simple::Other)
         };
@@ -1733,11 +2089,18 @@ impl<'a> Builder<'a> {
             cont_bb: header,
             defer_depth: depth,
         });
-        let (nx, _) = self.lower_expr(&method_call(A::Expr::Ident(iter_var.clone()), "next"), zspan)?;
+        let (nx, _) = self.lower_expr(
+            &method_call(A::Expr::Ident(iter_var.clone()), "next"),
+            zspan,
+        )?;
         let nx_ty2 = self.func.locals[nx as usize].clone();
         self.def(next_var.clone(), nx, simple_of(&nx_ty2), nx_ty2);
         let null = self.local(LirType::Null);
-        self.emit(Instr::Const { span: zspan, dst: null, lit: Lit::Null });
+        self.emit(Instr::Const {
+            span: zspan,
+            dst: null,
+            lit: Lit::Null,
+        });
         let is_done = self.local(LirType::Bool);
         self.emit(Instr::Cmp {
             span: zspan,
@@ -1748,7 +2111,12 @@ impl<'a> Builder<'a> {
             rhs: null,
         });
         let body_bb = self.new_block();
-        self.set_term(Terminator::BrIf { span: zspan, cond: is_done, then_bb: merge, else_bb: body_bb });
+        self.set_term(Terminator::BrIf {
+            span: zspan,
+            cond: is_done,
+            then_bb: merge,
+            else_bb: body_bb,
+        });
         self.set_current(body_bb);
         let bound_ty = self.func.locals[nx as usize].clone();
         self.def(bound.to_string(), nx, simple_of(&bound_ty), bound_ty);
@@ -1821,7 +2189,14 @@ impl<'a> Builder<'a> {
                 self.emit_copy(lo, rlo, span);
                 let one = self.const_int(1, span);
                 let hi_plus = self.local(LirType::I64);
-                self.emit(Instr::Arith { span, op: ArithOp::Add, kind: NumKind::Int, dst: hi_plus, lhs: rhi, rhs: one });
+                self.emit(Instr::Arith {
+                    span,
+                    op: ArithOp::Add,
+                    kind: NumKind::Int,
+                    dst: hi_plus,
+                    lhs: rhi,
+                    rhs: one,
+                });
                 let hi_plain = self.local(LirType::I64);
                 self.emit_copy(hi_plain, rhi, span);
                 let incl_set = self.local(LirType::Bool);
@@ -1829,7 +2204,12 @@ impl<'a> Builder<'a> {
                 let incl_bb = self.new_block();
                 let excl_bb = self.new_block();
                 let join_bb = self.new_block();
-                self.set_term(Terminator::BrIf { span, cond: incl_set, then_bb: incl_bb, else_bb: excl_bb });
+                self.set_term(Terminator::BrIf {
+                    span,
+                    cond: incl_set,
+                    then_bb: incl_bb,
+                    else_bb: excl_bb,
+                });
                 self.set_current(incl_bb);
                 self.emit_copy(hi, hi_plus, span);
                 self.set_term(Terminator::Br(join_bb));
@@ -1839,17 +2219,41 @@ impl<'a> Builder<'a> {
                 self.set_current(join_bb);
                 self.emit_copy(step, rstep, span);
             } else {
-                self.emit(Instr::RangeLo { span,  dst: lo, range: it });
-                self.emit(Instr::RangeHi { span,  dst: hi, range: it });
-                self.emit(Instr::RangeStep { span,  dst: step, range: it });
+                self.emit(Instr::RangeLo {
+                    span,
+                    dst: lo,
+                    range: it,
+                });
+                self.emit(Instr::RangeHi {
+                    span,
+                    dst: hi,
+                    range: it,
+                });
+                self.emit(Instr::RangeStep {
+                    span,
+                    dst: step,
+                    range: it,
+                });
             }
         } else {
             let zero = self.local(LirType::I64);
             let one = self.local(LirType::I64);
-            self.emit(Instr::Const { span,  dst: zero, lit: Lit::Int(0) });
-            self.emit(Instr::Const { span,  dst: one, lit: Lit::Int(1) });
+            self.emit(Instr::Const {
+                span,
+                dst: zero,
+                lit: Lit::Int(0),
+            });
+            self.emit(Instr::Const {
+                span,
+                dst: one,
+                lit: Lit::Int(1),
+            });
             self.emit_copy(lo, zero, span);
-            self.emit(Instr::ArrayLen { span,  dst: hi, arr: it });
+            self.emit(Instr::ArrayLen {
+                span,
+                dst: hi,
+                arr: it,
+            });
             self.emit_copy(step, one, span);
         }
         let idx = self.local(LirType::I64);
@@ -1860,14 +2264,16 @@ impl<'a> Builder<'a> {
         self.set_term(Terminator::Br(header));
         self.set_current(header);
         let cmp = self.local(LirType::Bool);
-        self.emit(Instr::Cmp { span, 
+        self.emit(Instr::Cmp {
+            span,
             op: CmpOp::Lt,
             kind: NumKind::Int,
             dst: cmp,
             lhs: idx,
             rhs: hi,
         });
-        self.set_term(Terminator::BrIf { span, 
+        self.set_term(Terminator::BrIf {
+            span,
             cond: cmp,
             then_bb: lbody,
             else_bb: merge,
@@ -1896,12 +2302,20 @@ impl<'a> Builder<'a> {
             self.emit_copy(bind, idx, span);
         } else {
             let es = self.elem_size_of(it);
-            self.emit(Instr::ArrayGet { span,  dst: bind, arr: it, index: idx, elem_size: es, unchecked: false });
+            self.emit(Instr::ArrayGet {
+                span,
+                dst: bind,
+                arr: it,
+                index: idx,
+                elem_size: es,
+                unchecked: false,
+            });
         }
         if is_tuple {
             for (i, n) in bound_names.iter().enumerate() {
                 let dst = self.local(LirType::Any);
-                self.emit(Instr::Extract { span, 
+                self.emit(Instr::Extract {
+                    span,
                     dst,
                     base: bind,
                     index: i,
@@ -1919,7 +2333,8 @@ impl<'a> Builder<'a> {
             self.set_term(Terminator::Br(step_bb));
         }
         self.set_current(step_bb);
-        self.emit(Instr::Arith { span, 
+        self.emit(Instr::Arith {
+            span,
             op: ArithOp::Add,
             kind: NumKind::Int,
             dst: idx,
@@ -1939,9 +2354,22 @@ impl<'a> Builder<'a> {
         pats: &[SwitchPat],
         span: Span,
     ) -> Option<(Local, LirType)> {
-        if !matches!(scrut_ty, LirType::Any | LirType::Obj(_)) {
-            return None;
-        }
+        // A scrutinee typed as a known class or interface is a real object
+        // allocation: its first field sits where an enum tag would be read,
+        // and releasing it through an enum destructor frees the wrong size.
+        // Only an erased object type (a generic parameter with no class
+        // behind it) can actually hold an enum box in an object slot.
+        let erased_obj = match scrut_ty {
+            LirType::Any => false,
+            LirType::Obj(name)
+                if self.module.class_index.contains_key(name)
+                    || self.module.interface_index.contains_key(name) =>
+            {
+                return None;
+            }
+            LirType::Obj(_) => true,
+            _ => return None,
+        };
         let mut found: Option<usize> = None;
         for pat in pats {
             match pat {
@@ -1956,7 +2384,11 @@ impl<'a> Builder<'a> {
         let enu = found?;
         let ty = LirType::Enum(enu);
         let dst = self.local(ty.clone());
-        self.emit_copy(dst, orig_sv, span);
+        if erased_obj {
+            self.emit_cast(dst, orig_sv, span);
+        } else {
+            self.emit_copy(dst, orig_sv, span);
+        }
         Some((dst, ty))
     }
 
@@ -1981,7 +2413,9 @@ impl<'a> Builder<'a> {
             case_bbs.push(self.new_block());
             pats.push(self.lower_pattern(&c.pattern, orig_sv, &scrut_ty)?);
         }
-        if let Some((retyped, ty)) = self.retype_enum_scrutinee(orig_sv, &scrut_ty, &pats, scrut.span) {
+        if let Some((retyped, ty)) =
+            self.retype_enum_scrutinee(orig_sv, &scrut_ty, &pats, scrut.span)
+        {
             sv = retyped;
             scrut_ty = ty;
             pats.clear();
@@ -2058,16 +2492,16 @@ impl<'a> Builder<'a> {
                         return None;
                     }
                     match desc.variants[vi].name.as_str() {
-                        "Ok" => self
-                            .precise
-                            .get(&orig_sv)
-                            .cloned()
-                            .or_else(|| self.local_targs.get(&orig_sv).and_then(|a| a.first().cloned())),
-                        "Err" => self
-                            .precise_err
-                            .get(&orig_sv)
-                            .cloned()
-                            .or_else(|| self.local_targs.get(&orig_sv).and_then(|a| a.get(1).cloned())),
+                        "Ok" => self.precise.get(&orig_sv).cloned().or_else(|| {
+                            self.local_targs
+                                .get(&orig_sv)
+                                .and_then(|a| a.first().cloned())
+                        }),
+                        "Err" => self.precise_err.get(&orig_sv).cloned().or_else(|| {
+                            self.local_targs
+                                .get(&orig_sv)
+                                .and_then(|a| a.get(1).cloned())
+                        }),
                         _ => None,
                     }
                 });
@@ -2082,13 +2516,26 @@ impl<'a> Builder<'a> {
                             };
                             let dst = self.local(ty.clone());
                             if ty != slot
-                                && matches!(ty, LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str)
+                                && matches!(
+                                    ty,
+                                    LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str
+                                )
                             {
                                 let raw = self.local(slot);
-                                self.emit(Instr::EnumPayload { span: scrut.span, dst: raw, scrut: sv, index: i });
+                                self.emit(Instr::EnumPayload {
+                                    span: scrut.span,
+                                    dst: raw,
+                                    scrut: sv,
+                                    index: i,
+                                });
                                 self.emit_any_unbox(dst, raw, scrut.span);
                             } else {
-                                self.emit(Instr::EnumPayload { span: scrut.span, dst, scrut: sv, index: i });
+                                self.emit(Instr::EnumPayload {
+                                    span: scrut.span,
+                                    dst,
+                                    scrut: sv,
+                                    index: i,
+                                });
                             }
                             self.def(name.clone(), dst, simple_of(&ty), ty);
                         }
@@ -2202,12 +2649,27 @@ impl<'a> Builder<'a> {
                             slot.clone()
                         };
                         let bound = self.local(ty.clone());
-                        if ty != slot && matches!(ty, LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str) {
+                        if ty != slot
+                            && matches!(
+                                ty,
+                                LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str
+                            )
+                        {
                             let raw = self.local(slot);
-                            self.emit(Instr::EnumPayload { span: scrut_span, dst: raw, scrut: sv, index: i });
+                            self.emit(Instr::EnumPayload {
+                                span: scrut_span,
+                                dst: raw,
+                                scrut: sv,
+                                index: i,
+                            });
                             self.emit_any_unbox(bound, raw, scrut_span);
                         } else {
-                            self.emit(Instr::EnumPayload { span: scrut_span, dst: bound, scrut: sv, index: i });
+                            self.emit(Instr::EnumPayload {
+                                span: scrut_span,
+                                dst: bound,
+                                scrut: sv,
+                                index: i,
+                            });
                         }
                         self.def(name.clone(), bound, simple_of(&ty), ty);
                     }
@@ -2218,7 +2680,12 @@ impl<'a> Builder<'a> {
             let (gv, _) = self.lower_expr(&g.node, g.span)?;
             let gbody = self.new_block();
             let fail_bb = self.new_block();
-            self.set_term(Terminator::BrIf { span: g.span, cond: gv, then_bb: gbody, else_bb: fail_bb });
+            self.set_term(Terminator::BrIf {
+                span: g.span,
+                cond: gv,
+                then_bb: gbody,
+                else_bb: fail_bb,
+            });
             self.set_current(fail_bb);
             self.emit_scope_releases();
             self.set_term(Terminator::Br(gnext));
@@ -2233,7 +2700,12 @@ impl<'a> Builder<'a> {
                     if self.failed {
                         match self.diags.last().cloned() {
                             Some(d) => return Err(d),
-                            None => return self.ice("lowering failed with no diagnostic recorded", Some(st.span)),
+                            None => {
+                                return self.ice(
+                                    "lowering failed with no diagnostic recorded",
+                                    Some(st.span),
+                                );
+                            }
                         }
                     }
                 }
@@ -2275,7 +2747,11 @@ impl<'a> Builder<'a> {
             (Some(t), _) => {
                 return self.fail(self.err(
                     Code::E108,
-                    format!("`switch` arms yield `{}` and `{}`", switch_ty_name(&t), switch_ty_name(&tv_ty)),
+                    format!(
+                        "`switch` arms yield `{}` and `{}`",
+                        switch_ty_name(&t),
+                        switch_ty_name(&tv_ty)
+                    ),
                     span,
                 ));
             }
@@ -2320,7 +2796,9 @@ impl<'a> Builder<'a> {
             case_bbs.push(self.new_block());
             pats.push(self.lower_pattern(&c.pattern, orig_sv, &scrut_ty)?);
         }
-        if let Some((retyped, ty)) = self.retype_enum_scrutinee(orig_sv, &scrut_ty, &pats, scrut_span) {
+        if let Some((retyped, ty)) =
+            self.retype_enum_scrutinee(orig_sv, &scrut_ty, &pats, scrut_span)
+        {
             sv = retyped;
             scrut_ty = ty;
             pats.clear();
@@ -2377,7 +2855,11 @@ impl<'a> Builder<'a> {
         let mut dst: Option<Local> = None;
         let mut dst_ty: Option<LirType> = None;
         for (i, c) in cases.iter().enumerate() {
-            let gnext = if i + 1 < case_bbs.len() { case_bbs[i + 1] } else { default_bb };
+            let gnext = if i + 1 < case_bbs.len() {
+                case_bbs[i + 1]
+            } else {
+                default_bb
+            };
             self.lower_switch_arm_value(
                 scrut,
                 Some(&c.pattern),
@@ -2398,19 +2880,36 @@ impl<'a> Builder<'a> {
             if self.failed {
                 match self.diags.last().cloned() {
                     Some(d) => return Err(d),
-                    None => return self.ice("lowering failed with no diagnostic recorded", Some(span)),
+                    None => {
+                        return self.ice("lowering failed with no diagnostic recorded", Some(span));
+                    }
                 }
             }
         }
         if let Some(d) = default {
             self.lower_switch_arm_value(
-                scrut, None, None, d, sv, &scrut_ty, scrut_span, default_bb, default_bb, merge,
-                &mut dst, &mut dst_ty, precise.as_ref(), precise_err.as_ref(), span,
+                scrut,
+                None,
+                None,
+                d,
+                sv,
+                &scrut_ty,
+                scrut_span,
+                default_bb,
+                default_bb,
+                merge,
+                &mut dst,
+                &mut dst_ty,
+                precise.as_ref(),
+                precise_err.as_ref(),
+                span,
             )?;
             if self.failed {
                 match self.diags.last().cloned() {
                     Some(d) => return Err(d),
-                    None => return self.ice("lowering failed with no diagnostic recorded", Some(span)),
+                    None => {
+                        return self.ice("lowering failed with no diagnostic recorded", Some(span));
+                    }
                 }
             }
         } else {
@@ -2432,25 +2931,31 @@ impl<'a> Builder<'a> {
     ) -> Result<SwitchPat, Diagnostic> {
         match p {
             A::Pattern::Literal(e) => match &e.node {
-                A::Expr::Int(v) => i64::try_from(*v)
-                    .map(SwitchPat::Int)
-                    .map_err(|_| self.err(Code::E306, "case pattern exceeds signed 64-bit range", e.span)),
+                A::Expr::Int(v) => i64::try_from(*v).map(SwitchPat::Int).map_err(|_| {
+                    self.err(
+                        Code::E306,
+                        "case pattern exceeds signed 64-bit range",
+                        e.span,
+                    )
+                }),
                 _ => Err(self.err(Code::E108, "non-int `case` patterns pending", e.span)),
             },
             A::Pattern::Range { lo, hi, inclusive } => {
                 let (a, b) = match (&lo.node, &hi.node) {
-                    (A::Expr::Int(a), A::Expr::Int(b)) => match (i64::try_from(*a), i64::try_from(*b)) {
-                        (Ok(a), Ok(b)) => (a, b),
-                        _ => {
-                            return Err(self.err(Code::E306, "range case bounds exceed signed 64-bit range", lo.span));
+                    (A::Expr::Int(a), A::Expr::Int(b)) => {
+                        match (i64::try_from(*a), i64::try_from(*b)) {
+                            (Ok(a), Ok(b)) => (a, b),
+                            _ => {
+                                return Err(self.err(
+                                    Code::E306,
+                                    "range case bounds exceed signed 64-bit range",
+                                    lo.span,
+                                ));
+                            }
                         }
-                    },
+                    }
                     _ => {
-                        return Err(self.err(
-                            Code::E108,
-                            "range `case` needs int bounds",
-                            lo.span,
-                        ));
+                        return Err(self.err(Code::E108, "range `case` needs int bounds", lo.span));
                     }
                 };
                 Ok(SwitchPat::Range {
@@ -2474,7 +2979,11 @@ impl<'a> Builder<'a> {
                 };
                 let target = resolve_ty(self.module, &target);
                 match crate::instr::resolve_is(self.module, scrut_ty, &target) {
-                    Ok(check) => Ok(SwitchPat::Is { tag, source: scrut_source, check }),
+                    Ok(check) => Ok(SwitchPat::Is {
+                        tag,
+                        source: scrut_source,
+                        check,
+                    }),
                     Err(msg) => Err(self.err(Code::E108, msg, Span { start: 0, end: 0 })),
                 }
             }
@@ -2484,7 +2993,9 @@ impl<'a> Builder<'a> {
                 })?;
                 let typed = self.variant_of_path_typed(path, scrut_ty);
                 let resolved = typed
-                    .filter(|(enu, vi)| self.module.enums[*enu].variants[*vi].payload.len() == args.len())
+                    .filter(|(enu, vi)| {
+                        self.module.enums[*enu].variants[*vi].payload.len() == args.len()
+                    })
                     .or_else(|| self.variant_of_path_with_arity(path, args.len()))
                     .or(typed);
                 let (enu, vi) = resolved.ok_or_else(|| {
@@ -2507,7 +3018,10 @@ impl<'a> Builder<'a> {
                 if args.len() != want {
                     return Err(self.err(
                         Code::E108,
-                        format!("variant `{vname}` binds {want} payloads, got {}", args.len()),
+                        format!(
+                            "variant `{vname}` binds {want} payloads, got {}",
+                            args.len()
+                        ),
                         Span { start: 0, end: 0 },
                     ));
                 }
@@ -2534,11 +3048,11 @@ impl<'a> Builder<'a> {
                 }
                 Ok(SwitchPat::Enum { enu, variant: vi })
             }
-            A::Pattern::Wildcard => Err(self.err(Code::E108, "wildcard patterns pending", Span {
-                start: 0,
-                end: 0,
-            })),
+            A::Pattern::Wildcard => Err(self.err(
+                Code::E108,
+                "wildcard patterns pending",
+                Span { start: 0, end: 0 },
+            )),
         }
     }
-
 }

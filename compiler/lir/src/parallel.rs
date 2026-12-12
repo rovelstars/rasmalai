@@ -1,10 +1,33 @@
+fn pool_for(jobs: usize) -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+    static POOLS: OnceLock<Mutex<BTreeMap<usize, std::sync::Arc<rayon::ThreadPool>>>> =
+        OnceLock::new();
+    let pools = POOLS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = pools.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pool) = guard.get(&jobs) {
+        return Some(pool.clone());
+    }
+    match rayon::ThreadPoolBuilder::new().num_threads(jobs).build() {
+        Ok(pool) => {
+            let pool = std::sync::Arc::new(pool);
+            guard.insert(jobs, pool.clone());
+            Some(pool)
+        }
+        Err(_) => None,
+    }
+}
+
 pub(crate) fn with_pool<T>(jobs: usize, op: impl FnOnce() -> T + Send) -> T
 where
     T: Send,
 {
-    match rayon::ThreadPoolBuilder::new().num_threads(jobs).build() {
-        Ok(pool) => pool.install(op),
-        Err(_) => op(),
+    if rayon::current_thread_index().is_some() {
+        return op();
+    }
+    match pool_for(jobs) {
+        Some(pool) => pool.install(op),
+        None => op(),
     }
 }
 
@@ -70,6 +93,16 @@ mod tests {
         let d = frontend::desugar::desugar(&mut m);
         assert!(d.is_empty(), "{d:?}");
         m
+    }
+
+    #[test]
+    fn nested_with_pool_runs() {
+        use rayon::prelude::*;
+        let got: Vec<usize> = with_pool(2, || {
+            with_pool(4, || (0..64usize).into_par_iter().map(|i| i * 2).collect())
+        });
+        let want: Vec<usize> = (0..64usize).map(|i| i * 2).collect();
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -146,8 +179,8 @@ mod tests {
         let seq = crate::lower::lower(&m).unwrap_or_else(|e| panic!("lower: {e}"));
         let lower_seq = t.elapsed();
         let t = Instant::now();
-        let par = crate::lower::lower_parallel(&m, 8)
-            .unwrap_or_else(|e| panic!("parallel lower: {e}"));
+        let par =
+            crate::lower::lower_parallel(&m, 8).unwrap_or_else(|e| panic!("parallel lower: {e}"));
         let lower_par = t.elapsed();
         assert_eq!(format!("{:?}", par), format!("{:?}", seq));
         let t = Instant::now();

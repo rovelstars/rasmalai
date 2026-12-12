@@ -56,12 +56,16 @@ impl<'a> Builder<'a> {
         }
         let dst = self.local(LirType::Closure);
         let erase_ret = self.closure_erase_ret.last().copied().unwrap_or(false);
-        let ret_ty = ret.as_ref().map(|t| self.resolve_here(t)).unwrap_or(LirType::Any);
+        let ret_ty = ret
+            .as_ref()
+            .map(|t| self.resolve_here(t))
+            .unwrap_or(LirType::Any);
         if !erase_ret && Self::any_box_tag(&ret_ty).is_some() {
             self.closure_ret.insert(dst, ret_ty);
         }
         let ix = self.blocks[self.current].len();
-        self.emit(Instr::ClosureNew { span, 
+        self.emit(Instr::ClosureNew {
+            span,
             dst,
             func: usize::MAX,
             captures: argv,
@@ -92,9 +96,10 @@ impl<'a> Builder<'a> {
         }
         if let LirType::Obj(name) = ty {
             if let Some(ci) = self.module.class_index.get(name)
-                && self.module.classes[*ci].methods.contains_key(field) {
-                    return None;
-                }
+                && self.module.classes[*ci].methods.contains_key(field)
+            {
+                return None;
+            }
             if self.module.interface_index.contains_key(name) {
                 return None;
             }
@@ -104,7 +109,12 @@ impl<'a> Builder<'a> {
             }
         }
         if let LirType::Enum(ei) = ty {
-            let ename = self.module.enums.get(*ei).map(|d| d.name.as_str()).unwrap_or("");
+            let ename = self
+                .module
+                .enums
+                .get(*ei)
+                .map(|d| d.name.as_str())
+                .unwrap_or("");
             if ename == "std.prelude.Result" {
                 match field {
                     "isOk" | "isErr" | "unwrap" | "unwrapOr" | "map" => {
@@ -140,7 +150,11 @@ impl<'a> Builder<'a> {
         }
         if let Some(self_ty) = self.ext_self.get(mname) {
             for a in &self_ty.args {
-                if a.fn_sig.is_none() && a.args.is_empty() && a.tuple.is_empty() && a.path.len() == 1 {
+                if a.fn_sig.is_none()
+                    && a.args.is_empty()
+                    && a.tuple.is_empty()
+                    && a.path.len() == 1
+                {
                     let n = &a.path[0];
                     if !tparams.iter().any(|p| p == n) {
                         tparams.push(n.clone());
@@ -154,11 +168,15 @@ impl<'a> Builder<'a> {
         }
         let mut out = Vec::with_capacity(sig.params.len());
         for pt in &sig.params {
-            if pt.fn_sig.is_none() && pt.args.is_empty() && pt.tuple.is_empty() && pt.path.len() == 1
-                && let Some(s) = subst.get(&pt.path[0]) {
-                    out.push(s.clone());
-                    continue;
-                }
+            if pt.fn_sig.is_none()
+                && pt.args.is_empty()
+                && pt.tuple.is_empty()
+                && pt.path.len() == 1
+                && let Some(s) = subst.get(&pt.path[0])
+            {
+                out.push(s.clone());
+                continue;
+            }
             out.push(self.resolve_here(pt));
         }
         Some(out)
@@ -168,7 +186,11 @@ impl<'a> Builder<'a> {
         let Some(ret) = decl.fn_sig.as_ref().and_then(|s| s.ret.as_deref()) else {
             return false;
         };
-        if ret.fn_sig.is_some() || !ret.args.is_empty() || !ret.tuple.is_empty() || ret.path.len() != 1 {
+        if ret.fn_sig.is_some()
+            || !ret.args.is_empty()
+            || !ret.tuple.is_empty()
+            || ret.path.len() != 1
+        {
             return false;
         }
         let name = &ret.path[0];
@@ -194,7 +216,11 @@ impl<'a> Builder<'a> {
         }
         let mut out = Vec::with_capacity(sig.params.len());
         for pt in &sig.params {
-            if pt.fn_sig.is_none() && pt.args.is_empty() && pt.tuple.is_empty() && pt.path.len() == 1 {
+            if pt.fn_sig.is_none()
+                && pt.args.is_empty()
+                && pt.tuple.is_empty()
+                && pt.path.len() == 1
+            {
                 if let Some(s) = subst.get(&pt.path[0]) {
                     out.push(s.clone());
                     continue;
@@ -224,7 +250,10 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            if matches!(ty, LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str) {
+            if matches!(
+                ty,
+                LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str
+            ) {
                 let tmp = self.local(ty.clone());
                 self.emit_any_unbox(tmp, i as Local, crate::instr::UNKNOWN_SPAN);
                 self.def(param.name.clone(), tmp, simple_of(&ty), ty);
@@ -254,13 +283,21 @@ impl<'a> Builder<'a> {
                 let (v, _) = self.lower_expr(&e.node, e.span)?;
                 self.deny_tuple(v, "in a return value", e.span)?;
                 let rt = self.func.ret.clone();
-                let rvt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
-                let fresh = matches!(e.node, A::Expr::Array(_));
+                let rvt = self
+                    .func
+                    .locals
+                    .get(v as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any);
+                let fresh = matches!(e.node, A::Expr::Array(_) | A::Expr::Bytes(_));
                 self.check_array_view(&rvt, &rt, fresh, e.span, "return value")?;
                 let raw = v;
                 let v = self.coerce_to_slot(v, &rt, e.span);
                 if v == raw && self.closure_captures.contains(&raw) && heap_type(&rvt) {
-                    self.emit(Instr::Retain { span: e.span, obj: raw });
+                    self.emit(Instr::Retain {
+                        span: e.span,
+                        obj: raw,
+                    });
                 }
                 self.emit_run_defers(0);
                 self.set_term(Terminator::Ret(vec![v]));

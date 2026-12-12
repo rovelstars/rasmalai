@@ -3,20 +3,20 @@ use diagnostics::{Code, Diagnostic, Span};
 use frontend::ast as A;
 use std::collections::{BTreeMap, BTreeSet};
 
-mod stmt;
-mod expr;
-mod calls;
-mod views;
-mod classes;
-mod traits;
-mod signatures;
 mod builder;
+mod calls;
+mod classes;
 mod closure;
 mod closures;
+mod expr;
 mod parallel;
+mod signatures;
+mod stmt;
+mod traits;
+mod views;
 
-pub use parallel::lower_parallel;
 use closure::*;
+pub use parallel::lower_parallel;
 
 pub fn lower(m: &A::Module) -> Result<Module, Diagnostic> {
     lower_impl(m, None)
@@ -90,6 +90,7 @@ fn lower_expanded_impl(
     l.collect_consts(m)?;
     l.collect_namespaces();
     l.link_members(m)?;
+    l.build_variant_index();
     stage_trace(&mut step, "lir links");
     l.bodies(m, reuse)?;
     stage_trace(&mut step, "lir bodies");
@@ -127,6 +128,7 @@ impl Lower {
                 })
                 .collect(),
             diags: Vec::new(),
+            variant_all: BTreeMap::new(),
         }
     }
 }
@@ -148,6 +150,7 @@ struct Lower {
     explicit_std_collections: bool,
     macro_fns: BTreeSet<String>,
     diags: Vec<Diagnostic>,
+    variant_all: BTreeMap<String, Vec<(usize, usize)>>,
 }
 
 #[derive(Clone)]
@@ -171,7 +174,10 @@ fn type_resolved(module: &Module, ty: &LirType) -> bool {
         LirType::Obj(n) => module.class_index.contains_key(n),
         LirType::Array(inner) => type_resolved(module, inner),
         LirType::Tuple(items) => items.iter().all(|t| type_resolved(module, t)),
-        LirType::GenRef(inner) => inner.as_ref().map(|n| module.class_index.contains_key(n)).unwrap_or(true),
+        LirType::GenRef(inner) => inner
+            .as_ref()
+            .map(|n| module.class_index.contains_key(n))
+            .unwrap_or(true),
         _ => true,
     }
 }
@@ -237,14 +243,14 @@ fn nub_ty(t: &A::Type) -> bool {
 fn removed_option_hint(n: &str) -> Option<String> {
     match short_name(n) {
         "Option" => Some(
-            "`Option` was removed; use a nullable type (`T?`) and `null` for absent values".to_string(),
+            "`Option` was removed; use a nullable type (`T?`) and `null` for absent values"
+                .to_string(),
         ),
         "Some" => Some(
-            "`Option.Some` was removed; use the value directly with a nullable type (`T?`)".to_string(),
+            "`Option.Some` was removed; use the value directly with a nullable type (`T?`)"
+                .to_string(),
         ),
-        "None" => Some(
-            "`Option.None` was removed; use `null` instead".to_string(),
-        ),
+        "None" => Some("`Option.None` was removed; use `null` instead".to_string()),
         _ => None,
     }
 }
@@ -295,11 +301,7 @@ fn vec_name(n: &str) -> Option<VecKind> {
 }
 
 fn lane_ty_name(kind: VecKind) -> &'static str {
-    if kind == VecKind::F {
-        "Float"
-    } else {
-        "Int"
-    }
+    if kind == VecKind::F { "Float" } else { "Int" }
 }
 
 fn ty_name(ty: &LirType) -> String {
@@ -358,10 +360,17 @@ fn map_ty(t: &A::Type) -> LirType {
             return LirType::Vec4i;
         }
     }
-    let base = match t.path.first().map(|s| s.as_str()).map(|h| h.rsplit('.').next().unwrap_or(h)) {
+    let base = match t
+        .path
+        .first()
+        .map(|s| s.as_str())
+        .map(|h| h.rsplit('.').next().unwrap_or(h))
+    {
         Some("Int") | Some("Int64") | Some("Int32") | Some("Int16") | Some("Int8")
         | Some("Short") => LirType::I64,
-        Some("UInt") | Some("UInt64") | Some("UInt32") | Some("UInt16") | Some("UInt8") => LirType::U64,
+        Some("UInt") | Some("UInt64") | Some("UInt32") | Some("UInt16") | Some("UInt8") => {
+            LirType::U64
+        }
         Some("Byte") => LirType::I8,
         Some("Float") | Some("Float32") => LirType::F64(FloatKind::Strict),
         Some("FastFloat") | Some("FastFloat32") => LirType::F64(FloatKind::Fast),
@@ -371,7 +380,8 @@ fn map_ty(t: &A::Type) -> LirType {
         Some("String") | Some("Char") => LirType::Str,
         Some("Array") => LirType::Array(Box::new(LirType::Any)),
         Some("Range") => LirType::Range,
-        Some("Any") => LirType::Any,        Some("GenRef") => genref_ty(t),
+        Some("Any") => LirType::Any,
+        Some("GenRef") => genref_ty(t),
         Some("Pointer") | Some("Address") => {
             let inner = t.args.first().map(map_ty).unwrap_or(LirType::Any);
             LirType::Pointer(Box::new(inner))
@@ -388,7 +398,12 @@ fn is_type_param(params: &[String], t: &A::Type) -> bool {
     t.fn_sig.is_none() && t.args.is_empty() && t.path.len() == 1 && params.contains(&t.path[0])
 }
 
-fn meth_ty(module: &Module, self_class: Option<&str>, fn_tparams: &[String], t: &A::Type) -> LirType {
+fn meth_ty(
+    module: &Module,
+    self_class: Option<&str>,
+    fn_tparams: &[String],
+    t: &A::Type,
+) -> LirType {
     if let Some(cn) = self_class {
         if let Some(ci) = module.class_index.get(cn) {
             if is_type_param(&module.classes[*ci].type_params, t) {
@@ -418,11 +433,12 @@ fn erase_tparams(ty: LirType, class_tps: &[String], fn_tps: &[String]) -> LirTyp
                 LirType::Obj(n)
             }
         }
-        LirType::Array(inner) => {
-            LirType::Array(Box::new(erase_tparams(*inner, class_tps, fn_tps)))
-        }
+        LirType::Array(inner) => LirType::Array(Box::new(erase_tparams(*inner, class_tps, fn_tps))),
         LirType::Tuple(items) => LirType::Tuple(
-            items.into_iter().map(|t| erase_tparams(t, class_tps, fn_tps)).collect(),
+            items
+                .into_iter()
+                .map(|t| erase_tparams(t, class_tps, fn_tps))
+                .collect(),
         ),
         other => other,
     }
@@ -556,7 +572,11 @@ fn closure_function(out: &Module, p: &PendingClosure) -> Function {
     let mut params: Vec<LirType> = p
         .params
         .iter()
-        .map(|x| x.ty.as_ref().map(|t| resolve_ty(out, t)).unwrap_or(LirType::Any))
+        .map(|x| {
+            x.ty.as_ref()
+                .map(|t| resolve_ty(out, t))
+                .unwrap_or(LirType::Any)
+        })
         .collect();
     for c in &p.captures {
         params.push(c.ty.clone());
@@ -571,7 +591,10 @@ fn closure_function(out: &Module, p: &PendingClosure) -> Function {
         ret: if p.erase_ret {
             LirType::Any
         } else {
-            p.ret.as_ref().map(|t| resolve_ty(out, t)).unwrap_or(LirType::Any)
+            p.ret
+                .as_ref()
+                .map(|t| resolve_ty(out, t))
+                .unwrap_or(LirType::Any)
         },
         throws: p.throws,
         is_unsafe: false,
@@ -605,7 +628,10 @@ fn shell(
         sig_params.push(t);
     }
     for p in params {
-        let t = p.ty.as_ref().map(|t| meth_ty(module, self_name.as_deref(), fn_tparams, t)).unwrap_or(LirType::Any);
+        let t =
+            p.ty.as_ref()
+                .map(|t| meth_ty(module, self_name.as_deref(), fn_tparams, t))
+                .unwrap_or(LirType::Any);
         sig_params.push(t.clone());
         for e in crate::instr::flat_sig(&t) {
             locals.push(e.clone());
@@ -616,7 +642,9 @@ fn shell(
         name: name.to_string(),
         params: lparams,
         sig_params,
-        ret: ret.map(|t| meth_ty(module, self_name.as_deref(), fn_tparams, t)).unwrap_or(LirType::Any),
+        ret: ret
+            .map(|t| meth_ty(module, self_name.as_deref(), fn_tparams, t))
+            .unwrap_or(LirType::Any),
         throws,
         is_unsafe,
         method_self,
@@ -663,6 +691,7 @@ struct Builder<'a> {
     runtime_alias: &'a BTreeMap<String, String>,
     explicit_std_collections: bool,
     macro_fns: &'a BTreeSet<String>,
+    variant_all: &'a BTreeMap<String, Vec<(usize, usize)>>,
     func: Function,
     blocks: Vec<Vec<Instr>>,
     terms: Vec<Option<Terminator>>,
@@ -705,7 +734,10 @@ struct Builder<'a> {
     failed: bool,
 }
 
-fn scope_ty_of(scopes: &[std::collections::BTreeMap<String, (Local, Simple, LirType)>], name: &str) -> Option<LirType> {
+fn scope_ty_of(
+    scopes: &[std::collections::BTreeMap<String, (Local, Simple, LirType)>],
+    name: &str,
+) -> Option<LirType> {
     for scope in scopes.iter().rev() {
         if let Some((_, _, t)) = scope.get(name) {
             return Some(t.clone());
@@ -727,11 +759,13 @@ fn heap_type(t: &LirType) -> bool {
     )
 }
 
-
+fn block_can_throw(b: &A::Block) -> bool {
+    b.stmts.iter().any(|s| stmt_can_throw(&s.node))
+}
 
 fn body_can_throw(body: &A::FnBody) -> bool {
     match body {
-        A::FnBody::Block(b) => b.stmts.iter().any(|s| stmt_can_throw(&s.node)),
+        A::FnBody::Block(b) => block_can_throw(b),
         A::FnBody::Expr(e) => expr_can_throw(&e.node),
     }
 }
@@ -763,7 +797,11 @@ fn stmt_can_throw(s: &A::Stmt) -> bool {
         A::Stmt::For { iter, body, .. } => {
             expr_can_throw(&iter.node) || body.stmts.iter().any(|x| stmt_can_throw(&x.node))
         }
-        A::Stmt::Switch { scrutinee, cases, default } => {
+        A::Stmt::Switch {
+            scrutinee,
+            cases,
+            default,
+        } => {
             let mut out = expr_can_throw(&scrutinee.node);
             for c in cases {
                 if let Some(g) = &c.guard {
@@ -776,9 +814,7 @@ fn stmt_can_throw(s: &A::Stmt) -> bool {
             }
             out
         }
-        A::Stmt::Defer(b)
-        | A::Stmt::UnsafeBlock(b)
-        | A::Stmt::Guard { otherwise: b, .. } => {
+        A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) | A::Stmt::Guard { otherwise: b, .. } => {
             b.stmts.iter().any(|x| stmt_can_throw(&x.node))
         }
         A::Stmt::Try { body, .. } => body.stmts.iter().any(|x| stmt_can_throw(&x.node)),
@@ -789,15 +825,17 @@ fn stmt_can_throw(s: &A::Stmt) -> bool {
 fn expr_can_throw(e: &A::Expr) -> bool {
     match e {
         A::Expr::Propagate(_) => true,
-        A::Expr::Binary { lhs, rhs, .. } => {
-            expr_can_throw(&lhs.node) || expr_can_throw(&rhs.node)
-        }
+        A::Expr::Binary { lhs, rhs, .. } => expr_can_throw(&lhs.node) || expr_can_throw(&rhs.node),
         A::Expr::Unary { rhs, .. } => expr_can_throw(&rhs.node),
         A::Expr::Postfix { expr, .. } => expr_can_throw(&expr.node),
         A::Expr::Await(inner) => expr_can_throw(&inner.node),
         A::Expr::Tuple(items) => items.iter().any(|i| expr_can_throw(&i.node)),
         A::Expr::TupleGet { base, .. } => expr_can_throw(&base.node),
-        A::Expr::Switch { scrutinee, cases, default } => {
+        A::Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+        } => {
             let mut out = expr_can_throw(&scrutinee.node);
             for c in cases {
                 if let Some(g) = &c.guard {
@@ -822,25 +860,27 @@ fn expr_can_throw(e: &A::Expr) -> bool {
             }
             out
         }
-        A::Expr::Ternary { cond, then, otherwise } => {
+        A::Expr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
             expr_can_throw(&cond.node)
                 || expr_can_throw(&then.node)
                 || expr_can_throw(&otherwise.node)
         }
         A::Expr::Range { lo, hi, .. } => expr_can_throw(&lo.node) || expr_can_throw(&hi.node),
         A::Expr::Call { callee, args, .. } => {
-            expr_can_throw(&callee.node)
-                || args.iter().any(|a| expr_can_throw(&a.value.node))
+            expr_can_throw(&callee.node) || args.iter().any(|a| expr_can_throw(&a.value.node))
         }
-        A::Expr::Index { base, index } => {
-            expr_can_throw(&base.node) || expr_can_throw(&index.node)
-        }
+        A::Expr::Index { base, index } => expr_can_throw(&base.node) || expr_can_throw(&index.node),
         A::Expr::Member { base, .. } => expr_can_throw(&base.node),
         A::Expr::Cast { expr, .. } => expr_can_throw(&expr.node),
         A::Expr::Interp(parts) => parts.iter().any(|p| match p {
             A::InterpPart::Expr(x) => expr_can_throw(&x.node),
             _ => false,
         }),
+        A::Expr::Bytes(_) => false,
         A::Expr::Array(items) => items.iter().any(|i| expr_can_throw(&i.expr.node)),
         A::Expr::Record(fields) => fields.iter().any(|e| expr_can_throw(&e.value().node)),
         A::Expr::MapLiteral(entries) => entries.iter().any(|e| expr_can_throw(&e.value().node)),
@@ -853,13 +893,29 @@ fn expr_can_throw(e: &A::Expr) -> bool {
 
 fn collect_drop_arrays(ty: &LirType, out: &mut Vec<LirType>) {
     if let LirType::Array(inner) = ty {
-        if matches!(**inner, LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Closure) {
+        if matches!(
+            **inner,
+            LirType::Obj(_)
+                | LirType::Str
+                | LirType::Array(_)
+                | LirType::Enum(_)
+                | LirType::Closure
+        ) {
             out.push((**inner).clone());
         }
     }
 }
 
 impl Lower {
+    fn build_variant_index(&mut self) {
+        let mut index: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+        for (id, e) in self.out.enums.iter().enumerate() {
+            for (vname, vi) in &e.variant_index {
+                index.entry(vname.clone()).or_default().push((id, *vi));
+            }
+        }
+        self.variant_all = index;
+    }
 
     fn collect_foreign(&mut self, m: &A::Module) -> Result<(), Diagnostic> {
         for decl in &m.decls {
@@ -867,7 +923,8 @@ impl Lower {
                 A::Decl::Import(d) => {
                     if let A::ImportSource::Native(lib) = &d.source {
                         match &d.clause {
-                            A::ImportClause::Named(specs) | A::ImportClause::DefaultAndNamed(_, specs) => {
+                            A::ImportClause::Named(specs)
+                            | A::ImportClause::DefaultAndNamed(_, specs) => {
                                 for spec in specs {
                                     if let Some(sig) = &spec.native_fn {
                                         self.register_foreign(lib, sig, decl.span)?;
@@ -882,9 +939,10 @@ impl Lower {
                     {
                         for spec in specs {
                             if let Some(sig) = &spec.native_fn {
-                                let local =
-                                    sig.alias.clone().unwrap_or_else(|| sig.name.clone());
-                                self.runtime_alias.entry(local).or_insert_with(|| sig.name.clone());
+                                let local = sig.alias.clone().unwrap_or_else(|| sig.name.clone());
+                                self.runtime_alias
+                                    .entry(local)
+                                    .or_insert_with(|| sig.name.clone());
                             }
                         }
                     }
@@ -904,14 +962,27 @@ impl Lower {
         Ok(())
     }
 
-    fn register_foreign(&mut self, lib: &str, sig: &A::NativeFnSig, span: Span) -> Result<(), Diagnostic> {
+    fn register_foreign(
+        &mut self,
+        lib: &str,
+        sig: &A::NativeFnSig,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
         let lib = crate::instr::clean_native_lib(lib);
         if lib.is_empty() {
-            return Err(Self::derr(Code::E108, "native library name must not be empty", span));
+            return Err(Self::derr(
+                Code::E108,
+                "native library name must not be empty",
+                span,
+            ));
         }
         let local = sig.alias.clone().unwrap_or_else(|| sig.name.clone());
         if self.out.fn_index.contains_key(&local) || self.out.foreign_index.contains_key(&local) {
-            return Err(Self::derr(Code::E108, format!("duplicate foreign function `{local}`"), span));
+            return Err(Self::derr(
+                Code::E108,
+                format!("duplicate foreign function `{local}`"),
+                span,
+            ));
         }
         let mut params = Vec::with_capacity(sig.params.len());
         for p in &sig.params {
@@ -920,7 +991,10 @@ impl Lower {
                 None => {
                     return Err(Self::derr(
                         Code::E108,
-                        format!("foreign fn `{}` param `{}` needs an explicit C-ABI type", sig.name, p.name),
+                        format!(
+                            "foreign fn `{}` param `{}` needs an explicit C-ABI type",
+                            sig.name, p.name
+                        ),
                         p.span,
                     ));
                 }
@@ -929,7 +1003,10 @@ impl Lower {
             if !is_c_abi(&lt) {
                 return Err(Self::derr(
                     Code::E108,
-                    format!("foreign fn `{}` param `{}` has non-C-ABI type; use Int, Float, Byte, Bool, or Pointer<T>", sig.name, p.name),
+                    format!(
+                        "foreign fn `{}` param `{}` has non-C-ABI type; use Int, Float, Byte, Bool, or Pointer<T>",
+                        sig.name, p.name
+                    ),
                     p.span,
                 ));
             }
@@ -941,7 +1018,10 @@ impl Lower {
                 if !is_c_abi(&lt) && !matches!(lt, LirType::Void) {
                     return Err(Self::derr(
                         Code::E108,
-                        format!("foreign fn `{}` has non-C-ABI return type; use Int, Float, Byte, Bool, Pointer<T>, or Void", sig.name),
+                        format!(
+                            "foreign fn `{}` has non-C-ABI return type; use Int, Float, Byte, Bool, Pointer<T>, or Void",
+                            sig.name
+                        ),
                         span,
                     ));
                 }
@@ -964,7 +1044,9 @@ impl Lower {
     fn collect_consts(&mut self, m: &A::Module) -> Result<(), Diagnostic> {
         for decl in &m.decls {
             let (name, ty, value) = match &decl.node {
-                A::Decl::Const { name, ty, value, .. } => (name.clone(), ty.clone(), value.clone()),
+                A::Decl::Const {
+                    name, ty, value, ..
+                } => (name.clone(), ty.clone(), value.clone()),
                 _ => continue,
             };
             let lit = self.const_lit(&value)?;
@@ -977,7 +1059,9 @@ impl Lower {
                 Lit::Null => {
                     return Err(Lower::derr(
                         Code::E108,
-                        format!("const `{name}` needs a constant Int, Float, Bool, or String value"),
+                        format!(
+                            "const `{name}` needs a constant Int, Float, Bool, or String value"
+                        ),
                         value.span,
                     ));
                 }
@@ -996,7 +1080,9 @@ impl Lower {
                 if !ok {
                     return Err(Lower::derr(
                         Code::E108,
-                        format!("const `{name}` is declared `{want}` but its value is not constant of that type"),
+                        format!(
+                            "const `{name}` is declared `{want}` but its value is not constant of that type"
+                        ),
                         value.span,
                     ));
                 }
@@ -1020,10 +1106,16 @@ impl Lower {
 
     fn const_lit(&self, e: &A::Spanned<A::Expr>) -> Result<Lit, Diagnostic> {
         match &e.node {
-            A::Expr::Int(n) if *n > i64::MAX as i128 && *n <= u64::MAX as i128 => Ok(Lit::UInt(*n as u64)),
-            A::Expr::Int(n) => i64::try_from(*n)
-                .map(Lit::Int)
-                .map_err(|_| Lower::derr(Code::E306, "integer literal exceeds the 64-bit range", e.span)),
+            A::Expr::Int(n) if *n > i64::MAX as i128 && *n <= u64::MAX as i128 => {
+                Ok(Lit::UInt(*n as u64))
+            }
+            A::Expr::Int(n) => i64::try_from(*n).map(Lit::Int).map_err(|_| {
+                Lower::derr(
+                    Code::E306,
+                    "integer literal exceeds the 64-bit range",
+                    e.span,
+                )
+            }),
             A::Expr::Float(x) => Ok(Lit::Float(*x, FloatKind::Strict)),
             A::Expr::Bool(b) => Ok(Lit::Bool(*b)),
             A::Expr::Interp(parts) => {
@@ -1141,7 +1233,11 @@ impl Lower {
             }
             self.out.namespaces.insert(
                 synth,
-                crate::instr::NamespaceDesc { alias, key, exports },
+                crate::instr::NamespaceDesc {
+                    alias,
+                    key,
+                    exports,
+                },
             );
         }
     }
@@ -1162,14 +1258,22 @@ impl Lower {
                 continue;
             };
             if base.rsplit('.').next() == Some(facade.as_str()) {
-                self.out.specializations.insert((base.to_string(), key), name.to_string());
+                self.out
+                    .specializations
+                    .insert((base.to_string(), key), name.to_string());
             }
         }
     }
 
     fn classes(&mut self, m: &A::Module) -> Result<(), Diagnostic> {
         for decl in &m.decls {
-            if let A::Decl::Enum { name, type_params, members, .. } = &decl.node {
+            if let A::Decl::Enum {
+                name,
+                type_params,
+                members,
+                ..
+            } = &decl.node
+            {
                 self.enum_desc(name, type_params, members, decl.span)?;
             }
         }
@@ -1186,13 +1290,21 @@ impl Lower {
                     self.record_specialization(name, attrs);
                     self.class_desc(name, type_params, members, false)?
                 }
-                A::Decl::Struct { name, type_params, members, .. } => {
-                    self.class_desc(name, type_params, members, true)?
+                A::Decl::Struct {
+                    name,
+                    type_params,
+                    members,
+                    ..
+                } => self.class_desc(name, type_params, members, true)?,
+                A::Decl::Record { name, fields, .. } => {
+                    self.record_desc(name, fields, decl.span)?
                 }
-                A::Decl::Record { name, fields, .. } => self.record_desc(name, fields, decl.span)?,
-                A::Decl::Interface { name, type_params, members, .. } => {
-                    self.iface_desc(name, type_params, members, decl.span)?
-                }
+                A::Decl::Interface {
+                    name,
+                    type_params,
+                    members,
+                    ..
+                } => self.iface_desc(name, type_params, members, decl.span)?,
                 _ => {}
             }
         }
@@ -1206,7 +1318,6 @@ impl Lower {
         Ok(())
     }
 
-
     fn synthesize_dtors(&mut self) {
         let mut dtors: Vec<(usize, usize)> = Vec::new();
         for (ci, class) in self.out.classes.iter().enumerate() {
@@ -1218,7 +1329,15 @@ impl Lower {
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| {
-                    matches!(f.ty, LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Any | LirType::Closure)
+                    matches!(
+                        f.ty,
+                        LirType::Obj(_)
+                            | LirType::Str
+                            | LirType::Array(_)
+                            | LirType::Enum(_)
+                            | LirType::Any
+                            | LirType::Closure
+                    )
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -1234,9 +1353,16 @@ impl Lower {
                 });
             }
             for i in &owned {
-                instrs.push(Instr::ReleaseField { span: crate::instr::UNKNOWN_SPAN, obj: 0, field: *i });
+                instrs.push(Instr::ReleaseField {
+                    span: crate::instr::UNKNOWN_SPAN,
+                    obj: 0,
+                    field: *i,
+                });
             }
-            instrs.push(Instr::GenRefInvalidate { span: crate::instr::UNKNOWN_SPAN, obj: 0 });
+            instrs.push(Instr::GenRefInvalidate {
+                span: crate::instr::UNKNOWN_SPAN,
+                obj: 0,
+            });
             let id = self.out.functions.len();
             self.out.functions.push(Function {
                 name: format!("__dtor_{}", class.name),
@@ -1277,7 +1403,15 @@ impl Lower {
                         .iter()
                         .enumerate()
                         .filter(|(_, t)| {
-                            matches!(t, LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Any | LirType::Closure)
+                            matches!(
+                                t,
+                                LirType::Obj(_)
+                                    | LirType::Str
+                                    | LirType::Array(_)
+                                    | LirType::Enum(_)
+                                    | LirType::Any
+                                    | LirType::Closure
+                            )
                         })
                         .map(|(i, t)| (i, t.clone()))
                         .collect::<Vec<_>>();
@@ -1293,7 +1427,11 @@ impl Lower {
             let exit_bb = 2 + owned.len();
             let default_bb = 1 + owned.len();
             let mut blocks = vec![crate::instr::Block {
-                instrs: vec![Instr::EnumTag { span: crate::instr::UNKNOWN_SPAN, dst: 1, scrut: 0 }],
+                instrs: vec![Instr::EnumTag {
+                    span: crate::instr::UNKNOWN_SPAN,
+                    dst: 1,
+                    scrut: 0,
+                }],
                 term: Terminator::Br(default_bb),
             }];
             let mut cases: Vec<(SwitchPat, usize)> = Vec::new();
@@ -1302,8 +1440,16 @@ impl Lower {
                 for (slot, ty) in slots {
                     let dst = locals.len() as Local;
                     locals.push(ty.clone());
-                    instrs.push(Instr::EnumPayload { span: crate::instr::UNKNOWN_SPAN, dst, scrut: 0, index: *slot });
-                    instrs.push(Instr::Release { span: crate::instr::UNKNOWN_SPAN, obj: dst });
+                    instrs.push(Instr::EnumPayload {
+                        span: crate::instr::UNKNOWN_SPAN,
+                        dst,
+                        scrut: 0,
+                        index: *slot,
+                    });
+                    instrs.push(Instr::Release {
+                        span: crate::instr::UNKNOWN_SPAN,
+                        obj: dst,
+                    });
                 }
                 blocks.push(crate::instr::Block {
                     instrs,
@@ -1374,10 +1520,21 @@ impl Lower {
             };
             let instrs = match &elem {
                 LirType::Obj(_) if known_class => {
-                    vec![Instr::Release { span: crate::instr::UNKNOWN_SPAN, obj: 0 }]
+                    vec![Instr::Release {
+                        span: crate::instr::UNKNOWN_SPAN,
+                        obj: 0,
+                    }]
                 }
-                LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Any | LirType::Error | LirType::Closure => {
-                    vec![Instr::Release { span: crate::instr::UNKNOWN_SPAN, obj: 0 }]
+                LirType::Str
+                | LirType::Array(_)
+                | LirType::Enum(_)
+                | LirType::Any
+                | LirType::Error
+                | LirType::Closure => {
+                    vec![Instr::Release {
+                        span: crate::instr::UNKNOWN_SPAN,
+                        obj: 0,
+                    }]
                 }
                 _ => Vec::new(),
             };
@@ -1417,8 +1574,7 @@ impl Lower {
                     let id = self.out.fn_index[&f.name];
                     jobs.push((id, BodySrc::Fn(f)));
                 }
-                A::Decl::Class { name, members, .. }
-                | A::Decl::Struct { name, members, .. } => {
+                A::Decl::Class { name, members, .. } | A::Decl::Struct { name, members, .. } => {
                     for mem in members {
                         match &mem.node {
                             A::ClassMember::Method(f) => {
@@ -1446,7 +1602,9 @@ impl Lower {
                         }
                     }
                 }
-                A::Decl::Extension { target, members, .. } => {
+                A::Decl::Extension {
+                    target, members, ..
+                } => {
                     let tname = self
                         .ext_target_name(target, crate::instr::UNKNOWN_SPAN)
                         .unwrap_or_default();
@@ -1496,8 +1654,31 @@ impl Lower {
             }
             lowered += 1;
             let module = std::mem::replace(&mut self.out, Module::default());
-            let prefix = module.functions.get(id).map(|f| format!("{}::", f.name)).unwrap_or_default();
-            let mut b = Builder::new(&module, &self.defaults, &self.param_info, &self.param_tys, &self.field_opt, &self.field_targs, &self.ret_tys, &self.nub_fields, &self.generic_fns, &self.extensions, &self.ext_self, &self.mod_consts, &self.runtime_alias, self.explicit_std_collections, &self.macro_fns, id, prefix);
+            let prefix = module
+                .functions
+                .get(id)
+                .map(|f| format!("{}::", f.name))
+                .unwrap_or_default();
+            let mut b = Builder::new(
+                &module,
+                &self.defaults,
+                &self.param_info,
+                &self.param_tys,
+                &self.field_opt,
+                &self.field_targs,
+                &self.ret_tys,
+                &self.nub_fields,
+                &self.generic_fns,
+                &self.extensions,
+                &self.ext_self,
+                &self.mod_consts,
+                &self.runtime_alias,
+                self.explicit_std_collections,
+                &self.macro_fns,
+                &self.variant_all,
+                id,
+                prefix,
+            );
             b.implicit_super = implicit_super.get(&id).copied();
             let is_closure_body = matches!(src, BodySrc::Closure(_));
             if let BodySrc::Fn(f) = &src {
@@ -1505,7 +1686,10 @@ impl Lower {
                 if let Some(fname) = module.functions.get(id).map(|f| f.name.clone()) {
                     if let Some(target) = self.ext_self.get(&fname) {
                         for a in &target.args {
-                            if a.fn_sig.is_none() && a.args.is_empty() && a.tuple.is_empty() && a.path.len() == 1
+                            if a.fn_sig.is_none()
+                                && a.args.is_empty()
+                                && a.tuple.is_empty()
+                                && a.path.len() == 1
                                 && !b.fn_tparams.iter().any(|p| p == &a.path[0])
                             {
                                 b.fn_tparams.push(a.path[0].clone());
@@ -1539,9 +1723,11 @@ impl Lower {
                 queue.push((cid, BodySrc::Closure(p)));
             }
             for (bb, ix, name) in patches {
-                let cid = *self.out.fn_index.get(&name).ok_or_else(|| {
-                    Diagnostic::new(Code::E108, "closure target lost")
-                })?;
+                let cid = *self
+                    .out
+                    .fn_index
+                    .get(&name)
+                    .ok_or_else(|| Diagnostic::new(Code::E108, "closure target lost"))?;
                 match &mut self.out.functions[id].blocks[bb].instrs[ix] {
                     Instr::ClosureNew { func, .. } => *func = cid,
                     _ => {
@@ -1645,15 +1831,8 @@ fn copy_function_with_closures(
 }
 
 impl<'a> Builder<'a> {
-
-
     fn variant_of(&self, name: &str) -> Option<(usize, usize)> {
-        for (id, e) in self.module.enums.iter().enumerate() {
-            if let Some(vi) = e.variant_index.get(name) {
-                return Some((id, *vi));
-            }
-        }
-        None
+        self.variant_all.get(name).and_then(|v| v.first().copied())
     }
 
     fn enum_by_name(&self, name: &str) -> Option<usize> {
@@ -1675,13 +1854,11 @@ impl<'a> Builder<'a> {
 
     fn variant_of_path(&self, path: &[String]) -> Option<(usize, usize)> {
         let vname = path.last()?;
-        for (id, e) in self.module.enums.iter().enumerate() {
-            if let Some(vi) = e.variant_index.get(vname) {
-                if path.len() > 1 && short_name(&e.name) != path[path.len() - 2] {
-                    continue;
-                }
-                return Some((id, *vi));
+        for &(id, vi) in self.variant_all.get(vname)? {
+            if path.len() > 1 && short_name(&self.module.enums[id].name) != path[path.len() - 2] {
+                continue;
             }
+            return Some((id, vi));
         }
         None
     }
@@ -1701,13 +1878,13 @@ impl<'a> Builder<'a> {
 
     fn variant_of_path_with_arity(&self, path: &[String], arity: usize) -> Option<(usize, usize)> {
         let vname = path.last()?;
-        for (id, e) in self.module.enums.iter().enumerate() {
-            let Some(vi) = e.variant_index.get(vname) else { continue };
+        for &(id, vi) in self.variant_all.get(vname)? {
+            let e = &self.module.enums[id];
             if path.len() > 1 && short_name(&e.name) != path[path.len() - 2] {
                 continue;
             }
-            if e.variants[*vi].payload.len() == arity {
-                return Some((id, *vi));
+            if e.variants[vi].payload.len() == arity {
+                return Some((id, vi));
             }
         }
         None
@@ -1720,13 +1897,17 @@ impl<'a> Builder<'a> {
     fn check_field(&mut self, ci: usize, field: &str, span: Span) -> Result<usize, Diagnostic> {
         let desc = &self.module.classes[ci];
         let current = self.current_class().map(|c| c.to_string());
-        let fi = *desc.field_index.get(field).ok_or_else(|| {
-            self.err(Code::E108, format!("unknown field `{field}`"), span)
-        })?;
+        let fi = *desc
+            .field_index
+            .get(field)
+            .ok_or_else(|| self.err(Code::E108, format!("unknown field `{field}`"), span))?;
         if desc.fields[fi].private && current.as_deref() != Some(desc.fields[fi].owner.as_str()) {
             return self.fail(self.err(
                 Code::E203,
-                format!("private field `{}.{field}` accessed outside its class", desc.fields[fi].owner),
+                format!(
+                    "private field `{}.{field}` accessed outside its class",
+                    desc.fields[fi].owner
+                ),
                 span,
             ));
         }
@@ -1736,13 +1917,18 @@ impl<'a> Builder<'a> {
     fn check_method(&mut self, ci: usize, method: &str, span: Span) -> Result<usize, Diagnostic> {
         let desc = &self.module.classes[ci];
         let current = self.current_class().map(|c| c.to_string());
-        let target = desc.methods.get(method).cloned().ok_or_else(|| {
-            self.err(Code::E108, format!("unknown method `{method}`"), span)
-        })?;
+        let target = desc
+            .methods
+            .get(method)
+            .cloned()
+            .ok_or_else(|| self.err(Code::E108, format!("unknown method `{method}`"), span))?;
         if target.private && current.as_deref() != Some(target.owner.as_str()) {
             return self.fail(self.err(
                 Code::E203,
-                format!("private method `{}.{method}` accessed outside its class", target.owner),
+                format!(
+                    "private method `{}.{method}` accessed outside its class",
+                    target.owner
+                ),
                 span,
             ));
         }
@@ -1750,19 +1936,16 @@ impl<'a> Builder<'a> {
     }
 
     fn super_parent(&self, span: Span) -> Result<usize, Diagnostic> {
-        let cname = self.current_class().ok_or_else(|| {
-            self.err(Code::E108, "`super` used outside of a class method", span)
-        })?;
-        let ci = *self.module.class_index.get(cname).ok_or_else(|| {
-            self.err(Code::E108, "`super` used outside of a class method", span)
-        })?;
-        self.module.classes[ci].parent.ok_or_else(|| {
-            self.err(
-                Code::E108,
-                format!("`{cname}` has no parent class"),
-                span,
-            )
-        })
+        let cname = self
+            .current_class()
+            .ok_or_else(|| self.err(Code::E108, "`super` used outside of a class method", span))?;
+        let ci =
+            *self.module.class_index.get(cname).ok_or_else(|| {
+                self.err(Code::E108, "`super` used outside of a class method", span)
+            })?;
+        self.module.classes[ci]
+            .parent
+            .ok_or_else(|| self.err(Code::E108, format!("`{cname}` has no parent class"), span))
     }
 
     fn lower_super_call(
@@ -1775,11 +1958,15 @@ impl<'a> Builder<'a> {
         let pi = self.super_parent(span)?;
         let mid = self.check_method(pi, field, span)?;
         let mname = self.module.functions[mid].name.clone();
-        let slf = self.self_local.ok_or_else(|| {
-            self.err(Code::E108, "`super` used outside of a class method", span)
-        })?;
+        let slf = self
+            .self_local
+            .ok_or_else(|| self.err(Code::E108, "`super` used outside of a class method", span))?;
         let needs_resolve = args.iter().any(|a| a.name.is_some())
-            || self.param_info.get(&mname).map(|p| p.iter().any(|(_, d)| d.is_some())).unwrap_or(false);
+            || self
+                .param_info
+                .get(&mname)
+                .map(|p| p.iter().any(|(_, d)| d.is_some()))
+                .unwrap_or(false);
         let mut full = vec![slf];
         let mut seed = BTreeMap::new();
         if needs_resolve {
@@ -1815,11 +2002,15 @@ impl<'a> Builder<'a> {
                 span,
             )
         })?;
-        let slf = self.self_local.ok_or_else(|| {
-            self.err(Code::E108, "`super` used outside of a class method", span)
-        })?;
+        let slf = self
+            .self_local
+            .ok_or_else(|| self.err(Code::E108, "`super` used outside of a class method", span))?;
         let needs_resolve = args.iter().any(|a| a.name.is_some())
-            || self.param_info.get(&q).map(|p| p.iter().any(|(_, d)| d.is_some())).unwrap_or(false);
+            || self
+                .param_info
+                .get(&q)
+                .map(|p| p.iter().any(|(_, d)| d.is_some()))
+                .unwrap_or(false);
         let mut argv = vec![slf];
         if needs_resolve {
             let (rv, _) = self.resolve_call_args(id, args, span)?;
@@ -1835,7 +2026,11 @@ impl<'a> Builder<'a> {
         }
         self.emit_checked_call(id, &[], &argv, span)?;
         let dst = self.local(LirType::Null);
-        self.emit(Instr::Const { span, dst, lit: Lit::Null });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Null,
+        });
         Ok((dst, Simple::Other))
     }
 
@@ -1862,21 +2057,43 @@ impl<'a> Builder<'a> {
 
     fn emit_scope_releases(&mut self) {
         if !self.terminated {
-            let scope = self.scopes.last().cloned().unwrap_or_default();
-            for (_, (l, _, t)) in scope.iter() {
-                if self.moved.contains(l) {
-                    continue;
-                }
-                if let LirType::Obj(name) = t {
-                    if let Some(ci) = self.module.class_index.get(name) {
-                        if !self.module.classes[*ci].is_struct {
-                            self.emit(Instr::Release { span: crate::instr::UNKNOWN_SPAN, obj: *l });
-                        }
-                    } else if let Some(ii) = self.module.interface_index.get(name).copied() {
-                        self.emit_iface_release(*l, ii, crate::instr::UNKNOWN_SPAN);
+            enum Release {
+                Local(Local),
+                Iface(Local, usize),
+            }
+            let mut releases: Vec<Release> = Vec::new();
+            if let Some(scope) = self.scopes.last() {
+                for (_, (l, _, t)) in scope.iter() {
+                    if self.moved.contains(l) {
+                        continue;
                     }
-                } else if matches!(t, LirType::Str | LirType::Array(_) | LirType::Any | LirType::Error) {
-                    self.emit(Instr::Release { span: crate::instr::UNKNOWN_SPAN, obj: *l });
+                    if let LirType::Obj(name) = t {
+                        if let Some(ci) = self.module.class_index.get(name) {
+                            if !self.module.classes[*ci].is_struct {
+                                releases.push(Release::Local(*l));
+                            }
+                        } else if let Some(ii) = self.module.interface_index.get(name).copied() {
+                            releases.push(Release::Iface(*l, ii));
+                        }
+                    } else if matches!(
+                        t,
+                        LirType::Str | LirType::Array(_) | LirType::Any | LirType::Error
+                    ) {
+                        releases.push(Release::Local(*l));
+                    }
+                }
+            }
+            for release in releases {
+                match release {
+                    Release::Local(l) => {
+                        self.emit(Instr::Release {
+                            span: crate::instr::UNKNOWN_SPAN,
+                            obj: l,
+                        });
+                    }
+                    Release::Iface(l, ii) => {
+                        self.emit_iface_release(l, ii, crate::instr::UNKNOWN_SPAN);
+                    }
                 }
             }
         }
@@ -1899,7 +2116,9 @@ impl<'a> Builder<'a> {
 
     fn record_construct_targs(&mut self, name: &str, value: &A::Expr) {
         let targs = match value {
-            A::Expr::Call { callee, type_args, .. } => match &callee.node {
+            A::Expr::Call {
+                callee, type_args, ..
+            } => match &callee.node {
                 A::Expr::Ident(cn) => {
                     let is_generic = self
                         .module
@@ -1914,7 +2133,9 @@ impl<'a> Builder<'a> {
                 }
                 _ => None,
             },
-            A::Expr::New { target, type_args, .. } => {
+            A::Expr::New {
+                target, type_args, ..
+            } => {
                 let is_generic = self
                     .module
                     .class_index
@@ -1945,14 +2166,23 @@ impl<'a> Builder<'a> {
             return LirType::Closure;
         }
         if !t.tuple.is_empty() {
-            return LirType::Tuple(t.tuple.iter().map(|x| self.resolve_targ(x, tps, args)).collect());
+            return LirType::Tuple(
+                t.tuple
+                    .iter()
+                    .map(|x| self.resolve_targ(x, tps, args))
+                    .collect(),
+            );
         }
         if t.path.len() == 1 {
             if let Some(i) = tps.iter().position(|p| p == &t.path[0]) {
                 return args.get(i).cloned().unwrap_or(LirType::Any);
             }
         }
-        if t.args.len() == 1 && t.args[0].fn_sig.is_none() && t.args[0].args.is_empty() && t.args[0].tuple.is_empty() {
+        if t.args.len() == 1
+            && t.args[0].fn_sig.is_none()
+            && t.args[0].args.is_empty()
+            && t.args[0].tuple.is_empty()
+        {
             let full = t.path.join(".");
             let short = short_name(&full).to_string();
             if full == "std.prelude.Result" || short == "Result" {
@@ -2043,15 +2273,17 @@ impl<'a> Builder<'a> {
         if matches!(rt, LirType::Range) {
             return self.fail(self.err(Code::E108, "range return needs a range value", span));
         }
-        let ret_nub = self
-            .ret_tys
-            .get(&self.func.name)
-            .is_some_and(|t| nub_ty(t));
+        let ret_nub = self.ret_tys.get(&self.func.name).is_some_and(|t| nub_ty(t));
         if ret_nub {
             if self.nub_has(v) {
                 return Ok(vec![v]);
             }
-            let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+            let vt = self
+                .func
+                .locals
+                .get(v as usize)
+                .cloned()
+                .unwrap_or(LirType::Any);
             match vt {
                 LirType::I64 | LirType::Bool | LirType::F64(_) => {
                     let dst = self.local(vt);
@@ -2065,7 +2297,12 @@ impl<'a> Builder<'a> {
         let v = self.nub_use(v, span);
         let out = self.coerce_to_slot(v, &rt, span);
         if out == v && self.closure_captures.contains(&v) {
-            let ty = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+            let ty = self
+                .func
+                .locals
+                .get(v as usize)
+                .cloned()
+                .unwrap_or(LirType::Any);
             if heap_type(&ty) {
                 self.emit(Instr::Retain { span, obj: v });
             }
@@ -2094,12 +2331,20 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         let is_f = ty == LirType::Vec4f;
-        let lane_ty = if is_f { LirType::F64(FloatKind::Strict) } else { LirType::I64 };
+        let lane_ty = if is_f {
+            LirType::F64(FloatKind::Strict)
+        } else {
+            LirType::I64
+        };
         let lane_simple = if is_f { Simple::Strict } else { Simple::Int };
         match field {
             "x" | "y" | "z" | "w" => {
                 if !argv.is_empty() {
-                    return self.fail(self.err(Code::E108, format!("`{field}` takes no args"), span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{field}` takes no args"),
+                        span,
+                    ));
                 }
                 let lane = match field {
                     "x" => 0,
@@ -2108,9 +2353,18 @@ impl<'a> Builder<'a> {
                     _ => 3,
                 };
                 let li = self.local(LirType::I64);
-                self.emit(Instr::Const { span,  dst: li, lit: Lit::Int(lane as i64) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: li,
+                    lit: Lit::Int(lane as i64),
+                });
                 let dst = self.local(lane_ty);
-                self.emit(Instr::VecExtract { span,  dst, vec: obj, lane: li });
+                self.emit(Instr::VecExtract {
+                    span,
+                    dst,
+                    vec: obj,
+                    lane: li,
+                });
                 Ok((dst, lane_simple))
             }
             "get" => {
@@ -2121,7 +2375,12 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(Code::E108, "`get` needs an Int lane", span));
                 }
                 let dst = self.local(lane_ty);
-                self.emit(Instr::VecExtract { span,  dst, vec: obj, lane: argv[0] });
+                self.emit(Instr::VecExtract {
+                    span,
+                    dst,
+                    vec: obj,
+                    lane: argv[0],
+                });
                 Ok((dst, lane_simple))
             }
             "dot" => {
@@ -2135,7 +2394,12 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(Code::E108, "`dot` needs a Vec4f argument", span));
                 }
                 let dst = self.local(LirType::F64(FloatKind::Strict));
-                self.emit(Instr::VecDot { span,  dst, lhs: obj, rhs: argv[0] });
+                self.emit(Instr::VecDot {
+                    span,
+                    dst,
+                    lhs: obj,
+                    rhs: argv[0],
+                });
                 Ok((dst, Simple::Strict))
             }
             "min" | "max" => {
@@ -2146,11 +2410,26 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(Code::E108, format!("`{field}` takes 1 arg"), span));
                 }
                 if self.func.locals[argv[0] as usize] != LirType::Vec4f {
-                    return self.fail(self.err(Code::E108, format!("`{field}` needs a Vec4f argument"), span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{field}` needs a Vec4f argument"),
+                        span,
+                    ));
                 }
-                let op = if field == "min" { VecOp::Min } else { VecOp::Max };
+                let op = if field == "min" {
+                    VecOp::Min
+                } else {
+                    VecOp::Max
+                };
                 let dst = self.local(LirType::Vec4f);
-                self.emit(Instr::VecArith { span,  dst, op, kind: VecKind::F, lhs: obj, rhs: argv[0] });
+                self.emit(Instr::VecArith {
+                    span,
+                    dst,
+                    op,
+                    kind: VecKind::F,
+                    lhs: obj,
+                    rhs: argv[0],
+                });
                 Ok((dst, Simple::Other))
             }
             "sqrt" => {
@@ -2161,13 +2440,17 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(Code::E108, "`sqrt` takes no args", span));
                 }
                 let dst = self.local(LirType::Vec4f);
-                self.emit(Instr::VecUnary { span,  dst, op: VecUnaryOp::Sqrt, src: obj });
+                self.emit(Instr::VecUnary {
+                    span,
+                    dst,
+                    op: VecUnaryOp::Sqrt,
+                    src: obj,
+                });
                 Ok((dst, Simple::Other))
             }
             _ => self.fail(self.err(Code::E108, format!("unknown vector method `{field}`"), span)),
         }
     }
-
 }
 
 #[cfg(test)]

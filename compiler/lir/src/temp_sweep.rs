@@ -68,15 +68,18 @@ impl<'a> SweepShared<'a> {
         functions: &[Function],
     ) -> Self {
         let fn_rets: Vec<LirType> = functions.iter().map(|f| f.ret.clone()).collect();
-        let fn_flat_rets: Vec<Vec<LirType>> =
-            functions.iter().map(|f| flat_sig(&f.ret)).collect();
+        let fn_flat_rets: Vec<Vec<LirType>> = functions.iter().map(|f| flat_sig(&f.ret)).collect();
         let fn_method_self: Vec<bool> = functions.iter().map(|f| f.method_self).collect();
-        let fn_may_consume: Vec<bool> =
-            functions.iter().map(callee_may_consume_func).collect();
+        let fn_may_consume: Vec<bool> = functions.iter().map(callee_may_consume_func).collect();
         let mut memo: BTreeMap<usize, bool> = BTreeMap::new();
         let mut fn_returns_fresh: Vec<bool> = Vec::with_capacity(functions.len());
         for fi in 0..functions.len() {
-            fn_returns_fresh.push(returns_fresh_orig(functions, fi, &mut memo, &mut Vec::new()));
+            fn_returns_fresh.push(returns_fresh_orig(
+                functions,
+                fi,
+                &mut memo,
+                &mut Vec::new(),
+            ));
         }
         SweepShared {
             classes,
@@ -236,9 +239,7 @@ fn callee_may_consume_func(func: &Function) -> bool {
         }
         if let Instr::Call { target, args, .. } = ins {
             if let CallTarget::Builtin(n) = target {
-                if consuming_builtin(n)
-                    && args.iter().any(|a| param_aliases(func, *a, nparams))
-                {
+                if consuming_builtin(n) && args.iter().any(|a| param_aliases(func, *a, nparams)) {
                     escapes = true;
                 }
             }
@@ -429,6 +430,14 @@ pub fn sweep_temps(module: &mut Module, fi: usize) -> bool {
 }
 
 pub fn sweep_temps_inner(shared: &SweepShared, func: &mut Function) -> bool {
+    sweep_temps_inner_with_facts(shared, func, &mut None)
+}
+
+pub fn sweep_temps_inner_with_facts(
+    shared: &SweepShared,
+    func: &mut Function,
+    slot: &mut Option<crate::licm::CfgFacts>,
+) -> bool {
     retain_borrowed_returns_shared(shared, func);
     let mut defs: BTreeMap<Local, (usize, usize)> = BTreeMap::new();
     let mut def_count: BTreeMap<Local, usize> = BTreeMap::new();
@@ -518,7 +527,13 @@ pub fn sweep_temps_inner(shared: &SweepShared, func: &mut Function) -> bool {
                         insert.push((bi, ii, *dst));
                     }
                 }
-                Instr::Call { dsts, target, args, err, .. } => {
+                Instr::Call {
+                    dsts,
+                    target,
+                    args,
+                    err,
+                    ..
+                } => {
                     for d in dsts.iter() {
                         if releasable(func, bi, *d, 0) {
                             insert.push((bi, ii, *d));
@@ -571,7 +586,10 @@ pub fn sweep_temps_inner(shared: &SweepShared, func: &mut Function) -> bool {
                                 }
                             }
                         }
-                    } else if matches!(target, CallTarget::Method { .. } | CallTarget::Dyn { .. } | CallTarget::Value(_)) {
+                    } else if matches!(
+                        target,
+                        CallTarget::Method { .. } | CallTarget::Dyn { .. } | CallTarget::Value(_)
+                    ) {
                         let ret = dsts
                             .first()
                             .and_then(|d| func.locals.get(*d as usize))
@@ -641,7 +659,9 @@ pub fn sweep_temps_inner(shared: &SweepShared, func: &mut Function) -> bool {
                     for l in [*obj, *value] {
                         if releasable(func, bi, l, 1) {
                             insert.push((bi, ii, l));
-                        } else if let Some(last) = last_owning_use(shared, func, bi, l, &defs, &def_count) {
+                        } else if let Some(last) =
+                            last_owning_use(shared, func, bi, l, &defs, &def_count)
+                        {
                             insert.push((bi, last, l));
                         }
                     }
@@ -650,7 +670,9 @@ pub fn sweep_temps_inner(shared: &SweepShared, func: &mut Function) -> bool {
                     for l in [*arr, *value] {
                         if releasable(func, bi, l, 1) {
                             insert.push((bi, ii, l));
-                        } else if let Some(last) = last_owning_use(shared, func, bi, l, &defs, &def_count) {
+                        } else if let Some(last) =
+                            last_owning_use(shared, func, bi, l, &defs, &def_count)
+                        {
                             insert.push((bi, last, l));
                         }
                     }
@@ -660,7 +682,9 @@ pub fn sweep_temps_inner(shared: &SweepShared, func: &mut Function) -> bool {
                         insert.push((bi, ii, *obj));
                     }
                 }
-                Instr::ArrayGet { arr, .. } | Instr::ArrayLen { arr, .. } | Instr::ArrayPop { arr, .. } => {
+                Instr::ArrayGet { arr, .. }
+                | Instr::ArrayLen { arr, .. }
+                | Instr::ArrayPop { arr, .. } => {
                     if releasable(func, bi, *arr, 1) {
                         insert.push((bi, ii, *arr));
                     }
@@ -690,13 +714,16 @@ pub fn sweep_temps_inner(shared: &SweepShared, func: &mut Function) -> bool {
         for (bi, ii, local) in insert.into_iter().rev() {
             func.blocks[bi].instrs.insert(
                 ii + 1,
-                Instr::Release { span: UNKNOWN_SPAN, obj: local },
+                Instr::Release {
+                    span: UNKNOWN_SPAN,
+                    obj: local,
+                },
             );
         }
         changed = true;
     }
     changed |= release_dead_temps_shared(shared, func);
-    changed |= release_overwrites_shared(shared, func);
+    changed |= release_overwrites_shared(shared, func, slot);
     changed
 }
 
@@ -848,7 +875,9 @@ fn fresh_return_root_orig(
         | Instr::GenRefGet { .. } => true,
         Instr::Call { target, .. } => match target {
             CallTarget::Fn(id) => returns_fresh_orig(functions, *id, memo, stack),
-            CallTarget::Method { method, .. } => returns_fresh_orig(functions, *method, memo, stack),
+            CallTarget::Method { method, .. } => {
+                returns_fresh_orig(functions, *method, memo, stack)
+            }
             CallTarget::Builtin(n) => fresh_builtin(n),
             _ => false,
         },
@@ -873,7 +902,9 @@ fn own_def_fresh_orig(
         | Instr::ArrayPop { .. } => true,
         Instr::Call { target, .. } => match target {
             CallTarget::Fn(id) => returns_fresh_orig(functions, *id, memo, &mut Vec::new()),
-            CallTarget::Method { method, .. } => returns_fresh_orig(functions, *method, memo, &mut Vec::new()),
+            CallTarget::Method { method, .. } => {
+                returns_fresh_orig(functions, *method, memo, &mut Vec::new())
+            }
             CallTarget::Builtin(n) => fresh_builtin(n),
             _ => false,
         },
@@ -881,11 +912,7 @@ fn own_def_fresh_orig(
     }
 }
 
-fn fresh_return_root(
-    shared: &SweepShared,
-    func: &Function,
-    root: Local,
-) -> bool {
+fn fresh_return_root(shared: &SweepShared, func: &Function, root: Local) -> bool {
     let mut count = 0;
     let mut site = None;
     for (bi, block) in func.blocks.iter().enumerate() {
@@ -928,9 +955,11 @@ fn fresh_return_root(
         | Instr::GenRefGet { .. } => true,
         Instr::Call { target, .. } => match target {
             CallTarget::Fn(id) => shared.fn_returns_fresh.get(*id).copied().unwrap_or(false),
-            CallTarget::Method { method, .. } => {
-                shared.fn_returns_fresh.get(*method).copied().unwrap_or(false)
-            }
+            CallTarget::Method { method, .. } => shared
+                .fn_returns_fresh
+                .get(*method)
+                .copied()
+                .unwrap_or(false),
             CallTarget::Builtin(n) => fresh_builtin(n),
             _ => false,
         },
@@ -938,12 +967,7 @@ fn fresh_return_root(
     }
 }
 
-fn own_def_fresh(
-    shared: &SweepShared,
-    func: &Function,
-    bi: usize,
-    ii: usize,
-) -> bool {
+fn own_def_fresh(shared: &SweepShared, func: &Function, bi: usize, ii: usize) -> bool {
     match &func.blocks[bi].instrs[ii] {
         Instr::ObjNew { .. }
         | Instr::ArrayNew { .. }
@@ -954,9 +978,11 @@ fn own_def_fresh(
         | Instr::ArrayPop { .. } => true,
         Instr::Call { target, .. } => match target {
             CallTarget::Fn(id) => shared.fn_returns_fresh.get(*id).copied().unwrap_or(false),
-            CallTarget::Method { method, .. } => {
-                shared.fn_returns_fresh.get(*method).copied().unwrap_or(false)
-            }
+            CallTarget::Method { method, .. } => shared
+                .fn_returns_fresh
+                .get(*method)
+                .copied()
+                .unwrap_or(false),
             CallTarget::Builtin(n) => fresh_builtin(n),
             _ => false,
         },
@@ -968,8 +994,12 @@ fn term_successors(term: &Terminator) -> Vec<BlockId> {
     match term {
         Terminator::Ret(_) | Terminator::Unreachable { .. } => Vec::new(),
         Terminator::Br(t) => vec![*t],
-        Terminator::BrIf { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
-        Terminator::BrErr { catch_bb, next_bb, .. } => vec![*catch_bb, *next_bb],
+        Terminator::BrIf {
+            then_bb, else_bb, ..
+        } => vec![*then_bb, *else_bb],
+        Terminator::BrErr {
+            catch_bb, next_bb, ..
+        } => vec![*catch_bb, *next_bb],
         Terminator::Switch { cases, default, .. } => {
             let mut out: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
             out.push(*default);
@@ -996,7 +1026,11 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
     if !func.locals.iter().any(|t| {
         matches!(
             t,
-            LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Closure
+            LirType::Obj(_)
+                | LirType::Str
+                | LirType::Array(_)
+                | LirType::Enum(_)
+                | LirType::Closure
         )
     }) {
         return false;
@@ -1089,7 +1123,9 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
             }
         }
         if let Terminator::BrErr { catch_bind, .. } = &block.term {
-            defs.entry(*catch_bind).or_default().push((bi, usize::MAX, false));
+            defs.entry(*catch_bind)
+                .or_default()
+                .push((bi, usize::MAX, false));
         }
     }
     let mut pinned_roots: BTreeSet<Local> = BTreeSet::new();
@@ -1108,7 +1144,9 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
             for t in &targets {
                 match t {
                     Instr::AddrOf { src, .. } => pin_members(&all_members, src),
-                    Instr::Call { dsts, target, args, .. } => {
+                    Instr::Call {
+                        dsts, target, args, ..
+                    } => {
                         let mut pin = matches!(target, CallTarget::Foreign { .. });
                         if !pin {
                             for d in dsts {
@@ -1248,12 +1286,19 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
             }
         }
         match &block.term {
-            Terminator::BrErr { catch_bb, catch_bind, .. } => {
+            Terminator::BrErr {
+                catch_bb,
+                catch_bind,
+                ..
+            } => {
                 if *catch_bb < nblocks {
                     entry_defs[*catch_bb].insert(*catch_bind);
                 }
             }
-            Terminator::Throw { catch: Some((bb, bind, _)), .. } => {
+            Terminator::Throw {
+                catch: Some((bb, bind, _)),
+                ..
+            } => {
                 if *bb < nblocks {
                     entry_defs[*bb].insert(*bind);
                 }
@@ -1261,27 +1306,42 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
             _ => {}
         }
     }
-    let mut live_in: Vec<BTreeSet<Local>> = vec![BTreeSet::new(); nblocks];
-    let mut live_out: Vec<BTreeSet<Local>> = vec![BTreeSet::new(); nblocks];
+    let max_local = gen_set
+        .iter()
+        .chain(kill_set.iter())
+        .chain(entry_defs.iter())
+        .flat_map(|s| s.iter())
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let words = ((max_local as usize) + 1).div_ceil(64).max(1);
+    let to_bits = |set: &BTreeSet<Local>| -> Vec<u64> {
+        let mut row = vec![0u64; words];
+        for l in set {
+            row[*l as usize / 64] |= 1u64 << (*l as usize % 64);
+        }
+        row
+    };
+    let gen_bits: Vec<Vec<u64>> = gen_set.iter().map(to_bits).collect();
+    let kill_bits: Vec<Vec<u64>> = kill_set.iter().map(to_bits).collect();
+    let entry_bits: Vec<Vec<u64>> = entry_defs.iter().map(to_bits).collect();
+    let mut live_in: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
+    let mut live_out: Vec<Vec<u64>> = vec![vec![0u64; words]; nblocks];
     let mut changed_live = true;
     while changed_live {
         changed_live = false;
         for bi in (0..nblocks).rev() {
-            let mut out = BTreeSet::new();
+            let mut out = vec![0u64; words];
             for s in term_successors(&func.blocks[bi].term) {
                 if s < nblocks {
-                    let mut incoming = live_in[s].clone();
-                    for d in &entry_defs[s] {
-                        incoming.remove(d);
+                    for w in 0..words {
+                        out[w] |= live_in[s][w] & !entry_bits[s][w];
                     }
-                    out.extend(incoming);
                 }
             }
-            let mut inn = gen_set[bi].clone();
-            for l in out.iter() {
-                if !kill_set[bi].contains(l) {
-                    inn.insert(*l);
-                }
+            let mut inn = gen_bits[bi].clone();
+            for w in 0..words {
+                inn[w] |= out[w] & !kill_bits[bi][w];
             }
             if out != live_out[bi] {
                 live_out[bi] = out;
@@ -1293,6 +1353,10 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
             }
         }
     }
+    let bit_is_set = |set: &[u64], local: Local| -> bool {
+        let idx = local as usize;
+        idx / 64 < set.len() && set[idx / 64] & (1u64 << (idx % 64)) != 0
+    };
     let mut insert: Vec<(usize, usize, Local)> = Vec::new();
     let mut group_reads: BTreeMap<Local, bool> = BTreeMap::new();
     for r in eligible.keys() {
@@ -1302,11 +1366,39 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
         let mut live = live_out[bi].clone();
         reads_buf.clear();
         crate::opt::term_reads(&block.term, &mut reads_buf);
-        live.extend(reads_buf.drain(..));
-        let mut after: Vec<BTreeSet<Local>> = vec![BTreeSet::new(); block.instrs.len()];
+        for r in reads_buf.drain(..) {
+            if (r as usize) / 64 < words {
+                live[r as usize / 64] |= 1u64 << (r as usize % 64);
+            }
+        }
         for ii in (0..block.instrs.len()).rev() {
-            after[ii] = live.clone();
             let ins = &block.instrs[ii];
+            reads_buf.clear();
+            crate::opt::instr_reads(ins, &mut reads_buf);
+            if !matches!(ins, Instr::Panic { .. }) {
+                for gi in 0..reads_buf.len() {
+                    let m = reads_buf[gi];
+                    let gid = match member_group.get(&m) {
+                        Some(g) => *g,
+                        None => continue,
+                    };
+                    if let Some(v) = group_reads.get_mut(&gid) {
+                        *v = true;
+                    }
+                    if matches!(ins, Instr::Copy { src, .. } | Instr::Cast { src, .. } if *src == m)
+                    {
+                        continue;
+                    }
+                    let members = match eligible.get(&gid) {
+                        Some(ms) => ms,
+                        None => continue,
+                    };
+                    if members.iter().any(|x| bit_is_set(&live, *x)) {
+                        continue;
+                    }
+                    insert.push((bi, ii, m));
+                }
+            }
             let mut dsts = Vec::new();
             crate::opt::instr_dsts(ins, &mut dsts);
             if let Instr::Call { dsts: cd, err, .. } = ins {
@@ -1321,44 +1413,15 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
                     }
                 }
             }
-            reads_buf.clear();
-            crate::opt::instr_reads(ins, &mut reads_buf);
             for r in reads_buf.drain(..) {
-                if !dsts.contains(&r) {
-                    live.insert(r);
+                if !dsts.contains(&r) && (r as usize) / 64 < words {
+                    live[r as usize / 64] |= 1u64 << (r as usize % 64);
                 }
             }
             for d in dsts {
-                live.remove(&d);
-            }
-        }
-        for (ii, ins) in block.instrs.iter().enumerate() {
-            if matches!(ins, Instr::Panic { .. }) {
-                continue;
-            }
-            reads_buf.clear();
-            crate::opt::instr_reads(ins, &mut reads_buf);
-            let readers: Vec<Local> = reads_buf.drain(..).collect();
-            for m in readers {
-                let gid = match member_group.get(&m) {
-                    Some(g) => *g,
-                    None => continue,
-                };
-                if let Some(v) = group_reads.get_mut(&gid) {
-                    *v = true;
+                if (d as usize) / 64 < words {
+                    live[d as usize / 64] &= !(1u64 << (d as usize % 64));
                 }
-                if matches!(ins, Instr::Copy { src, .. } | Instr::Cast { src, .. } if *src == m)
-                {
-                    continue;
-                }
-                let members = match eligible.get(&gid) {
-                    Some(ms) => ms,
-                    None => continue,
-                };
-                if members.iter().any(|x| after[ii].contains(x)) {
-                    continue;
-                }
-                insert.push((bi, ii, m));
             }
         }
         reads_buf.clear();
@@ -1381,7 +1444,7 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
                     Some(ms) => ms,
                     None => continue,
                 };
-                if members.iter().any(|x| live_out[bi].contains(x)) {
+                if members.iter().any(|x| bit_is_set(&live_out[bi], *x)) {
                     continue;
                 }
                 insert.push((bi, block.instrs.len(), m));
@@ -1418,7 +1481,10 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
     insert.sort();
     insert.dedup();
     for (bi, ii, local) in insert.into_iter().rev() {
-        let rel = Instr::Release { span: UNKNOWN_SPAN, obj: local };
+        let rel = Instr::Release {
+            span: UNKNOWN_SPAN,
+            obj: local,
+        };
         if ii >= func.blocks[bi].instrs.len() {
             func.blocks[bi].instrs.push(rel);
         } else {
@@ -1429,7 +1495,8 @@ fn release_dead_temps_shared(shared: &SweepShared, func: &mut Function) -> bool 
     changed
 }
 
-fn overwrite_owned_ty(func: &Function, shared: &SweepShared, local: Local) -> bool {    match func.locals.get(local as usize) {
+fn overwrite_owned_ty(func: &Function, shared: &SweepShared, local: Local) -> bool {
+    match func.locals.get(local as usize) {
         Some(LirType::Obj(name)) => shared.class_index.contains_key(name),
         Some(LirType::Str)
         | Some(LirType::Array(_))
@@ -1661,17 +1728,26 @@ fn chain_fresh(
     }
 }
 
-fn release_overwrites_shared(shared: &SweepShared, func: &mut Function) -> bool {
+fn release_overwrites_shared(
+    shared: &SweepShared,
+    func: &mut Function,
+    slot: &mut Option<crate::licm::CfgFacts>,
+) -> bool {
     if !func.locals.iter().any(|t| {
         matches!(
             t,
-            LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Closure
+            LirType::Obj(_)
+                | LirType::Str
+                | LirType::Array(_)
+                | LirType::Enum(_)
+                | LirType::Closure
         )
     }) {
         return false;
     }
-    let dom = crate::licm::compute_dominators(func);
-    let loops = crate::licm::find_natural_loops(func, &dom);
+    let facts = crate::licm::CfgFacts::ensure(slot, func);
+    let dom = facts.dom();
+    let loops = facts.loops();
     if loops.is_empty() {
         return false;
     }
@@ -1714,7 +1790,9 @@ fn release_overwrites_shared(shared: &SweepShared, func: &mut Function) -> bool 
                 Instr::AddrOf { src, .. } => {
                     pinned.insert(*src);
                 }
-                Instr::Call { dsts, target, args, .. } => {
+                Instr::Call {
+                    dsts, target, args, ..
+                } => {
                     let mut pin = matches!(target, CallTarget::Foreign { .. });
                     if !pin {
                         for d in dsts {
@@ -1755,8 +1833,7 @@ fn release_overwrites_shared(shared: &SweepShared, func: &mut Function) -> bool 
                         for r in reads_buf.drain(..) {
                             defer_touched.insert(r);
                         }
-                        if let Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } =
-                            nested
+                        if let Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } = nested
                         {
                             copy_src.insert(*src);
                             defer_touched.insert(*dst);
@@ -1845,7 +1922,10 @@ fn release_overwrites_shared(shared: &SweepShared, func: &mut Function) -> bool 
     for (bi, ii, local) in insert.into_iter().rev() {
         func.blocks[bi].instrs.insert(
             ii,
-            Instr::Release { span: UNKNOWN_SPAN, obj: local },
+            Instr::Release {
+                span: UNKNOWN_SPAN,
+                obj: local,
+            },
         );
     }
     true

@@ -8,7 +8,11 @@ impl Lower {
         span: Span,
     ) -> Result<(), Diagnostic> {
         if self.out.interface_index.contains_key(name) {
-            return Err(Lower::derr(Code::E108, format!("duplicate interface `{name}`"), span));
+            return Err(Lower::derr(
+                Code::E108,
+                format!("duplicate interface `{name}`"),
+                span,
+            ));
         }
         let mut desc = InterfaceDesc {
             name: name.to_string(),
@@ -31,13 +35,13 @@ impl Lower {
                         let known = self.out.class_index.contains_key(n)
                             || self.out.enum_index.contains_key(n)
                             || self.out.interface_index.contains_key(n)
-                            || self.out.classes.iter().any(|c| short_name(&c.name) == short)
+                            || self
+                                .out
+                                .classes
+                                .iter()
+                                .any(|c| short_name(&c.name) == short)
                             || self.out.enums.iter().any(|e| short_name(&e.name) == short);
-                        if known {
-                            r
-                        } else {
-                            LirType::Any
-                        }
+                        if known { r } else { LirType::Any }
                     }
                     _ => r,
                 }
@@ -45,21 +49,27 @@ impl Lower {
             let params = f
                 .params
                 .iter()
-                .map(|p| {
-                    p.ty.as_ref().map(|t| norm(t)).unwrap_or(LirType::Any)
-                })
+                .map(|p| p.ty.as_ref().map(|t| norm(t)).unwrap_or(LirType::Any))
                 .collect::<Vec<_>>();
             let ret = f.ret.as_ref().map(|t| norm(t)).unwrap_or(LirType::Any);
             desc.method_index.insert(f.name.clone(), desc.methods.len());
-            desc.methods.push(IfaceMethod { name: f.name.clone(), params, ret, throws: f.throws });
+            desc.methods.push(IfaceMethod {
+                name: f.name.clone(),
+                params,
+                ret,
+                throws: f.throws,
+            });
         }
-        self.out.interface_index.insert(name.to_string(), self.out.interfaces.len());
+        self.out
+            .interface_index
+            .insert(name.to_string(), self.out.interfaces.len());
         self.out.interfaces.push(desc);
         Ok(())
     }
 
     pub(super) fn expand_traits(&mut self, m: &A::Module) -> A::Module {
-        let mut traits: BTreeMap<String, (String, Vec<A::Spanned<A::ClassMember>>)> = BTreeMap::new();
+        let mut traits: BTreeMap<String, (String, Vec<A::Spanned<A::ClassMember>>)> =
+            BTreeMap::new();
         for decl in &m.decls {
             if let A::Decl::Trait { name, members, .. } = &decl.node {
                 let short = short_name(name).to_string();
@@ -73,7 +83,9 @@ impl Lower {
                         continue;
                     }
                 }
-                traits.entry(short).or_insert_with(|| (name.clone(), members.clone()));
+                traits
+                    .entry(short)
+                    .or_insert_with(|| (name.clone(), members.clone()));
             }
         }
         if traits.is_empty() {
@@ -89,7 +101,13 @@ impl Lower {
             .collect();
         let mut out = m.clone();
         for decl in out.decls.iter_mut() {
-            let A::Decl::Class { name: cname, with, members, .. } = &mut decl.node else {
+            let A::Decl::Class {
+                name: cname,
+                with,
+                members,
+                ..
+            } = &mut decl.node
+            else {
                 continue;
             };
             let span = decl.span;
@@ -134,17 +152,17 @@ impl Lower {
                             }
                         }
                         A::ClassMember::Init { .. } => {
-                            let present = members.iter().any(|x| {
-                                matches!(&x.node, A::ClassMember::Init { .. })
-                            });
+                            let present = members
+                                .iter()
+                                .any(|x| matches!(&x.node, A::ClassMember::Init { .. }));
                             if !present {
                                 members.push(tm.clone());
                             }
                         }
                         A::ClassMember::Deinit(_) => {
-                            let present = members.iter().any(|x| {
-                                matches!(&x.node, A::ClassMember::Deinit(_))
-                            });
+                            let present = members
+                                .iter()
+                                .any(|x| matches!(&x.node, A::ClassMember::Deinit(_)));
                             if !present {
                                 members.push(tm.clone());
                             }
@@ -165,7 +183,13 @@ impl Lower {
         let mut owner: BTreeMap<String, String> = BTreeMap::new();
         let mut ambiguous: BTreeSet<String> = BTreeSet::new();
         for decl in &m.decls {
-            if let A::Decl::Class { name, extends, members, .. } = &decl.node {
+            if let A::Decl::Class {
+                name,
+                extends,
+                members,
+                ..
+            } = &decl.node
+            {
                 let short = short_name(name).to_string();
                 match owner.get(&short) {
                     Some(prev) if prev != name => {
@@ -291,11 +315,16 @@ impl Lower {
                     if self.out.functions[id].throws {
                         continue;
                     }
-                    let explicit = body_uses_super(&A::FnBody::Block(body.clone()));
+                    let explicit = block_uses_super(body);
                     let pshort = short_name(&pname).to_string();
                     let mut aparams: Option<usize> = None;
                     for d in &m.decls {
-                        if let A::Decl::Class { name: n, members: ms, .. } = &d.node {
+                        if let A::Decl::Class {
+                            name: n,
+                            members: ms,
+                            ..
+                        } = &d.node
+                        {
                             if short_name(n) != pshort {
                                 continue;
                             }
@@ -336,7 +365,7 @@ impl Lower {
         let Some(pi) = self.out.classes[ci].parent else {
             return;
         };
-        if body_uses_super(&A::FnBody::Block(body.clone())) {
+        if block_uses_super(body) {
             return;
         }
         let pname = self.out.classes[pi].name.clone();
@@ -346,7 +375,10 @@ impl Lower {
         let pshort = short_name(&pname).to_string();
         let mut aparams: Option<usize> = None;
         for decl in &m.decls {
-            if let A::Decl::Class { name: n, members, .. } = &decl.node {
+            if let A::Decl::Class {
+                name: n, members, ..
+            } = &decl.node
+            {
                 if short_name(n) != pshort {
                     continue;
                 }
@@ -357,13 +389,16 @@ impl Lower {
                 }
             }
         }
-        let n = aparams.unwrap_or_else(|| self.out.functions[pid].sig_params.len().saturating_sub(1));
+        let n =
+            aparams.unwrap_or_else(|| self.out.functions[pid].sig_params.len().saturating_sub(1));
         if n == 0 {
             implicit_super.insert(id, pid);
         } else {
             self.diags.push(Lower::derr(
                 Code::E108,
-                format!("`{name}.init` must call `super(...)`: base `{pname}.init` requires arguments"),
+                format!(
+                    "`{name}.init` must call `super(...)`: base `{pname}.init` requires arguments"
+                ),
                 span,
             ));
         }

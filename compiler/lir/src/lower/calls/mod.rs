@@ -1,18 +1,14 @@
+pub(super) use super::*;
 use diagnostics::{Code, Diagnostic, Span};
 use frontend::ast as A;
-use std::collections::{BTreeMap};
-pub(super) use super::*;
+use std::collections::BTreeMap;
 
 mod intrinsics;
 
 fn result_payload_arg(t: &A::Type) -> Option<&A::Type> {
     let is_result = t.path.len() == 1 && short_name(&t.path[0]) == "Result"
         || t.path.join(".") == "std.prelude.Result";
-    if is_result {
-        t.args.first()
-    } else {
-        None
-    }
+    if is_result { t.args.first() } else { None }
 }
 
 pub(super) fn child_type_name(ty: &LirType) -> String {
@@ -29,7 +25,11 @@ pub(super) fn child_type_name(ty: &LirType) -> String {
         LirType::Array(inner) => format!("Array<{}>", child_type_name(inner)),
         LirType::Tuple(items) => format!(
             "({})",
-            items.iter().map(child_type_name).collect::<Vec<_>>().join(", ")
+            items
+                .iter()
+                .map(child_type_name)
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         LirType::Closure => "fn".to_string(),
         _ => crate::instr::type_key(ty),
@@ -48,7 +48,11 @@ impl<'a> Builder<'a> {
     ) -> Result<(Local, Simple), Diagnostic> {
         let mname = self.module.functions[eid].name.clone();
         let needs_resolve = args.iter().any(|a| a.name.is_some())
-            || self.param_info.get(&mname).map(|p| p.iter().any(|(_, d)| d.is_some())).unwrap_or(false);
+            || self
+                .param_info
+                .get(&mname)
+                .map(|p| p.iter().any(|(_, d)| d.is_some()))
+                .unwrap_or(false);
         let mut full = vec![obj];
         let mut seed = BTreeMap::new();
         if needs_resolve {
@@ -68,9 +72,11 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Result<(crate::instr::IfaceMethod, Vec<usize>), Diagnostic> {
         let iface = self.module.interfaces[ii].clone();
-        let mi = iface.method_index.get(method).copied().ok_or_else(|| {
-            self.err(Code::E108, format!("unknown method `{method}`"), span)
-        })?;
+        let mi = iface
+            .method_index
+            .get(method)
+            .copied()
+            .ok_or_else(|| self.err(Code::E108, format!("unknown method `{method}`"), span))?;
         let mdesc = iface.methods[mi].clone();
         let cis = self.implementors(ii);
         if cis.is_empty() {
@@ -92,7 +98,11 @@ impl<'a> Builder<'a> {
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         let (mdesc, cis) = self.iface_target(ii, method, span)?;
-        let first_mid = self.module.classes[cis[0]].methods.get(method).cloned().map(|r| r.id);
+        let first_mid = self.module.classes[cis[0]]
+            .methods
+            .get(method)
+            .cloned()
+            .map(|r| r.id);
         let (resolved, iseed) = match first_mid {
             Some(mid) => self.resolve_call_args(mid, args, span)?,
             None => {
@@ -148,7 +158,13 @@ impl<'a> Builder<'a> {
             self.local(mdesc.ret.clone())
         };
         let cls = self.local(LirType::I64);
-        self.emit(Instr::Call { span, dsts: vec![cls], err: None, target: CallTarget::Builtin("__rnx_obj_class".to_string()), args: vec![obj] });
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![cls],
+            err: None,
+            target: CallTarget::Builtin("__rnx_obj_class".to_string()),
+            args: vec![obj],
+        });
         let merge = self.new_block();
         let mut cases = Vec::with_capacity(cis.len());
         let mut arms = Vec::with_capacity(cis.len());
@@ -158,12 +174,26 @@ impl<'a> Builder<'a> {
             arms.push((arm, ci));
         }
         let default = self.new_block();
-        self.set_term(crate::instr::Terminator::Switch { span, scrut: cls, cases, default });
+        self.set_term(crate::instr::Terminator::Switch {
+            span,
+            scrut: cls,
+            cases,
+            default,
+        });
         for (arm, ci) in arms {
             self.set_current(arm);
-            let mid = self.module.classes[ci].methods.get(method).cloned().map(|r| r.id).ok_or_else(|| {
-                self.err(Code::E108, format!("implementation lost method `{method}`"), span)
-            })?;
+            let mid = self.module.classes[ci]
+                .methods
+                .get(method)
+                .cloned()
+                .map(|r| r.id)
+                .ok_or_else(|| {
+                    self.err(
+                        Code::E108,
+                        format!("implementation lost method `{method}`"),
+                        span,
+                    )
+                })?;
             let mut full = vec![obj];
             full.append(&mut resolved.clone());
             let slf0 = full.first().copied();
@@ -176,7 +206,11 @@ impl<'a> Builder<'a> {
                 }
             } else if self.nub_has(got) {
                 self.nub_unmark(got);
-                self.emit(Instr::Copy { span, dst: shared, src: got });
+                self.emit(Instr::Copy {
+                    span,
+                    dst: shared,
+                    src: got,
+                });
             } else {
                 self.emit_copy(shared, got, span);
             }
@@ -186,21 +220,40 @@ impl<'a> Builder<'a> {
         }
         self.set_current(default);
         let msg = self.local(LirType::Str);
-        self.emit(Instr::Const { span, dst: msg, lit: Lit::Str("dead object".to_string()) });
+        self.emit(Instr::Const {
+            span,
+            dst: msg,
+            lit: Lit::Str("dead object".to_string()),
+        });
         self.emit_run_defers(0);
-        self.set_term(crate::instr::Terminator::Throw { span, src: msg, catch: None });
+        self.set_term(crate::instr::Terminator::Throw {
+            span,
+            src: msg,
+            catch: None,
+        });
         self.set_current(merge);
         Ok((shared, simple_of(&mdesc.ret)))
     }
-    pub(super) fn check_child_receiver(&mut self, obj: Local, span: Span) -> Result<(), Diagnostic> {
-        let ty = self.func.locals.get(obj as usize).cloned().unwrap_or(LirType::Any);
+    pub(super) fn check_child_receiver(
+        &mut self,
+        obj: Local,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let ty = self
+            .func
+            .locals
+            .get(obj as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         let ok = match &ty {
             LirType::Any => true,
             LirType::Obj(name) => {
                 if let Some(ci) = self.module.class_index.get(name).copied() {
                     self.module.classes[ci].methods.contains_key("addChild")
                 } else if let Some(ii) = self.module.interface_index.get(name).copied() {
-                    self.module.interfaces[ii].method_index.contains_key("addChild")
+                    self.module.interfaces[ii]
+                        .method_index
+                        .contains_key("addChild")
                 } else {
                     false
                 }
@@ -228,8 +281,18 @@ impl<'a> Builder<'a> {
             None => value,
         }
     }
-    pub(super) fn lower_add_child(&mut self, obj: Local, value: Local, span: Span) -> Result<(), Diagnostic> {
-        let ty = self.func.locals.get(obj as usize).cloned().unwrap_or(LirType::Any);
+    pub(super) fn lower_add_child(
+        &mut self,
+        obj: Local,
+        value: Local,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let ty = self
+            .func
+            .locals
+            .get(obj as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         match &ty {
             LirType::Any => {
                 let dst = self.local(LirType::Any);
@@ -237,7 +300,10 @@ impl<'a> Builder<'a> {
                     span,
                     dsts: vec![dst],
                     err: None,
-                    target: CallTarget::Dyn { obj, method: "addChild".to_string() },
+                    target: CallTarget::Dyn {
+                        obj,
+                        method: "addChild".to_string(),
+                    },
                     args: vec![value],
                 });
                 Ok(())
@@ -247,7 +313,14 @@ impl<'a> Builder<'a> {
                 if let Some(ci) = self.module.class_index.get(&name).copied() {
                     let mid = self.check_method(ci, "addChild", span)?;
                     let value = self.coerce_child_value(mid, value, span);
-                    self.call_fn_ex(mid, &[], vec![obj, value], &BTreeMap::new(), span, Some(obj))?;
+                    self.call_fn_ex(
+                        mid,
+                        &[],
+                        vec![obj, value],
+                        &BTreeMap::new(),
+                        span,
+                        Some(obj),
+                    )?;
                     return Ok(());
                 }
                 if let Some(ii) = self.module.interface_index.get(&name).copied() {
@@ -271,7 +344,11 @@ impl<'a> Builder<'a> {
                         ));
                     }
                     let value = match self.implementors(ii).first().copied() {
-                        Some(ci) => match self.module.classes[ci].methods.get("addChild").map(|r| r.id) {
+                        Some(ci) => match self.module.classes[ci]
+                            .methods
+                            .get("addChild")
+                            .map(|r| r.id)
+                        {
                             Some(mid) => self.coerce_child_value(mid, value, span),
                             None => value,
                         },
@@ -324,7 +401,17 @@ impl<'a> Builder<'a> {
                 if let Some(ci) = self.module.class_index.get(n) {
                     let short = short_name(n);
                     let primitive_stub = n.starts_with("std.prelude.")
-                        && matches!(short, "Int" | "Float" | "FastFloat" | "Bool" | "String" | "Char" | "Array" | "GenRef");
+                        && matches!(
+                            short,
+                            "Int"
+                                | "Float"
+                                | "FastFloat"
+                                | "Bool"
+                                | "String"
+                                | "Char"
+                                | "Array"
+                                | "GenRef"
+                        );
                     if !primitive_stub {
                         // Direct class calls are rejected with E204 in
                         // semantic analysis; lowering keeps the earlier
@@ -354,7 +441,7 @@ impl<'a> Builder<'a> {
                     }
                     let (o, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
                     let dst = self.local(LirType::GenRef(None));
-                    self.emit(Instr::GenRefOf { span,  dst, obj: o });
+                    self.emit(Instr::GenRefOf { span, dst, obj: o });
                     return Ok((dst, Simple::Other));
                 }
                 if n == "std.testing.blackBox" {
@@ -365,7 +452,8 @@ impl<'a> Builder<'a> {
                     self.deny_tuple(v, "in `blackBox`", args[0].value.span)?;
                     let ty = self.func.locals[v as usize].clone();
                     let dst = self.local(ty);
-                    self.emit(Instr::Call { span, 
+                    self.emit(Instr::Call {
+                        span,
                         dsts: vec![dst],
                         err: None,
                         target: CallTarget::Builtin("__rnx_black_box".to_string()),
@@ -380,7 +468,11 @@ impl<'a> Builder<'a> {
                     let (v, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
                     if self.ranges.contains_key(&v) {
                         let dst = self.local(LirType::Str);
-                        self.emit(Instr::Const { span, dst, lit: Lit::Str("Range".to_string()) });
+                        self.emit(Instr::Const {
+                            span,
+                            dst,
+                            lit: Lit::Str("Range".to_string()),
+                        });
                         return Ok((dst, Simple::Other));
                     }
                     self.deny_tuple(v, "in `typeOf`", args[0].value.span)?;
@@ -389,10 +481,15 @@ impl<'a> Builder<'a> {
                     let dynamic = matches!(&vt, LirType::Obj(name) if self.module.interface_index.contains_key(name));
                     match Self::static_type_name(self.module, &vt) {
                         Some(name) if !dynamic => {
-                            self.emit(Instr::Const { span, dst, lit: Lit::Str(name) });
+                            self.emit(Instr::Const {
+                                span,
+                                dst,
+                                lit: Lit::Str(name),
+                            });
                         }
                         _ => {
-                            self.emit(Instr::Call { span, 
+                            self.emit(Instr::Call {
+                                span,
                                 dsts: vec![dst],
                                 err: None,
                                 target: CallTarget::Builtin("__rnx_typeof_any".to_string()),
@@ -419,7 +516,10 @@ impl<'a> Builder<'a> {
                     self.emit_copy(dst, v, span);
                     return Ok((dst, Simple::UInt));
                 }
-                if short_name(n) == "Float" || short_name(n) == "FastFloat" || short_name(n) == "Int" {
+                if short_name(n) == "Float"
+                    || short_name(n) == "FastFloat"
+                    || short_name(n) == "Int"
+                {
                     if args.len() != 1 {
                         return self.fail(self.err(Code::E108, format!("`{n}` takes 1 arg"), span));
                     }
@@ -434,7 +534,8 @@ impl<'a> Builder<'a> {
                     match (&sty, want_float) {
                         (LirType::I64, true) => {
                             let dst = self.local(LirType::F64(want_kind));
-                            self.emit(Instr::Convert { span, 
+                            self.emit(Instr::Convert {
+                                span,
                                 dst,
                                 src: v,
                                 kind: ConvertKind::IntToFloat(want_kind),
@@ -448,7 +549,8 @@ impl<'a> Builder<'a> {
                         }
                         (LirType::F64(_), false) => {
                             let dst = self.local(LirType::I64);
-                            self.emit(Instr::Convert { span, 
+                            self.emit(Instr::Convert {
+                                span,
                                 dst,
                                 src: v,
                                 kind: ConvertKind::FloatToInt,
@@ -511,14 +613,19 @@ impl<'a> Builder<'a> {
                             args[1].value.span,
                         ));
                     }
-                    self.emit(Instr::Call { span, 
+                    self.emit(Instr::Call {
+                        span,
                         dsts: vec![],
                         err: None,
                         target: CallTarget::Builtin("assert".to_string()),
                         args: vec![c, m],
                     });
                     let dst = self.local(LirType::Null);
-                    self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+                    self.emit(Instr::Const {
+                        span,
+                        dst,
+                        lit: Lit::Null,
+                    });
                     return Ok((dst, Simple::Other));
                 }
                 if n == "__testCheck" {
@@ -530,7 +637,8 @@ impl<'a> Builder<'a> {
                         ));
                     }
                     let dst = self.local(LirType::Bool);
-                    self.emit(Instr::Call { span, 
+                    self.emit(Instr::Call {
+                        span,
                         dsts: vec![dst],
                         err: None,
                         target: CallTarget::Builtin("__testCheck".to_string()),
@@ -545,7 +653,11 @@ impl<'a> Builder<'a> {
                         callee.span,
                     ));
                 }
-                let n: &str = self.runtime_alias.get(n.as_str()).map(String::as_str).unwrap_or(n);
+                let n: &str = self
+                    .runtime_alias
+                    .get(n.as_str())
+                    .map(String::as_str)
+                    .unwrap_or(n);
                 if n == "__rnx_clock_mono" {
                     if !args.is_empty() {
                         return self.fail(self.err(
@@ -555,7 +667,8 @@ impl<'a> Builder<'a> {
                         ));
                     }
                     let dst = self.local(LirType::I64);
-                    self.emit(Instr::Call { span, 
+                    self.emit(Instr::Call {
+                        span,
                         dsts: vec![dst],
                         err: None,
                         target: CallTarget::Builtin("__rnx_clock_mono".to_string()),
@@ -577,7 +690,8 @@ impl<'a> Builder<'a> {
                         match self.func.locals[v as usize].clone() {
                             LirType::I64 => {
                                 let dst = self.local(LirType::F64(FloatKind::Strict));
-                                self.emit(Instr::Convert { span, 
+                                self.emit(Instr::Convert {
+                                    span,
                                     dst,
                                     src: v,
                                     kind: ConvertKind::IntToFloat(FloatKind::Strict),
@@ -595,7 +709,8 @@ impl<'a> Builder<'a> {
                         }
                     }
                     let dst = self.local(LirType::F64(FloatKind::Strict));
-                    self.emit(Instr::Call { span, 
+                    self.emit(Instr::Call {
+                        span,
                         dsts: vec![dst],
                         err: None,
                         target: CallTarget::Builtin(n.to_string()),
@@ -616,19 +731,25 @@ impl<'a> Builder<'a> {
                         argv.push(self.lower_expr(&a.value.node, a.value.span)?.0);
                     }
                     if ret == LirType::Null {
-                        self.emit(Instr::Call { span, 
+                        self.emit(Instr::Call {
+                            span,
                             dsts: vec![],
                             err: None,
                             target: CallTarget::Builtin(n.to_string()),
                             args: argv,
                         });
                         let dst = self.local(LirType::Null);
-                        self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+                        self.emit(Instr::Const {
+                            span,
+                            dst,
+                            lit: Lit::Null,
+                        });
                         return Ok((dst, Simple::Other));
                     }
 
                     let dst = self.local(ret.clone());
-                    self.emit(Instr::Call { span, 
+                    self.emit(Instr::Call {
+                        span,
                         dsts: vec![dst],
                         err: None,
                         target: CallTarget::Builtin(n.to_string()),
@@ -671,7 +792,11 @@ impl<'a> Builder<'a> {
                         let q = format!("{root}.{field}");
                         if let Some(id) = self.module.fn_index.get(&q).copied() {
                             let needs_resolve = args.iter().any(|a| a.name.is_some())
-                                || self.param_info.get(&q).map(|p| p.iter().any(|(_, d)| d.is_some())).unwrap_or(false);
+                                || self
+                                    .param_info
+                                    .get(&q)
+                                    .map(|p| p.iter().any(|(_, d)| d.is_some()))
+                                    .unwrap_or(false);
                             if needs_resolve {
                                 let (rv, seed) = self.resolve_call_args(id, args, span)?;
                                 return self.call_fn(id, targs, rv, &seed, span);
@@ -682,16 +807,44 @@ impl<'a> Builder<'a> {
                                 let decl = ptys.get(i).map(|(_, t)| t.clone());
                                 match decl {
                                     Some(d) => argv.push(self.lower_call_arg(Some(&d), a)?.0),
-                                    None => argv.push(self.lower_expr(&a.value.node, a.value.span)?.0),
+                                    None => {
+                                        argv.push(self.lower_expr(&a.value.node, a.value.span)?.0)
+                                    }
                                 }
                             }
                             return self.call_fn(id, targs, argv, &BTreeMap::new(), span);
                         }
+                        if self.lookup(root).is_none() && !self.mod_consts.contains_key(root) {
+                            // Member carries no span of its own; recover it only on an exact fit.
+                            let member_start = base.span.end + 1;
+                            let member_span =
+                                if callee.span.end == member_start + field.len() as u32 {
+                                    Span {
+                                        start: member_start,
+                                        end: callee.span.end,
+                                    }
+                                } else {
+                                    span
+                                };
+                            return self.fail(self.err(
+                                Code::E108,
+                                format!("unknown member `{field}` in `{}`", short_name(root)),
+                                member_span,
+                            ));
+                        }
                     }
                     if let Some(enu) = self.enum_by_name(root) {
-                        let vi = *self.module.enums[enu].variant_index.get(field).ok_or_else(|| {
-                            self.err(Code::E108, format!("unknown variant `{root}.{field}`"), span)
-                        })?;
+                        let vi =
+                            *self.module.enums[enu]
+                                .variant_index
+                                .get(field)
+                                .ok_or_else(|| {
+                                    self.err(
+                                        Code::E108,
+                                        format!("unknown variant `{root}.{field}`"),
+                                        span,
+                                    )
+                                })?;
                         return self.lower_enum_construct(enu, vi, args, span);
                     }
                 }
@@ -701,7 +854,11 @@ impl<'a> Builder<'a> {
                     let q = format!("{nskey}.{field}");
                     if let Some(id) = self.module.fn_index.get(&q).copied() {
                         let needs_resolve = args.iter().any(|a| a.name.is_some())
-                            || self.param_info.get(&q).map(|p| p.iter().any(|(_, d)| d.is_some())).unwrap_or(false);
+                            || self
+                                .param_info
+                                .get(&q)
+                                .map(|p| p.iter().any(|(_, d)| d.is_some()))
+                                .unwrap_or(false);
                         if needs_resolve {
                             let (rv, seed) = self.resolve_call_args(id, args, span)?;
                             return self.call_fn(id, targs, rv, &seed, span);
@@ -760,9 +917,13 @@ impl<'a> Builder<'a> {
                     }
                 }
                 let hof_hint = match &ty {
-                    LirType::Array(elem) if (field == "map" || field == "filter") && args.len() == 1 => {
+                    LirType::Array(elem)
+                        if (field == "map" || field == "filter") && args.len() == 1 =>
+                    {
                         match &args[0].value.node {
-                            A::Expr::Closure { params, .. } if params.iter().all(|p| p.ty.is_none()) => {
+                            A::Expr::Closure { params, .. }
+                                if params.iter().all(|p| p.ty.is_none()) =>
+                            {
                                 Some(vec![elem.as_ref().clone()])
                             }
                             _ => None,
@@ -795,20 +956,20 @@ impl<'a> Builder<'a> {
                     Vec::new()
                 } else {
                     match &ty {
-                    LirType::Obj(name) => self
-                        .module
-                        .class_index
-                        .get(name)
-                        .and_then(|ci| self.module.classes[*ci].methods.get(field))
-                        .map(|r| {
-                            let mname = self.module.functions[r.id].name.clone();
-                            self.param_tys
-                                .get(&mname)
-                                .map(|v| v.iter().map(|(_, t)| t.clone()).collect())
-                                .unwrap_or_default()
-                        })
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
+                        LirType::Obj(name) => self
+                            .module
+                            .class_index
+                            .get(name)
+                            .and_then(|ci| self.module.classes[*ci].methods.get(field))
+                            .map(|r| {
+                                let mname = self.module.functions[r.id].name.clone();
+                                self.param_tys
+                                    .get(&mname)
+                                    .map(|v| v.iter().map(|(_, t)| t.clone()).collect())
+                                    .unwrap_or_default()
+                            })
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
                     }
                 };
                 for (i, a) in args.iter().enumerate() {
@@ -835,8 +996,12 @@ impl<'a> Builder<'a> {
                     }
                     if positional_ext {
                         if let Some((mname, _)) = ext_hint.as_ref() {
-                            let actual =
-                                self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+                            let actual = self
+                                .func
+                                .locals
+                                .get(v as usize)
+                                .cloned()
+                                .unwrap_or(LirType::Any);
                             let decl = self
                                 .param_tys
                                 .get(mname)
@@ -866,7 +1031,11 @@ impl<'a> Builder<'a> {
                             let mid = self.check_method(ci, field, span)?;
                             let mname = self.module.functions[mid].name.clone();
                             let needs_resolve = args.iter().any(|a| a.name.is_some())
-                                || self.param_info.get(&mname).map(|p| p.iter().any(|(_, d)| d.is_some())).unwrap_or(false);
+                                || self
+                                    .param_info
+                                    .get(&mname)
+                                    .map(|p| p.iter().any(|(_, d)| d.is_some()))
+                                    .unwrap_or(false);
                             let mut full = vec![obj];
                             let mut seed = BTreeMap::new();
                             if needs_resolve {
@@ -893,14 +1062,24 @@ impl<'a> Builder<'a> {
                             }
                             if let Some(targs) = recv_targs {
                                 if let Some(want) = self.array_ret_targs(&targs, &mname, &cls) {
-                                    let have = self.func.locals.get(got as usize).cloned().unwrap_or(LirType::Any);
-                                    if let (LirType::Array(have), LirType::Array(want)) = (&have, &want) {
-                                        if matches!(**have, LirType::Any) && !matches!(**want, LirType::Any) {
+                                    let have = self
+                                        .func
+                                        .locals
+                                        .get(got as usize)
+                                        .cloned()
+                                        .unwrap_or(LirType::Any);
+                                    if let (LirType::Array(have), LirType::Array(want)) =
+                                        (&have, &want)
+                                    {
+                                        if matches!(**have, LirType::Any)
+                                            && !matches!(**want, LirType::Any)
+                                        {
                                             if Self::array_boxed_elem(want) {
                                                 let out = self.erase_any_array(got, want, span);
                                                 return Ok((out, s));
                                             }
-                                            self.func.locals[got as usize] = LirType::Array(want.clone());
+                                            self.func.locals[got as usize] =
+                                                LirType::Array(want.clone());
                                             return Ok((got, s));
                                         }
                                     }
@@ -912,7 +1091,7 @@ impl<'a> Builder<'a> {
                             && matches!(
                                 self.module.classes[ci].fields
                                     [self.module.classes[ci].field_index[field]]
-                                .ty,
+                                    .ty,
                                 LirType::Closure
                             )
                         {
@@ -925,7 +1104,8 @@ impl<'a> Builder<'a> {
                             }
                             let fi = self.check_field(ci, field, span)?;
                             let fl = self.local(LirType::Closure);
-                            self.emit(Instr::GetField { span,
+                            self.emit(Instr::GetField {
+                                span,
                                 dst: fl,
                                 obj,
                                 field: fi,
@@ -939,16 +1119,33 @@ impl<'a> Builder<'a> {
                     }
                 }
                 if let LirType::Enum(ei) = &ty {
-                    let ename = self.module.enums.get(*ei).map(|d| d.name.as_str()).unwrap_or("");
+                    let ename = self
+                        .module
+                        .enums
+                        .get(*ei)
+                        .map(|d| d.name.as_str())
+                        .unwrap_or("");
                     if ename == "std.prelude.Result" {
-                        return self.lower_prelude_enum_method(obj, *ei, ename, field, args, argv, span);
+                        return self
+                            .lower_prelude_enum_method(obj, *ei, ename, field, args, argv, span);
                     }
                 }
                 if matches!(ty, LirType::Any) {
-                    if matches!(field.as_str(), "isOk" | "isErr" | "unwrap" | "unwrapOr" | "map") {
-                        if let Some(ei) = self.module.enum_index.get("std.prelude.Result").copied() {
-                            let ename = self.module.enums.get(ei).map(|d| d.name.clone()).unwrap_or_default();
-                            return self.lower_prelude_enum_method(obj, ei, &ename, field, args, argv, span);
+                    if matches!(
+                        field.as_str(),
+                        "isOk" | "isErr" | "unwrap" | "unwrapOr" | "map"
+                    ) {
+                        if let Some(ei) = self.module.enum_index.get("std.prelude.Result").copied()
+                        {
+                            let ename = self
+                                .module
+                                .enums
+                                .get(ei)
+                                .map(|d| d.name.clone())
+                                .unwrap_or_default();
+                            return self.lower_prelude_enum_method(
+                                obj, ei, &ename, field, args, argv, span,
+                            );
                         }
                     }
                 }
@@ -956,7 +1153,11 @@ impl<'a> Builder<'a> {
                     if field == "get" {
                         let out = class.clone().map(LirType::Obj).unwrap_or(LirType::Any);
                         let dst = self.local(out);
-                        self.emit(Instr::GenRefGet { span,  dst, gref: obj });
+                        self.emit(Instr::GenRefGet {
+                            span,
+                            dst,
+                            gref: obj,
+                        });
                         return Ok((dst, Simple::Other));
                     }
                 }
@@ -998,9 +1199,10 @@ impl<'a> Builder<'a> {
                         if args.len() != 1 {
                             return self.fail(self.err(Code::E108, "`stride` takes 1 arg", span));
                         }
-                        let sv = argv.first().copied().ok_or_else(|| {
-                            self.err(Code::E108, "`stride` takes 1 arg", span)
-                        })?;
+                        let sv = argv
+                            .first()
+                            .copied()
+                            .ok_or_else(|| self.err(Code::E108, "`stride` takes 1 arg", span))?;
                         self.deny_tuple(sv, "in `stride`", args[0].value.span)?;
                         let st = self.func.locals[sv as usize].clone();
                         let step = match st {
@@ -1019,12 +1221,14 @@ impl<'a> Builder<'a> {
                         return Ok((marker, Simple::Other));
                     }
                 }
-                if matches!(ty, LirType::Array(_)) && field == "push" {                    if args.len() != 1 {
+                if matches!(ty, LirType::Array(_)) && field == "push" {
+                    if args.len() != 1 {
                         return self.fail(self.err(Code::E108, "`push` takes 1 arg", span));
                     }
-                    let v = argv.first().copied().ok_or_else(|| {
-                        self.err(Code::E108, "`push` takes 1 arg", span)
-                    })?;
+                    let v = argv
+                        .first()
+                        .copied()
+                        .ok_or_else(|| self.err(Code::E108, "`push` takes 1 arg", span))?;
                     let es = self.elem_size_of(obj);
                     let slot = match self.func.locals.get(obj as usize) {
                         Some(LirType::Array(inner)) => (**inner).clone(),
@@ -1032,9 +1236,18 @@ impl<'a> Builder<'a> {
                     };
                     self.deny_tuple(v, "in an array push", args[0].value.span)?;
                     let v = self.coerce_to_slot(v, &slot, args[0].value.span);
-                    self.emit(Instr::ArrayPush { span,  arr: obj, value: v, elem_size: es });
+                    self.emit(Instr::ArrayPush {
+                        span,
+                        arr: obj,
+                        value: v,
+                        elem_size: es,
+                    });
                     let dst = self.local(LirType::Null);
-                    self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+                    self.emit(Instr::Const {
+                        span,
+                        dst,
+                        lit: Lit::Null,
+                    });
                     return Ok((dst, Simple::Other));
                 }
                 if matches!(ty, LirType::Str) {
@@ -1047,9 +1260,19 @@ impl<'a> Builder<'a> {
                     if let Some(eid) = self.find_extension(&ty, field) {
                         return self.lower_ext_call(eid, obj, args, &argv, targs, span);
                     }
-                    return self.lower_array_method(obj, elem.as_ref().clone(), field, args, argv, span);
+                    return self.lower_array_method(
+                        obj,
+                        elem.as_ref().clone(),
+                        field,
+                        args,
+                        argv,
+                        span,
+                    );
                 }
-                if matches!(ty, LirType::I64 | LirType::U64 | LirType::F64(_) | LirType::Bool) {
+                if matches!(
+                    ty,
+                    LirType::I64 | LirType::U64 | LirType::F64(_) | LirType::Bool
+                ) {
                     if let Some(eid) = self.find_extension(&ty, field) {
                         return self.lower_ext_call(eid, obj, args, &argv, targs, span);
                     }
@@ -1057,7 +1280,12 @@ impl<'a> Builder<'a> {
                         if !args.is_empty() {
                             return self.fail(self.err(Code::E108, "`join` takes no args", span));
                         }
-                        return self.lower_handle_result(obj, "__rnx_thread_join_val", "__rnx_thread_join_err", span);
+                        return self.lower_handle_result(
+                            obj,
+                            "__rnx_thread_join_val",
+                            "__rnx_thread_join_err",
+                            span,
+                        );
                     }
                     return self.lower_prim_method(obj, &ty.clone(), field, argv, span);
                 }
@@ -1065,7 +1293,12 @@ impl<'a> Builder<'a> {
                     if !args.is_empty() {
                         return self.fail(self.err(Code::E108, "`join` takes no args", span));
                     }
-                    return self.lower_handle_result(obj, "__rnx_task_await_val", "__rnx_task_await_err", span);
+                    return self.lower_handle_result(
+                        obj,
+                        "__rnx_task_await_val",
+                        "__rnx_task_await_err",
+                        span,
+                    );
                 }
                 if matches!(ty, LirType::Pointer(_)) && field == "await" {
                     return self.fail(self.err(
@@ -1078,10 +1311,14 @@ impl<'a> Builder<'a> {
                     return self.lower_ext_call(eid, obj, args, &argv, targs, span);
                 }
                 let dst = self.local(LirType::Any);
-                self.emit(Instr::Call { span, 
+                self.emit(Instr::Call {
+                    span,
                     dsts: vec![dst],
                     err: None,
-                    target: CallTarget::Dyn { obj, method: field.clone() },
+                    target: CallTarget::Dyn {
+                        obj,
+                        method: field.clone(),
+                    },
                     args: argv,
                 });
                 Ok((dst, Simple::Other))
@@ -1152,7 +1389,12 @@ impl<'a> Builder<'a> {
                 unit(self, &vname)
             }
             A::Expr::Ident(name) if self.variant_name_free(name) => unit(self, name),
-            A::Expr::Call { callee, args: pargs, trailing: None, .. } => {
+            A::Expr::Call {
+                callee,
+                args: pargs,
+                trailing: None,
+                ..
+            } => {
                 let (vname, implicit) = match &callee.node {
                     A::Expr::ImplicitMember(path) => {
                         (path.last().cloned().unwrap_or_default(), true)
@@ -1167,7 +1409,8 @@ impl<'a> Builder<'a> {
                     return Ok(None);
                 }
                 let vi = self.module.enums[ei].variant_index[&vname];
-                self.lower_enum_construct(ei, vi, pargs, value.span).map(Some)
+                self.lower_enum_construct(ei, vi, pargs, value.span)
+                    .map(Some)
             }
             _ => Ok(None),
         }
@@ -1195,7 +1438,7 @@ impl<'a> Builder<'a> {
             Some(d) => {
                 let slot = self.resolve_here(d);
                 if matches!(&slot, LirType::Array(inner) if matches!(**inner, LirType::Any))
-                    && matches!(arg.value.node, A::Expr::Array(_))
+                    && matches!(arg.value.node, A::Expr::Array(_) | A::Expr::Bytes(_))
                 {
                     let prev = self.array_elem_hint.replace(LirType::Any);
                     let out = self.lower_expr(&arg.value.node, arg.value.span);
@@ -1251,8 +1494,16 @@ impl<'a> Builder<'a> {
                     self.closure_hints.pop();
                     self.closure_erase_ret.pop();
                 }
-                let actual = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
-                let decl = ptys.get(i).map(|(_, t)| t.clone()).unwrap_or_else(|| A::Type::named("Any"));
+                let actual = self
+                    .func
+                    .locals
+                    .get(v as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any);
+                let decl = ptys
+                    .get(i)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_else(|| A::Type::named("Any"));
                 prefix.push((decl, actual));
                 argv.push(v);
             }
@@ -1270,7 +1521,11 @@ impl<'a> Builder<'a> {
             if let Some(nm) = &a.name {
                 named_started = true;
                 let idx = info.iter().position(|(pn, _)| pn == nm).ok_or_else(|| {
-                    self.err(Code::E108, format!("unknown parameter `{nm}`"), a.value.span)
+                    self.err(
+                        Code::E108,
+                        format!("unknown parameter `{nm}`"),
+                        a.value.span,
+                    )
                 })?;
                 if slots[idx].is_some() {
                     return self.fail(self.err(
@@ -1466,7 +1721,9 @@ impl<'a> Builder<'a> {
         let params = self.module.functions[id].params.clone();
         let mut saw_tuple = matches!(ret, LirType::Tuple(_))
             || matches!(ret, LirType::Range)
-            || sig_params.iter().any(|p| matches!(p, LirType::Tuple(_) | LirType::Range));
+            || sig_params
+                .iter()
+                .any(|p| matches!(p, LirType::Tuple(_) | LirType::Range));
         let mut grouped: Vec<Local> = Vec::with_capacity(argv.len());
         let fname = self.module.functions[id].name.clone();
         let ptys = self.param_tys.get(&fname).cloned().unwrap_or_default();
@@ -1527,9 +1784,20 @@ impl<'a> Builder<'a> {
                         .and_then(|k| ptys.get(k))
                         .is_some_and(|(_, d)| self.generic_array_param(&fname, d));
                     if Some(*a) != self_arg && !self.fresh_arrays.contains(a) && !generic_array {
-                        let aty = self.func.locals.get(*a as usize).cloned().unwrap_or(LirType::Any);
+                        let aty = self
+                            .func
+                            .locals
+                            .get(*a as usize)
+                            .cloned()
+                            .unwrap_or(LirType::Any);
                         if let (LirType::Array(_), LirType::Array(_)) = (&aty, pty) {
-                            self.check_array_view(&aty, pty, false, span, &format!("argument {} of `{fname}`", grouped.len() + 1))?;
+                            self.check_array_view(
+                                &aty,
+                                pty,
+                                false,
+                                span,
+                                &format!("argument {} of `{fname}`", grouped.len() + 1),
+                            )?;
                         }
                     }
                     grouped.push(*a);
@@ -1577,14 +1845,19 @@ impl<'a> Builder<'a> {
             })
             .collect::<Vec<_>>();
         if ret == LirType::Void && !throws {
-            self.emit(Instr::Call { span, 
+            self.emit(Instr::Call {
+                span,
                 dsts: vec![],
                 err: None,
                 target: CallTarget::Fn(id),
                 args: argv,
             });
             let dst = self.local(LirType::Null);
-            self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+            self.emit(Instr::Const {
+                span,
+                dst,
+                lit: Lit::Null,
+            });
             return Ok((dst, Simple::Other));
         }
         let is_tuple_ret = matches!(ret, LirType::Tuple(_));
@@ -1602,10 +1875,7 @@ impl<'a> Builder<'a> {
                 self.local_targs.insert(dsts[0], targs);
             }
         }
-        if !is_tuple_ret
-            && !is_range_ret
-            && self.ret_tys.get(&fname).is_some_and(|t| nub_ty(t))
-        {
+        if !is_tuple_ret && !is_range_ret && self.ret_tys.get(&fname).is_some_and(|t| nub_ty(t)) {
             for d in dsts.iter() {
                 self.nub_mark(*d);
             }
@@ -1628,13 +1898,22 @@ impl<'a> Builder<'a> {
                         && arg.args.is_empty()
                         && arg.tuple.is_empty()
                         && arg.path.len() == 1
-                        && self.generic_fns.get(&fname).map(|g| g.tparams.iter().any(|p| p == &arg.path[0])).or_else(|| {
-                            let short = short_name(&fname).to_string();
-                            self.generic_fns.get(&short).map(|g| g.tparams.iter().any(|p| p == &arg.path[0]))
-                        }).unwrap_or(false);
+                        && self
+                            .generic_fns
+                            .get(&fname)
+                            .map(|g| g.tparams.iter().any(|p| p == &arg.path[0]))
+                            .or_else(|| {
+                                let short = short_name(&fname).to_string();
+                                self.generic_fns
+                                    .get(&short)
+                                    .map(|g| g.tparams.iter().any(|p| p == &arg.path[0]))
+                            })
+                            .unwrap_or(false);
                     if !bare_param {
                         let pt = self.resolve_here(arg);
-                        if !matches!(pt, LirType::Any | LirType::Null) && type_resolved(self.module, &pt) {
+                        if !matches!(pt, LirType::Any | LirType::Null)
+                            && type_resolved(self.module, &pt)
+                        {
                             for d in &dsts {
                                 self.precise.insert(*d, pt.clone());
                             }
@@ -1646,13 +1925,22 @@ impl<'a> Builder<'a> {
                         && arg.args.is_empty()
                         && arg.tuple.is_empty()
                         && arg.path.len() == 1
-                        && self.generic_fns.get(&fname).map(|g| g.tparams.iter().any(|p| p == &arg.path[0])).or_else(|| {
-                            let short = short_name(&fname).to_string();
-                            self.generic_fns.get(&short).map(|g| g.tparams.iter().any(|p| p == &arg.path[0]))
-                        }).unwrap_or(false);
+                        && self
+                            .generic_fns
+                            .get(&fname)
+                            .map(|g| g.tparams.iter().any(|p| p == &arg.path[0]))
+                            .or_else(|| {
+                                let short = short_name(&fname).to_string();
+                                self.generic_fns
+                                    .get(&short)
+                                    .map(|g| g.tparams.iter().any(|p| p == &arg.path[0]))
+                            })
+                            .unwrap_or(false);
                     if !bare_param {
                         let pt = self.resolve_here(arg);
-                        if !matches!(pt, LirType::Any | LirType::Null) && type_resolved(self.module, &pt) {
+                        if !matches!(pt, LirType::Any | LirType::Null)
+                            && type_resolved(self.module, &pt)
+                        {
                             for d in &dsts {
                                 self.precise_err.insert(*d, pt.clone());
                             }
@@ -1680,12 +1968,15 @@ impl<'a> Builder<'a> {
         let throws = self.module.functions[id].throws;
         if throws {
             let err = self.local(LirType::Error);
-            let target = self.catch_stack.iter().rev().find_map(|c| {
-                c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth))
-            });
+            let target = self
+                .catch_stack
+                .iter()
+                .rev()
+                .find_map(|c| c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth)));
             if let Some((catch_bb, catch_bind, depth)) = target {
                 let next = self.new_block();
-                self.emit(Instr::Call { span, 
+                self.emit(Instr::Call {
+                    span,
                     dsts: dsts.to_vec(),
                     err: Some(err),
                     target: CallTarget::Fn(id),
@@ -1693,7 +1984,8 @@ impl<'a> Builder<'a> {
                 });
                 self.emit_run_defers(depth);
                 let cur = self.current;
-                self.set_term(Terminator::BrErr { span, 
+                self.set_term(Terminator::BrErr {
+                    span,
                     err,
                     catch_bb,
                     catch_bind,
@@ -1705,14 +1997,16 @@ impl<'a> Builder<'a> {
             } else if self.throws_fn {
                 let next = self.new_block();
                 let prop = self.new_block();
-                self.emit(Instr::Call { span, 
+                self.emit(Instr::Call {
+                    span,
                     dsts: dsts.to_vec(),
                     err: Some(err),
                     target: CallTarget::Fn(id),
                     args: argv.to_vec(),
                 });
                 let bind = self.local(LirType::Error);
-                self.set_term(Terminator::BrErr { span, 
+                self.set_term(Terminator::BrErr {
+                    span,
                     err,
                     catch_bb: prop,
                     catch_bind: bind,
@@ -1721,10 +2015,15 @@ impl<'a> Builder<'a> {
                 });
                 self.set_current(prop);
                 self.emit_run_defers(0);
-                self.set_term(Terminator::Throw { span,  src: bind, catch: None });
+                self.set_term(Terminator::Throw {
+                    span,
+                    src: bind,
+                    catch: None,
+                });
                 self.set_current(next);
             } else {
-                self.emit(Instr::Call { span, 
+                self.emit(Instr::Call {
+                    span,
                     dsts: dsts.to_vec(),
                     err: Some(err),
                     target: CallTarget::Fn(id),
@@ -1733,7 +2032,8 @@ impl<'a> Builder<'a> {
                 let merge = self.new_block();
                 let trap = self.new_block();
                 let bind = self.local(LirType::Error);
-                self.set_term(Terminator::BrErr { span, 
+                self.set_term(Terminator::BrErr {
+                    span,
                     err,
                     catch_bb: trap,
                     catch_bind: bind,
@@ -1742,11 +2042,16 @@ impl<'a> Builder<'a> {
                 });
                 self.set_current(trap);
                 self.emit_run_defers(0);
-                self.set_term(Terminator::Throw { span,  src: bind, catch: None });
+                self.set_term(Terminator::Throw {
+                    span,
+                    src: bind,
+                    catch: None,
+                });
                 self.set_current(merge);
             }
         } else {
-            self.emit(Instr::Call { span, 
+            self.emit(Instr::Call {
+                span,
                 dsts: dsts.to_vec(),
                 err: None,
                 target: CallTarget::Fn(id),
@@ -1800,7 +2105,12 @@ impl<'a> Builder<'a> {
             target: CallTarget::Builtin("__rnx_gmap_new".to_string()),
             args: vec![],
         });
-        self.emit(Instr::SetField { span, obj, field: handle_field, value: handle });
+        self.emit(Instr::SetField {
+            span,
+            obj,
+            field: handle_field,
+            value: handle,
+        });
         for e in entries {
             let (key, v) = match e {
                 A::MapEntry::Field(k, v) => (k, v),
@@ -1813,7 +2123,11 @@ impl<'a> Builder<'a> {
                 }
             };
             let kl = self.local(LirType::Str);
-            self.emit(Instr::Const { span, dst: kl, lit: Lit::Str(key.clone()) });
+            self.emit(Instr::Const {
+                span,
+                dst: kl,
+                lit: Lit::Str(key.clone()),
+            });
             let kl = self.coerce_to_slot(kl, &LirType::Any, span);
             let (e, _) = self.lower_expr(&v.node, v.span)?;
             let e = self.coerce_to_slot(e, &LirType::Any, v.span);
@@ -1881,7 +2195,10 @@ impl<'a> Builder<'a> {
         if args.len() != want {
             return self.fail(self.err(
                 Code::E108,
-                format!("variant `{vname}` takes {want} payload args, got {}", args.len()),
+                format!(
+                    "variant `{vname}` takes {want} payload args, got {}",
+                    args.len()
+                ),
                 span,
             ));
         }
@@ -1896,7 +2213,8 @@ impl<'a> Builder<'a> {
             payload.push(self.coerce_to_slot(v, &slot, a.value.span));
         }
         let dst = self.local(LirType::Enum(enu));
-        self.emit(Instr::EnumNew { span,
+        self.emit(Instr::EnumNew {
+            span,
             dst,
             enu,
             variant,
@@ -1925,7 +2243,11 @@ impl<'a> Builder<'a> {
         }
         Ok((dst, Simple::Other))
     }
-    pub(super) fn pointer_scalar(&mut self, pty: &LirType, span: Span) -> Result<LirType, Diagnostic> {
+    pub(super) fn pointer_scalar(
+        &mut self,
+        pty: &LirType,
+        span: Span,
+    ) -> Result<LirType, Diagnostic> {
         match pty {
             LirType::Pointer(inner) => match inner.as_ref() {
                 LirType::I64 | LirType::I8 | LirType::F64(_) | LirType::Bool => Ok(inner.as_ref().clone()),
@@ -1979,24 +2301,34 @@ impl<'a> Builder<'a> {
                     self.lower_expr(&args[1].node, args[1].span)?.0
                 } else {
                     let m = self.local(LirType::Str);
-                    self.emit(Instr::Const { span, 
+                    self.emit(Instr::Const {
+                        span,
                         dst: m,
                         lit: Lit::Str("assertion failed".to_string()),
                     });
                     m
                 };
-                self.emit(Instr::Assert { span,  cond: c, message: msg });
+                self.emit(Instr::Assert {
+                    span,
+                    cond: c,
+                    message: msg,
+                });
                 let dst = self.local(LirType::Null);
-                self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+                self.emit(Instr::Const {
+                    span,
+                    dst,
+                    lit: Lit::Null,
+                });
                 Ok((dst, Simple::Other))
             }
             "StaticAssert" => {
                 if let Some(first) = args.first() {
                     if let Ok(v) = frontend::macros::eval_const(&first.node) {
                         if !v.truthy().unwrap_or(false) {
-                            let msg = args.get(1).and_then(|a| {
-                                frontend::macros::as_str_lit(&a.node)
-                            }).unwrap_or_else(|| "static assertion failed".to_string());
+                            let msg = args
+                                .get(1)
+                                .and_then(|a| frontend::macros::as_str_lit(&a.node))
+                                .unwrap_or_else(|| "static assertion failed".to_string());
                             return self.fail(self.err(
                                 Code::E123,
                                 format!("static assertion failed: {msg}"),
@@ -2006,7 +2338,11 @@ impl<'a> Builder<'a> {
                     }
                 }
                 let dst = self.local(LirType::Null);
-                self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+                self.emit(Instr::Const {
+                    span,
+                    dst,
+                    lit: Lit::Null,
+                });
                 Ok((dst, Simple::Other))
             }
             "CompTime" => {
@@ -2032,7 +2368,8 @@ impl<'a> Builder<'a> {
                     self.lower_expr(&args[1].node, args[1].span)?.0
                 } else {
                     let m = self.local(LirType::Str);
-                    self.emit(Instr::Const { span, 
+                    self.emit(Instr::Const {
+                        span,
                         dst: m,
                         lit: Lit::Str("panic".to_string()),
                     });
@@ -2040,29 +2377,50 @@ impl<'a> Builder<'a> {
                 };
                 let panic_bb = self.new_block();
                 let cont = self.new_block();
-                self.set_term(Terminator::BrIf { span, 
+                self.set_term(Terminator::BrIf {
+                    span,
                     cond: c,
                     then_bb: panic_bb,
                     else_bb: cont,
                 });
                 self.set_current(panic_bb);
-                let catch = self.catch_stack.iter().rev().find_map(|c| {
-                    c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth))
+                let catch = self
+                    .catch_stack
+                    .iter()
+                    .rev()
+                    .find_map(|c| c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth)));
+                self.set_term(Terminator::Throw {
+                    span,
+                    src: msg,
+                    catch,
                 });
-                self.set_term(Terminator::Throw { span,  src: msg, catch });
                 self.set_current(cont);
                 let dst = self.local(LirType::Null);
-                self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+                self.emit(Instr::Const {
+                    span,
+                    dst,
+                    lit: Lit::Null,
+                });
                 Ok((dst, Simple::Other))
             }
             "vec" => {
                 let dst = self.local(LirType::Array(Box::new(LirType::Any)));
-                self.emit(Instr::ArrayNew { span,  dst, cap: 0, elem_size: 8 });
+                self.emit(Instr::ArrayNew {
+                    span,
+                    dst,
+                    cap: 0,
+                    elem_size: 8,
+                });
                 for a in args {
                     let (v, _) = self.lower_expr(&a.node, a.span)?;
                     self.deny_tuple(v, "in an array literal", a.span)?;
                     let v = self.coerce_to_slot(v, &LirType::Any, a.span);
-                    self.emit(Instr::ArrayPush { span,  arr: dst, value: v, elem_size: 8 });
+                    self.emit(Instr::ArrayPush {
+                        span,
+                        arr: dst,
+                        value: v,
+                        elem_size: 8,
+                    });
                 }
                 Ok((dst, Simple::Other))
             }

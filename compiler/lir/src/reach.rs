@@ -20,7 +20,10 @@ pub fn reachable_set(module: &Module, entry: &str, _is_library: bool) -> BTreeSe
 pub fn shake_module(module: &mut Module, entry: &str, is_library: bool) -> ShakeStats {
     let reachable = reachable_set(module, entry, is_library);
     if reachable.len() == module.functions.len() {
-        return ShakeStats { kept: reachable.len(), dropped: 0 };
+        return ShakeStats {
+            kept: reachable.len(),
+            dropped: 0,
+        };
     }
     let mut map = vec![usize::MAX; module.functions.len()];
     let mut kept: Vec<Function> = Vec::new();
@@ -40,7 +43,9 @@ pub fn shake_module(module: &mut Module, entry: &str, is_library: bool) -> Shake
         }
     }
     for class in &mut module.classes {
-        class.methods.retain(|_, m| map.get(m.id).copied().unwrap_or(usize::MAX) != usize::MAX);
+        class
+            .methods
+            .retain(|_, m| map.get(m.id).copied().unwrap_or(usize::MAX) != usize::MAX);
         for method in class.methods.values_mut() {
             if let Some(mapped) = map.get(method.id).copied() {
                 method.id = mapped;
@@ -59,7 +64,9 @@ pub fn shake_module(module: &mut Module, entry: &str, is_library: bool) -> Shake
             (mapped != usize::MAX).then_some(mapped)
         });
     }
-    module.array_dtors.retain(|_, id| map.get(*id).copied().unwrap_or(usize::MAX) != usize::MAX);
+    module
+        .array_dtors
+        .retain(|_, id| map.get(*id).copied().unwrap_or(usize::MAX) != usize::MAX);
     for id in module.array_dtors.values_mut() {
         if let Some(mapped) = map.get(*id).copied() {
             *id = mapped;
@@ -69,7 +76,10 @@ pub fn shake_module(module: &mut Module, entry: &str, is_library: bool) -> Shake
     for (i, func) in module.functions.iter().enumerate() {
         module.fn_index.insert(func.name.clone(), i);
     }
-    ShakeStats { kept: module.functions.len(), dropped }
+    ShakeStats {
+        kept: module.functions.len(),
+        dropped,
+    }
 }
 
 struct Reach<'a> {
@@ -187,7 +197,11 @@ impl<'a> Reach<'a> {
                     }
                 }
             }
-            let pending: Vec<usize> = self.reachable.difference(&self.scanned_fns).copied().collect();
+            let pending: Vec<usize> = self
+                .reachable
+                .difference(&self.scanned_fns)
+                .copied()
+                .collect();
             for fi in pending {
                 self.scanned_fns.insert(fi);
                 self.scan_fn(fi);
@@ -210,7 +224,12 @@ impl<'a> Reach<'a> {
             let live: Vec<usize> = self.ref_classes.iter().copied().collect();
             for name in &unknown {
                 for ci in &live {
-                    if let Some(mr) = self.module.classes.get(*ci).and_then(|c| c.methods.get(name)) {
+                    if let Some(mr) = self
+                        .module
+                        .classes
+                        .get(*ci)
+                        .and_then(|c| c.methods.get(name))
+                    {
                         progress |= self.mark(mr.id);
                     }
                 }
@@ -249,8 +268,20 @@ impl<'a> Reach<'a> {
             Some(f) => f,
             None => return,
         };
-        for t in f.params.iter().chain(&f.sig_params).chain(std::iter::once(&f.ret)).chain(&f.locals) {
-            collect_type_refs(self.module, t, &mut self.ref_classes, &mut self.ref_enums, &mut self.ref_arrays);
+        for t in f
+            .params
+            .iter()
+            .chain(&f.sig_params)
+            .chain(std::iter::once(&f.ret))
+            .chain(&f.locals)
+        {
+            collect_type_refs(
+                self.module,
+                t,
+                &mut self.ref_classes,
+                &mut self.ref_enums,
+                &mut self.ref_arrays,
+            );
         }
         for block in &f.blocks {
             for ins in &block.instrs {
@@ -299,12 +330,18 @@ impl<'a> Reach<'a> {
                     self.ref_enums.insert(*enu);
                 }
             }
-            Instr::Call { target: CallTarget::Method { class, .. }, .. } => {
+            Instr::Call {
+                target: CallTarget::Method { class, .. },
+                ..
+            } => {
                 if *class < self.module.classes.len() {
                     self.ref_classes.insert(*class);
                 }
             }
-            Instr::Call { target: CallTarget::Dyn { obj, method }, .. } => {
+            Instr::Call {
+                target: CallTarget::Dyn { obj, method },
+                ..
+            } => {
                 self.dyn_names.insert(method.clone());
                 match f.locals.get(*obj as usize) {
                     Some(LirType::Obj(n)) => match self.module.class_index.get(n) {
@@ -320,7 +357,10 @@ impl<'a> Reach<'a> {
                     }
                 }
             }
-            Instr::Call { target: CallTarget::Value(_), .. } => {
+            Instr::Call {
+                target: CallTarget::Value(_),
+                ..
+            } => {
                 self.saw_value_call = true;
             }
             Instr::Defer { body, .. } => {
@@ -334,7 +374,11 @@ impl<'a> Reach<'a> {
 
     fn expand_types(&mut self) -> bool {
         let mut progress = false;
-        let pending_classes: Vec<usize> = self.ref_classes.difference(&self.scanned_classes).copied().collect();
+        let pending_classes: Vec<usize> = self
+            .ref_classes
+            .difference(&self.scanned_classes)
+            .copied()
+            .collect();
         for ci in pending_classes {
             self.scanned_classes.insert(ci);
             let class = match self.module.classes.get(ci) {
@@ -347,10 +391,20 @@ impl<'a> Reach<'a> {
                 }
             }
             for fld in &class.fields {
-                collect_type_refs(self.module, &fld.ty, &mut self.ref_classes, &mut self.ref_enums, &mut self.ref_arrays);
+                collect_type_refs(
+                    self.module,
+                    &fld.ty,
+                    &mut self.ref_classes,
+                    &mut self.ref_enums,
+                    &mut self.ref_arrays,
+                );
             }
         }
-        let pending_enums: Vec<usize> = self.ref_enums.difference(&self.scanned_enums).copied().collect();
+        let pending_enums: Vec<usize> = self
+            .ref_enums
+            .difference(&self.scanned_enums)
+            .copied()
+            .collect();
         for ei in pending_enums {
             self.scanned_enums.insert(ei);
             let enu = match self.module.enums.get(ei) {
@@ -359,7 +413,13 @@ impl<'a> Reach<'a> {
             };
             for v in &enu.variants {
                 for t in &v.payload {
-                    collect_type_refs(self.module, t, &mut self.ref_classes, &mut self.ref_enums, &mut self.ref_arrays);
+                    collect_type_refs(
+                        self.module,
+                        t,
+                        &mut self.ref_classes,
+                        &mut self.ref_enums,
+                        &mut self.ref_arrays,
+                    );
                 }
             }
         }
@@ -470,7 +530,8 @@ mod tests {
     fn func(name: &str, calls: &[usize]) -> Function {
         let instrs: Vec<Instr> = calls
             .iter()
-            .map(|id| Instr::Call { span: UNKNOWN_SPAN,
+            .map(|id| Instr::Call {
+                span: UNKNOWN_SPAN,
                 dsts: vec![],
                 err: None,
                 target: CallTarget::Fn(*id),
@@ -488,12 +549,18 @@ mod tests {
             is_pub: false,
             is_closure: false,
             locals: Vec::new(),
-            blocks: vec![Block { instrs, term: Terminator::Ret(vec![]) }],
+            blocks: vec![Block {
+                instrs,
+                term: Terminator::Ret(vec![]),
+            }],
         }
     }
 
     fn indexed(functions: Vec<Function>) -> Module {
-        let mut module = Module { functions, ..Default::default() };
+        let mut module = Module {
+            functions,
+            ..Default::default()
+        };
         module.fn_index.clear();
         for (i, f) in module.functions.iter().enumerate() {
             module.fn_index.insert(f.name.clone(), i);
@@ -536,7 +603,12 @@ mod tests {
         module.interfaces.push(InterfaceDesc {
             name: "Drawable".to_string(),
             type_params: Vec::new(),
-            methods: vec![IfaceMethod { name: "render".to_string(), params: Vec::new(), ret: LirType::I64, throws: false }],
+            methods: vec![IfaceMethod {
+                name: "render".to_string(),
+                params: Vec::new(),
+                ret: LirType::I64,
+                throws: false,
+            }],
             method_index: BTreeMap::from([("render".to_string(), 0)]),
         });
         module.interface_index.insert("Drawable".to_string(), 0);
@@ -548,8 +620,22 @@ mod tests {
             fields: Vec::new(),
             field_index: BTreeMap::new(),
             methods: BTreeMap::from([
-                ("render".to_string(), MethodRef { id: 1, private: false, owner: "K".to_string() }),
-                ("other".to_string(), MethodRef { id: 2, private: false, owner: "K".to_string() }),
+                (
+                    "render".to_string(),
+                    MethodRef {
+                        id: 1,
+                        private: false,
+                        owner: "K".to_string(),
+                    },
+                ),
+                (
+                    "other".to_string(),
+                    MethodRef {
+                        id: 2,
+                        private: false,
+                        owner: "K".to_string(),
+                    },
+                ),
             ]),
             deinit: None,
             dtor: None,
@@ -569,15 +655,23 @@ mod tests {
 
     #[test]
     fn value_call_keeps_only_address_taken() {
-        let mut module = indexed(vec![func("Main", &[]), func("cb", &[]), func("orphan", &[])]);
-        module.functions[0].blocks[0].instrs.push(Instr::ClosureNew { span: UNKNOWN_SPAN,
-            dst: 0,
-            func: 1,
-            captures: Vec::new(),
-            decay: false,
-            decay_this: false,
-        });
-        module.functions[0].blocks[0].instrs.push(Instr::Call { span: UNKNOWN_SPAN,
+        let mut module = indexed(vec![
+            func("Main", &[]),
+            func("cb", &[]),
+            func("orphan", &[]),
+        ]);
+        module.functions[0].blocks[0]
+            .instrs
+            .push(Instr::ClosureNew {
+                span: UNKNOWN_SPAN,
+                dst: 0,
+                func: 1,
+                captures: Vec::new(),
+                decay: false,
+                decay_this: false,
+            });
+        module.functions[0].blocks[0].instrs.push(Instr::Call {
+            span: UNKNOWN_SPAN,
             dsts: vec![],
             err: None,
             target: CallTarget::Value(0),
@@ -592,18 +686,28 @@ mod tests {
     fn unknown_dyn_receiver_keeps_only_retained_class_methods() {
         let mut main = func("Main", &[]);
         main.locals.push(LirType::Any);
-        main.blocks[0].instrs.push(Instr::ObjNew { span: UNKNOWN_SPAN,
+        main.blocks[0].instrs.push(Instr::ObjNew {
+            span: UNKNOWN_SPAN,
             dst: 0,
             class: 0,
             instance_size: 0,
         });
-        main.blocks[0].instrs.push(Instr::Call { span: UNKNOWN_SPAN,
+        main.blocks[0].instrs.push(Instr::Call {
+            span: UNKNOWN_SPAN,
             dsts: vec![],
             err: None,
-            target: CallTarget::Dyn { obj: 0, method: "render".to_string() },
+            target: CallTarget::Dyn {
+                obj: 0,
+                method: "render".to_string(),
+            },
             args: Vec::new(),
         });
-        let mut module = indexed(vec![main, func("K.render", &[]), func("J.render", &[]), func("J.other", &[])]);
+        let mut module = indexed(vec![
+            main,
+            func("K.render", &[]),
+            func("J.render", &[]),
+            func("J.other", &[]),
+        ]);
         module.class_index.insert("K".to_string(), 0);
         module.class_index.insert("J".to_string(), 1);
         module.classes.push(ClassDesc {
@@ -612,7 +716,14 @@ mod tests {
             is_struct: false,
             fields: Vec::new(),
             field_index: BTreeMap::new(),
-            methods: BTreeMap::from([("render".to_string(), MethodRef { id: 1, private: false, owner: "K".to_string() })]),
+            methods: BTreeMap::from([(
+                "render".to_string(),
+                MethodRef {
+                    id: 1,
+                    private: false,
+                    owner: "K".to_string(),
+                },
+            )]),
             deinit: None,
             dtor: None,
             ifaces: Vec::new(),
@@ -625,8 +736,22 @@ mod tests {
             fields: Vec::new(),
             field_index: BTreeMap::new(),
             methods: BTreeMap::from([
-                ("render".to_string(), MethodRef { id: 2, private: false, owner: "J".to_string() }),
-                ("other".to_string(), MethodRef { id: 3, private: false, owner: "J".to_string() }),
+                (
+                    "render".to_string(),
+                    MethodRef {
+                        id: 2,
+                        private: false,
+                        owner: "J".to_string(),
+                    },
+                ),
+                (
+                    "other".to_string(),
+                    MethodRef {
+                        id: 3,
+                        private: false,
+                        owner: "J".to_string(),
+                    },
+                ),
             ]),
             deinit: None,
             dtor: None,

@@ -23,20 +23,20 @@ pub fn verify(module: &Module) -> Vec<Diagnostic> {
     diags
 }
 
-fn local_ok(n: usize, l: Local, what: &str, diags: &mut Vec<Diagnostic>) {
+fn local_ok(n: usize, l: Local, ctx: &str, fname: &str, diags: &mut Vec<Diagnostic>) {
     if (l as usize) >= n {
         diags.push(Diagnostic::new(
             Code::E108,
-            format!("local %{l} out of range in {what}"),
+            format!("local %{l} out of range in {ctx}`{fname}`"),
         ));
     }
 }
 
-fn block_ok(f: &Function, bb: BlockId, what: &str, diags: &mut Vec<Diagnostic>) {
+fn block_ok(f: &Function, bb: BlockId, fname: &str, diags: &mut Vec<Diagnostic>) {
     if bb >= f.blocks.len() {
         diags.push(Diagnostic::new(
             Code::E108,
-            format!("block {bb} out of range in {what} of `{}`", f.name),
+            format!("block {bb} out of range in terminator in `{fname}` of `{fname}`"),
         ));
     }
 }
@@ -49,77 +49,90 @@ fn check_instr(
     diags: &mut Vec<Diagnostic>,
 ) {
     let fname = &module.functions[fi].name;
-    let what = format!("`{fname}`");
 
     match ins {
-        Instr::Const { dst, .. } => local_ok(nlocals, *dst, &what, diags),
-        Instr::Copy {  dst, src, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *src, &what, diags);
+        Instr::Const { dst, .. } => local_ok(nlocals, *dst, "", fname, diags),
+        Instr::Copy { dst, src, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *src, "", fname, diags);
         }
-        Instr::Cast {  dst, src, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *src, &what, diags);
+        Instr::Cast { dst, src, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *src, "", fname, diags);
         }
         Instr::Arith { dst, lhs, rhs, .. } | Instr::Cmp { dst, lhs, rhs, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *lhs, &what, diags);
-            local_ok(nlocals, *rhs, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *lhs, "", fname, diags);
+            local_ok(nlocals, *rhs, "", fname, diags);
         }
         Instr::Fma { dst, a, b, c, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *a, &what, diags);
-            local_ok(nlocals, *b, &what, diags);
-            local_ok(nlocals, *c, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *a, "", fname, diags);
+            local_ok(nlocals, *b, "", fname, diags);
+            local_ok(nlocals, *c, "", fname, diags);
         }
-        Instr::Not {  dst, src, ..} | Instr::Neg { dst, src, .. } | Instr::ToStr {  dst, src, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *src, &what, diags);
+        Instr::Not { dst, src, .. }
+        | Instr::Neg { dst, src, .. }
+        | Instr::ToStr { dst, src, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *src, "", fname, diags);
         }
         Instr::Convert { dst, src, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *src, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *src, "", fname, diags);
         }
-        Instr::Concat {  dst, lhs, rhs, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *lhs, &what, diags);
-            local_ok(nlocals, *rhs, &what, diags);
+        Instr::Concat { dst, lhs, rhs, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *lhs, "", fname, diags);
+            local_ok(nlocals, *rhs, "", fname, diags);
         }
         Instr::Range { dst, lo, hi, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *lo, &what, diags);
-            local_ok(nlocals, *hi, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *lo, "", fname, diags);
+            local_ok(nlocals, *hi, "", fname, diags);
         }
-        Instr::Stride {  dst, range, step, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *range, &what, diags);
-            local_ok(nlocals, *step, &what, diags);
+        Instr::Stride {
+            dst, range, step, ..
+        } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *range, "", fname, diags);
+            local_ok(nlocals, *step, "", fname, diags);
         }
-        Instr::ArrayNew { dst, .. } => local_ok(nlocals, *dst, &what, diags),
+        Instr::ArrayNew { dst, .. } => local_ok(nlocals, *dst, "", fname, diags),
         Instr::ArrayPush { arr, value, .. } => {
-            local_ok(nlocals, *arr, &what, diags);
-            local_ok(nlocals, *value, &what, diags);
+            local_ok(nlocals, *arr, "", fname, diags);
+            local_ok(nlocals, *value, "", fname, diags);
         }
-        Instr::ArrayPop {  dst, arr, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *arr, &what, diags);
+        Instr::ArrayPop { dst, arr, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *arr, "", fname, diags);
         }
-        Instr::ArrayLen {  dst, arr, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *arr, &what, diags);
+        Instr::ArrayLen { dst, arr, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *arr, "", fname, diags);
         }
-        Instr::ArrayGet { dst, arr, index, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *arr, &what, diags);
-            local_ok(nlocals, *index, &what, diags);
+        Instr::ArrayGet {
+            dst, arr, index, ..
+        } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *arr, "", fname, diags);
+            local_ok(nlocals, *index, "", fname, diags);
         }
-        Instr::ArraySet { arr, index, value, .. } => {
-            local_ok(nlocals, *arr, &what, diags);
-            local_ok(nlocals, *index, &what, diags);
-            local_ok(nlocals, *value, &what, diags);
+        Instr::ArraySet {
+            arr, index, value, ..
+        } => {
+            local_ok(nlocals, *arr, "", fname, diags);
+            local_ok(nlocals, *index, "", fname, diags);
+            local_ok(nlocals, *value, "", fname, diags);
         }
-        Instr::EnumNew {  dst, enu, variant, payload, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
+        Instr::EnumNew {
+            dst,
+            enu,
+            variant,
+            payload,
+            ..
+        } => {
+            local_ok(nlocals, *dst, "", fname, diags);
             match module.enums.get(*enu) {
                 Some(e) if *variant < e.variants.len() => {
                     if payload.len() != e.variants[*variant].payload.len() {
@@ -129,35 +142,40 @@ fn check_instr(
                 _ => diags.push(Diagnostic::new(Code::E108, "enum id out of range")),
             }
             for c in payload {
-                local_ok(nlocals, *c, &what, diags);
+                local_ok(nlocals, *c, "", fname, diags);
             }
         }
         Instr::EnumPayload { dst, scrut, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *scrut, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *scrut, "", fname, diags);
         }
-        Instr::EnumTag {  dst, scrut, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *scrut, &what, diags);
+        Instr::EnumTag { dst, scrut, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *scrut, "", fname, diags);
         }
         Instr::Extract { dst, base, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *base, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *base, "", fname, diags);
         }
-        Instr::AddrOf {  dst, src, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *src, &what, diags);
+        Instr::AddrOf { dst, src, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *src, "", fname, diags);
         }
-        Instr::PtrLoad {  dst, ptr, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *ptr, &what, diags);
+        Instr::PtrLoad { dst, ptr, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *ptr, "", fname, diags);
         }
-        Instr::PtrStore {  ptr, val, ..} => {
-            local_ok(nlocals, *ptr, &what, diags);
-            local_ok(nlocals, *val, &what, diags);
+        Instr::PtrStore { ptr, val, .. } => {
+            local_ok(nlocals, *ptr, "", fname, diags);
+            local_ok(nlocals, *val, "", fname, diags);
         }
-        Instr::ObjNew {  dst, class, instance_size: size, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
+        Instr::ObjNew {
+            dst,
+            class,
+            instance_size: size,
+            ..
+        } => {
+            local_ok(nlocals, *dst, "", fname, diags);
             match module.classes.get(*class) {
                 None => diags.push(Diagnostic::new(Code::E108, "class id out of range")),
                 Some(c) => {
@@ -167,8 +185,13 @@ fn check_instr(
                 }
             }
         }
-        Instr::StackAlloc {  dst, class, instance_size: size, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
+        Instr::StackAlloc {
+            dst,
+            class,
+            instance_size: size,
+            ..
+        } => {
+            local_ok(nlocals, *dst, "", fname, diags);
             match module.classes.get(*class) {
                 None => diags.push(Diagnostic::new(Code::E108, "class id out of range")),
                 Some(c) => {
@@ -178,27 +201,27 @@ fn check_instr(
                 }
             }
         }
-        Instr::RangeLo {  dst, range, ..}
-        | Instr::RangeHi {  dst, range, ..}
-        | Instr::RangeStep {  dst, range, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *range, &what, diags);
+        Instr::RangeLo { dst, range, .. }
+        | Instr::RangeHi { dst, range, .. }
+        | Instr::RangeStep { dst, range, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *range, "", fname, diags);
         }
         Instr::GetField { dst, obj, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *obj, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *obj, "", fname, diags);
         }
         Instr::GetFieldByName { dst, obj, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *obj, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *obj, "", fname, diags);
         }
         Instr::SetField { obj, value, .. } => {
-            local_ok(nlocals, *obj, &what, diags);
-            local_ok(nlocals, *value, &what, diags);
+            local_ok(nlocals, *obj, "", fname, diags);
+            local_ok(nlocals, *value, "", fname, diags);
         }
         Instr::SetFieldByName { obj, value, .. } => {
-            local_ok(nlocals, *obj, &what, diags);
-            local_ok(nlocals, *value, &what, diags);
+            local_ok(nlocals, *obj, "", fname, diags);
+            local_ok(nlocals, *value, "", fname, diags);
         }
         Instr::ClosureNew {
             dst,
@@ -206,20 +229,26 @@ fn check_instr(
             captures,
             ..
         } => {
-            local_ok(nlocals, *dst, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
             if *func >= module.functions.len() {
                 diags.push(Diagnostic::new(Code::E108, "closure func out of range"));
             }
             for c in captures {
-                local_ok(nlocals, *c, &what, diags);
+                local_ok(nlocals, *c, "", fname, diags);
             }
         }
-        Instr::Call {  dsts, err, target, args, ..} => {
+        Instr::Call {
+            dsts,
+            err,
+            target,
+            args,
+            ..
+        } => {
             for d in dsts {
-                local_ok(nlocals, *d, &what, diags);
+                local_ok(nlocals, *d, "", fname, diags);
             }
             if let Some(e) = err {
-                local_ok(nlocals, *e, &what, diags);
+                local_ok(nlocals, *e, "", fname, diags);
             }
             match target {
                 CallTarget::Fn(id) => {
@@ -232,126 +261,133 @@ fn check_instr(
                         diags.push(Diagnostic::new(Code::E108, "method class out of range"));
                     }
                 }
-                CallTarget::Value(v) => local_ok(nlocals, *v, &what, diags),
-                CallTarget::Dyn { obj, .. } => local_ok(nlocals, *obj, &what, diags),
+                CallTarget::Value(v) => local_ok(nlocals, *v, "", fname, diags),
+                CallTarget::Dyn { obj, .. } => local_ok(nlocals, *obj, "", fname, diags),
                 CallTarget::Builtin(_) => {}
                 CallTarget::Foreign { .. } => {}
             }
             for a in args {
-                local_ok(nlocals, *a, &what, diags);
+                local_ok(nlocals, *a, "", fname, diags);
             }
         }
-        Instr::GenRefOf {  dst, obj, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *obj, &what, diags);
+        Instr::GenRefOf { dst, obj, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *obj, "", fname, diags);
         }
-        Instr::GenRefEmpty {  dst, ..} => local_ok(nlocals, *dst, &what, diags),
-        Instr::GenRefGet {  dst, gref, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *gref, &what, diags);
+        Instr::GenRefEmpty { dst, .. } => local_ok(nlocals, *dst, "", fname, diags),
+        Instr::GenRefGet { dst, gref, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *gref, "", fname, diags);
         }
-        Instr::Retain {  obj, ..} | Instr::Release {  obj, ..} | Instr::ReleaseAs {  obj, ..} => local_ok(nlocals, *obj, &what, diags),
-        Instr::GenRefInvalidate {  obj, ..} => local_ok(nlocals, *obj, &what, diags),
-        Instr::ThreadSpawn { dst, .. } => local_ok(nlocals, *dst, &what, diags),
-        Instr::ThreadJoin {  dst, handle, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *handle, &what, diags);
+        Instr::Retain { obj, .. } | Instr::Release { obj, .. } | Instr::ReleaseAs { obj, .. } => {
+            local_ok(nlocals, *obj, "", fname, diags)
         }
-        Instr::PoolInit {  dst, id, workers, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *id, &what, diags);
-            local_ok(nlocals, *workers, &what, diags);
+        Instr::GenRefInvalidate { obj, .. } => local_ok(nlocals, *obj, "", fname, diags),
+        Instr::ThreadSpawn { dst, .. } => local_ok(nlocals, *dst, "", fname, diags),
+        Instr::ThreadJoin { dst, handle, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *handle, "", fname, diags);
+        }
+        Instr::PoolInit {
+            dst, id, workers, ..
+        } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *id, "", fname, diags);
+            local_ok(nlocals, *workers, "", fname, diags);
         }
         Instr::PoolSubmit { pool, arg, .. } => {
-            local_ok(nlocals, *pool, &what, diags);
+            local_ok(nlocals, *pool, "", fname, diags);
             if let Some(a) = arg {
-                local_ok(nlocals, *a, &what, diags);
+                local_ok(nlocals, *a, "", fname, diags);
             }
         }
-        Instr::PoolParallelFor { pool, start, end, chunk, .. } => {
-            local_ok(nlocals, *pool, &what, diags);
-            local_ok(nlocals, *start, &what, diags);
-            local_ok(nlocals, *end, &what, diags);
-            local_ok(nlocals, *chunk, &what, diags);
+        Instr::PoolParallelFor {
+            pool,
+            start,
+            end,
+            chunk,
+            ..
+        } => {
+            local_ok(nlocals, *pool, "", fname, diags);
+            local_ok(nlocals, *start, "", fname, diags);
+            local_ok(nlocals, *end, "", fname, diags);
+            local_ok(nlocals, *chunk, "", fname, diags);
         }
-        Instr::PoolJoin {  pool, ..} | Instr::PoolShutdown {  pool, ..} => {
-            local_ok(nlocals, *pool, &what, diags);
+        Instr::PoolJoin { pool, .. } | Instr::PoolShutdown { pool, .. } => {
+            local_ok(nlocals, *pool, "", fname, diags);
         }
-        Instr::VecNew { dst, x, y, z, w, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *x, &what, diags);
-            local_ok(nlocals, *y, &what, diags);
-            local_ok(nlocals, *z, &what, diags);
-            local_ok(nlocals, *w, &what, diags);
+        Instr::VecNew {
+            dst, x, y, z, w, ..
+        } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *x, "", fname, diags);
+            local_ok(nlocals, *y, "", fname, diags);
+            local_ok(nlocals, *z, "", fname, diags);
+            local_ok(nlocals, *w, "", fname, diags);
         }
         Instr::VecSplat { dst, val, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *val, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *val, "", fname, diags);
         }
-        Instr::VecExtract {  dst, vec, lane, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *vec, &what, diags);
-            local_ok(nlocals, *lane, &what, diags);
+        Instr::VecExtract { dst, vec, lane, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *vec, "", fname, diags);
+            local_ok(nlocals, *lane, "", fname, diags);
         }
         Instr::VecInsert { dst, vec, val, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *vec, &what, diags);
-            local_ok(nlocals, *val, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *vec, "", fname, diags);
+            local_ok(nlocals, *val, "", fname, diags);
         }
         Instr::VecArith { dst, lhs, rhs, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *lhs, &what, diags);
-            local_ok(nlocals, *rhs, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *lhs, "", fname, diags);
+            local_ok(nlocals, *rhs, "", fname, diags);
         }
         Instr::VecUnary { dst, src, .. } => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *src, &what, diags);
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *src, "", fname, diags);
         }
-        Instr::VecDot {  dst, lhs, rhs, ..} => {
-            local_ok(nlocals, *dst, &what, diags);
-            local_ok(nlocals, *lhs, &what, diags);
-            local_ok(nlocals, *rhs, &what, diags);
+        Instr::VecDot { dst, lhs, rhs, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            local_ok(nlocals, *lhs, "", fname, diags);
+            local_ok(nlocals, *rhs, "", fname, diags);
         }
-        Instr::ReleaseField { obj, .. } => local_ok(nlocals, *obj, &what, diags),
-        Instr::Defer {  body, ..} => {
+        Instr::ReleaseField { obj, .. } => local_ok(nlocals, *obj, "", fname, diags),
+        Instr::Defer { body, .. } => {
             for ins in body {
                 check_instr(module, fi, ins, nlocals, diags);
             }
         }
         Instr::RunDefers { .. } => {}
-        Instr::Assert {  cond, message, ..} => {
-            local_ok(nlocals, *cond, &what, diags);
-            local_ok(nlocals, *message, &what, diags);
+        Instr::Assert { cond, message, .. } => {
+            local_ok(nlocals, *cond, "", fname, diags);
+            local_ok(nlocals, *message, "", fname, diags);
         }
-        Instr::Panic {  message, ..} => local_ok(nlocals, *message, &what, diags),
+        Instr::Panic { message, .. } => local_ok(nlocals, *message, "", fname, diags),
     }
 }
 
-fn check_term(
-    _module: &Module,
-    f: &Function,
-    term: &Terminator,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let what = format!("terminator in `{}`", f.name);
+fn check_term(_module: &Module, f: &Function, term: &Terminator, diags: &mut Vec<Diagnostic>) {
+    let fname = &f.name;
     let n = f.locals.len();
 
     match term {
         Terminator::Ret(v) => {
             for l in v {
-                local_ok(n, *l, &what, diags);
+                local_ok(n, *l, "terminator in ", fname, diags);
             }
         }
-        Terminator::Br(bb) => block_ok(f, *bb, &what, diags),
+        Terminator::Br(bb) => block_ok(f, *bb, fname, diags),
         Terminator::BrIf {
             span: _,
             cond,
             then_bb,
             else_bb,
         } => {
-            local_ok(n, *cond, &what, diags);
-            block_ok(f, *then_bb, &what, diags);
-            block_ok(f, *else_bb, &what, diags);
+            local_ok(n, *cond, "terminator in ", fname, diags);
+            block_ok(f, *then_bb, fname, diags);
+            block_ok(f, *else_bb, fname, diags);
         }
         Terminator::BrErr {
             err,
@@ -360,10 +396,10 @@ fn check_term(
             next_bb,
             ..
         } => {
-            local_ok(n, *err, &what, diags);
-            local_ok(n, *catch_bind, &what, diags);
-            block_ok(f, *catch_bb, &what, diags);
-            block_ok(f, *next_bb, &what, diags);
+            local_ok(n, *err, "terminator in ", fname, diags);
+            local_ok(n, *catch_bind, "terminator in ", fname, diags);
+            block_ok(f, *catch_bb, fname, diags);
+            block_ok(f, *next_bb, fname, diags);
         }
         Terminator::Switch {
             span: _,
@@ -371,31 +407,38 @@ fn check_term(
             cases,
             default,
         } => {
-            local_ok(n, *scrut, &what, diags);
+            local_ok(n, *scrut, "terminator in ", fname, diags);
             for (pat, bb) in cases {
                 if let SwitchPat::Is { source, .. } = pat {
-                    local_ok(n, *source, &what, diags);
+                    local_ok(n, *source, "terminator in ", fname, diags);
                 }
-                block_ok(f, *bb, &what, diags);
+                block_ok(f, *bb, fname, diags);
             }
-            block_ok(f, *default, &what, diags);
+            block_ok(f, *default, fname, diags);
         }
-        Terminator::Throw { span: _, src, catch } => {
-            local_ok(n, *src, &what, diags);
+        Terminator::Throw {
+            span: _,
+            src,
+            catch,
+        } => {
+            local_ok(n, *src, "terminator in ", fname, diags);
             if let Some((bb, e, _)) = catch {
-                block_ok(f, *bb, &what, diags);
-                local_ok(n, *e, &what, diags);
+                block_ok(f, *bb, fname, diags);
+                local_ok(n, *e, "terminator in ", fname, diags);
             }
         }
         Terminator::Rethrow { catch_bb, err, .. } => {
-            block_ok(f, *catch_bb, &what, diags);
-            local_ok(n, *err, &what, diags);
+            block_ok(f, *catch_bb, fname, diags);
+            local_ok(n, *err, "terminator in ", fname, diags);
         }
         Terminator::Unreachable { span } => {
             if *span == UNKNOWN_SPAN {
                 diags.push(Diagnostic::new(
                     Code::E108,
-                    format!("unreachable terminator without a source span in `{}`", f.name),
+                    format!(
+                        "unreachable terminator without a source span in `{}`",
+                        f.name
+                    ),
                 ));
             }
         }

@@ -4,7 +4,12 @@ impl Lower {
     pub(super) fn link_parents(&mut self, m: &A::Module) -> Result<(), Diagnostic> {
         let mut edges: Vec<(usize, String, Span)> = Vec::new();
         for decl in &m.decls {
-            if let A::Decl::Class { name, extends: Some(t), .. } = &decl.node {
+            if let A::Decl::Class {
+                name,
+                extends: Some(t),
+                ..
+            } = &decl.node
+            {
                 let Some(ci) = self.out.class_index.get(name).copied() else {
                     continue;
                 };
@@ -26,7 +31,10 @@ impl Lower {
                     if self.out.classes[bi].is_struct {
                         self.diags.push(Lower::derr(
                             Code::E108,
-                            format!("`{}` cannot extend struct `{base}`", self.out.classes[*ci].name),
+                            format!(
+                                "`{}` cannot extend struct `{base}`",
+                                self.out.classes[*ci].name
+                            ),
                             *span,
                         ));
                     } else if bi == *ci {
@@ -95,11 +103,17 @@ impl Lower {
         Ok(())
     }
 
-    pub(super) fn link_one_parent(&mut self, ci: usize, bi: usize, edges: &[(usize, String, Span)]) {
+    pub(super) fn link_one_parent(
+        &mut self,
+        ci: usize,
+        bi: usize,
+        edges: &[(usize, String, Span)],
+    ) {
         let child_name = self.out.classes[ci].name.clone();
         let parent_name = self.out.classes[bi].name.clone();
         let parent_fields = self.out.classes[bi].fields.clone();
-        let mut grown: Vec<FieldDesc> = Vec::with_capacity(parent_fields.len() + self.out.classes[ci].fields.len());
+        let mut grown: Vec<FieldDesc> =
+            Vec::with_capacity(parent_fields.len() + self.out.classes[ci].fields.len());
         for f in parent_fields {
             if self.out.classes[ci].field_index.contains_key(&f.name) {
                 let span = edges
@@ -151,7 +165,12 @@ impl Lower {
         self.out.classes[ci].parent = Some(bi);
     }
 
-    pub(super) fn method_sigs_match(&self, have_id: usize, want_params: &[LirType], want_ret: &LirType) -> bool {
+    pub(super) fn method_sigs_match(
+        &self,
+        have_id: usize,
+        want_params: &[LirType],
+        want_ret: &LirType,
+    ) -> bool {
         let f = &self.out.functions[have_id];
         let have = f.sig_params.get(1..).unwrap_or(&[]);
         if have.len() != want_params.len() {
@@ -204,7 +223,9 @@ impl Lower {
                             .unwrap_or(crate::instr::UNKNOWN_SPAN);
                         self.diags.push(Lower::derr(
                             Code::E108,
-                            format!("`{child_name}.{mname}` signature does not match inherited method"),
+                            format!(
+                                "`{child_name}.{mname}` signature does not match inherited method"
+                            ),
                             span,
                         ));
                     }
@@ -284,8 +305,7 @@ impl Lower {
                                 }
                             })
                             .collect();
-                        self.field_targs
-                            .insert(format!("{name}.{}", f.name), args);
+                        self.field_targs.insert(format!("{name}.{}", f.name), args);
                     }
                 }
                 if let Some(v) = &f.value {
@@ -296,7 +316,9 @@ impl Lower {
                 }
             }
         }
-        self.out.class_index.insert(name.to_string(), self.out.classes.len());
+        self.out
+            .class_index
+            .insert(name.to_string(), self.out.classes.len());
         self.out.classes.push(desc);
         Ok(())
     }
@@ -308,8 +330,9 @@ impl Lower {
         span: Span,
     ) -> Result<(), Diagnostic> {
         if self.out.class_index.contains_key(name) || self.out.enum_index.contains_key(name) {
-            return Err(Diagnostic::new(Code::E108, format!("duplicate type `{name}`"))
-                .with_span(span));
+            return Err(
+                Diagnostic::new(Code::E108, format!("duplicate type `{name}`")).with_span(span),
+            );
         }
         let mut desc = ClassDesc {
             name: name.to_string(),
@@ -332,7 +355,9 @@ impl Lower {
                 owner: name.to_string(),
             });
         }
-        self.out.class_index.insert(name.to_string(), self.out.classes.len());
+        self.out
+            .class_index
+            .insert(name.to_string(), self.out.classes.len());
         self.out.classes.push(desc);
         Ok(())
     }
@@ -345,8 +370,9 @@ impl Lower {
         span: Span,
     ) -> Result<(), Diagnostic> {
         if self.out.class_index.contains_key(name) || self.out.enum_index.contains_key(name) {
-            return Err(Diagnostic::new(Code::E108, format!("duplicate type `{name}`"))
-                .with_span(span));
+            return Err(
+                Diagnostic::new(Code::E108, format!("duplicate type `{name}`")).with_span(span),
+            );
         }
         let mut desc = EnumDesc {
             name: name.to_string(),
@@ -364,7 +390,9 @@ impl Lower {
             }
             let mut payload = Vec::with_capacity(m.payload.len());
             for t in &m.payload {
-                if t.fn_sig.is_none() && t.args.is_empty() && t.path.len() == 1
+                if t.fn_sig.is_none()
+                    && t.args.is_empty()
+                    && t.path.len() == 1
                     && type_params.contains(&t.path[0])
                 {
                     payload.push(LirType::Any);
@@ -372,15 +400,25 @@ impl Lower {
                     payload.push(resolve_ty(&self.out, t));
                 }
             }
-            desc.variant_index.insert(m.name.clone(), desc.variants.len());
-            desc.variants.push(VariantDesc { name: m.name.clone(), payload });
+            desc.variant_index
+                .insert(m.name.clone(), desc.variants.len());
+            desc.variants.push(VariantDesc {
+                name: m.name.clone(),
+                payload,
+            });
         }
-        self.out.enum_index.insert(name.to_string(), self.out.enums.len());
+        self.out
+            .enum_index
+            .insert(name.to_string(), self.out.enums.len());
         self.out.enums.push(desc);
         Ok(())
     }
 
-    pub(super) fn record_params(&mut self, qname: &str, params: &[A::Param]) -> Result<(), Diagnostic> {
+    pub(super) fn record_params(
+        &mut self,
+        qname: &str,
+        params: &[A::Param],
+    ) -> Result<(), Diagnostic> {
         let mut seen_default = false;
         let mut info = Vec::with_capacity(params.len());
         for p in params {
@@ -389,7 +427,10 @@ impl Lower {
             } else if seen_default {
                 return Err(Diagnostic::new(
                     Code::E108,
-                    format!("mandatory parameter `{}` follows a defaulted parameter", p.name),
+                    format!(
+                        "mandatory parameter `{}` follows a defaulted parameter",
+                        p.name
+                    ),
                 )
                 .with_span(p.span));
             }
@@ -398,7 +439,12 @@ impl Lower {
         self.param_info.insert(qname.to_string(), info);
         let tys = params
             .iter()
-            .map(|p| (p.name.clone(), p.ty.clone().unwrap_or_else(|| A::Type::named("Any"))))
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    p.ty.clone().unwrap_or_else(|| A::Type::named("Any")),
+                )
+            })
             .collect();
         self.param_tys.insert(qname.to_string(), tys);
         Ok(())

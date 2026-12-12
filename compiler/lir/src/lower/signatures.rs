@@ -9,7 +9,11 @@ impl Lower {
         span: Span,
     ) -> Result<(), Diagnostic> {
         if self.out.interface_index.contains_key(name) {
-            return Err(Lower::derr(Code::E108, format!("duplicate interface `{name}`"), span));
+            return Err(Lower::derr(
+                Code::E108,
+                format!("duplicate interface `{name}`"),
+                span,
+            ));
         }
         let mut desc = InterfaceDesc {
             name: name.to_string(),
@@ -21,7 +25,11 @@ impl Lower {
             match &mem.node {
                 A::ClassMember::Method(f) => {
                     if f.is_static {
-                        return Err(Lower::derr(Code::E108, "interface methods cannot be static", mem.span));
+                        return Err(Lower::derr(
+                            Code::E108,
+                            "interface methods cannot be static",
+                            mem.span,
+                        ));
                     }
                     let norm = |t: &A::Type| {
                         let r = resolve_ty(&self.out, t);
@@ -31,13 +39,13 @@ impl Lower {
                                 let known = self.out.class_index.contains_key(n)
                                     || self.out.enum_index.contains_key(n)
                                     || self.out.interface_index.contains_key(n)
-                                    || self.out.classes.iter().any(|c| short_name(&c.name) == short)
+                                    || self
+                                        .out
+                                        .classes
+                                        .iter()
+                                        .any(|c| short_name(&c.name) == short)
                                     || self.out.enums.iter().any(|e| short_name(&e.name) == short);
-                                if known {
-                                    r
-                                } else {
-                                    LirType::Any
-                                }
+                                if known { r } else { LirType::Any }
                             }
                             _ => r,
                         }
@@ -45,20 +53,29 @@ impl Lower {
                     let params = f
                         .params
                         .iter()
-                        .map(|p| {
-                            p.ty.as_ref().map(|t| norm(t)).unwrap_or(LirType::Any)
-                        })
+                        .map(|p| p.ty.as_ref().map(|t| norm(t)).unwrap_or(LirType::Any))
                         .collect::<Vec<_>>();
                     let ret = f.ret.as_ref().map(|t| norm(t)).unwrap_or(LirType::Any);
                     desc.method_index.insert(f.name.clone(), desc.methods.len());
-                    desc.methods.push(IfaceMethod { name: f.name.clone(), params, ret, throws: f.throws });
+                    desc.methods.push(IfaceMethod {
+                        name: f.name.clone(),
+                        params,
+                        ret,
+                        throws: f.throws,
+                    });
                 }
                 _ => {
-                    return Err(Lower::derr(Code::E108, "interfaces hold method signatures only", mem.span));
+                    return Err(Lower::derr(
+                        Code::E108,
+                        "interfaces hold method signatures only",
+                        mem.span,
+                    ));
                 }
             }
         }
-        self.out.interface_index.insert(name.to_string(), self.out.interfaces.len());
+        self.out
+            .interface_index
+            .insert(name.to_string(), self.out.interfaces.len());
         self.out.interfaces.push(desc);
         Ok(())
     }
@@ -68,28 +85,49 @@ impl Lower {
             match &decl.node {
                 A::Decl::Fn(f) => {
                     let id = self.out.functions.len();
-                    self.out.functions.push(shell(&self.out, &f.name, &f.params, f.ret.as_ref(), f.throws, f.is_unsafe, None, &f.type_params));
+                    self.out.functions.push(shell(
+                        &self.out,
+                        &f.name,
+                        &f.params,
+                        f.ret.as_ref(),
+                        f.throws,
+                        f.is_unsafe,
+                        None,
+                        &f.type_params,
+                    ));
                     if f.access == A::Access::Export && !f.is_macro {
                         self.out.functions[id].is_pub = true;
                     }
                     self.out.fn_index.insert(f.name.clone(), id);
-                    self.ret_tys.insert(f.name.clone(), f.ret.clone().unwrap_or_else(|| A::Type::named("Any")));
+                    self.ret_tys.insert(
+                        f.name.clone(),
+                        f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
+                    );
                     if let Err(d) = self.record_params(&f.name, &f.params) {
                         self.diags.push(d);
                     }
                     if !f.type_params.is_empty() {
-                        let params = f.params.iter().map(|p| {
-                            (p.name.clone(), p.ty.clone().unwrap_or_else(|| A::Type::named("Any")))
-                        }).collect();
-                        self.generic_fns.insert(f.name.clone(), GenericSig {
-                            tparams: f.type_params.clone(),
-                            params,
-                            ret: f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
-                        });
+                        let params = f
+                            .params
+                            .iter()
+                            .map(|p| {
+                                (
+                                    p.name.clone(),
+                                    p.ty.clone().unwrap_or_else(|| A::Type::named("Any")),
+                                )
+                            })
+                            .collect();
+                        self.generic_fns.insert(
+                            f.name.clone(),
+                            GenericSig {
+                                tparams: f.type_params.clone(),
+                                params,
+                                ret: f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
+                            },
+                        );
                     }
                 }
-                A::Decl::Class { name, members, .. }
-                | A::Decl::Struct { name, members, .. } => {
+                A::Decl::Class { name, members, .. } | A::Decl::Struct { name, members, .. } => {
                     let ci = self.out.class_index[name];
                     for mem in members {
                         match &mem.node {
@@ -107,19 +145,36 @@ impl Lower {
                                     &f.type_params,
                                 ));
                                 self.out.fn_index.insert(q.clone(), id);
-                                self.ret_tys.insert(q.clone(), f.ret.clone().unwrap_or_else(|| A::Type::named("Any")));
+                                self.ret_tys.insert(
+                                    q.clone(),
+                                    f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
+                                );
                                 if let Err(d) = self.record_params(&q, &f.params) {
                                     self.diags.push(d);
                                 }
                                 if !f.type_params.is_empty() {
-                                    let params = f.params.iter().map(|p| {
-                                        (p.name.clone(), p.ty.clone().unwrap_or_else(|| A::Type::named("Any")))
-                                    }).collect();
-                                    self.generic_fns.insert(q.clone(), GenericSig {
-                                        tparams: f.type_params.clone(),
-                                        params,
-                                        ret: f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
-                                    });
+                                    let params = f
+                                        .params
+                                        .iter()
+                                        .map(|p| {
+                                            (
+                                                p.name.clone(),
+                                                p.ty.clone()
+                                                    .unwrap_or_else(|| A::Type::named("Any")),
+                                            )
+                                        })
+                                        .collect();
+                                    self.generic_fns.insert(
+                                        q.clone(),
+                                        GenericSig {
+                                            tparams: f.type_params.clone(),
+                                            params,
+                                            ret: f
+                                                .ret
+                                                .clone()
+                                                .unwrap_or_else(|| A::Type::named("Any")),
+                                        },
+                                    );
                                 }
                                 self.out.classes[ci].methods.insert(
                                     f.name.clone(),
@@ -134,14 +189,26 @@ impl Lower {
                                 let q = format!("{name}.init");
                                 if self.out.fn_index.contains_key(&q) {
                                     self.diags.push(
-                                        Diagnostic::new(Code::E108, format!("`{name}` declares more than one constructor"))
-                                            .with_span(mem.span),
+                                        Diagnostic::new(
+                                            Code::E108,
+                                            format!("`{name}` declares more than one constructor"),
+                                        )
+                                        .with_span(mem.span),
                                     );
                                     continue;
                                 }
                                 let id = self.out.functions.len();
-                                let throws = body_can_throw(&A::FnBody::Block(body.clone()));
-                                self.out.functions.push(shell(&self.out, &q, params, None, throws, false, Some(name.clone()), &[]));
+                                let throws = block_can_throw(body);
+                                self.out.functions.push(shell(
+                                    &self.out,
+                                    &q,
+                                    params,
+                                    None,
+                                    throws,
+                                    false,
+                                    Some(name.clone()),
+                                    &[],
+                                ));
                                 self.out.fn_index.insert(q.clone(), id);
                                 if let Err(d) = self.record_params(&q, params) {
                                     self.diags.push(d);
@@ -150,7 +217,16 @@ impl Lower {
                             A::ClassMember::Deinit(_) => {
                                 let q = format!("{name}.deinit");
                                 let id = self.out.functions.len();
-                                let mut f = shell(&self.out, &q, &[], None, false, false, Some(name.clone()), &[]);
+                                let mut f = shell(
+                                    &self.out,
+                                    &q,
+                                    &[],
+                                    None,
+                                    false,
+                                    false,
+                                    Some(name.clone()),
+                                    &[],
+                                );
                                 f.ret = LirType::Void;
                                 self.out.functions.push(f);
                                 self.out.fn_index.insert(q, id);
@@ -159,7 +235,16 @@ impl Lower {
                             A::ClassMember::OnReload { params, .. } => {
                                 let q = format!("{name}.onReload");
                                 let id = self.out.functions.len();
-                                self.out.functions.push(shell(&self.out, &q, params, None, false, false, Some(name.clone()), &[]));
+                                self.out.functions.push(shell(
+                                    &self.out,
+                                    &q,
+                                    params,
+                                    None,
+                                    false,
+                                    false,
+                                    Some(name.clone()),
+                                    &[],
+                                ));
                                 self.out.fn_index.insert(q, id);
                             }
                             _ => {}
@@ -174,7 +259,9 @@ impl Lower {
                         }
                     }
                 }
-                A::Decl::Extension { target, members, .. } => {
+                A::Decl::Extension {
+                    target, members, ..
+                } => {
                     if let Err(d) = self.register_extension(target, members, decl.span) {
                         self.diags.push(d);
                     }
@@ -185,7 +272,11 @@ impl Lower {
         Ok(())
     }
 
-    pub(super) fn ext_target_name(&self, target: &A::Type, span: Span) -> Result<String, Diagnostic> {
+    pub(super) fn ext_target_name(
+        &self,
+        target: &A::Type,
+        span: Span,
+    ) -> Result<String, Diagnostic> {
         let target_ty = resolve_ty(&self.out, target);
         match &target_ty {
             LirType::Str => Ok("String".to_string()),
@@ -213,7 +304,12 @@ impl Lower {
                     }
                 }
             }
-            LirType::Enum(ei) => Ok(self.out.enums.get(*ei).map(|e| short_name(&e.name).to_string()).unwrap_or_default()),
+            LirType::Enum(ei) => Ok(self
+                .out
+                .enums
+                .get(*ei)
+                .map(|e| short_name(&e.name).to_string())
+                .unwrap_or_default()),
             _ => Err(Diagnostic::new(
                 Code::E108,
                 "extensions support String, Int, Bool, Float, Array, enum, and class targets",
@@ -234,7 +330,11 @@ impl Lower {
             .args
             .iter()
             .filter_map(|a| {
-                if a.fn_sig.is_none() && a.args.is_empty() && a.path.len() == 1 && a.tuple.is_empty() {
+                if a.fn_sig.is_none()
+                    && a.args.is_empty()
+                    && a.path.len() == 1
+                    && a.tuple.is_empty()
+                {
                     Some(a.path[0].clone())
                 } else {
                     None
@@ -251,11 +351,10 @@ impl Lower {
                 }
             };
             if f.is_static {
-                return Err(Diagnostic::new(
-                    Code::E108,
-                    "extension methods cannot be static",
-                )
-                .with_span(mem.span));
+                return Err(
+                    Diagnostic::new(Code::E108, "extension methods cannot be static")
+                        .with_span(mem.span),
+                );
             }
             let q = format!("__ext_{tname}__{}", f.name);
             if self.out.fn_index.contains_key(&q) {
@@ -272,27 +371,48 @@ impl Lower {
                     all_tparams.push(tp.clone());
                 }
             }
-            let mut shell_fn =
-                shell(&self.out, &q, &f.params, f.ret.as_ref(), f.throws, f.is_unsafe, None, &all_tparams);
+            let mut shell_fn = shell(
+                &self.out,
+                &q,
+                &f.params,
+                f.ret.as_ref(),
+                f.throws,
+                f.is_unsafe,
+                None,
+                &all_tparams,
+            );
             shell_fn.locals.insert(0, target_ty.clone());
             shell_fn.params.insert(0, target_ty.clone());
             shell_fn.sig_params.insert(0, target_ty.clone());
             shell_fn.method_self = true;
             self.out.functions.push(shell_fn);
             self.out.fn_index.insert(q.clone(), id);
-            self.ret_tys.insert(q.clone(), f.ret.clone().unwrap_or_else(|| A::Type::named("Any")));
+            self.ret_tys.insert(
+                q.clone(),
+                f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
+            );
             if let Err(d) = self.record_params(&q, &f.params) {
                 return Err(d);
             }
             if !f.type_params.is_empty() {
-                let params = f.params.iter().map(|p| {
-                    (p.name.clone(), p.ty.clone().unwrap_or_else(|| A::Type::named("Any")))
-                }).collect();
-                self.generic_fns.insert(q.clone(), GenericSig {
-                    tparams: f.type_params.clone(),
-                    params,
-                    ret: f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
-                });
+                let params = f
+                    .params
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.name.clone(),
+                            p.ty.clone().unwrap_or_else(|| A::Type::named("Any")),
+                        )
+                    })
+                    .collect();
+                self.generic_fns.insert(
+                    q.clone(),
+                    GenericSig {
+                        tparams: f.type_params.clone(),
+                        params,
+                        ret: f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
+                    },
+                );
             }
             self.extensions.insert((tname.clone(), f.name.clone()), id);
             self.ext_self.insert(q.clone(), (*target).clone());
@@ -353,12 +473,7 @@ impl Lower {
                         Code::E108,
                         format!(
                             "`{cname}.{}` signature does not match interface `{}`: have params {:?} ret {:?}, want params {:?} ret {:?}",
-                            m.name,
-                            iface.name,
-                            have,
-                            f.ret,
-                            m.params,
-                            m.ret
+                            m.name, iface.name, have, f.ret, m.params, m.ret
                         ),
                         span,
                     ));
@@ -371,7 +486,11 @@ impl Lower {
         Ok(())
     }
 
-    pub(super) fn conformance_method(&self, ci: usize, name: &str) -> Option<crate::instr::MethodRef> {
+    pub(super) fn conformance_method(
+        &self,
+        ci: usize,
+        name: &str,
+    ) -> Option<crate::instr::MethodRef> {
         let mut cur = Some(ci);
         while let Some(c) = cur {
             if let Some(mr) = self.out.classes[c].methods.get(name).cloned() {

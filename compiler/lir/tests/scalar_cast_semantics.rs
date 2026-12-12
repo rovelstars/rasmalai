@@ -11,7 +11,8 @@ fn reject(src: &str, from: &str, to: &str) {
     assert_eq!(e.code.as_str(), "E108", "{e:?}");
     assert!(e.span.is_some(), "diagnostic must carry a span: {e:?}");
     assert!(
-        e.message.contains(&format!("does not convert `{from}` to `{to}`")),
+        e.message
+            .contains(&format!("does not convert `{from}` to `{to}`")),
         "message must name both types: {}",
         e.message
     );
@@ -24,17 +25,29 @@ fn reject(src: &str, from: &str, to: &str) {
 
 #[test]
 fn float_to_int_as_is_rejected() {
-    reject("fn Main(): Int { let i = 2.5 as Int return i }", "Float", "Int");
+    reject(
+        "fn Main(): Int { let i = 2.5 as Int return i }",
+        "Float",
+        "Int",
+    );
 }
 
 #[test]
 fn int_to_float_as_is_rejected() {
-    reject("fn Main(): Int { let f = 1 as Float return 0 }", "Int", "Float");
+    reject(
+        "fn Main(): Int { let f = 1 as Float return 0 }",
+        "Int",
+        "Float",
+    );
 }
 
 #[test]
 fn bool_to_int_as_is_rejected() {
-    reject("fn Main(): Int { let i = true as Int return i }", "Bool", "Int");
+    reject(
+        "fn Main(): Int { let i = true as Int return i }",
+        "Bool",
+        "Int",
+    );
 }
 
 #[test]

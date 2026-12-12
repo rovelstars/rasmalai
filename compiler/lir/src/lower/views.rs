@@ -15,7 +15,11 @@ impl<'a> Builder<'a> {
 
     pub(super) fn emit_any_box(&mut self, dst: Local, tag: i64, src: Local, span: Span) {
         let tag_local = self.local(LirType::I64);
-        self.emit(Instr::Const { span, dst: tag_local, lit: Lit::Int(tag) });
+        self.emit(Instr::Const {
+            span,
+            dst: tag_local,
+            lit: Lit::Int(tag),
+        });
         self.emit(Instr::Call {
             span,
             dsts: vec![dst],
@@ -97,7 +101,12 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn nub_box(&mut self, dst: Local, src: Local, span: Span) {
-        let st = self.func.locals.get(src as usize).cloned().unwrap_or(LirType::Any);
+        let st = self
+            .func
+            .locals
+            .get(src as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         let tag = Self::any_box_tag(&st).unwrap_or(0);
         self.emit_any_box(dst, tag, src, span);
         self.nub.insert(dst);
@@ -121,7 +130,12 @@ impl<'a> Builder<'a> {
             self.nub_unmark(a);
             return a;
         }
-        let at = self.func.locals.get(a as usize).cloned().unwrap_or(LirType::Any);
+        let at = self
+            .func
+            .locals
+            .get(a as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         match at {
             LirType::I64 | LirType::Bool | LirType::F64(_) => {
                 let dst = self.local(at);
@@ -140,7 +154,12 @@ impl<'a> Builder<'a> {
 
     pub(super) fn nub_cond(&mut self, v: Local, span: Span) -> Local {
         if self.nub_has(v) {
-            let ty = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Bool);
+            let ty = self
+                .func
+                .locals
+                .get(v as usize)
+                .cloned()
+                .unwrap_or(LirType::Bool);
             let dst = self.local(ty);
             self.emit_any_unbox(dst, v, span);
             dst
@@ -151,7 +170,12 @@ impl<'a> Builder<'a> {
 
     pub(super) fn nub_use(&mut self, v: Local, span: Span) -> Local {
         if self.nub.contains(&v) {
-            let ty = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::I64);
+            let ty = self
+                .func
+                .locals
+                .get(v as usize)
+                .cloned()
+                .unwrap_or(LirType::I64);
             let dst = self.local(ty);
             self.emit_any_unbox(dst, v, span);
             dst
@@ -161,7 +185,12 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn emit_retain(&mut self, dst: Local, span: Span) {
-        let ty = self.func.locals.get(dst as usize).cloned().unwrap_or(LirType::Any);
+        let ty = self
+            .func
+            .locals
+            .get(dst as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         match &ty {
             LirType::Str | LirType::Array(_) | LirType::Enum(_) => {
                 self.emit(Instr::Retain { span, obj: dst });
@@ -225,12 +254,28 @@ impl<'a> Builder<'a> {
                 .any(|scope| scope.values().any(|(l, _, _)| *l == src))
     }
 
-    pub(super) fn emit_any_crossing(&mut self, dst: Local, src: Local, span: Span, keep_source: bool) -> bool {
+    pub(super) fn emit_any_crossing(
+        &mut self,
+        dst: Local,
+        src: Local,
+        span: Span,
+        keep_source: bool,
+    ) -> bool {
         if dst == src {
             return false;
         }
-        let st = self.func.locals.get(src as usize).cloned().unwrap_or(LirType::Any);
-        let dt = self.func.locals.get(dst as usize).cloned().unwrap_or(LirType::Any);
+        let st = self
+            .func
+            .locals
+            .get(src as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
+        let dt = self
+            .func
+            .locals
+            .get(dst as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         if dt == LirType::Any {
             if let Some(tag) = Self::any_box_tag(&st) {
                 self.emit_any_box(dst, tag, src, span);
@@ -261,12 +306,25 @@ impl<'a> Builder<'a> {
 
     pub(super) fn unbox_to_int(&mut self, v: Local, span: Span) -> Local {
         let dst = self.local(LirType::I64);
-        self.emit(Instr::Call { span, dsts: vec![dst], err: None, target: CallTarget::Builtin("__rnx_any_unbox".to_string()), args: vec![v] });
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![dst],
+            err: None,
+            target: CallTarget::Builtin("__rnx_any_unbox".to_string()),
+            args: vec![v],
+        });
         dst
     }
 
     pub(super) fn unbox_operand(&mut self, v: Local, span: Span) -> Local {
-        if self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any) == LirType::Any {
+        if self
+            .func
+            .locals
+            .get(v as usize)
+            .cloned()
+            .unwrap_or(LirType::Any)
+            == LirType::Any
+        {
             let dst = self.local(LirType::I64);
             self.emit_any_unbox(dst, v, span);
             dst
@@ -276,7 +334,10 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn closure_call_ret(&self, callee: Local) -> Option<LirType> {
-        self.closure_ret.get(&callee).cloned().filter(|t| Self::any_box_tag(t).is_some())
+        self.closure_ret
+            .get(&callee)
+            .cloned()
+            .filter(|t| Self::any_box_tag(t).is_some())
     }
 
     pub(super) fn emit_value_call(&mut self, callee: Local, args: Vec<Local>, span: Span) -> Local {
@@ -307,7 +368,12 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn coerce_to_slot(&mut self, v: Local, slot: &LirType, span: Span) -> Local {
-        let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+        let vt = self
+            .func
+            .locals
+            .get(v as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         if let (LirType::Array(have), LirType::Array(want)) = (&vt, slot) {
             if matches!(**have, LirType::Any) && !matches!(**want, LirType::Any) {
                 if self.empty_arrays.contains(&v) {
@@ -347,7 +413,12 @@ impl<'a> Builder<'a> {
         }
         if vt == LirType::Any {
             match slot {
-                LirType::I64 | LirType::U64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::Str => {
+                LirType::I64
+                | LirType::U64
+                | LirType::I8
+                | LirType::Bool
+                | LirType::F64(_)
+                | LirType::Str => {
                     let dst = self.local(slot.clone());
                     self.emit_any_unbox(dst, v, span);
                     return dst;
@@ -372,7 +443,11 @@ impl<'a> Builder<'a> {
 
     pub(super) fn const_int(&mut self, n: i64, span: Span) -> Local {
         let dst = self.local(LirType::I64);
-        self.emit(Instr::Const { span, dst, lit: Lit::Int(n) });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Int(n),
+        });
         dst
     }
 
@@ -387,7 +462,11 @@ impl<'a> Builder<'a> {
         let es_get = self.elem_size_of(src);
         let es_push = elem_size(elem_ty);
         let len = self.local(LirType::I64);
-        self.emit(Instr::ArrayLen { span, dst: len, arr: src });
+        self.emit(Instr::ArrayLen {
+            span,
+            dst: len,
+            arr: src,
+        });
         let i = self.local(LirType::I64);
         self.emit_copy(i, start, span);
         let head = self.new_block();
@@ -396,16 +475,47 @@ impl<'a> Builder<'a> {
         self.set_term(Terminator::Br(head));
         self.set_current(head);
         let cond = self.local(LirType::Bool);
-        self.emit(Instr::Cmp { span, op: CmpOp::Lt, kind: NumKind::Int, dst: cond, lhs: i, rhs: len });
-        self.set_term(Terminator::BrIf { span, cond, then_bb: body, else_bb: exit });
+        self.emit(Instr::Cmp {
+            span,
+            op: CmpOp::Lt,
+            kind: NumKind::Int,
+            dst: cond,
+            lhs: i,
+            rhs: len,
+        });
+        self.set_term(Terminator::BrIf {
+            span,
+            cond,
+            then_bb: body,
+            else_bb: exit,
+        });
         self.set_current(body);
         let item = self.local(LirType::Any);
-        self.emit(Instr::ArrayGet { span, dst: item, arr: src, index: i, elem_size: es_get, unchecked: true });
+        self.emit(Instr::ArrayGet {
+            span,
+            dst: item,
+            arr: src,
+            index: i,
+            elem_size: es_get,
+            unchecked: true,
+        });
         let item = self.coerce_to_slot(item, elem_ty, span);
-        self.emit(Instr::ArrayPush { span, arr: dst, value: item, elem_size: es_push });
+        self.emit(Instr::ArrayPush {
+            span,
+            arr: dst,
+            value: item,
+            elem_size: es_push,
+        });
         let one = self.const_int(1, span);
         let next = self.local(LirType::I64);
-        self.emit(Instr::Arith { span, op: ArithOp::Add, kind: NumKind::Int, dst: next, lhs: i, rhs: one });
+        self.emit(Instr::Arith {
+            span,
+            op: ArithOp::Add,
+            kind: NumKind::Int,
+            dst: next,
+            lhs: i,
+            rhs: one,
+        });
         self.emit_copy(i, next, span);
         self.set_term(Terminator::Br(head));
         self.set_current(exit);
@@ -415,28 +525,72 @@ impl<'a> Builder<'a> {
     pub(super) fn erase_any_array(&mut self, src: Local, elem: &LirType, span: Span) -> Local {
         let out = self.local(LirType::Array(Box::new(elem.clone())));
         let es = elem_size(elem);
-        self.emit(Instr::ArrayNew { span, dst: out, cap: 0, elem_size: es });
+        self.emit(Instr::ArrayNew {
+            span,
+            dst: out,
+            cap: 0,
+            elem_size: es,
+        });
         let len = self.local(LirType::I64);
-        self.emit(Instr::ArrayLen { span, dst: len, arr: src });
+        self.emit(Instr::ArrayLen {
+            span,
+            dst: len,
+            arr: src,
+        });
         let i = self.local(LirType::I64);
-        self.emit(Instr::Const { span, dst: i, lit: Lit::Int(0) });
+        self.emit(Instr::Const {
+            span,
+            dst: i,
+            lit: Lit::Int(0),
+        });
         let head = self.new_block();
         let body = self.new_block();
         let exit = self.new_block();
         self.set_term(Terminator::Br(head));
         self.set_current(head);
         let cond = self.local(LirType::Bool);
-        self.emit(Instr::Cmp { span, op: CmpOp::Lt, kind: NumKind::Int, dst: cond, lhs: i, rhs: len });
-        self.set_term(Terminator::BrIf { span, cond, then_bb: body, else_bb: exit });
+        self.emit(Instr::Cmp {
+            span,
+            op: CmpOp::Lt,
+            kind: NumKind::Int,
+            dst: cond,
+            lhs: i,
+            rhs: len,
+        });
+        self.set_term(Terminator::BrIf {
+            span,
+            cond,
+            then_bb: body,
+            else_bb: exit,
+        });
         self.set_current(body);
         let slot = self.local(LirType::I64);
-        self.emit(Instr::ArrayGet { span, dst: slot, arr: src, index: i, elem_size: 8, unchecked: true });
+        self.emit(Instr::ArrayGet {
+            span,
+            dst: slot,
+            arr: src,
+            index: i,
+            elem_size: 8,
+            unchecked: true,
+        });
         let raw = self.local(elem.clone());
         self.emit_any_unbox(raw, slot, span);
-        self.emit(Instr::ArrayPush { span, arr: out, value: raw, elem_size: es });
+        self.emit(Instr::ArrayPush {
+            span,
+            arr: out,
+            value: raw,
+            elem_size: es,
+        });
         let one = self.const_int(1, span);
         let next = self.local(LirType::I64);
-        self.emit(Instr::Arith { span, op: ArithOp::Add, kind: NumKind::Int, dst: next, lhs: i, rhs: one });
+        self.emit(Instr::Arith {
+            span,
+            op: ArithOp::Add,
+            kind: NumKind::Int,
+            dst: next,
+            lhs: i,
+            rhs: one,
+        });
         self.emit_copy(i, next, span);
         self.set_term(Terminator::Br(head));
         self.set_current(exit);
@@ -445,31 +599,75 @@ impl<'a> Builder<'a> {
 
     pub(super) fn box_any_array(&mut self, src: Local, elem: &LirType, span: Span) -> Local {
         let out = self.local(LirType::Array(Box::new(LirType::Any)));
-        self.emit(Instr::ArrayNew { span, dst: out, cap: 0, elem_size: 8 });
+        self.emit(Instr::ArrayNew {
+            span,
+            dst: out,
+            cap: 0,
+            elem_size: 8,
+        });
         let len = self.local(LirType::I64);
-        self.emit(Instr::ArrayLen { span, dst: len, arr: src });
+        self.emit(Instr::ArrayLen {
+            span,
+            dst: len,
+            arr: src,
+        });
         let i = self.local(LirType::I64);
-        self.emit(Instr::Const { span, dst: i, lit: Lit::Int(0) });
+        self.emit(Instr::Const {
+            span,
+            dst: i,
+            lit: Lit::Int(0),
+        });
         let head = self.new_block();
         let body = self.new_block();
         let exit = self.new_block();
         self.set_term(Terminator::Br(head));
         self.set_current(head);
         let cond = self.local(LirType::Bool);
-        self.emit(Instr::Cmp { span, op: CmpOp::Lt, kind: NumKind::Int, dst: cond, lhs: i, rhs: len });
-        self.set_term(Terminator::BrIf { span, cond, then_bb: body, else_bb: exit });
+        self.emit(Instr::Cmp {
+            span,
+            op: CmpOp::Lt,
+            kind: NumKind::Int,
+            dst: cond,
+            lhs: i,
+            rhs: len,
+        });
+        self.set_term(Terminator::BrIf {
+            span,
+            cond,
+            then_bb: body,
+            else_bb: exit,
+        });
         self.set_current(body);
         let raw = self.local(elem.clone());
-        self.emit(Instr::ArrayGet { span, dst: raw, arr: src, index: i, elem_size: elem_size(elem), unchecked: true });
+        self.emit(Instr::ArrayGet {
+            span,
+            dst: raw,
+            arr: src,
+            index: i,
+            elem_size: elem_size(elem),
+            unchecked: true,
+        });
         let boxed = self.local(LirType::Any);
         let tag = Self::any_box_tag(elem).unwrap_or(0);
         self.emit_any_box(boxed, tag, raw, span);
-        self.emit(Instr::ArrayPush { span, arr: out, value: boxed, elem_size: 8 });
+        self.emit(Instr::ArrayPush {
+            span,
+            arr: out,
+            value: boxed,
+            elem_size: 8,
+        });
         // ArrayPush retains the box; drop the temporary reference so the new array owns the only one.
         self.nub_release(boxed, span);
         let one = self.const_int(1, span);
         let next = self.local(LirType::I64);
-        self.emit(Instr::Arith { span, op: ArithOp::Add, kind: NumKind::Int, dst: next, lhs: i, rhs: one });
+        self.emit(Instr::Arith {
+            span,
+            op: ArithOp::Add,
+            kind: NumKind::Int,
+            dst: next,
+            lhs: i,
+            rhs: one,
+        });
         self.emit_copy(i, next, span);
         self.set_term(Terminator::Br(head));
         self.set_current(exit);
@@ -483,7 +681,12 @@ impl<'a> Builder<'a> {
         )
     }
 
-    pub(super) fn array_ret_targs(&self, targs: &[LirType], fname: &str, class: &str) -> Option<LirType> {
+    pub(super) fn array_ret_targs(
+        &self,
+        targs: &[LirType],
+        fname: &str,
+        class: &str,
+    ) -> Option<LirType> {
         let ci = *self.module.class_index.get(class)?;
         let tps = self.module.classes[ci].type_params.clone();
         if tps.is_empty() || tps.len() != targs.len() {
@@ -491,9 +694,7 @@ impl<'a> Builder<'a> {
         }
         let ret = self.ret_tys.get(fname)?.clone();
         match self.resolve_targ(&ret, &tps, targs) {
-            LirType::Array(inner) if !matches!(*inner, LirType::Any) => {
-                Some(LirType::Array(inner))
-            }
+            LirType::Array(inner) if !matches!(*inner, LirType::Any) => Some(LirType::Array(inner)),
             _ => None,
         }
     }
@@ -590,7 +791,11 @@ impl<'a> Builder<'a> {
         let Some(arg) = t.args.first() else {
             return false;
         };
-        if arg.fn_sig.is_some() || !arg.tuple.is_empty() || !arg.args.is_empty() || arg.path.len() != 1 {
+        if arg.fn_sig.is_some()
+            || !arg.tuple.is_empty()
+            || !arg.args.is_empty()
+            || arg.path.len() != 1
+        {
             return false;
         }
         let tps = self.callee_tparams(fname);
@@ -604,9 +809,22 @@ impl<'a> Builder<'a> {
 
     pub(super) fn emit_tag_check(&mut self, dst: Local, v: Local, tag: i64, span: Span) {
         let t = self.local(LirType::I64);
-        self.emit(Instr::Call { span, dsts: vec![t], err: None, target: CallTarget::Builtin("__rnx_any_tag".to_string()), args: vec![v] });
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![t],
+            err: None,
+            target: CallTarget::Builtin("__rnx_any_tag".to_string()),
+            args: vec![v],
+        });
         let k = self.const_int(tag, span);
-        self.emit(Instr::Cmp { span, op: CmpOp::Eq, kind: NumKind::Int, dst, lhs: t, rhs: k });
+        self.emit(Instr::Cmp {
+            span,
+            op: CmpOp::Eq,
+            kind: NumKind::Int,
+            dst,
+            lhs: t,
+            rhs: k,
+        });
     }
 
     pub(super) fn emit_class_check(&mut self, dst: Local, v: Local, ci: usize, span: Span) {
@@ -619,13 +837,32 @@ impl<'a> Builder<'a> {
         };
         if cis.len() == 1 {
             let c = self.local(LirType::I64);
-            self.emit(Instr::Call { span, dsts: vec![c], err: None, target: CallTarget::Builtin(class_fn.to_string()), args: vec![v] });
+            self.emit(Instr::Call {
+                span,
+                dsts: vec![c],
+                err: None,
+                target: CallTarget::Builtin(class_fn.to_string()),
+                args: vec![v],
+            });
             let k = self.const_int(ci as i64 + 1, span);
-            self.emit(Instr::Cmp { span, op: CmpOp::Eq, kind: NumKind::Int, dst, lhs: c, rhs: k });
+            self.emit(Instr::Cmp {
+                span,
+                op: CmpOp::Eq,
+                kind: NumKind::Int,
+                dst,
+                lhs: c,
+                rhs: k,
+            });
             return;
         }
         let cls = self.local(LirType::I64);
-        self.emit(Instr::Call { span, dsts: vec![cls], err: None, target: CallTarget::Builtin(class_fn.to_string()), args: vec![v] });
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![cls],
+            err: None,
+            target: CallTarget::Builtin(class_fn.to_string()),
+            args: vec![v],
+        });
         let merge = self.new_block();
         let mut cases = Vec::with_capacity(cis.len());
         for c in &cis {
@@ -634,7 +871,12 @@ impl<'a> Builder<'a> {
         }
         let default = self.new_block();
         let arms: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
-        self.set_term(crate::instr::Terminator::Switch { span, scrut: cls, cases, default });
+        self.set_term(crate::instr::Terminator::Switch {
+            span,
+            scrut: cls,
+            cases,
+            default,
+        });
         for arm in arms {
             self.set_current(arm);
             self.emit_const_bool(dst, true, span);
@@ -663,7 +905,13 @@ impl<'a> Builder<'a> {
             "__rnx_obj_class"
         };
         let cls = self.local(LirType::I64);
-        self.emit(Instr::Call { span, dsts: vec![cls], err: None, target: CallTarget::Builtin(class_fn.to_string()), args: vec![v] });
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![cls],
+            err: None,
+            target: CallTarget::Builtin(class_fn.to_string()),
+            args: vec![v],
+        });
         let cis = self.implementors(ii);
         let merge = self.new_block();
         let mut cases = Vec::with_capacity(cis.len());
@@ -673,7 +921,12 @@ impl<'a> Builder<'a> {
         }
         let default = self.new_block();
         let arms: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
-        self.set_term(crate::instr::Terminator::Switch { span, scrut: cls, cases, default });
+        self.set_term(crate::instr::Terminator::Switch {
+            span,
+            scrut: cls,
+            cases,
+            default,
+        });
         for arm in arms {
             self.set_current(arm);
             self.emit_const_bool(dst, true, span);
@@ -703,12 +956,24 @@ impl<'a> Builder<'a> {
             }
             _ => return None,
         };
-        if let Some(id) = self.extensions.get(&(target.clone(), method.to_string())).copied() {
+        if let Some(id) = self
+            .extensions
+            .get(&(target.clone(), method.to_string()))
+            .copied()
+        {
             return Some(id);
         }
         if matches!(ty, LirType::F64(_)) {
-            let alt = if target == "Float" { "FastFloat" } else { "Float" };
-            if let Some(id) = self.extensions.get(&(alt.to_string(), method.to_string())).copied() {
+            let alt = if target == "Float" {
+                "FastFloat"
+            } else {
+                "Float"
+            };
+            if let Some(id) = self
+                .extensions
+                .get(&(alt.to_string(), method.to_string()))
+                .copied()
+            {
                 return Some(id);
             }
         }
@@ -717,7 +982,13 @@ impl<'a> Builder<'a> {
 
     pub(super) fn emit_iface_release(&mut self, obj: Local, ii: usize, span: Span) {
         let cls = self.local(LirType::I64);
-        self.emit(Instr::Call { span, dsts: vec![cls], err: None, target: CallTarget::Builtin("__rnx_obj_class".to_string()), args: vec![obj] });
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![cls],
+            err: None,
+            target: CallTarget::Builtin("__rnx_obj_class".to_string()),
+            args: vec![obj],
+        });
         let cis = self.implementors(ii);
         let merge = self.new_block();
         let mut cases = Vec::with_capacity(cis.len());
@@ -728,10 +999,19 @@ impl<'a> Builder<'a> {
             arms.push((arm, ci));
         }
         let default = self.new_block();
-        self.set_term(crate::instr::Terminator::Switch { span, scrut: cls, cases, default });
+        self.set_term(crate::instr::Terminator::Switch {
+            span,
+            scrut: cls,
+            cases,
+            default,
+        });
         for (arm, ci) in arms {
             self.set_current(arm);
-            self.emit(Instr::ReleaseAs { span, obj, class: ci });
+            self.emit(Instr::ReleaseAs {
+                span,
+                obj,
+                class: ci,
+            });
             self.set_term(crate::instr::Terminator::Br(merge));
         }
         self.set_current(default);
@@ -740,7 +1020,11 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn emit_const_bool(&mut self, dst: Local, b: bool, span: Span) {
-        self.emit(Instr::Const { span, dst, lit: Lit::Bool(b) });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Bool(b),
+        });
     }
 
     pub(super) fn deny_tuple_sig(&mut self) -> Result<(), Diagnostic> {
@@ -789,5 +1073,4 @@ impl<'a> Builder<'a> {
         }
         Ok(())
     }
-
 }

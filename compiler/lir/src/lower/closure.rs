@@ -24,7 +24,7 @@ pub(super) fn infer_simple(
         A::Expr::Bool(_) => Some(LirType::Bool),
         A::Expr::Interp(_) => Some(LirType::Str),
         A::Expr::Null => None,
-        A::Expr::Array(_) => Some(LirType::Array(Box::new(LirType::Any))),
+        A::Expr::Array(_) | A::Expr::Bytes(_) => Some(LirType::Array(Box::new(LirType::Any))),
         A::Expr::Ident(n) => params
             .iter()
             .position(|p| &p.name == n)
@@ -77,8 +77,10 @@ pub(super) fn infer_simple(
                     _ => return None,
                 };
                 match (want, field.as_str()) {
-                    ("String", "length") | ("String", "len")
-                    | ("String", "indexOf") | ("String", "charCodeAt") => Some(LirType::I64),
+                    ("String", "length")
+                    | ("String", "len")
+                    | ("String", "indexOf")
+                    | ("String", "charCodeAt") => Some(LirType::I64),
                     ("String", "trim") | ("String", "concat") | ("String", "slice") => {
                         Some(LirType::Str)
                     }
@@ -92,7 +94,8 @@ pub(super) fn infer_simple(
     }
 }
 
-pub(super) fn closure_free_vars(body: &A::FnBody, params: &[A::Param]) -> BTreeSet<String> {    let mut bound: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
+pub(super) fn closure_free_vars(body: &A::FnBody, params: &[A::Param]) -> BTreeSet<String> {
+    let mut bound: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
     let mut used = BTreeSet::new();
     for p in params {
         if let Some(d) = p.default.as_ref() {
@@ -142,7 +145,11 @@ pub(super) fn free_pattern_binds(pat: &A::Pattern, out: &mut Vec<String>) {
     }
 }
 
-pub(super) fn free_pattern_uses(pat: &A::Pattern, bound: &BTreeSet<String>, used: &mut BTreeSet<String>) {
+pub(super) fn free_pattern_uses(
+    pat: &A::Pattern,
+    bound: &BTreeSet<String>,
+    used: &mut BTreeSet<String>,
+) {
     match pat {
         A::Pattern::Literal(e) => {
             if !matches!(&e.node, A::Expr::Ident(_)) {
@@ -174,7 +181,12 @@ pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BT
                 bound.insert(n.clone());
             }
         }
-        A::Stmt::DestructureRecord { fields, rest, value, .. } => {
+        A::Stmt::DestructureRecord {
+            fields,
+            rest,
+            value,
+            ..
+        } => {
             free_expr(&value.node, bound, used);
             for (_, local) in fields {
                 bound.insert(local.clone());
@@ -183,7 +195,9 @@ pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BT
                 bound.insert(r.clone());
             }
         }
-        A::Stmt::DestructureArray { names, rest, value, .. } => {
+        A::Stmt::DestructureArray {
+            names, rest, value, ..
+        } => {
             free_expr(&value.node, bound, used);
             for n in names.iter().chain(rest.iter()) {
                 bound.insert(n.clone());
@@ -194,7 +208,11 @@ pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BT
             free_expr(&value.node, bound, used);
         }
         A::Stmt::Expr(e) | A::Stmt::Assert(e) => free_expr(&e.node, bound, used),
-        A::Stmt::If { cond, then, otherwise } => {
+        A::Stmt::If {
+            cond,
+            then,
+            otherwise,
+        } => {
             match cond {
                 A::IfCond::Expr(e) => free_expr(&e.node, bound, used),
                 A::IfCond::Let { name, value } => {
@@ -214,7 +232,11 @@ pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BT
                 free_else(el, bound, used);
             }
         }
-        A::Stmt::For { binding, iter, body } => {
+        A::Stmt::For {
+            binding,
+            iter,
+            body,
+        } => {
             free_expr(&iter.node, bound, used);
             let mut inner = bound.clone();
             match binding {
@@ -239,7 +261,11 @@ pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BT
             free_block(body, &mut inner, used);
             free_expr(&cond.node, bound, used);
         }
-        A::Stmt::Switch { scrutinee, cases, default } => {
+        A::Stmt::Switch {
+            scrutinee,
+            cases,
+            default,
+        } => {
             free_expr(&scrutinee.node, bound, used);
             for c in cases {
                 let mut binds = Vec::new();
@@ -272,14 +298,22 @@ pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BT
             let mut inner = bound.clone();
             free_block(b, &mut inner, used);
         }
-        A::Stmt::Guard { name, value, otherwise } => {
+        A::Stmt::Guard {
+            name,
+            value,
+            otherwise,
+        } => {
             free_expr(&value.node, bound, used);
             let mut inner = bound.clone();
             inner.insert(name.clone());
             free_block(otherwise, &mut inner, used);
             bound.insert(name.clone());
         }
-        A::Stmt::Try { body, catch, finally } => {
+        A::Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
             let mut inner = bound.clone();
             free_block(body, &mut inner, used);
             if let Some((name, block)) = catch {
@@ -299,7 +333,11 @@ pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BT
         }
         A::Stmt::Slot { body, .. } => free_block(body, bound, used),
         A::Stmt::Spread { value, .. } => free_expr(&value.node, bound, used),
-        A::Stmt::Break | A::Stmt::Continue | A::Stmt::Fallthrough | A::Stmt::Pass | A::Stmt::Empty => {}
+        A::Stmt::Break
+        | A::Stmt::Continue
+        | A::Stmt::Fallthrough
+        | A::Stmt::Pass
+        | A::Stmt::Empty => {}
     }
 }
 
@@ -324,6 +362,7 @@ pub(super) fn free_expr(e: &A::Expr, bound: &BTreeSet<String>, used: &mut BTreeS
                 }
             }
         }
+        A::Expr::Bytes(_) => {}
         A::Expr::Array(items) => {
             for it in items {
                 free_expr(&it.expr.node, bound, used);
@@ -353,7 +392,11 @@ pub(super) fn free_expr(e: &A::Expr, bound: &BTreeSet<String>, used: &mut BTreeS
             }
         }
         A::Expr::TupleGet { base, .. } => free_expr(&base.node, bound, used),
-        A::Expr::Switch { scrutinee, cases, default } => {
+        A::Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+        } => {
             free_expr(&scrutinee.node, bound, used);
             for c in cases {
                 if let Some(g) = &c.guard {
@@ -364,7 +407,7 @@ pub(super) fn free_expr(e: &A::Expr, bound: &BTreeSet<String>, used: &mut BTreeS
                     A::SwitchExprBody::Block(b) => {
                         let mut inner = bound.clone();
                         free_block(b, &mut inner, used);
-                    },
+                    }
                 }
             }
             if let Some(d) = default {
@@ -373,11 +416,15 @@ pub(super) fn free_expr(e: &A::Expr, bound: &BTreeSet<String>, used: &mut BTreeS
                     A::SwitchExprBody::Block(b) => {
                         let mut inner = bound.clone();
                         free_block(b, &mut inner, used);
-                    },
+                    }
                 }
             }
-        },
-        A::Expr::Ternary { cond, then, otherwise } => {
+        }
+        A::Expr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
             free_expr(&cond.node, bound, used);
             free_expr(&then.node, bound, used);
             free_expr(&otherwise.node, bound, used);
@@ -386,7 +433,12 @@ pub(super) fn free_expr(e: &A::Expr, bound: &BTreeSet<String>, used: &mut BTreeS
             free_expr(&lo.node, bound, used);
             free_expr(&hi.node, bound, used);
         }
-        A::Expr::Call { callee, args, trailing, .. } => {
+        A::Expr::Call {
+            callee,
+            args,
+            trailing,
+            ..
+        } => {
             free_expr(&callee.node, bound, used);
             for a in args {
                 free_expr(&a.value.node, bound, used);
@@ -486,9 +538,7 @@ pub(super) fn stmt_uses_this(s: &A::Stmt) -> bool {
             expr_uses_this(&iter.node) || body.stmts.iter().any(|x| stmt_uses_this(&x.node))
         }
         A::Stmt::Switch { scrutinee, .. } => expr_uses_this(&scrutinee.node),
-        A::Stmt::Defer(b)
-        | A::Stmt::UnsafeBlock(b)
-        | A::Stmt::Guard { otherwise: b, .. } => {
+        A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) | A::Stmt::Guard { otherwise: b, .. } => {
             b.stmts.iter().any(|x| stmt_uses_this(&x.node))
         }
         A::Stmt::Try { body, .. } => body.stmts.iter().any(|x| stmt_uses_this(&x.node)),
@@ -497,9 +547,13 @@ pub(super) fn stmt_uses_this(s: &A::Stmt) -> bool {
     }
 }
 
+pub(super) fn block_uses_super(b: &A::Block) -> bool {
+    b.stmts.iter().any(|s| stmt_uses_super(&s.node))
+}
+
 pub(super) fn body_uses_super(body: &A::FnBody) -> bool {
     match body {
-        A::FnBody::Block(b) => b.stmts.iter().any(|s| stmt_uses_super(&s.node)),
+        A::FnBody::Block(b) => block_uses_super(b),
         A::FnBody::Expr(e) => expr_uses_super(&e.node),
     }
 }
@@ -537,9 +591,7 @@ pub(super) fn stmt_uses_super(s: &A::Stmt) -> bool {
             expr_uses_super(&iter.node) || body.stmts.iter().any(|x| stmt_uses_super(&x.node))
         }
         A::Stmt::Switch { scrutinee, .. } => expr_uses_super(&scrutinee.node),
-        A::Stmt::Defer(b)
-        | A::Stmt::UnsafeBlock(b)
-        | A::Stmt::Guard { otherwise: b, .. } => {
+        A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) | A::Stmt::Guard { otherwise: b, .. } => {
             b.stmts.iter().any(|x| stmt_uses_super(&x.node))
         }
         A::Stmt::Try { body, .. } => body.stmts.iter().any(|x| stmt_uses_super(&x.node)),
@@ -559,7 +611,11 @@ pub(super) fn expr_uses_super(e: &A::Expr) -> bool {
         A::Expr::Await(e) => expr_uses_super(&e.node),
         A::Expr::Tuple(items) => items.iter().any(|i| expr_uses_super(&i.node)),
         A::Expr::TupleGet { base, .. } => expr_uses_super(&base.node),
-        A::Expr::Switch { scrutinee, cases, default } => {
+        A::Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+        } => {
             let mut out = expr_uses_super(&scrutinee.node);
             for c in cases {
                 if let Some(g) = &c.guard {
@@ -584,15 +640,18 @@ pub(super) fn expr_uses_super(e: &A::Expr) -> bool {
             }
             out
         }
-        A::Expr::Ternary { cond, then, otherwise } => {
+        A::Expr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
             expr_uses_super(&cond.node)
                 || expr_uses_super(&then.node)
                 || expr_uses_super(&otherwise.node)
         }
         A::Expr::Range { lo, hi, .. } => expr_uses_super(&lo.node) || expr_uses_super(&hi.node),
         A::Expr::Call { callee, args, .. } => {
-            expr_uses_super(&callee.node)
-                || args.iter().any(|a| expr_uses_super(&a.value.node))
+            expr_uses_super(&callee.node) || args.iter().any(|a| expr_uses_super(&a.value.node))
         }
         A::Expr::Index { base, index } => {
             expr_uses_super(&base.node) || expr_uses_super(&index.node)
@@ -603,6 +662,7 @@ pub(super) fn expr_uses_super(e: &A::Expr) -> bool {
             A::InterpPart::Expr(x) => expr_uses_super(&x.node),
             _ => false,
         }),
+        A::Expr::Bytes(_) => false,
         A::Expr::Array(items) => items.iter().any(|i| expr_uses_super(&i.expr.node)),
         A::Expr::Record(fields) => fields.iter().any(|e| expr_uses_super(&e.value().node)),
         A::Expr::MapLiteral(entries) => entries.iter().any(|e| expr_uses_super(&e.value().node)),
@@ -614,15 +674,17 @@ pub(super) fn expr_uses_super(e: &A::Expr) -> bool {
 pub(super) fn expr_uses_this(e: &A::Expr) -> bool {
     match e {
         A::Expr::This => true,
-        A::Expr::Binary { lhs, rhs, .. } => {
-            expr_uses_this(&lhs.node) || expr_uses_this(&rhs.node)
-        }
+        A::Expr::Binary { lhs, rhs, .. } => expr_uses_this(&lhs.node) || expr_uses_this(&rhs.node),
         A::Expr::Unary { rhs, .. } => expr_uses_this(&rhs.node),
         A::Expr::Postfix { expr, .. } => expr_uses_this(&expr.node),
         A::Expr::Await(e) => expr_uses_this(&e.node),
         A::Expr::Tuple(items) => items.iter().any(|i| expr_uses_this(&i.node)),
         A::Expr::TupleGet { base, .. } => expr_uses_this(&base.node),
-        A::Expr::Switch { scrutinee, cases, default } => {
+        A::Expr::Switch {
+            scrutinee,
+            cases,
+            default,
+        } => {
             let mut out = expr_uses_this(&scrutinee.node);
             for c in cases {
                 if let Some(g) = &c.guard {
@@ -647,25 +709,27 @@ pub(super) fn expr_uses_this(e: &A::Expr) -> bool {
             }
             out
         }
-        A::Expr::Ternary { cond, then, otherwise } => {
+        A::Expr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
             expr_uses_this(&cond.node)
                 || expr_uses_this(&then.node)
                 || expr_uses_this(&otherwise.node)
         }
         A::Expr::Range { lo, hi, .. } => expr_uses_this(&lo.node) || expr_uses_this(&hi.node),
         A::Expr::Call { callee, args, .. } => {
-            expr_uses_this(&callee.node)
-                || args.iter().any(|a| expr_uses_this(&a.value.node))
+            expr_uses_this(&callee.node) || args.iter().any(|a| expr_uses_this(&a.value.node))
         }
-        A::Expr::Index { base, index } => {
-            expr_uses_this(&base.node) || expr_uses_this(&index.node)
-        }
+        A::Expr::Index { base, index } => expr_uses_this(&base.node) || expr_uses_this(&index.node),
         A::Expr::Member { base, .. } => expr_uses_this(&base.node),
         A::Expr::Cast { expr, .. } => expr_uses_this(&expr.node),
         A::Expr::Interp(parts) => parts.iter().any(|p| match p {
             A::InterpPart::Expr(x) => expr_uses_this(&x.node),
             _ => false,
         }),
+        A::Expr::Bytes(_) => false,
         A::Expr::Array(items) => items.iter().any(|i| expr_uses_this(&i.expr.node)),
         A::Expr::Record(fields) => fields.iter().any(|e| expr_uses_this(&e.value().node)),
         A::Expr::MapLiteral(entries) => entries.iter().any(|e| expr_uses_this(&e.value().node)),

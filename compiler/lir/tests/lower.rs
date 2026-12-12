@@ -73,17 +73,16 @@ fn class_init_fields() {
 
 #[test]
 fn closure_decay_lowes() {
-    let m = compile(
-        "class B { let cb: fn() init() { this.cb = fn decay(this) { return 1 } } }",
-    );
+    let m = compile("class B { let cb: fn() init() { this.cb = fn decay(this) { return 1 } } }");
     assert!(m.functions.iter().any(|f| f.name.contains("closure#")));
 }
 
 #[test]
 fn e305_float_mix_fails() {
-    let mut m =
-        frontend::parser::Parser::parse_module("fn F(a: Float, b: FastFloat): Float { return a * b }")
-            .unwrap();
+    let mut m = frontend::parser::Parser::parse_module(
+        "fn F(a: Float, b: FastFloat): Float { return a * b }",
+    )
+    .unwrap();
     frontend::desugar::desugar(&mut m);
     let e = lower::lower(&m).expect_err("E305");
     assert_eq!(e.code.as_str(), "E305");
@@ -121,6 +120,149 @@ fn enum_exhaustive_no_default() {
 fn enum_default_skips_exhaustiveness() {
     compile(
         "enum Color { Red, Green, Blue } fn F(c: Color): Int { switch c { case .Red: return 1 default: return 0 } }",
+    );
+}
+
+#[test]
+fn switch_over_handle_obj_emits_no_mixed_obj_enum_copy() {
+    let src = r#"
+pub enum Act { Click, Focus, SetValue }
+pub class Hdl {
+    let handle: Int
+    init(h: Int) { this.handle = h }
+}
+pub class Req {
+    let handle: Int
+    init(h: Int) { this.handle = h }
+    fn actionKind(): Hdl { return new Hdl(this.handle) }
+}
+fn Main(): Int {
+    let req = new Req(0)
+    let f = (): Void => {
+        let act = -1
+        switch req.actionKind() {
+            case .Click:
+                act = 0
+                pass;
+            case .Focus:
+                act = 1
+                pass;
+            case .SetValue:
+                act = 4
+                pass;
+            default:
+                act = -1
+                pass;
+        }
+        println!(act)
+    }
+    f()
+    return 0
+}
+"#;
+    let m = compile(src);
+    let closure = m
+        .functions
+        .iter()
+        .find(|f| f.name.contains("closure#"))
+        .expect("closure function");
+    let has_enum_switch = closure.blocks.iter().any(|b| {
+        matches!(b.term, lir::instr::Terminator::Switch { ref cases, .. } if cases
+            .iter()
+            .any(|(p, _)| matches!(p, lir::instr::SwitchPat::Enum { .. })))
+    });
+    assert!(has_enum_switch, "closure switch over enum patterns missing");
+    let mut offenders = Vec::new();
+    for f in &m.functions {
+        for b in &f.blocks {
+            for ins in &b.instrs {
+                if let lir::instr::Instr::Copy { dst, src, .. } = ins {
+                    let dt = f.locals.get(*dst as usize);
+                    let st = f.locals.get(*src as usize);
+                    let mixed = matches!((dt, st), (Some(lir::instr::LirType::Enum(_)), Some(lir::instr::LirType::Obj(_))))
+                        || matches!((dt, st), (Some(lir::instr::LirType::Obj(_)), Some(lir::instr::LirType::Enum(_))));
+                    if mixed {
+                        offenders.push(format!("{}: Copy {dt:?} <- {st:?}", f.name));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "mixed Obj/Enum copies emitted: {offenders:?}"
+    );
+}
+
+#[test]
+fn pending_action_from_handle_obj_emits_no_mixed_copy() {
+    let src = r#"
+pub class StrHdl {
+    let handle: Int
+    init(h: Int) { this.handle = h }
+}
+pub class PendingAction {
+    let node: Int
+    let act: Int
+    let text: String
+    init(nodeId: Int, action: Int, value: String) {
+        this.node = nodeId
+        this.act = action
+        this.text = value
+    }
+}
+pub class Holder {
+    let pendingActions: Array<PendingAction> = []
+}
+pub class Req {
+    let handle: Int
+    init(h: Int) { this.handle = h }
+    fn dataText(): StrHdl { return new StrHdl(this.handle) }
+    fn targetNodeId(): Int { return this.handle }
+}
+fn make(req: Req, holder: Holder): Void {
+    let f = (request: Req): Void => {
+        let node = request.targetNodeId() - 1
+        holder.pendingActions.push(new PendingAction(node, 0, request.dataText()))
+    }
+    f(req)
+}
+fn Main(): Int {
+    make(new Req(0), new Holder())
+    return 0
+}
+"#;
+    let mut m = compile(src);
+    lir::opt::optimize_lir(&mut m, 1, "Main");
+    let mut offenders = Vec::new();
+    for f in &m.functions {
+        for b in &f.blocks {
+            for ins in &b.instrs {
+                if let lir::instr::Instr::Copy { dst, src, .. } = ins {
+                    let dt = f.locals.get(*dst as usize);
+                    let st = f.locals.get(*src as usize);
+                    let is_obj = |t: Option<&lir::instr::LirType>| {
+                        matches!(t, Some(lir::instr::LirType::Obj(_)))
+                    };
+                    let ok_other = |t: Option<&lir::instr::LirType>| {
+                        matches!(
+                            t,
+                            Some(lir::instr::LirType::Obj(_))
+                                | Some(lir::instr::LirType::Any)
+                                | Some(lir::instr::LirType::Null)
+                                | None
+                        )
+                    };
+                    if (is_obj(dt) && !ok_other(st)) || (is_obj(st) && !ok_other(dt)) {
+                        offenders.push(format!("{}: Copy {dt:?} <- {st:?}", f.name));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "mixed object copies emitted: {offenders:?}"
     );
 }
 
@@ -175,15 +317,14 @@ fn enum_nonexhaustive_fails() {
 
 #[test]
 fn enum_arity_checked() {
-    let code = lower_err("enum Option<T> { None, Some(T) } fn F(): Int { let x = Some(1, 2) return 0 }");
+    let code =
+        lower_err("enum Option<T> { None, Some(T) } fn F(): Int { let x = Some(1, 2) return 0 }");
     assert_eq!(code, diagnostics::Code::E108);
 }
 
 #[test]
 fn tuple_for_lowes() {
-    let m = compile(
-        "fn F(p: Array): Int { let t = 0 for (a, b) in p { t += 1 } return t }",
-    );
+    let m = compile("fn F(p: Array): Int { let t = 0 for (a, b) in p { t += 1 } return t }");
     assert!(m.functions[0].blocks.len() > 3);
 }
 
@@ -232,40 +373,74 @@ const SECRET: &str = "class Point { let x: Int; private let secret: Int; init(x:
 
 #[test]
 fn internal_access_needs_no_modifier() {
-    compile(&format!("{SECRET} fn Main(): Int {{ let pt = new Point(1, 2); return pt.x; }}"));
+    compile(&format!(
+        "{SECRET} fn Main(): Int {{ let pt = new Point(1, 2); return pt.x; }}"
+    ));
 }
 
 #[test]
 fn private_read_inside_class_ok() {
-    compile(&format!("{SECRET} fn Main(): Int {{ let pt = new Point(1, 2); return pt.get(); }}"));
+    compile(&format!(
+        "{SECRET} fn Main(): Int {{ let pt = new Point(1, 2); return pt.get(); }}"
+    ));
 }
 
 #[test]
 fn private_field_read_outside_fails() {
-    let code = lower_err(&format!("{SECRET} fn Main(): Int {{ let pt = new Point(1, 2); return pt.secret; }}"));
+    let code = lower_err(&format!(
+        "{SECRET} fn Main(): Int {{ let pt = new Point(1, 2); return pt.secret; }}"
+    ));
     assert_eq!(code, diagnostics::Code::E203);
 }
 
 #[test]
 fn private_field_write_outside_fails() {
-    let code = lower_err(&format!("{SECRET} fn Main(): Int {{ let pt = new Point(1, 2); pt.secret = 9; return 0; }}"));
+    let code = lower_err(&format!(
+        "{SECRET} fn Main(): Int {{ let pt = new Point(1, 2); pt.secret = 9; return 0; }}"
+    ));
     assert_eq!(code, diagnostics::Code::E203);
 }
 
 #[test]
 fn private_method_call_outside_fails() {
-    let code = lower_err("class A { private fn hid(): Int { return 1 } } fn Main(): Int { let a = new A(); return a.hid(); }");
+    let code = lower_err(
+        "class A { private fn hid(): Int { return 1 } } fn Main(): Int { let a = new A(); return a.hid(); }",
+    );
     assert_eq!(code, diagnostics::Code::E203);
 }
 
 #[test]
 fn private_method_call_inside_ok() {
-    compile("class A { private fn hid(): Int { return 1 } fn show(): Int { return this.hid(); } } fn Main(): Int { let a = new A(); return a.show(); }");
+    compile(
+        "class A { private fn hid(): Int { return 1 } fn show(): Int { return this.hid(); } } fn Main(): Int { let a = new A(); return a.show(); }",
+    );
 }
 
 #[test]
 fn public_member_access_ok() {
     compile("class A { public let x: Int; } fn Main(): Int { let a = new A(); return a.x; }");
+}
+
+#[test]
+fn unknown_static_member_names_type_and_member() {
+    let src = "pub struct Features { let a: Int; let b: Int } fn Main(): Int { let f = Features.default_(); return f.a; }";
+    let m = support::resolve_for_lowering(src);
+    let e = lower::lower(&m).expect_err("missing static member must fail");
+    assert_eq!(e.code, diagnostics::Code::E108);
+    assert!(e.message.contains("default_"), "{}", e.message);
+    assert!(e.message.contains("Features"), "{}", e.message);
+    assert!(!e.message.contains("unknown `"), "{}", e.message);
+    let span = e.span.expect("diagnostic span");
+    let member_start = src.find("default_").expect("member in source") as u32;
+    assert_eq!(span.start, member_start, "{}", e.message);
+    assert_eq!(span.end, member_start + "default_".len() as u32);
+}
+
+#[test]
+fn static_member_call_on_struct_lowers() {
+    compile(
+        "pub struct Features { let a: Int; let b: Int; static fn default_(): Features { return Features(3, 4); } } fn Main(): Int { let f = Features.default_(); return f.a; }",
+    );
 }
 
 #[test]
@@ -277,7 +452,12 @@ fn array_literal_typed() {
     for b in &m.functions[0].blocks {
         for i in &b.instrs {
             match i {
-                Instr::ArrayNew { dst: _, cap, elem_size, .. } => {
+                Instr::ArrayNew {
+                    dst: _,
+                    cap,
+                    elem_size,
+                    ..
+                } => {
                     saw_new = true;
                     assert_eq!((*cap, *elem_size), (2, 8));
                 }
@@ -347,8 +527,14 @@ fn array_index_get_set() {
 
 #[test]
 fn array_dtor_synthesized_for_objects() {
-    let m = compile("class B { let v: Int; init(v: Int) { this.v = v; } } fn F(): Int { let a = [new B(1)]; return 0; }");
-    assert!(m.array_dtors.values().any(|id| m.functions[*id].name.starts_with("__arrdtor_")));
+    let m = compile(
+        "class B { let v: Int; init(v: Int) { this.v = v; } } fn F(): Int { let a = [new B(1)]; return 0; }",
+    );
+    assert!(
+        m.array_dtors
+            .values()
+            .any(|id| m.functions[*id].name.starts_with("__arrdtor_"))
+    );
 }
 
 #[test]
@@ -405,8 +591,14 @@ fn float_int_conversions() {
     for b in &m.functions[0].blocks {
         for i in &b.instrs {
             match i {
-                Instr::Convert { kind: ConvertKind::IntToFloat(FloatKind::Strict), .. } => saw_to_float = true,
-                Instr::Convert { kind: ConvertKind::FloatToInt, .. } => saw_to_int = true,
+                Instr::Convert {
+                    kind: ConvertKind::IntToFloat(FloatKind::Strict),
+                    ..
+                } => saw_to_float = true,
+                Instr::Convert {
+                    kind: ConvertKind::FloatToInt,
+                    ..
+                } => saw_to_int = true,
                 _ => {}
             }
         }
@@ -416,20 +608,31 @@ fn float_int_conversions() {
 
 #[test]
 fn float_fast_mix_rejected() {
-    assert_eq!(lower_err("fn F(a: Float, b: FastFloat): Float { return a + b }"), diagnostics::Code::E305);
+    assert_eq!(
+        lower_err("fn F(a: Float, b: FastFloat): Float { return a + b }"),
+        diagnostics::Code::E305
+    );
 }
 
 #[test]
 fn float_literal_method_base() {
     let m = compile("fn F(): Float { return 2.0.asFast(); }");
-    assert!(m.functions[0].blocks.iter().flat_map(|b| b.instrs.iter()).any(|i| matches!(i, lir::instr::Instr::Copy { .. })));
+    assert!(
+        m.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .any(|i| matches!(i, lir::instr::Instr::Copy { .. }))
+    );
 }
 
 #[test]
 fn enum_dtor_synthesized_for_owned_payload() {
     let m = compile("enum Msg { Blank, Text(Str) } fn F(): Int { return 0; }");
     let ei = m.enums.iter().position(|e| e.name == "Msg").unwrap();
-    let id = m.enums[ei].dtor.expect("enum with Str payload needs a dtor");
+    let id = m.enums[ei]
+        .dtor
+        .expect("enum with Str payload needs a dtor");
     assert!(m.functions[id].name.starts_with("__enum_dtor_"));
 }
 
@@ -443,12 +646,24 @@ fn enum_dtor_skipped_for_plain_payload() {
 #[test]
 fn enum_tag_and_payload_lowered() {
     use lir::instr::Instr;
-    let m = compile("enum Msg { Blank, Text(Str) } fn Len(m: Msg): Int { switch m { case .Blank: return 0; case .Text(t): return 1; } }");
+    let m = compile(
+        "enum Msg { Blank, Text(Str) } fn Len(m: Msg): Int { switch m { case .Blank: return 0; case .Text(t): return 1; } }",
+    );
     let f = m.functions.iter().find(|f| f.name == "Len").unwrap();
-    assert!(f.blocks.iter().flat_map(|b| b.instrs.iter()).any(|i| matches!(i, Instr::EnumPayload { .. })));
+    assert!(
+        f.blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .any(|i| matches!(i, Instr::EnumPayload { .. }))
+    );
     let ei = m.enums.iter().position(|e| e.name == "Msg").unwrap();
     let dtor = &m.functions[m.enums[ei].dtor.unwrap()];
-    assert!(dtor.blocks.iter().flat_map(|b| b.instrs.iter()).any(|i| matches!(i, Instr::EnumTag { .. })));
+    assert!(
+        dtor.blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .any(|i| matches!(i, Instr::EnumTag { .. }))
+    );
 }
 
 #[test]
@@ -459,7 +674,12 @@ fn float_field_arith_stays_float() {
     let mut saw_float_add = false;
     for b in &f.blocks {
         for i in &b.instrs {
-            if let Instr::Arith { op: ArithOp::Add, kind: NumKind::Float(_), .. } = i {
+            if let Instr::Arith {
+                op: ArithOp::Add,
+                kind: NumKind::Float(_),
+                ..
+            } = i
+            {
                 saw_float_add = true;
             }
         }
@@ -472,7 +692,8 @@ fn thread_spawn_join_lower() {
     use lir::instr::Instr;
     let dir = crate::scratch::dir("lir");
     std::fs::write(dir.join("main.rnx"), "fn worker(): Int { return 1; } fn Main(): Int { let h = Thread.spawn(worker); return h.join().unwrap(); }").unwrap();
-    let g = frontend::modules::ModuleGraph::build(&dir.join("main.rnx")).unwrap_or_else(|e| panic!("{e}"));
+    let g = frontend::modules::ModuleGraph::build(&dir.join("main.rnx"))
+        .unwrap_or_else(|e| panic!("{e}"));
     let mut m = g.resolve().unwrap_or_else(|e| panic!("{e}"));
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
@@ -538,7 +759,10 @@ fn pushed_thread_array_element_join_is_static() {
         "fn worker(): Int { return 1; }\nfn Main(): Int {\n    let hs: Array<Thread> = [];\n    hs.push(Thread.spawn((): Int => worker()));\n    let r = hs[0].join();\n    return 0;\n}\n",
         "lir-thread-array",
     );
-    assert!(main_dyns(&m).is_empty(), "array element join must not stay dynamic");
+    assert!(
+        main_dyns(&m).is_empty(),
+        "array element join must not stay dynamic"
+    );
     assert!(
         main_array_locals(&m).contains(&LirType::Array(Box::new(LirType::I64))),
         "bare `Thread` names the raw handle: {:?}",
@@ -553,7 +777,10 @@ fn imported_thread_array_element_join_is_static() {
         "import { Thread } from \"@std/sync\";\nfn worker(): Int { return 1; }\nfn Main(): Int {\n    let hs: Array<Thread> = [];\n    hs.push(Thread.spawn(worker));\n    let r = hs[0].join();\n    return 0;\n}\n",
         "lir-imported-thread-array",
     );
-    assert!(main_dyns(&m).is_empty(), "imported Thread array element join must not stay dynamic");
+    assert!(
+        main_dyns(&m).is_empty(),
+        "imported Thread array element join must not stay dynamic"
+    );
     assert!(
         main_array_locals(&m).contains(&LirType::Array(Box::new(LirType::Obj(
             "std.sync.Thread".to_string()
@@ -570,7 +797,10 @@ fn class_array_element_method_is_static() {
         "class Box { let n: Int = 0; fn get(): Int { return this.n; } }\nfn Main(): Int {\n    let xs: Array<Box> = [];\n    xs.push(new Box());\n    let i = 0;\n    return xs[i].get();\n}\n",
         "lir-class-array",
     );
-    assert!(main_dyns(&m).is_empty(), "class array element method must not stay dynamic");
+    assert!(
+        main_dyns(&m).is_empty(),
+        "class array element method must not stay dynamic"
+    );
     assert!(
         main_array_locals(&m).contains(&LirType::Array(Box::new(LirType::Obj("Box".to_string())))),
         "{:?}",
@@ -584,7 +814,11 @@ fn untyped_empty_array_element_call_stays_dynamic() {
         "class Box { let n: Int = 0; fn get(): Int { return this.n; } }\nfn Main(): Int {\n    let xs = [];\n    xs.push(new Box());\n    return xs[0].get();\n}\n",
         "lir-untyped-array",
     );
-    assert_eq!(main_dyns(&m), vec!["get".to_string()], "bare `[]` stays `Array<Any>`");
+    assert_eq!(
+        main_dyns(&m),
+        vec!["get".to_string()],
+        "bare `[]` stays `Array<Any>`"
+    );
 }
 
 #[test]
@@ -598,7 +832,11 @@ fn enum_eq_compares_tags() {
         for i in &b.instrs {
             match i {
                 Instr::EnumTag { .. } => saw_tag += 1,
-                Instr::Cmp { op: CmpOp::Eq, kind: NumKind::Int, .. } => saw_cmp = true,
+                Instr::Cmp {
+                    op: CmpOp::Eq,
+                    kind: NumKind::Int,
+                    ..
+                } => saw_cmp = true,
                 _ => {}
             }
         }
@@ -612,15 +850,27 @@ fn void_fn_implicit_return_terminates_cleanly() {
     let m = compile("fn Main() { println!(\"hi\") }");
     let f = m.functions.iter().find(|f| f.name == "Main").unwrap();
     assert!(!f.blocks.is_empty());
-    assert!(f.blocks.iter().all(|b| matches!(b.term, lir::instr::Terminator::Ret(_))));
-    assert!(f.blocks.iter().all(|b| !matches!(b.term, lir::instr::Terminator::Unreachable { .. })));
+    assert!(
+        f.blocks
+            .iter()
+            .all(|b| matches!(b.term, lir::instr::Terminator::Ret(_)))
+    );
+    assert!(
+        f.blocks
+            .iter()
+            .all(|b| !matches!(b.term, lir::instr::Terminator::Unreachable { .. }))
+    );
 }
 
 #[test]
 fn throw_terminated_fn_has_no_synthetic_trap() {
     let m = compile("fn Main() { throw 0 }");
     let f = m.functions.iter().find(|f| f.name == "Main").unwrap();
-    assert!(f.blocks.iter().all(|b| !matches!(b.term, lir::instr::Terminator::Unreachable { .. })));
+    assert!(
+        f.blocks
+            .iter()
+            .all(|b| !matches!(b.term, lir::instr::Terminator::Unreachable { .. }))
+    );
 }
 
 #[test]
@@ -653,9 +903,15 @@ fn verify_rejects_spanless_unreachable() {
         is_pub: false,
         is_closure: false,
         locals: vec![],
-        blocks: vec![Block { instrs: vec![], term: Terminator::Unreachable { span: UNKNOWN_SPAN } }],
+        blocks: vec![Block {
+            instrs: vec![],
+            term: Terminator::Unreachable { span: UNKNOWN_SPAN },
+        }],
     };
-    let m = lir::instr::Module { functions: vec![f], ..Default::default() };
+    let m = lir::instr::Module {
+        functions: vec![f],
+        ..Default::default()
+    };
     let diags = verify::verify(&m);
     assert!(diags.iter().any(|d| d.code == diagnostics::Code::E108));
 }
@@ -761,7 +1017,10 @@ fn Main(): Int { let n = F { return 1 } return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "return cannot leave a collection block");
+    assert!(
+        lower::lower(&m).is_err(),
+        "return cannot leave a collection block"
+    );
 }
 
 #[test]
@@ -773,7 +1032,10 @@ fn Main(): Int { let n = F { defer { } 1 } return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "defer cannot live in a collection block");
+    assert!(
+        lower::lower(&m).is_err(),
+        "defer cannot live in a collection block"
+    );
 }
 
 #[test]
@@ -785,7 +1047,10 @@ fn Main(): Int { let n = F { throw 1 } return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "throw cannot leave a collection block");
+    assert!(
+        lower::lower(&m).is_err(),
+        "throw cannot leave a collection block"
+    );
 }
 
 #[test]
@@ -819,7 +1084,10 @@ fn Main(): Int { let n = F { title: { 1 } 2 } return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "slot element must match its own array");
+    assert!(
+        lower::lower(&m).is_err(),
+        "slot element must match its own array"
+    );
 }
 
 #[test]
@@ -835,7 +1103,10 @@ fn Main(): Int {
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "Array<Any> cannot be spread into Array<String>");
+    assert!(
+        lower::lower(&m).is_err(),
+        "Array<Any> cannot be spread into Array<String>"
+    );
 }
 
 #[test]
@@ -863,7 +1134,10 @@ fn Main(): Int { let n = F { title: { "a" } 1 } return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "a slot must name an array parameter");
+    assert!(
+        lower::lower(&m).is_err(),
+        "a slot must name an array parameter"
+    );
 }
 
 #[test]
@@ -875,7 +1149,10 @@ fn Main(): Int { let n = F { children: { 1 } 2 } return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "children cannot be both unnamed and named");
+    assert!(
+        lower::lower(&m).is_err(),
+        "children cannot be both unnamed and named"
+    );
 }
 
 #[test]
@@ -887,7 +1164,10 @@ fn Main(): Int { let n = F { 1 } return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "generic collection arrays are rejected");
+    assert!(
+        lower::lower(&m).is_err(),
+        "generic collection arrays are rejected"
+    );
 }
 
 #[test]
@@ -900,7 +1180,10 @@ fn Main(): Int { let n = F { risky() } return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "throwing calls are rejected in collection blocks");
+    assert!(
+        lower::lower(&m).is_err(),
+        "throwing calls are rejected in collection blocks"
+    );
 }
 
 #[test]
@@ -970,7 +1253,10 @@ fn generic_construction_selects_specialized_class() {
   return 0
 }}"
     ));
-    assert_eq!(constructed_classes(&m, "Main"), ["CountingInt64", "CountingInt64"]);
+    assert_eq!(
+        constructed_classes(&m, "Main"),
+        ["CountingInt64", "CountingInt64"]
+    );
 }
 
 #[test]
@@ -1015,13 +1301,20 @@ fn annotated_local_uses_the_specialized_class() {
         .flat_map(|b| b.instrs.iter())
         .filter_map(|instr| match instr {
             lir::instr::Instr::Call { target, .. } => match target {
-                lir::instr::CallTarget::Fn(index) => m.functions.get(*index).map(|f| f.name.clone()),
+                lir::instr::CallTarget::Fn(index) => {
+                    m.functions.get(*index).map(|f| f.name.clone())
+                }
                 _ => None,
             },
             _ => None,
         })
         .collect();
-    assert!(calls.iter().any(|name| name.contains("CountingInt64.value")), "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .any(|name| name.contains("CountingInt64.value")),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -1041,13 +1334,20 @@ fn Main(): Int {{
         .flat_map(|b| b.instrs.iter())
         .filter_map(|instr| match instr {
             lir::instr::Instr::Call { target, .. } => match target {
-                lir::instr::CallTarget::Fn(index) => m.functions.get(*index).map(|f| f.name.clone()),
+                lir::instr::CallTarget::Fn(index) => {
+                    m.functions.get(*index).map(|f| f.name.clone())
+                }
                 _ => None,
             },
             _ => None,
         })
         .collect();
-    assert!(calls.iter().any(|name| name.contains("CountingInt64.value")), "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .any(|name| name.contains("CountingInt64.value")),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -1093,7 +1393,10 @@ fn Main(): Int { let n = F { new C() } return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "throwing constructors are rejected");
+    assert!(
+        lower::lower(&m).is_err(),
+        "throwing constructors are rejected"
+    );
 }
 
 #[test]
@@ -1111,7 +1414,10 @@ fn Main(): Int {
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "break cannot leave a collection block");
+    assert!(
+        lower::lower(&m).is_err(),
+        "break cannot leave a collection block"
+    );
 }
 
 #[test]
@@ -1134,7 +1440,10 @@ fn Main(): Int {
         .flat_map(|b| b.instrs.iter())
         .filter(|i| matches!(i, lir::instr::Instr::Release { .. }))
         .count();
-    assert!(releases >= 3, "boxed Any elements release their temporaries");
+    assert!(
+        releases >= 3,
+        "boxed Any elements release their temporaries"
+    );
 }
 
 #[test]
@@ -1150,7 +1459,10 @@ fn Main(): Int { let b = new Box(); let n = F { b.boom() }; return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "throwing extensions are rejected");
+    assert!(
+        lower::lower(&m).is_err(),
+        "throwing extensions are rejected"
+    );
 }
 
 #[test]
@@ -1179,7 +1491,10 @@ fn Main(): Int { let b: Box? = new Box(); let n = F { b?.boom() }; return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "throwing optional calls are rejected");
+    assert!(
+        lower::lower(&m).is_err(),
+        "throwing optional calls are rejected"
+    );
 }
 
 #[test]
@@ -1199,7 +1514,10 @@ fn Main(): Int { let s = new Sub(); let n = F { s.go() }; return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "throwing inherited calls are rejected");
+    assert!(
+        lower::lower(&m).is_err(),
+        "throwing inherited calls are rejected"
+    );
 }
 
 #[test]
@@ -1215,7 +1533,10 @@ fn Main(): Int {
     let lens = count_instrs(&m, |i| matches!(i, lir::instr::Instr::ArrayLen { .. }));
     let pushes = count_instrs(&m, |i| matches!(i, lir::instr::Instr::ArrayPush { .. }));
     assert!(lens >= 1, "spread reads the source length");
-    assert!(pushes >= 3, "spread loop and explicit element push into the block array");
+    assert!(
+        pushes >= 3,
+        "spread loop and explicit element push into the block array"
+    );
 }
 
 #[test]
@@ -1232,7 +1553,10 @@ fn Main(): Int { let o: Op = new Add(); let n = F { o.run() }; return n }"#,
     .expect("parse");
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
-    assert!(lower::lower(&m).is_err(), "throwing interface calls are rejected");
+    assert!(
+        lower::lower(&m).is_err(),
+        "throwing interface calls are rejected"
+    );
 }
 
 #[test]

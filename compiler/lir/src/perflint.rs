@@ -1,6 +1,6 @@
 use crate::accum::{self, LoopFacts};
 use crate::instr::*;
-use crate::licm::DominatorTree;
+use crate::licm::{BlockSet, DominatorTree};
 use crate::opt::{instr_dst, instr_reads, term_reads};
 use diagnostics::{Code, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,8 +69,18 @@ pub struct PerfLint {
 }
 
 pub fn lint_module(module: &Module) -> Vec<PerfLint> {
+    let cache: Vec<std::sync::Mutex<Option<crate::licm::CfgFacts>>> = (0..module.functions.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    lint_module_with_cache(module, &cache)
+}
+
+pub fn lint_module_with_cache(
+    module: &Module,
+    cache: &[std::sync::Mutex<Option<crate::licm::CfgFacts>>],
+) -> Vec<PerfLint> {
     let mut out: Vec<PerfLint> = Vec::new();
-    for func in &module.functions {
+    for (fi, func) in module.functions.iter().enumerate() {
         for receipt in module
             .transform_receipts
             .iter()
@@ -127,7 +137,15 @@ pub fn lint_module(module: &Module) -> Vec<PerfLint> {
                 hint,
             });
         }
-        out.extend(lint_search_and_accum(func));
+        let search_lints = match cache.get(fi) {
+            Some(slot) => {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                let facts = crate::licm::CfgFacts::ensure(&mut guard, func);
+                lint_search_and_accum(func, facts)
+            }
+            None => lint_search_and_accum(func, &crate::licm::CfgFacts::compute(func)),
+        };
+        out.extend(search_lints);
     }
     out.sort_by(|a, b| {
         a.func
@@ -190,34 +208,32 @@ fn counted_trip(cl: &crate::bce::CountedLoop) -> Option<i64> {
     match &cl.init {
         crate::bce::InitExpr::Const(c) => {
             let trip = cl.bound.checked_sub(*c)?;
-            if trip >= 1 {
-                Some(trip)
-            } else {
-                None
-            }
+            if trip >= 1 { Some(trip) } else { None }
         }
         _ => None,
     }
 }
 
-fn block_instr_count(func: &Function, blocks: &BTreeSet<BlockId>) -> usize {
+fn block_instr_count(func: &Function, blocks: &BlockSet) -> usize {
     let mut n = 0usize;
     for b in blocks {
-        n += func.blocks.get(*b).map(|x| x.instrs.len()).unwrap_or(0);
+        n += func.blocks.get(b).map(|x| x.instrs.len()).unwrap_or(0);
     }
     n
 }
 
 fn has_conditional_exit(func: &Function, inner: &crate::bce::CountedLoop) -> bool {
     for b in &inner.blocks {
-        if *b == inner.header {
+        if b == inner.header {
             continue;
         }
-        let block = match func.blocks.get(*b) {
+        let block = match func.blocks.get(b) {
             Some(x) => x,
             None => return false,
         };
-        if let Terminator::BrIf { then_bb, else_bb, .. } = &block.term
+        if let Terminator::BrIf {
+            then_bb, else_bb, ..
+        } = &block.term
             && (!inner.blocks.contains(then_bb) || !inner.blocks.contains(else_bb))
         {
             return true;
@@ -239,8 +255,8 @@ fn scan_side(
     if !inner.blocks.contains(&db) {
         return None;
     }
-    let dominates = (db == cmp_block && di < cmp_idx)
-        || (db != cmp_block && dom.dominates(db, cmp_block));
+    let dominates =
+        (db == cmp_block && di < cmp_idx) || (db != cmp_block && dom.dominates(db, cmp_block));
     if !dominates {
         return None;
     }
@@ -273,7 +289,9 @@ fn invariant_side(
         None => return false,
     };
     match func.blocks.get(db).and_then(|b| b.instrs.get(di)) {
-        Some(Instr::Const { lit: Lit::Int(_), .. }) => true,
+        Some(Instr::Const {
+            lit: Lit::Int(_), ..
+        }) => true,
         Some(_) => {
             if inner.blocks.contains(&db) {
                 return false;
@@ -292,33 +310,43 @@ struct ScanCompare {
     is_str: bool,
 }
 
-fn inner_scan_compare(
-    func: &Function,
-    inner: &crate::bce::CountedLoop,
-) -> Option<ScanCompare> {
+fn inner_scan_compare(func: &Function, inner: &crate::bce::CountedLoop) -> Option<ScanCompare> {
     let mut found: Option<ScanCompare> = None;
-    let mut ordered: Vec<BlockId> = inner.blocks.iter().copied().collect();
+    let mut ordered: Vec<BlockId> = inner.blocks.iter().collect();
     ordered.sort();
     for b in ordered {
         let count = func.blocks.get(b).map(|x| x.instrs.len()).unwrap_or(0);
         for ii in 0..count {
             let ins = func.blocks.get(b)?.instrs.get(ii)?;
             let cand = match ins {
-                Instr::Cmp { span, op: CmpOp::Eq, kind: NumKind::Int, lhs, rhs, .. } => {
-                    Some(ScanCompare { span: *span, site: (b, ii), lhs: *lhs, rhs: *rhs, is_str: false })
-                }
+                Instr::Cmp {
+                    span,
+                    op: CmpOp::Eq,
+                    kind: NumKind::Int,
+                    lhs,
+                    rhs,
+                    ..
+                } => Some(ScanCompare {
+                    span: *span,
+                    site: (b, ii),
+                    lhs: *lhs,
+                    rhs: *rhs,
+                    is_str: false,
+                }),
                 Instr::Cmp { op: CmpOp::Eq, .. } => return None,
-                Instr::Call { span, dsts, target: CallTarget::Builtin(name), args, .. }
-                    if name == "streq" && args.len() == 2 && dsts.len() == 1 =>
-                {
-                    Some(ScanCompare {
-                        span: *span,
-                        site: (b, ii),
-                        lhs: args[0],
-                        rhs: args[1],
-                        is_str: true,
-                    })
-                }
+                Instr::Call {
+                    span,
+                    dsts,
+                    target: CallTarget::Builtin(name),
+                    args,
+                    ..
+                } if name == "streq" && args.len() == 2 && dsts.len() == 1 => Some(ScanCompare {
+                    span: *span,
+                    site: (b, ii),
+                    lhs: args[0],
+                    rhs: args[1],
+                    is_str: true,
+                }),
                 _ => None,
             };
             if cand.is_some() {
@@ -333,14 +361,16 @@ fn inner_scan_compare(
 }
 
 fn inner_scan_veto(func: &Function, inner: &crate::bce::CountedLoop) -> bool {
-    let mut ordered: Vec<BlockId> = inner.blocks.iter().copied().collect();
+    let mut ordered: Vec<BlockId> = inner.blocks.iter().collect();
     ordered.sort();
     for b in ordered {
         let count = func.blocks.get(b).map(|x| x.instrs.len()).unwrap_or(0);
         for ii in 0..count {
             match func.blocks.get(b).and_then(|x| x.instrs.get(ii)) {
-                Some(Instr::Call { target: CallTarget::Builtin(name), .. })
-                    if name == "streq" || is_indexof_builtin(name) => {}
+                Some(Instr::Call {
+                    target: CallTarget::Builtin(name),
+                    ..
+                }) if name == "streq" || is_indexof_builtin(name) => {}
                 Some(Instr::Call { .. }) => return true,
                 _ => {}
             }
@@ -391,11 +421,7 @@ fn match_inner_scan(
         "string"
     } else {
         match func.locals.get(arr as usize) {
-            Some(LirType::Array(inner_ty))
-                if matches!(inner_ty.as_ref(), LirType::Str) =>
-            {
-                "string"
-            }
+            Some(LirType::Array(inner_ty)) if matches!(inner_ty.as_ref(), LirType::Str) => "string",
             _ => "array",
         }
     };
@@ -411,14 +437,19 @@ fn match_inner_scan(
     })
 }
 
-fn iv_forward_reach(func: &Function, outer: &crate::bce::CountedLoop) -> BTreeSet<Local> {
-    let mut set: BTreeSet<Local> = BTreeSet::from([outer.iv]);
-    let mut ordered: Vec<BlockId> = outer.blocks.iter().copied().collect();
+fn iv_forward_reach(func: &Function, outer: &crate::bce::CountedLoop) -> Vec<bool> {
+    let mut set = vec![false; func.locals.len()];
+    let mut set_len = 0usize;
+    if (outer.iv as usize) < set.len() {
+        set[outer.iv as usize] = true;
+        set_len = 1;
+    }
+    let mut ordered: Vec<BlockId> = outer.blocks.iter().collect();
     ordered.sort();
     let mut tmp: Vec<Local> = Vec::new();
     let mut dsts: Vec<Local> = Vec::new();
     loop {
-        let before = set.len();
+        let before = set_len;
         for b in &ordered {
             let count = func.blocks.get(*b).map(|x| x.instrs.len()).unwrap_or(0);
             for ii in 0..count {
@@ -428,7 +459,7 @@ fn iv_forward_reach(func: &Function, outer: &crate::bce::CountedLoop) -> BTreeSe
                 };
                 tmp.clear();
                 instr_reads(ins, &mut tmp);
-                if tmp.iter().any(|l| set.contains(l)) {
+                if tmp.iter().any(|l| (*l as usize) < set.len() && set[*l as usize]) {
                     dsts.clear();
                     match ins {
                         Instr::Call { dsts: d, err, .. } => {
@@ -442,12 +473,15 @@ fn iv_forward_reach(func: &Function, outer: &crate::bce::CountedLoop) -> BTreeSe
                         }
                     }
                     for d in &dsts {
-                        set.insert(*d);
+                        if (*d as usize) < set.len() && !set[*d as usize] {
+                            set[*d as usize] = true;
+                            set_len += 1;
+                        }
                     }
                 }
             }
         }
-        if set.len() == before {
+        if set_len == before {
             break;
         }
     }
@@ -458,29 +492,32 @@ fn match_indexof(
     func: &Function,
     outer: &crate::bce::CountedLoop,
     outer_trip: i64,
-    skip_blocks: &BTreeSet<BlockId>,
+    skip_blocks: &[bool],
 ) -> Vec<PerfLint> {
     let mut out = Vec::new();
     if outer_trip < P202_INDEXOF_MIN_OUTER {
         return out;
     }
     let varying = iv_forward_reach(func, outer);
-    let mut ordered: Vec<BlockId> = outer.blocks.iter().copied().collect();
+    let mut ordered: Vec<BlockId> = outer.blocks.iter().collect();
     ordered.sort();
     for b in ordered {
-        if skip_blocks.contains(&b) {
+        if b < skip_blocks.len() && skip_blocks[b] {
             continue;
         }
         let count = func.blocks.get(b).map(|x| x.instrs.len()).unwrap_or(0);
         for ii in 0..count {
             match func.blocks.get(b).and_then(|x| x.instrs.get(ii)) {
-                Some(Instr::Call { span, target: CallTarget::Builtin(name), args, .. })
-                    if is_indexof_builtin(name) =>
-                {
+                Some(Instr::Call {
+                    span,
+                    target: CallTarget::Builtin(name),
+                    args,
+                    ..
+                }) if is_indexof_builtin(name) => {
                     if *span == UNKNOWN_SPAN {
                         continue;
                     }
-                    if args.iter().any(|a| varying.contains(a)) {
+                    if args.iter().any(|a| (*a as usize) < varying.len() && varying[*a as usize]) {
                         out.push(PerfLint {
                             func: String::new(),
                             code: PerfCode::P202,
@@ -502,7 +539,7 @@ fn match_indexof(
 fn concat_rebuild_span(
     func: &Function,
     maps: &FuncMaps,
-    blocks: &BTreeSet<BlockId>,
+    blocks: &BlockSet,
     acc: Local,
     start: Local,
 ) -> Option<Span> {
@@ -514,7 +551,13 @@ fn concat_rebuild_span(
             Instr::Copy { dst, src, .. } if *dst == cur => {
                 cur = *src;
             }
-            Instr::Concat { span, dst, lhs, rhs, .. } if *dst == cur => {
+            Instr::Concat {
+                span,
+                dst,
+                lhs,
+                rhs,
+                ..
+            } if *dst == cur => {
                 if !blocks.contains(&db) || *span == UNKNOWN_SPAN {
                     return None;
                 }
@@ -523,9 +566,13 @@ fn concat_rebuild_span(
                 }
                 return None;
             }
-            Instr::Call { span, dsts, target: CallTarget::Builtin(name), args, .. }
-                if name == "__rnx_string_concat" && dsts.len() == 1 && dsts[0] == cur =>
-            {
+            Instr::Call {
+                span,
+                dsts,
+                target: CallTarget::Builtin(name),
+                args,
+                ..
+            } if name == "__rnx_string_concat" && dsts.len() == 1 && dsts[0] == cur => {
                 if !blocks.contains(&db) || *span == UNKNOWN_SPAN {
                     return None;
                 }
@@ -540,8 +587,10 @@ fn concat_rebuild_span(
     None
 }
 
-fn used_outside(maps: &FuncMaps, local: Local, blocks: &BTreeSet<BlockId>) -> bool {
-    sites_of(&maps.uses, local).iter().any(|(b, _)| !blocks.contains(b))
+fn used_outside(maps: &FuncMaps, local: Local, blocks: &BlockSet) -> bool {
+    sites_of(&maps.uses, local)
+        .iter()
+        .any(|(b, _)| !blocks.contains(b))
 }
 
 fn match_concat_accum(
@@ -583,11 +632,11 @@ fn match_concat_accum(
         let start = match func.blocks.get(ib).and_then(|b| b.instrs.get(ii)) {
             Some(Instr::Copy { dst, src, .. }) if *dst == acc => *src,
             Some(Instr::Concat { dst, .. }) if *dst == acc => acc,
-            Some(Instr::Call { dsts, target: CallTarget::Builtin(name), .. })
-                if name == "__rnx_string_concat" && dsts.len() == 1 && dsts[0] == acc =>
-            {
-                acc
-            }
+            Some(Instr::Call {
+                dsts,
+                target: CallTarget::Builtin(name),
+                ..
+            }) if name == "__rnx_string_concat" && dsts.len() == 1 && dsts[0] == acc => acc,
             _ => continue,
         };
         let span = match concat_rebuild_span(func, maps, &counted.blocks, acc, start) {
@@ -621,19 +670,21 @@ fn match_inner_alloc(
     if trip < accum::MIN_ACCUM_TRIP {
         return out;
     }
-    let mut ordered: Vec<BlockId> = counted.blocks.iter().copied().collect();
+    let mut ordered: Vec<BlockId> = counted.blocks.iter().collect();
     ordered.sort();
-    let mut copy_links: BTreeMap<Local, Vec<Local>> = BTreeMap::new();
-    let mut pushes: BTreeSet<Local> = BTreeSet::new();
+    let mut copy_links: Vec<Vec<Local>> = vec![Vec::new(); func.locals.len()];
+    let mut pushes: Vec<Local> = Vec::new();
     for b in &ordered {
         let count = func.blocks.get(*b).map(|x| x.instrs.len()).unwrap_or(0);
         for ii in 0..count {
             match func.blocks.get(*b).and_then(|x| x.instrs.get(ii)) {
                 Some(Instr::Copy { dst, src, .. }) => {
-                    copy_links.entry(*src).or_default().push(*dst);
+                    if (*src as usize) < copy_links.len() {
+                        copy_links[*src as usize].push(*dst);
+                    }
                 }
                 Some(Instr::ArrayPush { arr, .. }) => {
-                    pushes.insert(*arr);
+                    pushes.push(*arr);
                 }
                 _ => {}
             }
@@ -653,7 +704,7 @@ fn match_inner_alloc(
                 continue;
             }
             let mut arrs: Vec<Local> = vec![dst];
-            if let Some(linked) = copy_links.get(&dst) {
+            if let Some(linked) = copy_links.get(dst as usize) {
                 arrs.extend(linked.iter().copied());
             }
             arrs.sort();
@@ -678,13 +729,13 @@ fn match_inner_alloc(
     out
 }
 
-fn lint_search_and_accum(func: &Function) -> Vec<PerfLint> {
+fn lint_search_and_accum(func: &Function, facts: &crate::licm::CfgFacts) -> Vec<PerfLint> {
     let mut out = Vec::new();
     if !has_cfg_cycle(func) {
         return out;
     }
-    let dom = crate::licm::compute_dominators(func);
-    let loops = crate::licm::find_natural_loops(func, &dom);
+    let dom = facts.dom();
+    let loops = facts.loops();
     let mut counted: Vec<crate::bce::CountedLoop> = loops
         .iter()
         .filter_map(|lp| crate::bce::analyze_counted(func, lp))
@@ -698,7 +749,7 @@ fn lint_search_and_accum(func: &Function) -> Vec<PerfLint> {
     }
     counted.sort_by_key(|l| (l.header, l.iv));
     let trips: Vec<Option<i64>> = counted.iter().map(counted_trip).collect();
-    let mut scan_inner_blocks: BTreeSet<BlockId> = BTreeSet::new();
+    let mut scan_inner_blocks = vec![false; func.blocks.len()];
     for (oi, outer) in counted.iter().enumerate() {
         let outer_trip = match trips[oi] {
             Some(t) => t,
@@ -706,16 +757,17 @@ fn lint_search_and_accum(func: &Function) -> Vec<PerfLint> {
         };
         let mut inners: Vec<usize> = Vec::new();
         for (ii, inner) in counted.iter().enumerate() {
-            if ii != oi
-                && inner.blocks.is_subset(&outer.blocks)
-                && inner.blocks != outer.blocks
-            {
+            if ii != oi && inner.blocks.is_subset(&outer.blocks) && inner.blocks != outer.blocks {
                 inners.push(ii);
             }
         }
         inners.sort_by_key(|ii| counted[*ii].blocks.len());
         for ii in inners {
-            if counted[ii].blocks.iter().any(|b| scan_inner_blocks.contains(b)) {
+            if counted[ii]
+                .blocks
+                .iter()
+                .any(|b| b < scan_inner_blocks.len() && scan_inner_blocks[b])
+            {
                 continue;
             }
             let inner_trip = match trips[ii] {
@@ -726,7 +778,11 @@ fn lint_search_and_accum(func: &Function) -> Vec<PerfLint> {
                 match_inner_scan(func, &maps, &dom, &counted[ii], outer_trip, inner_trip)
             {
                 lint.func = func.name.clone();
-                scan_inner_blocks.extend(counted[ii].blocks.iter().copied());
+                for b in counted[ii].blocks.iter() {
+                    if b < scan_inner_blocks.len() {
+                        scan_inner_blocks[b] = true;
+                    }
+                }
                 out.push(lint);
                 break;
             }
@@ -783,8 +839,12 @@ fn has_cfg_cycle(func: &Function) -> bool {
             let targets: Vec<usize> = match &func.blocks[b].term {
                 Terminator::Ret(_) | Terminator::Unreachable { .. } => Vec::new(),
                 Terminator::Br(t) => vec![*t],
-                Terminator::BrIf { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
-                Terminator::BrErr { catch_bb, next_bb, .. } => vec![*catch_bb, *next_bb],
+                Terminator::BrIf {
+                    then_bb, else_bb, ..
+                } => vec![*then_bb, *else_bb],
+                Terminator::BrErr {
+                    catch_bb, next_bb, ..
+                } => vec![*catch_bb, *next_bb],
                 Terminator::Switch { cases, default, .. } => {
                     let mut out: Vec<usize> = cases.iter().map(|(_, x)| *x).collect();
                     out.push(*default);
@@ -871,14 +931,21 @@ fn func_maps(func: &Function) -> FuncMaps {
             maps_push(&mut maps.uses, &mut maps.truncated, *l, (bi, usize::MAX));
         }
         if let Terminator::BrErr { catch_bind, .. } = &block.term {
-            maps_push(&mut maps.defs, &mut maps.truncated, *catch_bind, (bi, usize::MAX));
+            maps_push(
+                &mut maps.defs,
+                &mut maps.truncated,
+                *catch_bind,
+                (bi, usize::MAX),
+            );
         }
     }
     maps
 }
 
 fn sites_of(vecs: &[Vec<(BlockId, usize)>], local: Local) -> &[(BlockId, usize)] {
-    vecs.get(local as usize).map(|v| v.as_slice()).unwrap_or(&[])
+    vecs.get(local as usize)
+        .map(|v| v.as_slice())
+        .unwrap_or(&[])
 }
 
 fn single_def_in(maps: &FuncMaps, local: Local) -> Option<(BlockId, usize)> {
@@ -1224,12 +1291,7 @@ pub(crate) fn subscript_missed(
     for nest in located {
         let trip = nest[2].bound_const - nest[2].init_const;
         if let Some(skel) = role_skeleton(func, dom, nest, &maps) {
-            return Some((
-                MissedReason::SubscriptRole,
-                skel.store_span,
-                trip,
-                None,
-            ));
+            return Some((MissedReason::SubscriptRole, skel.store_span, trip, None));
         }
     }
     None
@@ -1474,11 +1536,19 @@ mod tests {
     const CONCAT_FRESH: &str = "fn Main(): Int {\n    let n = 64;\n    let total = 0;\n    let i = 0;\n    while i < n {\n        let t = \"x\" + \"y\";\n        total = total + 1;\n        i = i + 1;\n    }\n    println!(\"RESULT\", total);\n    return 0;\n}\n";
 
     fn p202_lints(module: &Module) -> Vec<&PerfLint> {
-        module.perf_lints.iter().filter(|l| l.code == PerfCode::P202).collect()
+        module
+            .perf_lints
+            .iter()
+            .filter(|l| l.code == PerfCode::P202)
+            .collect()
     }
 
     fn p203_lints(module: &Module) -> Vec<&PerfLint> {
-        module.perf_lints.iter().filter(|l| l.code == PerfCode::P203).collect()
+        module
+            .perf_lints
+            .iter()
+            .filter(|l| l.code == PerfCode::P203)
+            .collect()
     }
 
     #[test]
@@ -1486,7 +1556,11 @@ mod tests {
         let module = opt_module(SCAN_NEST);
         let fires = p202_lints(&module);
         assert_eq!(fires.len(), 1, "{:?}", module.perf_lints);
-        assert!(fires[0].message.contains("linear scan over array of length 32"));
+        assert!(
+            fires[0]
+                .message
+                .contains("linear scan over array of length 32")
+        );
         assert!(fires[0].message.contains("inside loop of 64 iterations"));
         assert!(fires[0].message.contains("2048 comparisons"));
         assert!(fires[0].hint.contains("lookup table"));

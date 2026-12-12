@@ -1,7 +1,7 @@
 #[path = "../src/test_support.rs"]
 mod support;
 
-use lir::instr::{ArithOp, Instr, Lit, LirType, NumKind};
+use lir::instr::{ArithOp, Instr, LirType, Lit, NumKind};
 
 fn lower_src(src: &str) -> Result<lir::instr::Module, diagnostics::Diagnostic> {
     let m = support::resolve_for_lowering(src);
@@ -29,9 +29,9 @@ fn main_instrs(m: &lir::instr::Module) -> Vec<&Instr> {
 #[test]
 fn u64_max_literal_lowers_to_uint_const() {
     let m = compile("fn Main(): Int { let a: UInt = 18446744073709551615 return 0 }");
-    let has = main_instrs(&m).iter().any(|ins| {
-        matches!(ins, Instr::Const { lit: Lit::UInt(v), .. } if *v == u64::MAX)
-    });
+    let has = main_instrs(&m)
+        .iter()
+        .any(|ins| matches!(ins, Instr::Const { lit: Lit::UInt(v), .. } if *v == u64::MAX));
     assert!(has, "missing UInt literal in LIR");
 }
 
@@ -48,10 +48,23 @@ fn unsigned_division_and_comparison_keep_uint_kind() {
     );
     let instrs = main_instrs(&m);
     let div = instrs.iter().any(|ins| {
-        matches!(ins, Instr::Arith { op: ArithOp::Div, kind: NumKind::UInt, .. })
+        matches!(
+            ins,
+            Instr::Arith {
+                op: ArithOp::Div,
+                kind: NumKind::UInt,
+                ..
+            }
+        )
     });
     let cmp = instrs.iter().any(|ins| {
-        matches!(ins, Instr::Cmp { kind: NumKind::UInt, .. })
+        matches!(
+            ins,
+            Instr::Cmp {
+                kind: NumKind::UInt,
+                ..
+            }
+        )
     });
     assert!(div, "division must lower with NumKind::UInt");
     assert!(cmp, "comparison must lower with NumKind::UInt");
@@ -61,12 +74,23 @@ fn unsigned_division_and_comparison_keep_uint_kind() {
 fn narrow_unsigned_cast_truncates_with_mask() {
     let m = compile("fn Main(): Int { let v = 4294967296 as UInt8 return 0 }");
     let masked = main_instrs(&m).iter().any(|ins| {
-        matches!(ins,
-            Instr::Arith { op: ArithOp::BitAnd, kind: NumKind::UInt, .. }
+        matches!(
+            ins,
+            Instr::Arith {
+                op: ArithOp::BitAnd,
+                kind: NumKind::UInt,
+                ..
+            }
         )
     });
     let mask_const = main_instrs(&m).iter().any(|ins| {
-        matches!(ins, Instr::Const { lit: Lit::UInt(255), .. })
+        matches!(
+            ins,
+            Instr::Const {
+                lit: Lit::UInt(255),
+                ..
+            }
+        )
     });
     assert!(masked, "narrow cast must emit an unsigned BitAnd");
     assert!(mask_const, "narrow cast must emit the 0xff mask");
@@ -81,10 +105,8 @@ fn out_of_range_narrow_literal_is_rejected() {
 
 #[test]
 fn signed_and_unsigned_values_do_not_mix_implicitly() {
-    let e = lower_src(
-        "fn Main(): Int { let s: Int = 3 let u: UInt = 4 let v = s + u return 0 }",
-    )
-    .expect_err("implicit signed/unsigned mix must be rejected");
+    let e = lower_src("fn Main(): Int { let s: Int = 3 let u: UInt = 4 let v = s + u return 0 }")
+        .expect_err("implicit signed/unsigned mix must be rejected");
     assert_eq!(e.code.as_str(), "E306", "{e:?}");
 }
 

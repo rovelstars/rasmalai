@@ -1,9 +1,9 @@
 use crate::bce::{
-    all_defs, analyze_counted, array_aliases, external_preds, idx_affine, idx_interval,
-    loop_latches, nest_has_exits, AffineForm, CountedLoop,
+    AffineForm, AliasClasses, CountedLoop, all_defs, analyze_counted, external_preds, idx_affine,
+    idx_interval, loop_latches, nest_has_exits,
 };
 use crate::instr::*;
-use crate::licm::{compute_dominators, find_natural_loops, DominatorTree, NaturalLoop};
+use crate::licm::{DominatorTree, NaturalLoop, compute_dominators, find_natural_loops};
 use crate::opt::{instr_dst, instr_reads, term_reads};
 use diagnostics::Span;
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,10 +136,24 @@ fn header_cmp(func: &Function, header: BlockId) -> Option<(Local, Local, Local, 
     };
     for ins in &block.instrs {
         match ins {
-            Instr::Cmp { op: CmpOp::Lt, kind: NumKind::Int, dst, lhs, rhs, .. } if *dst == cond => {
+            Instr::Cmp {
+                op: CmpOp::Lt,
+                kind: NumKind::Int,
+                dst,
+                lhs,
+                rhs,
+                ..
+            } if *dst == cond => {
                 return Some((*lhs, *rhs, cond, then_bb));
             }
-            Instr::Cmp { op: CmpOp::Gt, kind: NumKind::Int, dst, lhs, rhs, .. } if *dst == cond => {
+            Instr::Cmp {
+                op: CmpOp::Gt,
+                kind: NumKind::Int,
+                dst,
+                lhs,
+                rhs,
+                ..
+            } if *dst == cond => {
                 return Some((*rhs, *lhs, cond, then_bb));
             }
             _ => {}
@@ -191,7 +205,9 @@ pub(crate) fn counted_facts(func: &Function, lp: &NaturalLoop) -> Option<LoopFac
     }
     let mut init_instrs: Vec<(BlockId, usize)> = Vec::new();
     match func.blocks.get(obi)?.instrs.get(oii)? {
-        Instr::Const { lit: Lit::Int(c), .. } if *c == init_const => {
+        Instr::Const {
+            lit: Lit::Int(c), ..
+        } if *c == init_const => {
             init_instrs.push((obi, oii));
         }
         Instr::Copy { src, .. } => {
@@ -200,7 +216,9 @@ pub(crate) fn counted_facts(func: &Function, lp: &NaturalLoop) -> Option<LoopFac
                 return None;
             }
             match func.blocks.get(tbi)?.instrs.get(tii)? {
-                Instr::Const { lit: Lit::Int(c), .. } if *c == init_const => {
+                Instr::Const {
+                    lit: Lit::Int(c), ..
+                } if *c == init_const => {
                     if use_count(func, *src) != 1 {
                         return None;
                     }
@@ -293,7 +311,11 @@ pub(crate) fn union_banned(func: &Function, union_blocks: &BTreeSet<BlockId>) ->
                 Instr::Call { .. } | Instr::ArrayPush { .. } | Instr::ArrayPop { .. } => {
                     banned = true;
                 }
-                Instr::Arith { kind: NumKind::Float(_), .. } | Instr::Fma { .. } => {
+                Instr::Arith {
+                    kind: NumKind::Float(_),
+                    ..
+                }
+                | Instr::Fma { .. } => {
                     banned = true;
                 }
                 _ => {}
@@ -322,9 +344,14 @@ fn take_incr(func: &Function, lp: &LoopFacts) -> Option<IncrMove> {
         Instr::Copy { dst, src, .. } if dst == lp.iv => {
             let (ab, ai) = single_def(func, src)?;
             let other = match func.blocks.get(ab)?.instrs.get(ai)?.clone() {
-                Instr::Arith { op: ArithOp::Add, kind: NumKind::Int, dst, lhs, rhs, .. }
-                    if dst == src && (lhs == lp.iv || rhs == lp.iv) =>
-                {
+                Instr::Arith {
+                    op: ArithOp::Add,
+                    kind: NumKind::Int,
+                    dst,
+                    lhs,
+                    rhs,
+                    ..
+                } if dst == src && (lhs == lp.iv || rhs == lp.iv) => {
                     if lhs == lp.iv {
                         rhs
                     } else {
@@ -335,15 +362,26 @@ fn take_incr(func: &Function, lp: &LoopFacts) -> Option<IncrMove> {
             };
             let v = const_eval(func, other)?;
             let konst = incr_const(func, other, v)?;
-            Some(IncrMove { main: vec![(ab, ai), (cb, ci)], konst })
+            Some(IncrMove {
+                main: vec![(ab, ai), (cb, ci)],
+                konst,
+            })
         }
-        Instr::Arith { op: ArithOp::Add, kind: NumKind::Int, dst, lhs, rhs, .. }
-            if dst == lp.iv && (lhs == lp.iv || rhs == lp.iv) =>
-        {
+        Instr::Arith {
+            op: ArithOp::Add,
+            kind: NumKind::Int,
+            dst,
+            lhs,
+            rhs,
+            ..
+        } if dst == lp.iv && (lhs == lp.iv || rhs == lp.iv) => {
             let other = if lhs == lp.iv { rhs } else { lhs };
             let v = const_eval(func, other)?;
             let konst = incr_const(func, other, v)?;
-            Some(IncrMove { main: vec![(cb, ci)], konst })
+            Some(IncrMove {
+                main: vec![(cb, ci)],
+                konst,
+            })
         }
         _ => None,
     }
@@ -352,7 +390,9 @@ fn take_incr(func: &Function, lp: &LoopFacts) -> Option<IncrMove> {
 fn incr_const(func: &Function, other: Local, v: i64) -> Option<IncrConst> {
     match single_def(func, other) {
         Some((kb, ki)) => match func.blocks.get(kb)?.instrs.get(ki)? {
-            Instr::Const { lit: Lit::Int(n), .. } if *n == v => {
+            Instr::Const {
+                lit: Lit::Int(n), ..
+            } if *n == v => {
                 if use_count(func, other) == 1 {
                     Some(IncrConst::Move(kb, ki))
                 } else {
@@ -375,8 +415,10 @@ fn find_candidate_locating(
     mut located: Option<&mut Vec<[LoopFacts; 3]>>,
 ) -> Option<NestMatch> {
     let loops = find_natural_loops(func, dom);
-    let mut counted: Vec<LoopFacts> =
-        loops.iter().filter_map(|lp| counted_facts(func, lp)).collect();
+    let mut counted: Vec<LoopFacts> = loops
+        .iter()
+        .filter_map(|lp| counted_facts(func, lp))
+        .collect();
     counted.sort_by_key(|l| l.header);
     let mut headers: Vec<BlockId> = counted.iter().map(|l| l.header).collect();
     headers.sort();
@@ -392,7 +434,10 @@ fn find_candidate_locating(
             .cloned()
             .collect();
         nest.sort_by(|a, b| {
-            b.blocks.len().cmp(&a.blocks.len()).then(a.header.cmp(&b.header))
+            b.blocks
+                .len()
+                .cmp(&a.blocks.len())
+                .then(a.header.cmp(&b.header))
         });
         if nest.len() != 3 {
             continue;
@@ -426,11 +471,15 @@ fn find_candidate_locating(
                 out.push([x.clone(), y.clone(), z.clone()]);
             }
         }
-        let refs: Vec<&CountedLoop> =
-            vec![&nest[0].counted, &nest[1].counted, &nest[2].counted];
+        let refs: Vec<&CountedLoop> = vec![&nest[0].counted, &nest[1].counted, &nest[2].counted];
         let uses = use_sites(func);
         if let Some(triple) = reduction_shape(func, dom, &refs, &nest, &uses) {
-            return Some(NestMatch { x: nest[0].clone(), y: nest[1].clone(), z: nest[2].clone(), triple });
+            return Some(NestMatch {
+                x: nest[0].clone(),
+                y: nest[1].clone(),
+                z: nest[2].clone(),
+                triple,
+            });
         }
     }
     None
@@ -468,27 +517,53 @@ fn reduction_shape(
     uses: &BTreeMap<Local, Vec<(BlockId, usize)>>,
 ) -> Option<Triple> {
     let (x, y, z) = (&facts[0], &facts[1], &facts[2]);
-    let union_blocks: BTreeSet<BlockId> =
-        facts.iter().flat_map(|l| l.blocks.iter().copied()).collect();
-    let z_body: BTreeSet<BlockId> =
-        z.blocks.iter().copied().filter(|b| *b != z.header).collect();
-    let y_outer: BTreeSet<BlockId> =
-        y.blocks.iter().copied().filter(|b| !z.blocks.contains(b)).collect();
+    let union_blocks: BTreeSet<BlockId> = facts
+        .iter()
+        .flat_map(|l| l.blocks.iter().copied())
+        .collect();
+    let z_body: BTreeSet<BlockId> = z
+        .blocks
+        .iter()
+        .copied()
+        .filter(|b| *b != z.header)
+        .collect();
+    let y_outer: BTreeSet<BlockId> = y
+        .blocks
+        .iter()
+        .copied()
+        .filter(|b| !z.blocks.contains(b))
+        .collect();
     let mut ordered_body: Vec<BlockId> = z_body.iter().copied().collect();
     ordered_body.sort();
     for ab in ordered_body {
         let count = func.blocks.get(ab).map(|b| b.instrs.len()).unwrap_or(0);
         for ai in 0..count {
             let (t, lhs, rhs) = match func.blocks.get(ab).and_then(|b| b.instrs.get(ai)) {
-                Some(Instr::Arith { op: ArithOp::Add, kind: NumKind::Int, dst, lhs, rhs, .. }) => {
-                    (*dst, *lhs, *rhs)
-                }
+                Some(Instr::Arith {
+                    op: ArithOp::Add,
+                    kind: NumKind::Int,
+                    dst,
+                    lhs,
+                    rhs,
+                    ..
+                }) => (*dst, *lhs, *rhs),
                 _ => continue,
             };
             for (s_cand, m) in [(lhs, rhs), (rhs, lhs)] {
                 if let Some(tri) = check_update(
-                    func, dom, nest, facts, uses, &union_blocks, &z_body, &y_outer, ab, ai, t,
-                    s_cand, m,
+                    func,
+                    dom,
+                    nest,
+                    facts,
+                    uses,
+                    &union_blocks,
+                    &z_body,
+                    &y_outer,
+                    ab,
+                    ai,
+                    t,
+                    s_cand,
+                    m,
                 ) {
                     let _ = x;
                     return Some(tri);
@@ -524,11 +599,15 @@ fn check_update(
         return None;
     }
     let (p, q, mul_span) = match func.blocks.get(mb)?.instrs.get(mi)? {
-        Instr::Arith { op: ArithOp::Mul, kind: NumKind::Int, dst, lhs, rhs, span, .. }
-            if *dst == m =>
-        {
-            (*lhs, *rhs, *span)
-        }
+        Instr::Arith {
+            op: ArithOp::Mul,
+            kind: NumKind::Int,
+            dst,
+            lhs,
+            rhs,
+            span,
+            ..
+        } if *dst == m => (*lhs, *rhs, *span),
         _ => return None,
     };
     if ab != mb {
@@ -541,7 +620,8 @@ fn check_update(
         return None;
     }
     let (load_a_block, load_a_idx, arr_a, idx_a, avec) = single_use_get(func, uses, p, z_body)?;
-    let (load_b_block, load_b_idx, arr_b, idx_b, load_b_dst) = single_use_get(func, uses, q, z_body)?;
+    let (load_b_block, load_b_idx, arr_b, idx_b, load_b_dst) =
+        single_use_get(func, uses, q, z_body)?;
     if load_a_block != ab || load_b_block != ab {
         return None;
     }
@@ -579,13 +659,19 @@ fn check_update(
             return None;
         }
         match func.blocks.get(*db)?.instrs.get(*di)? {
-            Instr::Const { lit: Lit::Int(0), dst, .. } if *dst == s_cand => {
+            Instr::Const {
+                lit: Lit::Int(0),
+                dst,
+                ..
+            } if *dst == s_cand => {
                 init_def = Some((*db, *di));
             }
             Instr::Copy { dst, src, .. } if *dst == s_cand => {
                 let (tb, ti) = single_def(func, *src)?;
                 match func.blocks.get(tb)?.instrs.get(ti)? {
-                    Instr::Const { lit: Lit::Int(0), .. } => {
+                    Instr::Const {
+                        lit: Lit::Int(0), ..
+                    } => {
                         if uses.get(src).map(|v| v.len()).unwrap_or(0) != 1 {
                             return None;
                         }
@@ -620,9 +706,14 @@ fn check_update(
         let count = func.blocks.get(sb).map(|b| b.instrs.len()).unwrap_or(0);
         for si in 0..count {
             match func.blocks.get(sb)?.instrs.get(si)? {
-                Instr::ArraySet { arr, index, value, elem_size, span, .. }
-                    if *value == s_cand =>
-                {
+                Instr::ArraySet {
+                    arr,
+                    index,
+                    value,
+                    elem_size,
+                    span,
+                    ..
+                } if *value == s_cand => {
                     if store_site.is_some() {
                         return None;
                     }
@@ -651,8 +742,7 @@ fn check_update(
     if s_use_sites.iter().any(|(_, ui)| *ui == usize::MAX) {
         return None;
     }
-    let expected: BTreeSet<(BlockId, usize)> =
-        BTreeSet::from([(ab, ai), (store_block, store_idx)]);
+    let expected: BTreeSet<(BlockId, usize)> = BTreeSet::from([(ab, ai), (store_block, store_idx)]);
     if s_use_sites != expected {
         return None;
     }
@@ -670,8 +760,11 @@ fn check_update(
     }
     let mut sites = mem_sites(func, union_blocks);
     sites.sort();
-    let mut triple_sites =
-        vec![(load_a_block, load_a_idx), (load_b_block, load_b_idx), (store_block, store_idx)];
+    let mut triple_sites = vec![
+        (load_a_block, load_a_idx),
+        (load_b_block, load_b_idx),
+        (store_block, store_idx),
+    ];
     triple_sites.sort();
     if sites != triple_sites {
         return None;
@@ -702,7 +795,11 @@ fn check_update(
         init_instrs,
         add_block: ab,
         add_idx: ai,
-        update_copy: if update_def != (ab, ai) { Some(update_def) } else { None },
+        update_copy: if update_def != (ab, ai) {
+            Some(update_def)
+        } else {
+            None
+        },
         m,
         mul_block: mb,
         mul_idx: mi,
@@ -745,9 +842,9 @@ fn single_use_get(
         return None;
     }
     match func.blocks.get(db)?.instrs.get(di)? {
-        Instr::ArrayGet { dst, arr, index, .. } if *dst == local => {
-            Some((db, di, *arr, *index, local))
-        }
+        Instr::ArrayGet {
+            dst, arr, index, ..
+        } if *dst == local => Some((db, di, *arr, *index, local)),
         _ => return None,
     }
 }
@@ -783,50 +880,68 @@ fn const_eval_inner(
     }
     let (bi, ii) = defs[0];
     match func.blocks.get(bi)?.instrs.get(ii)? {
-        Instr::Const { lit: Lit::Int(n), .. } => Some(*n),
+        Instr::Const {
+            lit: Lit::Int(n), ..
+        } => Some(*n),
         Instr::Copy { src, .. } => const_eval_depth(func, *src, depth + 1, seen),
-        Instr::Arith { op: ArithOp::Add, kind: NumKind::Int, lhs, rhs, .. } => {
-            const_eval_depth(func, *lhs, depth + 1, seen)?
-                .checked_add(const_eval_depth(func, *rhs, depth + 1, seen)?)
-        }
-        Instr::Arith { op: ArithOp::Sub, kind: NumKind::Int, lhs, rhs, .. } => {
-            const_eval_depth(func, *lhs, depth + 1, seen)?
-                .checked_sub(const_eval_depth(func, *rhs, depth + 1, seen)?)
-        }
-        Instr::Arith { op: ArithOp::Mul, kind: NumKind::Int, lhs, rhs, .. } => {
-            const_eval_depth(func, *lhs, depth + 1, seen)?
-                .checked_mul(const_eval_depth(func, *rhs, depth + 1, seen)?)
-        }
+        Instr::Arith {
+            op: ArithOp::Add,
+            kind: NumKind::Int,
+            lhs,
+            rhs,
+            ..
+        } => const_eval_depth(func, *lhs, depth + 1, seen)?.checked_add(const_eval_depth(
+            func,
+            *rhs,
+            depth + 1,
+            seen,
+        )?),
+        Instr::Arith {
+            op: ArithOp::Sub,
+            kind: NumKind::Int,
+            lhs,
+            rhs,
+            ..
+        } => const_eval_depth(func, *lhs, depth + 1, seen)?.checked_sub(const_eval_depth(
+            func,
+            *rhs,
+            depth + 1,
+            seen,
+        )?),
+        Instr::Arith {
+            op: ArithOp::Mul,
+            kind: NumKind::Int,
+            lhs,
+            rhs,
+            ..
+        } => const_eval_depth(func, *lhs, depth + 1, seen)?.checked_mul(const_eval_depth(
+            func,
+            *rhs,
+            depth + 1,
+            seen,
+        )?),
         _ => None,
     }
 }
 
-fn alias_safe(
-    func: &Function,
-    dom: &DominatorTree,
-    nest: &[&CountedLoop],
-    m: &NestMatch,
-) -> bool {
+fn alias_safe(func: &Function, dom: &DominatorTree, nest: &[&CountedLoop], m: &NestMatch) -> bool {
     let t = &m.triple;
-    let fa = array_aliases(func, t.arr_a);
-    let fc = array_aliases(func, t.arr_c);
-    if fa.is_disjoint(&fc) {
+    let classes = AliasClasses::build(func);
+    if !classes.same_class(t.arr_a, t.arr_c) {
         let fresh = crate::escape::fresh_array_roots(func);
         match (fresh.get(&t.arr_a), fresh.get(&t.arr_c)) {
             (Some(ra), Some(rb)) => return ra != rb,
             _ => return false,
         }
     }
-    let (alo, ahi) = match idx_interval(func, nest, dom, t.load_a_block, t.load_a_idx, t.idx_a, 0)
-    {
+    let (alo, ahi) = match idx_interval(func, nest, dom, t.load_a_block, t.load_a_idx, t.idx_a, 0) {
         Some((lo, hi, _)) => (lo, hi),
         None => return false,
     };
-    let (clo, chi) =
-        match idx_interval(func, nest, dom, t.store_block, t.store_idx, t.idx_c, 0) {
-            Some((lo, hi, _)) => (lo, hi),
-            None => return false,
-        };
+    let (clo, chi) = match idx_interval(func, nest, dom, t.store_block, t.store_idx, t.idx_c, 0) {
+        Some((lo, hi, _)) => (lo, hi),
+        None => return false,
+    };
     ahi < clo || chi < alo
 }
 
@@ -841,7 +956,11 @@ fn fill_trip(func: &Function, lp: &NaturalLoop) -> Option<i128> {
         let mut tgts: Vec<BlockId> = Vec::new();
         match &block.term {
             Terminator::Br(t) => tgts.push(*t),
-            Terminator::BrIf { then_bb: t, else_bb: e, .. } => {
+            Terminator::BrIf {
+                then_bb: t,
+                else_bb: e,
+                ..
+            } => {
                 tgts.push(*t);
                 tgts.push(*e);
             }
@@ -869,18 +988,28 @@ fn fill_trip(func: &Function, lp: &NaturalLoop) -> Option<i128> {
     let step_ok = match func.blocks.get(cb)?.instrs.get(ci)? {
         Instr::Copy { dst, src, .. } if *dst == iv => match single_def(func, *src) {
             Some((ab, ai)) => match func.blocks.get(ab)?.instrs.get(ai)? {
-                Instr::Arith { op: ArithOp::Add, kind: NumKind::Int, dst, lhs, rhs, .. }
-                    if *dst == *src && (*lhs == iv || *rhs == iv) =>
-                {
+                Instr::Arith {
+                    op: ArithOp::Add,
+                    kind: NumKind::Int,
+                    dst,
+                    lhs,
+                    rhs,
+                    ..
+                } if *dst == *src && (*lhs == iv || *rhs == iv) => {
                     const_eval(func, if *lhs == iv { *rhs } else { *lhs }) == Some(1)
                 }
                 _ => false,
             },
             None => false,
         },
-        Instr::Arith { op: ArithOp::Add, kind: NumKind::Int, dst, lhs, rhs, .. }
-            if *dst == iv && (*lhs == iv || *rhs == iv) =>
-        {
+        Instr::Arith {
+            op: ArithOp::Add,
+            kind: NumKind::Int,
+            dst,
+            lhs,
+            rhs,
+            ..
+        } if *dst == iv && (*lhs == iv || *rhs == iv) => {
             const_eval(func, if *lhs == iv { *rhs } else { *lhs }) == Some(1)
         }
         _ => false,
@@ -897,7 +1026,9 @@ fn fill_trip(func: &Function, lp: &NaturalLoop) -> Option<i128> {
     }
     let (obi, oii) = outside[0];
     let init = match func.blocks.get(obi)?.instrs.get(oii)? {
-        Instr::Const { lit: Lit::Int(c), .. } => *c as i128,
+        Instr::Const {
+            lit: Lit::Int(c), ..
+        } => *c as i128,
         Instr::Copy { src, .. } => const_eval(func, *src)? as i128,
         _ => return None,
     };
@@ -910,7 +1041,7 @@ fn fill_trip(func: &Function, lp: &NaturalLoop) -> Option<i128> {
 
 fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
     let t = &m.triple;
-    let fc = array_aliases(func, t.arr_c);
+    let fc = AliasClasses::build(func).aliases(t.arr_c);
     let mut defs: Vec<(BlockId, usize)> = Vec::new();
     for local in fc.iter() {
         for d in all_defs(func, *local) {
@@ -927,8 +1058,10 @@ fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
     }
     let mut new_sites: Vec<(BlockId, usize)> = Vec::new();
     for (db, di) in &defs {
-        if matches!(func.blocks.get(*db).and_then(|b| b.instrs.get(*di)), Some(Instr::ArrayNew { .. }))
-        {
+        if matches!(
+            func.blocks.get(*db).and_then(|b| b.instrs.get(*di)),
+            Some(Instr::ArrayNew { .. })
+        ) {
             new_sites.push((*db, *di));
         }
     }
@@ -937,11 +1070,18 @@ fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
     }
     let (new_b, _) = new_sites[0];
     let nest_refs: Vec<&CountedLoop> = vec![&m.x.counted, &m.y.counted, &m.z.counted];
-    let (clo, chi) =
-        match idx_interval(func, &nest_refs, dom, t.store_block, t.store_idx, t.idx_c, 0) {
-            Some((lo, hi, _)) => (lo, hi),
-            None => return false,
-        };
+    let (clo, chi) = match idx_interval(
+        func,
+        &nest_refs,
+        dom,
+        t.store_block,
+        t.store_idx,
+        t.idx_c,
+        0,
+    ) {
+        Some((lo, hi, _)) => (lo, hi),
+        None => return false,
+    };
     if clo != 0 {
         return false;
     }
@@ -975,7 +1115,10 @@ fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
             if *b == lp.header {
                 continue;
             }
-            if !matches!(func.blocks.get(*b).map(|x| &x.term), Some(Terminator::Br(_))) {
+            if !matches!(
+                func.blocks.get(*b).map(|x| &x.term),
+                Some(Terminator::Br(_))
+            ) {
                 straight = false;
                 break;
             }
@@ -1111,22 +1254,34 @@ pub(crate) fn accumulate_interchange_tracked(
     Option<Span>,
     Option<(crate::perflint::MissedReason, Span, i64, Option<Span>)>,
 ) {
+    let dom = compute_dominators(func);
+    accumulate_interchange_tracked_with_dom(func, &dom)
+}
+
+pub(crate) fn accumulate_interchange_tracked_with_dom(
+    func: &mut Function,
+    dom: &DominatorTree,
+) -> (
+    AccumAction,
+    AccumTimes,
+    Option<Span>,
+    Option<(crate::perflint::MissedReason, Span, i64, Option<Span>)>,
+) {
     let mut times = AccumTimes::default();
     let start = stamp();
-    let dom = compute_dominators(func);
     let mut located: Vec<[LoopFacts; 3]> = Vec::new();
-    let found = find_candidate_locating(func, &dom, Some(&mut located));
+    let found = find_candidate_locating(func, dom, Some(&mut located));
     times.shape = start.elapsed();
     let m = match found {
         Some(v) => v,
         None => {
-            let missed = crate::perflint::subscript_missed(func, &dom, &located);
+            let missed = crate::perflint::subscript_missed(func, dom, &located);
             return (AccumAction::Untouched, times, None, missed);
         }
     };
     let start = stamp();
     let nest_refs = [&m.x.counted, &m.y.counted, &m.z.counted];
-    let alias_ok = alias_safe(func, &dom, &nest_refs, &m);
+    let alias_ok = alias_safe(func, dom, &nest_refs, &m);
     times.alias = start.elapsed();
     if !alias_ok {
         let missed = Some((
@@ -1147,7 +1302,7 @@ pub(crate) fn accumulate_interchange_tracked(
         return (AccumAction::Untouched, times, None, missed);
     }
     let start = stamp();
-    let zero_ok = zero_proven(func, &dom, &m);
+    let zero_ok = zero_proven(func, dom, &m);
     times.zero = start.elapsed();
     let start = stamp();
     let action = if zero_ok {
@@ -1186,16 +1341,12 @@ pub(crate) fn accumulate_interchange_tracked(
             inner_trip(&m),
             zero_alloc_span(func, &m),
         )),
-        AccumAction::Untouched
-            if !zero_ok && m.z.bound_const - m.z.init_const < 1 =>
-        {
-            Some((
-                crate::perflint::MissedReason::ZeroInit,
-                m.triple.store_span,
-                inner_trip(&m),
-                zero_alloc_span(func, &m),
-            ))
-        }
+        AccumAction::Untouched if !zero_ok && m.z.bound_const - m.z.init_const < 1 => Some((
+            crate::perflint::MissedReason::ZeroInit,
+            m.triple.store_span,
+            inner_trip(&m),
+            zero_alloc_span(func, &m),
+        )),
         AccumAction::Untouched => None,
     };
     (action, times, span, missed)
@@ -1206,7 +1357,7 @@ fn inner_trip(m: &NestMatch) -> i64 {
 }
 
 fn zero_alloc_span(func: &Function, m: &NestMatch) -> Option<Span> {
-    let fc = array_aliases(func, m.triple.arr_c);
+    let fc = AliasClasses::build(func).aliases(m.triple.arr_c);
     let mut defs: Vec<(BlockId, usize)> = Vec::new();
     for local in fc.iter() {
         for d in all_defs(func, *local) {
@@ -1332,7 +1483,11 @@ fn emit_incr(
             push_instr(
                 work,
                 at,
-                Instr::Const { span: UNKNOWN_SPAN, dst, lit: Lit::Int(*v) },
+                Instr::Const {
+                    span: UNKNOWN_SPAN,
+                    dst,
+                    lit: Lit::Int(*v),
+                },
                 moved,
             );
         }
@@ -1343,7 +1498,12 @@ fn emit_incr(
             None => return false,
         };
         match &ins {
-            Instr::Arith { op: ArithOp::Add, kind: NumKind::Int, .. } | Instr::Copy { .. } => {}
+            Instr::Arith {
+                op: ArithOp::Add,
+                kind: NumKind::Int,
+                ..
+            }
+            | Instr::Copy { .. } => {}
             _ => return false,
         }
         push_instr(work, at, ins, moved);
@@ -1357,14 +1517,26 @@ fn rewrite_header_cmp(work: &mut Function, header: BlockId, iv: Local, bound: Lo
         None => return false,
     };
     let (cond, then_bb, else_bb, span) = match &block.term {
-        Terminator::BrIf { cond, then_bb, else_bb, span } => (*cond, *then_bb, *else_bb, *span),
+        Terminator::BrIf {
+            cond,
+            then_bb,
+            else_bb,
+            span,
+        } => (*cond, *then_bb, *else_bb, *span),
         _ => return false,
     };
     let _ = (then_bb, else_bb, span);
     let mut done = false;
     for ins in block.instrs.iter_mut() {
         match ins {
-            Instr::Cmp { op, kind: NumKind::Int, dst, lhs, rhs, .. } if *dst == cond => {
+            Instr::Cmp {
+                op,
+                kind: NumKind::Int,
+                dst,
+                lhs,
+                rhs,
+                ..
+            } if *dst == cond => {
                 *op = CmpOp::Lt;
                 *lhs = iv;
                 *rhs = bound;
@@ -1459,9 +1631,21 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
         }
     }
     let load_a = match get(&(t.load_a_block, t.load_a_idx)) {
-        Some(Instr::ArrayGet { span, dst, arr, index, elem_size, .. }) => {
-            Instr::ArrayGet { span, dst, arr, index, elem_size, unchecked: false }
-        }
+        Some(Instr::ArrayGet {
+            span,
+            dst,
+            arr,
+            index,
+            elem_size,
+            ..
+        }) => Instr::ArrayGet {
+            span,
+            dst,
+            arr,
+            index,
+            elem_size,
+            unchecked: false,
+        },
         _ => return false,
     };
     let mut chain_c_ins: Vec<Instr> = Vec::new();
@@ -1471,14 +1655,24 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
             None => return false,
         }
     }
-    let (store_span, store_arr, store_idx_l, store_elem) =
-        match get(&(t.store_block, t.store_idx)) {
-            Some(Instr::ArraySet { span, arr, index, elem_size, .. }) => {
-                (span, arr, index, elem_size)
-            }
-            _ => return false,
-        };
-    for s in m.triple.y_incr.main.iter().chain(m.triple.z_incr.main.iter()) {
+    let (store_span, store_arr, store_idx_l, store_elem) = match get(&(t.store_block, t.store_idx))
+    {
+        Some(Instr::ArraySet {
+            span,
+            arr,
+            index,
+            elem_size,
+            ..
+        }) => (span, arr, index, elem_size),
+        _ => return false,
+    };
+    for s in m
+        .triple
+        .y_incr
+        .main
+        .iter()
+        .chain(m.triple.z_incr.main.iter())
+    {
         if get(s).is_none() {
             return false;
         }
@@ -1565,7 +1759,11 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
     if !emit_incr(&taken, work, &m.triple.z_incr, m.y.latch, moved) {
         return false;
     }
-    let body_len = work.blocks.get(zb).map(|b| b.instrs.len()).unwrap_or(usize::MAX);
+    let body_len = work
+        .blocks
+        .get(zb)
+        .map(|b| b.instrs.len())
+        .unwrap_or(usize::MAX);
     if body_len > MAX_REWRITE_BODY_INSTRS {
         return false;
     }
@@ -1574,11 +1772,24 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
 }
 
 fn exact_pairs(func: &Function) -> BTreeSet<(BlockId, Local)> {
-    crate::bce::exact_count_loops(func).iter().map(|l| (l.header, l.iv)).collect()
+    crate::bce::exact_count_loops(func)
+        .iter()
+        .map(|l| (l.header, l.iv))
+        .collect()
 }
 
-fn check_moved_defs(work: &Function, moved: &[Local]) -> bool {
-    let dom = compute_dominators(work);
+fn exact_pairs_with_facts(
+    func: &Function,
+    dom: &DominatorTree,
+    loops: &[NaturalLoop],
+) -> BTreeSet<(BlockId, Local)> {
+    crate::bce::exact_count_loops_with_dom(func, dom, loops)
+        .iter()
+        .map(|l| (l.header, l.iv))
+        .collect()
+}
+
+fn check_moved_defs(work: &Function, dom: &DominatorTree, moved: &[Local]) -> bool {
     let uses = use_sites(work);
     let mut seen: BTreeSet<Local> = BTreeSet::new();
     for d in moved {
@@ -1606,10 +1817,12 @@ fn check_moved_defs(work: &Function, moved: &[Local]) -> bool {
 }
 
 fn check_v1(work: &Function, m: &NestMatch, moved: &[Local]) -> bool {
-    if !check_moved_defs(work, moved) {
+    let dom = compute_dominators(work);
+    let loops = find_natural_loops(work, &dom);
+    if !check_moved_defs(work, &dom, moved) {
         return false;
     }
-    let pairs = exact_pairs(work);
+    let pairs = exact_pairs_with_facts(work, &dom, &loops);
     if !pairs.contains(&(m.x.header, m.x.iv)) {
         return false;
     }
@@ -1619,8 +1832,10 @@ fn check_v1(work: &Function, m: &NestMatch, moved: &[Local]) -> bool {
     if !pairs.contains(&(m.z.header, m.y.iv)) {
         return false;
     }
-    let facts = crate::loopdep::analyze_function(work);
-    facts.iter().any(|f| f.ivs.len() == 3 && f.ivs == vec![m.x.iv, m.z.iv, m.y.iv])
+    let facts = crate::loopdep::analyze_function_with_facts(work, &dom, &loops);
+    facts
+        .iter()
+        .any(|f| f.ivs.len() == 3 && f.ivs == vec![m.x.iv, m.z.iv, m.y.iv])
 }
 
 fn remap_local(map: &BTreeMap<Local, Local>, l: Local) -> Local {
@@ -1639,174 +1854,587 @@ fn remap_instr(ins: &Instr, map: &BTreeMap<Local, Local>) -> Instr {
     let r = |l: Local| remap_local(map, l);
     let rv = |v: &[Local]| remap_vec(map, v);
     match ins {
-        Instr::Const { span, dst, lit } => Instr::Const { span: *span, dst: r(*dst), lit: lit.clone() },
-        Instr::Copy { span, dst, src } => Instr::Copy { span: *span, dst: r(*dst), src: r(*src) },
-        Instr::Cast { span, dst, src } => Instr::Cast { span: *span, dst: r(*dst), src: r(*src) },
-        Instr::Convert { span, dst, src, kind } => {
-            Instr::Convert { span: *span, dst: r(*dst), src: r(*src), kind: *kind }
-        }
-        Instr::Arith { span, op, kind, dst, lhs, rhs } => {
-            Instr::Arith { span: *span, op: *op, kind: *kind, dst: r(*dst), lhs: r(*lhs), rhs: r(*rhs) }
-        }
-        Instr::Fma { span, dst, a, b, c } => {
-            Instr::Fma { span: *span, dst: r(*dst), a: r(*a), b: r(*b), c: r(*c) }
-        }
-        Instr::Cmp { span, op, kind, dst, lhs, rhs } => {
-            Instr::Cmp { span: *span, op: *op, kind: *kind, dst: r(*dst), lhs: r(*lhs), rhs: r(*rhs) }
-        }
-        Instr::Not { span, dst, src } => Instr::Not { span: *span, dst: r(*dst), src: r(*src) },
-        Instr::Neg { span, kind, dst, src } => {
-            Instr::Neg { span: *span, kind: *kind, dst: r(*dst), src: r(*src) }
-        }
-        Instr::Concat { span, dst, lhs, rhs } => {
-            Instr::Concat { span: *span, dst: r(*dst), lhs: r(*lhs), rhs: r(*rhs) }
-        }
-        Instr::ToStr { span, dst, src } => Instr::ToStr { span: *span, dst: r(*dst), src: r(*src) },
-        Instr::Range { span, dst, lo, hi, inclusive } => {
-            Instr::Range { span: *span, dst: r(*dst), lo: r(*lo), hi: r(*hi), inclusive: *inclusive }
-        }
-        Instr::Stride { span, dst, range, step } => {
-            Instr::Stride { span: *span, dst: r(*dst), range: r(*range), step: r(*step) }
-        }
-        Instr::ArrayNew { span, dst, cap, elem_size } => {
-            Instr::ArrayNew { span: *span, dst: r(*dst), cap: *cap, elem_size: *elem_size }
-        }
-        Instr::ArrayPush { span, arr, value, elem_size } => {
-            Instr::ArrayPush { span: *span, arr: r(*arr), value: r(*value), elem_size: *elem_size }
-        }
-        Instr::ArrayPop { span, dst, arr } => {
-            Instr::ArrayPop { span: *span, dst: r(*dst), arr: r(*arr) }
-        }
-        Instr::ArrayLen { span, dst, arr } => {
-            Instr::ArrayLen { span: *span, dst: r(*dst), arr: r(*arr) }
-        }
-        Instr::ArrayGet { span, dst, arr, index, elem_size, unchecked } => {
-            Instr::ArrayGet { span: *span, dst: r(*dst), arr: r(*arr), index: r(*index), elem_size: *elem_size, unchecked: *unchecked }
-        }
-        Instr::ArraySet { span, arr, index, value, elem_size, unchecked } => {
-            Instr::ArraySet { span: *span, arr: r(*arr), index: r(*index), value: r(*value), elem_size: *elem_size, unchecked: *unchecked }
-        }
-        Instr::ObjNew { span, dst, class, instance_size } => {
-            Instr::ObjNew { span: *span, dst: r(*dst), class: *class, instance_size: *instance_size }
-        }
-        Instr::StackAlloc { span, dst, class, instance_size } => {
-            Instr::StackAlloc { span: *span, dst: r(*dst), class: *class, instance_size: *instance_size }
-        }
-        Instr::EnumNew { span, dst, enu, variant, payload } => {
-            Instr::EnumNew { span: *span, dst: r(*dst), enu: *enu, variant: *variant, payload: rv(payload) }
-        }
-        Instr::EnumPayload { span, dst, scrut, index } => {
-            Instr::EnumPayload { span: *span, dst: r(*dst), scrut: r(*scrut), index: *index }
-        }
-        Instr::EnumTag { span, dst, scrut } => {
-            Instr::EnumTag { span: *span, dst: r(*dst), scrut: r(*scrut) }
-        }
-        Instr::Extract { span, dst, base, index, field } => {
-            Instr::Extract { span: *span, dst: r(*dst), base: r(*base), index: *index, field: field.clone() }
-        }
-        Instr::AddrOf { span, dst, src } => Instr::AddrOf { span: *span, dst: r(*dst), src: r(*src) },
-        Instr::PtrLoad { span, dst, ptr, volatile } => {
-            Instr::PtrLoad { span: *span, dst: r(*dst), ptr: r(*ptr), volatile: *volatile }
-        }
-        Instr::PtrStore { span, ptr, val, volatile } => {
-            Instr::PtrStore { span: *span, ptr: r(*ptr), val: r(*val), volatile: *volatile }
-        }
-        Instr::RangeLo { span, dst, range } => {
-            Instr::RangeLo { span: *span, dst: r(*dst), range: r(*range) }
-        }
-        Instr::RangeHi { span, dst, range } => {
-            Instr::RangeHi { span: *span, dst: r(*dst), range: r(*range) }
-        }
-        Instr::RangeStep { span, dst, range } => {
-            Instr::RangeStep { span: *span, dst: r(*dst), range: r(*range) }
-        }
-        Instr::GetField { span, dst, obj, field } => {
-            Instr::GetField { span: *span, dst: r(*dst), obj: r(*obj), field: *field }
-        }
-        Instr::GetFieldByName { span, dst, obj, field } => {
-            Instr::GetFieldByName { span: *span, dst: r(*dst), obj: r(*obj), field: field.clone() }
-        }
-        Instr::SetField { span, obj, field, value } => {
-            Instr::SetField { span: *span, obj: r(*obj), field: *field, value: r(*value) }
-        }
-        Instr::SetFieldByName { span, obj, field, value } => {
-            Instr::SetFieldByName { span: *span, obj: r(*obj), field: field.clone(), value: r(*value) }
-        }
-        Instr::ClosureNew { span, dst, func, captures, decay, decay_this } => {
-            Instr::ClosureNew { span: *span, dst: r(*dst), func: *func, captures: rv(captures), decay: *decay, decay_this: *decay_this }
-        }
-        Instr::Call { span, dsts, err, target, args } => {
+        Instr::Const { span, dst, lit } => Instr::Const {
+            span: *span,
+            dst: r(*dst),
+            lit: lit.clone(),
+        },
+        Instr::Copy { span, dst, src } => Instr::Copy {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::Cast { span, dst, src } => Instr::Cast {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::Convert {
+            span,
+            dst,
+            src,
+            kind,
+        } => Instr::Convert {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+            kind: *kind,
+        },
+        Instr::Arith {
+            span,
+            op,
+            kind,
+            dst,
+            lhs,
+            rhs,
+        } => Instr::Arith {
+            span: *span,
+            op: *op,
+            kind: *kind,
+            dst: r(*dst),
+            lhs: r(*lhs),
+            rhs: r(*rhs),
+        },
+        Instr::Fma { span, dst, a, b, c } => Instr::Fma {
+            span: *span,
+            dst: r(*dst),
+            a: r(*a),
+            b: r(*b),
+            c: r(*c),
+        },
+        Instr::Cmp {
+            span,
+            op,
+            kind,
+            dst,
+            lhs,
+            rhs,
+        } => Instr::Cmp {
+            span: *span,
+            op: *op,
+            kind: *kind,
+            dst: r(*dst),
+            lhs: r(*lhs),
+            rhs: r(*rhs),
+        },
+        Instr::Not { span, dst, src } => Instr::Not {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::Neg {
+            span,
+            kind,
+            dst,
+            src,
+        } => Instr::Neg {
+            span: *span,
+            kind: *kind,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::Concat {
+            span,
+            dst,
+            lhs,
+            rhs,
+        } => Instr::Concat {
+            span: *span,
+            dst: r(*dst),
+            lhs: r(*lhs),
+            rhs: r(*rhs),
+        },
+        Instr::ToStr { span, dst, src } => Instr::ToStr {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::Range {
+            span,
+            dst,
+            lo,
+            hi,
+            inclusive,
+        } => Instr::Range {
+            span: *span,
+            dst: r(*dst),
+            lo: r(*lo),
+            hi: r(*hi),
+            inclusive: *inclusive,
+        },
+        Instr::Stride {
+            span,
+            dst,
+            range,
+            step,
+        } => Instr::Stride {
+            span: *span,
+            dst: r(*dst),
+            range: r(*range),
+            step: r(*step),
+        },
+        Instr::ArrayNew {
+            span,
+            dst,
+            cap,
+            elem_size,
+        } => Instr::ArrayNew {
+            span: *span,
+            dst: r(*dst),
+            cap: *cap,
+            elem_size: *elem_size,
+        },
+        Instr::ArrayPush {
+            span,
+            arr,
+            value,
+            elem_size,
+        } => Instr::ArrayPush {
+            span: *span,
+            arr: r(*arr),
+            value: r(*value),
+            elem_size: *elem_size,
+        },
+        Instr::ArrayPop { span, dst, arr } => Instr::ArrayPop {
+            span: *span,
+            dst: r(*dst),
+            arr: r(*arr),
+        },
+        Instr::ArrayLen { span, dst, arr } => Instr::ArrayLen {
+            span: *span,
+            dst: r(*dst),
+            arr: r(*arr),
+        },
+        Instr::ArrayGet {
+            span,
+            dst,
+            arr,
+            index,
+            elem_size,
+            unchecked,
+        } => Instr::ArrayGet {
+            span: *span,
+            dst: r(*dst),
+            arr: r(*arr),
+            index: r(*index),
+            elem_size: *elem_size,
+            unchecked: *unchecked,
+        },
+        Instr::ArraySet {
+            span,
+            arr,
+            index,
+            value,
+            elem_size,
+            unchecked,
+        } => Instr::ArraySet {
+            span: *span,
+            arr: r(*arr),
+            index: r(*index),
+            value: r(*value),
+            elem_size: *elem_size,
+            unchecked: *unchecked,
+        },
+        Instr::ObjNew {
+            span,
+            dst,
+            class,
+            instance_size,
+        } => Instr::ObjNew {
+            span: *span,
+            dst: r(*dst),
+            class: *class,
+            instance_size: *instance_size,
+        },
+        Instr::StackAlloc {
+            span,
+            dst,
+            class,
+            instance_size,
+        } => Instr::StackAlloc {
+            span: *span,
+            dst: r(*dst),
+            class: *class,
+            instance_size: *instance_size,
+        },
+        Instr::EnumNew {
+            span,
+            dst,
+            enu,
+            variant,
+            payload,
+        } => Instr::EnumNew {
+            span: *span,
+            dst: r(*dst),
+            enu: *enu,
+            variant: *variant,
+            payload: rv(payload),
+        },
+        Instr::EnumPayload {
+            span,
+            dst,
+            scrut,
+            index,
+        } => Instr::EnumPayload {
+            span: *span,
+            dst: r(*dst),
+            scrut: r(*scrut),
+            index: *index,
+        },
+        Instr::EnumTag { span, dst, scrut } => Instr::EnumTag {
+            span: *span,
+            dst: r(*dst),
+            scrut: r(*scrut),
+        },
+        Instr::Extract {
+            span,
+            dst,
+            base,
+            index,
+            field,
+        } => Instr::Extract {
+            span: *span,
+            dst: r(*dst),
+            base: r(*base),
+            index: *index,
+            field: field.clone(),
+        },
+        Instr::AddrOf { span, dst, src } => Instr::AddrOf {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::PtrLoad {
+            span,
+            dst,
+            ptr,
+            volatile,
+        } => Instr::PtrLoad {
+            span: *span,
+            dst: r(*dst),
+            ptr: r(*ptr),
+            volatile: *volatile,
+        },
+        Instr::PtrStore {
+            span,
+            ptr,
+            val,
+            volatile,
+        } => Instr::PtrStore {
+            span: *span,
+            ptr: r(*ptr),
+            val: r(*val),
+            volatile: *volatile,
+        },
+        Instr::RangeLo { span, dst, range } => Instr::RangeLo {
+            span: *span,
+            dst: r(*dst),
+            range: r(*range),
+        },
+        Instr::RangeHi { span, dst, range } => Instr::RangeHi {
+            span: *span,
+            dst: r(*dst),
+            range: r(*range),
+        },
+        Instr::RangeStep { span, dst, range } => Instr::RangeStep {
+            span: *span,
+            dst: r(*dst),
+            range: r(*range),
+        },
+        Instr::GetField {
+            span,
+            dst,
+            obj,
+            field,
+        } => Instr::GetField {
+            span: *span,
+            dst: r(*dst),
+            obj: r(*obj),
+            field: *field,
+        },
+        Instr::GetFieldByName {
+            span,
+            dst,
+            obj,
+            field,
+        } => Instr::GetFieldByName {
+            span: *span,
+            dst: r(*dst),
+            obj: r(*obj),
+            field: field.clone(),
+        },
+        Instr::SetField {
+            span,
+            obj,
+            field,
+            value,
+        } => Instr::SetField {
+            span: *span,
+            obj: r(*obj),
+            field: *field,
+            value: r(*value),
+        },
+        Instr::SetFieldByName {
+            span,
+            obj,
+            field,
+            value,
+        } => Instr::SetFieldByName {
+            span: *span,
+            obj: r(*obj),
+            field: field.clone(),
+            value: r(*value),
+        },
+        Instr::ClosureNew {
+            span,
+            dst,
+            func,
+            captures,
+            decay,
+            decay_this,
+        } => Instr::ClosureNew {
+            span: *span,
+            dst: r(*dst),
+            func: *func,
+            captures: rv(captures),
+            decay: *decay,
+            decay_this: *decay_this,
+        },
+        Instr::Call {
+            span,
+            dsts,
+            err,
+            target,
+            args,
+        } => {
             let nt = match target {
-                CallTarget::Dyn { obj, method } => CallTarget::Dyn { obj: r(*obj), method: method.clone() },
+                CallTarget::Dyn { obj, method } => CallTarget::Dyn {
+                    obj: r(*obj),
+                    method: method.clone(),
+                },
                 CallTarget::Value(l) => CallTarget::Value(r(*l)),
                 other => other.clone(),
             };
-            Instr::Call { span: *span, dsts: rv(dsts), err: remap_opt(map, *err), target: nt, args: rv(args) }
+            Instr::Call {
+                span: *span,
+                dsts: rv(dsts),
+                err: remap_opt(map, *err),
+                target: nt,
+                args: rv(args),
+            }
         }
-        Instr::GenRefOf { span, dst, obj } => {
-            Instr::GenRefOf { span: *span, dst: r(*dst), obj: r(*obj) }
-        }
-        Instr::GenRefEmpty { span, dst } => Instr::GenRefEmpty { span: *span, dst: r(*dst) },
-        Instr::GenRefGet { span, dst, gref } => {
-            Instr::GenRefGet { span: *span, dst: r(*dst), gref: r(*gref) }
-        }
-        Instr::GenRefInvalidate { span, obj } => {
-            Instr::GenRefInvalidate { span: *span, obj: r(*obj) }
-        }
-        Instr::ThreadSpawn { span, dst, func, closure, ret_tag } => {
-            Instr::ThreadSpawn { span: *span, dst: r(*dst), func: *func, closure: remap_opt(map, *closure), ret_tag: *ret_tag }
-        }
-        Instr::ThreadJoin { span, dst, handle } => {
-            Instr::ThreadJoin { span: *span, dst: r(*dst), handle: r(*handle) }
-        }
-        Instr::PoolInit { span, dst, id, workers } => {
-            Instr::PoolInit { span: *span, dst: r(*dst), id: r(*id), workers: r(*workers) }
-        }
-        Instr::PoolSubmit { span, dst, pool, func, arg, closure, ret_tag } => {
-            Instr::PoolSubmit { span: *span, dst: r(*dst), pool: r(*pool), func: *func, arg: remap_opt(map, *arg), closure: remap_opt(map, *closure), ret_tag: *ret_tag }
-        }
-        Instr::PoolParallelFor { span, pool, start, end, chunk, func, closure } => {
-            Instr::PoolParallelFor { span: *span, pool: r(*pool), start: r(*start), end: r(*end), chunk: r(*chunk), func: *func, closure: remap_opt(map, *closure) }
-        }
-        Instr::PoolJoin { span, pool } => Instr::PoolJoin { span: *span, pool: r(*pool) },
-        Instr::PoolShutdown { span, pool } => Instr::PoolShutdown { span: *span, pool: r(*pool) },
-        Instr::VecNew { span, dst, kind, x, y, z, w } => {
-            Instr::VecNew { span: *span, dst: r(*dst), kind: *kind, x: r(*x), y: r(*y), z: r(*z), w: r(*w) }
-        }
-        Instr::VecSplat { span, dst, kind, val } => {
-            Instr::VecSplat { span: *span, dst: r(*dst), kind: *kind, val: r(*val) }
-        }
-        Instr::VecExtract { span, dst, vec, lane } => {
-            Instr::VecExtract { span: *span, dst: r(*dst), vec: r(*vec), lane: r(*lane) }
-        }
-        Instr::VecInsert { span, dst, vec, lane, val } => {
-            Instr::VecInsert { span: *span, dst: r(*dst), vec: r(*vec), lane: *lane, val: r(*val) }
-        }
-        Instr::VecArith { span, dst, op, kind, lhs, rhs } => {
-            Instr::VecArith { span: *span, dst: r(*dst), op: *op, kind: *kind, lhs: r(*lhs), rhs: r(*rhs) }
-        }
-        Instr::VecUnary { span, dst, op, src } => {
-            Instr::VecUnary { span: *span, dst: r(*dst), op: *op, src: r(*src) }
-        }
-        Instr::VecDot { span, dst, lhs, rhs } => {
-            Instr::VecDot { span: *span, dst: r(*dst), lhs: r(*lhs), rhs: r(*rhs) }
-        }
-        Instr::ReleaseField { span, obj, field } => {
-            Instr::ReleaseField { span: *span, obj: r(*obj), field: *field }
-        }
-        Instr::Retain { span, obj } => Instr::Retain { span: *span, obj: r(*obj) },
-        Instr::Release { span, obj } => Instr::Release { span: *span, obj: r(*obj) },
-        Instr::ReleaseAs { span, obj, class } => {
-            Instr::ReleaseAs { span: *span, obj: r(*obj), class: *class }
-        }
-        Instr::Defer { span, body } => {
-            Instr::Defer { span: *span, body: body.iter().map(|n| remap_instr(n, map)).collect() }
-        }
-        Instr::RunDefers { span, keep } => Instr::RunDefers { span: *span, keep: *keep },
-        Instr::Assert { span, cond, message } => {
-            Instr::Assert { span: *span, cond: r(*cond), message: r(*message) }
-        }
-        Instr::Panic { span, message } => Instr::Panic { span: *span, message: r(*message) },
+        Instr::GenRefOf { span, dst, obj } => Instr::GenRefOf {
+            span: *span,
+            dst: r(*dst),
+            obj: r(*obj),
+        },
+        Instr::GenRefEmpty { span, dst } => Instr::GenRefEmpty {
+            span: *span,
+            dst: r(*dst),
+        },
+        Instr::GenRefGet { span, dst, gref } => Instr::GenRefGet {
+            span: *span,
+            dst: r(*dst),
+            gref: r(*gref),
+        },
+        Instr::GenRefInvalidate { span, obj } => Instr::GenRefInvalidate {
+            span: *span,
+            obj: r(*obj),
+        },
+        Instr::ThreadSpawn {
+            span,
+            dst,
+            func,
+            closure,
+            ret_tag,
+        } => Instr::ThreadSpawn {
+            span: *span,
+            dst: r(*dst),
+            func: *func,
+            closure: remap_opt(map, *closure),
+            ret_tag: *ret_tag,
+        },
+        Instr::ThreadJoin { span, dst, handle } => Instr::ThreadJoin {
+            span: *span,
+            dst: r(*dst),
+            handle: r(*handle),
+        },
+        Instr::PoolInit {
+            span,
+            dst,
+            id,
+            workers,
+        } => Instr::PoolInit {
+            span: *span,
+            dst: r(*dst),
+            id: r(*id),
+            workers: r(*workers),
+        },
+        Instr::PoolSubmit {
+            span,
+            dst,
+            pool,
+            func,
+            arg,
+            closure,
+            ret_tag,
+        } => Instr::PoolSubmit {
+            span: *span,
+            dst: r(*dst),
+            pool: r(*pool),
+            func: *func,
+            arg: remap_opt(map, *arg),
+            closure: remap_opt(map, *closure),
+            ret_tag: *ret_tag,
+        },
+        Instr::PoolParallelFor {
+            span,
+            pool,
+            start,
+            end,
+            chunk,
+            func,
+            closure,
+        } => Instr::PoolParallelFor {
+            span: *span,
+            pool: r(*pool),
+            start: r(*start),
+            end: r(*end),
+            chunk: r(*chunk),
+            func: *func,
+            closure: remap_opt(map, *closure),
+        },
+        Instr::PoolJoin { span, pool } => Instr::PoolJoin {
+            span: *span,
+            pool: r(*pool),
+        },
+        Instr::PoolShutdown { span, pool } => Instr::PoolShutdown {
+            span: *span,
+            pool: r(*pool),
+        },
+        Instr::VecNew {
+            span,
+            dst,
+            kind,
+            x,
+            y,
+            z,
+            w,
+        } => Instr::VecNew {
+            span: *span,
+            dst: r(*dst),
+            kind: *kind,
+            x: r(*x),
+            y: r(*y),
+            z: r(*z),
+            w: r(*w),
+        },
+        Instr::VecSplat {
+            span,
+            dst,
+            kind,
+            val,
+        } => Instr::VecSplat {
+            span: *span,
+            dst: r(*dst),
+            kind: *kind,
+            val: r(*val),
+        },
+        Instr::VecExtract {
+            span,
+            dst,
+            vec,
+            lane,
+        } => Instr::VecExtract {
+            span: *span,
+            dst: r(*dst),
+            vec: r(*vec),
+            lane: r(*lane),
+        },
+        Instr::VecInsert {
+            span,
+            dst,
+            vec,
+            lane,
+            val,
+        } => Instr::VecInsert {
+            span: *span,
+            dst: r(*dst),
+            vec: r(*vec),
+            lane: *lane,
+            val: r(*val),
+        },
+        Instr::VecArith {
+            span,
+            dst,
+            op,
+            kind,
+            lhs,
+            rhs,
+        } => Instr::VecArith {
+            span: *span,
+            dst: r(*dst),
+            op: *op,
+            kind: *kind,
+            lhs: r(*lhs),
+            rhs: r(*rhs),
+        },
+        Instr::VecUnary { span, dst, op, src } => Instr::VecUnary {
+            span: *span,
+            dst: r(*dst),
+            op: *op,
+            src: r(*src),
+        },
+        Instr::VecDot {
+            span,
+            dst,
+            lhs,
+            rhs,
+        } => Instr::VecDot {
+            span: *span,
+            dst: r(*dst),
+            lhs: r(*lhs),
+            rhs: r(*rhs),
+        },
+        Instr::ReleaseField { span, obj, field } => Instr::ReleaseField {
+            span: *span,
+            obj: r(*obj),
+            field: *field,
+        },
+        Instr::Retain { span, obj } => Instr::Retain {
+            span: *span,
+            obj: r(*obj),
+        },
+        Instr::Release { span, obj } => Instr::Release {
+            span: *span,
+            obj: r(*obj),
+        },
+        Instr::ReleaseAs { span, obj, class } => Instr::ReleaseAs {
+            span: *span,
+            obj: r(*obj),
+            class: *class,
+        },
+        Instr::Defer { span, body } => Instr::Defer {
+            span: *span,
+            body: body.iter().map(|n| remap_instr(n, map)).collect(),
+        },
+        Instr::RunDefers { span, keep } => Instr::RunDefers {
+            span: *span,
+            keep: *keep,
+        },
+        Instr::Assert {
+            span,
+            cond,
+            message,
+        } => Instr::Assert {
+            span: *span,
+            cond: r(*cond),
+            message: r(*message),
+        },
+        Instr::Panic { span, message } => Instr::Panic {
+            span: *span,
+            message: r(*message),
+        },
     }
 }
 
@@ -1990,23 +2618,38 @@ fn remap_term(
     match term {
         Terminator::Ret(v) => Terminator::Ret(v.iter().map(|x| l(*x)).collect()),
         Terminator::Br(t) => Terminator::Br(b(*t)),
-        Terminator::BrIf { span, cond, then_bb, else_bb } => Terminator::BrIf {
+        Terminator::BrIf {
+            span,
+            cond,
+            then_bb,
+            else_bb,
+        } => Terminator::BrIf {
             span: *span,
             cond: l(*cond),
             then_bb: b(*then_bb),
             else_bb: b(*else_bb),
         },
-        Terminator::BrErr { span, err, catch_bb, catch_bind, next_bb, depth } => {
-            Terminator::BrErr {
-                span: *span,
-                err: l(*err),
-                catch_bb: b(*catch_bb),
-                catch_bind: l(*catch_bind),
-                next_bb: b(*next_bb),
-                depth: *depth,
-            }
-        }
-        Terminator::Switch { span, scrut, cases, default } => Terminator::Switch {
+        Terminator::BrErr {
+            span,
+            err,
+            catch_bb,
+            catch_bind,
+            next_bb,
+            depth,
+        } => Terminator::BrErr {
+            span: *span,
+            err: l(*err),
+            catch_bb: b(*catch_bb),
+            catch_bind: l(*catch_bind),
+            next_bb: b(*next_bb),
+            depth: *depth,
+        },
+        Terminator::Switch {
+            span,
+            scrut,
+            cases,
+            default,
+        } => Terminator::Switch {
             span: *span,
             scrut: l(*scrut),
             cases: cases
@@ -2030,9 +2673,17 @@ fn remap_term(
             src: l(*src),
             catch: catch.map(|(t, bind, d)| (b(t), l(bind), d)),
         },
-        Terminator::Rethrow { catch_bb, err, depth, span } => {
-            Terminator::Rethrow { span: *span, catch_bb: b(*catch_bb), err: l(*err), depth: *depth }
-        }
+        Terminator::Rethrow {
+            catch_bb,
+            err,
+            depth,
+            span,
+        } => Terminator::Rethrow {
+            span: *span,
+            catch_bb: b(*catch_bb),
+            err: l(*err),
+            depth: *depth,
+        },
         Terminator::Unreachable { span } => Terminator::Unreachable { span: *span },
     }
 }
@@ -2093,13 +2744,17 @@ fn apply_slab(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> boo
             None => return false,
         }
     }
-    let (store_span, store_arr, store_idx_l, store_elem) =
-        match get(&(t.store_block, t.store_idx)) {
-            Some(Instr::ArraySet { span, arr, index, elem_size, .. }) => {
-                (span, arr, index, elem_size)
-            }
-            _ => return false,
-        };
+    let (store_span, store_arr, store_idx_l, store_elem) = match get(&(t.store_block, t.store_idx))
+    {
+        Some(Instr::ArraySet {
+            span,
+            arr,
+            index,
+            elem_size,
+            ..
+        }) => (span, arr, index, elem_size),
+        _ => return false,
+    };
     for s in m.triple.y_incr.main.iter() {
         if get(s).is_none() {
             return false;
@@ -2156,11 +2811,15 @@ fn reachable_from(func: &Function, entry: BlockId) -> BTreeSet<BlockId> {
         match &func.blocks[b].term {
             Terminator::Ret(_) | Terminator::Unreachable { .. } => {}
             Terminator::Br(t) => tgts.push(*t),
-            Terminator::BrIf { then_bb, else_bb, .. } => {
+            Terminator::BrIf {
+                then_bb, else_bb, ..
+            } => {
                 tgts.push(*then_bb);
                 tgts.push(*else_bb);
             }
-            Terminator::BrErr { catch_bb, next_bb, .. } => {
+            Terminator::BrErr {
+                catch_bb, next_bb, ..
+            } => {
                 tgts.push(*catch_bb);
                 tgts.push(*next_bb);
             }
@@ -2227,17 +2886,34 @@ fn apply_peel(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> Opt
     let rx_pre = work.blocks.len();
     work.blocks.push(Block {
         instrs: vec![
-            Instr::Const { span: UNKNOWN_SPAN, dst: rx_init_tmp, lit: Lit::Int(m.x.init_const) },
-            Instr::Copy { span: UNKNOWN_SPAN, dst: remap_local(&lmap, m.x.iv), src: rx_init_tmp },
+            Instr::Const {
+                span: UNKNOWN_SPAN,
+                dst: rx_init_tmp,
+                lit: Lit::Int(m.x.init_const),
+            },
+            Instr::Copy {
+                span: UNKNOWN_SPAN,
+                dst: remap_local(&lmap, m.x.iv),
+                src: rx_init_tmp,
+            },
         ],
         term: Terminator::Br(rem_xh),
     });
     match work.blocks.get(m.x.header).map(|b| b.term.clone()) {
-        Some(Terminator::BrIf { span, cond, then_bb, else_bb }) => {
+        Some(Terminator::BrIf {
+            span,
+            cond,
+            then_bb,
+            else_bb,
+        }) => {
             let _ = else_bb;
             if let Some(block) = work.blocks.get_mut(m.x.header) {
-                block.term =
-                    Terminator::BrIf { span, cond, then_bb, else_bb: rx_pre };
+                block.term = Terminator::BrIf {
+                    span,
+                    cond,
+                    then_bb,
+                    else_bb: rx_pre,
+                };
             }
         }
         _ => return None,
@@ -2249,10 +2925,18 @@ fn apply_peel(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> Opt
     let mut zinit_is_one = false;
     for (b, i) in m2.z.init_instrs.iter() {
         match work.blocks.get(*b).and_then(|x| x.instrs.get(*i)).cloned() {
-            Some(Instr::Const { lit: Lit::Int(0), dst, span }) => {
+            Some(Instr::Const {
+                lit: Lit::Int(0),
+                dst,
+                span,
+            }) => {
                 if let Some(block) = work.blocks.get_mut(*b) {
                     if let Some(ins) = block.instrs.get_mut(*i) {
-                        *ins = Instr::Const { span, dst, lit: Lit::Int(1) };
+                        *ins = Instr::Const {
+                            span,
+                            dst,
+                            lit: Lit::Int(1),
+                        };
                         zinit_is_one = true;
                     }
                 }
@@ -2271,10 +2955,12 @@ fn apply_peel(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> Opt
 }
 
 fn check_peel(work: &Function, m: &NestMatch, m2: &NestMatch, moved: &[Local]) -> bool {
-    if !check_moved_defs(work, moved) {
+    let dom = compute_dominators(work);
+    let loops = find_natural_loops(work, &dom);
+    if !check_moved_defs(work, &dom, moved) {
         return false;
     }
-    let pairs = exact_pairs(work);
+    let pairs = exact_pairs_with_facts(work, &dom, &loops);
     if !pairs.contains(&(m.x.header, m.x.iv)) {
         return false;
     }
@@ -2290,16 +2976,16 @@ fn check_peel(work: &Function, m: &NestMatch, m2: &NestMatch, moved: &[Local]) -
     if !pairs.contains(&(m2.z.header, m2.y.iv)) {
         return false;
     }
-    let facts = crate::loopdep::analyze_function(work);
+    let facts = crate::loopdep::analyze_function_with_facts(work, &dom, &loops);
     let has_slab = facts
         .iter()
         .any(|f| f.ivs.len() == 2 && f.ivs == vec![m.x.iv, m.y.iv]);
     if !has_slab {
         return false;
     }
-    facts.iter().any(|f| {
-        f.ivs.len() == 3 && f.ivs == vec![m2.x.iv, m2.z.iv, m2.y.iv]
-    })
+    facts
+        .iter()
+        .any(|f| f.ivs.len() == 3 && f.ivs == vec![m2.x.iv, m2.z.iv, m2.y.iv])
 }
 
 #[cfg(test)]
@@ -2309,13 +2995,19 @@ mod tests {
     fn lower_src(src: &str) -> Function {
         let m = crate::test_support::resolve_for_lowering(src);
         let module = crate::lower::lower(&m).expect("lower");
-        module.functions.iter().find(|f| f.name == "Main").expect("Main").clone()
+        module
+            .functions
+            .iter()
+            .find(|f| f.name == "Main")
+            .expect("Main")
+            .clone()
     }
 
     fn matmul_src() -> String {
-        std::fs::read_to_string(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../benches/compute/matmul/main.rnx"),
-        )
+        std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../benches/compute/matmul/main.rnx"
+        ))
         .expect("matmul bench")
     }
 
@@ -2333,7 +3025,14 @@ mod tests {
                         Some(v) => v,
                         None => continue,
                     };
-                    if !matches!(func.blocks.get(ab).and_then(|b| b.instrs.get(ai)), Some(Instr::Arith { op: ArithOp::Add, kind: NumKind::Int, .. })) {
+                    if !matches!(
+                        func.blocks.get(ab).and_then(|b| b.instrs.get(ai)),
+                        Some(Instr::Arith {
+                            op: ArithOp::Add,
+                            kind: NumKind::Int,
+                            ..
+                        })
+                    ) {
                         continue;
                     }
                     return true;
@@ -2463,4 +3162,3 @@ mod tests {
         );
     }
 }
-

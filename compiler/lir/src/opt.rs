@@ -1,9 +1,11 @@
 use crate::instr::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
 #[cfg(target_arch = "wasm32")]
 use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 fn stamp() -> Instant {
@@ -113,8 +115,9 @@ fn optimize_lir_impl(
     inline_call_sites(module);
     t.inline = step.elapsed();
     step = stamp();
+    let escape_blocked = crate::escape::blocked_classes(module);
     for fi in 0..module.functions.len() {
-        crate::escape::optimize_stack_allocations(module, fi);
+        crate::escape::optimize_stack_allocations_with_blocked(module, fi, &escape_blocked);
     }
     t.escape = step.elapsed();
     step = stamp();
@@ -122,16 +125,20 @@ fn optimize_lir_impl(
         crate::sroa::scalar_replace_aggregates(module, fi);
     }
     t.sroa = step.elapsed();
-    for f in &module.functions {
-        let inner = stamp();
-        let _ = crate::loopdep::analyze_function(f);
-        t.loopdep += inner.elapsed();
-    }
+    let facts_cache: Vec<Mutex<Option<crate::licm::CfgFacts>>> = (0..module.functions.len())
+        .map(|_| Mutex::new(None))
+        .collect();
     step = stamp();
     for fi in 0..module.functions.len() {
         let inner = stamp();
-        let (action, _, span, missed) =
-            crate::accum::accumulate_interchange_tracked(&mut module.functions[fi]);
+        let (action, _, span, missed) = {
+            let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+            let facts = crate::licm::CfgFacts::ensure(&mut slot, &module.functions[fi]);
+            crate::accum::accumulate_interchange_tracked_with_dom(
+                &mut module.functions[fi],
+                facts.dom(),
+            )
+        };
         t.accum += inner.elapsed();
         let kind = match (action, span) {
             (crate::accum::AccumAction::V1, Some(span)) => {
@@ -143,54 +150,64 @@ fn optimize_lir_impl(
             _ => None,
         };
         if let Some((kind, span)) = kind {
-            module.transform_receipts.push(crate::perflint::TransformReceipt {
-                func: module.functions[fi].name.clone(),
-                kind,
-                span,
-            });
+            module
+                .transform_receipts
+                .push(crate::perflint::TransformReceipt {
+                    func: module.functions[fi].name.clone(),
+                    kind,
+                    span,
+                });
         }
         if let Some((reason, span, inner_trip, alloc)) = missed {
-            module.missed_reductions.push(crate::perflint::MissedReduction {
-                func: module.functions[fi].name.clone(),
-                reason,
-                span,
-                inner_trip,
-                alloc,
-            });
+            module
+                .missed_reductions
+                .push(crate::perflint::MissedReduction {
+                    func: module.functions[fi].name.clone(),
+                    reason,
+                    span,
+                    inner_trip,
+                    alloc,
+                });
         }
     }
     step = stamp();
     for fi in 0..module.functions.len() {
-        crate::licm::loop_invariant_code_motion(&mut module.functions[fi]);
+        let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+        crate::licm::loop_invariant_code_motion_with_facts(&mut module.functions[fi], &mut slot);
     }
     t.licm = step.elapsed();
     step = stamp();
     for fi in 0..module.functions.len() {
         let inner = stamp();
-        let (_, spans) =
-            crate::bce::version_counted_loops_tracked(&mut module.functions[fi]);
+        let (_, spans) = {
+            let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+            crate::bce::version_counted_loops_tracked_with_facts(
+                &mut module.functions[fi],
+                &mut slot,
+            )
+        };
         t.bce += inner.elapsed();
         for span in spans {
-            module.transform_receipts.push(crate::perflint::TransformReceipt {
-                func: module.functions[fi].name.clone(),
-                kind: crate::perflint::ReceiptKind::BceVersioned,
-                span,
-            });
+            module
+                .transform_receipts
+                .push(crate::perflint::TransformReceipt {
+                    func: module.functions[fi].name.clone(),
+                    kind: crate::perflint::ReceiptKind::BceVersioned,
+                    span,
+                });
         }
         let inner = stamp();
-        let dom = crate::licm::compute_dominators(&module.functions[fi]);
+        let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+        let facts = crate::licm::CfgFacts::ensure(&mut slot, &module.functions[fi]);
         t.dom += inner.elapsed();
         let inner = stamp();
-        let loops = crate::licm::find_natural_loops(&module.functions[fi], &dom);
-        t.dom += inner.elapsed();
-        let inner = stamp();
-        crate::bce::eliminate_bounds_checks(&mut module.functions[fi], &dom, &loops);
+        crate::bce::eliminate_bounds_checks(&mut module.functions[fi], facts.dom(), facts.loops());
         t.bce += inner.elapsed();
         // bce only flips `unchecked` flags and appends guard instructions to
         // existing blocks, so the CFG `dom` describes is unchanged and arc
         // reuses it instead of rebuilding a second tree per function.
         let inner = stamp();
-        crate::arc_opt::eliminate_redundant_arc(module, fi, &dom);
+        crate::arc_opt::eliminate_redundant_arc(module, fi, facts.dom());
         t.arc += inner.elapsed();
     }
     step = stamp();
@@ -199,30 +216,17 @@ fn optimize_lir_impl(
     }
     t.tco = step.elapsed();
     step = stamp();
-    for _ in 0..MAX_PASSES {
-        let mut changed = false;
-        for f in &mut module.functions {
-            changed |= fold_consts(f);
-            changed |= fma_synthesis(f);
-            changed |= simplify_branches(f);
-            changed |= prune_unreachable(f);
-            changed |= compact_trampolines(f);
-            changed |= dce(f);
-        }
-        if !changed {
-            break;
-        }
+    for f in &mut module.functions {
+        fixpoint_function(f);
     }
     t.fixpoint += step.elapsed();
     for fi in 0..module.functions.len() {
         let inner = stamp();
-        let dom = crate::licm::compute_dominators(&module.functions[fi]);
+        let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+        let facts = crate::licm::CfgFacts::ensure(&mut slot, &module.functions[fi]);
         t.dom += inner.elapsed();
         let inner = stamp();
-        let loops = crate::licm::find_natural_loops(&module.functions[fi], &dom);
-        t.dom += inner.elapsed();
-        let inner = stamp();
-        if fma_reassoc_loops(&mut module.functions[fi], &loops) {
+        if fma_reassoc_loops(&mut module.functions[fi], facts.loops()) {
             dce(&mut module.functions[fi]);
         }
         t.fixpoint += inner.elapsed();
@@ -234,8 +238,13 @@ fn optimize_lir_impl(
             &module.class_index,
             &module.functions,
         );
-        for f in &mut module.functions {
-            crate::temp_sweep::sweep_temps_inner(&shared, f);
+        for fi in 0..module.functions.len() {
+            let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+            crate::temp_sweep::sweep_temps_inner_with_facts(
+                &shared,
+                &mut module.functions[fi],
+                &mut slot,
+            );
         }
     }
     t.sweep = step.elapsed();
@@ -244,17 +253,35 @@ fn optimize_lir_impl(
     t.deadfn += step.elapsed();
     step = stamp();
     retain_live_records(module);
-    let lints = crate::perflint::lint_module(module);
+    let lints = crate::perflint::lint_module_with_cache(module, &facts_cache);
     module.perf_lints = lints;
     t.perflint = step.elapsed();
     t
 }
 
+fn fixpoint_function(f: &mut Function) {
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        changed |= fold_consts(f);
+        changed |= fma_synthesis(f);
+        changed |= simplify_branches(f);
+        changed |= prune_unreachable(f);
+        changed |= compact_trampolines(f);
+        changed |= dce(f);
+        if !changed {
+            break;
+        }
+    }
+}
+
 fn retain_live_records(module: &mut Module) {
-    let live: BTreeSet<&str> =
-        module.functions.iter().map(|f| f.name.as_str()).collect();
-    module.transform_receipts.retain(|r| live.contains(r.func.as_str()));
-    module.missed_reductions.retain(|r| live.contains(r.func.as_str()));
+    let live: BTreeSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+    module
+        .transform_receipts
+        .retain(|r| live.contains(r.func.as_str()));
+    module
+        .missed_reductions
+        .retain(|r| live.contains(r.func.as_str()));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -263,35 +290,53 @@ enum ConstVal {
     Bool(bool),
 }
 
-fn scan_consts(block: &Block, mut known: BTreeMap<Local, ConstVal>) -> BTreeMap<Local, ConstVal> {
+fn const_get(known: &[Option<ConstVal>], local: Local) -> Option<ConstVal> {
+    known.get(local as usize).copied().flatten()
+}
+
+fn const_set(known: &mut Vec<Option<ConstVal>>, local: Local, value: ConstVal) {
+    let idx = local as usize;
+    if known.len() <= idx {
+        known.resize(idx + 1, None);
+    }
+    known[idx] = Some(value);
+}
+
+fn const_remove(known: &mut Vec<Option<ConstVal>>, local: Local) {
+    if let Some(slot) = known.get_mut(local as usize) {
+        *slot = None;
+    }
+}
+
+fn scan_consts(block: &Block, mut known: Vec<Option<ConstVal>>) -> Vec<Option<ConstVal>> {
     for ins in &block.instrs {
         match ins {
-            Instr::Const {  dst, lit , ..} => match lit {
+            Instr::Const { dst, lit, .. } => match lit {
                 Lit::Int(n) => {
-                    known.insert(*dst, ConstVal::Int(*n));
+                    const_set(&mut known, *dst, ConstVal::Int(*n));
                 }
                 Lit::Bool(b) => {
-                    known.insert(*dst, ConstVal::Bool(*b));
+                    const_set(&mut known, *dst, ConstVal::Bool(*b));
                 }
                 _ => {
-                    known.remove(dst);
+                    const_remove(&mut known, *dst);
                 }
             },
-            Instr::Copy { dst, src, .. } => match known.get(src).copied() {
+            Instr::Copy { dst, src, .. } => match const_get(&known, *src) {
                 Some(v) => {
-                    known.insert(*dst, v);
+                    const_set(&mut known, *dst, v);
                 }
                 None => {
-                    known.remove(dst);
+                    const_remove(&mut known, *dst);
                 }
             },
-            Instr::Cast {  dst , ..} => {
-                known.remove(dst);
+            Instr::Cast { dst, .. } => {
+                const_remove(&mut known, *dst);
             }
-            Instr::Defer { ..} | Instr::RunDefers { ..} => known.clear(),
+            Instr::Defer { .. } | Instr::RunDefers { .. } => known.fill(None),
             _ => {
                 if let Some(dst) = instr_dst(ins) {
-                    known.remove(&dst);
+                    const_remove(&mut known, dst);
                 }
             }
         }
@@ -299,52 +344,53 @@ fn scan_consts(block: &Block, mut known: BTreeMap<Local, ConstVal>) -> BTreeMap<
     known
 }
 
-pub(crate) fn instr_dst(ins: &Instr) -> Option<Local> {    match ins {
-        Instr::Const {  dst , ..}
-        | Instr::Copy {  dst , ..}
-        | Instr::Cast {  dst , ..}
-        | Instr::Convert {  dst , ..}
-        | Instr::Arith {  dst , ..}
-        | Instr::Fma {  dst , ..}
-        | Instr::Cmp {  dst , ..}
-        | Instr::Not {  dst , ..}
-        | Instr::Neg {  dst , ..}
-        | Instr::Concat {  dst , ..}
-        | Instr::ToStr {  dst , ..}
-        | Instr::Range {  dst , ..}
-        | Instr::Stride {  dst , ..}
-        | Instr::ArrayNew {  dst , ..}
-        | Instr::ArrayPop {  dst , ..}
-        | Instr::ArrayLen {  dst , ..}
-        | Instr::ArrayGet {  dst , ..}
-        | Instr::EnumNew {  dst , ..}
-        | Instr::EnumPayload {  dst , ..}
-        | Instr::EnumTag {  dst , ..}
-        | Instr::Extract {  dst , ..}
-        | Instr::AddrOf {  dst , ..}
-        | Instr::PtrLoad {  dst , ..}
-        | Instr::RangeLo {  dst , ..}
-        | Instr::RangeHi {  dst , ..}
-        | Instr::RangeStep {  dst , ..}
-        | Instr::GetField {  dst , ..}
-        | Instr::GetFieldByName {  dst , ..}
-        | Instr::ObjNew {  dst , ..}
-        | Instr::StackAlloc {  dst , ..}
-        | Instr::ClosureNew {  dst , ..}
-        | Instr::GenRefOf {  dst , ..}
-        | Instr::GenRefEmpty {  dst , ..}
-        | Instr::GenRefGet {  dst , ..}
-        | Instr::ThreadSpawn {  dst , ..}
-        | Instr::ThreadJoin {  dst , ..}
-        | Instr::PoolInit {  dst , ..}
-        | Instr::VecNew {  dst , ..}
-        | Instr::VecSplat {  dst , ..}
-        | Instr::VecExtract {  dst , ..}
-        | Instr::VecInsert {  dst , ..}
-        | Instr::VecArith {  dst , ..}
-        | Instr::VecUnary {  dst , ..}
-        | Instr::VecDot {  dst , ..} => Some(*dst),
-        Instr::Call { dsts, ..} => {
+pub(crate) fn instr_dst(ins: &Instr) -> Option<Local> {
+    match ins {
+        Instr::Const { dst, .. }
+        | Instr::Copy { dst, .. }
+        | Instr::Cast { dst, .. }
+        | Instr::Convert { dst, .. }
+        | Instr::Arith { dst, .. }
+        | Instr::Fma { dst, .. }
+        | Instr::Cmp { dst, .. }
+        | Instr::Not { dst, .. }
+        | Instr::Neg { dst, .. }
+        | Instr::Concat { dst, .. }
+        | Instr::ToStr { dst, .. }
+        | Instr::Range { dst, .. }
+        | Instr::Stride { dst, .. }
+        | Instr::ArrayNew { dst, .. }
+        | Instr::ArrayPop { dst, .. }
+        | Instr::ArrayLen { dst, .. }
+        | Instr::ArrayGet { dst, .. }
+        | Instr::EnumNew { dst, .. }
+        | Instr::EnumPayload { dst, .. }
+        | Instr::EnumTag { dst, .. }
+        | Instr::Extract { dst, .. }
+        | Instr::AddrOf { dst, .. }
+        | Instr::PtrLoad { dst, .. }
+        | Instr::RangeLo { dst, .. }
+        | Instr::RangeHi { dst, .. }
+        | Instr::RangeStep { dst, .. }
+        | Instr::GetField { dst, .. }
+        | Instr::GetFieldByName { dst, .. }
+        | Instr::ObjNew { dst, .. }
+        | Instr::StackAlloc { dst, .. }
+        | Instr::ClosureNew { dst, .. }
+        | Instr::GenRefOf { dst, .. }
+        | Instr::GenRefEmpty { dst, .. }
+        | Instr::GenRefGet { dst, .. }
+        | Instr::ThreadSpawn { dst, .. }
+        | Instr::ThreadJoin { dst, .. }
+        | Instr::PoolInit { dst, .. }
+        | Instr::VecNew { dst, .. }
+        | Instr::VecSplat { dst, .. }
+        | Instr::VecExtract { dst, .. }
+        | Instr::VecInsert { dst, .. }
+        | Instr::VecArith { dst, .. }
+        | Instr::VecUnary { dst, .. }
+        | Instr::VecDot { dst, .. } => Some(*dst),
+        Instr::Call { dsts, .. } => {
             if dsts.len() == 1 {
                 Some(dsts[0])
             } else {
@@ -375,55 +421,65 @@ fn fold_consts(f: &mut Function) -> bool {
             }
         }
     }
-    let mut exits: Vec<BTreeMap<Local, ConstVal>> = vec![BTreeMap::new(); f.blocks.len()];
+    let mut exits: Vec<Vec<Option<ConstVal>>> = vec![vec![None; f.locals.len()]; f.blocks.len()];
     let mut changed = false;
     for i in 0..f.blocks.len() {
         let mut known = if preds[i].len() == 1 && preds[i][0] != i && preds[i][0] < i {
             exits[preds[i][0]].clone()
         } else {
-            BTreeMap::new()
+            vec![None; f.locals.len()]
         };
         let block = &mut f.blocks[i];
         for ins in &mut block.instrs {
             match ins {
-                Instr::Const {  dst, lit , ..} => match lit {
+                Instr::Const { dst, lit, .. } => match lit {
                     Lit::Int(n) => {
-                        known.insert(*dst, ConstVal::Int(*n));
+                        const_set(&mut known, *dst, ConstVal::Int(*n));
                     }
                     Lit::Bool(b) => {
-                        known.insert(*dst, ConstVal::Bool(*b));
+                        const_set(&mut known, *dst, ConstVal::Bool(*b));
                     }
                     _ => {
-                        known.remove(dst);
+                        const_remove(&mut known, *dst);
                     }
                 },
                 Instr::Copy { dst, src, .. } => {
                     let (dst, src) = (*dst, *src);
-                    match known.get(&src).copied() {
+                    match const_get(&known, src) {
                         Some(ConstVal::Int(n)) => {
-                            *ins = Instr::Const { span: ins.span(), 
+                            *ins = Instr::Const {
+                                span: ins.span(),
                                 dst,
                                 lit: Lit::Int(n),
                             };
-                            known.insert(dst, ConstVal::Int(n));
+                            const_set(&mut known, dst, ConstVal::Int(n));
                             changed = true;
                         }
                         Some(ConstVal::Bool(b)) => {
-                            *ins = Instr::Const { span: ins.span(),  dst, lit: Lit::Bool(b) };
-                            known.insert(dst, ConstVal::Bool(b));
+                            *ins = Instr::Const {
+                                span: ins.span(),
+                                dst,
+                                lit: Lit::Bool(b),
+                            };
+                            const_set(&mut known, dst, ConstVal::Bool(b));
                             changed = true;
                         }
                         None => {
-                            known.remove(&dst);
+                            const_remove(&mut known, dst);
                         }
                     }
                 }
-                Instr::Arith {  op, kind, dst, lhs, rhs , ..}
-                    if *kind == NumKind::Int =>
-                {
+                Instr::Arith {
+                    op,
+                    kind,
+                    dst,
+                    lhs,
+                    rhs,
+                    ..
+                } if *kind == NumKind::Int => {
                     let (op, dst, lhs, rhs) = (*op, *dst, *lhs, *rhs);
-                    let l = known.get(&lhs).copied();
-                    let r = known.get(&rhs).copied();
+                    let l = const_get(&known, lhs);
+                    let r = const_get(&known, rhs);
                     let folded = match (l, r) {
                         (Some(ConstVal::Int(a)), Some(ConstVal::Int(b))) => {
                             arith_const(op, a, b).map(ConstVal::Int)
@@ -432,58 +488,73 @@ fn fold_consts(f: &mut Function) -> bool {
                     };
                     match folded {
                         Some(ConstVal::Int(n)) => {
-                            *ins = Instr::Const { span: ins.span(), 
+                            *ins = Instr::Const {
+                                span: ins.span(),
                                 dst,
                                 lit: Lit::Int(n),
                             };
-                            known.insert(dst, ConstVal::Int(n));
+                            const_set(&mut known, dst, ConstVal::Int(n));
                             changed = true;
                         }
                         Some(ConstVal::Bool(_)) => {}
                         None => {
                             if lhs == rhs && op == ArithOp::Sub {
-                                *ins = Instr::Const { span: ins.span(), 
+                                *ins = Instr::Const {
+                                    span: ins.span(),
                                     dst,
                                     lit: Lit::Int(0),
                                 };
-                                known.insert(dst, ConstVal::Int(0));
+                                const_set(&mut known, dst, ConstVal::Int(0));
                                 changed = true;
                             } else if op == ArithOp::Mod && is_int_one(rhs, &known) {
-                                *ins = Instr::Const { span: ins.span(), 
+                                *ins = Instr::Const {
+                                    span: ins.span(),
                                     dst,
                                     lit: Lit::Int(0),
                                 };
-                                known.insert(dst, ConstVal::Int(0));
+                                const_set(&mut known, dst, ConstVal::Int(0));
                                 changed = true;
                             } else if op == ArithOp::Mul
                                 && (is_int_zero(lhs, &known) || is_int_zero(rhs, &known))
                             {
-                                *ins = Instr::Const { span: ins.span(), 
+                                *ins = Instr::Const {
+                                    span: ins.span(),
                                     dst,
                                     lit: Lit::Int(0),
                                 };
-                                known.insert(dst, ConstVal::Int(0));
+                                const_set(&mut known, dst, ConstVal::Int(0));
                                 changed = true;
                             } else if let Some(src) = identity_copy(op, lhs, rhs, &known) {
-                                *ins = Instr::Copy { span: ins.span(),  dst, src };
-                                match known.get(&src).copied() {
+                                *ins = Instr::Copy {
+                                    span: ins.span(),
+                                    dst,
+                                    src,
+                                };
+                                match const_get(&known, src) {
                                     Some(v) => {
-                                        known.insert(dst, v);
+                                        const_set(&mut known, dst, v);
                                     }
                                     None => {
-                                        known.remove(&dst);
+                                        const_remove(&mut known, dst);
                                     }
                                 }
                                 changed = true;
                             } else {
-                                known.remove(&dst);
+                                const_remove(&mut known, dst);
                             }
                         }
                     }
                 }
-                Instr::Cmp {  op, kind, dst, lhs, rhs , ..} if *kind == NumKind::Int => {
+                Instr::Cmp {
+                    op,
+                    kind,
+                    dst,
+                    lhs,
+                    rhs,
+                    ..
+                } if *kind == NumKind::Int => {
                     let (op, dst, lhs, rhs) = (*op, *dst, *lhs, *rhs);
-                    match (known.get(&lhs).copied(), known.get(&rhs).copied()) {
+                    match (const_get(&known, lhs), const_get(&known, rhs)) {
                         (Some(ConstVal::Int(a)), Some(ConstVal::Int(b))) => {
                             let v = match op {
                                 CmpOp::Eq => a == b,
@@ -493,38 +564,40 @@ fn fold_consts(f: &mut Function) -> bool {
                                 CmpOp::Gt => a > b,
                                 CmpOp::GtEq => a >= b,
                             };
-                            *ins = Instr::Const { span: ins.span(), 
+                            *ins = Instr::Const {
+                                span: ins.span(),
                                 dst,
                                 lit: Lit::Bool(v),
                             };
-                            known.insert(dst, ConstVal::Bool(v));
+                            const_set(&mut known, dst, ConstVal::Bool(v));
                             changed = true;
                         }
                         _ => {
-                            known.remove(&dst);
+                            const_remove(&mut known, dst);
                         }
                     }
                 }
-                Instr::Not {  dst, src , ..} => {
+                Instr::Not { dst, src, .. } => {
                     let (dst, src) = (*dst, *src);
-                    match known.get(&src).copied() {
+                    match const_get(&known, src) {
                         Some(ConstVal::Bool(b)) => {
-                            *ins = Instr::Const { span: ins.span(), 
+                            *ins = Instr::Const {
+                                span: ins.span(),
                                 dst,
                                 lit: Lit::Bool(!b),
                             };
-                            known.insert(dst, ConstVal::Bool(!b));
+                            const_set(&mut known, dst, ConstVal::Bool(!b));
                             changed = true;
                         }
                         _ => {
-                            known.remove(&dst);
+                            const_remove(&mut known, dst);
                         }
                     }
                 }
-                Instr::Defer { ..} | Instr::RunDefers { ..} => known.clear(),
+                Instr::Defer { .. } | Instr::RunDefers { .. } => known.fill(None),
                 _ => {
                     if let Some(dst) = instr_dst(ins) {
-                        known.remove(&dst);
+                        const_remove(&mut known, dst);
                     }
                 }
             }
@@ -534,12 +607,12 @@ fn fold_consts(f: &mut Function) -> bool {
     changed
 }
 
-fn is_int_zero(local: Local, known: &BTreeMap<Local, ConstVal>) -> bool {
-    matches!(known.get(&local), Some(ConstVal::Int(0)))
+fn is_int_zero(local: Local, known: &[Option<ConstVal>]) -> bool {
+    matches!(const_get(known, local), Some(ConstVal::Int(0)))
 }
 
-fn is_int_one(local: Local, known: &BTreeMap<Local, ConstVal>) -> bool {
-    matches!(known.get(&local), Some(ConstVal::Int(1)))
+fn is_int_one(local: Local, known: &[Option<ConstVal>]) -> bool {
+    matches!(const_get(known, local), Some(ConstVal::Int(1)))
 }
 
 fn arith_const(op: ArithOp, a: i64, b: i64) -> Option<i64> {
@@ -558,12 +631,7 @@ fn arith_const(op: ArithOp, a: i64, b: i64) -> Option<i64> {
     }
 }
 
-fn identity_copy(
-    op: ArithOp,
-    lhs: Local,
-    rhs: Local,
-    known: &BTreeMap<Local, ConstVal>,
-) -> Option<Local> {
+fn identity_copy(op: ArithOp, lhs: Local, rhs: Local, known: &[Option<ConstVal>]) -> Option<Local> {
     match op {
         ArithOp::Add if is_int_zero(rhs, known) => Some(lhs),
         ArithOp::Add if is_int_zero(lhs, known) => Some(rhs),
@@ -571,8 +639,8 @@ fn identity_copy(
         ArithOp::Mul if is_int_one(rhs, known) => Some(lhs),
         ArithOp::Mul if is_int_one(lhs, known) => Some(rhs),
         ArithOp::Div if is_int_one(rhs, known) => Some(lhs),
-        ArithOp::BitAnd if matches!(known.get(&rhs), Some(ConstVal::Int(-1))) => Some(lhs),
-        ArithOp::BitAnd if matches!(known.get(&lhs), Some(ConstVal::Int(-1))) => Some(rhs),
+        ArithOp::BitAnd if matches!(const_get(known, rhs), Some(ConstVal::Int(-1))) => Some(lhs),
+        ArithOp::BitAnd if matches!(const_get(known, lhs), Some(ConstVal::Int(-1))) => Some(rhs),
         ArithOp::BitOr if is_int_zero(rhs, known) => Some(lhs),
         ArithOp::BitOr if is_int_zero(lhs, known) => Some(rhs),
         ArithOp::BitXor if is_int_zero(rhs, known) => Some(lhs),
@@ -590,20 +658,26 @@ fn simplify_branches(f: &mut Function) -> bool {
             }
         }
     }
-    let mut ends: Vec<BTreeMap<Local, ConstVal>> = Vec::with_capacity(f.blocks.len());
+    let mut ends: Vec<Vec<Option<ConstVal>>> = Vec::with_capacity(f.blocks.len());
     for (i, block) in f.blocks.iter().enumerate() {
         let start = if preds[i].len() == 1 && preds[i][0] != i && preds[i][0] < i {
             ends[preds[i][0]].clone()
         } else {
-            BTreeMap::new()
+            vec![None; f.locals.len()]
         };
         ends.push(scan_consts(block, start));
     }
     let mut changed = false;
     for i in 0..f.blocks.len() {
         let term = f.blocks[i].term.clone();
-        if let Terminator::BrIf { cond, then_bb, else_bb, .. } = term {
-            match ends[i].get(&cond).copied() {
+        if let Terminator::BrIf {
+            cond,
+            then_bb,
+            else_bb,
+            ..
+        } = term
+        {
+            match const_get(&ends[i], cond) {
                 Some(ConstVal::Bool(true)) => {
                     f.blocks[i].term = Terminator::Br(then_bb);
                     changed = true;
@@ -623,8 +697,12 @@ fn term_targets(term: &Terminator) -> Vec<BlockId> {
     match term {
         Terminator::Ret(_) | Terminator::Unreachable { .. } => Vec::new(),
         Terminator::Br(t) => vec![*t],
-        Terminator::BrIf { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
-        Terminator::BrErr { catch_bb, next_bb, .. } => vec![*catch_bb, *next_bb],
+        Terminator::BrIf {
+            then_bb, else_bb, ..
+        } => vec![*then_bb, *else_bb],
+        Terminator::BrErr {
+            catch_bb, next_bb, ..
+        } => vec![*catch_bb, *next_bb],
         Terminator::Switch { cases, default, .. } => {
             let mut out: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
             out.push(*default);
@@ -640,11 +718,15 @@ fn remap_term(term: &mut Terminator, map: &[usize]) {
     match term {
         Terminator::Ret(_) | Terminator::Unreachable { .. } => {}
         Terminator::Br(t) => go(t),
-        Terminator::BrIf { then_bb, else_bb, .. } => {
+        Terminator::BrIf {
+            then_bb, else_bb, ..
+        } => {
             go(then_bb);
             go(else_bb);
         }
-        Terminator::BrErr { catch_bb, next_bb, .. } => {
+        Terminator::BrErr {
+            catch_bb, next_bb, ..
+        } => {
             go(catch_bb);
             go(next_bb);
         }
@@ -694,16 +776,81 @@ fn prune_unreachable(f: &mut Function) -> bool {
 }
 
 fn compact_trampolines(f: &mut Function) -> bool {
-    let mut changed = false;
-    for b in 0..f.blocks.len() {
-        let target = match &f.blocks[b].term {
-            Terminator::Br(t) if f.blocks[b].instrs.is_empty() && *t != b => *t,
-            _ => continue,
-        };
-        for other in 0..f.blocks.len() {
-            if rewrite_target(&mut f.blocks[other].term, b, target) {
-                changed = true;
+    let n = f.blocks.len();
+    let mut direct: Vec<Option<BlockId>> = vec![None; n];
+    for b in 0..n {
+        if let Terminator::Br(t) = &f.blocks[b].term {
+            if f.blocks[b].instrs.is_empty() && *t != b {
+                direct[b] = Some(*t);
             }
+        }
+    }
+    if direct.iter().all(|d| d.is_none()) {
+        return false;
+    }
+    fn follow(redirect: &[Option<BlockId>], mut cur: BlockId) -> BlockId {
+        let mut steps = 0usize;
+        while cur < redirect.len() {
+            match redirect[cur] {
+                Some(next) if next != cur => {
+                    cur = next;
+                    steps += 1;
+                    if steps > redirect.len() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        cur
+    }
+    let mut redirect: Vec<Option<BlockId>> = vec![None; n];
+    for b in 0..n {
+        let Some(t) = direct[b] else { continue };
+        let resolved = follow(&redirect, t);
+        if resolved != b {
+            redirect[b] = Some(resolved);
+        }
+    }
+    let map: Vec<BlockId> = (0..n).map(|i| follow(&redirect, i)).collect();
+    let mut changed = false;
+    for block in &mut f.blocks {
+        let mut go = |slot: &mut BlockId| {
+            if *slot < map.len() {
+                let to = map[*slot];
+                if to != *slot {
+                    *slot = to;
+                    changed = true;
+                }
+            }
+        };
+        match &mut block.term {
+            Terminator::Ret(_) | Terminator::Unreachable { .. } => {}
+            Terminator::Br(t) => go(t),
+            Terminator::BrIf {
+                then_bb, else_bb, ..
+            } => {
+                go(then_bb);
+                go(else_bb);
+            }
+            Terminator::BrErr {
+                catch_bb, next_bb, ..
+            } => {
+                go(catch_bb);
+                go(next_bb);
+            }
+            Terminator::Switch { cases, default, .. } => {
+                for (_, b) in cases.iter_mut() {
+                    go(b);
+                }
+                go(default);
+            }
+            Terminator::Throw { catch, .. } => {
+                if let Some((b, _, _)) = catch {
+                    go(b);
+                }
+            }
+            Terminator::Rethrow { catch_bb, .. } => go(catch_bb),
         }
     }
     changed
@@ -720,11 +867,15 @@ pub(crate) fn rewrite_target(term: &mut Terminator, from: BlockId, to: BlockId) 
     match term {
         Terminator::Ret(_) | Terminator::Unreachable { .. } => {}
         Terminator::Br(t) => go(t),
-        Terminator::BrIf { then_bb, else_bb, .. } => {
+        Terminator::BrIf {
+            then_bb, else_bb, ..
+        } => {
             go(then_bb);
             go(else_bb);
         }
-        Terminator::BrErr { catch_bb, next_bb, .. } => {
+        Terminator::BrErr {
+            catch_bb, next_bb, ..
+        } => {
             go(catch_bb);
             go(next_bb);
         }
@@ -746,116 +897,124 @@ pub(crate) fn rewrite_target(term: &mut Terminator, from: BlockId, to: BlockId) 
 
 pub(crate) fn instr_reads(ins: &Instr, out: &mut Vec<Local>) {
     match ins {
-        Instr::Const { ..} | Instr::GenRefEmpty { ..} => {}
-        Instr::Copy {  src , ..}
-        | Instr::Cast {  src , ..}
-        | Instr::Not {  src , ..}
-        | Instr::ToStr {  src , ..}
-        | Instr::AddrOf {  src , ..}
-        | Instr::PtrLoad {  ptr: src , ..}
-        | Instr::RangeLo {  range: src , ..}
-        | Instr::RangeHi {  range: src , ..}
-        | Instr::RangeStep {  range: src , ..}
-        | Instr::GenRefOf {  obj: src , ..}
-        | Instr::GenRefInvalidate {  obj: src , ..}
-        | Instr::Retain {  obj: src , ..}
-        | Instr::Release {  obj: src , ..}
-        | Instr::ReleaseAs {  obj: src , ..}
-        | Instr::ThreadJoin {  handle: src , ..} => out.push(*src),
-        Instr::PoolInit {  id, workers , ..} => {
+        Instr::Const { .. } | Instr::GenRefEmpty { .. } => {}
+        Instr::Copy { src, .. }
+        | Instr::Cast { src, .. }
+        | Instr::Not { src, .. }
+        | Instr::ToStr { src, .. }
+        | Instr::AddrOf { src, .. }
+        | Instr::PtrLoad { ptr: src, .. }
+        | Instr::RangeLo { range: src, .. }
+        | Instr::RangeHi { range: src, .. }
+        | Instr::RangeStep { range: src, .. }
+        | Instr::GenRefOf { obj: src, .. }
+        | Instr::GenRefInvalidate { obj: src, .. }
+        | Instr::Retain { obj: src, .. }
+        | Instr::Release { obj: src, .. }
+        | Instr::ReleaseAs { obj: src, .. }
+        | Instr::ThreadJoin { handle: src, .. } => out.push(*src),
+        Instr::PoolInit { id, workers, .. } => {
             out.push(*id);
             out.push(*workers);
         }
-        Instr::PoolSubmit {  pool, arg , ..} => {
+        Instr::PoolSubmit { pool, arg, .. } => {
             out.push(*pool);
             if let Some(a) = arg {
                 out.push(*a);
             }
         }
-        Instr::PoolParallelFor {  pool, start, end, chunk , ..} => {
+        Instr::PoolParallelFor {
+            pool,
+            start,
+            end,
+            chunk,
+            ..
+        } => {
             out.push(*pool);
             out.push(*start);
             out.push(*end);
             out.push(*chunk);
         }
-        Instr::PoolJoin {  pool , ..} | Instr::PoolShutdown { pool , ..} => out.push(*pool),
-        Instr::VecNew {  x, y, z, w , ..} => {
+        Instr::PoolJoin { pool, .. } | Instr::PoolShutdown { pool, .. } => out.push(*pool),
+        Instr::VecNew { x, y, z, w, .. } => {
             out.push(*x);
             out.push(*y);
             out.push(*z);
             out.push(*w);
         }
-        Instr::VecSplat {  val , ..} => out.push(*val),
-        Instr::VecExtract {  vec, lane , ..} => {
+        Instr::VecSplat { val, .. } => out.push(*val),
+        Instr::VecExtract { vec, lane, .. } => {
             out.push(*vec);
             out.push(*lane);
         }
-        Instr::VecInsert {  vec, val , ..} => {
+        Instr::VecInsert { vec, val, .. } => {
             out.push(*vec);
             out.push(*val);
         }
-        Instr::VecArith {  lhs, rhs , ..} => {
+        Instr::VecArith { lhs, rhs, .. } => {
             out.push(*lhs);
             out.push(*rhs);
         }
-        Instr::VecUnary {  src , ..} => out.push(*src),
-        Instr::VecDot {  lhs, rhs , ..} => {
+        Instr::VecUnary { src, .. } => out.push(*src),
+        Instr::VecDot { lhs, rhs, .. } => {
             out.push(*lhs);
             out.push(*rhs);
         }
-        Instr::Convert {  src , ..}
-        | Instr::Neg {  src , ..}
-        | Instr::EnumTag {  scrut: src , ..} => out.push(*src),
-        Instr::Arith {  lhs, rhs , ..}
-        | Instr::Cmp {  lhs, rhs , ..}
-        | Instr::Concat {  lhs, rhs , ..} => {
+        Instr::Convert { src, .. } | Instr::Neg { src, .. } | Instr::EnumTag { scrut: src, .. } => {
+            out.push(*src)
+        }
+        Instr::Arith { lhs, rhs, .. }
+        | Instr::Cmp { lhs, rhs, .. }
+        | Instr::Concat { lhs, rhs, .. } => {
             out.push(*lhs);
             out.push(*rhs);
         }
-        Instr::Fma {  a, b, c , ..} => {
+        Instr::Fma { a, b, c, .. } => {
             out.push(*a);
             out.push(*b);
             out.push(*c);
         }
-        Instr::Range {  lo, hi , ..} => {
+        Instr::Range { lo, hi, .. } => {
             out.push(*lo);
             out.push(*hi);
         }
-        Instr::Stride {  range, step , ..} => {
+        Instr::Stride { range, step, .. } => {
             out.push(*range);
             out.push(*step);
         }
-        Instr::ArrayPush {  arr, value , ..} => {
+        Instr::ArrayPush { arr, value, .. } => {
             out.push(*arr);
             out.push(*value);
         }
-        Instr::ArrayPop {  arr , ..} | Instr::ArrayLen { arr , ..} => out.push(*arr),
-        Instr::ArrayGet {  arr, index , ..} => {
+        Instr::ArrayPop { arr, .. } | Instr::ArrayLen { arr, .. } => out.push(*arr),
+        Instr::ArrayGet { arr, index, .. } => {
             out.push(*arr);
             out.push(*index);
         }
-        Instr::ArraySet {  arr, index, value , ..} => {
+        Instr::ArraySet {
+            arr, index, value, ..
+        } => {
             out.push(*arr);
             out.push(*index);
             out.push(*value);
         }
-        Instr::EnumNew {  payload , ..} => out.extend(payload.iter().copied()),
-        Instr::EnumPayload {  scrut , ..} => out.push(*scrut),
-        Instr::Extract {  base , ..} => out.push(*base),
-        Instr::GetField {  obj , ..}
-        | Instr::GetFieldByName {  obj , ..}
-        | Instr::ReleaseField {  obj , ..} => out.push(*obj),
-        Instr::SetField {  obj, value , ..} | Instr::SetFieldByName { obj, value , ..} => {
+        Instr::EnumNew { payload, .. } => out.extend(payload.iter().copied()),
+        Instr::EnumPayload { scrut, .. } => out.push(*scrut),
+        Instr::Extract { base, .. } => out.push(*base),
+        Instr::GetField { obj, .. }
+        | Instr::GetFieldByName { obj, .. }
+        | Instr::ReleaseField { obj, .. } => out.push(*obj),
+        Instr::SetField { obj, value, .. } | Instr::SetFieldByName { obj, value, .. } => {
             out.push(*obj);
             out.push(*value);
         }
-        Instr::PtrStore {  ptr, val , ..} => {
+        Instr::PtrStore { ptr, val, .. } => {
             out.push(*ptr);
             out.push(*val);
         }
-        Instr::PtrLoad {  ptr , ..} => out.push(*ptr),
-        Instr::ClosureNew {  captures , ..} => out.extend(captures.iter().copied()),
-        Instr::Call {  target, args , ..} => {
+        Instr::PtrLoad { ptr, .. } => out.push(*ptr),
+        Instr::ClosureNew { captures, .. } => out.extend(captures.iter().copied()),
+        Instr::Call { target, args, .. } => {
             match target {
                 CallTarget::Value(l) => out.push(*l),
                 CallTarget::Dyn { obj, .. } => out.push(*obj),
@@ -863,26 +1022,26 @@ pub(crate) fn instr_reads(ins: &Instr, out: &mut Vec<Local>) {
             }
             out.extend(args.iter().copied());
         }
-        Instr::GenRefGet {  gref , ..} => out.push(*gref),
-        Instr::Defer {  body , ..} => {
+        Instr::GenRefGet { gref, .. } => out.push(*gref),
+        Instr::Defer { body, .. } => {
             for nested in body {
                 instr_reads(nested, out);
             }
         }
-        Instr::RunDefers { ..}
-        | Instr::ThreadSpawn { ..}
-        | Instr::ObjNew { ..}
-        | Instr::StackAlloc { ..}
-        | Instr::ArrayNew { ..}
-        | Instr::Assert { ..}
-        | Instr::Panic { ..} => {}
+        Instr::RunDefers { .. }
+        | Instr::ThreadSpawn { .. }
+        | Instr::ObjNew { .. }
+        | Instr::StackAlloc { .. }
+        | Instr::ArrayNew { .. }
+        | Instr::Assert { .. }
+        | Instr::Panic { .. } => {}
     }
     match ins {
-        Instr::Assert {  cond, message , ..} => {
+        Instr::Assert { cond, message, .. } => {
             out.push(*cond);
             out.push(*message);
         }
-        Instr::Panic {  message , ..} => out.push(*message),
+        Instr::Panic { message, .. } => out.push(*message),
         _ => {}
     }
 }
@@ -911,16 +1070,16 @@ pub(crate) fn term_reads(term: &Terminator, out: &mut Vec<Local>) {
 fn is_pure(ins: &Instr) -> bool {
     matches!(
         ins,
-        Instr::Const { ..}
-            | Instr::Copy { ..}
-            | Instr::Cast { ..}
-            | Instr::Arith { ..}
-            | Instr::Fma { ..}
-            | Instr::Cmp { ..}
-            | Instr::Not { ..}
-            | Instr::Neg { ..}
-            | Instr::Convert { ..}
-            | Instr::StackAlloc { ..}
+        Instr::Const { .. }
+            | Instr::Copy { .. }
+            | Instr::Cast { .. }
+            | Instr::Arith { .. }
+            | Instr::Fma { .. }
+            | Instr::Cmp { .. }
+            | Instr::Not { .. }
+            | Instr::Neg { .. }
+            | Instr::Convert { .. }
+            | Instr::StackAlloc { .. }
     )
 }
 
@@ -952,15 +1111,33 @@ fn fma_synthesis(f: &mut Function) -> bool {
         let mut at = 0;
         while at < f.blocks[bi].instrs.len() {
             let fused = match &f.blocks[bi].instrs[at] {
-                Instr::Arith { span, op: ArithOp::Add, kind: NumKind::Float(FloatKind::Fast), dst, lhs, rhs } => {
+                Instr::Arith {
+                    span,
+                    op: ArithOp::Add,
+                    kind: NumKind::Float(FloatKind::Fast),
+                    dst,
+                    lhs,
+                    rhs,
+                } => {
                     let (t, c) = (*lhs, *rhs);
-                    let other = if uses.get(&t).copied().unwrap_or(0) == 1 { Some((t, c)) } else if uses.get(&c).copied().unwrap_or(0) == 1 { Some((c, t)) } else { None };
+                    let other = if uses.get(&t).copied().unwrap_or(0) == 1 {
+                        Some((t, c))
+                    } else if uses.get(&c).copied().unwrap_or(0) == 1 {
+                        Some((c, t))
+                    } else {
+                        None
+                    };
                     match other {
                         Some((m, cc)) if *dst != m => match def.get(&m) {
                             Some(&mi) if mi < at => match &f.blocks[bi].instrs[mi] {
-                                Instr::Arith { op: ArithOp::Mul, kind: NumKind::Float(FloatKind::Fast), dst: md, lhs: a, rhs: b, .. } if *md == m => {
-                                    Some((*span, *dst, *a, *b, cc))
-                                }
+                                Instr::Arith {
+                                    op: ArithOp::Mul,
+                                    kind: NumKind::Float(FloatKind::Fast),
+                                    dst: md,
+                                    lhs: a,
+                                    rhs: b,
+                                    ..
+                                } if *md == m => Some((*span, *dst, *a, *b, cc)),
                                 _ => None,
                             },
                             _ => None,
@@ -1022,23 +1199,52 @@ fn fma_reassoc_loops(f: &mut Function, loops: &[crate::licm::NaturalLoop]) -> bo
                 let mut at = 0;
                 while at < f.blocks[bi].instrs.len() {
                     let reassoc = match &f.blocks[bi].instrs[at] {
-                        Instr::Arith { span, op: ArithOp::Add, kind: NumKind::Float(FloatKind::Fast), dst, lhs, rhs } => {
+                        Instr::Arith {
+                            span,
+                            op: ArithOp::Add,
+                            kind: NumKind::Float(FloatKind::Fast),
+                            dst,
+                            lhs,
+                            rhs,
+                        } => {
                             let (t, c) = (*lhs, *rhs);
-                            let cand = if uses.get(&t).copied().unwrap_or(0) == 1 { Some((t, c)) } else if uses.get(&c).copied().unwrap_or(0) == 1 { Some((c, t)) } else { None };
+                            let cand = if uses.get(&t).copied().unwrap_or(0) == 1 {
+                                Some((t, c))
+                            } else if uses.get(&c).copied().unwrap_or(0) == 1 {
+                                Some((c, t))
+                            } else {
+                                None
+                            };
                             match cand {
                                 Some((m, cc)) if *dst != m => {
                                     let sub_ok = match sole_home(m) {
-                                        Some(sbi) if sbi == bi => match f.blocks[sbi].instrs.iter().find(|i| instr_dst(i) == Some(m)) {
-                                            Some(Instr::Arith { op: ArithOp::Sub, kind: NumKind::Float(FloatKind::Fast), lhs: a, rhs: b, .. }) => Some((*a, *b)),
+                                        Some(sbi) if sbi == bi => match f.blocks[sbi]
+                                            .instrs
+                                            .iter()
+                                            .find(|i| instr_dst(i) == Some(m))
+                                        {
+                                            Some(Instr::Arith {
+                                                op: ArithOp::Sub,
+                                                kind: NumKind::Float(FloatKind::Fast),
+                                                lhs: a,
+                                                rhs: b,
+                                                ..
+                                            }) => Some((*a, *b)),
                                             _ => None,
                                         },
                                         _ => None,
                                     };
                                     match sub_ok {
                                         Some((a, b)) => {
-                                            let c_out = sole_home(cc).map(|h| !lp.blocks.contains(&h)).unwrap_or(false);
-                                            let a_in = sole_home(a).map(|h| lp.blocks.contains(&h)).unwrap_or(false);
-                                            let b_in = sole_home(b).map(|h| lp.blocks.contains(&h)).unwrap_or(false);
+                                            let c_out = sole_home(cc)
+                                                .map(|h| !lp.blocks.contains(&h))
+                                                .unwrap_or(false);
+                                            let a_in = sole_home(a)
+                                                .map(|h| lp.blocks.contains(&h))
+                                                .unwrap_or(false);
+                                            let b_in = sole_home(b)
+                                                .map(|h| lp.blocks.contains(&h))
+                                                .unwrap_or(false);
                                             if c_out && (a_in || b_in) && cc < a {
                                                 Some((*span, *dst, m, a, b, cc))
                                             } else {
@@ -1055,9 +1261,27 @@ fn fma_reassoc_loops(f: &mut Function, loops: &[crate::licm::NaturalLoop]) -> bo
                     };
                     if let Some((span, dst, m, a, b, c)) = reassoc {
                         let t2 = f.locals.len() as Local;
-                        let mi = f.blocks[bi].instrs.iter().position(|i| instr_dst(i) == Some(m)).unwrap_or(at);
-                        f.blocks[bi].instrs[mi] = Instr::Arith { span, op: ArithOp::Sub, kind: NumKind::Float(FloatKind::Fast), dst: t2, lhs: c, rhs: b };
-                        f.blocks[bi].instrs[at] = Instr::Arith { span, op: ArithOp::Add, kind: NumKind::Float(FloatKind::Fast), dst, lhs: t2, rhs: a };
+                        let mi = f.blocks[bi]
+                            .instrs
+                            .iter()
+                            .position(|i| instr_dst(i) == Some(m))
+                            .unwrap_or(at);
+                        f.blocks[bi].instrs[mi] = Instr::Arith {
+                            span,
+                            op: ArithOp::Sub,
+                            kind: NumKind::Float(FloatKind::Fast),
+                            dst: t2,
+                            lhs: c,
+                            rhs: b,
+                        };
+                        f.blocks[bi].instrs[at] = Instr::Arith {
+                            span,
+                            op: ArithOp::Add,
+                            kind: NumKind::Float(FloatKind::Fast),
+                            dst,
+                            lhs: t2,
+                            rhs: a,
+                        };
                         f.locals.push(LirType::F64(FloatKind::Fast));
                         changed = true;
                         fired = true;
@@ -1123,15 +1347,28 @@ mod tests {
             blocks: vec![
                 Block {
                     instrs: vec![
-                        Instr::Const {span: UNKNOWN_SPAN,  dst: 2, lit: Lit::Int(10) },
-                        Instr::Const {span: UNKNOWN_SPAN,  dst: 3, lit: Lit::Int(20) },
+                        Instr::Const {
+                            span: UNKNOWN_SPAN,
+                            dst: 2,
+                            lit: Lit::Int(10),
+                        },
+                        Instr::Const {
+                            span: UNKNOWN_SPAN,
+                            dst: 3,
+                            lit: Lit::Int(20),
+                        },
                     ],
                     term: Terminator::Br(1),
                 },
                 Block {
                     instrs: vec![
-                        Instr::Const {span: UNKNOWN_SPAN,  dst: 4, lit: Lit::Int(0) },
-                        Instr::Cmp {span: UNKNOWN_SPAN,
+                        Instr::Const {
+                            span: UNKNOWN_SPAN,
+                            dst: 4,
+                            lit: Lit::Int(0),
+                        },
+                        Instr::Cmp {
+                            span: UNKNOWN_SPAN,
                             op: CmpOp::Lt,
                             kind: NumKind::Int,
                             dst: 5,
@@ -1139,10 +1376,16 @@ mod tests {
                             rhs: 4,
                         },
                     ],
-                    term: Terminator::BrIf {span: UNKNOWN_SPAN,  cond: 5, then_bb: 2, else_bb: 3 },
+                    term: Terminator::BrIf {
+                        span: UNKNOWN_SPAN,
+                        cond: 5,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
                 },
                 Block {
-                    instrs: vec![Instr::Arith {span: UNKNOWN_SPAN,
+                    instrs: vec![Instr::Arith {
+                        span: UNKNOWN_SPAN,
                         op: ArithOp::Add,
                         kind: NumKind::Int,
                         dst: 6,
@@ -1151,14 +1394,20 @@ mod tests {
                     }],
                     term: Terminator::Br(1),
                 },
-                Block { instrs: Vec::new(), term: Terminator::Ret(vec![6]) },
+                Block {
+                    instrs: Vec::new(),
+                    term: Terminator::Ret(vec![6]),
+                },
             ],
         }
     }
 
     fn loop_module(n: usize) -> Module {
         let functions = (0..n).map(|i| loop_function(&format!("f{i}"))).collect();
-        Module { functions, ..Default::default() }
+        Module {
+            functions,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1213,32 +1462,55 @@ mod tests {
             locals: vec![LirType::I64; 8],
             blocks: vec![Block {
                 instrs: vec![
-                    Instr::Const {span: UNKNOWN_SPAN,    dst: 0, lit: Lit::Int(10) },
-                    Instr::Const {span: UNKNOWN_SPAN,    dst: 1, lit: Lit::Int(4) },
-                    Instr::Arith {span: UNKNOWN_SPAN, 
+                    Instr::Const {
+                        span: UNKNOWN_SPAN,
+                        dst: 0,
+                        lit: Lit::Int(10),
+                    },
+                    Instr::Const {
+                        span: UNKNOWN_SPAN,
+                        dst: 1,
+                        lit: Lit::Int(4),
+                    },
+                    Instr::Arith {
+                        span: UNKNOWN_SPAN,
                         op: ArithOp::Mul,
                         kind: NumKind::Int,
                         dst: 2,
                         lhs: 0,
                         rhs: 1,
                     },
-                    Instr::Const {span: UNKNOWN_SPAN,    dst: 3, lit: Lit::Int(5) },
-                    Instr::Const {span: UNKNOWN_SPAN,    dst: 4, lit: Lit::Int(3) },
-                    Instr::Arith {span: UNKNOWN_SPAN, 
+                    Instr::Const {
+                        span: UNKNOWN_SPAN,
+                        dst: 3,
+                        lit: Lit::Int(5),
+                    },
+                    Instr::Const {
+                        span: UNKNOWN_SPAN,
+                        dst: 4,
+                        lit: Lit::Int(3),
+                    },
+                    Instr::Arith {
+                        span: UNKNOWN_SPAN,
                         op: ArithOp::Sub,
                         kind: NumKind::Int,
                         dst: 5,
                         lhs: 3,
                         rhs: 4,
                     },
-                    Instr::Arith {span: UNKNOWN_SPAN, 
+                    Instr::Arith {
+                        span: UNKNOWN_SPAN,
                         op: ArithOp::Add,
                         kind: NumKind::Int,
                         dst: 6,
                         lhs: 2,
                         rhs: 5,
                     },
-                    Instr::Copy {span: UNKNOWN_SPAN,   dst: 7, src: 6 },
+                    Instr::Copy {
+                        span: UNKNOWN_SPAN,
+                        dst: 7,
+                        src: 6,
+                    },
                 ],
                 term: Terminator::Ret(vec![7]),
             }],
@@ -1256,7 +1528,7 @@ mod tests {
             .blocks
             .iter()
             .flat_map(|b| b.instrs.iter())
-            .filter(|i| matches!(i, Instr::Arith { ..}))
+            .filter(|i| matches!(i, Instr::Arith { .. }))
             .count();
         assert_eq!(arith, 0);
         let ints: Vec<i64> = module.functions[0]
@@ -1264,7 +1536,9 @@ mod tests {
             .iter()
             .flat_map(|b| b.instrs.iter())
             .filter_map(|i| match i {
-                Instr::Const {  lit: Lit::Int(n) , ..} => Some(*n),
+                Instr::Const {
+                    lit: Lit::Int(n), ..
+                } => Some(*n),
                 _ => None,
             })
             .collect();
@@ -1288,11 +1562,46 @@ mod tests {
             locals: vec![LirType::F64(FloatKind::Fast); 9],
             blocks: vec![Block {
                 instrs: vec![
-                    Instr::Arith {span: UNKNOWN_SPAN,  op: ArithOp::Mul, kind: ff, dst: 3, lhs: 0, rhs: 1 },
-                    Instr::Arith {span: UNKNOWN_SPAN,  op: ArithOp::Add, kind: ff, dst: 4, lhs: 3, rhs: 2 },
-                    Instr::Arith {span: UNKNOWN_SPAN,  op: ArithOp::Mul, kind: st, dst: 6, lhs: 0, rhs: 1 },
-                    Instr::Arith {span: UNKNOWN_SPAN,  op: ArithOp::Add, kind: st, dst: 7, lhs: 6, rhs: 2 },
-                    Instr::Arith {span: UNKNOWN_SPAN,  op: ArithOp::Add, kind: ff, dst: 8, lhs: 4, rhs: 7 },
+                    Instr::Arith {
+                        span: UNKNOWN_SPAN,
+                        op: ArithOp::Mul,
+                        kind: ff,
+                        dst: 3,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Instr::Arith {
+                        span: UNKNOWN_SPAN,
+                        op: ArithOp::Add,
+                        kind: ff,
+                        dst: 4,
+                        lhs: 3,
+                        rhs: 2,
+                    },
+                    Instr::Arith {
+                        span: UNKNOWN_SPAN,
+                        op: ArithOp::Mul,
+                        kind: st,
+                        dst: 6,
+                        lhs: 0,
+                        rhs: 1,
+                    },
+                    Instr::Arith {
+                        span: UNKNOWN_SPAN,
+                        op: ArithOp::Add,
+                        kind: st,
+                        dst: 7,
+                        lhs: 6,
+                        rhs: 2,
+                    },
+                    Instr::Arith {
+                        span: UNKNOWN_SPAN,
+                        op: ArithOp::Add,
+                        kind: ff,
+                        dst: 8,
+                        lhs: 4,
+                        rhs: 7,
+                    },
                 ],
                 term: Terminator::Ret(vec![8]),
             }],
@@ -1302,14 +1611,28 @@ mod tests {
             .instrs
             .iter()
             .filter_map(|i| match i {
-                Instr::Fma {  dst, a, b, c , ..} => Some((*dst, *a, *b, *c)),
+                Instr::Fma { dst, a, b, c, .. } => Some((*dst, *a, *b, *c)),
                 _ => None,
             })
             .collect();
         assert_eq!(fmas, vec![(4, 0, 1, 2)]);
         assert!(dce(&mut f));
-        assert!(!f.blocks[0].instrs.iter().any(|i| matches!(i, Instr::Arith { op: ArithOp::Mul, kind: NumKind::Float(FloatKind::Fast), .. })));
-        assert!(f.blocks[0].instrs.iter().any(|i| matches!(i, Instr::Arith { op: ArithOp::Mul, kind: NumKind::Float(FloatKind::Strict), .. })));
+        assert!(!f.blocks[0].instrs.iter().any(|i| matches!(
+            i,
+            Instr::Arith {
+                op: ArithOp::Mul,
+                kind: NumKind::Float(FloatKind::Fast),
+                ..
+            }
+        )));
+        assert!(f.blocks[0].instrs.iter().any(|i| matches!(
+            i,
+            Instr::Arith {
+                op: ArithOp::Mul,
+                kind: NumKind::Float(FloatKind::Strict),
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -1330,29 +1653,83 @@ mod tests {
             locals: vec![LirType::F64(FloatKind::Fast); 7],
             blocks: vec![
                 Block {
-                    instrs: vec![
-                        Instr::Copy {span: UNKNOWN_SPAN,  dst: 1, src: 0 },
-                    ],
+                    instrs: vec![Instr::Copy {
+                        span: UNKNOWN_SPAN,
+                        dst: 1,
+                        src: 0,
+                    }],
                     term: Terminator::Br(1),
                 },
                 Block {
                     instrs: vec![
-                        Instr::Copy {span: UNKNOWN_SPAN,  dst: 2, src: 0 },
-                        Instr::Copy {span: UNKNOWN_SPAN,  dst: 5, src: 0 },
-                        Instr::Arith {span: UNKNOWN_SPAN,  op: ArithOp::Sub, kind: ff, dst: 3, lhs: 5, rhs: 2 },
-                        Instr::Arith {span: UNKNOWN_SPAN,  op: ArithOp::Add, kind: ff, dst: 4, lhs: 3, rhs: 1 },
+                        Instr::Copy {
+                            span: UNKNOWN_SPAN,
+                            dst: 2,
+                            src: 0,
+                        },
+                        Instr::Copy {
+                            span: UNKNOWN_SPAN,
+                            dst: 5,
+                            src: 0,
+                        },
+                        Instr::Arith {
+                            span: UNKNOWN_SPAN,
+                            op: ArithOp::Sub,
+                            kind: ff,
+                            dst: 3,
+                            lhs: 5,
+                            rhs: 2,
+                        },
+                        Instr::Arith {
+                            span: UNKNOWN_SPAN,
+                            op: ArithOp::Add,
+                            kind: ff,
+                            dst: 4,
+                            lhs: 3,
+                            rhs: 1,
+                        },
                     ],
                     term: Terminator::Br(1),
                 },
             ],
         };
-        let loops = vec![NaturalLoop { header: 1, blocks: BTreeSet::from([1]) }];
+        let loops = vec![NaturalLoop {
+            header: 1,
+            blocks: BTreeSet::from([1]),
+        }];
         assert!(fma_reassoc_loops(&mut f, &loops));
         let sub = f.blocks[1].instrs[2].clone();
         let add = f.blocks[1].instrs[3].clone();
-        assert!(matches!(sub, Instr::Arith { op: ArithOp::Sub, dst: 7, lhs: 1, rhs: 2, .. }), "{sub:?}");
-        assert!(matches!(add, Instr::Arith { op: ArithOp::Add, dst: 4, lhs: 7, rhs: 5, .. }), "{add:?}");
-        assert!(!fma_reassoc_loops(&mut f, &loops), "reassoc must reach a fixpoint");
+        assert!(
+            matches!(
+                sub,
+                Instr::Arith {
+                    op: ArithOp::Sub,
+                    dst: 7,
+                    lhs: 1,
+                    rhs: 2,
+                    ..
+                }
+            ),
+            "{sub:?}"
+        );
+        assert!(
+            matches!(
+                add,
+                Instr::Arith {
+                    op: ArithOp::Add,
+                    dst: 4,
+                    lhs: 7,
+                    rhs: 5,
+                    ..
+                }
+            ),
+            "{add:?}"
+        );
+        assert!(
+            !fma_reassoc_loops(&mut f, &loops),
+            "reassoc must reach a fixpoint"
+        );
     }
 
     #[test]
@@ -1370,20 +1747,40 @@ mod tests {
             locals: vec![LirType::Bool, LirType::I64, LirType::I64],
             blocks: vec![
                 Block {
-                    instrs: vec![Instr::Const {span: UNKNOWN_SPAN,    dst: 0, lit: Lit::Bool(false) }],
-                    term: Terminator::BrIf {span: UNKNOWN_SPAN,  cond: 0, then_bb: 1, else_bb: 2 },
+                    instrs: vec![Instr::Const {
+                        span: UNKNOWN_SPAN,
+                        dst: 0,
+                        lit: Lit::Bool(false),
+                    }],
+                    term: Terminator::BrIf {
+                        span: UNKNOWN_SPAN,
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
                 },
                 Block {
-                    instrs: vec![Instr::Const {span: UNKNOWN_SPAN,    dst: 1, lit: Lit::Int(999) }],
+                    instrs: vec![Instr::Const {
+                        span: UNKNOWN_SPAN,
+                        dst: 1,
+                        lit: Lit::Int(999),
+                    }],
                     term: Terminator::Ret(vec![1]),
                 },
                 Block {
-                    instrs: vec![Instr::Const {span: UNKNOWN_SPAN,    dst: 2, lit: Lit::Int(42) }],
+                    instrs: vec![Instr::Const {
+                        span: UNKNOWN_SPAN,
+                        dst: 2,
+                        lit: Lit::Int(42),
+                    }],
                     term: Terminator::Ret(vec![2]),
                 },
             ],
         };
-        let mut module = Module { functions: vec![f], ..Default::default() };
+        let mut module = Module {
+            functions: vec![f],
+            ..Default::default()
+        };
         optimize_lir(&mut module, 1, "Main");
         f = module.functions.pop().unwrap();
         assert_eq!(f.blocks.len(), 2);
@@ -1393,7 +1790,9 @@ mod tests {
             .iter()
             .flat_map(|b| b.instrs.iter())
             .filter_map(|i| match i {
-                Instr::Const {  lit: Lit::Int(n) , ..} => Some(*n),
+                Instr::Const {
+                    lit: Lit::Int(n), ..
+                } => Some(*n),
                 _ => None,
             })
             .collect();
@@ -1421,11 +1820,11 @@ pub fn is_inline_candidate(func: &Function) -> bool {
     for block in &func.blocks {
         for ins in &block.instrs {
             match ins {
-                Instr::Call { ..}
-                | Instr::Assert { ..}
-                | Instr::Panic { ..}
-                | Instr::Defer { ..}
-                | Instr::RunDefers { ..} => return false,
+                Instr::Call { .. }
+                | Instr::Assert { .. }
+                | Instr::Panic { .. }
+                | Instr::Defer { .. }
+                | Instr::RunDefers { .. } => return false,
                 _ => {}
             }
             count += 1;
@@ -1452,146 +1851,439 @@ fn remap_instr(ins: &Instr, base: Local) -> Instr {
     let r = |l: Local| remap_local(base, l);
     let rv = |v: &[Local]| v.iter().map(|l| r(*l)).collect::<Vec<Local>>();
     match ins {
-        Instr::Const { span,  dst, lit } => Instr::Const { span: *span,  dst: r(*dst), lit: lit.clone() },
-        Instr::Copy { span,  dst, src } => Instr::Copy { span: *span,  dst: r(*dst), src: r(*src) },
-        Instr::Cast { span,  dst, src } => Instr::Cast { span: *span,  dst: r(*dst), src: r(*src) },
-        Instr::Convert { span,  dst, src, kind } => Instr::Convert { span: *span,  dst: r(*dst), src: r(*src), kind: *kind },
-        Instr::Fma { span,  dst, a, b, c } => Instr::Fma { span: *span,  dst: r(*dst), a: r(*a), b: r(*b), c: r(*c) },
-        Instr::Arith { span,  op, kind, dst, lhs, rhs } => Instr::Arith { span: *span, 
+        Instr::Const { span, dst, lit } => Instr::Const {
+            span: *span,
+            dst: r(*dst),
+            lit: lit.clone(),
+        },
+        Instr::Copy { span, dst, src } => Instr::Copy {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::Cast { span, dst, src } => Instr::Cast {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::Convert {
+            span,
+            dst,
+            src,
+            kind,
+        } => Instr::Convert {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+            kind: *kind,
+        },
+        Instr::Fma { span, dst, a, b, c } => Instr::Fma {
+            span: *span,
+            dst: r(*dst),
+            a: r(*a),
+            b: r(*b),
+            c: r(*c),
+        },
+        Instr::Arith {
+            span,
+            op,
+            kind,
+            dst,
+            lhs,
+            rhs,
+        } => Instr::Arith {
+            span: *span,
             op: *op,
             kind: *kind,
             dst: r(*dst),
             lhs: r(*lhs),
             rhs: r(*rhs),
         },
-        Instr::Cmp { span,  op, kind, dst, lhs, rhs } => Instr::Cmp { span: *span, 
+        Instr::Cmp {
+            span,
+            op,
+            kind,
+            dst,
+            lhs,
+            rhs,
+        } => Instr::Cmp {
+            span: *span,
             op: *op,
             kind: *kind,
             dst: r(*dst),
             lhs: r(*lhs),
             rhs: r(*rhs),
         },
-        Instr::Not { span,  dst, src } => Instr::Not { span: *span,  dst: r(*dst), src: r(*src) },
-        Instr::Neg { span,  kind, dst, src } => Instr::Neg { span: *span,  kind: *kind, dst: r(*dst), src: r(*src) },
-        Instr::Concat { span,  dst, lhs, rhs } => Instr::Concat { span: *span,  dst: r(*dst), lhs: r(*lhs), rhs: r(*rhs) },
-        Instr::ToStr { span,  dst, src } => Instr::ToStr { span: *span,  dst: r(*dst), src: r(*src) },
-        Instr::Range { span,  dst, lo, hi, inclusive } => Instr::Range { span: *span, 
+        Instr::Not { span, dst, src } => Instr::Not {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::Neg {
+            span,
+            kind,
+            dst,
+            src,
+        } => Instr::Neg {
+            span: *span,
+            kind: *kind,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::Concat {
+            span,
+            dst,
+            lhs,
+            rhs,
+        } => Instr::Concat {
+            span: *span,
+            dst: r(*dst),
+            lhs: r(*lhs),
+            rhs: r(*rhs),
+        },
+        Instr::ToStr { span, dst, src } => Instr::ToStr {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::Range {
+            span,
+            dst,
+            lo,
+            hi,
+            inclusive,
+        } => Instr::Range {
+            span: *span,
             dst: r(*dst),
             lo: r(*lo),
             hi: r(*hi),
             inclusive: *inclusive,
         },
-        Instr::Stride { span,  dst, range, step } => Instr::Stride { span: *span, 
+        Instr::Stride {
+            span,
+            dst,
+            range,
+            step,
+        } => Instr::Stride {
+            span: *span,
             dst: r(*dst),
             range: r(*range),
             step: r(*step),
         },
-        Instr::ArrayNew { span,  dst, cap, elem_size } => Instr::ArrayNew { span: *span, 
+        Instr::ArrayNew {
+            span,
+            dst,
+            cap,
+            elem_size,
+        } => Instr::ArrayNew {
+            span: *span,
             dst: r(*dst),
             cap: *cap,
             elem_size: *elem_size,
         },
-        Instr::ArrayPush { span,  arr, value, elem_size } => Instr::ArrayPush { span: *span, 
+        Instr::ArrayPush {
+            span,
+            arr,
+            value,
+            elem_size,
+        } => Instr::ArrayPush {
+            span: *span,
             arr: r(*arr),
             value: r(*value),
             elem_size: *elem_size,
         },
-        Instr::ArrayPop { span,  dst, arr } => Instr::ArrayPop { span: *span,  dst: r(*dst), arr: r(*arr) },
-        Instr::ArrayLen { span,  dst, arr } => Instr::ArrayLen { span: *span,  dst: r(*dst), arr: r(*arr) },
-        Instr::ArrayGet { span,  dst, arr, index, elem_size, unchecked } => Instr::ArrayGet { span: *span, 
+        Instr::ArrayPop { span, dst, arr } => Instr::ArrayPop {
+            span: *span,
+            dst: r(*dst),
+            arr: r(*arr),
+        },
+        Instr::ArrayLen { span, dst, arr } => Instr::ArrayLen {
+            span: *span,
+            dst: r(*dst),
+            arr: r(*arr),
+        },
+        Instr::ArrayGet {
+            span,
+            dst,
+            arr,
+            index,
+            elem_size,
+            unchecked,
+        } => Instr::ArrayGet {
+            span: *span,
             dst: r(*dst),
             arr: r(*arr),
             index: r(*index),
             elem_size: *elem_size,
             unchecked: *unchecked,
         },
-        Instr::ArraySet { span,  arr, index, value, elem_size, unchecked } => Instr::ArraySet { span: *span, 
+        Instr::ArraySet {
+            span,
+            arr,
+            index,
+            value,
+            elem_size,
+            unchecked,
+        } => Instr::ArraySet {
+            span: *span,
             arr: r(*arr),
             index: r(*index),
             value: r(*value),
             elem_size: *elem_size,
             unchecked: *unchecked,
         },
-        Instr::ObjNew { span,  dst, class, instance_size } => Instr::ObjNew { span: *span, 
+        Instr::ObjNew {
+            span,
+            dst,
+            class,
+            instance_size,
+        } => Instr::ObjNew {
+            span: *span,
             dst: r(*dst),
             class: *class,
             instance_size: *instance_size,
         },
-        Instr::StackAlloc { span,  dst, class, instance_size } => Instr::StackAlloc { span: *span, 
+        Instr::StackAlloc {
+            span,
+            dst,
+            class,
+            instance_size,
+        } => Instr::StackAlloc {
+            span: *span,
             dst: r(*dst),
             class: *class,
             instance_size: *instance_size,
         },
-        Instr::EnumNew { span,  dst, enu, variant, payload } => Instr::EnumNew { span: *span, 
+        Instr::EnumNew {
+            span,
+            dst,
+            enu,
+            variant,
+            payload,
+        } => Instr::EnumNew {
+            span: *span,
             dst: r(*dst),
             enu: *enu,
             variant: *variant,
             payload: rv(payload),
         },
-        Instr::EnumPayload { span,  dst, scrut, index } => Instr::EnumPayload { span: *span, 
+        Instr::EnumPayload {
+            span,
+            dst,
+            scrut,
+            index,
+        } => Instr::EnumPayload {
+            span: *span,
             dst: r(*dst),
             scrut: r(*scrut),
             index: *index,
         },
-        Instr::EnumTag { span,  dst, scrut } => Instr::EnumTag { span: *span,  dst: r(*dst), scrut: r(*scrut) },
-        Instr::Extract { span,  dst, base: b, index, field } => Instr::Extract { span: *span, 
+        Instr::EnumTag { span, dst, scrut } => Instr::EnumTag {
+            span: *span,
+            dst: r(*dst),
+            scrut: r(*scrut),
+        },
+        Instr::Extract {
+            span,
+            dst,
+            base: b,
+            index,
+            field,
+        } => Instr::Extract {
+            span: *span,
             dst: r(*dst),
             base: r(*b),
             index: *index,
             field: field.clone(),
         },
-        Instr::AddrOf { span,  dst, src } => Instr::AddrOf { span: *span,  dst: r(*dst), src: r(*src) },
-        Instr::PtrLoad { span,  dst, ptr, volatile } => Instr::PtrLoad { span: *span,  dst: r(*dst), ptr: r(*ptr), volatile: *volatile },
-        Instr::PtrStore { span,  ptr, val, volatile } => Instr::PtrStore { span: *span,  ptr: r(*ptr), val: r(*val), volatile: *volatile },
-        Instr::RangeLo { span,  dst, range } => Instr::RangeLo { span: *span,  dst: r(*dst), range: r(*range) },
-        Instr::RangeHi { span,  dst, range } => Instr::RangeHi { span: *span,  dst: r(*dst), range: r(*range) },
-        Instr::RangeStep { span,  dst, range } => Instr::RangeStep { span: *span,  dst: r(*dst), range: r(*range) },
-        Instr::GetField { span,  dst, obj, field } => Instr::GetField { span: *span, 
+        Instr::AddrOf { span, dst, src } => Instr::AddrOf {
+            span: *span,
+            dst: r(*dst),
+            src: r(*src),
+        },
+        Instr::PtrLoad {
+            span,
+            dst,
+            ptr,
+            volatile,
+        } => Instr::PtrLoad {
+            span: *span,
+            dst: r(*dst),
+            ptr: r(*ptr),
+            volatile: *volatile,
+        },
+        Instr::PtrStore {
+            span,
+            ptr,
+            val,
+            volatile,
+        } => Instr::PtrStore {
+            span: *span,
+            ptr: r(*ptr),
+            val: r(*val),
+            volatile: *volatile,
+        },
+        Instr::RangeLo { span, dst, range } => Instr::RangeLo {
+            span: *span,
+            dst: r(*dst),
+            range: r(*range),
+        },
+        Instr::RangeHi { span, dst, range } => Instr::RangeHi {
+            span: *span,
+            dst: r(*dst),
+            range: r(*range),
+        },
+        Instr::RangeStep { span, dst, range } => Instr::RangeStep {
+            span: *span,
+            dst: r(*dst),
+            range: r(*range),
+        },
+        Instr::GetField {
+            span,
+            dst,
+            obj,
+            field,
+        } => Instr::GetField {
+            span: *span,
             dst: r(*dst),
             obj: r(*obj),
             field: *field,
         },
-        Instr::GetFieldByName { span,  dst, obj, field } => Instr::GetFieldByName { span: *span, 
+        Instr::GetFieldByName {
+            span,
+            dst,
+            obj,
+            field,
+        } => Instr::GetFieldByName {
+            span: *span,
             dst: r(*dst),
             obj: r(*obj),
             field: field.clone(),
         },
-        Instr::SetField { span,  obj, field, value } => Instr::SetField { span: *span, 
+        Instr::SetField {
+            span,
+            obj,
+            field,
+            value,
+        } => Instr::SetField {
+            span: *span,
             obj: r(*obj),
             field: *field,
             value: r(*value),
         },
-        Instr::SetFieldByName { span,  obj, field, value } => Instr::SetFieldByName { span: *span, 
+        Instr::SetFieldByName {
+            span,
+            obj,
+            field,
+            value,
+        } => Instr::SetFieldByName {
+            span: *span,
             obj: r(*obj),
             field: field.clone(),
             value: r(*value),
         },
-        Instr::ClosureNew { span,  dst, func, captures, decay, decay_this } => Instr::ClosureNew { span: *span, 
+        Instr::ClosureNew {
+            span,
+            dst,
+            func,
+            captures,
+            decay,
+            decay_this,
+        } => Instr::ClosureNew {
+            span: *span,
             dst: r(*dst),
             func: *func,
             captures: rv(captures),
             decay: *decay,
             decay_this: *decay_this,
         },
-        Instr::Call { span,  dsts, err, target, args } => Instr::Call { span: *span, 
+        Instr::Call {
+            span,
+            dsts,
+            err,
+            target,
+            args,
+        } => Instr::Call {
+            span: *span,
             dsts: rv(dsts),
             err: err.map(r),
             target: target.clone(),
             args: rv(args),
         },
-        Instr::GenRefOf { span,  dst, obj } => Instr::GenRefOf { span: *span,  dst: r(*dst), obj: r(*obj) },
-        Instr::GenRefEmpty { span,  dst } => Instr::GenRefEmpty { span: *span,  dst: r(*dst) },
-        Instr::GenRefGet { span,  dst, gref } => Instr::GenRefGet { span: *span,  dst: r(*dst), gref: r(*gref) },
-        Instr::GenRefInvalidate { span,  obj } => Instr::GenRefInvalidate { span: *span,  obj: r(*obj) },
-        Instr::ThreadSpawn { span,  dst, func, closure, ret_tag } => Instr::ThreadSpawn { span: *span,  dst: r(*dst), func: *func, closure: closure.map(r), ret_tag: *ret_tag },
-        Instr::ThreadJoin { span,  dst, handle } => Instr::ThreadJoin { span: *span,  dst: r(*dst), handle: r(*handle) },
-        Instr::PoolInit { span,  dst, id, workers } => {
-            Instr::PoolInit { span: *span,  dst: r(*dst), id: r(*id), workers: r(*workers) }
-        }
-        Instr::PoolSubmit { span,  dst, pool, func, arg, closure, ret_tag } => {
-            Instr::PoolSubmit { span: *span,  dst: r(*dst), pool: r(*pool), func: *func, arg: arg.map(r), closure: closure.map(r), ret_tag: *ret_tag }
-        }
-        Instr::PoolParallelFor { span,  pool, start, end, chunk, func, closure } => Instr::PoolParallelFor { span: *span, 
+        Instr::GenRefOf { span, dst, obj } => Instr::GenRefOf {
+            span: *span,
+            dst: r(*dst),
+            obj: r(*obj),
+        },
+        Instr::GenRefEmpty { span, dst } => Instr::GenRefEmpty {
+            span: *span,
+            dst: r(*dst),
+        },
+        Instr::GenRefGet { span, dst, gref } => Instr::GenRefGet {
+            span: *span,
+            dst: r(*dst),
+            gref: r(*gref),
+        },
+        Instr::GenRefInvalidate { span, obj } => Instr::GenRefInvalidate {
+            span: *span,
+            obj: r(*obj),
+        },
+        Instr::ThreadSpawn {
+            span,
+            dst,
+            func,
+            closure,
+            ret_tag,
+        } => Instr::ThreadSpawn {
+            span: *span,
+            dst: r(*dst),
+            func: *func,
+            closure: closure.map(r),
+            ret_tag: *ret_tag,
+        },
+        Instr::ThreadJoin { span, dst, handle } => Instr::ThreadJoin {
+            span: *span,
+            dst: r(*dst),
+            handle: r(*handle),
+        },
+        Instr::PoolInit {
+            span,
+            dst,
+            id,
+            workers,
+        } => Instr::PoolInit {
+            span: *span,
+            dst: r(*dst),
+            id: r(*id),
+            workers: r(*workers),
+        },
+        Instr::PoolSubmit {
+            span,
+            dst,
+            pool,
+            func,
+            arg,
+            closure,
+            ret_tag,
+        } => Instr::PoolSubmit {
+            span: *span,
+            dst: r(*dst),
+            pool: r(*pool),
+            func: *func,
+            arg: arg.map(r),
+            closure: closure.map(r),
+            ret_tag: *ret_tag,
+        },
+        Instr::PoolParallelFor {
+            span,
+            pool,
+            start,
+            end,
+            chunk,
+            func,
+            closure,
+        } => Instr::PoolParallelFor {
+            span: *span,
             pool: r(*pool),
             start: r(*start),
             end: r(*end),
@@ -1599,9 +2291,24 @@ fn remap_instr(ins: &Instr, base: Local) -> Instr {
             func: *func,
             closure: closure.map(r),
         },
-        Instr::PoolJoin { span,  pool } => Instr::PoolJoin { span: *span,  pool: r(*pool) },
-        Instr::PoolShutdown { span,  pool } => Instr::PoolShutdown { span: *span,  pool: r(*pool) },
-        Instr::VecNew { span,  dst, kind, x, y, z, w } => Instr::VecNew { span: *span, 
+        Instr::PoolJoin { span, pool } => Instr::PoolJoin {
+            span: *span,
+            pool: r(*pool),
+        },
+        Instr::PoolShutdown { span, pool } => Instr::PoolShutdown {
+            span: *span,
+            pool: r(*pool),
+        },
+        Instr::VecNew {
+            span,
+            dst,
+            kind,
+            x,
+            y,
+            z,
+            w,
+        } => Instr::VecNew {
+            span: *span,
             dst: r(*dst),
             kind: *kind,
             x: r(*x),
@@ -1609,41 +2316,112 @@ fn remap_instr(ins: &Instr, base: Local) -> Instr {
             z: r(*z),
             w: r(*w),
         },
-        Instr::VecSplat { span,  dst, kind, val } => {
-            Instr::VecSplat { span: *span,  dst: r(*dst), kind: *kind, val: r(*val) }
-        }
-        Instr::VecExtract { span,  dst, vec, lane } => {
-            Instr::VecExtract { span: *span,  dst: r(*dst), vec: r(*vec), lane: r(*lane) }
-        }
-        Instr::VecInsert { span,  dst, vec, lane, val } => Instr::VecInsert { span: *span, 
+        Instr::VecSplat {
+            span,
+            dst,
+            kind,
+            val,
+        } => Instr::VecSplat {
+            span: *span,
+            dst: r(*dst),
+            kind: *kind,
+            val: r(*val),
+        },
+        Instr::VecExtract {
+            span,
+            dst,
+            vec,
+            lane,
+        } => Instr::VecExtract {
+            span: *span,
+            dst: r(*dst),
+            vec: r(*vec),
+            lane: r(*lane),
+        },
+        Instr::VecInsert {
+            span,
+            dst,
+            vec,
+            lane,
+            val,
+        } => Instr::VecInsert {
+            span: *span,
             dst: r(*dst),
             vec: r(*vec),
             lane: *lane,
             val: r(*val),
         },
-        Instr::VecArith { span,  dst, op, kind, lhs, rhs } => Instr::VecArith { span: *span, 
+        Instr::VecArith {
+            span,
+            dst,
+            op,
+            kind,
+            lhs,
+            rhs,
+        } => Instr::VecArith {
+            span: *span,
             dst: r(*dst),
             op: *op,
             kind: *kind,
             lhs: r(*lhs),
             rhs: r(*rhs),
         },
-        Instr::VecUnary { span,  dst, op, src } => {
-            Instr::VecUnary { span: *span,  dst: r(*dst), op: *op, src: r(*src) }
-        }
-        Instr::VecDot { span,  dst, lhs, rhs } => {
-            Instr::VecDot { span: *span,  dst: r(*dst), lhs: r(*lhs), rhs: r(*rhs) }
-        }
-        Instr::ReleaseField { span,  obj, field } => Instr::ReleaseField { span: *span,  obj: r(*obj), field: *field },
-        Instr::Retain { span,  obj } => Instr::Retain { span: *span,  obj: r(*obj) },
-        Instr::Release { span,  obj } => Instr::Release { span: *span,  obj: r(*obj) },
-        Instr::ReleaseAs { span,  obj, class } => Instr::ReleaseAs { span: *span,  obj: r(*obj), class: *class },
-        Instr::Defer { span,  body } => Instr::Defer { span: *span, 
+        Instr::VecUnary { span, dst, op, src } => Instr::VecUnary {
+            span: *span,
+            dst: r(*dst),
+            op: *op,
+            src: r(*src),
+        },
+        Instr::VecDot {
+            span,
+            dst,
+            lhs,
+            rhs,
+        } => Instr::VecDot {
+            span: *span,
+            dst: r(*dst),
+            lhs: r(*lhs),
+            rhs: r(*rhs),
+        },
+        Instr::ReleaseField { span, obj, field } => Instr::ReleaseField {
+            span: *span,
+            obj: r(*obj),
+            field: *field,
+        },
+        Instr::Retain { span, obj } => Instr::Retain {
+            span: *span,
+            obj: r(*obj),
+        },
+        Instr::Release { span, obj } => Instr::Release {
+            span: *span,
+            obj: r(*obj),
+        },
+        Instr::ReleaseAs { span, obj, class } => Instr::ReleaseAs {
+            span: *span,
+            obj: r(*obj),
+            class: *class,
+        },
+        Instr::Defer { span, body } => Instr::Defer {
+            span: *span,
             body: body.iter().map(|i| remap_instr(i, base)).collect(),
         },
-        Instr::RunDefers { span,  keep } => Instr::RunDefers { span: *span,  keep: *keep },
-        Instr::Assert { span,  cond, message } => Instr::Assert { span: *span,  cond: r(*cond), message: r(*message) },
-        Instr::Panic { span,  message } => Instr::Panic { span: *span,  message: r(*message) },
+        Instr::RunDefers { span, keep } => Instr::RunDefers {
+            span: *span,
+            keep: *keep,
+        },
+        Instr::Assert {
+            span,
+            cond,
+            message,
+        } => Instr::Assert {
+            span: *span,
+            cond: r(*cond),
+            message: r(*message),
+        },
+        Instr::Panic { span, message } => Instr::Panic {
+            span: *span,
+            message: r(*message),
+        },
     }
 }
 
@@ -1653,13 +2431,25 @@ fn shift_term(term: &Terminator, block_base: BlockId, local_base: Local) -> Term
     match term {
         Terminator::Ret(v) => Terminator::Ret(v.iter().map(|l| rl(*l)).collect()),
         Terminator::Br(t) => Terminator::Br(rb(*t)),
-        Terminator::BrIf { span, cond, then_bb, else_bb } => Terminator::BrIf {
+        Terminator::BrIf {
+            span,
+            cond,
+            then_bb,
+            else_bb,
+        } => Terminator::BrIf {
             span: *span,
             cond: rl(*cond),
             then_bb: rb(*then_bb),
             else_bb: rb(*else_bb),
         },
-        Terminator::BrErr { span, err, catch_bb, catch_bind, next_bb, depth } => Terminator::BrErr {
+        Terminator::BrErr {
+            span,
+            err,
+            catch_bb,
+            catch_bind,
+            next_bb,
+            depth,
+        } => Terminator::BrErr {
             span: *span,
             err: rl(*err),
             catch_bb: rb(*catch_bb),
@@ -1667,18 +2457,30 @@ fn shift_term(term: &Terminator, block_base: BlockId, local_base: Local) -> Term
             next_bb: rb(*next_bb),
             depth: *depth,
         },
-        Terminator::Switch { span, scrut, cases, default } => Terminator::Switch {
+        Terminator::Switch {
+            span,
+            scrut,
+            cases,
+            default,
+        } => Terminator::Switch {
             span: *span,
             scrut: rl(*scrut),
             cases: cases.iter().map(|(p, b)| (p.clone(), rb(*b))).collect(),
             default: rb(*default),
         },
-        Terminator::Throw { span, src, catch, .. } => Terminator::Throw {
+        Terminator::Throw {
+            span, src, catch, ..
+        } => Terminator::Throw {
             span: *span,
             src: rl(*src),
             catch: catch.map(|(b, l, d)| (rb(b), rl(l), d)),
         },
-        Terminator::Rethrow { span, catch_bb, err, depth } => Terminator::Rethrow {
+        Terminator::Rethrow {
+            span,
+            catch_bb,
+            err,
+            depth,
+        } => Terminator::Rethrow {
             span: *span,
             catch_bb: rb(*catch_bb),
             err: rl(*err),
@@ -1703,6 +2505,29 @@ fn unique_def_instr(func: &Function, local: Local) -> Option<&Instr> {
         }
     }
     found
+}
+
+fn copy_is_mixed(dst: &LirType, src: &LirType) -> bool {
+    match (dst, src) {
+        (LirType::Obj(_), LirType::Obj(_))
+        | (LirType::Str, LirType::Str)
+        | (LirType::Array(_), LirType::Array(_))
+        | (LirType::Enum(_), LirType::Enum(_))
+        | (LirType::Obj(_), LirType::Any)
+        | (LirType::Any, LirType::Obj(_))
+        | (LirType::Array(_), LirType::Any)
+        | (LirType::Any, LirType::Array(_))
+        | (LirType::Enum(_), LirType::Any)
+        | (LirType::Any, LirType::Enum(_))
+        | (LirType::Obj(_), LirType::Null)
+        | (LirType::Array(_), LirType::Null)
+        | (LirType::Enum(_), LirType::Null)
+        | (LirType::Null, LirType::Enum(_)) => false,
+        (LirType::Obj(_), _) | (_, LirType::Obj(_)) => true,
+        (LirType::Array(_), _) | (_, LirType::Array(_)) => true,
+        (LirType::Enum(_), _) | (_, LirType::Enum(_)) => true,
+        _ => false,
+    }
 }
 
 fn is_move_pair(param_ty: &LirType, arg_ty: &LirType) -> bool {
@@ -1810,7 +2635,12 @@ fn slot_releasable(
     param: Local,
     heap_owned: &impl Fn(&LirType) -> bool,
 ) -> bool {
-    if !heap_owned(callee_fn.params.get(param as usize).unwrap_or(&LirType::Any)) {
+    if !heap_owned(
+        callee_fn
+            .params
+            .get(param as usize)
+            .unwrap_or(&LirType::Any),
+    ) {
         return false;
     }
     for block in &callee_fn.blocks {
@@ -1891,15 +2721,13 @@ fn arg_releasable(module: &Module, callee_fn: &Function, param: Local) -> bool {
             if let Instr::Call { target, args, .. } = ins {
                 if args.contains(&param) {
                     match target {
-                        CallTarget::Builtin(n)
-                            if crate::temp_sweep::consuming_builtin(n) =>
-                        {
-                            return false
+                        CallTarget::Builtin(n) if crate::temp_sweep::consuming_builtin(n) => {
+                            return false;
                         }
                         CallTarget::Fn(id)
                             if crate::temp_sweep::callee_may_consume(module, *id) =>
                         {
-                            return false
+                            return false;
                         }
                         _ => {}
                     }
@@ -2007,9 +2835,7 @@ fn splice_call(
                     (LirType::Closure, LirType::Closure) => true,
                     _ => false,
                 };
-                if !aliases_ret
-                    && slot_releasable(&callee_fn, p as Local, &heap_slot_owned)
-                {
+                if !aliases_ret && slot_releasable(&callee_fn, p as Local, &heap_slot_owned) {
                     release_slots.push(p);
                     continue;
                 }
@@ -2138,7 +2964,11 @@ fn splice_call(
     let mut restore: Vec<(Local, Local)> = Vec::new();
     for (p, a) in args.iter().enumerate() {
         let param_ty = callee_fn.params.get(p).cloned().unwrap_or(LirType::Any);
-        let arg_ty = caller_fn.locals.get(*a as usize).cloned().unwrap_or(LirType::Any);
+        let arg_ty = caller_fn
+            .locals
+            .get(*a as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         if !is_move_pair(&param_ty, &arg_ty) || dsts.contains(a) {
             continue;
         }
@@ -2150,19 +2980,36 @@ fn splice_call(
     // Move-backs restore caller ownership moved into param slots. Dropping
     // them leaks (arg stays unowned); replacing them with Retain double-frees.
     for (a, p) in &restore {
-        cont_instrs.push(Instr::Copy { span: call_span, dst: *a, src: *p });
+        cont_instrs.push(Instr::Copy {
+            span: call_span,
+            dst: *a,
+            src: *p,
+        });
     }
     for p in &release_slots {
-        cont_instrs.push(Instr::Release { span: call_span, obj: base + *p as Local });
+        cont_instrs.push(Instr::Release {
+            span: call_span,
+            obj: base + *p as Local,
+        });
     }
     for (_, a) in &release_args {
-        cont_instrs.push(Instr::Release { span: call_span, obj: *a });
+        cont_instrs.push(Instr::Release {
+            span: call_span,
+            obj: *a,
+        });
     }
     for (d, r) in dsts.iter().zip(res.iter()) {
-        cont_instrs.push(Instr::Copy { span: call_span, dst: *d, src: *r });
+        cont_instrs.push(Instr::Copy {
+            span: call_span,
+            dst: *d,
+            src: *r,
+        });
     }
     cont_instrs.extend(tail);
-    caller_fn.blocks.push(Block { instrs: cont_instrs, term: orig_term });
+    caller_fn.blocks.push(Block {
+        instrs: cont_instrs,
+        term: orig_term,
+    });
     for (p, a) in args.iter().enumerate() {
         caller_fn.blocks[bi].instrs.push(Instr::Copy {
             span: call_span,
@@ -2174,15 +3021,23 @@ fn splice_call(
     caller_fn.blocks[bi].term = Terminator::Br(entry_id);
     let dom = crate::licm::compute_dominators(&callee_fn);
     for (cbi, cb) in callee_fn.blocks.iter().enumerate() {
-        let mut instrs: Vec<Instr> =
-            cb.instrs.iter().map(|ins| remap_instr(ins, base)).collect();
+        let mut instrs: Vec<Instr> = cb.instrs.iter().map(|ins| remap_instr(ins, base)).collect();
         let term = match &cb.term {
             Terminator::Ret(v) => {
                 for (r, val) in res.iter().zip(v.iter()) {
-                    instrs.push(Instr::Copy { span: call_span, dst: *r, src: remap_local(base, *val) });
+                    instrs.push(Instr::Copy {
+                        span: call_span,
+                        dst: *r,
+                        src: remap_local(base, *val),
+                    });
                 }
-                for local in inlined_ret_releases(&known_classes, &struct_classes, &callee_fn, &dom, cbi, v) {
-                    instrs.push(Instr::Release { span: call_span, obj: base + local });
+                for local in
+                    inlined_ret_releases(&known_classes, &struct_classes, &callee_fn, &dom, cbi, v)
+                {
+                    instrs.push(Instr::Release {
+                        span: call_span,
+                        obj: base + local,
+                    });
                 }
                 Terminator::Br(cont_id)
             }
@@ -2211,7 +3066,13 @@ pub fn inline_call_sites(module: &mut Module) -> bool {
             let mut ii = 0;
             while ii < module.functions[fi].blocks[bi].instrs.len() {
                 let site = match &module.functions[fi].blocks[bi].instrs[ii] {
-                    Instr::Call {  dsts, err: None, target, args , ..} => {
+                    Instr::Call {
+                        dsts,
+                        err: None,
+                        target,
+                        args,
+                        ..
+                    } => {
                         let callee = match target {
                             CallTarget::Fn(id) => Some(*id),
                             CallTarget::Method { method, .. } => Some(*method),
@@ -2244,10 +3105,11 @@ pub fn inline_call_sites(module: &mut Module) -> bool {
                         let mut seen: BTreeSet<Local> = BTreeSet::new();
                         let mut aliased = false;
                         for (p, a) in args.iter().enumerate() {
-                            let pt =
-                                callee_params.get(p).cloned().unwrap_or(LirType::Any);
-                            let at =
-                                caller_locals.get(*a as usize).cloned().unwrap_or(LirType::Any);
+                            let pt = callee_params.get(p).cloned().unwrap_or(LirType::Any);
+                            let at = caller_locals
+                                .get(*a as usize)
+                                .cloned()
+                                .unwrap_or(LirType::Any);
                             if !is_move_pair(&pt, &at) {
                                 continue;
                             }
@@ -2258,6 +3120,33 @@ pub fn inline_call_sites(module: &mut Module) -> bool {
                             }
                         }
                         if aliased {
+                            ii += 1;
+                            continue;
+                        }
+                        // Splicing copies every argument into its parameter
+                        // slot (and every return value into its result slot).
+                        // A pair the subset validators reject as a mixed copy
+                        // must stay a real call, where the argument local
+                        // keeps its own type.
+                        let callee_fn = &module.functions[callee];
+                        let mut mixed = args.iter().enumerate().any(|(p, a)| {
+                            let pt = callee_params.get(p).cloned().unwrap_or(LirType::Any);
+                            let at = caller_locals
+                                .get(*a as usize)
+                                .cloned()
+                                .unwrap_or(LirType::Any);
+                            copy_is_mixed(&pt, &at)
+                        });
+                        if !mixed && !dsts.is_empty() {
+                            let ret_slots = crate::instr::flat_sig(&callee_fn.ret);
+                            mixed = callee_fn.blocks.iter().any(|b| {
+                                matches!(&b.term, Terminator::Ret(vals) if vals.iter().zip(ret_slots.iter()).any(|(v, slot)| {
+                                    let vt = callee_fn.locals.get(*v as usize).cloned().unwrap_or(LirType::Any);
+                                    copy_is_mixed(slot, &vt)
+                                }))
+                            });
+                        }
+                        if mixed {
                             ii += 1;
                             continue;
                         }
@@ -2285,7 +3174,8 @@ mod dce_tests {
     fn func(name: &str, calls: &[usize]) -> Function {
         let instrs: Vec<Instr> = calls
             .iter()
-            .map(|id| Instr::Call {span: UNKNOWN_SPAN, 
+            .map(|id| Instr::Call {
+                span: UNKNOWN_SPAN,
                 dsts: vec![],
                 err: None,
                 target: CallTarget::Fn(*id),
@@ -2303,12 +3193,18 @@ mod dce_tests {
             is_pub: false,
             is_closure: false,
             locals: Vec::new(),
-            blocks: vec![Block { instrs, term: Terminator::Ret(vec![]) }],
+            blocks: vec![Block {
+                instrs,
+                term: Terminator::Ret(vec![]),
+            }],
         }
     }
 
     fn indexed(functions: Vec<Function>) -> Module {
-        let mut module = Module { functions, ..Default::default() };
+        let mut module = Module {
+            functions,
+            ..Default::default()
+        };
         module.fn_index.clear();
         for (i, f) in module.functions.iter().enumerate() {
             module.fn_index.insert(f.name.clone(), i);
@@ -2336,7 +3232,11 @@ mod dce_tests {
     #[test]
     fn drops_unreferenced_class_roots() {
         // No instruction references K: its method, deinit, and dtor are dead.
-        let mut module = indexed(vec![func("Main", &[]), func("hidden", &[]), func("kd", &[])]);
+        let mut module = indexed(vec![
+            func("Main", &[]),
+            func("hidden", &[]),
+            func("kd", &[]),
+        ]);
         module.class_index.insert("K".to_string(), 0);
         module.classes.push(ClassDesc {
             name: "K".to_string(),
@@ -2346,7 +3246,11 @@ mod dce_tests {
             field_index: BTreeMap::new(),
             methods: BTreeMap::from([(
                 "m".to_string(),
-                MethodRef { id: 1, private: false, owner: "K".to_string() },
+                MethodRef {
+                    id: 1,
+                    private: false,
+                    owner: "K".to_string(),
+                },
             )]),
             deinit: Some(2),
             dtor: Some(2),
@@ -2374,11 +3278,20 @@ mod dce_tests {
             locals: vec![LirType::Obj("K".to_string())],
             blocks: vec![Block {
                 instrs: vec![
-                    Instr::ObjNew { span: UNKNOWN_SPAN, dst: 0, class, instance_size: 8 },
-                    Instr::Call { span: UNKNOWN_SPAN,
+                    Instr::ObjNew {
+                        span: UNKNOWN_SPAN,
+                        dst: 0,
+                        class,
+                        instance_size: 8,
+                    },
+                    Instr::Call {
+                        span: UNKNOWN_SPAN,
                         dsts: vec![],
                         err: None,
-                        target: CallTarget::Dyn { obj: 0, method: "m".to_string() },
+                        target: CallTarget::Dyn {
+                            obj: 0,
+                            method: "m".to_string(),
+                        },
                         args: Vec::new(),
                     },
                 ],
@@ -2406,8 +3319,22 @@ mod dce_tests {
             fields: Vec::new(),
             field_index: BTreeMap::new(),
             methods: BTreeMap::from([
-                ("m".to_string(), MethodRef { id: 1, private: false, owner: "K".to_string() }),
-                ("other".to_string(), MethodRef { id: 2, private: false, owner: "K".to_string() }),
+                (
+                    "m".to_string(),
+                    MethodRef {
+                        id: 1,
+                        private: false,
+                        owner: "K".to_string(),
+                    },
+                ),
+                (
+                    "other".to_string(),
+                    MethodRef {
+                        id: 2,
+                        private: false,
+                        owner: "K".to_string(),
+                    },
+                ),
             ]),
             deinit: Some(3),
             dtor: Some(4),
@@ -2432,7 +3359,11 @@ mod dce_tests {
             field_index: BTreeMap::new(),
             methods: BTreeMap::from([(
                 "m".to_string(),
-                MethodRef { id: 1, private: false, owner: "C".to_string() },
+                MethodRef {
+                    id: 1,
+                    private: false,
+                    owner: "C".to_string(),
+                },
             )]),
             deinit: None,
             dtor: None,
@@ -2452,7 +3383,7 @@ mod dce_tests {
     }
 }
 
-pub fn single_exit(func: &Function) -> Function {
+pub fn single_exit(func: &Function) -> Cow<'_, Function> {
     // One return site keeps backend owned-set tracking complete; extra
     // returns lowered earlier would otherwise release an incomplete set.
     let ret_blocks: Vec<usize> = func
@@ -2463,7 +3394,7 @@ pub fn single_exit(func: &Function) -> Function {
         .map(|(i, _)| i)
         .collect();
     if ret_blocks.len() < 2 {
-        return func.clone();
+        return Cow::Borrowed(func);
     }
     let ret_vals: Vec<Vec<Local>> = ret_blocks
         .iter()
@@ -2474,7 +3405,7 @@ pub fn single_exit(func: &Function) -> Function {
         .collect();
     let width = ret_vals.first().map(|v| v.len()).unwrap_or(0);
     if !ret_vals.iter().all(|v| v.len() == width) {
-        return func.clone();
+        return Cow::Borrowed(func);
     }
     let mut out = func.clone();
     let mut slots: Vec<Local> = Vec::new();
@@ -2485,7 +3416,11 @@ pub fn single_exit(func: &Function) -> Function {
             let ty = match sig.get(i).cloned() {
                 Some(t) if !matches!(t, LirType::Any) => t,
                 _ => {
-                    let vt = out.locals.get(*val as usize).cloned().unwrap_or(LirType::Any);
+                    let vt = out
+                        .locals
+                        .get(*val as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
                     if matches!(vt, LirType::Null) {
                         LirType::Any
                     } else {
@@ -2500,12 +3435,19 @@ pub fn single_exit(func: &Function) -> Function {
     let exit_id = out.blocks.len();
     for (bi, vals) in ret_blocks.iter().zip(ret_vals.iter()) {
         for (s, val) in slots.iter().zip(vals.iter()) {
-            out.blocks[*bi].instrs.push(Instr::Copy {span: UNKNOWN_SPAN,  dst: *s, src: *val });
+            out.blocks[*bi].instrs.push(Instr::Copy {
+                span: UNKNOWN_SPAN,
+                dst: *s,
+                src: *val,
+            });
         }
         out.blocks[*bi].term = Terminator::Br(exit_id);
     }
-    out.blocks.push(Block { instrs: Vec::new(), term: Terminator::Ret(slots) });
-    out
+    out.blocks.push(Block {
+        instrs: Vec::new(),
+        term: Terminator::Ret(slots),
+    });
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -2527,7 +3469,10 @@ mod single_exit_tests {
             blocks: Vec::new(),
         };
         for r in rets {
-            f.blocks.push(Block { instrs: Vec::new(), term: Terminator::Ret(r) });
+            f.blocks.push(Block {
+                instrs: Vec::new(),
+                term: Terminator::Ret(r),
+            });
         }
         f
     }
@@ -2542,8 +3487,16 @@ mod single_exit_tests {
             .filter(|b| matches!(b.term, Terminator::Ret(_)))
             .count();
         assert_eq!(rets, 1);
-        assert!(matches!(out.blocks.last().unwrap().term, Terminator::Ret(_)));
-        assert!(out.blocks.iter().take(2).all(|b| matches!(b.term, Terminator::Br(2))));
+        assert!(matches!(
+            out.blocks.last().unwrap().term,
+            Terminator::Ret(_)
+        ));
+        assert!(
+            out.blocks
+                .iter()
+                .take(2)
+                .all(|b| matches!(b.term, Terminator::Br(2)))
+        );
         assert!(out.blocks.iter().take(2).all(|b| b.instrs.len() == 1));
     }
 
@@ -2598,7 +3551,10 @@ mod rpo_tests {
     use super::*;
 
     fn branched() -> Function {
-        let block = |term| Block { instrs: Vec::new(), term };
+        let block = |term| Block {
+            instrs: Vec::new(),
+            term,
+        };
         Function {
             name: "F".to_string(),
             params: Vec::new(),
@@ -2613,14 +3569,22 @@ mod rpo_tests {
             blocks: vec![
                 block(Terminator::Br(2)),
                 block(Terminator::Ret(vec![])),
-                block(Terminator::BrIf {span: UNKNOWN_SPAN,  cond: 0, then_bb: 3, else_bb: 1 }),
+                block(Terminator::BrIf {
+                    span: UNKNOWN_SPAN,
+                    cond: 0,
+                    then_bb: 3,
+                    else_bb: 1,
+                }),
                 block(Terminator::Br(1)),
             ],
         }
     }
 
     fn loopy() -> Function {
-        let block = |term| Block { instrs: Vec::new(), term };
+        let block = |term| Block {
+            instrs: Vec::new(),
+            term,
+        };
         Function {
             name: "G".to_string(),
             params: Vec::new(),
@@ -2634,7 +3598,12 @@ mod rpo_tests {
             locals: Vec::new(),
             blocks: vec![
                 block(Terminator::Br(1)),
-                block(Terminator::BrIf {span: UNKNOWN_SPAN,  cond: 0, then_bb: 1, else_bb: 2 }),
+                block(Terminator::BrIf {
+                    span: UNKNOWN_SPAN,
+                    cond: 0,
+                    then_bb: 1,
+                    else_bb: 2,
+                }),
                 block(Terminator::Ret(vec![])),
             ],
         }
@@ -2700,8 +3669,9 @@ fn optimize_lir_impl_parallel(
     inline_call_sites(module);
     t.inline = step.elapsed();
     step = stamp();
+    let escape_blocked = crate::escape::blocked_classes(module);
     for fi in 0..module.functions.len() {
-        crate::escape::optimize_stack_allocations(module, fi);
+        crate::escape::optimize_stack_allocations_with_blocked(module, fi, &escape_blocked);
     }
     t.escape = step.elapsed();
     step = stamp();
@@ -2709,11 +3679,9 @@ fn optimize_lir_impl_parallel(
         crate::sroa::scalar_replace_aggregates(module, fi);
     }
     t.sroa = step.elapsed();
-    step = stamp();
-    module.functions.par_iter_mut().for_each(|f| {
-        let _ = crate::loopdep::analyze_function(f);
-    });
-    t.loopdep = step.elapsed();
+    let facts_cache: Vec<Mutex<Option<crate::licm::CfgFacts>>> = (0..module.functions.len())
+        .map(|_| Mutex::new(None))
+        .collect();
     step = stamp();
     let acc_out: Vec<(
         Option<(String, crate::perflint::ReceiptKind, diagnostics::Span)>,
@@ -2721,8 +3689,13 @@ fn optimize_lir_impl_parallel(
     )> = module
         .functions
         .par_iter_mut()
-        .map(|f| {
-            let (action, _, span, missed) = crate::accum::accumulate_interchange_tracked(f);
+        .enumerate()
+        .map(|(fi, f)| {
+            let (action, _, span, missed) = {
+                let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+                let facts = crate::licm::CfgFacts::ensure(&mut slot, f);
+                crate::accum::accumulate_interchange_tracked_with_dom(f, facts.dom())
+            };
             let kind = match (action, span) {
                 (crate::accum::AccumAction::V1, Some(span)) => {
                     Some((crate::perflint::ReceiptKind::AccumV1, span))
@@ -2734,71 +3707,95 @@ fn optimize_lir_impl_parallel(
             };
             let name = f.name.clone();
             let receipt = kind.map(|(kind, span)| (name.clone(), kind, span));
-            let missed = missed.map(|(reason, span, inner_trip, alloc)| {
-                crate::perflint::MissedReduction { func: name, reason, span, inner_trip, alloc }
-            });
+            let missed =
+                missed.map(
+                    |(reason, span, inner_trip, alloc)| crate::perflint::MissedReduction {
+                        func: name,
+                        reason,
+                        span,
+                        inner_trip,
+                        alloc,
+                    },
+                );
             (receipt, missed)
         })
         .collect();
     t.accum = step.elapsed();
     for (receipt, missed) in acc_out {
         if let Some((func, kind, span)) = receipt {
-            module.transform_receipts.push(crate::perflint::TransformReceipt { func, kind, span });
+            module
+                .transform_receipts
+                .push(crate::perflint::TransformReceipt { func, kind, span });
         }
         if let Some(missed) = missed {
             module.missed_reductions.push(missed);
         }
     }
     step = stamp();
-    module.functions.par_iter_mut().for_each(|f| {
-        crate::licm::loop_invariant_code_motion(f);
-    });
+    module
+        .functions
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(fi, f)| {
+            let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+            crate::licm::loop_invariant_code_motion_with_facts(f, &mut slot);
+        });
     t.licm = step.elapsed();
     step = stamp();
     let bce_receipts: Vec<(String, Vec<diagnostics::Span>)> = module
         .functions
         .par_iter_mut()
-        .map(|f| {
-            let (_, spans) = crate::bce::version_counted_loops_tracked(f);
+        .enumerate()
+        .map(|(fi, f)| {
+            let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+            let (_, spans) = crate::bce::version_counted_loops_tracked_with_facts(f, &mut slot);
             (f.name.clone(), spans)
         })
         .collect();
     t.bce += step.elapsed();
     for (func, spans) in bce_receipts {
         for span in spans {
-            module.transform_receipts.push(crate::perflint::TransformReceipt {
-                func: func.clone(),
-                kind: crate::perflint::ReceiptKind::BceVersioned,
-                span,
-            });
+            module
+                .transform_receipts
+                .push(crate::perflint::TransformReceipt {
+                    func: func.clone(),
+                    kind: crate::perflint::ReceiptKind::BceVersioned,
+                    span,
+                });
         }
     }
     step = stamp();
-    let bce_analyses: Vec<(crate::licm::DominatorTree, Vec<crate::licm::NaturalLoop>)> = module
+    let dom_times: Vec<Duration> = module
         .functions
-        .par_iter()
-        .map(|f| {
-            let dom = crate::licm::compute_dominators(f);
-            let loops = crate::licm::find_natural_loops(f, &dom);
-            (dom, loops)
+        .par_iter_mut()
+        .enumerate()
+        .map(|(fi, f)| {
+            let started = stamp();
+            let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+            let facts = crate::licm::CfgFacts::ensure(&mut slot, f);
+            let took = started.elapsed();
+            crate::bce::eliminate_bounds_checks(f, facts.dom(), facts.loops());
+            took
         })
         .collect();
-    t.dom += step.elapsed();
+    t.dom += dom_times.iter().sum();
+    t.bce += step.elapsed();
     step = stamp();
+    let arc_eligible: Vec<BTreeSet<Local>> = module
+        .functions
+        .par_iter()
+        .map(|f| crate::arc_opt::analyze_arc(module, f))
+        .collect();
     module
         .functions
         .par_iter_mut()
-        .zip(&bce_analyses)
-        .for_each(|(f, (dom, loops))| {
-            crate::bce::eliminate_bounds_checks(f, dom, loops);
+        .enumerate()
+        .for_each(|(fi, f)| {
+            let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+            let facts = crate::licm::CfgFacts::ensure(&mut slot, f);
+            crate::arc_opt::apply_arc(f, facts.dom(), &arc_eligible[fi]);
         });
-    t.bce += step.elapsed();
-    step = stamp();
-    for (fi, (dom, _)) in bce_analyses.iter().enumerate() {
-        let inner = stamp();
-        crate::arc_opt::eliminate_redundant_arc(module, fi, dom);
-        t.arc += inner.elapsed();
-    }
+    t.arc += step.elapsed();
     step = stamp();
     module
         .functions
@@ -2809,46 +3806,32 @@ fn optimize_lir_impl_parallel(
         });
     t.tco = step.elapsed();
     step = stamp();
-    for _ in 0..MAX_PASSES {
-        let changed = module
-            .functions
-            .par_iter_mut()
-            .map(|f| {
-                let mut c = false;
-                c |= fold_consts(f);
-                c |= fma_synthesis(f);
-                c |= simplify_branches(f);
-                c |= prune_unreachable(f);
-                c |= compact_trampolines(f);
-                c |= dce(f);
-                c
-            })
-            .reduce(|| false, |a, b| a | b);
-        if !changed {
-            break;
-        }
-    }
-    t.fixpoint += step.elapsed();
-    step = stamp();
-    let reassoc_loops: Vec<Vec<crate::licm::NaturalLoop>> = module
-        .functions
-        .par_iter()
-        .map(|f| {
-            let dom = crate::licm::compute_dominators(f);
-            crate::licm::find_natural_loops(f, &dom)
-        })
-        .collect();
-    t.dom += step.elapsed();
-    step = stamp();
     module
         .functions
         .par_iter_mut()
-        .zip(reassoc_loops)
-        .for_each(|(f, loops)| {
-            if fma_reassoc_loops(f, &loops) {
+        .for_each(|f| fixpoint_function(f));
+    t.fixpoint += step.elapsed();
+    step = stamp();
+    let dom_times: Vec<Duration> = module
+        .functions
+        .par_iter_mut()
+        .enumerate()
+        .map(|(fi, f)| {
+            let started = stamp();
+            let ran = {
+                let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+                let facts = crate::licm::CfgFacts::ensure(&mut slot, f);
+                let took = started.elapsed();
+                let ran = fma_reassoc_loops(f, facts.loops());
+                (ran, took)
+            };
+            if ran.0 {
                 dce(f);
             }
-        });
+            ran.1
+        })
+        .collect();
+    t.dom += dom_times.iter().sum();
     t.fixpoint += step.elapsed();
     step = stamp();
     {
@@ -2857,9 +3840,14 @@ fn optimize_lir_impl_parallel(
             &module.class_index,
             &module.functions,
         );
-        module.functions.par_iter_mut().for_each(|f| {
-            crate::temp_sweep::sweep_temps_inner(&shared, f);
-        });
+        module
+            .functions
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(fi, f)| {
+                let mut slot = facts_cache[fi].lock().unwrap_or_else(|e| e.into_inner());
+                crate::temp_sweep::sweep_temps_inner_with_facts(&shared, f, &mut slot);
+            });
     }
     t.sweep = step.elapsed();
     step = stamp();
@@ -2867,7 +3855,7 @@ fn optimize_lir_impl_parallel(
     t.deadfn += step.elapsed();
     step = stamp();
     retain_live_records(module);
-    let lints = crate::perflint::lint_module(module);
+    let lints = crate::perflint::lint_module_with_cache(module, &facts_cache);
     module.perf_lints = lints;
     t.perflint = step.elapsed();
     t

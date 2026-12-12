@@ -1,223 +1,308 @@
 use crate::instr::*;
-use crate::licm::{DominatorTree, NaturalLoop};
+use crate::licm::{BlockSet, DominatorTree, NaturalLoop};
 use crate::opt::instr_dst;
 use diagnostics::Span;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) fn all_defs(func: &Function, local: Local) -> Vec<(BlockId, usize)> {
-    let mut out: Vec<(BlockId, usize)> = Vec::new();
-    for (bi, block) in func.blocks.iter().enumerate() {
-        for (ii, ins) in block.instrs.iter().enumerate() {
-            if instr_dst(ins) == Some(local) {
-                out.push((bi, ii));
-            }
-            if let Instr::Call { dsts, err, .. } = ins {
-                if dsts.contains(&local) || *err == Some(local) {
-                    out.push((bi, ii));
+pub(crate) struct DefMap {
+    by_local: Vec<Vec<(BlockId, usize)>>,
+}
+
+impl DefMap {
+    pub(crate) fn build(func: &Function) -> DefMap {
+        let mut entries: Vec<(Local, BlockId, usize)> = Vec::new();
+        let mut widest = func.locals.len();
+        for (bi, block) in func.blocks.iter().enumerate() {
+            for (ii, ins) in block.instrs.iter().enumerate() {
+                if let Some(dst) = instr_dst(ins) {
+                    entries.push((dst, bi, ii));
+                    widest = widest.max(dst as usize + 1);
                 }
-            }
-            if let Instr::Defer {  body , ..} = ins {
-                for nested in body {
-                    if instr_dst(nested) == Some(local) {
-                        out.push((bi, ii));
+                if let Instr::Call { dsts, err, .. } = ins {
+                    let mut seen_here: Vec<Local> = Vec::new();
+                    for dst in dsts.iter().chain(err.iter()) {
+                        if !seen_here.contains(dst) {
+                            seen_here.push(*dst);
+                            entries.push((*dst, bi, ii));
+                            widest = widest.max(*dst as usize + 1);
+                        }
+                    }
+                }
+                if let Instr::Defer { body, .. } = ins {
+                    for nested in body {
+                        if let Some(dst) = instr_dst(nested) {
+                            entries.push((dst, bi, ii));
+                            widest = widest.max(dst as usize + 1);
+                        }
                     }
                 }
             }
-        }
-        if let Terminator::BrErr { catch_bind, .. } = &block.term {
-            if *catch_bind == local {
-                out.push((bi, usize::MAX));
+            if let Terminator::BrErr { catch_bind, .. } = &block.term {
+                entries.push((*catch_bind, bi, usize::MAX));
+                widest = widest.max(*catch_bind as usize + 1);
             }
         }
-    }
-    out
-}
-
-fn term_targets(term: &Terminator) -> Vec<BlockId> {
-    match term {
-        Terminator::Ret(_) | Terminator::Unreachable { .. } => Vec::new(),
-        Terminator::Br(t) => vec![*t],
-        Terminator::BrIf { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
-        Terminator::BrErr { catch_bb, next_bb, .. } => vec![*catch_bb, *next_bb],
-        Terminator::Switch { cases, default, .. } => {
-            let mut out: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
-            out.push(*default);
-            out
+        let mut by_local: Vec<Vec<(BlockId, usize)>> = vec![Vec::new(); widest];
+        for (local, bi, ii) in entries {
+            if (local as usize) < by_local.len() {
+                by_local[local as usize].push((bi, ii));
+            }
         }
-        Terminator::Throw { catch, .. } => catch.map(|(b, _, _)| vec![b]).unwrap_or_default(),
-        Terminator::Rethrow { catch_bb, .. } => vec![*catch_bb],
+        DefMap { by_local }
+    }
+
+    pub(crate) fn get(&self, local: Local) -> &[(BlockId, usize)] {
+        match self.by_local.get(local as usize) {
+            Some(defs) => defs,
+            None => &[],
+        }
     }
 }
 
-fn header_check(func: &Function, header: BlockId) -> Option<(Local, Local, BlockId)> {
-    let block = func.blocks.get(header)?;
-    let Terminator::BrIf { cond, then_bb, .. } = &block.term else {
-        return None;
-    };
-    for ins in &block.instrs {
-        match ins {
-            Instr::Cmp { op: CmpOp::Lt, lhs, rhs, dst, .. } if *dst == *cond => {
-                return Some((*lhs, *rhs, *then_bb));
-            }
-            Instr::Cmp { op: CmpOp::Gt, lhs, rhs, dst, .. } if *dst == *cond => {
-                return Some((*rhs, *lhs, *then_bb));
-            }
-            _ => {}
-        }
-    }
-    None
+pub(crate) fn all_defs(func: &Function, local: Local) -> Vec<(BlockId, usize)> {
+    DefMap::build(func).get(local).to_vec()
 }
 
-fn resolve_init(
-    func: &Function,
-    blocks: &BTreeSet<BlockId>,
-    iv: Local,
-) -> Option<(BlockId, i64)> {
-    let mut outside: Vec<(BlockId, usize)> = all_defs(func, iv)
-        .into_iter()
-        .filter(|(bi, _)| !blocks.contains(bi))
-        .collect();
-    if outside.len() != 1 {
-        return None;
-    }
-    let mut seen: BTreeSet<Local> = BTreeSet::from([iv]);
-    let (mut bi, mut ii) = outside.pop().unwrap();
-    loop {
-        match func.blocks.get(bi)?.instrs.get(ii)? {
-            Instr::Const { lit: Lit::Int(n), .. } => {
-                return if *n >= 0 { Some((bi, *n)) } else { None };
-            }
-            Instr::Copy { src, .. } => {
-                if !seen.insert(*src) {
-                    return None;
+pub(crate) struct AliasClasses {
+    parent: Vec<Local>,
+    members: Vec<Vec<Local>>,
+    canon: Vec<Local>,
+}
+
+impl AliasClasses {
+    pub(crate) fn build(func: &Function) -> AliasClasses {
+        let mut widest = func.locals.len();
+        for block in &func.blocks {
+            for ins in &block.instrs {
+                let pair = match ins {
+                    Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } => {
+                        Some((*dst, *src))
+                    }
+                    _ => None,
+                };
+                if let Some((dst, src)) = pair {
+                    widest = widest.max(dst as usize + 1).max(src as usize + 1);
                 }
-                let defs = all_defs(func, *src);
-                if defs.len() != 1 || blocks.contains(&defs[0].0) {
-                    return None;
+            }
+        }
+        let mut uf = AliasClasses {
+            parent: (0..widest as Local).collect(),
+            members: Vec::new(),
+            canon: Vec::new(),
+        };
+        uf.members = (0..widest).map(|i| vec![i as Local]).collect();
+        uf.canon = (0..widest as Local).collect();
+        for block in &func.blocks {
+            for ins in &block.instrs {
+                if let Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } = ins {
+                    uf.union(*dst, *src);
                 }
-                bi = defs[0].0;
-                ii = defs[0].1;
             }
-            _ => return None,
         }
+        uf
     }
-}
 
-fn const_positive(func: &Function, local: Local) -> bool {
-    let defs = all_defs(func, local);
-    if defs.len() != 1 {
-        return false;
+    fn find(&mut self, mut x: Local) -> Local {
+        let mut root = x;
+        while self.parent[root as usize] != root {
+            root = self.parent[root as usize];
+        }
+        while self.parent[x as usize] != x {
+            let next = self.parent[x as usize];
+            self.parent[x as usize] = root;
+            x = next;
+        }
+        root
     }
-    let (bi, ii) = defs[0];
-    match func.blocks.get(bi).and_then(|b| b.instrs.get(ii)) {
-        Some(Instr::Const { lit: Lit::Int(n), .. }) => *n > 0,
-        _ => false,
-    }
-}
 
-fn increment_at(
-    func: &Function,
-    blocks: &BTreeSet<BlockId>,
-    iv: Local,
-) -> Option<(BlockId, usize)> {
-    let defs = all_defs(func, iv);
-    if defs.len() != 2 {
-        return None;
+    fn union(&mut self, a: Local, b: Local) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return;
+        }
+        let (root, other) = if ra < rb { (ra, rb) } else { (rb, ra) };
+        self.parent[other as usize] = root;
+        let moved = std::mem::take(&mut self.members[other as usize]);
+        let mut all = std::mem::take(&mut self.members[root as usize]);
+        all.extend(moved);
+        all.sort_unstable();
+        self.members[root as usize] = all;
+        self.canon[root as usize] = self.members[root as usize][0];
     }
-    let in_loop: Vec<(BlockId, usize)> = defs
-        .into_iter()
-        .filter(|(bi, _)| blocks.contains(bi))
-        .collect();
-    if in_loop.len() != 1 {
-        return None;
-    }
-    Some(in_loop[0])
-}
 
-fn increment_ok(func: &Function, bi: BlockId, ii: usize, iv: Local) -> bool {
-    let block = match func.blocks.get(bi) {
-        Some(b) => b,
-        None => return false,
-    };
-    match block.instrs.get(ii) {
-        Some(Instr::Copy {  dst, src , ..}) if *dst == iv => {
-            let tdefs = all_defs(func, *src);
-            if tdefs.len() != 1 {
-                return false;
-            }
-            let (tbi, tii) = tdefs[0];
-            match func.blocks.get(tbi).and_then(|b| b.instrs.get(tii)) {
-                Some(Instr::Arith { op: ArithOp::Add, lhs, rhs, .. }) => {
-                    (*lhs == iv && const_positive(func, *rhs))
-                        || (*rhs == iv && const_positive(func, *lhs))
+    pub(crate) fn aliases(&self, arr: Local) -> BTreeSet<Local> {
+        match self.parent.get(arr as usize) {
+            Some(_) => {
+                let mut root = arr;
+                while self.parent[root as usize] != root {
+                    root = self.parent[root as usize];
                 }
-                _ => false,
+                self.members[root as usize].iter().copied().collect()
             }
-        }
-        Some(Instr::Arith { op: ArithOp::Add, lhs, rhs, dst, .. }) if *dst == iv => {
-            (*lhs == iv && const_positive(func, *rhs))
-                || (*rhs == iv && const_positive(func, *lhs))
-        }
-        _ => false,
-    }
-}
-
-fn resolve_len(func: &Function, mut local: Local) -> Option<Local> {
-    let mut seen: BTreeSet<Local> = BTreeSet::new();
-    loop {
-        if !seen.insert(local) {
-            return None;
-        }
-        let defs = all_defs(func, local);
-        if defs.len() != 1 {
-            return None;
-        }
-        let (bi, ii) = defs[0];
-        match func.blocks.get(bi).and_then(|b| b.instrs.get(ii)) {
-            Some(Instr::ArrayLen { arr, .. }) => return Some(*arr),
-            Some(Instr::Copy { src, .. }) => local = *src,
-            _ => return None,
+            None => BTreeSet::from([arr]),
         }
     }
-}
 
-fn defines_in(instrs: &[Instr], local: Local) -> bool {
-    for ins in instrs {
-        if instr_dst(ins) == Some(local) {
+    pub(crate) fn root(&self, arr: Local) -> Local {
+        match self.parent.get(arr as usize) {
+            Some(_) => {
+                let mut root = arr;
+                while self.parent[root as usize] != root {
+                    root = self.parent[root as usize];
+                }
+                self.canon[root as usize]
+            }
+            None => arr,
+        }
+    }
+
+    pub(crate) fn same_class(&self, a: Local, b: Local) -> bool {
+        if a == b {
             return true;
         }
-        if let Instr::Call { dsts, err, .. } = ins {
-            if dsts.contains(&local) || *err == Some(local) {
-                return true;
-            }
-        }
-        if let Instr::Defer {  body , ..} = ins {
-            if defines_in(body, local) {
-                return true;
-            }
+        match (self.parent.get(a as usize), self.parent.get(b as usize)) {
+            (Some(_), Some(_)) => self.root(a) == self.root(b),
+            _ => false,
         }
     }
-    false
 }
 
-pub(crate) fn clean_reachable(
+pub(crate) struct CleanCache {
+    entries: std::collections::BTreeMap<(Option<BlockId>, BlockId, Local), (Vec<bool>, Vec<bool>)>,
+}
+
+impl CleanCache {
+    pub(crate) fn new() -> CleanCache {
+        CleanCache {
+            entries: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn sets(
+        &mut self,
+        func: &Function,
+        start: BlockId,
+        stop: Option<BlockId>,
+        iv: Local,
+    ) -> &(Vec<bool>, Vec<bool>) {
+        let key = (stop, start, iv);
+        self.entries.entry(key).or_insert_with(|| {
+            let n = func.blocks.len();
+            let mut clean = vec![false; n];
+            let mut dirty = vec![false; n];
+            let mut seen_clean = vec![false; n];
+            let mut seen_dirty = vec![false; n];
+            let mut stack: Vec<(BlockId, bool)> = vec![(start, false)];
+            while let Some((b, d)) = stack.pop() {
+                if b >= n || stop == Some(b) {
+                    continue;
+                }
+                if d {
+                    if seen_dirty[b] {
+                        continue;
+                    }
+                    seen_dirty[b] = true;
+                } else if seen_clean[b] {
+                    continue;
+                } else {
+                    seen_clean[b] = true;
+                }
+                let dirty_here = d || defines_in(&func.blocks[b].instrs, iv);
+                if dirty_here {
+                    dirty[b] = true;
+                } else {
+                    clean[b] = true;
+                }
+                for t in term_targets(&func.blocks[b].term) {
+                    stack.push((t, dirty_here));
+                }
+            }
+            (clean, dirty)
+        })
+    }
+
+    pub(crate) fn reachable(
+        &mut self,
+        func: &Function,
+        header: BlockId,
+        then_bb: BlockId,
+        iv: Local,
+        target: BlockId,
+        prefix: usize,
+    ) -> bool {
+        if then_bb == header {
+            return false;
+        }
+        self.query(
+            func,
+            then_bb,
+            Some(header),
+            iv,
+            target,
+            prefix,
+            header,
+            then_bb,
+            true,
+        )
+    }
+
+    pub(crate) fn reachable_entry(
+        &mut self,
+        func: &Function,
+        header: BlockId,
+        iv: Local,
+        target: BlockId,
+        prefix: usize,
+    ) -> bool {
+        self.query(
+            func, header, None, iv, target, prefix, header, header, false,
+        )
+    }
+
+    fn query(
+        &mut self,
+        func: &Function,
+        start: BlockId,
+        stop: Option<BlockId>,
+        iv: Local,
+        target: BlockId,
+        prefix: usize,
+        header: BlockId,
+        then_bb: BlockId,
+        gated: bool,
+    ) -> bool {
+        if target < func.blocks.len() && defines_in(&func.blocks[target].instrs, iv) {
+            return clean_reachable_slow(func, stop, start, iv, target, prefix, gated);
+        }
+        let _ = (header, then_bb);
+        let (clean, dirty) = self.sets(func, start, stop, iv);
+        if target >= clean.len() || dirty[target] || !clean[target] {
+            return false;
+        }
+        let instrs = &func.blocks[target].instrs;
+        !defines_in(&instrs[..prefix.min(instrs.len())], iv)
+    }
+}
+
+fn clean_reachable_slow(
     func: &Function,
-    header: BlockId,
-    then_bb: BlockId,
+    stop: Option<BlockId>,
+    start: BlockId,
     iv: Local,
     target: BlockId,
     prefix: usize,
+    gated: bool,
 ) -> bool {
-    if then_bb == header {
+    if gated && start == stop.unwrap_or(usize::MAX) {
         return false;
     }
     let n = func.blocks.len();
     let mut clean: BTreeSet<BlockId> = BTreeSet::new();
     let mut dirty: BTreeSet<BlockId> = BTreeSet::new();
-    let mut stack: Vec<(BlockId, bool)> = vec![(then_bb, false)];
+    let mut stack: Vec<(BlockId, bool)> = vec![(start, false)];
     let mut seen: BTreeSet<(BlockId, bool)> = BTreeSet::new();
     while let Some((b, d)) = stack.pop() {
-        if b == header || b >= n || !seen.insert((b, d)) {
+        if b >= n || stop == Some(b) || !seen.insert((b, d)) {
             continue;
         }
         let mut dirty_here = d;
@@ -240,7 +325,288 @@ pub(crate) fn clean_reachable(
     !defines_in(&instrs[..prefix.min(instrs.len())], iv)
 }
 
-pub(crate) fn external_preds(func: &Function, header: BlockId, blocks: &BTreeSet<BlockId>) -> Vec<BlockId> {
+fn term_targets(term: &Terminator) -> Vec<BlockId> {
+    match term {
+        Terminator::Ret(_) | Terminator::Unreachable { .. } => Vec::new(),
+        Terminator::Br(t) => vec![*t],
+        Terminator::BrIf {
+            then_bb, else_bb, ..
+        } => vec![*then_bb, *else_bb],
+        Terminator::BrErr {
+            catch_bb, next_bb, ..
+        } => vec![*catch_bb, *next_bb],
+        Terminator::Switch { cases, default, .. } => {
+            let mut out: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
+            out.push(*default);
+            out
+        }
+        Terminator::Throw { catch, .. } => catch.map(|(b, _, _)| vec![b]).unwrap_or_default(),
+        Terminator::Rethrow { catch_bb, .. } => vec![*catch_bb],
+    }
+}
+
+fn header_check(func: &Function, header: BlockId) -> Option<(Local, Local, BlockId, bool)> {
+    let block = func.blocks.get(header)?;
+    let Terminator::BrIf { cond, then_bb, .. } = &block.term else {
+        return None;
+    };
+    for ins in &block.instrs {
+        match ins {
+            Instr::Cmp {
+                op: CmpOp::Lt,
+                lhs,
+                rhs,
+                dst,
+                ..
+            } if *dst == *cond => {
+                return Some((*lhs, *rhs, *then_bb, false));
+            }
+            Instr::Cmp {
+                op: CmpOp::Gt,
+                lhs,
+                rhs,
+                dst,
+                ..
+            } if *dst == *cond => {
+                return Some((*rhs, *lhs, *then_bb, false));
+            }
+            Instr::Cmp {
+                op: CmpOp::LtEq,
+                lhs,
+                rhs,
+                dst,
+                ..
+            } if *dst == *cond => {
+                return Some((*lhs, *rhs, *then_bb, true));
+            }
+            Instr::Cmp {
+                op: CmpOp::GtEq,
+                lhs,
+                rhs,
+                dst,
+                ..
+            } if *dst == *cond => {
+                return Some((*rhs, *lhs, *then_bb, true));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn header_check_rotated(
+    func: &Function,
+    lp: &NaturalLoop,
+) -> Option<(Local, Local, BlockId, BlockId, bool)> {
+    let mut found: Option<(Local, Local, BlockId, BlockId, bool)> = None;
+    for &b in &lp.blocks {
+        let Terminator::BrIf {
+            cond,
+            then_bb,
+            else_bb,
+            ..
+        } = &func.blocks[b].term
+        else {
+            continue;
+        };
+        if *then_bb != lp.header || lp.blocks.contains(else_bb) {
+            continue;
+        }
+        for ins in &func.blocks[b].instrs {
+            let cand = match ins {
+                Instr::Cmp {
+                    op: CmpOp::Lt,
+                    lhs,
+                    rhs,
+                    dst,
+                    ..
+                } if *dst == *cond => Some((*lhs, *rhs, false)),
+                Instr::Cmp {
+                    op: CmpOp::Gt,
+                    lhs,
+                    rhs,
+                    dst,
+                    ..
+                } if *dst == *cond => Some((*rhs, *lhs, false)),
+                Instr::Cmp {
+                    op: CmpOp::LtEq,
+                    lhs,
+                    rhs,
+                    dst,
+                    ..
+                } if *dst == *cond => Some((*lhs, *rhs, true)),
+                Instr::Cmp {
+                    op: CmpOp::GtEq,
+                    lhs,
+                    rhs,
+                    dst,
+                    ..
+                } if *dst == *cond => Some((*rhs, *lhs, true)),
+                _ => None,
+            };
+            if let Some((iv, bound, le)) = cand {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((iv, bound, b, *else_bb, le));
+            }
+        }
+    }
+    found
+}
+
+fn resolve_init(
+    func: &Function,
+    defs: &DefMap,
+    blocks: &BTreeSet<BlockId>,
+    iv: Local,
+) -> Option<(BlockId, i64)> {
+    let mut outside: Vec<(BlockId, usize)> = defs
+        .get(iv)
+        .iter()
+        .copied()
+        .filter(|(bi, _)| !blocks.contains(bi))
+        .collect();
+    if outside.len() != 1 {
+        return None;
+    }
+    let mut seen: BTreeSet<Local> = BTreeSet::from([iv]);
+    let (mut bi, mut ii) = outside.pop().unwrap();
+    loop {
+        match func.blocks.get(bi)?.instrs.get(ii)? {
+            Instr::Const {
+                lit: Lit::Int(n), ..
+            } => {
+                return if *n >= 0 { Some((bi, *n)) } else { None };
+            }
+            Instr::Copy { src, .. } => {
+                if !seen.insert(*src) {
+                    return None;
+                }
+                let src_defs = defs.get(*src);
+                if src_defs.len() != 1 || blocks.contains(&src_defs[0].0) {
+                    return None;
+                }
+                bi = src_defs[0].0;
+                ii = src_defs[0].1;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn const_positive(func: &Function, defs: &DefMap, local: Local) -> bool {
+    let local_defs = defs.get(local);
+    if local_defs.len() != 1 {
+        return false;
+    }
+    let (bi, ii) = local_defs[0];
+    match func.blocks.get(bi).and_then(|b| b.instrs.get(ii)) {
+        Some(Instr::Const {
+            lit: Lit::Int(n), ..
+        }) => *n > 0,
+        _ => false,
+    }
+}
+
+fn increment_at(defs: &DefMap, blocks: &BTreeSet<BlockId>, iv: Local) -> Option<(BlockId, usize)> {
+    let iv_defs = defs.get(iv);
+    if iv_defs.len() != 2 {
+        return None;
+    }
+    let in_loop: Vec<(BlockId, usize)> = iv_defs
+        .iter()
+        .copied()
+        .filter(|(bi, _)| blocks.contains(bi))
+        .collect();
+    if in_loop.len() != 1 {
+        return None;
+    }
+    Some(in_loop[0])
+}
+
+fn increment_ok(func: &Function, defs: &DefMap, bi: BlockId, ii: usize, iv: Local) -> bool {
+    let block = match func.blocks.get(bi) {
+        Some(b) => b,
+        None => return false,
+    };
+    match block.instrs.get(ii) {
+        Some(Instr::Copy { dst, src, .. }) if *dst == iv => {
+            let tdefs = defs.get(*src);
+            if tdefs.len() != 1 {
+                return false;
+            }
+            let (tbi, tii) = tdefs[0];
+            match func.blocks.get(tbi).and_then(|b| b.instrs.get(tii)) {
+                Some(Instr::Arith {
+                    op: ArithOp::Add,
+                    lhs,
+                    rhs,
+                    ..
+                }) => {
+                    (*lhs == iv && const_positive(func, defs, *rhs))
+                        || (*rhs == iv && const_positive(func, defs, *lhs))
+                }
+                _ => false,
+            }
+        }
+        Some(Instr::Arith {
+            op: ArithOp::Add,
+            lhs,
+            rhs,
+            dst,
+            ..
+        }) if *dst == iv => {
+            (*lhs == iv && const_positive(func, defs, *rhs))
+                || (*rhs == iv && const_positive(func, defs, *lhs))
+        }
+        _ => false,
+    }
+}
+
+fn resolve_len(func: &Function, map: &DefMap, mut local: Local) -> Option<Local> {
+    let mut seen: BTreeSet<Local> = BTreeSet::new();
+    loop {
+        if !seen.insert(local) {
+            return None;
+        }
+        let defs = map.get(local);
+        if defs.len() != 1 {
+            return None;
+        }
+        let (bi, ii) = defs[0];
+        match func.blocks.get(bi).and_then(|b| b.instrs.get(ii)) {
+            Some(Instr::ArrayLen { arr, .. }) => return Some(*arr),
+            Some(Instr::Copy { src, .. }) => local = *src,
+            _ => return None,
+        }
+    }
+}
+
+fn defines_in(instrs: &[Instr], local: Local) -> bool {
+    for ins in instrs {
+        if instr_dst(ins) == Some(local) {
+            return true;
+        }
+        if let Instr::Call { dsts, err, .. } = ins {
+            if dsts.contains(&local) || *err == Some(local) {
+                return true;
+            }
+        }
+        if let Instr::Defer { body, .. } = ins {
+            if defines_in(body, local) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn external_preds(
+    func: &Function,
+    header: BlockId,
+    blocks: &BTreeSet<BlockId>,
+) -> Vec<BlockId> {
     let n = func.blocks.len();
     let mut out: Vec<BlockId> = Vec::new();
     for (i, block) in func.blocks.iter().enumerate() {
@@ -256,12 +622,17 @@ pub(crate) fn external_preds(func: &Function, header: BlockId, blocks: &BTreeSet
     out
 }
 
-fn elide_loop(func: &mut Function, dom: &DominatorTree, lp: &NaturalLoop) -> bool {
+fn elide_loop(func: &mut Function, defs: &DefMap, dom: &DominatorTree, lp: &NaturalLoop) -> bool {
     let header = lp.header;
-    let (iv, bound, then_bb) = match header_check(func, header) {
+    let (iv, bound, then_bb, le) = match header_check(func, header) {
         Some(v) => v,
-        None => return false,
+        None => {
+            return false;
+        }
     };
+    if le {
+        return false;
+    }
     let then_preds: Vec<BlockId> = {
         let n = func.blocks.len();
         let mut out: Vec<BlockId> = Vec::new();
@@ -275,9 +646,11 @@ fn elide_loop(func: &mut Function, dom: &DominatorTree, lp: &NaturalLoop) -> boo
     if then_preds != vec![header] {
         return false;
     }
-    let arr = match resolve_len(func, bound) {
+    let arr = match resolve_len(func, defs, bound) {
         Some(a) => a,
-        None => return false,
+        None => {
+            return false;
+        }
     };
     for b in &lp.blocks {
         for ins in &func.blocks[*b].instrs {
@@ -286,19 +659,23 @@ fn elide_loop(func: &mut Function, dom: &DominatorTree, lp: &NaturalLoop) -> boo
             }
         }
     }
-    if all_defs(func, arr).iter().any(|(bi, _)| lp.blocks.contains(bi)) {
+    if defs.get(arr).iter().any(|(bi, _)| lp.blocks.contains(bi)) {
         return false;
     }
-    let (inc_bi, inc_ii) = match increment_at(func, &lp.blocks, iv) {
+    let (inc_bi, inc_ii) = match increment_at(defs, &lp.blocks, iv) {
         Some(v) => v,
-        None => return false,
+        None => {
+            return false;
+        }
     };
-    if !increment_ok(func, inc_bi, inc_ii, iv) {
+    if !increment_ok(func, defs, inc_bi, inc_ii, iv) {
         return false;
     }
-    let (init_block, _) = match resolve_init(func, &lp.blocks, iv) {
+    let (init_block, _) = match resolve_init(func, defs, &lp.blocks, iv) {
         Some(v) => v,
-        None => return false,
+        None => {
+            return false;
+        }
     };
     let externals = external_preds(func, header, &lp.blocks);
     if externals.is_empty() {
@@ -308,6 +685,7 @@ fn elide_loop(func: &mut Function, dom: &DominatorTree, lp: &NaturalLoop) -> boo
         return false;
     }
     let mut targets: Vec<(BlockId, usize)> = Vec::new();
+    let mut clean_cache = CleanCache::new();
     for b in &lp.blocks {
         if *b == header {
             continue;
@@ -317,14 +695,18 @@ fn elide_loop(func: &mut Function, dom: &DominatorTree, lp: &NaturalLoop) -> boo
         }
         for (ii, ins) in func.blocks[*b].instrs.iter().enumerate() {
             let is_access = match ins {
-                Instr::ArrayGet { arr: a, index: x, .. } => *a == arr && *x == iv,
-                Instr::ArraySet { arr: a, index: x, .. } => *a == arr && *x == iv,
+                Instr::ArrayGet {
+                    arr: a, index: x, ..
+                } => *a == arr && *x == iv,
+                Instr::ArraySet {
+                    arr: a, index: x, ..
+                } => *a == arr && *x == iv,
                 _ => false,
             };
             if !is_access {
                 continue;
             }
-            if !clean_reachable(func, header, then_bb, iv, *b, ii) {
+            if !clean_cache.reachable(func, header, then_bb, iv, *b, ii) {
                 continue;
             }
             targets.push((*b, ii));
@@ -348,32 +730,35 @@ pub fn eliminate_bounds_checks(
     dom: &DominatorTree,
     loops: &[NaturalLoop],
 ) -> bool {
+    let defs = DefMap::build(func);
     let mut ordered: Vec<&NaturalLoop> = loops.iter().collect();
     ordered.sort_by_key(|l| l.blocks.len());
     let mut changed = false;
     for lp in ordered {
-        if elide_loop(func, dom, lp) {
+        if elide_loop(func, &defs, dom, lp) {
             changed = true;
         }
     }
-    changed |= elide_affine_loops(func, dom, loops);
+    changed |= elide_affine_loops(func, &defs, dom, loops);
     changed
 }
 
-pub(crate) fn const_of(func: &Function, local: Local) -> Option<i64> {
+fn const_of(func: &Function, defs: &DefMap, local: Local) -> Option<i64> {
     let mut seen: BTreeSet<Local> = BTreeSet::new();
     let mut cur = local;
     loop {
         if !seen.insert(cur) {
             return None;
         }
-        let defs = all_defs(func, cur);
+        let defs = defs.get(cur);
         if defs.len() != 1 {
             return None;
         }
         let (bi, ii) = defs[0];
         match func.blocks.get(bi)?.instrs.get(ii)? {
-            Instr::Const { lit: Lit::Int(n), .. } => return Some(*n),
+            Instr::Const {
+                lit: Lit::Int(n), ..
+            } => return Some(*n),
             Instr::Copy { src, .. } => cur = *src,
             _ => return None,
         }
@@ -386,26 +771,42 @@ pub(crate) enum InitExpr {
     OuterAdd { outer: Local, add: i64 },
 }
 
-fn init_shape(func: &Function, local: Local, depth: usize) -> Option<InitExpr> {
+fn init_shape(func: &Function, defs: &DefMap, local: Local, depth: usize) -> Option<InitExpr> {
     if depth > 8 {
         return None;
     }
-    if let Some(c) = const_of(func, local) {
+    if let Some(c) = const_of(func, defs, local) {
         return Some(InitExpr::Const(c));
     }
-    let defs = all_defs(func, local);
-    if defs.len() != 1 {
-        return Some(InitExpr::OuterAdd { outer: local, add: 0 });
+    let local_defs = defs.get(local);
+    if local_defs.len() != 1 {
+        return Some(InitExpr::OuterAdd {
+            outer: local,
+            add: 0,
+        });
     }
-    let (bi, ii) = defs[0];
+    let (bi, ii) = local_defs[0];
     match func.blocks.get(bi)?.instrs.get(ii)? {
-        Instr::Const { lit: Lit::Int(c), .. } => Some(InitExpr::Const(*c)),
-        Instr::Copy { src, .. } => init_shape(func, *src, depth + 1),
-        Instr::Arith { op: ArithOp::Add, lhs, rhs, .. } => {
-            if let Some(c) = const_of(func, *lhs) {
-                Some(InitExpr::OuterAdd { outer: *rhs, add: c })
+        Instr::Const {
+            lit: Lit::Int(c), ..
+        } => Some(InitExpr::Const(*c)),
+        Instr::Copy { src, .. } => init_shape(func, defs, *src, depth + 1),
+        Instr::Arith {
+            op: ArithOp::Add,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if let Some(c) = const_of(func, defs, *lhs) {
+                Some(InitExpr::OuterAdd {
+                    outer: *rhs,
+                    add: c,
+                })
             } else {
-                const_of(func, *rhs).map(|c| InitExpr::OuterAdd { outer: *lhs, add: c })
+                const_of(func, defs, *rhs).map(|c| InitExpr::OuterAdd {
+                    outer: *lhs,
+                    add: c,
+                })
             }
         }
         _ => None,
@@ -419,32 +820,44 @@ pub(crate) struct CountedLoop {
     pub(crate) iv: Local,
     pub(crate) init: InitExpr,
     pub(crate) bound: i64,
-    pub(crate) blocks: BTreeSet<BlockId>,
+    pub(crate) blocks: BlockSet,
+    pub(crate) rotated: bool,
 }
 
-fn loop_step_value(func: &Function, blocks: &BTreeSet<BlockId>, iv: Local) -> Option<i64> {
-    let defs = all_defs(func, iv);
-    if defs.len() != 2 {
+fn loop_step_value(
+    func: &Function,
+    defs: &DefMap,
+    blocks: &BTreeSet<BlockId>,
+    iv: Local,
+) -> Option<i64> {
+    let iv_defs = defs.get(iv);
+    if iv_defs.len() != 2 {
         return None;
     }
-    let in_loop: Vec<(BlockId, usize)> = defs
-        .into_iter()
+    let in_loop: Vec<(BlockId, usize)> = iv_defs
+        .iter()
+        .copied()
         .filter(|(bi, _)| blocks.contains(bi))
         .collect();
     if in_loop.len() != 1 {
         return None;
     }
     let (bi, ii) = in_loop[0];
-    let step_of = |l: Local| const_of(func, l);
+    let step_of = |l: Local| const_of(func, defs, l);
     match func.blocks.get(bi)?.instrs.get(ii)? {
-        Instr::Copy {  dst, src , ..} if *dst == iv => {
-            let tdefs = all_defs(func, *src);
+        Instr::Copy { dst, src, .. } if *dst == iv => {
+            let tdefs = defs.get(*src);
             if tdefs.len() != 1 {
                 return None;
             }
             let (tbi, tii) = tdefs[0];
             match func.blocks.get(tbi)?.instrs.get(tii)? {
-                Instr::Arith { op: ArithOp::Add, lhs, rhs, .. } => {
+                Instr::Arith {
+                    op: ArithOp::Add,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
                     if *lhs == iv {
                         step_of(*rhs)
                     } else if *rhs == iv {
@@ -456,7 +869,13 @@ fn loop_step_value(func: &Function, blocks: &BTreeSet<BlockId>, iv: Local) -> Op
                 _ => None,
             }
         }
-        Instr::Arith { op: ArithOp::Add, lhs, rhs, dst, .. } if *dst == iv => {
+        Instr::Arith {
+            op: ArithOp::Add,
+            lhs,
+            rhs,
+            dst,
+            ..
+        } if *dst == iv => {
             if *lhs == iv {
                 step_of(*rhs)
             } else if *rhs == iv {
@@ -470,7 +889,19 @@ fn loop_step_value(func: &Function, blocks: &BTreeSet<BlockId>, iv: Local) -> Op
 }
 
 pub(crate) fn analyze_counted(func: &Function, lp: &NaturalLoop) -> Option<CountedLoop> {
-    let (iv, bound_local, then_bb) = header_check(func, lp.header)?;
+    analyze_counted_d(func, &DefMap::build(func), lp)
+}
+
+fn analyze_counted_d(func: &Function, defs: &DefMap, lp: &NaturalLoop) -> Option<CountedLoop> {
+    let (iv, bound_local, then_bb, rotated, bound_le) = match header_check(func, lp.header) {
+        Some((iv, bound, then_bb, le)) => (iv, bound, then_bb, false, le),
+        None => match header_check_rotated(func, lp) {
+            Some((iv, bound, _latch, _exit, le)) => (iv, bound, lp.header, true, le),
+            None => {
+                return None;
+            }
+        },
+    };
     let n = func.blocks.len();
     let mut then_preds: Vec<BlockId> = Vec::new();
     for (i, block) in func.blocks.iter().enumerate() {
@@ -478,18 +909,25 @@ pub(crate) fn analyze_counted(func: &Function, lp: &NaturalLoop) -> Option<Count
             then_preds.push(i);
         }
     }
-    if then_preds != vec![lp.header] {
+    if !rotated && then_preds != vec![lp.header] {
         return None;
     }
-    let bound = const_of(func, bound_local)?;
+    let bound_raw = const_of(func, defs, bound_local)?;
+    let bound = if bound_le {
+        bound_raw.checked_add(1)?
+    } else {
+        bound_raw
+    };
     if bound <= 0 {
         return None;
     }
-    if loop_step_value(func, &lp.blocks, iv)? != 1 {
+    if loop_step_value(func, defs, &lp.blocks, iv)? != 1 {
         return None;
     }
-    let outside: Vec<(BlockId, usize)> = all_defs(func, iv)
-        .into_iter()
+    let outside: Vec<(BlockId, usize)> = defs
+        .get(iv)
+        .iter()
+        .copied()
         .filter(|(bi, _)| !lp.blocks.contains(bi))
         .collect();
     if outside.len() != 1 {
@@ -497,14 +935,27 @@ pub(crate) fn analyze_counted(func: &Function, lp: &NaturalLoop) -> Option<Count
     }
     let (bi, ii) = outside[0];
     let init = match func.blocks.get(bi)?.instrs.get(ii)? {
-        Instr::Const { lit: Lit::Int(c), .. } => InitExpr::Const(*c),
-        Instr::Copy { src, .. } => init_shape(func, *src, 0)?,
-        Instr::Arith { op: ArithOp::Add, lhs, rhs, .. } => {
-            if let Some(c) = const_of(func, *lhs) {
-                InitExpr::OuterAdd { outer: *rhs, add: c }
+        Instr::Const {
+            lit: Lit::Int(c), ..
+        } => InitExpr::Const(*c),
+        Instr::Copy { src, .. } => init_shape(func, defs, *src, 0)?,
+        Instr::Arith {
+            op: ArithOp::Add,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if let Some(c) = const_of(func, defs, *lhs) {
+                InitExpr::OuterAdd {
+                    outer: *rhs,
+                    add: c,
+                }
             } else {
-                let c = const_of(func, *rhs)?;
-                InitExpr::OuterAdd { outer: *lhs, add: c }
+                let c = const_of(func, defs, *rhs)?;
+                InitExpr::OuterAdd {
+                    outer: *lhs,
+                    add: c,
+                }
             }
         }
         _ => return None,
@@ -515,7 +966,8 @@ pub(crate) fn analyze_counted(func: &Function, lp: &NaturalLoop) -> Option<Count
         iv,
         init,
         bound,
-        blocks: lp.blocks.clone(),
+        blocks: BlockSet::from_btree(&lp.blocks),
+        rotated,
     })
 }
 
@@ -552,43 +1004,90 @@ pub(crate) fn idx_interval(
     local: Local,
     depth: usize,
 ) -> Option<(i128, i128, BTreeSet<Local>)> {
+    idx_interval_d(
+        func,
+        &DefMap::build(func),
+        nest,
+        dom,
+        access_b,
+        access_ii,
+        local,
+        depth,
+    )
+}
+
+fn idx_interval_d(
+    func: &Function,
+    defs: &DefMap,
+    nest: &[&CountedLoop],
+    dom: &DominatorTree,
+    access_b: BlockId,
+    access_ii: usize,
+    local: Local,
+    depth: usize,
+) -> Option<(i128, i128, BTreeSet<Local>)> {
     if depth > 32 {
         return None;
     }
     if let Some((lo, hi)) = iv_range(nest, local) {
         return Some((lo, hi, BTreeSet::from([local])));
     }
-    let defs = all_defs(func, local);
-    if defs.len() != 1 {
+    let local_defs = defs.get(local);
+    if local_defs.len() != 1 {
         return None;
     }
-    let (bi, ii) = defs[0];
-    let dominates = (bi == access_b && ii < access_ii)
-        || (bi != access_b && dom.dominates(bi, access_b));
+    let (bi, ii) = local_defs[0];
+    let dominates =
+        (bi == access_b && ii < access_ii) || (bi != access_b && dom.dominates(bi, access_b));
     if !dominates {
         return None;
     }
     match func.blocks.get(bi)?.instrs.get(ii)? {
-        Instr::Const { lit: Lit::Int(c), .. } => Some((*c as i128, *c as i128, BTreeSet::new())),
-        Instr::Copy { src, .. } => idx_interval(func, nest, dom, access_b, access_ii, *src, depth + 1),
-        Instr::Arith { op: ArithOp::Add, lhs, rhs, .. } => {
-            let (a_lo, a_hi, mut a_ivs) = idx_interval(func, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
-            let (b_lo, b_hi, b_ivs) = idx_interval(func, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
+        Instr::Const {
+            lit: Lit::Int(c), ..
+        } => Some((*c as i128, *c as i128, BTreeSet::new())),
+        Instr::Copy { src, .. } => {
+            idx_interval_d(func, defs, nest, dom, access_b, access_ii, *src, depth + 1)
+        }
+        Instr::Arith {
+            op: ArithOp::Add,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (a_lo, a_hi, mut a_ivs) =
+                idx_interval_d(func, defs, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
+            let (b_lo, b_hi, b_ivs) =
+                idx_interval_d(func, defs, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
             a_ivs.extend(b_ivs);
             Some((a_lo.checked_add(b_lo)?, a_hi.checked_add(b_hi)?, a_ivs))
         }
-        Instr::Arith { op: ArithOp::Sub, lhs, rhs, .. } => {
-            let (a_lo, a_hi, mut a_ivs) = idx_interval(func, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
-            let (b_lo, b_hi, b_ivs) = idx_interval(func, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
+        Instr::Arith {
+            op: ArithOp::Sub,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (a_lo, a_hi, mut a_ivs) =
+                idx_interval_d(func, defs, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
+            let (b_lo, b_hi, b_ivs) =
+                idx_interval_d(func, defs, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
             if !b_ivs.is_empty() {
                 return None;
             }
             a_ivs.extend(b_ivs);
             Some((a_lo.checked_sub(b_hi)?, a_hi.checked_sub(b_lo)?, a_ivs))
         }
-        Instr::Arith { op: ArithOp::Mul, lhs, rhs, .. } => {
-            let (a_lo, a_hi, mut a_ivs) = idx_interval(func, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
-            let (b_lo, b_hi, b_ivs) = idx_interval(func, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
+        Instr::Arith {
+            op: ArithOp::Mul,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (a_lo, a_hi, mut a_ivs) =
+                idx_interval_d(func, defs, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
+            let (b_lo, b_hi, b_ivs) =
+                idx_interval_d(func, defs, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
             if a_lo < 0 || b_lo < 0 {
                 return None;
             }
@@ -613,7 +1112,10 @@ pub struct AffineForm {
 
 impl AffineForm {
     fn constant(c: i128) -> AffineForm {
-        AffineForm { c0: c, coeffs: BTreeMap::new() }
+        AffineForm {
+            c0: c,
+            coeffs: BTreeMap::new(),
+        }
     }
 
     fn add(&self, other: &AffineForm) -> Option<AffineForm> {
@@ -625,7 +1127,10 @@ impl AffineForm {
                 coeffs.remove(v);
             }
         }
-        Some(AffineForm { c0: self.c0.checked_add(other.c0)?, coeffs })
+        Some(AffineForm {
+            c0: self.c0.checked_add(other.c0)?,
+            coeffs,
+        })
     }
 
     fn sub(&self, other: &AffineForm) -> Option<AffineForm> {
@@ -637,7 +1142,10 @@ impl AffineForm {
                 coeffs.remove(v);
             }
         }
-        Some(AffineForm { c0: self.c0.checked_sub(other.c0)?, coeffs })
+        Some(AffineForm {
+            c0: self.c0.checked_sub(other.c0)?,
+            coeffs,
+        })
     }
 
     fn scale(&self, k: i128) -> Option<AffineForm> {
@@ -648,7 +1156,10 @@ impl AffineForm {
                 coeffs.insert(*v, s);
             }
         }
-        Some(AffineForm { c0: self.c0.checked_mul(k)?, coeffs })
+        Some(AffineForm {
+            c0: self.c0.checked_mul(k)?,
+            coeffs,
+        })
     }
 }
 
@@ -661,38 +1172,85 @@ pub(crate) fn idx_affine(
     local: Local,
     depth: usize,
 ) -> Option<AffineForm> {
+    idx_affine_d(
+        func,
+        &DefMap::build(func),
+        nest,
+        dom,
+        access_b,
+        access_ii,
+        local,
+        depth,
+    )
+}
+
+fn idx_affine_d(
+    func: &Function,
+    defs: &DefMap,
+    nest: &[&CountedLoop],
+    dom: &DominatorTree,
+    access_b: BlockId,
+    access_ii: usize,
+    local: Local,
+    depth: usize,
+) -> Option<AffineForm> {
     if depth > 32 {
         return None;
     }
     if nest.iter().any(|l| l.iv == local) {
-        return Some(AffineForm { c0: 0, coeffs: BTreeMap::from([(local, 1)]) });
+        return Some(AffineForm {
+            c0: 0,
+            coeffs: BTreeMap::from([(local, 1)]),
+        });
     }
-    let defs = all_defs(func, local);
-    if defs.len() != 1 {
+    let local_defs = defs.get(local);
+    if local_defs.len() != 1 {
         return None;
     }
-    let (bi, ii) = defs[0];
-    let dominates = (bi == access_b && ii < access_ii)
-        || (bi != access_b && dom.dominates(bi, access_b));
+    let (bi, ii) = local_defs[0];
+    let dominates =
+        (bi == access_b && ii < access_ii) || (bi != access_b && dom.dominates(bi, access_b));
     if !dominates {
         return None;
     }
     match func.blocks.get(bi)?.instrs.get(ii)? {
-        Instr::Const { lit: Lit::Int(c), .. } => Some(AffineForm::constant(*c as i128)),
-        Instr::Copy { src, .. } => idx_affine(func, nest, dom, access_b, access_ii, *src, depth + 1),
-        Instr::Arith { op: ArithOp::Add, kind: NumKind::Int, lhs, rhs, .. } => {
-            let a = idx_affine(func, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
-            let b = idx_affine(func, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
+        Instr::Const {
+            lit: Lit::Int(c), ..
+        } => Some(AffineForm::constant(*c as i128)),
+        Instr::Copy { src, .. } => {
+            idx_affine_d(func, defs, nest, dom, access_b, access_ii, *src, depth + 1)
+        }
+        Instr::Arith {
+            op: ArithOp::Add,
+            kind: NumKind::Int,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let a = idx_affine_d(func, defs, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
+            let b = idx_affine_d(func, defs, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
             a.add(&b)
         }
-        Instr::Arith { op: ArithOp::Sub, kind: NumKind::Int, lhs, rhs, .. } => {
-            let a = idx_affine(func, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
-            let b = idx_affine(func, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
+        Instr::Arith {
+            op: ArithOp::Sub,
+            kind: NumKind::Int,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let a = idx_affine_d(func, defs, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
+            let b = idx_affine_d(func, defs, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
             a.sub(&b)
         }
-        Instr::Arith { op: ArithOp::Mul, kind: NumKind::Int, lhs, rhs, .. } => {
-            let a = idx_affine(func, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
-            let b = idx_affine(func, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
+        Instr::Arith {
+            op: ArithOp::Mul,
+            kind: NumKind::Int,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let a = idx_affine_d(func, defs, nest, dom, access_b, access_ii, *lhs, depth + 1)?;
+            let b = idx_affine_d(func, defs, nest, dom, access_b, access_ii, *rhs, depth + 1)?;
             if a.coeffs.is_empty() {
                 b.scale(a.c0)
             } else if b.coeffs.is_empty() {
@@ -705,7 +1263,11 @@ pub(crate) fn idx_affine(
     }
 }
 
-pub(crate) fn loop_latches(func: &Function, lp_blocks: &BTreeSet<BlockId>, header: BlockId) -> Vec<BlockId> {
+pub(crate) fn loop_latches(
+    func: &Function,
+    lp_blocks: &BTreeSet<BlockId>,
+    header: BlockId,
+) -> Vec<BlockId> {
     let mut out = Vec::new();
     for b in lp_blocks {
         if *b == header {
@@ -722,7 +1284,11 @@ pub(crate) fn loop_latches(func: &Function, lp_blocks: &BTreeSet<BlockId>, heade
     out
 }
 
-pub(crate) fn nest_has_exits(func: &Function, union_blocks: &BTreeSet<BlockId>, headers: &BTreeSet<BlockId>) -> bool {
+pub(crate) fn nest_has_exits(
+    func: &Function,
+    union_blocks: &BTreeSet<BlockId>,
+    headers: &BTreeSet<BlockId>,
+) -> bool {
     for b in union_blocks {
         let block = match func.blocks.get(*b) {
             Some(x) => x,
@@ -749,30 +1315,11 @@ pub(crate) fn nest_has_exits(func: &Function, union_blocks: &BTreeSet<BlockId>, 
     false
 }
 
-pub(crate) fn array_aliases(func: &Function, arr: Local) -> BTreeSet<Local> {
-    let mut set: BTreeSet<Local> = BTreeSet::from([arr]);
-    loop {
-        let mut grown = false;
-        for block in &func.blocks {
-            for ins in &block.instrs {
-                if let Instr::Copy {  dst, src , ..} = ins {
-                    if set.contains(dst) && set.insert(*src) {
-                        grown = true;
-                    }
-                    if set.contains(src) && set.insert(*dst) {
-                        grown = true;
-                    }
-                }
-            }
-        }
-        if !grown {
-            break;
-        }
-    }
-    set
-}
-
-fn call_passes_array(func: &Function, union_blocks: &BTreeSet<BlockId>) -> bool {
+fn call_passes_array(
+    func: &Function,
+    union_blocks: &BTreeSet<BlockId>,
+    classes: &AliasClasses,
+) -> bool {
     let mut arrays: BTreeSet<Local> = BTreeSet::new();
     for (i, t) in func.locals.iter().enumerate() {
         if matches!(t, LirType::Array(_)) {
@@ -790,10 +1337,8 @@ fn call_passes_array(func: &Function, union_blocks: &BTreeSet<BlockId>) -> bool 
                     if arrays.contains(a) {
                         return true;
                     }
-                    for arr in array_aliases(func, *a) {
-                        if arrays.contains(&arr) {
-                            return true;
-                        }
+                    if classes.aliases(*a).iter().any(|arr| arrays.contains(arr)) {
+                        return true;
                     }
                 }
             }
@@ -802,11 +1347,22 @@ fn call_passes_array(func: &Function, union_blocks: &BTreeSet<BlockId>) -> bool 
     false
 }
 
-fn elide_affine_loops(func: &mut Function, dom: &DominatorTree, loops: &[NaturalLoop]) -> bool {
-    let infos: Vec<CountedLoop> = loops.iter().filter_map(|lp| analyze_counted(func, lp)).collect();
+fn elide_affine_loops(
+    func: &mut Function,
+    defs: &DefMap,
+    dom: &DominatorTree,
+    loops: &[NaturalLoop],
+) -> bool {
+    let classes = AliasClasses::build(func);
+    let mut clean_cache = CleanCache::new();
+    let infos: Vec<CountedLoop> = loops
+        .iter()
+        .filter_map(|lp| analyze_counted_d(func, defs, lp))
+        .collect();
     if infos.is_empty() {
         return false;
     }
+
     let mut ordered: Vec<&CountedLoop> = infos.iter().collect();
     ordered.sort_by_key(|l| l.blocks.len());
     let mut changed = false;
@@ -818,7 +1374,8 @@ fn elide_affine_loops(func: &mut Function, dom: &DominatorTree, loops: &[Natural
             .filter(|o| o.blocks.is_superset(&lp.blocks))
             .collect();
         nest.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
-        let union_blocks: BTreeSet<BlockId> = nest.iter().flat_map(|l| l.blocks.iter().copied()).collect();
+        let union_blocks: BTreeSet<BlockId> =
+            nest.iter().flat_map(|l| l.blocks.iter()).collect();
         let headers: BTreeSet<BlockId> = nest.iter().map(|l| l.header).collect();
         if nest_has_exits(func, &union_blocks, &headers) {
             continue;
@@ -831,39 +1388,57 @@ fn elide_affine_loops(func: &mut Function, dom: &DominatorTree, loops: &[Natural
                 }
             }
         }
-        if bad || call_passes_array(func, &union_blocks) {
+        if bad || call_passes_array(func, &union_blocks, &classes) {
             continue;
         }
         let mut cands: Vec<(BlockId, usize, Local, usize, i64)> = Vec::new();
         for b in &lp.blocks {
-            if headers.contains(b) {
+            if headers.contains(&b) && !(b == lp.header && lp.rotated) {
                 continue;
             }
-            if !dom.dominates(lp.then_bb, *b) {
+            if !dom.dominates(lp.then_bb, b) {
                 continue;
             }
-            let latches = loop_latches(func, &lp.blocks, lp.header);
-            if latches.is_empty() || !latches.iter().all(|l| dom.dominates(*b, *l)) {
+            let latches = loop_latches(func, &lp.blocks.to_btree_set(), lp.header);
+            if latches.is_empty() || !latches.iter().all(|l| dom.dominates(b, *l)) {
                 continue;
             }
-            for (ii, ins) in func.blocks[*b].instrs.iter().enumerate() {
-                if dummies.contains(&(*b, ii)) {
+            for (ii, ins) in func.blocks[b].instrs.iter().enumerate() {
+                if dummies.contains(&(b, ii)) {
                     continue;
                 }
                 let (arr, idx, size) = match ins {
-                    Instr::ArrayGet { arr, index, elem_size, unchecked: false, .. } => (*arr, *index, *elem_size),
-                    Instr::ArraySet { arr, index, elem_size, unchecked: false, .. } => (*arr, *index, *elem_size),
+                    Instr::ArrayGet {
+                        arr,
+                        index,
+                        elem_size,
+                        unchecked: false,
+                        ..
+                    } => (*arr, *index, *elem_size),
+                    Instr::ArraySet {
+                        arr,
+                        index,
+                        elem_size,
+                        unchecked: false,
+                        ..
+                    } => (*arr, *index, *elem_size),
                     _ => continue,
                 };
                 if !matches!(func.locals.get(arr as usize), Some(LirType::Array(_))) {
                     continue;
                 }
-                if all_defs(func, arr).iter().any(|(db, _)| union_blocks.contains(db)) {
+                if defs
+                    .get(arr)
+                    .iter()
+                    .any(|(db, _)| union_blocks.contains(db))
+                {
                     continue;
                 }
-                let (lo, hi, ivs) = match idx_interval(func, &nest, dom, *b, ii, idx, 0) {
+                let (lo, hi, ivs) = match idx_interval_d(func, defs, &nest, dom, b, ii, idx, 0) {
                     Some(v) => v,
-                    None => continue,
+                    None => {
+                        continue;
+                    }
                 };
                 if lo < 0 {
                     continue;
@@ -897,7 +1472,12 @@ fn elide_affine_loops(func: &mut Function, dom: &DominatorTree, loops: &[Natural
                     let mut done = false;
                     for l in nest.iter() {
                         if l.iv == *v {
-                            if !clean_reachable(func, l.header, l.then_bb, *v, *b, ii) {
+                            let reachable = if l.rotated {
+                                clean_cache.reachable_entry(func, l.header, *v, b, ii)
+                            } else {
+                                clean_cache.reachable(func, l.header, l.then_bb, *v, b, ii)
+                            };
+                            if !reachable {
                                 reach_ok = false;
                             }
                             done = true;
@@ -914,7 +1494,7 @@ fn elide_affine_loops(func: &mut Function, dom: &DominatorTree, loops: &[Natural
                 if !reach_ok {
                     continue;
                 }
-                cands.push((*b, ii, arr, size, k));
+                cands.push((b, ii, arr, size, k));
             }
         }
         if cands.is_empty() {
@@ -927,7 +1507,7 @@ fn elide_affine_loops(func: &mut Function, dom: &DominatorTree, loops: &[Natural
                 e.0 = *k;
             }
         }
-        let externals = external_preds(func, lp.header, &lp.blocks);
+        let externals = external_preds(func, lp.header, &lp.blocks.to_btree_set());
         if externals.len() != 1 {
             continue;
         }
@@ -955,7 +1535,11 @@ fn elide_affine_loops(func: &mut Function, dom: &DominatorTree, loops: &[Natural
             };
             func.locals.push(inner);
             if let Some(block) = func.blocks.get_mut(pred) {
-                block.instrs.push(Instr::Const {span: UNKNOWN_SPAN,  dst: kc, lit: Lit::Int(k - 1) });
+                block.instrs.push(Instr::Const {
+                    span: UNKNOWN_SPAN,
+                    dst: kc,
+                    lit: Lit::Int(k - 1),
+                });
                 block.instrs.push(Instr::ArrayGet {
                     span: UNKNOWN_SPAN,
                     dst: dummy,
@@ -967,6 +1551,7 @@ fn elide_affine_loops(func: &mut Function, dom: &DominatorTree, loops: &[Natural
                 dummies.insert((pred, block.instrs.len() - 1));
             }
         }
+
         for (b, ii, _, _, _) in cands {
             let block = match func.blocks.get_mut(b) {
                 Some(x) => x,
@@ -983,7 +1568,11 @@ fn elide_affine_loops(func: &mut Function, dom: &DominatorTree, loops: &[Natural
     changed
 }
 
-fn version_call_passes_array(func: &Function, blocks: &BTreeSet<BlockId>) -> bool {
+fn version_call_passes_array(
+    func: &Function,
+    blocks: &BTreeSet<BlockId>,
+    classes: &AliasClasses,
+) -> bool {
     let mut arrays: BTreeSet<Local> = BTreeSet::new();
     for (i, t) in func.locals.iter().enumerate() {
         if matches!(t, LirType::Array(_)) {
@@ -1006,11 +1595,9 @@ fn version_call_passes_array(func: &Function, blocks: &BTreeSet<BlockId>) -> boo
                         hit = true;
                         return;
                     }
-                    for arr in array_aliases(func, *a) {
-                        if arrays.contains(&arr) {
-                            hit = true;
-                            return;
-                        }
+                    if classes.aliases(*a).iter().any(|arr| arrays.contains(arr)) {
+                        hit = true;
+                        return;
                     }
                 }
             }
@@ -1031,30 +1618,58 @@ struct VersionCandidate {
     arr: Local,
     blocks: BTreeSet<BlockId>,
     accesses: Vec<(BlockId, usize)>,
+    init: i64,
+    rotated: bool,
+    latch: Option<BlockId>,
 }
 
 fn is_param(func: &Function, local: Local) -> bool {
     (local as usize) < func.params.len()
 }
 
-fn defs_outside_loop(func: &Function, local: Local, blocks: &BTreeSet<BlockId>) -> Vec<(BlockId, usize)> {
-    all_defs(func, local)
-        .into_iter()
+fn defs_outside_loop(
+    defs: &DefMap,
+    local: Local,
+    blocks: &BTreeSet<BlockId>,
+) -> Vec<(BlockId, usize)> {
+    defs.get(local)
+        .iter()
+        .copied()
         .filter(|(bi, _)| !blocks.contains(bi))
         .collect()
 }
 
 fn analyze_versionable(
     func: &Function,
+    defs: &DefMap,
     dom: &DominatorTree,
     lp: &NaturalLoop,
+    classes: &AliasClasses,
+    clean_cache: &mut CleanCache,
 ) -> Option<VersionCandidate> {
     let header = lp.header;
-    let (iv, bound, then_bb) = header_check(func, header)?;
-    let exit_bb = match func.blocks.get(header).map(|b| &b.term) {
-        Some(Terminator::BrIf { then_bb: t, else_bb: e, .. }) if *t == then_bb => *e,
-        _ => return None,
+    let (iv, bound, then_bb, rotated, latch, exit_bb, bound_le) = match header_check(func, header) {
+        Some((iv, bound, then_bb, le)) => {
+            let exit_bb = match func.blocks.get(header).map(|b| &b.term) {
+                Some(Terminator::BrIf {
+                    then_bb: t,
+                    else_bb: e,
+                    ..
+                }) if *t == then_bb => *e,
+                _ => return None,
+            };
+            (iv, bound, then_bb, false, None, exit_bb, le)
+        }
+        None => match header_check_rotated(func, lp) {
+            Some((iv, bound, latch, exit_bb, le)) => {
+                (iv, bound, header, true, Some(latch), exit_bb, le)
+            }
+            None => return None,
+        },
     };
+    if bound_le {
+        return None;
+    }
     if lp.blocks.contains(&exit_bb) || !lp.blocks.contains(&then_bb) {
         return None;
     }
@@ -1068,13 +1683,13 @@ fn analyze_versionable(
         }
         out
     };
-    if then_preds != vec![header] {
+    if !rotated && then_preds != vec![header] {
         return None;
     }
-    if const_of(func, bound).is_some() {
+    if const_of(func, defs, bound).is_some() {
         return None;
     }
-    if resolve_len(func, bound).is_some() {
+    if resolve_len(func, defs, bound).is_some() {
         return None;
     }
     for b in &lp.blocks {
@@ -1088,7 +1703,7 @@ fn analyze_versionable(
             return None;
         }
     }
-    if version_call_passes_array(func, &lp.blocks) {
+    if version_call_passes_array(func, &lp.blocks, classes) {
         return None;
     }
     for b in &lp.blocks {
@@ -1099,13 +1714,19 @@ fn analyze_versionable(
             | Terminator::Unreachable { .. }
             | Terminator::BrErr { .. } => return None,
             Terminator::Br(t) => {
-                if !lp.blocks.contains(t) && !(*b == header && *t == exit_bb) {
+                let exit_edge = (*b == header || Some(*b) == latch) && *t == exit_bb;
+                if !lp.blocks.contains(t) && !exit_edge {
                     return None;
                 }
             }
-            Terminator::BrIf { then_bb: t, else_bb: e, .. } => {
+            Terminator::BrIf {
+                then_bb: t,
+                else_bb: e,
+                ..
+            } => {
                 for target in [*t, *e] {
-                    if !lp.blocks.contains(&target) && !(*b == header && target == exit_bb) {
+                    let exit_edge = (*b == header || Some(*b) == latch) && target == exit_bb;
+                    if !lp.blocks.contains(&target) && !exit_edge {
                         return None;
                     }
                 }
@@ -1133,15 +1754,12 @@ fn analyze_versionable(
     if !matches!(func.blocks.get(pred).map(|b| &b.term), Some(Terminator::Br(t)) if *t == header) {
         return None;
     }
-    let (inc_bi, inc_ii) = increment_at(func, &lp.blocks, iv)?;
-    if !increment_ok(func, inc_bi, inc_ii, iv) {
+    let (inc_bi, inc_ii) = increment_at(defs, &lp.blocks, iv)?;
+    if !increment_ok(func, defs, inc_bi, inc_ii, iv) {
         return None;
     }
-    match resolve_init(func, &lp.blocks, iv) {
-        Some(_) => {}
-        None => return None,
-    };
-    let bound_defs = all_defs(func, bound);
+    let (_init_block, init) = resolve_init(func, defs, &lp.blocks, iv)?;
+    let bound_defs = defs.get(bound);
     if bound_defs.iter().any(|(bi, _)| lp.blocks.contains(bi)) {
         return None;
     }
@@ -1155,7 +1773,7 @@ fn analyze_versionable(
     let mut arrs: BTreeSet<Local> = BTreeSet::new();
     let mut accesses: Vec<(BlockId, usize, Local)> = Vec::new();
     for b in &lp.blocks {
-        if *b == header {
+        if *b == header && !rotated {
             continue;
         }
         if !dom.dominates(then_bb, *b) {
@@ -1163,8 +1781,18 @@ fn analyze_versionable(
         }
         for (ii, ins) in func.blocks[*b].instrs.iter().enumerate() {
             let (arr, idx) = match ins {
-                Instr::ArrayGet { arr, index, unchecked: false, .. } => (*arr, *index),
-                Instr::ArraySet { arr, index, unchecked: false, .. } => (*arr, *index),
+                Instr::ArrayGet {
+                    arr,
+                    index,
+                    unchecked: false,
+                    ..
+                } => (*arr, *index),
+                Instr::ArraySet {
+                    arr,
+                    index,
+                    unchecked: false,
+                    ..
+                } => (*arr, *index),
                 _ => continue,
             };
             if idx != iv {
@@ -1173,7 +1801,7 @@ fn analyze_versionable(
             if !matches!(func.locals.get(arr as usize), Some(LirType::Array(_))) {
                 continue;
             }
-            let arr_defs = all_defs(func, arr);
+            let arr_defs = defs.get(arr);
             if arr_defs.iter().any(|(bi, _)| lp.blocks.contains(bi)) {
                 continue;
             }
@@ -1184,7 +1812,12 @@ fn analyze_versionable(
             } else if !arr_defs.iter().all(|(bi, _)| dom.dominates(*bi, pred)) {
                 continue;
             }
-            if !clean_reachable(func, header, then_bb, iv, *b, ii) {
+            let reachable = if rotated {
+                clean_cache.reachable_entry(func, header, iv, *b, ii)
+            } else {
+                clean_cache.reachable(func, header, then_bb, iv, *b, ii)
+            };
+            if !reachable {
                 continue;
             }
             arrs.insert(arr);
@@ -1205,7 +1838,19 @@ fn analyze_versionable(
     }
     flat.sort();
     flat.dedup();
-    Some(VersionCandidate { header, pred, exit_bb, iv, bound, arr, blocks: lp.blocks.clone(), accesses: flat })
+    Some(VersionCandidate {
+        header,
+        pred,
+        exit_bb,
+        iv,
+        bound,
+        arr,
+        blocks: lp.blocks.clone(),
+        accesses: flat,
+        init,
+        rotated,
+        latch,
+    })
 }
 
 fn version_one(func: &mut Function, cand: &VersionCandidate) -> bool {
@@ -1245,14 +1890,20 @@ fn version_one(func: &mut Function, cand: &VersionCandidate) -> bool {
                     continue;
                 }
                 match instrs.get_mut(*ii) {
-                    Some(Instr::ArrayGet { unchecked, arr, index, .. })
-                        if *arr == cand.arr && *index == cand.iv =>
-                    {
+                    Some(Instr::ArrayGet {
+                        unchecked,
+                        arr,
+                        index,
+                        ..
+                    }) if *arr == cand.arr && *index == cand.iv => {
                         *unchecked = true;
                     }
-                    Some(Instr::ArraySet { unchecked, arr, index, .. })
-                        if *arr == cand.arr && *index == cand.iv =>
-                    {
+                    Some(Instr::ArraySet {
+                        unchecked,
+                        arr,
+                        index,
+                        ..
+                    }) if *arr == cand.arr && *index == cand.iv => {
                         *unchecked = true;
                     }
                     _ => return false,
@@ -1265,28 +1916,47 @@ fn version_one(func: &mut Function, cand: &VersionCandidate) -> bool {
                     Terminator::Br(clone_header)
                 } else if sorted.contains(&t) {
                     Terminator::Br(old_to_new[&t])
-                } else if *b == cand.header && t == cand.exit_bb {
+                } else if (*b == cand.header || Some(*b) == cand.latch) && t == cand.exit_bb {
                     Terminator::Br(cand.exit_bb)
                 } else {
                     return false;
                 }
             }
-            Terminator::BrIf { span, cond, then_bb, else_bb } => {
+            Terminator::BrIf {
+                span,
+                cond,
+                then_bb,
+                else_bb,
+            } => {
                 let map = |t: BlockId| -> Option<BlockId> {
                     if sorted.contains(&t) {
-                        Some(if t == cand.header { clone_header } else { old_to_new[&t] })
-                    } else if *b == cand.header && t == cand.exit_bb {
+                        Some(if t == cand.header {
+                            clone_header
+                        } else {
+                            old_to_new[&t]
+                        })
+                    } else if (*b == cand.header || Some(*b) == cand.latch) && t == cand.exit_bb {
                         Some(cand.exit_bb)
                     } else {
                         None
                     }
                 };
                 match (map(then_bb), map(else_bb)) {
-                    (Some(t), Some(e)) => Terminator::BrIf { span, cond, then_bb: t, else_bb: e },
+                    (Some(t), Some(e)) => Terminator::BrIf {
+                        span,
+                        cond,
+                        then_bb: t,
+                        else_bb: e,
+                    },
                     _ => return false,
                 }
             }
-            Terminator::Switch { span, scrut, mut cases, default } => {
+            Terminator::Switch {
+                span,
+                scrut,
+                mut cases,
+                default,
+            } => {
                 if !sorted.contains(&default) {
                     return false;
                 }
@@ -1294,10 +1964,23 @@ fn version_one(func: &mut Function, cand: &VersionCandidate) -> bool {
                     if !sorted.contains(t) {
                         return false;
                     }
-                    *t = if *t == cand.header { clone_header } else { old_to_new[t] };
+                    *t = if *t == cand.header {
+                        clone_header
+                    } else {
+                        old_to_new[t]
+                    };
                 }
-                let default = if default == cand.header { clone_header } else { old_to_new[&default] };
-                Terminator::Switch { span, scrut, cases, default }
+                let default = if default == cand.header {
+                    clone_header
+                } else {
+                    old_to_new[&default]
+                };
+                Terminator::Switch {
+                    span,
+                    scrut,
+                    cases,
+                    default,
+                }
             }
             _ => return false,
         };
@@ -1310,7 +1993,11 @@ fn version_one(func: &mut Function, cand: &VersionCandidate) -> bool {
     if !matches!(pred.term, Terminator::Br(t) if t == cand.header) {
         return false;
     }
-    pred.instrs.push(Instr::Const { span: UNKNOWN_SPAN, dst: zero_t, lit: Lit::Int(0) });
+    pred.instrs.push(Instr::Const {
+        span: UNKNOWN_SPAN,
+        dst: zero_t,
+        lit: Lit::Int(0),
+    });
     pred.instrs.push(Instr::Cmp {
         span: UNKNOWN_SPAN,
         op: CmpOp::NotEq,
@@ -1319,7 +2006,11 @@ fn version_one(func: &mut Function, cand: &VersionCandidate) -> bool {
         lhs: cand.arr,
         rhs: zero_t,
     });
-    pred.instrs.push(Instr::ArrayLen { span: UNKNOWN_SPAN, dst: len_t, arr: cand.arr });
+    pred.instrs.push(Instr::ArrayLen {
+        span: UNKNOWN_SPAN,
+        dst: len_t,
+        arr: cand.arr,
+    });
     pred.instrs.push(Instr::Cmp {
         span: UNKNOWN_SPAN,
         op: CmpOp::LtEq,
@@ -1336,7 +2027,43 @@ fn version_one(func: &mut Function, cand: &VersionCandidate) -> bool {
         lhs: notnull_t,
         rhs: le_t,
     });
-    pred.term = Terminator::BrIf { span: UNKNOWN_SPAN, cond: ok_t, then_bb: clone_header, else_bb: cand.header };
+    let mut guard_cond = ok_t;
+    if cand.rotated {
+        let init_t = func.locals.len() as Local;
+        func.locals.push(LirType::I64);
+        let lt_t = func.locals.len() as Local;
+        func.locals.push(LirType::I64);
+        let ok2_t = func.locals.len() as Local;
+        func.locals.push(LirType::I64);
+        pred.instrs.push(Instr::Const {
+            span: UNKNOWN_SPAN,
+            dst: init_t,
+            lit: Lit::Int(cand.init),
+        });
+        pred.instrs.push(Instr::Cmp {
+            span: UNKNOWN_SPAN,
+            op: CmpOp::Lt,
+            kind: NumKind::Int,
+            dst: lt_t,
+            lhs: init_t,
+            rhs: cand.bound,
+        });
+        pred.instrs.push(Instr::Arith {
+            span: UNKNOWN_SPAN,
+            op: ArithOp::BitAnd,
+            kind: NumKind::Int,
+            dst: ok2_t,
+            lhs: ok_t,
+            rhs: lt_t,
+        });
+        guard_cond = ok2_t;
+    }
+    pred.term = Terminator::BrIf {
+        span: UNKNOWN_SPAN,
+        cond: guard_cond,
+        then_bb: clone_header,
+        else_bb: cand.header,
+    };
     func.blocks.extend(new_blocks);
     true
 }
@@ -1351,22 +2078,22 @@ enum DefKind {
 pub fn nonnull_locals(func: &Function) -> BTreeSet<Local> {
     let mut kinds: BTreeMap<Local, Vec<DefKind>> = BTreeMap::new();
     for block in &func.blocks {
-        crate::instr::walk_instrs(&block.instrs, &mut |ins| {
-            match ins {
-                Instr::ArrayNew { dst, .. } => kinds.entry(*dst).or_default().push(DefKind::New),
-                Instr::Copy { dst, src, .. } => kinds.entry(*dst).or_default().push(DefKind::Copy(*src)),
-                Instr::Call { dsts, err, .. } => {
-                    for d in dsts {
-                        kinds.entry(*d).or_default().push(DefKind::Other);
-                    }
-                    if let Some(e) = err {
-                        kinds.entry(*e).or_default().push(DefKind::Other);
-                    }
+        crate::instr::walk_instrs(&block.instrs, &mut |ins| match ins {
+            Instr::ArrayNew { dst, .. } => kinds.entry(*dst).or_default().push(DefKind::New),
+            Instr::Copy { dst, src, .. } => {
+                kinds.entry(*dst).or_default().push(DefKind::Copy(*src))
+            }
+            Instr::Call { dsts, err, .. } => {
+                for d in dsts {
+                    kinds.entry(*d).or_default().push(DefKind::Other);
                 }
-                _ => {
-                    if let Some(d) = instr_dst(ins) {
-                        kinds.entry(d).or_default().push(DefKind::Other);
-                    }
+                if let Some(e) = err {
+                    kinds.entry(*e).or_default().push(DefKind::Other);
+                }
+            }
+            _ => {
+                if let Some(d) = instr_dst(ins) {
+                    kinds.entry(d).or_default().push(DefKind::Other);
                 }
             }
         });
@@ -1389,7 +2116,9 @@ pub fn nonnull_locals(func: &Function) -> BTreeSet<Local> {
             if ks.iter().any(|k| *k == DefKind::Other) {
                 continue;
             }
-            if ks.iter().all(|k| matches!(k, DefKind::New) || matches!(k, DefKind::Copy(s) if nn.contains(s))) {
+            if ks.iter().all(|k| {
+                matches!(k, DefKind::New) || matches!(k, DefKind::Copy(s) if nn.contains(s))
+            }) {
                 nn.insert(*l);
                 grown = true;
             }
@@ -1406,21 +2135,44 @@ pub fn version_counted_loops(func: &mut Function) -> bool {
 }
 
 pub(crate) fn version_counted_loops_tracked(func: &mut Function) -> (bool, Vec<Span>) {
+    version_counted_loops_tracked_with_facts(func, &mut None)
+}
+
+pub(crate) fn version_counted_loops_tracked_with_facts(
+    func: &mut Function,
+    slot: &mut Option<crate::licm::CfgFacts>,
+) -> (bool, Vec<Span>) {
     let mut changed = false;
     let mut spans: Vec<Span> = Vec::new();
     loop {
-        let dom = crate::licm::compute_dominators(func);
-        let loops = crate::licm::find_natural_loops(func, &dom);
-        let mut cands: Vec<(usize, VersionCandidate)> = loops
-            .iter()
-            .filter_map(|lp| analyze_versionable(func, &dom, lp).map(|c| (lp.blocks.len(), c)))
-            .collect();
+        let defs = DefMap::build(func);
+        let classes = AliasClasses::build(func);
+        let mut clean_cache = CleanCache::new();
+        let mut cands: Vec<(usize, VersionCandidate)> = {
+            let facts = crate::licm::CfgFacts::ensure(slot, func);
+            let dom = facts.dom();
+            facts
+                .loops()
+                .iter()
+                .filter_map(|lp| {
+                    analyze_versionable(func, &defs, dom, lp, &classes, &mut clean_cache)
+                        .map(|c| (lp.blocks.len(), c))
+                })
+                .collect()
+        };
         if cands.is_empty() {
             break;
         }
         cands.sort_by_key(|(n, _)| *n);
         let mut fired = false;
+        let mut claimed: BTreeSet<BlockId> = BTreeSet::new();
         for (_, cand) in cands {
+            let mut footprint: BTreeSet<BlockId> = cand.blocks.clone();
+            footprint.insert(cand.pred);
+            footprint.insert(cand.exit_bb);
+            if footprint.iter().any(|b| claimed.contains(b)) {
+                continue;
+            }
             let span = header_span(func, cand.header);
             if version_one(func, &cand) {
                 if span != UNKNOWN_SPAN {
@@ -1428,7 +2180,7 @@ pub(crate) fn version_counted_loops_tracked(func: &mut Function) -> (bool, Vec<S
                 }
                 fired = true;
                 changed = true;
-                break;
+                claimed.extend(footprint);
             }
         }
         if !fired {
@@ -1466,15 +2218,17 @@ pub struct ExactCountLoop {
 
 fn induction_add(
     func: &Function,
+    defs: &DefMap,
     blocks: &BTreeSet<BlockId>,
     iv: Local,
 ) -> Option<(BlockId, usize, Local, Local, Local, i64)> {
-    let defs = all_defs(func, iv);
-    if defs.len() != 2 {
+    let iv_defs = defs.get(iv);
+    if iv_defs.len() != 2 {
         return None;
     }
-    let in_loop: Vec<(BlockId, usize)> = defs
-        .into_iter()
+    let in_loop: Vec<(BlockId, usize)> = iv_defs
+        .iter()
+        .copied()
         .filter(|(bi, _)| blocks.contains(bi))
         .collect();
     if in_loop.len() != 1 {
@@ -1484,10 +2238,10 @@ fn induction_add(
     if ii == usize::MAX {
         return None;
     }
-    let step_of = |l: Local| const_of(func, l);
+    let step_of = |l: Local| const_of(func, defs, l);
     match func.blocks.get(bi)?.instrs.get(ii)? {
         Instr::Copy { dst, src, .. } if *dst == iv => {
-            let tdefs = all_defs(func, *src);
+            let tdefs = defs.get(*src);
             if tdefs.len() != 1 {
                 return None;
             }
@@ -1496,7 +2250,13 @@ fn induction_add(
                 return None;
             }
             match func.blocks.get(tbi)?.instrs.get(tii)? {
-                Instr::Arith { op: ArithOp::Add, lhs, rhs, dst, .. } if *dst == *src => {
+                Instr::Arith {
+                    op: ArithOp::Add,
+                    lhs,
+                    rhs,
+                    dst,
+                    ..
+                } if *dst == *src => {
                     if *lhs == iv {
                         Some((tbi, tii, *dst, *lhs, *rhs, step_of(*rhs)?))
                     } else if *rhs == iv {
@@ -1508,7 +2268,13 @@ fn induction_add(
                 _ => None,
             }
         }
-        Instr::Arith { op: ArithOp::Add, lhs, rhs, dst, .. } if *dst == iv => {
+        Instr::Arith {
+            op: ArithOp::Add,
+            lhs,
+            rhs,
+            dst,
+            ..
+        } if *dst == iv => {
             if *lhs == iv {
                 Some((bi, ii, *dst, *lhs, *rhs, step_of(*rhs)?))
             } else if *rhs == iv {
@@ -1521,14 +2287,19 @@ fn induction_add(
     }
 }
 
-fn const_init(func: &Function, blocks: &BTreeSet<BlockId>, local: Local) -> Option<(BlockId, i64)> {
+fn const_init(
+    func: &Function,
+    defs: &DefMap,
+    blocks: &BTreeSet<BlockId>,
+    local: Local,
+) -> Option<(BlockId, i64)> {
     let mut seen: BTreeSet<Local> = BTreeSet::new();
     let mut cur = local;
     loop {
         if !seen.insert(cur) {
             return None;
         }
-        let defs = all_defs(func, cur);
+        let defs = defs.get(cur);
         if defs.len() != 1 {
             return None;
         }
@@ -1537,7 +2308,9 @@ fn const_init(func: &Function, blocks: &BTreeSet<BlockId>, local: Local) -> Opti
             return None;
         }
         match func.blocks.get(bi)?.instrs.get(ii)? {
-            Instr::Const { lit: Lit::Int(c), .. } => return Some((bi, *c)),
+            Instr::Const {
+                lit: Lit::Int(c), ..
+            } => return Some((bi, *c)),
             Instr::Copy { src, .. } => cur = *src,
             _ => return None,
         }
@@ -1557,18 +2330,27 @@ fn loop_cfg_preds(func: &Function) -> Vec<Vec<BlockId>> {
     preds
 }
 
-fn analyze_exact(func: &Function, dom: &DominatorTree, lp: &NaturalLoop) -> Option<ExactCountLoop> {
-    let (iv, bound_local, then_bb) = header_check(func, lp.header)?;
-    if then_bb == lp.header {
+fn analyze_exact(
+    func: &Function,
+    defs: &DefMap,
+    dom: &DominatorTree,
+    lp: &NaturalLoop,
+    loops: &[NaturalLoop],
+) -> Option<ExactCountLoop> {
+    let (iv, bound_local, then_bb, bound_le) = header_check(func, lp.header)?;
+    if bound_le || then_bb == lp.header {
         return None;
     }
     let cond = match func.blocks.get(lp.header).map(|b| &b.term) {
         Some(Terminator::BrIf { cond, .. }) => *cond,
         _ => return None,
     };
-    let int_cmp = func.blocks.get(lp.header)?.instrs.iter().any(|ins| {
-        matches!(ins, Instr::Cmp { kind: NumKind::Int, dst, .. } if *dst == cond)
-    });
+    let int_cmp = func
+        .blocks
+        .get(lp.header)?
+        .instrs
+        .iter()
+        .any(|ins| matches!(ins, Instr::Cmp { kind: NumKind::Int, dst, .. } if *dst == cond));
     if !int_cmp {
         return None;
     }
@@ -1582,17 +2364,19 @@ fn analyze_exact(func: &Function, dom: &DominatorTree, lp: &NaturalLoop) -> Opti
     if then_preds != vec![lp.header] {
         return None;
     }
-    let bound = const_of(func, bound_local)?;
+    let bound = const_of(func, defs, bound_local)?;
     if bound <= 0 {
         return None;
     }
     let (add_block, add_idx, add_dst, add_lhs, add_rhs, step) =
-        induction_add(func, &lp.blocks, iv)?;
+        induction_add(func, defs, &lp.blocks, iv)?;
     if step != 1 || add_block == lp.header {
         return None;
     }
-    let outside: Vec<(BlockId, usize)> = all_defs(func, iv)
-        .into_iter()
+    let outside: Vec<(BlockId, usize)> = defs
+        .get(iv)
+        .iter()
+        .copied()
         .filter(|(bi, _)| !lp.blocks.contains(bi))
         .collect();
     if outside.len() != 1 {
@@ -1603,8 +2387,10 @@ fn analyze_exact(func: &Function, dom: &DominatorTree, lp: &NaturalLoop) -> Opti
         return None;
     }
     let (init_block, init) = match func.blocks.get(obi)?.instrs.get(oii)? {
-        Instr::Const { lit: Lit::Int(c), .. } => (obi, *c),
-        Instr::Copy { src, .. } => const_init(func, &lp.blocks, *src)?,
+        Instr::Const {
+            lit: Lit::Int(c), ..
+        } => (obi, *c),
+        Instr::Copy { src, .. } => const_init(func, defs, &lp.blocks, *src)?,
         _ => return None,
     };
     let externals = external_preds(func, lp.header, &lp.blocks);
@@ -1612,7 +2398,8 @@ fn analyze_exact(func: &Function, dom: &DominatorTree, lp: &NaturalLoop) -> Opti
         return None;
     }
     let pred = externals[0];
-    if !matches!(func.blocks.get(pred).map(|b| &b.term), Some(Terminator::Br(t)) if *t == lp.header) {
+    if !matches!(func.blocks.get(pred).map(|b| &b.term), Some(Terminator::Br(t)) if *t == lp.header)
+    {
         return None;
     }
     if !dom.dominates(init_block, pred) {
@@ -1632,7 +2419,11 @@ fn analyze_exact(func: &Function, dom: &DominatorTree, lp: &NaturalLoop) -> Opti
     }
     let latch = latches[0];
     let exit_bb = match func.blocks.get(lp.header).map(|b| &b.term) {
-        Some(Terminator::BrIf { then_bb: t, else_bb: e, .. }) if *t == then_bb => *e,
+        Some(Terminator::BrIf {
+            then_bb: t,
+            else_bb: e,
+            ..
+        }) if *t == then_bb => *e,
         _ => return None,
     };
     if lp.blocks.contains(&exit_bb) {
@@ -1645,7 +2436,11 @@ fn analyze_exact(func: &Function, dom: &DominatorTree, lp: &NaturalLoop) -> Opti
                     return None;
                 }
             }
-            Terminator::BrIf { then_bb: t, else_bb: e, .. } => {
+            Terminator::BrIf {
+                then_bb: t,
+                else_bb: e,
+                ..
+            } => {
                 for target in [*t, *e] {
                     if !lp.blocks.contains(&target) && !(*b == lp.header && target == exit_bb) {
                         return None;
@@ -1655,7 +2450,7 @@ fn analyze_exact(func: &Function, dom: &DominatorTree, lp: &NaturalLoop) -> Opti
             _ => return None,
         }
     }
-    for other in crate::licm::find_natural_loops(func, dom) {
+    for other in loops {
         if other.blocks.contains(&add_block) && !other.blocks.is_superset(&lp.blocks) {
             return None;
         }
@@ -1691,6 +2486,61 @@ fn analyze_exact(func: &Function, dom: &DominatorTree, lp: &NaturalLoop) -> Opti
     })
 }
 
+pub struct IndexStrideFacts {
+    defs: DefMap,
+    dom: crate::licm::DominatorTree,
+    counted: Vec<CountedLoop>,
+}
+
+pub fn index_stride_facts(func: &Function) -> IndexStrideFacts {
+    let defs = DefMap::build(func);
+    let dom = crate::licm::compute_dominators(func);
+    let loops = crate::licm::find_natural_loops(func, &dom);
+    let counted: Vec<CountedLoop> = loops
+        .iter()
+        .filter_map(|lp| analyze_counted_d(func, &defs, lp))
+        .collect();
+    IndexStrideFacts { defs, dom, counted }
+}
+
+pub fn index_unit_stride_with_facts(
+    func: &Function,
+    facts: &IndexStrideFacts,
+    iv: Local,
+    access_b: BlockId,
+    access_ii: usize,
+    index: Local,
+) -> bool {
+    if iv == index {
+        return true;
+    }
+    let counted = &facts.counted;
+    if counted.iter().all(|l| l.iv != iv) {
+        return false;
+    }
+    let mut nest: Vec<&CountedLoop> = counted
+        .iter()
+        .filter(|l| l.blocks.contains(&access_b))
+        .collect();
+    if nest.is_empty() {
+        return false;
+    }
+    nest.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
+    match idx_affine_d(
+        func,
+        &facts.defs,
+        &nest,
+        &facts.dom,
+        access_b,
+        access_ii,
+        index,
+        0,
+    ) {
+        Some(form) => form.coeffs.get(&iv) == Some(&1),
+        None => false,
+    }
+}
+
 pub fn index_unit_stride(
     func: &Function,
     iv: Local,
@@ -1701,31 +2551,25 @@ pub fn index_unit_stride(
     if iv == index {
         return true;
     }
-    let dom = crate::licm::compute_dominators(func);
-    let loops = crate::licm::find_natural_loops(func, &dom);
-    let counted: Vec<CountedLoop> =
-        loops.iter().filter_map(|lp| analyze_counted(func, lp)).collect();
-    if counted.iter().all(|l| l.iv != iv) {
-        return false;
-    }
-    let mut nest: Vec<&CountedLoop> =
-        counted.iter().filter(|l| l.blocks.contains(&access_b)).collect();
-    if nest.is_empty() {
-        return false;
-    }
-    nest.sort_by_key(|l| std::cmp::Reverse(l.blocks.len()));
-    match idx_affine(func, &nest, &dom, access_b, access_ii, index, 0) {
-        Some(form) => form.coeffs.get(&iv) == Some(&1),
-        None => false,
-    }
+    let facts = index_stride_facts(func);
+    index_unit_stride_with_facts(func, &facts, iv, access_b, access_ii, index)
 }
 
 pub fn exact_count_loops(func: &Function) -> Vec<ExactCountLoop> {
     let dom = crate::licm::compute_dominators(func);
     let loops = crate::licm::find_natural_loops(func, &dom);
+    exact_count_loops_with_dom(func, &dom, &loops)
+}
+
+pub fn exact_count_loops_with_dom(
+    func: &Function,
+    dom: &crate::licm::DominatorTree,
+    loops: &[crate::licm::NaturalLoop],
+) -> Vec<ExactCountLoop> {
+    let defs = DefMap::build(func);
     let mut out: Vec<ExactCountLoop> = loops
         .iter()
-        .filter_map(|lp| analyze_exact(func, &dom, lp))
+        .filter_map(|lp| analyze_exact(func, &defs, dom, lp, loops))
         .collect();
     out.sort_by_key(|l| (l.header, l.latch));
     out
@@ -1749,35 +2593,63 @@ mod tests {
             locals: vec![LirType::I64; 6],
             blocks: vec![
                 Block {
-                    instrs: vec![Instr::Const {span: UNKNOWN_SPAN,  dst: 1, lit: Lit::Int(0) }],
+                    instrs: vec![Instr::Const {
+                        span: UNKNOWN_SPAN,
+                        dst: 1,
+                        lit: Lit::Int(0),
+                    }],
                     term: Terminator::Br(1),
                 },
                 Block {
                     instrs: vec![
-                        Instr::Const {span: UNKNOWN_SPAN,  dst: 2, lit: Lit::Int(4) },
-                        Instr::Const {span: UNKNOWN_SPAN,  dst: 5, lit: Lit::Int(1) },
-                        Instr::Cmp {span: UNKNOWN_SPAN,  
+                        Instr::Const {
+                            span: UNKNOWN_SPAN,
+                            dst: 2,
+                            lit: Lit::Int(4),
+                        },
+                        Instr::Const {
+                            span: UNKNOWN_SPAN,
+                            dst: 5,
+                            lit: Lit::Int(1),
+                        },
+                        Instr::Cmp {
+                            span: UNKNOWN_SPAN,
                             op: CmpOp::Lt,
                             kind: NumKind::Int,
                             dst: 3,
                             lhs: 1,
-                            rhs: 2},
+                            rhs: 2,
+                        },
                     ],
-                    term: Terminator::BrIf {span: UNKNOWN_SPAN,  cond: 3, then_bb: 2, else_bb: 3 },
+                    term: Terminator::BrIf {
+                        span: UNKNOWN_SPAN,
+                        cond: 3,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
                 },
                 Block {
                     instrs: vec![
-                        Instr::Arith {span: UNKNOWN_SPAN,  
+                        Instr::Arith {
+                            span: UNKNOWN_SPAN,
                             op: ArithOp::Add,
                             kind: NumKind::Int,
                             dst: 4,
                             lhs: 1,
-                            rhs: 5},
-                        Instr::Copy {span: UNKNOWN_SPAN,  dst: 1, src: 4 },
+                            rhs: 5,
+                        },
+                        Instr::Copy {
+                            span: UNKNOWN_SPAN,
+                            dst: 1,
+                            src: 4,
+                        },
                     ],
                     term: Terminator::Br(1),
                 },
-                Block { instrs: Vec::new(), term: Terminator::Ret(vec![1]) },
+                Block {
+                    instrs: Vec::new(),
+                    term: Terminator::Ret(vec![1]),
+                },
             ],
         }
     }
@@ -1785,10 +2657,11 @@ mod tests {
     #[test]
     fn detects_header_check() {
         let f = header_check_fixture();
-        let (iv, bound, then_bb) = header_check(&f, 1).unwrap();
+        let (iv, bound, then_bb, _le) = header_check(&f, 1).unwrap();
         assert_eq!((iv, bound, then_bb), (1, 2, 2));
-        let inc = increment_at(&f, &BTreeSet::from([1, 2]), 1).unwrap();
-        assert!(increment_ok(&f, inc.0, inc.1, 1));
+        let defs = DefMap::build(&f);
+        let inc = increment_at(&defs, &BTreeSet::from([1, 2]), 1).unwrap();
+        assert!(increment_ok(&f, &defs, inc.0, inc.1, 1));
     }
 
     #[test]
@@ -1941,8 +2814,14 @@ mod tests {
         let (flags, before, after, lens) = versioned_shape(src, "f");
         assert!(after > before, "versioning must clone the loop");
         assert_eq!(lens, 1, "exactly one guard length probe, got {lens}");
-        assert!(flags.contains(&false), "original checked loop must survive, got {flags:?}");
-        assert!(flags.contains(&true), "unchecked clone must exist, got {flags:?}");
+        assert!(
+            flags.contains(&false),
+            "original checked loop must survive, got {flags:?}"
+        );
+        assert!(
+            flags.contains(&true),
+            "unchecked clone must exist, got {flags:?}"
+        );
     }
 
     #[test]
@@ -1951,7 +2830,11 @@ mod tests {
         let mut m = frontend::parser::Parser::parse_module(src).expect("parse");
         assert!(frontend::desugar::desugar(&mut m).is_empty());
         let mut module = crate::lower::lower(&m).expect("lower");
-        let f = module.functions.iter_mut().find(|f| f.name == "f").expect("entry");
+        let f = module
+            .functions
+            .iter_mut()
+            .find(|f| f.name == "f")
+            .expect("entry");
         assert!(version_counted_loops(f));
         let mut checked = 0;
         let mut unchecked = 0;
@@ -1959,19 +2842,33 @@ mod tests {
         for b in &f.blocks {
             for ins in &b.instrs {
                 match ins {
-                    Instr::ArrayGet { unchecked: false, .. } => checked += 1,
-                    Instr::ArrayGet { unchecked: true, .. } => unchecked += 1,
+                    Instr::ArrayGet {
+                        unchecked: false, ..
+                    } => checked += 1,
+                    Instr::ArrayGet {
+                        unchecked: true, ..
+                    } => unchecked += 1,
                     _ => {}
                 }
             }
             if let Terminator::BrIf { .. } = &b.term {
-                if b.instrs.iter().any(|ins| matches!(ins, Instr::ArrayLen { .. })) {
+                if b.instrs
+                    .iter()
+                    .any(|ins| matches!(ins, Instr::ArrayLen { .. }))
+                {
                     guard_branches += 1;
                 }
             }
         }
-        assert_eq!((checked, unchecked), (1, 1), "original checked access plus one unchecked clone");
-        assert_eq!(guard_branches, 1, "exactly one guard branch on the length probe");
+        assert_eq!(
+            (checked, unchecked),
+            (1, 1),
+            "original checked access plus one unchecked clone"
+        );
+        assert_eq!(
+            guard_branches, 1,
+            "exactly one guard branch on the length probe"
+        );
     }
 
     #[test]
@@ -2015,7 +2912,11 @@ mod tests {
         .expect("parse");
         assert!(frontend::desugar::desugar(&mut m).is_empty());
         let module = crate::lower::lower(&m).expect("lower");
-        let f = module.functions.iter().find(|f| f.name == "f").expect("entry");
+        let f = module
+            .functions
+            .iter()
+            .find(|f| f.name == "f")
+            .expect("entry");
         let nn = nonnull_locals(f);
         let fresh: Vec<Local> = f
             .blocks
@@ -2040,7 +2941,11 @@ mod tests {
         .expect("parse");
         assert!(frontend::desugar::desugar(&mut m).is_empty());
         let module = crate::lower::lower(&m).expect("lower");
-        let f = module.functions.iter().find(|f| f.name == "f").expect("entry");
+        let f = module
+            .functions
+            .iter()
+            .find(|f| f.name == "f")
+            .expect("entry");
         let nn = nonnull_locals(f);
         let reassigned: Local = f
             .blocks
@@ -2051,15 +2956,25 @@ mod tests {
                 _ => None,
             })
             .expect("one array read");
-        assert!(!nn.contains(&reassigned), "reassigned array must not be non-null, got {nn:?}");
+        assert!(
+            !nn.contains(&reassigned),
+            "reassigned array must not be non-null, got {nn:?}"
+        );
     }
 
     fn exact_of(src: &str, entry: &str) -> Vec<(i64, i64)> {
         let mut m = frontend::parser::Parser::parse_module(src).expect("parse");
         assert!(frontend::desugar::desugar(&mut m).is_empty());
         let module = crate::lower::lower(&m).expect("lower");
-        let f = module.functions.iter().find(|f| f.name == entry).expect("entry");
-        exact_count_loops(f).iter().map(|l| (l.init, l.bound)).collect()
+        let f = module
+            .functions
+            .iter()
+            .find(|f| f.name == entry)
+            .expect("entry");
+        exact_count_loops(f)
+            .iter()
+            .map(|l| (l.init, l.bound))
+            .collect()
     }
 
     #[test]

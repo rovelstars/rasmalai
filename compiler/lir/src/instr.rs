@@ -18,7 +18,11 @@ pub fn instance_size(nfields: usize) -> usize {
 }
 
 pub fn enum_max_payloads(desc: &EnumDesc) -> usize {
-    desc.variants.iter().map(|v| v.payload.len()).max().unwrap_or(0)
+    desc.variants
+        .iter()
+        .map(|v| v.payload.len())
+        .max()
+        .unwrap_or(0)
 }
 
 pub fn enum_instance_size(desc: &EnumDesc) -> usize {
@@ -77,7 +81,8 @@ pub fn class_idx_by_name(module: &Module, name: &str) -> Result<usize, String> {
     found.ok_or_else(|| format!("unknown type `{name}`"))
 }
 
-pub fn iface_idx_by_name(module: &Module, name: &str) -> Result<usize, String> {    if let Some(ii) = module.interface_index.get(name) {
+pub fn iface_idx_by_name(module: &Module, name: &str) -> Result<usize, String> {
+    if let Some(ii) = module.interface_index.get(name) {
         return Ok(*ii);
     }
     let short = name.rsplit('.').next().unwrap_or(name);
@@ -124,7 +129,11 @@ pub fn subclasses_of(module: &Module, ancestor: usize) -> Vec<usize> {
         .collect()
 }
 
-pub fn resolve_is(module: &Module, scrut_ty: &LirType, target: &LirType) -> Result<IsDecision, String> {
+pub fn resolve_is(
+    module: &Module,
+    scrut_ty: &LirType,
+    target: &LirType,
+) -> Result<IsDecision, String> {
     if *target == LirType::Any {
         return Ok(IsDecision::Const(true));
     }
@@ -151,22 +160,30 @@ pub fn resolve_is(module: &Module, scrut_ty: &LirType, target: &LirType) -> Resu
         }
         LirType::Array(_) => match scrut_ty {
             LirType::Array(_) => Ok(IsDecision::Const(true)),
-            LirType::Any => Err("cannot test `is Array` on `Any`; bind to a typed local first".to_string()),
+            LirType::Any => {
+                Err("cannot test `is Array` on `Any`; bind to a typed local first".to_string())
+            }
             _ => Ok(IsDecision::Const(false)),
         },
         LirType::Enum(ei) => match scrut_ty {
             LirType::Enum(ei2) => Ok(IsDecision::Const(*ei == *ei2)),
-            LirType::Any => Err("cannot test `is Enum` on `Any`; bind to a typed local first".to_string()),
+            LirType::Any => {
+                Err("cannot test `is Enum` on `Any`; bind to a typed local first".to_string())
+            }
             _ => Ok(IsDecision::Const(false)),
         },
         LirType::Tuple(items) => match scrut_ty {
             LirType::Tuple(vtys) => Ok(IsDecision::Const(vtys == items)),
-            LirType::Any => Err("cannot test `is Tuple` on `Any`; bind to a typed local first".to_string()),
+            LirType::Any => {
+                Err("cannot test `is Tuple` on `Any`; bind to a typed local first".to_string())
+            }
             _ => Ok(IsDecision::Const(false)),
         },
         LirType::Range => match scrut_ty {
             LirType::Range => Ok(IsDecision::Const(true)),
-            LirType::Any => Err("cannot test `is Range` on `Any`; bind to a typed local first".to_string()),
+            LirType::Any => {
+                Err("cannot test `is Range` on `Any`; bind to a typed local first".to_string())
+            }
             _ => Ok(IsDecision::Const(false)),
         },
         _ => {
@@ -658,28 +675,30 @@ pub enum Instr {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CallTarget {
     Fn(usize),
-    Method {
-        class: usize,
-        method: usize,
-    },
-    Dyn {
-        obj: Local,
-        method: String,
-    },
+    Method { class: usize, method: usize },
+    Dyn { obj: Local, method: String },
     Builtin(String),
     Value(Local),
-    Foreign {
-        lib: String,
-        symbol: String,
-    },
+    Foreign { lib: String, symbol: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SwitchPat {
     Int(i64),
-    Is { tag: String, source: Local, check: IsDecision },
-    Range { lo: i64, hi: i64, inclusive: bool },
-    Enum { enu: usize, variant: usize },
+    Is {
+        tag: String,
+        source: Local,
+        check: IsDecision,
+    },
+    Range {
+        lo: i64,
+        hi: i64,
+        inclusive: bool,
+    },
+    Enum {
+        enu: usize,
+        variant: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -865,7 +884,11 @@ pub fn used_native_symbols_pairs(module: &Module) -> std::collections::BTreeSet<
     for function in &module.functions {
         for block in &function.blocks {
             for instr in &block.instrs {
-                if let Instr::Call { target: CallTarget::Foreign { lib, symbol }, .. } = instr {
+                if let Instr::Call {
+                    target: CallTarget::Foreign { lib, symbol },
+                    ..
+                } = instr
+                {
                     out.insert((lib.clone(), symbol.clone()));
                 }
             }
@@ -900,7 +923,13 @@ pub fn clean_native_lib(lib: &str) -> String {
 
 pub fn is_c_abi(ty: &LirType) -> bool {
     match ty {
-        LirType::I64 | LirType::U64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Pointer(_) | LirType::Any => true,
+        LirType::I64
+        | LirType::U64
+        | LirType::I8
+        | LirType::F64(_)
+        | LirType::Bool
+        | LirType::Pointer(_)
+        | LirType::Any => true,
         _ => false,
     }
 }
@@ -1078,10 +1107,26 @@ pub fn parse_namespace_desc(text: &str) -> Option<(String, Vec<(String, NsKind)>
             "class" => NsKind::Class,
             "enum" => NsKind::Enum,
             "null" => NsKind::Const(Lit::Null),
-            k if k.starts_with("int=") => k[4..].parse::<i64>().ok().map(Lit::Int).map(NsKind::Const)?,
-            k if k.starts_with("uint=") => k[5..].parse::<u64>().ok().map(Lit::UInt).map(NsKind::Const)?,
-            k if k.starts_with("bool=") => k[5..].parse::<bool>().ok().map(Lit::Bool).map(NsKind::Const)?,
-            k if k.starts_with("float=") => k[6..].parse::<u64>().ok().map(|b| Lit::Float(f64::from_bits(b), FloatKind::Strict)).map(NsKind::Const)?,
+            k if k.starts_with("int=") => k[4..]
+                .parse::<i64>()
+                .ok()
+                .map(Lit::Int)
+                .map(NsKind::Const)?,
+            k if k.starts_with("uint=") => k[5..]
+                .parse::<u64>()
+                .ok()
+                .map(Lit::UInt)
+                .map(NsKind::Const)?,
+            k if k.starts_with("bool=") => k[5..]
+                .parse::<bool>()
+                .ok()
+                .map(Lit::Bool)
+                .map(NsKind::Const)?,
+            k if k.starts_with("float=") => k[6..]
+                .parse::<u64>()
+                .ok()
+                .map(|b| Lit::Float(f64::from_bits(b), FloatKind::Strict))
+                .map(NsKind::Const)?,
             k if k.starts_with("str=") => NsKind::Const(Lit::Str(ns_unescape(&k[4..]))),
             _ => continue,
         };
@@ -1107,7 +1152,10 @@ pub fn type_key(ty: &LirType) -> String {
         LirType::Vec4f => "vec4f".to_string(),
         LirType::Vec4i => "vec4i".to_string(),
         LirType::Array(inner) => format!("array<{}>", type_key(inner)),
-        LirType::Tuple(items) => format!("tuple<{}>", items.iter().map(type_key).collect::<Vec<_>>().join(",")),
+        LirType::Tuple(items) => format!(
+            "tuple<{}>",
+            items.iter().map(type_key).collect::<Vec<_>>().join(",")
+        ),
         LirType::Closure => "closure".to_string(),
         LirType::GenRef(c) => format!("genref:{}", c.as_deref().unwrap_or("any")),
         LirType::Range => "range".to_string(),

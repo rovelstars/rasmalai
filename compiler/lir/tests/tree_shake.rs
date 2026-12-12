@@ -76,9 +76,10 @@ fn value_call_keeps_only_address_taken_callees() {
 
 #[test]
 fn unreachable_fn_still_typechecked() {
-    let mut m =
-        frontend::parser::Parser::parse_module("fn Main(): Int { return 0 } fn Dead(): Int { let x = 1 }")
-            .unwrap_or_else(|e| panic!("{e}"));
+    let mut m = frontend::parser::Parser::parse_module(
+        "fn Main(): Int { return 0 } fn Dead(): Int { let x = 1 }",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
     let e = lower::lower(&m).expect_err("unreachable body must still be checked");

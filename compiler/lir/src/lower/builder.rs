@@ -14,8 +14,12 @@ fn term_targets(t: &Terminator) -> Vec<BlockId> {
     match t {
         Terminator::Ret(_) | Terminator::Unreachable { .. } => Vec::new(),
         Terminator::Br(bb) => vec![*bb],
-        Terminator::BrIf { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
-        Terminator::BrErr { catch_bb, next_bb, .. } => vec![*catch_bb, *next_bb],
+        Terminator::BrIf {
+            then_bb, else_bb, ..
+        } => vec![*then_bb, *else_bb],
+        Terminator::BrErr {
+            catch_bb, next_bb, ..
+        } => vec![*catch_bb, *next_bb],
         Terminator::Switch { cases, default, .. } => {
             let mut out: Vec<BlockId> = cases.iter().map(|(_, bb)| *bb).collect();
             out.push(*default);
@@ -43,6 +47,7 @@ impl<'a> Builder<'a> {
         runtime_alias: &'a BTreeMap<String, String>,
         explicit_std_collections: bool,
         macro_fns: &'a BTreeSet<String>,
+        variant_all: &'a BTreeMap<String, Vec<(usize, usize)>>,
         id: usize,
         prefix: String,
     ) -> Builder<'a> {
@@ -79,6 +84,7 @@ impl<'a> Builder<'a> {
             runtime_alias,
             explicit_std_collections,
             macro_fns,
+            variant_all,
             func,
             blocks: vec![Vec::new()],
             terms: vec![None],
@@ -122,24 +128,25 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub(super) fn finish(mut self) -> (Function, Vec<(BlockId, usize, String)>, Vec<PendingClosure>, Vec<Diagnostic>) {
+    pub(super) fn finish(
+        mut self,
+    ) -> (
+        Function,
+        Vec<(BlockId, usize, String)>,
+        Vec<PendingClosure>,
+        Vec<Diagnostic>,
+    ) {
         let mut reachable = vec![false; self.blocks.len()];
-        if let Some(entry) = reachable.get_mut(0) {
-            *entry = true;
-        }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (idx, term) in self.terms.iter().enumerate() {
-                if !reachable.get(idx).copied().unwrap_or(false) {
-                    continue;
-                }
-                if let Some(t) = term {
+        if !reachable.is_empty() {
+            reachable[0] = true;
+            let mut worklist: Vec<usize> = vec![0];
+            while let Some(idx) = worklist.pop() {
+                if let Some(Some(t)) = self.terms.get(idx) {
                     for bb in term_targets(t) {
                         if let Some(slot) = reachable.get_mut(bb) {
                             if !*slot {
                                 *slot = true;
-                                changed = true;
+                                worklist.push(bb);
                             }
                         }
                     }
@@ -154,7 +161,10 @@ impl<'a> Builder<'a> {
                     self.set_term(Terminator::Ret(vec![]));
                 } else if span.is_some() {
                     let name = self.func.name.clone();
-                    self.ice_note(format!("function `{name}` can reach the end without returning a value"), span);
+                    self.ice_note(
+                        format!("function `{name}` can reach the end without returning a value"),
+                        span,
+                    );
                     self.set_term(Terminator::Ret(vec![]));
                 } else {
                     self.set_term(Terminator::Ret(vec![]));
@@ -179,12 +189,19 @@ impl<'a> Builder<'a> {
         let mut missing = Vec::new();
         let old_blocks = std::mem::take(&mut self.blocks);
         let old_terms = std::mem::take(&mut self.terms);
-        for (idx, (instrs, term)) in old_blocks.into_iter().zip(old_terms.into_iter()).enumerate() {
+        for (idx, (instrs, term)) in old_blocks
+            .into_iter()
+            .zip(old_terms.into_iter())
+            .enumerate()
+        {
             match term {
                 Some(t) => blocks.push(crate::instr::Block { instrs, term: t }),
                 None => {
                     missing.push(idx);
-                    blocks.push(crate::instr::Block { instrs, term: Terminator::Ret(vec![]) });
+                    blocks.push(crate::instr::Block {
+                        instrs,
+                        term: Terminator::Ret(vec![]),
+                    });
                 }
             }
         }
@@ -218,7 +235,11 @@ impl<'a> Builder<'a> {
         self.failed = true;
     }
 
-    pub(super) fn ice<T>(&mut self, msg: impl Into<String>, span: Option<Span>) -> Result<T, Diagnostic> {
+    pub(super) fn ice<T>(
+        &mut self,
+        msg: impl Into<String>,
+        span: Option<Span>,
+    ) -> Result<T, Diagnostic> {
         let mut d = Diagnostic::new(
             Code::E108,
             format!("internal compiler error: {}", msg.into()),
@@ -328,7 +349,11 @@ impl<'a> Builder<'a> {
                         self.func.locals[src as usize] = LirType::Array(want);
                     } else if Self::array_boxed_elem(&want) {
                         let out = self.erase_any_array(src, &want, span);
-                        self.emit(Instr::Copy { span, dst, src: out });
+                        self.emit(Instr::Copy {
+                            span,
+                            dst,
+                            src: out,
+                        });
                         return;
                     }
                 } else if !matches!(*have, LirType::Any)
@@ -339,7 +364,11 @@ impl<'a> Builder<'a> {
                         self.func.locals[src as usize] = LirType::Array(want);
                     } else {
                         let out = self.box_any_array(src, &have, span);
-                        self.emit(Instr::Copy { span, dst, src: out });
+                        self.emit(Instr::Copy {
+                            span,
+                            dst,
+                            src: out,
+                        });
                         return;
                     }
                 }
@@ -352,14 +381,26 @@ impl<'a> Builder<'a> {
             if let Some(pt) = self.precise_err.get(&src).cloned() {
                 self.precise_err.insert(dst, pt);
             }
-            let dto = matches!(self.func.locals.get(dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Error));
-            let sto = matches!(self.func.locals.get(src as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Error));
+            let dto = matches!(
+                self.func.locals.get(dst as usize),
+                Some(LirType::Obj(_))
+                    | Some(LirType::Str)
+                    | Some(LirType::Array(_))
+                    | Some(LirType::Error)
+            );
+            let sto = matches!(
+                self.func.locals.get(src as usize),
+                Some(LirType::Obj(_))
+                    | Some(LirType::Str)
+                    | Some(LirType::Array(_))
+                    | Some(LirType::Error)
+            );
             if dto && sto {
                 self.moved.insert(src);
             }
         }
-        let keep_source = self.func.locals.get(src as usize) == Some(&LirType::Any)
-            && self.source_is_bound(src);
+        let keep_source =
+            self.func.locals.get(src as usize) == Some(&LirType::Any) && self.source_is_bound(src);
         if self.emit_any_crossing(dst, src, span, keep_source) {
             return;
         }
@@ -370,14 +411,20 @@ impl<'a> Builder<'a> {
         if dst != src {
             let dto = matches!(
                 self.func.locals.get(dst as usize),
-                Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_))
+                Some(LirType::Obj(_))
+                    | Some(LirType::Str)
+                    | Some(LirType::Array(_))
+                    | Some(LirType::Enum(_))
             );
             // A named source keeps its reference for the destination to hold;
             // an unnamed temporary transfers its reference instead.
             let narrows_any = self.func.locals.get(src as usize) == Some(&LirType::Any)
                 && matches!(
                     self.func.locals.get(dst as usize),
-                    Some(LirType::Obj(_)) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)
+                    Some(LirType::Obj(_))
+                        | Some(LirType::Array(_))
+                        | Some(LirType::Enum(_))
+                        | Some(LirType::Closure)
                 );
             let keep_source = narrows_any && self.source_is_bound(src);
             if dto && !keep_source {
@@ -399,8 +446,8 @@ impl<'a> Builder<'a> {
             });
             return;
         }
-        let keep_source = self.func.locals.get(src as usize) == Some(&LirType::Any)
-            && self.source_is_bound(src);
+        let keep_source =
+            self.func.locals.get(src as usize) == Some(&LirType::Any) && self.source_is_bound(src);
         if self.emit_any_crossing(dst, src, span, keep_source) {
             return;
         }

@@ -29,6 +29,7 @@ pub fn lower_parallel(m: &A::Module, jobs: usize) -> Result<Module, Diagnostic> 
             })
             .collect(),
         diags: Vec::new(),
+        variant_all: BTreeMap::new(),
     };
     let expanded = l.expand_traits(m);
     let expanded = l.expand_inheritance(&expanded);
@@ -39,6 +40,7 @@ pub fn lower_parallel(m: &A::Module, jobs: usize) -> Result<Module, Diagnostic> 
     l.collect_consts(&expanded)?;
     l.collect_namespaces();
     l.link_members(&expanded)?;
+    l.build_variant_index();
     l.bodies_parallel(&expanded, jobs)?;
     l.synthesize_dtors();
     if let Some(d) = l.diags.into_iter().next() {
@@ -63,6 +65,7 @@ struct Shared<'a> {
     runtime_alias: &'a BTreeMap<String, String>,
     explicit_std_collections: bool,
     macro_fns: &'a BTreeSet<String>,
+    variant_all: &'a BTreeMap<String, Vec<(usize, usize)>>,
 }
 
 struct BodyOut {
@@ -74,12 +77,7 @@ struct BodyOut {
     result: Result<(), Diagnostic>,
 }
 
-fn lower_one(
-    s: &Shared<'_>,
-    supers: &BTreeMap<usize, usize>,
-    id: usize,
-    src: BodySrc,
-) -> BodyOut {
+fn lower_one(s: &Shared<'_>, supers: &BTreeMap<usize, usize>, id: usize, src: BodySrc) -> BodyOut {
     let prefix = s
         .module
         .functions
@@ -102,6 +100,7 @@ fn lower_one(
         s.runtime_alias,
         s.explicit_std_collections,
         s.macro_fns,
+        s.variant_all,
         id,
         prefix,
     );
@@ -149,7 +148,11 @@ fn lower_one(
 }
 
 impl Lower {
-    fn ingest(&mut self, queue: &mut Vec<(usize, BodySrc)>, mut out: BodyOut) -> Result<(), Diagnostic> {
+    fn ingest(
+        &mut self,
+        queue: &mut Vec<(usize, BodySrc)>,
+        mut out: BodyOut,
+    ) -> Result<(), Diagnostic> {
         self.out.functions[out.id] = out.func;
         self.diags.append(&mut out.diags);
         out.result?;
@@ -185,8 +188,7 @@ impl Lower {
                     let id = self.out.fn_index[&f.name];
                     queue.push((id, BodySrc::Fn(f)));
                 }
-                A::Decl::Class { name, members, .. }
-                | A::Decl::Struct { name, members, .. } => {
+                A::Decl::Class { name, members, .. } | A::Decl::Struct { name, members, .. } => {
                     for mem in members {
                         match &mem.node {
                             A::ClassMember::Method(f) => {
@@ -214,7 +216,9 @@ impl Lower {
                         }
                     }
                 }
-                A::Decl::Extension { target, members, .. } => {
+                A::Decl::Extension {
+                    target, members, ..
+                } => {
                     let tname = self
                         .ext_target_name(target, crate::instr::UNKNOWN_SPAN)
                         .unwrap_or_default();
@@ -249,6 +253,7 @@ impl Lower {
                     runtime_alias: &self.runtime_alias,
                     explicit_std_collections: self.explicit_std_collections,
                     macro_fns: &self.macro_fns,
+                    variant_all: &self.variant_all,
                 };
                 level
                     .into_par_iter()

@@ -51,22 +51,36 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    pub(super) fn lower_expr(&mut self, e: &A::Expr, span: Span) -> Result<(Local, Simple), Diagnostic> {
+    pub(super) fn lower_expr(
+        &mut self,
+        e: &A::Expr,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         match e {
-            A::Expr::Ident(n)  => self.lower_expr_ident(n, span),
-            A::Expr::This  => self.lower_expr_this(span),
-            A::Expr::Super  => self.lower_expr_super(span),
-            A::Expr::Bool(v)  => self.lower_expr_bool(v, span),
-            A::Expr::Null  => self.lower_expr_null(span),
-            A::Expr::Int(v)  => self.lower_expr_int(v, span),
-            A::Expr::Float(v)  => self.lower_expr_float(v, span),
-            A::Expr::Interp(parts)  => self.lower_expr_interp(parts, span),
-            A::Expr::Array(items)  => self.lower_expr_array(items, span),
-            A::Expr::UnsafeBlock(b)  => self.lower_expr_unsafe(b, span),
-            A::Expr::Record(fields)  => self.lower_expr_record(fields),
-            A::Expr::MapLiteral(entries)  => self.lower_map_literal(entries, span),
-            A::Expr::Await(_)  => self.lower_expr_await(span),
-            A::Expr::Propagate(inner)  => {
+            A::Expr::Ident(n) => self.lower_expr_ident(n, span),
+            A::Expr::This => self.lower_expr_this(span),
+            A::Expr::Super => self.lower_expr_super(span),
+            A::Expr::Bool(v) => self.lower_expr_bool(v, span),
+            A::Expr::Null => self.lower_expr_null(span),
+            A::Expr::Int(v) => self.lower_expr_int(v, span),
+            A::Expr::Float(v) => self.lower_expr_float(v, span),
+            A::Expr::Interp(parts) => self.lower_expr_interp(parts, span),
+            A::Expr::Array(items) => self.lower_expr_array(items, span),
+            A::Expr::Bytes(bytes) => {
+                let items: Vec<A::ArrayElem> = bytes
+                    .iter()
+                    .map(|b| A::ArrayElem {
+                        spread: false,
+                        expr: A::Spanned { node: A::Expr::Int(i128::from(*b)), span },
+                    })
+                    .collect();
+                self.lower_expr_array(&items, span)
+            }
+            A::Expr::UnsafeBlock(b) => self.lower_expr_unsafe(b, span),
+            A::Expr::Record(fields) => self.lower_expr_record(fields),
+            A::Expr::MapLiteral(entries) => self.lower_map_literal(entries, span),
+            A::Expr::Await(_) => self.lower_expr_await(span),
+            A::Expr::Propagate(inner) => {
                 if self.collect_sink.is_some() {
                     return self.fail(self.err(
                         Code::E108,
@@ -76,9 +90,11 @@ impl<'a> Builder<'a> {
                 }
                 self.lower_propagate(inner, span)
             }
-            A::Expr::Coalesce { lhs, rhs }  => self.lower_coalesce(lhs, rhs, span),
-            A::Expr::OptChain { base, field }  => self.lower_opt_access(base, field, &[], false, span),
-            A::Expr::OptCall { base, field, args }  => {
+            A::Expr::Coalesce { lhs, rhs } => self.lower_coalesce(lhs, rhs, span),
+            A::Expr::OptChain { base, field } => {
+                self.lower_opt_access(base, field, &[], false, span)
+            }
+            A::Expr::OptCall { base, field, args } => {
                 if self.collect_sink.is_some() && self.method_may_throw(base, field) {
                     return self.fail(self.err(
                         Code::E108,
@@ -88,21 +104,31 @@ impl<'a> Builder<'a> {
                 }
                 self.lower_opt_access(base, field, args, true, span)
             }
-            A::Expr::Switch { scrutinee, cases, default }  => self.lower_expr_switch(scrutinee, cases, default, span),
-            A::Expr::Tuple(items)  => self.lower_expr_tuple(items, span),
-            A::Expr::TupleGet { base, index }  => self.lower_expr_tuple_get(base, index, span),
-            A::Expr::Binary { op, lhs, rhs }  => self.lower_binary(*op, lhs, rhs, span),
-            A::Expr::Unary { op, rhs } if matches!(op, A::UnOp::PreInc | A::UnOp::PreDec)  => self.lower_expr_preinc(op, rhs, span),
-            A::Expr::Postfix { op, expr }  => self.lower_expr_postfix(op, expr, span),
-            A::Expr::Unary { op, rhs }  => self.lower_expr_unary(op, rhs, span),
-            A::Expr::Ternary { cond, then, otherwise }  => self.lower_expr_ternary(cond, then, otherwise, span),
-            A::Expr::Range { lo, hi, inclusive }  => self.lower_expr_range(lo, hi, inclusive, span),
+            A::Expr::Switch {
+                scrutinee,
+                cases,
+                default,
+            } => self.lower_expr_switch(scrutinee, cases, default, span),
+            A::Expr::Tuple(items) => self.lower_expr_tuple(items, span),
+            A::Expr::TupleGet { base, index } => self.lower_expr_tuple_get(base, index, span),
+            A::Expr::Binary { op, lhs, rhs } => self.lower_binary(*op, lhs, rhs, span),
+            A::Expr::Unary { op, rhs } if matches!(op, A::UnOp::PreInc | A::UnOp::PreDec) => {
+                self.lower_expr_preinc(op, rhs, span)
+            }
+            A::Expr::Postfix { op, expr } => self.lower_expr_postfix(op, expr, span),
+            A::Expr::Unary { op, rhs } => self.lower_expr_unary(op, rhs, span),
+            A::Expr::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => self.lower_expr_ternary(cond, then, otherwise, span),
+            A::Expr::Range { lo, hi, inclusive } => self.lower_expr_range(lo, hi, inclusive, span),
             A::Expr::Call {
                 callee,
                 type_args,
                 args,
                 trailing,
-            }  => {
+            } => {
                 if self.collect_sink.is_some() && self.call_throws(callee, span)? {
                     return self.fail(self.err(
                         Code::E108,
@@ -112,7 +138,11 @@ impl<'a> Builder<'a> {
                 }
                 self.lower_expr_call(callee, type_args, args, trailing, span)
             }
-            A::Expr::New { target, type_args, args }  => {
+            A::Expr::New {
+                target,
+                type_args,
+                args,
+            } => {
                 if self.collect_sink.is_some() && self.new_throws(target) {
                     return self.fail(self.err(
                         Code::E108,
@@ -123,7 +153,8 @@ impl<'a> Builder<'a> {
                 let specialized = self.specialized_new_target(target, type_args, args);
                 let (obj, s) = self.lower_new(&specialized, args, span)?;
                 if specialized == *target && !type_args.is_empty() {
-                    let targs: Vec<LirType> = type_args.iter().map(|t| self.resolve_here(t)).collect();
+                    let targs: Vec<LirType> =
+                        type_args.iter().map(|t| self.resolve_here(t)).collect();
                     if !targs.iter().any(|t| {
                         matches!(t, LirType::Obj(n)
                             if !self.module.class_index.contains_key(n)
@@ -134,8 +165,8 @@ impl<'a> Builder<'a> {
                 }
                 Ok((obj, s))
             }
-            A::Expr::Index { base, index }  => self.lower_expr_index(base, index, span),
-            A::Expr::Member { base, field }  => self.lower_expr_member(base, field, span),
+            A::Expr::Index { base, index } => self.lower_expr_index(base, index, span),
+            A::Expr::Member { base, field } => self.lower_expr_member(base, field, span),
             A::Expr::ImplicitMember(path) => {
                 let vname = path.last().cloned().unwrap_or_default();
                 self.fail(self.err(
@@ -144,9 +175,9 @@ impl<'a> Builder<'a> {
                     span,
                 ))
             }
-            A::Expr::Cast { expr, ty }  => self.lower_expr_cast(expr, ty, span),
-            A::Expr::Is { base, target }  => self.lower_expr_is(base, target, span),
-            A::Expr::Macro { name, args, .. }  => self.lower_macro(name, args, span),
+            A::Expr::Cast { expr, ty } => self.lower_expr_cast(expr, ty, span),
+            A::Expr::Is { base, target } => self.lower_expr_is(base, target, span),
+            A::Expr::Macro { name, args, .. } => self.lower_macro(name, args, span),
             A::Expr::Closure {
                 decay,
                 is_async,
@@ -154,8 +185,9 @@ impl<'a> Builder<'a> {
                 ret,
                 throws,
                 body,
-            }  => {
-                let out = self.lower_expr_closure(decay, is_async, params, ret, throws, body, span)?;
+            } => {
+                let out =
+                    self.lower_expr_closure(decay, is_async, params, ret, throws, body, span)?;
                 self.closure_throws.insert(out.0, *throws);
                 Ok(out)
             }
@@ -164,7 +196,11 @@ impl<'a> Builder<'a> {
 
     fn type_hint(&self, e: &A::Expr) -> Option<LirType> {
         match e {
-            A::Expr::Int(v) => Some(if *v > i64::MAX as i128 { LirType::U64 } else { LirType::I64 }),
+            A::Expr::Int(v) => Some(if *v > i64::MAX as i128 {
+                LirType::U64
+            } else {
+                LirType::I64
+            }),
             A::Expr::Float(_) => Some(LirType::F64(FloatKind::Strict)),
             A::Expr::Bool(_) => Some(LirType::Bool),
             A::Expr::Interp(_) => Some(LirType::Str),
@@ -233,7 +269,8 @@ impl<'a> Builder<'a> {
         }
         let mut out = Vec::with_capacity(targs.len());
         for t in targs {
-            if t.fn_sig.is_some() || !t.tuple.is_empty() || !t.args.is_empty() || t.path.is_empty() {
+            if t.fn_sig.is_some() || !t.tuple.is_empty() || !t.args.is_empty() || t.path.is_empty()
+            {
                 return None;
             }
             let name = t.path.last().map(String::as_str).unwrap_or("");
@@ -306,110 +343,137 @@ impl<'a> Builder<'a> {
         }
     }
 
-    pub(super) fn lower_expr_ident(&mut self, n: &String, span: Span) -> Result<(Local, Simple), Diagnostic> {
+    pub(super) fn lower_expr_ident(
+        &mut self,
+        n: &String,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         match self.lookup(n) {
-        Some((l, s, _)) => Ok((l, s)),
-        None => match self.mod_const_emit(n, span) {
-            Some(v) => Ok(v),
-            None => match self.variant_of(n) {
-            Some((enu, vi)) => {
-                let arity = self.module.enums[enu].variants[vi].payload.len();
-                if arity != 0 {
-                    return self.fail(self.err(
-                        Code::E108,
-                        format!("variant `{n}` takes {arity} payload args, use `{n}(...)`"),
-                        span,
-                    ));
-                }
-                let dst = self.local(LirType::Enum(enu));
-                self.emit(Instr::EnumNew { span, 
-                    dst,
-                    enu,
-                    variant: vi,
-                    payload: Vec::new(),
-                });
-                Ok((dst, Simple::Other))
-            }
-            None => Err(self.unknown_name(n, span)),
+            Some((l, s, _)) => Ok((l, s)),
+            None => match self.mod_const_emit(n, span) {
+                Some(v) => Ok(v),
+                None => match self.variant_of(n) {
+                    Some((enu, vi)) => {
+                        let arity = self.module.enums[enu].variants[vi].payload.len();
+                        if arity != 0 {
+                            return self.fail(self.err(
+                                Code::E108,
+                                format!("variant `{n}` takes {arity} payload args, use `{n}(...)`"),
+                                span,
+                            ));
+                        }
+                        let dst = self.local(LirType::Enum(enu));
+                        self.emit(Instr::EnumNew {
+                            span,
+                            dst,
+                            enu,
+                            variant: vi,
+                            payload: Vec::new(),
+                        });
+                        Ok((dst, Simple::Other))
+                    }
+                    None => Err(self.unknown_name(n, span)),
+                },
             },
-        },
-    }
+        }
     }
 
     pub(super) fn lower_expr_this(&mut self, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
         let slf = self.self_local;
         let alias = self.this_alias;
-        slf.or(alias).map(|l| (l, Simple::Other)).ok_or_else(|| {
-            self.err(Code::E108, "`this` outside method", span)
-        })
-
+        slf.or(alias)
+            .map(|l| (l, Simple::Other))
+            .ok_or_else(|| self.err(Code::E108, "`this` outside method", span))
     }
 
     pub(super) fn lower_expr_super(&mut self, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
         let slf = self.self_local;
         let alias = self.this_alias;
-        slf.or(alias).map(|l| (l, Simple::Other)).ok_or_else(|| {
-            self.err(Code::E108, "`super` used outside of a class method", span)
-        })
-
+        slf.or(alias)
+            .map(|l| (l, Simple::Other))
+            .ok_or_else(|| self.err(Code::E108, "`super` used outside of a class method", span))
     }
 
-    pub(super) fn lower_expr_bool(&mut self, v: &bool, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_bool(
+        &mut self,
+        v: &bool,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let dst = self.local(LirType::Bool);
-        self.emit(Instr::Const { span, 
+        self.emit(Instr::Const {
+            span,
             dst,
             lit: Lit::Bool(*v),
         });
         Ok((dst, Simple::Other))
-
     }
 
     pub(super) fn lower_expr_null(&mut self, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
         let dst = self.local(LirType::Null);
-        self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Null,
+        });
         Ok((dst, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_int(&mut self, v: &i128, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_int(
+        &mut self,
+        v: &i128,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         if *v < i64::MIN as i128 || *v > u64::MAX as i128 {
-            return self.fail(self.err(Code::E306, "integer literal exceeds the 64-bit range", span));
+            return self.fail(self.err(
+                Code::E306,
+                "integer literal exceeds the 64-bit range",
+                span,
+            ));
         }
         if *v > i64::MAX as i128 {
             let dst = self.local(LirType::U64);
-            self.emit(Instr::Const { span, dst, lit: Lit::UInt(*v as u64) });
+            self.emit(Instr::Const {
+                span,
+                dst,
+                lit: Lit::UInt(*v as u64),
+            });
             return Ok((dst, Simple::UInt));
         }
         let dst = self.local(LirType::I64);
-        self.emit(Instr::Const { span, dst, lit: Lit::Int(*v as i64) });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Int(*v as i64),
+        });
         Ok((dst, Simple::Int))
-
     }
 
-    pub(super) fn lower_expr_float(&mut self, v: &f64, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_float(
+        &mut self,
+        v: &f64,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let dst = self.local(LirType::F64(FloatKind::Strict));
-        self.emit(Instr::Const { span, 
+        self.emit(Instr::Const {
+            span,
             dst,
             lit: Lit::Float(*v, FloatKind::Strict),
         });
         Ok((dst, Simple::Strict))
-
     }
 
-    pub(super) fn lower_expr_interp(&mut self, parts: &Vec<A::InterpPart>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_interp(
+        &mut self,
+        parts: &Vec<A::InterpPart>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let mut acc: Option<Local> = None;
         for p in parts {
             let s = match p {
                 A::InterpPart::Text(t) => {
                     let dst = self.local(LirType::Str);
-                    self.emit(Instr::Const { span, 
+                    self.emit(Instr::Const {
+                        span,
                         dst,
                         lit: Lit::Str(t.clone()),
                     });
@@ -427,7 +491,12 @@ impl<'a> Builder<'a> {
                 None => s,
                 Some(a) => {
                     let dst = self.local(LirType::Str);
-                    self.emit(Instr::Concat { span,  dst, lhs: a, rhs: s });
+                    self.emit(Instr::Concat {
+                        span,
+                        dst,
+                        lhs: a,
+                        rhs: s,
+                    });
                     dst
                 }
             });
@@ -435,17 +504,20 @@ impl<'a> Builder<'a> {
         let dst = self.local(LirType::Str);
         match acc {
             Some(a) => self.emit_copy(dst, a, span),
-            None => self.emit(Instr::Const { span, 
+            None => self.emit(Instr::Const {
+                span,
                 dst,
                 lit: Lit::Str(String::new()),
             }),
         }
         Ok((dst, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_array(&mut self, items: &Vec<A::ArrayElem>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_array(
+        &mut self,
+        items: &Vec<A::ArrayElem>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let forced = self.array_elem_hint.take();
         let mut elem_ty = forced.clone().unwrap_or(LirType::Any);
         let mut lowered: Vec<(Option<Local>, Local, Span)> = Vec::with_capacity(items.len());
@@ -454,9 +526,7 @@ impl<'a> Builder<'a> {
             if forced.is_some() && self.records.contains_key(&v) {
                 v = self.record_to_str(v, i.expr.span);
             }
-            if forced.is_some()
-                && matches!(self.func.locals.get(v as usize), Some(LirType::Str))
-            {
+            if forced.is_some() && matches!(self.func.locals.get(v as usize), Some(LirType::Str)) {
                 let empty = self.local(LirType::Str);
                 self.emit(Instr::Const {
                     span: i.expr.span,
@@ -474,7 +544,13 @@ impl<'a> Builder<'a> {
             }
             self.deny_tuple(v, "in an array literal", i.expr.span)?;
             if i.spread {
-                match self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any) {
+                match self
+                    .func
+                    .locals
+                    .get(v as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any)
+                {
                     LirType::Array(inner) => {
                         if forced.is_none() && elem_ty == LirType::Any && *inner != LirType::Any {
                             elem_ty = (*inner).clone();
@@ -504,12 +580,22 @@ impl<'a> Builder<'a> {
         }
         let es = elem_size(&elem_ty);
         let cap = lowered.iter().filter(|(s, _, _)| s.is_some()).count();
-        self.emit(Instr::ArrayNew { span, dst, cap, elem_size: es });
+        self.emit(Instr::ArrayNew {
+            span,
+            dst,
+            cap,
+            elem_size: es,
+        });
         for (slot, v, s) in lowered {
             match slot {
                 Some(_) => {
                     let v = self.coerce_to_slot(v, &elem_ty, s);
-                    self.emit(Instr::ArrayPush { span, arr: dst, value: v, elem_size: es });
+                    self.emit(Instr::ArrayPush {
+                        span,
+                        arr: dst,
+                        value: v,
+                        elem_size: es,
+                    });
                 }
                 None => {
                     let zero = self.const_int(0, s);
@@ -518,23 +604,30 @@ impl<'a> Builder<'a> {
             }
         }
         Ok((dst, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_unsafe(&mut self, b: &A::Block, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_unsafe(
+        &mut self,
+        b: &A::Block,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         self.unsafe_depth += 1;
         let r = self.lower_block(b);
         self.unsafe_depth -= 1;
         r?;
         let dst = self.local(LirType::Null);
-        self.emit(Instr::Const { span,  dst, lit: Lit::Null });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Null,
+        });
         Ok((dst, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_record(&mut self, fields: &Vec<A::RecordEntry>) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_record(
+        &mut self,
+        fields: &Vec<A::RecordEntry>,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let mut seen = BTreeSet::new();
         let mut tys = Vec::with_capacity(fields.len());
         let mut named: Vec<(String, Local)> = Vec::with_capacity(fields.len());
@@ -570,29 +663,29 @@ impl<'a> Builder<'a> {
         let marker = self.local(LirType::Tuple(tys));
         self.records.insert(marker, named);
         Ok((marker, Simple::Other))
-
     }
 
     pub(super) fn lower_expr_await(&mut self, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
         self.fail(self.err(Code::E108, "stray `await` after async expansion", span))
-
     }
 
-    pub(super) fn lower_expr_switch(&mut self, scrutinee: &Box<A::Spanned<A::Expr>>, cases: &Vec<A::SwitchExprCase>, default: &Option<A::SwitchExprBody>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_switch(
+        &mut self,
+        scrutinee: &Box<A::Spanned<A::Expr>>,
+        cases: &Vec<A::SwitchExprCase>,
+        default: &Option<A::SwitchExprBody>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         self.lower_switch_expr(&scrutinee.node, scrutinee.span, cases, default, span)
-
     }
 
-    pub(super) fn lower_expr_tuple(&mut self, items: &Vec<A::Spanned<A::Expr>>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_tuple(
+        &mut self,
+        items: &Vec<A::Spanned<A::Expr>>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         if items.len() < 2 {
-            return self.fail(self.err(
-                Code::E108,
-                "tuple needs at least 2 elements",
-                span,
-            ));
+            return self.fail(self.err(Code::E108, "tuple needs at least 2 elements", span));
         }
         let mut elems = Vec::with_capacity(items.len());
         let mut tys = Vec::with_capacity(items.len());
@@ -605,15 +698,20 @@ impl<'a> Builder<'a> {
         let marker = self.local(LirType::Tuple(tys));
         self.tuples.insert(marker, elems);
         Ok((marker, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_tuple_get(&mut self, base: &Box<A::Spanned<A::Expr>>, index: &usize, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_tuple_get(
+        &mut self,
+        base: &Box<A::Spanned<A::Expr>>,
+        index: &usize,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let (b, _) = self.lower_expr(&base.node, base.span)?;
-        let elems = self.tuples.get(&b).cloned().ok_or_else(|| {
-            self.err(Code::E108, "tuple index on non-tuple value", base.span)
-        })?;
+        let elems = self
+            .tuples
+            .get(&b)
+            .cloned()
+            .ok_or_else(|| self.err(Code::E108, "tuple index on non-tuple value", base.span))?;
         let arity = elems.len();
         let elem_ty = match self.func.locals.get(b as usize).cloned() {
             Some(LirType::Tuple(tys)) => tys.get(*index).cloned().unwrap_or(LirType::Any),
@@ -629,25 +727,38 @@ impl<'a> Builder<'a> {
         let dst = self.local(elem_ty);
         self.emit_copy(dst, src, span);
         Ok((dst, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_preinc(&mut self, op: &A::UnOp, rhs: &Box<A::Spanned<A::Expr>>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_preinc(
+        &mut self,
+        op: &A::UnOp,
+        rhs: &Box<A::Spanned<A::Expr>>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let delta = if matches!(op, A::UnOp::PreInc) { 1 } else { -1 };
         self.lower_incdec(&rhs.node, rhs.span, delta, false, span)
-
     }
 
-    pub(super) fn lower_expr_postfix(&mut self, op: &A::PostfixOp, expr: &Box<A::Spanned<A::Expr>>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
-        let delta = if matches!(op, A::PostfixOp::PostInc) { 1 } else { -1 };
+    pub(super) fn lower_expr_postfix(
+        &mut self,
+        op: &A::PostfixOp,
+        expr: &Box<A::Spanned<A::Expr>>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        let delta = if matches!(op, A::PostfixOp::PostInc) {
+            1
+        } else {
+            -1
+        };
         self.lower_incdec(&expr.node, expr.span, delta, true, span)
-
     }
 
-    pub(super) fn lower_expr_unary(&mut self, op: &A::UnOp, rhs: &Box<A::Spanned<A::Expr>>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_unary(
+        &mut self,
+        op: &A::UnOp,
+        rhs: &Box<A::Spanned<A::Expr>>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let (v, s) = self.lower_expr(&rhs.node, rhs.span)?;
         self.deny_tuple(v, "in a unary operation", rhs.span)?;
         if op == &A::UnOp::Neg {
@@ -666,9 +777,14 @@ impl<'a> Builder<'a> {
                     Simple::Fast => NumKind::Float(FloatKind::Fast),
                     Simple::Other => NumKind::Int,
                 };
-                self.emit(Instr::Neg { span,  kind, dst, src: v });
+                self.emit(Instr::Neg {
+                    span,
+                    kind,
+                    dst,
+                    src: v,
+                });
             }
-            A::UnOp::Not => self.emit(Instr::Not { span,  dst, src: v }),
+            A::UnOp::Not => self.emit(Instr::Not { span, dst, src: v }),
             A::UnOp::BitNot => {
                 let vty = self.func.locals[v as usize].clone();
                 if vty != LirType::I64 && vty != LirType::U64 {
@@ -680,10 +796,23 @@ impl<'a> Builder<'a> {
                 }
                 let unsigned = vty == LirType::U64;
                 let mask = self.local(vty.clone());
-                self.emit(Instr::Const { span, dst: mask, lit: if unsigned { Lit::UInt(u64::MAX) } else { Lit::Int(-1) } });
-                self.emit(Instr::Arith { span,
+                self.emit(Instr::Const {
+                    span,
+                    dst: mask,
+                    lit: if unsigned {
+                        Lit::UInt(u64::MAX)
+                    } else {
+                        Lit::Int(-1)
+                    },
+                });
+                self.emit(Instr::Arith {
+                    span,
                     op: ArithOp::BitXor,
-                    kind: if unsigned { NumKind::UInt } else { NumKind::Int },
+                    kind: if unsigned {
+                        NumKind::UInt
+                    } else {
+                        NumKind::Int
+                    },
                     dst,
                     lhs: v,
                     rhs: mask,
@@ -691,21 +820,13 @@ impl<'a> Builder<'a> {
             }
             A::UnOp::AddrOf => {
                 if self.unsafe_depth == 0 {
-                    return self.fail(self.err(
-                        Code::E202,
-                        "address-of needs `unsafe`",
-                        span,
-                    ));
+                    return self.fail(self.err(Code::E202, "address-of needs `unsafe`", span));
                 }
                 if !matches!(&rhs.node, A::Expr::Ident(_)) {
-                    return self.fail(self.err(
-                        Code::E108,
-                        "address-of needs a local",
-                        rhs.span,
-                    ));
+                    return self.fail(self.err(Code::E108, "address-of needs a local", rhs.span));
                 }
                 let dst = self.local(LirType::Pointer(Box::new(LirType::Any)));
-                self.emit(Instr::AddrOf { span,  dst, src: v });
+                self.emit(Instr::AddrOf { span, dst, src: v });
                 return Ok((dst, Simple::Other));
             }
             A::UnOp::Deref => {
@@ -716,10 +837,20 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 }
-                let pty = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+                let pty = self
+                    .func
+                    .locals
+                    .get(v as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any);
                 let scalar = self.pointer_scalar(&pty, span)?;
                 let dst = self.local(scalar.clone());
-                self.emit(Instr::PtrLoad { span, dst, ptr: v, volatile: false });
+                self.emit(Instr::PtrLoad {
+                    span,
+                    dst,
+                    ptr: v,
+                    volatile: false,
+                });
                 return Ok((dst, simple_of(&scalar)));
             }
             A::UnOp::PreInc | A::UnOp::PreDec => {
@@ -727,17 +858,22 @@ impl<'a> Builder<'a> {
             }
         }
         Ok((dst, s))
-
     }
 
-    pub(super) fn lower_expr_ternary(&mut self, cond: &Box<A::Spanned<A::Expr>>, then: &Box<A::Spanned<A::Expr>>, otherwise: &Box<A::Spanned<A::Expr>>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_ternary(
+        &mut self,
+        cond: &Box<A::Spanned<A::Expr>>,
+        then: &Box<A::Spanned<A::Expr>>,
+        otherwise: &Box<A::Spanned<A::Expr>>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let (c, _) = self.lower_expr(&cond.node, cond.span)?;
         self.deny_tuple(c, "as a ternary condition", cond.span)?;
         let tbb = self.new_block();
         let ebb = self.new_block();
         let merge = self.new_block();
-        self.set_term(Terminator::BrIf { span, 
+        self.set_term(Terminator::BrIf {
+            span,
             cond: c,
             then_bb: tbb,
             else_bb: ebb,
@@ -760,11 +896,15 @@ impl<'a> Builder<'a> {
         }
         self.set_current(merge);
         Ok((dst, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_range(&mut self, lo: &Box<A::Spanned<A::Expr>>, hi: &Box<A::Spanned<A::Expr>>, inclusive: &bool, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_range(
+        &mut self,
+        lo: &Box<A::Spanned<A::Expr>>,
+        hi: &Box<A::Spanned<A::Expr>>,
+        inclusive: &bool,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let (a, _) = self.lower_expr(&lo.node, lo.span)?;
         self.deny_tuple(a, "as a range bound", lo.span)?;
         let (b, _) = self.lower_expr(&hi.node, hi.span)?;
@@ -775,34 +915,36 @@ impl<'a> Builder<'a> {
             LirType::I64 => a,
             LirType::Any => self.unbox_to_int(a, lo.span),
             _ => {
-                return self.fail(self.err(
-                    Code::E108,
-                    "range bounds must be ints",
-                    lo.span,
-                ));
+                return self.fail(self.err(Code::E108, "range bounds must be ints", lo.span));
             }
         };
         let bi = match tb {
             LirType::I64 => b,
             LirType::Any => self.unbox_to_int(b, hi.span),
             _ => {
-                return self.fail(self.err(
-                    Code::E108,
-                    "range bounds must be ints",
-                    hi.span,
-                ));
+                return self.fail(self.err(Code::E108, "range bounds must be ints", hi.span));
             }
         };
         let incl = self.local(LirType::Bool);
-        self.emit(Instr::Const { span, dst: incl, lit: Lit::Bool(*inclusive) });
+        self.emit(Instr::Const {
+            span,
+            dst: incl,
+            lit: Lit::Bool(*inclusive),
+        });
         let step = self.const_int(1, span);
         let marker = self.local(LirType::Range);
         self.ranges.insert(marker, (ai, bi, incl, step));
         Ok((marker, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_call(&mut self, callee: &Box<A::Spanned<A::Expr>>, type_args: &Vec<A::Type>, args: &Vec<A::CallArg>, trailing: &Option<A::Block>, span: Span) -> Result<(Local, Simple), Diagnostic> {
+    pub(super) fn lower_expr_call(
+        &mut self,
+        callee: &Box<A::Spanned<A::Expr>>,
+        type_args: &Vec<A::Type>,
+        args: &Vec<A::CallArg>,
+        trailing: &Option<A::Block>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         if let Some(block) = trailing {
             if let Some((params, param, elem, mut all)) = self.collect_target(callee, args, span)? {
                 let (arr, slots) = self.lower_collect_block(block, elem, &param, &params, span)?;
@@ -823,10 +965,21 @@ impl<'a> Builder<'a> {
         self.lower_call(callee, type_args, args, span)
     }
 
-    fn push_block_arg(&mut self, all: &mut Vec<A::CallArg>, name: String, local: Local, span: Span) {
+    fn push_block_arg(
+        &mut self,
+        all: &mut Vec<A::CallArg>,
+        name: String,
+        local: Local,
+        span: Span,
+    ) {
         let tmp = format!("$block{}", self.synth_seq);
         self.synth_seq += 1;
-        let ty = self.func.locals.get(local as usize).cloned().unwrap_or(LirType::Any);
+        let ty = self
+            .func
+            .locals
+            .get(local as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         self.def(tmp.clone(), local, Simple::Other, ty);
         all.push(A::CallArg {
             name: Some(name),
@@ -837,12 +990,21 @@ impl<'a> Builder<'a> {
         });
     }
 
-    fn call_throws(&mut self, callee: &A::Spanned<A::Expr>, span: Span) -> Result<bool, Diagnostic> {
+    fn call_throws(
+        &mut self,
+        callee: &A::Spanned<A::Expr>,
+        span: Span,
+    ) -> Result<bool, Diagnostic> {
         let _ = span;
         match &callee.node {
             A::Expr::Ident(n) => {
                 if let Some((l, _, _)) = self.lookup(n) {
-                    let ty = self.func.locals.get(l as usize).cloned().unwrap_or(LirType::Any);
+                    let ty = self
+                        .func
+                        .locals
+                        .get(l as usize)
+                        .cloned()
+                        .unwrap_or(LirType::Any);
                     if matches!(ty, LirType::Closure) {
                         return Ok(self.closure_throws.get(&l).copied().unwrap_or(true));
                     }
@@ -853,7 +1015,12 @@ impl<'a> Builder<'a> {
                 } else {
                     n.clone()
                 };
-                Ok(self.module.fn_index.get(&q).map(|id| self.module.functions[*id].throws).unwrap_or(false))
+                Ok(self
+                    .module
+                    .fn_index
+                    .get(&q)
+                    .map(|id| self.module.functions[*id].throws)
+                    .unwrap_or(false))
             }
             A::Expr::Member { base, field } => {
                 if matches!(base.node, A::Expr::Super) {
@@ -955,7 +1122,7 @@ impl<'a> Builder<'a> {
             A::Expr::Int(_) => Some(LirType::I64),
             A::Expr::Bool(_) => Some(LirType::Bool),
             A::Expr::Float(_) => Some(LirType::F64(FloatKind::Strict)),
-            A::Expr::Array(_) => Some(LirType::Array(Box::new(LirType::Any))),
+            A::Expr::Array(_) | A::Expr::Bytes(_) => Some(LirType::Array(Box::new(LirType::Any))),
             _ => None,
         }
     }
@@ -965,7 +1132,8 @@ impl<'a> Builder<'a> {
         callee: &A::Spanned<A::Expr>,
         args: &[A::CallArg],
         span: Span,
-    ) -> Result<Option<(BTreeMap<String, LirType>, String, LirType, Vec<A::CallArg>)>, Diagnostic> {
+    ) -> Result<Option<(BTreeMap<String, LirType>, String, LirType, Vec<A::CallArg>)>, Diagnostic>
+    {
         let q = match &callee.node {
             A::Expr::Ident(n) => match self.module.fn_index.get(n) {
                 Some(id) => self.module.functions[*id].name.clone(),
@@ -1013,7 +1181,10 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        if args.iter().any(|a| a.name.as_deref() == Some(pname.as_str())) {
+        if args
+            .iter()
+            .any(|a| a.name.as_deref() == Some(pname.as_str()))
+        {
             return self.fail(self.err(
                 Code::E108,
                 format!("`{pname}` is already provided; remove it or the trailing block"),
@@ -1032,7 +1203,12 @@ impl<'a> Builder<'a> {
                 }
             };
             let (v, simple) = self.lower_call_arg(declared, a)?;
-            let ty = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+            let ty = self
+                .func
+                .locals
+                .get(v as usize)
+                .cloned()
+                .unwrap_or(LirType::Any);
             let tmp = format!("$head{}", self.synth_seq);
             self.synth_seq += 1;
             self.def(tmp.clone(), v, simple, ty);
@@ -1047,15 +1223,24 @@ impl<'a> Builder<'a> {
         Ok(Some((arrays, pname.clone(), final_elem, head)))
     }
 
-    pub(super) fn lower_expr_index(&mut self, base: &Box<A::Spanned<A::Expr>>, index: &Box<A::Spanned<A::Expr>>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_index(
+        &mut self,
+        base: &Box<A::Spanned<A::Expr>>,
+        index: &Box<A::Spanned<A::Expr>>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let (arr, _) = self.lower_expr(&base.node, base.span)?;
         self.deny_tuple(arr, "as an index base", base.span)?;
         let (ix, _) = self.lower_expr(&index.node, index.span)?;
         if self.ranges.get(&ix).is_none() {
             self.deny_tuple(ix, "as an index", index.span)?;
         }
-        let base_ty = self.func.locals.get(arr as usize).cloned().unwrap_or(LirType::Any);
+        let base_ty = self
+            .func
+            .locals
+            .get(arr as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         if matches!(base_ty, LirType::Obj(_)) && self.ranges.get(&ix).is_none() {
             return self.lower_op_hook(
                 arr,
@@ -1067,39 +1252,82 @@ impl<'a> Builder<'a> {
             );
         }
         if let Some((rlo, rhi, rincl, _)) = self.ranges.get(&ix).cloned() {
-            let base_ty = self.func.locals.get(arr as usize).cloned().unwrap_or(LirType::Any);
+            let base_ty = self
+                .func
+                .locals
+                .get(arr as usize)
+                .cloned()
+                .unwrap_or(LirType::Any);
             match base_ty {
                 LirType::Array(inner) => {
                     let elem = (*inner).clone();
                     let es = elem_size(&elem);
-                    let retain = matches!(elem, LirType::Str | LirType::Obj(_) | LirType::Array(_) | LirType::Enum(_) | LirType::Any) as i64;
+                    let retain = matches!(
+                        elem,
+                        LirType::Str
+                            | LirType::Obj(_)
+                            | LirType::Array(_)
+                            | LirType::Enum(_)
+                            | LirType::Any
+                    ) as i64;
                     let dst = self.local(LirType::Array(Box::new(elem)));
                     let incl_flag = self.local(LirType::I64);
                     let t_bb = self.new_block();
                     let f_bb = self.new_block();
                     let m_bb = self.new_block();
-                    self.set_term(Terminator::BrIf { span, cond: rincl, then_bb: t_bb, else_bb: f_bb });
+                    self.set_term(Terminator::BrIf {
+                        span,
+                        cond: rincl,
+                        then_bb: t_bb,
+                        else_bb: f_bb,
+                    });
                     self.set_current(t_bb);
-                    self.emit(Instr::Const { span, dst: incl_flag, lit: Lit::Int(1) });
+                    self.emit(Instr::Const {
+                        span,
+                        dst: incl_flag,
+                        lit: Lit::Int(1),
+                    });
                     self.set_term(Terminator::Br(m_bb));
                     self.set_current(f_bb);
-                    self.emit(Instr::Const { span, dst: incl_flag, lit: Lit::Int(0) });
+                    self.emit(Instr::Const {
+                        span,
+                        dst: incl_flag,
+                        lit: Lit::Int(0),
+                    });
                     self.set_term(Terminator::Br(m_bb));
                     self.set_current(m_bb);
                     let es_arg = self.const_int(es as i64, span);
                     let retain_arg = self.const_int(retain, span);
-                    self.emit(Instr::Call { span, dsts: vec![dst], err: None, target: CallTarget::Builtin("__rnx_array_slice".to_string()), args: vec![arr, rlo, rhi, incl_flag, es_arg, retain_arg] });
+                    self.emit(Instr::Call {
+                        span,
+                        dsts: vec![dst],
+                        err: None,
+                        target: CallTarget::Builtin("__rnx_array_slice".to_string()),
+                        args: vec![arr, rlo, rhi, incl_flag, es_arg, retain_arg],
+                    });
                     return Ok((dst, Simple::Other));
                 }
                 LirType::Str => {
                     let end = self.local(LirType::I64);
                     let one = self.const_int(1, span);
                     let end_plus = self.local(LirType::I64);
-                    self.emit(Instr::Arith { span, op: ArithOp::Add, kind: NumKind::Int, dst: end_plus, lhs: rhi, rhs: one });
+                    self.emit(Instr::Arith {
+                        span,
+                        op: ArithOp::Add,
+                        kind: NumKind::Int,
+                        dst: end_plus,
+                        lhs: rhi,
+                        rhs: one,
+                    });
                     let t_bb = self.new_block();
                     let f_bb = self.new_block();
                     let m_bb = self.new_block();
-                    self.set_term(Terminator::BrIf { span, cond: rincl, then_bb: t_bb, else_bb: f_bb });
+                    self.set_term(Terminator::BrIf {
+                        span,
+                        cond: rincl,
+                        then_bb: t_bb,
+                        else_bb: f_bb,
+                    });
                     self.set_current(t_bb);
                     self.emit_copy(end, end_plus, span);
                     self.set_term(Terminator::Br(m_bb));
@@ -1108,7 +1336,13 @@ impl<'a> Builder<'a> {
                     self.set_term(Terminator::Br(m_bb));
                     self.set_current(m_bb);
                     let dst = self.local(LirType::Str);
-                    self.emit(Instr::Call { span, dsts: vec![dst], err: None, target: CallTarget::Builtin("__rnx_string_slice".to_string()), args: vec![arr, rlo, end] });
+                    self.emit(Instr::Call {
+                        span,
+                        dsts: vec![dst],
+                        err: None,
+                        target: CallTarget::Builtin("__rnx_string_slice".to_string()),
+                        args: vec![arr, rlo, end],
+                    });
                     return Ok((dst, Simple::Other));
                 }
                 _ => {
@@ -1127,18 +1361,35 @@ impl<'a> Builder<'a> {
         };
         let dst = self.local(out_ty);
         let ix = self.unbox_operand(ix, index.span);
-        self.emit(Instr::ArrayGet { span,  dst, arr, index: ix, elem_size: es, unchecked: false });
+        self.emit(Instr::ArrayGet {
+            span,
+            dst,
+            arr,
+            index: ix,
+            elem_size: es,
+            unchecked: false,
+        });
         Ok((dst, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_member(&mut self, base: &Box<A::Spanned<A::Expr>>, field: &String, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_member(
+        &mut self,
+        base: &Box<A::Spanned<A::Expr>>,
+        field: &String,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         if let A::Expr::Ident(root) = &base.node {
             if let Some(enu) = self.enum_by_name(root) {
-                let vi = *self.module.enums[enu].variant_index.get(field).ok_or_else(|| {
-                    self.err(Code::E108, format!("unknown variant `{root}.{field}`"), span)
-                })?;
+                let vi = *self.module.enums[enu]
+                    .variant_index
+                    .get(field)
+                    .ok_or_else(|| {
+                        self.err(
+                            Code::E108,
+                            format!("unknown variant `{root}.{field}`"),
+                            span,
+                        )
+                    })?;
                 let arity = self.module.enums[enu].variants[vi].payload.len();
                 if arity != 0 {
                     return self.fail(self.err(
@@ -1148,7 +1399,8 @@ impl<'a> Builder<'a> {
                     ));
                 }
                 let dst = self.local(LirType::Enum(enu));
-                self.emit(Instr::EnumNew { span, 
+                self.emit(Instr::EnumNew {
+                    span,
                     dst,
                     enu,
                     variant: vi,
@@ -1163,9 +1415,7 @@ impl<'a> Builder<'a> {
                 .iter()
                 .find(|(n, _)| n == field)
                 .map(|(_, l)| *l)
-                .ok_or_else(|| {
-                    self.err(Code::E108, format!("unknown field `{field}`"), span)
-                })?;
+                .ok_or_else(|| self.err(Code::E108, format!("unknown field `{field}`"), span))?;
             let ty = self.func.locals[src as usize].clone();
             let dst = self.local(ty);
             self.emit_copy(dst, src, span);
@@ -1191,7 +1441,8 @@ impl<'a> Builder<'a> {
                 if self.module.classes[ci].field_index.contains_key(field) {
                     let fi = self.check_field(ci, field, span)?;
                     let dst = self.local(self.module.classes[ci].fields[fi].ty.clone());
-                    self.emit(Instr::GetField { span,
+                    self.emit(Instr::GetField {
+                        span,
                         dst,
                         obj,
                         field: fi,
@@ -1209,26 +1460,40 @@ impl<'a> Builder<'a> {
         }
         if matches!(ty, LirType::Array(_)) && (field == "length" || field == "len") {
             let dst = self.local(LirType::I64);
-            self.emit(Instr::ArrayLen { span,  dst, arr: obj });
+            self.emit(Instr::ArrayLen {
+                span,
+                dst,
+                arr: obj,
+            });
             return Ok((dst, Simple::Other));
         }
         if matches!(ty, LirType::Str) && (field == "length" || field == "len") {
             let dst = self.local(LirType::I64);
-            self.emit(Instr::Call { span,  dsts: vec![dst], err: None, target: CallTarget::Builtin("__rnx_string_len".to_string()), args: vec![obj] });
+            self.emit(Instr::Call {
+                span,
+                dsts: vec![dst],
+                err: None,
+                target: CallTarget::Builtin("__rnx_string_len".to_string()),
+                args: vec![obj],
+            });
             return Ok((dst, Simple::Int));
         }
         let dst = self.local(LirType::Any);
-        self.emit(Instr::GetFieldByName { span, 
+        self.emit(Instr::GetFieldByName {
+            span,
             dst,
             obj,
             field: field.clone(),
         });
         Ok((dst, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_cast(&mut self, expr: &Box<A::Spanned<A::Expr>>, ty: &A::Type, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_cast(
+        &mut self,
+        expr: &Box<A::Spanned<A::Expr>>,
+        ty: &A::Type,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let (v, _) = self.lower_expr(&expr.node, expr.span)?;
         self.deny_tuple(v, "in a cast", expr.span)?;
         let target = resolve_ty(self.module, ty);
@@ -1238,7 +1503,12 @@ impl<'a> Builder<'a> {
                 LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_)
             )
         };
-        let st = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+        let st = self
+            .func
+            .locals
+            .get(v as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         if owned(&st) && !(owned(&target) || matches!(target, LirType::Any)) {
             return self.fail(self.err(
                 Code::E108,
@@ -1256,8 +1526,10 @@ impl<'a> Builder<'a> {
         };
         let same_scalar = matches!(
             (&st, &target),
-            (LirType::I64 | LirType::U64 | LirType::I8, LirType::I64 | LirType::U64 | LirType::I8)
-                | (LirType::F64(_), LirType::F64(_))
+            (
+                LirType::I64 | LirType::U64 | LirType::I8,
+                LirType::I64 | LirType::U64 | LirType::I8
+            ) | (LirType::F64(_), LirType::F64(_))
                 | (LirType::Bool, LirType::Bool)
         );
         if let (Some(from), Some(to)) = (scalar_name(&st), scalar_name(&target)) {
@@ -1271,25 +1543,39 @@ impl<'a> Builder<'a> {
                 ));
             }
         }
-        let fresh = matches!(expr.node, A::Expr::Array(_));
+        let fresh = matches!(expr.node, A::Expr::Array(_) | A::Expr::Bytes(_));
         self.check_array_view(&st, &target, fresh, expr.span, "cast value")?;
         let dst = self.local(target.clone());
         self.emit_cast(dst, v, span);
         if let Some(width) = unsigned_width(ty) {
             if width < 64 {
                 let mask = self.local(LirType::U64);
-                self.emit(Instr::Const { span, dst: mask, lit: Lit::UInt((1u64 << width) - 1) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: mask,
+                    lit: Lit::UInt((1u64 << width) - 1),
+                });
                 let masked = self.local(LirType::U64);
-                self.emit(Instr::Arith { span, op: ArithOp::BitAnd, kind: NumKind::UInt, dst: masked, lhs: dst, rhs: mask });
+                self.emit(Instr::Arith {
+                    span,
+                    op: ArithOp::BitAnd,
+                    kind: NumKind::UInt,
+                    dst: masked,
+                    lhs: dst,
+                    rhs: mask,
+                });
                 return Ok((masked, Simple::UInt));
             }
         }
         Ok((dst, simple_of(&target)))
-
     }
 
-    pub(super) fn lower_expr_is(&mut self, base: &Box<A::Spanned<A::Expr>>, target: &A::Type, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_is(
+        &mut self,
+        base: &Box<A::Spanned<A::Expr>>,
+        target: &A::Type,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let (v, _) = self.lower_expr(&base.node, base.span)?;
         if self.ranges.contains_key(&v) {
             let tt = resolve_ty(self.module, target);
@@ -1311,11 +1597,18 @@ impl<'a> Builder<'a> {
             }
         }
         Ok((dst, Simple::Other))
-
     }
 
-    pub(super) fn lower_expr_closure(&mut self, decay: &bool, is_async: &bool, params: &Vec<A::Param>, ret: &Option<A::Type>, throws: &bool, body: &A::FnBody, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
+    pub(super) fn lower_expr_closure(
+        &mut self,
+        decay: &bool,
+        is_async: &bool,
+        params: &Vec<A::Param>,
+        ret: &Option<Box<A::Type>>,
+        throws: &bool,
+        body: &A::FnBody,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         if *is_async {
             return self.fail(self.err(
                 Code::E108,
@@ -1323,20 +1616,27 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        self.lower_closure(*decay, params, ret.clone(), *throws, body, span)
-
+        self.lower_closure(*decay, params, ret.as_ref().map(|t| (**t).clone()), *throws, body, span)
     }
-
 
     pub(super) fn str_const(&mut self, s: &str, span: Span) -> Local {
         let dst = self.local(LirType::Str);
-        self.emit(Instr::Const { span, dst, lit: Lit::Str(s.to_string()) });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Str(s.to_string()),
+        });
         dst
     }
 
     pub(super) fn str_concat(&mut self, lhs: Local, rhs: Local, span: Span) -> Local {
         let dst = self.local(LirType::Str);
-        self.emit(Instr::Concat { span, dst, lhs, rhs });
+        self.emit(Instr::Concat {
+            span,
+            dst,
+            lhs,
+            rhs,
+        });
         dst
     }
 
@@ -1407,7 +1707,8 @@ impl<'a> Builder<'a> {
         let t_bb = self.new_block();
         let f_bb = self.new_block();
         let merge = self.new_block();
-        self.set_term(Terminator::BrIf { span, 
+        self.set_term(Terminator::BrIf {
+            span,
             cond: src,
             then_bb: t_bb,
             else_bb: f_bb,
@@ -1473,7 +1774,12 @@ impl<'a> Builder<'a> {
                 ));
             }
             let mname = this.module.functions[mid].name.clone();
-            if this.param_info.get(&mname).map(|p| p.iter().any(|(_, d)| d.is_some())).unwrap_or(false) {
+            if this
+                .param_info
+                .get(&mname)
+                .map(|p| p.iter().any(|(_, d)| d.is_some()))
+                .unwrap_or(false)
+            {
                 return Err(this.err(
                     Code::E108,
                     format!("operator `{op_sym}` cannot have default parameters"),
@@ -1494,8 +1800,10 @@ impl<'a> Builder<'a> {
         }
         if let Some(eid) = self.find_extension(&ty, op_name) {
             check_arity(self, eid)?;
-            let args: Vec<A::CallArg> =
-                arg_exprs.into_iter().map(|value| A::CallArg { name: None, value }).collect();
+            let args: Vec<A::CallArg> = arg_exprs
+                .into_iter()
+                .map(|value| A::CallArg { name: None, value })
+                .collect();
             return self.lower_ext_call(eid, obj, &args, &arg_locals, &[], span);
         }
         self.fail(self.err(
@@ -1505,11 +1813,20 @@ impl<'a> Builder<'a> {
         ))
     }
 
-    pub(super) fn compound_kind(&mut self, lt: &LirType, rt: &LirType, span: Span) -> Result<NumKind, Diagnostic> {
+    pub(super) fn compound_kind(
+        &mut self,
+        lt: &LirType,
+        rt: &LirType,
+        span: Span,
+    ) -> Result<NumKind, Diagnostic> {
         let unsigned = |t: &LirType| *t == LirType::U64;
         let other_num = |t: &LirType| matches!(t, LirType::I64 | LirType::I8 | LirType::F64(_));
         if (unsigned(lt) && other_num(rt)) || (unsigned(rt) && other_num(lt)) {
-            return self.fail(self.err(Code::E306, "implicit signed/unsigned or Float/UInt mix in compound assignment", span));
+            return self.fail(self.err(
+                Code::E306,
+                "implicit signed/unsigned or Float/UInt mix in compound assignment",
+                span,
+            ));
         }
         if unsigned(lt) || unsigned(rt) {
             return Ok(NumKind::UInt);
@@ -1524,30 +1841,60 @@ impl<'a> Builder<'a> {
         };
         match (lk, rk) {
             (Some(FloatKind::Fast), Some(FloatKind::Strict))
-            | (Some(FloatKind::Strict), Some(FloatKind::Fast)) => {
-                self.fail(self.err(Code::E305, "implicit Float/FastFloat mix; use `.asFast()`/`.asStrict()`", span))
-            }
+            | (Some(FloatKind::Strict), Some(FloatKind::Fast)) => self.fail(self.err(
+                Code::E305,
+                "implicit Float/FastFloat mix; use `.asFast()`/`.asStrict()`",
+                span,
+            )),
             (Some(k), _) | (_, Some(k)) => Ok(NumKind::Float(k)),
             _ => Ok(NumKind::Int),
         }
     }
 
-    pub(super) fn incdec_step(&mut self, cur: Local, want: &LirType, delta: i64, span: Span) -> Result<(Local, Simple), Diagnostic> {
-        let cty = self.func.locals.get(cur as usize).cloned().unwrap_or(LirType::Any);
+    pub(super) fn incdec_step(
+        &mut self,
+        cur: Local,
+        want: &LirType,
+        delta: i64,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        let cty = self
+            .func
+            .locals
+            .get(cur as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
         let eff = match want {
-            LirType::F64(_) | LirType::I64 | LirType::U64 | LirType::I8 | LirType::Pointer(_) => want.clone(),
+            LirType::F64(_) | LirType::I64 | LirType::U64 | LirType::I8 | LirType::Pointer(_) => {
+                want.clone()
+            }
             _ => cty.clone(),
         };
-        let arith = if delta >= 0 { ArithOp::Add } else { ArithOp::Sub };
+        let arith = if delta >= 0 {
+            ArithOp::Add
+        } else {
+            ArithOp::Sub
+        };
         match &eff {
             LirType::Pointer(inner) => {
                 if self.unsafe_depth == 0 {
-                    return self.fail(self.err(Code::E202, "pointer arithmetic needs `unsafe`", span));
+                    return self.fail(self.err(
+                        Code::E202,
+                        "pointer arithmetic needs `unsafe`",
+                        span,
+                    ));
                 }
                 let curi = self.unbox_operand(cur, span);
                 let one = self.const_int(1, span);
                 let dst = self.local(LirType::Pointer(inner.clone()));
-                self.emit(Instr::Arith { span, op: arith, kind: NumKind::Int, dst, lhs: curi, rhs: one });
+                self.emit(Instr::Arith {
+                    span,
+                    op: arith,
+                    kind: NumKind::Int,
+                    dst,
+                    lhs: curi,
+                    rhs: one,
+                });
                 Ok((dst, Simple::Other))
             }
             LirType::F64(k) => {
@@ -1559,27 +1906,60 @@ impl<'a> Builder<'a> {
                     self.emit_copy(curf, cur, span);
                 }
                 let one = self.local(LirType::F64(k));
-                self.emit(Instr::Const { span, dst: one, lit: Lit::Float(1.0, k) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: one,
+                    lit: Lit::Float(1.0, k),
+                });
                 let dst = self.local(LirType::F64(k));
-                self.emit(Instr::Arith { span, op: arith, kind: NumKind::Float(k), dst, lhs: curf, rhs: one });
+                self.emit(Instr::Arith {
+                    span,
+                    op: arith,
+                    kind: NumKind::Float(k),
+                    dst,
+                    lhs: curf,
+                    rhs: one,
+                });
                 Ok((dst, simple_of(&LirType::F64(k))))
             }
             LirType::I64 | LirType::I8 | LirType::Any => {
                 let curi = self.unbox_operand(cur, span);
                 let one = self.const_int(1, span);
                 let dst = self.local(LirType::I64);
-                self.emit(Instr::Arith { span, op: arith, kind: NumKind::Int, dst, lhs: curi, rhs: one });
+                self.emit(Instr::Arith {
+                    span,
+                    op: arith,
+                    kind: NumKind::Int,
+                    dst,
+                    lhs: curi,
+                    rhs: one,
+                });
                 Ok((dst, Simple::Int))
             }
             LirType::U64 => {
                 let curu = self.unbox_operand(cur, span);
                 let one = self.local(LirType::U64);
-                self.emit(Instr::Const { span, dst: one, lit: Lit::UInt(1) });
+                self.emit(Instr::Const {
+                    span,
+                    dst: one,
+                    lit: Lit::UInt(1),
+                });
                 let dst = self.local(LirType::U64);
-                self.emit(Instr::Arith { span, op: arith, kind: NumKind::UInt, dst, lhs: curu, rhs: one });
+                self.emit(Instr::Arith {
+                    span,
+                    op: arith,
+                    kind: NumKind::UInt,
+                    dst,
+                    lhs: curu,
+                    rhs: one,
+                });
                 Ok((dst, Simple::UInt))
             }
-            _ => self.fail(self.err(Code::E108, "increment/decrement needs an `Int`, `UInt`, `Float`, or `Pointer` operand", span)),
+            _ => self.fail(self.err(
+                Code::E108,
+                "increment/decrement needs an `Int`, `UInt`, `Float`, or `Pointer` operand",
+                span,
+            )),
         }
     }
 
@@ -1596,7 +1976,12 @@ impl<'a> Builder<'a> {
                 let (dst, _, _) = self
                     .lookup(n)
                     .ok_or_else(|| self.err(Code::E108, format!("unknown `{n}`"), tsp))?;
-                let dt = self.func.locals.get(dst as usize).cloned().unwrap_or(LirType::Any);
+                let dt = self
+                    .func
+                    .locals
+                    .get(dst as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any);
                 let (newv, s) = self.incdec_step(dst, &dt, delta, span)?;
                 let out = if yield_old {
                     let old = self.local(dt.clone());
@@ -1613,7 +1998,12 @@ impl<'a> Builder<'a> {
             }
             A::Expr::Member { base, field } => {
                 let (obj, _) = self.lower_expr(&base.node, base.span)?;
-                let oty = self.func.locals.get(obj as usize).cloned().unwrap_or(LirType::Any);
+                let oty = self
+                    .func
+                    .locals
+                    .get(obj as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any);
                 let fty = match &oty {
                     LirType::Obj(name) => {
                         let ci = self.module.class_index.get(name.as_str()).copied();
@@ -1626,9 +2016,19 @@ impl<'a> Builder<'a> {
                 };
                 let want = fty.clone().unwrap_or(LirType::Any);
                 let cur = self.local(LirType::Any);
-                self.emit(Instr::GetFieldByName { span, dst: cur, obj, field: field.clone() });
+                self.emit(Instr::GetFieldByName {
+                    span,
+                    dst: cur,
+                    obj,
+                    field: field.clone(),
+                });
                 let (newv, s) = self.incdec_step(cur, &want, delta, span)?;
-                self.emit(Instr::SetFieldByName { span, obj, field: field.clone(), value: newv });
+                self.emit(Instr::SetFieldByName {
+                    span,
+                    obj,
+                    field: field.clone(),
+                    value: newv,
+                });
                 if yield_old {
                     Ok((cur, s))
                 } else {
@@ -1638,9 +2038,18 @@ impl<'a> Builder<'a> {
             A::Expr::Index { base, index } => {
                 let (arr, _) = self.lower_expr(&base.node, base.span)?;
                 let (ix, _) = self.lower_expr(&index.node, index.span)?;
-                let arr_ty = self.func.locals.get(arr as usize).cloned().unwrap_or(LirType::Any);
+                let arr_ty = self
+                    .func
+                    .locals
+                    .get(arr as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any);
                 if matches!(arr_ty, LirType::Obj(_)) {
-                    return self.fail(self.err(Code::E108, "increment/decrement on an overloaded `[]` target is not supported", span));
+                    return self.fail(self.err(
+                        Code::E108,
+                        "increment/decrement on an overloaded `[]` target is not supported",
+                        span,
+                    ));
                 }
                 let es = self.elem_size_of(arr);
                 let slot = match self.func.locals.get(arr as usize) {
@@ -1649,10 +2058,24 @@ impl<'a> Builder<'a> {
                 };
                 let ix = self.unbox_operand(ix, index.span);
                 let cur = self.local(slot.clone());
-                self.emit(Instr::ArrayGet { span, dst: cur, arr, index: ix, elem_size: es, unchecked: false });
+                self.emit(Instr::ArrayGet {
+                    span,
+                    dst: cur,
+                    arr,
+                    index: ix,
+                    elem_size: es,
+                    unchecked: false,
+                });
                 let (newv, s) = self.incdec_step(cur, &slot, delta, span)?;
                 let nv = self.coerce_to_slot(newv, &slot, span);
-                self.emit(Instr::ArraySet { span, arr, index: ix, value: nv, elem_size: es, unchecked: false });
+                self.emit(Instr::ArraySet {
+                    span,
+                    arr,
+                    index: ix,
+                    value: nv,
+                    elem_size: es,
+                    unchecked: false,
+                });
                 if yield_old {
                     Ok((cur, s))
                 } else {
@@ -1661,27 +2084,55 @@ impl<'a> Builder<'a> {
             }
             A::Expr::Unary { op, rhs } if matches!(op, A::UnOp::Deref) => {
                 if self.unsafe_depth == 0 {
-                    return self.fail(self.err(Code::E202, "pointer dereference requires unsafe block", span));
+                    return self.fail(self.err(
+                        Code::E202,
+                        "pointer dereference requires unsafe block",
+                        span,
+                    ));
                 }
                 let (p, _) = self.lower_expr(&rhs.node, rhs.span)?;
-                let pty = self.func.locals.get(p as usize).cloned().unwrap_or(LirType::Any);
+                let pty = self
+                    .func
+                    .locals
+                    .get(p as usize)
+                    .cloned()
+                    .unwrap_or(LirType::Any);
                 let scalar = self.pointer_scalar(&pty, tsp)?;
                 let cur = self.local(scalar.clone());
-                self.emit(Instr::PtrLoad { span, dst: cur, ptr: p, volatile: false });
+                self.emit(Instr::PtrLoad {
+                    span,
+                    dst: cur,
+                    ptr: p,
+                    volatile: false,
+                });
                 let (newv, s) = self.incdec_step(cur, &scalar, delta, span)?;
                 let nv = self.coerce_to_slot(newv, &scalar, span);
-                self.emit(Instr::PtrStore { span, ptr: p, val: nv, volatile: false });
+                self.emit(Instr::PtrStore {
+                    span,
+                    ptr: p,
+                    val: nv,
+                    volatile: false,
+                });
                 if yield_old {
                     Ok((cur, s))
                 } else {
                     Ok((newv, s))
                 }
             }
-            _ => self.fail(self.err(Code::E108, "invalid target for increment/decrement operator", tsp)),
+            _ => self.fail(self.err(
+                Code::E108,
+                "invalid target for increment/decrement operator",
+                tsp,
+            )),
         }
     }
 
-    pub(super) fn coerce_literal_uint(&mut self, v: Local, e: &A::Spanned<A::Expr>, span: Span) -> Result<Local, Diagnostic> {
+    pub(super) fn coerce_literal_uint(
+        &mut self,
+        v: Local,
+        e: &A::Spanned<A::Expr>,
+        span: Span,
+    ) -> Result<Local, Diagnostic> {
         if self.func.locals.get(v as usize) == Some(&LirType::U64) {
             return Ok(v);
         }
@@ -1689,10 +2140,18 @@ impl<'a> Builder<'a> {
             return Ok(v);
         };
         if *n < 0 || *n > u64::MAX as i128 {
-            return self.fail(self.err(Code::E306, "integer literal out of range for `UInt`", span));
+            return self.fail(self.err(
+                Code::E306,
+                "integer literal out of range for `UInt`",
+                span,
+            ));
         }
         let dst = self.local(LirType::U64);
-        self.emit(Instr::Const { span, dst, lit: Lit::UInt(*n as u64) });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::UInt(*n as u64),
+        });
         Ok(dst)
     }
 
@@ -1708,7 +2167,12 @@ impl<'a> Builder<'a> {
         }
         if matches!(
             op,
-            A::BinOp::BitAnd | A::BinOp::BitOr | A::BinOp::BitXor | A::BinOp::Shl | A::BinOp::Shr | A::BinOp::Zshr
+            A::BinOp::BitAnd
+                | A::BinOp::BitOr
+                | A::BinOp::BitXor
+                | A::BinOp::Shl
+                | A::BinOp::Shr
+                | A::BinOp::Zshr
         ) {
             return self.lower_binary_bitwise(op, lhs, rhs, span);
         }
@@ -1744,8 +2208,14 @@ impl<'a> Builder<'a> {
         if matches!(lty, LirType::Pointer(_)) || matches!(rty, LirType::Pointer(_)) {
             return self.lower_binary_pointer(op, l, r, lty.clone(), rty.clone(), span);
         }
-        let is_cmp = !matches!(op, A::BinOp::Add | A::BinOp::Sub | A::BinOp::Mul | A::BinOp::Div | A::BinOp::Mod);
-        if matches!((ls, rs), (Simple::Strict, Simple::Fast) | (Simple::Fast, Simple::Strict)) {
+        let is_cmp = !matches!(
+            op,
+            A::BinOp::Add | A::BinOp::Sub | A::BinOp::Mul | A::BinOp::Div | A::BinOp::Mod
+        );
+        if matches!(
+            (ls, rs),
+            (Simple::Strict, Simple::Fast) | (Simple::Fast, Simple::Strict)
+        ) {
             return self.fail(self.err(
                 Code::E305,
                 "implicit Float/FastFloat mix; use `.asFast()`/`.asStrict()`",
@@ -1757,10 +2227,16 @@ impl<'a> Builder<'a> {
         let lty = self.func.locals[l as usize].clone();
         let rty = self.func.locals[r as usize].clone();
         if matches!(lty, LirType::Vec4f | LirType::Vec4i)
-            || matches!(rty, LirType::Vec4f | LirType::Vec4i) {
+            || matches!(rty, LirType::Vec4f | LirType::Vec4i)
+        {
             return self.lower_binary_vec(op, l, r, lty.clone(), rty.clone(), span);
         }
-        if !is_cmp && (lty == LirType::Str || rty == LirType::Str || lty == LirType::Error || rty == LirType::Error) {
+        if !is_cmp
+            && (lty == LirType::Str
+                || rty == LirType::Str
+                || lty == LirType::Error
+                || rty == LirType::Error)
+        {
             return self.lower_binary_string(op, l, r, lty.clone(), rty.clone(), span);
         }
         if matches!(lty, LirType::Obj(_)) {
@@ -1775,16 +2251,20 @@ impl<'a> Builder<'a> {
                 return self.lower_op_hook(l, name, sym, vec![rhs.clone()], vec![r], span);
             }
         }
-        if matches!((ls, rs), (Simple::UInt, Simple::Int) | (Simple::Int, Simple::UInt)) {
+        if matches!(
+            (ls, rs),
+            (Simple::UInt, Simple::Int) | (Simple::Int, Simple::UInt)
+        ) {
             return self.fail(self.err(
                 Code::E306,
                 "implicit Int/UInt mix; convert explicitly with `UInt(x)` or `Int(x)`",
                 span,
             ));
         }
-        if matches!((ls, rs),
+        if matches!(
+            (ls, rs),
             (Simple::UInt, Simple::Strict | Simple::Fast)
-            | (Simple::Strict | Simple::Fast, Simple::UInt)
+                | (Simple::Strict | Simple::Fast, Simple::UInt)
         ) {
             return self.fail(self.err(
                 Code::E306,
@@ -1801,14 +2281,18 @@ impl<'a> Builder<'a> {
         } else {
             NumKind::Int
         };
-        if is_cmp && (op == A::BinOp::Eq || op == A::BinOp::NotEq)
+        if is_cmp
+            && (op == A::BinOp::Eq || op == A::BinOp::NotEq)
             && ((lty == LirType::Str && rty == LirType::Any)
-                || (lty == LirType::Any && rty == LirType::Str)) {
+                || (lty == LirType::Any && rty == LirType::Str))
+        {
             return self.lower_binary_any_str(op, l, r, lty.clone(), span);
         }
-        if is_cmp && (op == A::BinOp::Eq || op == A::BinOp::NotEq)
+        if is_cmp
+            && (op == A::BinOp::Eq || op == A::BinOp::NotEq)
             && lty == LirType::Any
-            && rty == LirType::Any {
+            && rty == LirType::Any
+        {
             return self.lower_binary_any_any(op, l, r, span);
         }
         let null_cmp = is_cmp
@@ -1845,7 +2329,14 @@ impl<'a> Builder<'a> {
                 return self.ice("unhandled arithmetic operator", Some(span));
             }
         };
-        self.emit(Instr::Arith { span,  op, kind, dst, lhs: l, rhs: r });
+        self.emit(Instr::Arith {
+            span,
+            op,
+            kind,
+            dst,
+            lhs: l,
+            rhs: r,
+        });
         let s = match kind {
             NumKind::Int => Simple::Int,
             NumKind::UInt => Simple::UInt,
@@ -1855,346 +2346,472 @@ impl<'a> Builder<'a> {
         Ok((dst, s))
     }
 
-    pub(super) fn lower_binary_compare(&mut self, op: A::BinOp, l: Local, r: Local, lty: LirType, rty: LirType, kind: NumKind, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
-    if (op == A::BinOp::Eq || op == A::BinOp::NotEq)
-        && lty == LirType::Str
-        && rty == LirType::Str
-    {
-        let dst = self.local(LirType::Bool);
-        self.emit(Instr::Call { span, 
-            dsts: vec![dst],
-            err: None,
-            target: CallTarget::Builtin("streq".to_string()),
-            args: vec![l, r],
-        });
-        if op == A::BinOp::NotEq {
-            let tmp = self.local(LirType::Bool);
-            self.emit_copy(tmp, dst, span);
-            self.emit(Instr::Not { span,  dst, src: tmp });
+    pub(super) fn lower_binary_compare(
+        &mut self,
+        op: A::BinOp,
+        l: Local,
+        r: Local,
+        lty: LirType,
+        rty: LirType,
+        kind: NumKind,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        if (op == A::BinOp::Eq || op == A::BinOp::NotEq)
+            && lty == LirType::Str
+            && rty == LirType::Str
+        {
+            let dst = self.local(LirType::Bool);
+            self.emit(Instr::Call {
+                span,
+                dsts: vec![dst],
+                err: None,
+                target: CallTarget::Builtin("streq".to_string()),
+                args: vec![l, r],
+            });
+            if op == A::BinOp::NotEq {
+                let tmp = self.local(LirType::Bool);
+                self.emit_copy(tmp, dst, span);
+                self.emit(Instr::Not {
+                    span,
+                    dst,
+                    src: tmp,
+                });
+            }
+            return Ok((dst, Simple::Other));
         }
-        return Ok((dst, Simple::Other));
-    }
-    if matches!(
-        op,
-        A::BinOp::Lt | A::BinOp::LtEq | A::BinOp::Gt | A::BinOp::GtEq
-    ) && lty == LirType::Str
-        && rty == LirType::Str
-    {
-        let cv = self.local(LirType::I64);
-        self.emit(Instr::Call { span,
-            dsts: vec![cv],
-            err: None,
-            target: CallTarget::Builtin("strcmp".to_string()),
-            args: vec![l, r],
-        });
-        let zero = self.local(LirType::I64);
-        self.emit(Instr::Const { span,  dst: zero, lit: Lit::Int(0) });
+        if matches!(
+            op,
+            A::BinOp::Lt | A::BinOp::LtEq | A::BinOp::Gt | A::BinOp::GtEq
+        ) && lty == LirType::Str
+            && rty == LirType::Str
+        {
+            let cv = self.local(LirType::I64);
+            self.emit(Instr::Call {
+                span,
+                dsts: vec![cv],
+                err: None,
+                target: CallTarget::Builtin("strcmp".to_string()),
+                args: vec![l, r],
+            });
+            let zero = self.local(LirType::I64);
+            self.emit(Instr::Const {
+                span,
+                dst: zero,
+                lit: Lit::Int(0),
+            });
+            let dst = self.local(LirType::Bool);
+            let cop = match op {
+                A::BinOp::Lt => CmpOp::Lt,
+                A::BinOp::LtEq => CmpOp::LtEq,
+                A::BinOp::Gt => CmpOp::Gt,
+                A::BinOp::GtEq => CmpOp::GtEq,
+                _ => {
+                    return self.ice("unhandled string comparison operator", Some(span));
+                }
+            };
+            self.emit(Instr::Cmp {
+                span,
+                op: cop,
+                kind: NumKind::Int,
+                dst,
+                lhs: cv,
+                rhs: zero,
+            });
+            return Ok((dst, Simple::Other));
+        }
+        if (op == A::BinOp::Eq || op == A::BinOp::NotEq)
+            && matches!(lty, LirType::Enum(_))
+            && matches!(rty, LirType::Enum(_))
+        {
+            let same = lty == rty;
+            let dst = self.local(LirType::Bool);
+            if same {
+                let lt = self.local(LirType::I64);
+                let rt = self.local(LirType::I64);
+                self.emit(Instr::EnumTag {
+                    span,
+                    dst: lt,
+                    scrut: l,
+                });
+                self.emit(Instr::EnumTag {
+                    span,
+                    dst: rt,
+                    scrut: r,
+                });
+                let op = if op == A::BinOp::Eq {
+                    CmpOp::Eq
+                } else {
+                    CmpOp::NotEq
+                };
+                self.emit(Instr::Cmp {
+                    span,
+                    op,
+                    kind: NumKind::Int,
+                    dst,
+                    lhs: lt,
+                    rhs: rt,
+                });
+            } else {
+                let c = self.local(LirType::Bool);
+                self.emit(Instr::Const {
+                    span,
+                    dst: c,
+                    lit: Lit::Bool(false),
+                });
+                if op == A::BinOp::Eq {
+                    self.emit_copy(dst, c, span);
+                } else {
+                    self.emit(Instr::Not { span, dst, src: c });
+                }
+            }
+            return Ok((dst, Simple::Other));
+        }
         let dst = self.local(LirType::Bool);
-        let cop = match op {
+        let op = match op {
+            A::BinOp::Eq => CmpOp::Eq,
+            A::BinOp::NotEq => CmpOp::NotEq,
             A::BinOp::Lt => CmpOp::Lt,
             A::BinOp::LtEq => CmpOp::LtEq,
             A::BinOp::Gt => CmpOp::Gt,
             A::BinOp::GtEq => CmpOp::GtEq,
             _ => {
-                return self.ice("unhandled string comparison operator", Some(span));
+                return self.ice("unhandled comparison operator", Some(span));
             }
         };
-        self.emit(Instr::Cmp { span,  op: cop, kind: NumKind::Int, dst, lhs: cv, rhs: zero });
+        self.emit(Instr::Cmp {
+            span,
+            op,
+            kind,
+            dst,
+            lhs: l,
+            rhs: r,
+        });
         return Ok((dst, Simple::Other));
     }
-    if (op == A::BinOp::Eq || op == A::BinOp::NotEq)
-        && matches!(lty, LirType::Enum(_))
-        && matches!(rty, LirType::Enum(_))
-    {
-        let same = lty == rty;
+
+    pub(super) fn lower_binary_any_any(
+        &mut self,
+        op: A::BinOp,
+        l: Local,
+        r: Local,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
         let dst = self.local(LirType::Bool);
-        if same {
-            let lt = self.local(LirType::I64);
-            let rt = self.local(LirType::I64);
-            self.emit(Instr::EnumTag { span,  dst: lt, scrut: l });
-            self.emit(Instr::EnumTag { span,  dst: rt, scrut: r });
-            let op = if op == A::BinOp::Eq { CmpOp::Eq } else { CmpOp::NotEq };
-            self.emit(Instr::Cmp { span,  op, kind: NumKind::Int, dst, lhs: lt, rhs: rt });
-        } else {
-            let c = self.local(LirType::Bool);
-            self.emit(Instr::Const { span,  dst: c, lit: Lit::Bool(false) });
-            if op == A::BinOp::Eq {
-                self.emit_copy(dst, c, span);
-            } else {
-                self.emit(Instr::Not { span,  dst, src: c });
-            }
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![dst],
+            err: None,
+            target: CallTarget::Builtin("__rnx_eq_any".to_string()),
+            args: vec![l, r],
+        });
+        if op == A::BinOp::NotEq {
+            let tmp = self.local(LirType::Bool);
+            self.emit_copy(tmp, dst, span);
+            self.emit(Instr::Not {
+                span,
+                dst,
+                src: tmp,
+            });
         }
         return Ok((dst, Simple::Other));
     }
-    let dst = self.local(LirType::Bool);
-    let op = match op {
-        A::BinOp::Eq => CmpOp::Eq,
-        A::BinOp::NotEq => CmpOp::NotEq,
-        A::BinOp::Lt => CmpOp::Lt,
-        A::BinOp::LtEq => CmpOp::LtEq,
-        A::BinOp::Gt => CmpOp::Gt,
-        A::BinOp::GtEq => CmpOp::GtEq,
-        _ => {
-            return self.ice("unhandled comparison operator", Some(span));
-        }
-    };
-    self.emit(Instr::Cmp { span,  op, kind, dst, lhs: l, rhs: r });
-    return Ok((dst, Simple::Other));
 
-    }
-
-    pub(super) fn lower_binary_any_any(&mut self, op: A::BinOp, l: Local, r: Local, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
-    let dst = self.local(LirType::Bool);
-    self.emit(Instr::Call { span,
-        dsts: vec![dst],
-        err: None,
-        target: CallTarget::Builtin("__rnx_eq_any".to_string()),
-        args: vec![l, r],
-    });
-    if op == A::BinOp::NotEq {
-        let tmp = self.local(LirType::Bool);
-        self.emit_copy(tmp, dst, span);
-        self.emit(Instr::Not { span,  dst, src: tmp });
-    }
-    return Ok((dst, Simple::Other));
-
-    }
-
-    pub(super) fn lower_binary_any_str(&mut self, op: A::BinOp, l: Local, r: Local, lty: LirType, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
-    let (anyv, strv) = if lty == LirType::Any { (l, r) } else { (r, l) };
-    let dst = self.local(LirType::Bool);
-    self.emit(Instr::Call { span,
-        dsts: vec![dst],
-        err: None,
-        target: CallTarget::Builtin("__rnx_eq_any_str".to_string()),
-        args: vec![anyv, strv],
-    });
-    if op == A::BinOp::NotEq {
-        let tmp = self.local(LirType::Bool);
-        self.emit_copy(tmp, dst, span);
-        self.emit(Instr::Not { span,  dst, src: tmp });
-    }
-    return Ok((dst, Simple::Other));
-
-    }
-
-    pub(super) fn lower_binary_string(&mut self, op: A::BinOp, l: Local, r: Local, lty: LirType, rty: LirType, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
-    if op != A::BinOp::Add {
-        return self.fail(self.err(Code::E108, "strings support `+` only", span));
-    }
-    let dst = self.local(LirType::Str);
-    let ll = if lty == LirType::Str {
-        l
-    } else if lty == LirType::Error {
-        let t = self.local(LirType::Str);
+    pub(super) fn lower_binary_any_str(
+        &mut self,
+        op: A::BinOp,
+        l: Local,
+        r: Local,
+        lty: LirType,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        let (anyv, strv) = if lty == LirType::Any { (l, r) } else { (r, l) };
+        let dst = self.local(LirType::Bool);
         self.emit(Instr::Call {
             span,
-            dsts: vec![t],
+            dsts: vec![dst],
             err: None,
-            target: CallTarget::Builtin("__rnx_error_str".to_string()),
-            args: vec![l],
+            target: CallTarget::Builtin("__rnx_eq_any_str".to_string()),
+            args: vec![anyv, strv],
         });
-        t
-    } else {
-        let t = self.local(LirType::Str);
-        self.emit_to_str(t, l, span);
-        t
-    };
-    let rr = if rty == LirType::Str {
-        r
-    } else if rty == LirType::Error {
-        let t = self.local(LirType::Str);
-        self.emit(Instr::Call {
+        if op == A::BinOp::NotEq {
+            let tmp = self.local(LirType::Bool);
+            self.emit_copy(tmp, dst, span);
+            self.emit(Instr::Not {
+                span,
+                dst,
+                src: tmp,
+            });
+        }
+        return Ok((dst, Simple::Other));
+    }
+
+    pub(super) fn lower_binary_string(
+        &mut self,
+        op: A::BinOp,
+        l: Local,
+        r: Local,
+        lty: LirType,
+        rty: LirType,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        if op != A::BinOp::Add {
+            return self.fail(self.err(Code::E108, "strings support `+` only", span));
+        }
+        let dst = self.local(LirType::Str);
+        let ll = if lty == LirType::Str {
+            l
+        } else if lty == LirType::Error {
+            let t = self.local(LirType::Str);
+            self.emit(Instr::Call {
+                span,
+                dsts: vec![t],
+                err: None,
+                target: CallTarget::Builtin("__rnx_error_str".to_string()),
+                args: vec![l],
+            });
+            t
+        } else {
+            let t = self.local(LirType::Str);
+            self.emit_to_str(t, l, span);
+            t
+        };
+        let rr = if rty == LirType::Str {
+            r
+        } else if rty == LirType::Error {
+            let t = self.local(LirType::Str);
+            self.emit(Instr::Call {
+                span,
+                dsts: vec![t],
+                err: None,
+                target: CallTarget::Builtin("__rnx_error_str".to_string()),
+                args: vec![r],
+            });
+            t
+        } else {
+            let t = self.local(LirType::Str);
+            self.emit_to_str(t, r, span);
+            t
+        };
+        self.emit(Instr::Concat {
             span,
-            dsts: vec![t],
-            err: None,
-            target: CallTarget::Builtin("__rnx_error_str".to_string()),
-            args: vec![r],
+            dst,
+            lhs: ll,
+            rhs: rr,
         });
-        t
-    } else {
-        let t = self.local(LirType::Str);
-        self.emit_to_str(t, r, span);
-        t
-    };
-    self.emit(Instr::Concat { span,  dst, lhs: ll, rhs: rr });
-    return Ok((dst, Simple::Other));
-
+        return Ok((dst, Simple::Other));
     }
 
-    pub(super) fn lower_binary_vec(&mut self, op: A::BinOp, l: Local, r: Local, lty: LirType, rty: LirType, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
-    let kind = match (&lty, &rty) {
-        (LirType::Vec4f, LirType::Vec4f) => VecKind::F,
-        (LirType::Vec4i, LirType::Vec4i) => VecKind::I,
-        _ => {
-            return self.fail(self.err(
-                Code::E108,
-                "vector operands must both be Vec4f or both Vec4i",
-                span,
-            ));
-        }
-    };
-    let op = match op {
-        A::BinOp::Add => VecOp::Add,
-        A::BinOp::Sub => VecOp::Sub,
-        A::BinOp::Mul => VecOp::Mul,
-        A::BinOp::Div => VecOp::Div,
-        _ => {
-            return self.fail(self.err(
-                Code::E108,
-                "vectors support `+`, `-`, `*`, `/` only",
-                span,
-            ));
-        }
-    };
-    let dst = self.local(if kind == VecKind::F { LirType::Vec4f } else { LirType::Vec4i });
-    self.emit(Instr::VecArith { span,  dst, op, kind, lhs: l, rhs: r });
-    return Ok((dst, Simple::Other));
-
-    }
-
-    pub(super) fn lower_binary_pointer(&mut self, op: A::BinOp, l: Local, r: Local, lty: LirType, rty: LirType, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
-    if self.unsafe_depth == 0 {
-        return self.fail(self.err(
-            Code::E202,
-            "pointer arithmetic needs `unsafe`",
+    pub(super) fn lower_binary_vec(
+        &mut self,
+        op: A::BinOp,
+        l: Local,
+        r: Local,
+        lty: LirType,
+        rty: LirType,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        let kind = match (&lty, &rty) {
+            (LirType::Vec4f, LirType::Vec4f) => VecKind::F,
+            (LirType::Vec4i, LirType::Vec4i) => VecKind::I,
+            _ => {
+                return self.fail(self.err(
+                    Code::E108,
+                    "vector operands must both be Vec4f or both Vec4i",
+                    span,
+                ));
+            }
+        };
+        let op = match op {
+            A::BinOp::Add => VecOp::Add,
+            A::BinOp::Sub => VecOp::Sub,
+            A::BinOp::Mul => VecOp::Mul,
+            A::BinOp::Div => VecOp::Div,
+            _ => {
+                return self.fail(self.err(
+                    Code::E108,
+                    "vectors support `+`, `-`, `*`, `/` only",
+                    span,
+                ));
+            }
+        };
+        let dst = self.local(if kind == VecKind::F {
+            LirType::Vec4f
+        } else {
+            LirType::Vec4i
+        });
+        self.emit(Instr::VecArith {
             span,
-        ));
+            dst,
+            op,
+            kind,
+            lhs: l,
+            rhs: r,
+        });
+        return Ok((dst, Simple::Other));
     }
-    let inner = match &lty {
-        LirType::Pointer(inner) => inner.as_ref().clone(),
-        _ => match &rty {
+
+    pub(super) fn lower_binary_pointer(
+        &mut self,
+        op: A::BinOp,
+        l: Local,
+        r: Local,
+        lty: LirType,
+        rty: LirType,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        if self.unsafe_depth == 0 {
+            return self.fail(self.err(Code::E202, "pointer arithmetic needs `unsafe`", span));
+        }
+        let inner = match &lty {
             LirType::Pointer(inner) => inner.as_ref().clone(),
-            _ => LirType::Any,
-        },
-    };
-    let dst = self.local(LirType::Pointer(Box::new(inner)));
-    let li = self.local(LirType::I64);
-    let ri = self.local(LirType::I64);
-    self.emit_copy(li, l, span);
-    self.emit_copy(ri, r, span);
-    let arith = match op {
-        A::BinOp::Add => ArithOp::Add,
-        A::BinOp::Sub => ArithOp::Sub,
-        _ => {
+            _ => match &rty {
+                LirType::Pointer(inner) => inner.as_ref().clone(),
+                _ => LirType::Any,
+            },
+        };
+        let dst = self.local(LirType::Pointer(Box::new(inner)));
+        let li = self.local(LirType::I64);
+        let ri = self.local(LirType::I64);
+        self.emit_copy(li, l, span);
+        self.emit_copy(ri, r, span);
+        let arith = match op {
+            A::BinOp::Add => ArithOp::Add,
+            A::BinOp::Sub => ArithOp::Sub,
+            _ => {
+                return self.fail(self.err(
+                    Code::E108,
+                    "pointer arithmetic supports `+` and `-` only",
+                    span,
+                ));
+            }
+        };
+        self.emit(Instr::Arith {
+            span,
+            op: arith,
+            kind: NumKind::Int,
+            dst,
+            lhs: li,
+            rhs: ri,
+        });
+        return Ok((dst, Simple::Int));
+    }
+
+    pub(super) fn lower_binary_bitwise(
+        &mut self,
+        op: A::BinOp,
+        lhs: &A::Spanned<A::Expr>,
+        rhs: &A::Spanned<A::Expr>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        let (mut l, _) = self.lower_expr(&lhs.node, Self::eff_span(lhs.span, span))?;
+        let (mut r, _) = self.lower_expr(&rhs.node, Self::eff_span(rhs.span, span))?;
+        let initial_rty = self.func.locals[r as usize].clone();
+        let initial_lty = self.func.locals[l as usize].clone();
+        if initial_rty == LirType::U64 {
+            l = self.coerce_literal_uint(l, lhs, span)?;
+        }
+        if initial_lty == LirType::U64 {
+            r = self.coerce_literal_uint(r, rhs, span)?;
+        }
+        self.deny_tuple(l, "in a bitwise operation", span)?;
+        self.deny_tuple(r, "in a bitwise operation", span)?;
+        let lty = self.func.locals[l as usize].clone();
+        let rty = self.func.locals[r as usize].clone();
+        let signed = |t: &LirType| matches!(t, LirType::I64 | LirType::I8);
+        if !signed(&lty) && lty != LirType::U64 || !signed(&rty) && rty != LirType::U64 {
+            return self.fail(self.err(Code::E108, "bitwise operations need `Int` operands", span));
+        }
+        if (lty == LirType::U64 && signed(&rty)) || (rty == LirType::U64 && signed(&lty)) {
             return self.fail(self.err(
-                Code::E108,
-                "pointer arithmetic supports `+` and `-` only",
+                Code::E306,
+                "implicit Int/UInt mix in bitwise operation",
                 span,
             ));
         }
-    };
-    self.emit(Instr::Arith { span, 
-        op: arith,
-        kind: NumKind::Int,
-        dst,
-        lhs: li,
-        rhs: ri,
-    });
-    return Ok((dst, Simple::Int));
-
-    }
-
-    pub(super) fn lower_binary_bitwise(&mut self, op: A::BinOp, lhs: &A::Spanned<A::Expr>, rhs: &A::Spanned<A::Expr>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
-    let (mut l, _) = self.lower_expr(&lhs.node, Self::eff_span(lhs.span, span))?;
-    let (mut r, _) = self.lower_expr(&rhs.node, Self::eff_span(rhs.span, span))?;
-    let initial_rty = self.func.locals[r as usize].clone();
-    let initial_lty = self.func.locals[l as usize].clone();
-    if initial_rty == LirType::U64 {
-        l = self.coerce_literal_uint(l, lhs, span)?;
-    }
-    if initial_lty == LirType::U64 {
-        r = self.coerce_literal_uint(r, rhs, span)?;
-    }
-    self.deny_tuple(l, "in a bitwise operation", span)?;
-    self.deny_tuple(r, "in a bitwise operation", span)?;
-    let lty = self.func.locals[l as usize].clone();
-    let rty = self.func.locals[r as usize].clone();
-    let signed = |t: &LirType| matches!(t, LirType::I64 | LirType::I8);
-    if !signed(&lty) && lty != LirType::U64 || !signed(&rty) && rty != LirType::U64 {
-        return self.fail(self.err(
-            Code::E108,
-            "bitwise operations need `Int` operands",
+        let unsigned = lty == LirType::U64 || rty == LirType::U64;
+        let arith = match op {
+            A::BinOp::BitAnd => ArithOp::BitAnd,
+            A::BinOp::BitOr => ArithOp::BitOr,
+            A::BinOp::BitXor => ArithOp::BitXor,
+            A::BinOp::Shl => ArithOp::Shl,
+            A::BinOp::Shr if unsigned => ArithOp::Zshr,
+            A::BinOp::Shr => ArithOp::Shr,
+            _ => ArithOp::Zshr,
+        };
+        let kind = if unsigned {
+            NumKind::UInt
+        } else {
+            NumKind::Int
+        };
+        let dst = self.local(if unsigned { LirType::U64 } else { LirType::I64 });
+        self.emit(Instr::Arith {
             span,
-        ));
-    }
-    if (lty == LirType::U64 && signed(&rty)) || (rty == LirType::U64 && signed(&lty)) {
-        return self.fail(self.err(Code::E306, "implicit Int/UInt mix in bitwise operation", span));
-    }
-    let unsigned = lty == LirType::U64 || rty == LirType::U64;
-    let arith = match op {
-        A::BinOp::BitAnd => ArithOp::BitAnd,
-        A::BinOp::BitOr => ArithOp::BitOr,
-        A::BinOp::BitXor => ArithOp::BitXor,
-        A::BinOp::Shl => ArithOp::Shl,
-        A::BinOp::Shr if unsigned => ArithOp::Zshr,
-        A::BinOp::Shr => ArithOp::Shr,
-        _ => ArithOp::Zshr,
-    };
-    let kind = if unsigned { NumKind::UInt } else { NumKind::Int };
-    let dst = self.local(if unsigned { LirType::U64 } else { LirType::I64 });
-    self.emit(Instr::Arith { span,
-        op: arith,
-        kind,
-        dst,
-        lhs: l,
-        rhs: r,
-    });
-    return Ok((dst, if unsigned { Simple::UInt } else { Simple::Int }));
-
-    }
-
-    pub(super) fn lower_binary_logic(&mut self, op: A::BinOp, lhs: &A::Spanned<A::Expr>, rhs: &A::Spanned<A::Expr>, span: Span) -> Result<(Local, Simple), Diagnostic> {
-
-    let (l, _) = self.lower_expr(&lhs.node, Self::eff_span(lhs.span, span))?;
-    let l = self.nub_cond(l, Self::eff_span(lhs.span, span));
-    let dst = self.local(LirType::Bool);
-    let rhs_bb = self.new_block();
-    let merge = self.new_block();
-    if op == A::BinOp::And {
-        let skip = self.new_block();
-        self.set_term(Terminator::BrIf { span, 
-            cond: l,
-            then_bb: rhs_bb,
-            else_bb: skip,
+            op: arith,
+            kind,
+            dst,
+            lhs: l,
+            rhs: r,
         });
-        self.set_current(skip);
-        let f = self.local(LirType::Bool);
-        self.emit(Instr::Const { span,  dst: f, lit: Lit::Bool(false) });
-        self.emit_copy(dst, f, span);
-        self.set_term(Terminator::Br(merge));
-    } else {
-        let skip = self.new_block();
-        self.set_term(Terminator::BrIf { span, 
-            cond: l,
-            then_bb: skip,
-            else_bb: rhs_bb,
-        });
-        self.set_current(skip);
-        let t = self.local(LirType::Bool);
-        self.emit(Instr::Const { span,  dst: t, lit: Lit::Bool(true) });
-        self.emit_copy(dst, t, span);
-        self.set_term(Terminator::Br(merge));
-    }
-    self.set_current(rhs_bb);
-    let (r, _) = self.lower_expr(&rhs.node, Self::eff_span(rhs.span, span))?;
-    let r = self.nub_use(r, Self::eff_span(rhs.span, span));
-    self.emit_copy(dst, r, span);
-    if !self.terminated {
-        self.set_term(Terminator::Br(merge));
-    }
-    self.set_current(merge);
-    return Ok((dst, Simple::Other));
-
+        return Ok((dst, if unsigned { Simple::UInt } else { Simple::Int }));
     }
 
+    pub(super) fn lower_binary_logic(
+        &mut self,
+        op: A::BinOp,
+        lhs: &A::Spanned<A::Expr>,
+        rhs: &A::Spanned<A::Expr>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        let (l, _) = self.lower_expr(&lhs.node, Self::eff_span(lhs.span, span))?;
+        let l = self.nub_cond(l, Self::eff_span(lhs.span, span));
+        let dst = self.local(LirType::Bool);
+        let rhs_bb = self.new_block();
+        let merge = self.new_block();
+        if op == A::BinOp::And {
+            let skip = self.new_block();
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: l,
+                then_bb: rhs_bb,
+                else_bb: skip,
+            });
+            self.set_current(skip);
+            let f = self.local(LirType::Bool);
+            self.emit(Instr::Const {
+                span,
+                dst: f,
+                lit: Lit::Bool(false),
+            });
+            self.emit_copy(dst, f, span);
+            self.set_term(Terminator::Br(merge));
+        } else {
+            let skip = self.new_block();
+            self.set_term(Terminator::BrIf {
+                span,
+                cond: l,
+                then_bb: skip,
+                else_bb: rhs_bb,
+            });
+            self.set_current(skip);
+            let t = self.local(LirType::Bool);
+            self.emit(Instr::Const {
+                span,
+                dst: t,
+                lit: Lit::Bool(true),
+            });
+            self.emit_copy(dst, t, span);
+            self.set_term(Terminator::Br(merge));
+        }
+        self.set_current(rhs_bb);
+        let (r, _) = self.lower_expr(&rhs.node, Self::eff_span(rhs.span, span))?;
+        let r = self.nub_use(r, Self::eff_span(rhs.span, span));
+        self.emit_copy(dst, r, span);
+        if !self.terminated {
+            self.set_term(Terminator::Br(merge));
+        }
+        self.set_current(merge);
+        return Ok((dst, Simple::Other));
+    }
 
     pub(super) fn lower_propagate(
         &mut self,
@@ -2206,11 +2823,7 @@ impl<'a> Builder<'a> {
         let ei = match vt {
             LirType::Enum(ei) => ei,
             _ => {
-                let mut d = self.err(
-                    Code::E108,
-                    "`?` needs a `Result` value",
-                    inner.span,
-                );
+                let mut d = self.err(Code::E108, "`?` needs a `Result` value", inner.span);
                 if matches!(inner.node, A::Expr::Call { .. }) {
                     d = d.with_hint(
                         "a `throws` call propagates to the enclosing `catch` automatically; remove the `?`",
@@ -2237,47 +2850,111 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        let ok_vi = *self.module.enums[ei].variant_index.get(ok_name).ok_or_else(|| {
-            self.err(Code::E108, format!("missing `{ename}::{ok_name}`"), span)
-        })?;
-        let err_vi = *self.module.enums[ei].variant_index.get(err_name).ok_or_else(|| {
-            self.err(Code::E108, format!("missing `{ename}::{err_name}`"), span)
-        })?;
-        let payload_ty = self.module.enums[ei].variants[ok_vi].payload.first().cloned().unwrap_or(LirType::Any);
+        let ok_vi = *self.module.enums[ei]
+            .variant_index
+            .get(ok_name)
+            .ok_or_else(|| self.err(Code::E108, format!("missing `{ename}::{ok_name}`"), span))?;
+        let err_vi = *self.module.enums[ei]
+            .variant_index
+            .get(err_name)
+            .ok_or_else(|| self.err(Code::E108, format!("missing `{ename}::{err_name}`"), span))?;
+        let payload_ty = self.module.enums[ei].variants[ok_vi]
+            .payload
+            .first()
+            .cloned()
+            .unwrap_or(LirType::Any);
         let tag = self.local(LirType::I64);
-        self.emit(Instr::EnumTag { span, dst: tag, scrut: v });
+        self.emit(Instr::EnumTag {
+            span,
+            dst: tag,
+            scrut: v,
+        });
         let want = self.local(LirType::I64);
-        self.emit(Instr::Const { span, dst: want, lit: Lit::Int(ok_vi as i64) });
+        self.emit(Instr::Const {
+            span,
+            dst: want,
+            lit: Lit::Int(ok_vi as i64),
+        });
         let is_ok = self.local(LirType::Bool);
-        self.emit(Instr::Cmp { span, op: CmpOp::Eq, kind: NumKind::Int, dst: is_ok, lhs: tag, rhs: want });
+        self.emit(Instr::Cmp {
+            span,
+            op: CmpOp::Eq,
+            kind: NumKind::Int,
+            dst: is_ok,
+            lhs: tag,
+            rhs: want,
+        });
         let some_bb = self.new_block();
         let none_bb = self.new_block();
         let merge = self.new_block();
-        self.set_term(Terminator::BrIf { span, cond: is_ok, then_bb: some_bb, else_bb: none_bb });
-        let inner_ty = self.precise.get(&v).cloned().unwrap_or_else(|| payload_ty.clone());
+        self.set_term(Terminator::BrIf {
+            span,
+            cond: is_ok,
+            then_bb: some_bb,
+            else_bb: none_bb,
+        });
+        let inner_ty = self
+            .precise
+            .get(&v)
+            .cloned()
+            .unwrap_or_else(|| payload_ty.clone());
         let dst = self.local(inner_ty.clone());
         self.set_current(some_bb);
-        let boxable = matches!(inner_ty, LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str);
+        let boxable = matches!(
+            inner_ty,
+            LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str
+        );
         if boxable && inner_ty != payload_ty {
             let tmp = self.local(payload_ty.clone());
-            self.emit(Instr::EnumPayload { span, dst: tmp, scrut: v, index: 0 });
+            self.emit(Instr::EnumPayload {
+                span,
+                dst: tmp,
+                scrut: v,
+                index: 0,
+            });
             self.emit_any_unbox(dst, tmp, span);
         } else {
-            self.emit(Instr::EnumPayload { span, dst, scrut: v, index: 0 });
+            self.emit(Instr::EnumPayload {
+                span,
+                dst,
+                scrut: v,
+                index: 0,
+            });
         }
         self.set_term(Terminator::Br(merge));
         self.set_current(none_bb);
         if ename.as_str() == "std.prelude.Result" {
-            let err_ty = self.module.enums[ei].variants[err_vi].payload.first().cloned().unwrap_or(LirType::Any);
+            let err_ty = self.module.enums[ei].variants[err_vi]
+                .payload
+                .first()
+                .cloned()
+                .unwrap_or(LirType::Any);
             let e = self.local(err_ty);
-            self.emit(Instr::EnumPayload { span, dst: e, scrut: v, index: 0 });
+            self.emit(Instr::EnumPayload {
+                span,
+                dst: e,
+                scrut: v,
+                index: 0,
+            });
             let ev = self.local(LirType::Enum(ei));
-            self.emit(Instr::EnumNew { span, dst: ev, enu: ei, variant: err_vi, payload: vec![e] });
+            self.emit(Instr::EnumNew {
+                span,
+                dst: ev,
+                enu: ei,
+                variant: err_vi,
+                payload: vec![e],
+            });
             self.emit_run_defers(0);
             self.set_term(Terminator::Ret(vec![ev]));
         } else {
             let nv = self.local(LirType::Enum(ei));
-            self.emit(Instr::EnumNew { span, dst: nv, enu: ei, variant: err_vi, payload: Vec::new() });
+            self.emit(Instr::EnumNew {
+                span,
+                dst: nv,
+                enu: ei,
+                variant: err_vi,
+                payload: Vec::new(),
+            });
             self.emit_run_defers(0);
             self.set_term(Terminator::Ret(vec![nv]));
         }
@@ -2295,7 +2972,11 @@ impl<'a> Builder<'a> {
         let (v, _) = self.lower_expr(&lhs.node, lhs.span)?;
         let vt = self.func.locals[v as usize].clone();
         let null = self.local(LirType::Null);
-        self.emit(Instr::Const { span, dst: null, lit: Lit::Null });
+        self.emit(Instr::Const {
+            span,
+            dst: null,
+            lit: Lit::Null,
+        });
         let is_null = self.local(LirType::Bool);
         self.emit(Instr::Cmp {
             span,
@@ -2308,7 +2989,12 @@ impl<'a> Builder<'a> {
         let keep_bb = self.new_block();
         let else_bb = self.new_block();
         let merge = self.new_block();
-        self.set_term(Terminator::BrIf { span, cond: is_null, then_bb: else_bb, else_bb: keep_bb });
+        self.set_term(Terminator::BrIf {
+            span,
+            cond: is_null,
+            then_bb: else_bb,
+            else_bb: keep_bb,
+        });
         self.set_current(else_bb);
         let (r, _) = self.lower_expr(&rhs.node, rhs.span)?;
         self.deny_tuple(r, "as a `??` fallback", rhs.span)?;
@@ -2388,7 +3074,11 @@ impl<'a> Builder<'a> {
     ) -> Result<(Local, Simple), Diagnostic> {
         let (v, _) = self.lower_expr(&base.node, base.span)?;
         let null = self.local(LirType::Null);
-        self.emit(Instr::Const { span, dst: null, lit: Lit::Null });
+        self.emit(Instr::Const {
+            span,
+            dst: null,
+            lit: Lit::Null,
+        });
         let is_null = self.local(LirType::Bool);
         self.emit(Instr::Cmp {
             span,
@@ -2401,7 +3091,12 @@ impl<'a> Builder<'a> {
         let some_bb = self.new_block();
         let none_bb = self.new_block();
         let merge = self.new_block();
-        self.set_term(Terminator::BrIf { span, cond: is_null, then_bb: none_bb, else_bb: some_bb });
+        self.set_term(Terminator::BrIf {
+            span,
+            cond: is_null,
+            then_bb: none_bb,
+            else_bb: some_bb,
+        });
         self.set_current(some_bb);
         let vt = self.func.locals[v as usize].clone();
         let inner_ty = self.precise.get(&v).cloned().unwrap_or_else(|| vt.clone());
@@ -2413,14 +3108,20 @@ impl<'a> Builder<'a> {
         // node kind, not the argument count, decides which one this is.
         let access: A::Expr = if !is_call {
             A::Expr::Member {
-                base: Box::new(A::Spanned { node: A::Expr::Ident(synth.clone()), span }),
+                base: Box::new(A::Spanned {
+                    node: A::Expr::Ident(synth.clone()),
+                    span,
+                }),
                 field: field.to_string(),
             }
         } else {
             A::Expr::Call {
                 callee: Box::new(A::Spanned {
                     node: A::Expr::Member {
-                        base: Box::new(A::Spanned { node: A::Expr::Ident(synth.clone()), span }),
+                        base: Box::new(A::Spanned {
+                            node: A::Expr::Ident(synth.clone()),
+                            span,
+                        }),
                         field: field.to_string(),
                     },
                     span,
@@ -2450,7 +3151,11 @@ impl<'a> Builder<'a> {
             self.set_term(Terminator::Br(merge));
         }
         self.set_current(none_bb);
-        self.emit(Instr::Const { span, dst, lit: Lit::Null });
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Null,
+        });
         self.set_term(Terminator::Br(merge));
         self.set_current(merge);
         Ok((dst, simple_of(&gt)))
@@ -2463,38 +3168,88 @@ impl<'a> Builder<'a> {
         err_builtin: &str,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
-        let res_ei = self.module.enum_index.get("std.prelude.Result").copied().ok_or_else(|| {
-            self.err(Code::E108, "missing `std.prelude.Result`", span)
-        })?;
-        let ok_vi = *self.module.enums[res_ei].variant_index.get("Ok").ok_or_else(|| {
-            self.err(Code::E108, "missing `Result::Ok`", span)
-        })?;
-        let err_vi = *self.module.enums[res_ei].variant_index.get("Err").ok_or_else(|| {
-            self.err(Code::E108, "missing `Result::Err`", span)
-        })?;
+        let res_ei = self
+            .module
+            .enum_index
+            .get("std.prelude.Result")
+            .copied()
+            .ok_or_else(|| self.err(Code::E108, "missing `std.prelude.Result`", span))?;
+        let ok_vi = *self.module.enums[res_ei]
+            .variant_index
+            .get("Ok")
+            .ok_or_else(|| self.err(Code::E108, "missing `Result::Ok`", span))?;
+        let err_vi = *self.module.enums[res_ei]
+            .variant_index
+            .get("Err")
+            .ok_or_else(|| self.err(Code::E108, "missing `Result::Err`", span))?;
         let val = self.local(LirType::Any);
-        self.emit(Instr::Call { span,  dsts: vec![val], err: None, target: CallTarget::Builtin(val_builtin.to_string()), args: vec![handle] });
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![val],
+            err: None,
+            target: CallTarget::Builtin(val_builtin.to_string()),
+            args: vec![handle],
+        });
         let emsg = self.local(LirType::Str);
-        self.emit(Instr::Call { span,  dsts: vec![emsg], err: None, target: CallTarget::Builtin(err_builtin.to_string()), args: vec![handle] });
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![emsg],
+            err: None,
+            target: CallTarget::Builtin(err_builtin.to_string()),
+            args: vec![handle],
+        });
         let n = self.local(LirType::I64);
-        self.emit(Instr::Call { span,  dsts: vec![n], err: None, target: CallTarget::Builtin("__rnx_string_len".to_string()), args: vec![emsg] });
+        self.emit(Instr::Call {
+            span,
+            dsts: vec![n],
+            err: None,
+            target: CallTarget::Builtin("__rnx_string_len".to_string()),
+            args: vec![emsg],
+        });
         let zero = self.local(LirType::I64);
-        self.emit(Instr::Const { span,  dst: zero, lit: Lit::Int(0) });
+        self.emit(Instr::Const {
+            span,
+            dst: zero,
+            lit: Lit::Int(0),
+        });
         let ok = self.local(LirType::Bool);
-        self.emit(Instr::Cmp { span,  op: CmpOp::Eq, kind: NumKind::Int, dst: ok, lhs: n, rhs: zero });
+        self.emit(Instr::Cmp {
+            span,
+            op: CmpOp::Eq,
+            kind: NumKind::Int,
+            dst: ok,
+            lhs: n,
+            rhs: zero,
+        });
         let ok_bb = self.new_block();
         let err_bb = self.new_block();
         let merge = self.new_block();
-        self.set_term(Terminator::BrIf { span,  cond: ok, then_bb: ok_bb, else_bb: err_bb });
+        self.set_term(Terminator::BrIf {
+            span,
+            cond: ok,
+            then_bb: ok_bb,
+            else_bb: err_bb,
+        });
         let dst = self.local(LirType::Enum(res_ei));
         self.set_current(ok_bb);
-        self.emit(Instr::EnumNew { span,  dst, enu: res_ei, variant: ok_vi, payload: vec![val] });
+        self.emit(Instr::EnumNew {
+            span,
+            dst,
+            enu: res_ei,
+            variant: ok_vi,
+            payload: vec![val],
+        });
         self.set_term(Terminator::Br(merge));
         self.set_current(err_bb);
-        self.emit(Instr::EnumNew { span,  dst, enu: res_ei, variant: err_vi, payload: vec![emsg] });
+        self.emit(Instr::EnumNew {
+            span,
+            dst,
+            enu: res_ei,
+            variant: err_vi,
+            payload: vec![emsg],
+        });
         self.set_term(Terminator::Br(merge));
         self.set_current(merge);
         Ok((dst, Simple::Other))
     }
-
 }

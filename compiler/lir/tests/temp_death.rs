@@ -63,9 +63,7 @@ fn getfield_dsts(func: &lir::instr::Function) -> Vec<Local> {
 
 fn defines(ins: &Instr, local: Local) -> bool {
     match ins {
-        Instr::Call { dsts, err, .. } => {
-            dsts.contains(&local) || *err == Some(local)
-        }
+        Instr::Call { dsts, err, .. } => dsts.contains(&local) || *err == Some(local),
         Instr::Copy { dst, .. }
         | Instr::Cast { dst, .. }
         | Instr::GetField { dst, .. }

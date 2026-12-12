@@ -25,7 +25,7 @@ fn collect_aliases(func: &Function) -> BTreeMap<Local, Local> {
     let mut alias: BTreeMap<Local, Local> = BTreeMap::new();
     for block in &func.blocks {
         for ins in &block.instrs {
-            if let Instr::Copy {  dst, src , ..} | Instr::Cast { dst, src , ..} = ins {
+            if let Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } = ins {
                 union_alias(&mut alias, *dst, *src);
             }
         }
@@ -66,13 +66,18 @@ fn is_trivial_dtor(module: &Module, id: usize) -> bool {
         None => return false,
     };
     func.blocks.iter().all(|b| {
-        b.instrs.iter().all(|i| matches!(i, Instr::GenRefInvalidate { ..}))
+        b.instrs
+            .iter()
+            .all(|i| matches!(i, Instr::GenRefInvalidate { .. }))
             && matches!(b.term, Terminator::Ret(_) | Terminator::Br(_))
     })
 }
 
 fn local_type(func: &Function, local: Local) -> LirType {
-    func.locals.get(local as usize).cloned().unwrap_or(LirType::Any)
+    func.locals
+        .get(local as usize)
+        .cloned()
+        .unwrap_or(LirType::Any)
 }
 
 fn tainted_roots(
@@ -83,7 +88,7 @@ fn tainted_roots(
     let mut returned: BTreeSet<Local> = BTreeSet::new();
     for block in &func.blocks {
         for ins in &block.instrs {
-            if let Instr::GenRefOf {  obj , ..} = ins {
+            if let Instr::GenRefOf { obj, .. } = ins {
                 genref.insert(find_root(alias, *obj));
             }
         }
@@ -142,7 +147,7 @@ fn eligible_locals(module: &Module, func: &Function) -> BTreeSet<Local> {
     let mut candidates: BTreeSet<Local> = BTreeSet::new();
     for block in &func.blocks {
         for ins in &block.instrs {
-            if let Instr::Retain {  obj , ..} | Instr::Release { obj , ..} = ins {
+            if let Instr::Retain { obj, .. } | Instr::Release { obj, .. } = ins {
                 candidates.insert(*obj);
             }
         }
@@ -174,12 +179,12 @@ fn elide_intra_block(blocks: &mut [Block], eligible: &BTreeSet<Local>) -> bool {
         let mut drop: BTreeSet<usize> = BTreeSet::new();
         for (ii, ins) in block.instrs.iter().enumerate() {
             match ins {
-                Instr::Retain {  obj , ..} => {
+                Instr::Retain { obj, .. } => {
                     if eligible.contains(obj) {
                         active.entry(*obj).or_insert(ii);
                     }
                 }
-                Instr::Release {  obj , ..} => {
+                Instr::Release { obj, .. } => {
                     if eligible.contains(obj) {
                         if let Some(ri) = active.remove(obj) {
                             drop.insert(ri);
@@ -223,7 +228,7 @@ impl EpilogueFacts {
                 if let Some(dst) = instr_dst(ins) {
                     *facts.defs.entry(dst).or_insert(0) += 1;
                 }
-                if let Instr::Call {  dsts, err , ..} = ins {
+                if let Instr::Call { dsts, err, .. } = ins {
                     for (i, d) in dsts.iter().enumerate() {
                         if dsts[..i].contains(d) {
                             continue;
@@ -237,37 +242,37 @@ impl EpilogueFacts {
                     }
                 }
                 match ins {
-                    Instr::Call {  args , ..} => {
+                    Instr::Call { args, .. } => {
                         for a in args {
                             facts.escaped.insert(*a);
                         }
                     }
-                    Instr::SetField {  value , ..} | Instr::SetFieldByName { value , ..} => {
+                    Instr::SetField { value, .. } | Instr::SetFieldByName { value, .. } => {
                         facts.escaped.insert(*value);
                     }
-                    Instr::ArraySet {  value , ..} => {
+                    Instr::ArraySet { value, .. } => {
                         facts.escaped.insert(*value);
                     }
-                    Instr::ArrayPush {  value , ..} => {
+                    Instr::ArrayPush { value, .. } => {
                         facts.escaped.insert(*value);
                     }
-                    Instr::EnumNew {  payload , ..} => {
+                    Instr::EnumNew { payload, .. } => {
                         for p in payload {
                             facts.escaped.insert(*p);
                         }
                     }
-                    Instr::ClosureNew {  captures , ..} => {
+                    Instr::ClosureNew { captures, .. } => {
                         for c in captures {
                             facts.escaped.insert(*c);
                         }
                     }
-                    Instr::GenRefOf {  obj , ..} => {
+                    Instr::GenRefOf { obj, .. } => {
                         facts.escaped.insert(*obj);
                     }
-                    Instr::AddrOf {  src , ..} => {
+                    Instr::AddrOf { src, .. } => {
                         facts.escaped.insert(*src);
                     }
-                    Instr::Release {  obj , ..} => {
+                    Instr::Release { obj, .. } => {
                         facts.releases.entry(*obj).or_default().push((bi, ii));
                     }
                     _ => {}
@@ -295,20 +300,16 @@ impl EpilogueFacts {
     }
 }
 
-fn elide_epilogue(
-    module: &mut Module,
-    fi: usize,
-    dom: &DominatorTree,
-    eligible: &BTreeSet<Local>,
-) -> bool {
-    let entry_retains: Vec<(Local, usize)> = module.functions[fi].blocks
+fn elide_epilogue(func: &mut Function, dom: &DominatorTree, eligible: &BTreeSet<Local>) -> bool {
+    let entry_retains: Vec<(Local, usize)> = func
+        .blocks
         .first()
         .map(|b| {
             b.instrs
                 .iter()
                 .enumerate()
                 .filter_map(|(ii, ins)| match ins {
-                    Instr::Retain {  obj , ..} => Some((*obj, ii)),
+                    Instr::Retain { obj, .. } => Some((*obj, ii)),
                     _ => None,
                 })
                 .collect()
@@ -324,13 +325,13 @@ fn elide_epilogue(
             continue;
         }
         if facts.is_none() {
-            facts = Some(EpilogueFacts::collect(&module.functions[fi]));
+            facts = Some(EpilogueFacts::collect(&func));
         }
         let f = facts.as_ref().unwrap();
         if f.defs.get(&local).copied().unwrap_or(0) > 0 {
             continue;
         }
-        let entry_count = module.functions[fi].blocks[0]
+        let entry_count = func.blocks[0]
             .instrs
             .iter()
             .filter(|ins| matches!(ins, Instr::Retain {  obj , ..} if *obj == local))
@@ -351,7 +352,7 @@ fn elide_epilogue(
                 while end < rel.len() && rel[end].0 == bi {
                     end += 1;
                 }
-                if matches!(module.functions[fi].blocks[bi].term, Terminator::Ret(_)) {
+                if matches!(func.blocks[bi].term, Terminator::Ret(_)) {
                     if end - at > 1 {
                         ok = false;
                         break;
@@ -369,13 +370,12 @@ fn elide_epilogue(
             continue;
         }
         {
-            let func = &mut module.functions[fi];
             for (bi, ii) in exits.iter().rev() {
                 func.blocks[*bi].instrs.remove(*ii);
             }
-            func.blocks[0].instrs.retain(|ins| {
-                !matches!(ins, Instr::Retain {  obj , ..} if *obj == local)
-            });
+            func.blocks[0]
+                .instrs
+                .retain(|ins| !matches!(ins, Instr::Retain {  obj , ..} if *obj == local));
         }
         changed = true;
         facts = None;
@@ -383,22 +383,22 @@ fn elide_epilogue(
     changed
 }
 
-pub fn eliminate_redundant_arc(
-    module: &mut Module,
-    fi: usize,
-    dom: &DominatorTree,
-) -> bool {
-    let eligible = eligible_locals(module, &module.functions[fi]);
+pub fn analyze_arc(module: &Module, func: &Function) -> BTreeSet<Local> {
+    eligible_locals(module, func)
+}
+
+pub fn apply_arc(func: &mut Function, dom: &DominatorTree, eligible: &BTreeSet<Local>) -> bool {
     if eligible.is_empty() {
         return false;
     }
-    let mut changed = false;
-    {
-        let func = &mut module.functions[fi];
-        changed |= elide_intra_block(&mut func.blocks, &eligible);
-    }
-    changed |= elide_epilogue(module, fi, dom, &eligible);
+    let mut changed = elide_intra_block(&mut func.blocks, eligible);
+    changed |= elide_epilogue(func, dom, eligible);
     changed
+}
+
+pub fn eliminate_redundant_arc(module: &mut Module, fi: usize, dom: &DominatorTree) -> bool {
+    let eligible = analyze_arc(module, &module.functions[fi]);
+    apply_arc(&mut module.functions[fi], dom, &eligible)
 }
 
 #[cfg(test)]
@@ -419,9 +419,20 @@ mod tests {
             locals: vec![LirType::Obj("C".to_string()), LirType::I64],
             blocks: vec![Block {
                 instrs: vec![
-                    Instr::Retain {span: UNKNOWN_SPAN,  obj: 0 },
-                    Instr::GetField {span: UNKNOWN_SPAN,  dst: 1, obj: 0, field: 0 },
-                    Instr::Release {span: UNKNOWN_SPAN,  obj: 0 },
+                    Instr::Retain {
+                        span: UNKNOWN_SPAN,
+                        obj: 0,
+                    },
+                    Instr::GetField {
+                        span: UNKNOWN_SPAN,
+                        dst: 1,
+                        obj: 0,
+                        field: 0,
+                    },
+                    Instr::Release {
+                        span: UNKNOWN_SPAN,
+                        obj: 0,
+                    },
                 ],
                 term: Terminator::Ret(vec![1]),
             }],
@@ -462,10 +473,12 @@ mod tests {
         let mut module = test_module(arc_func());
         let dom = dom_of(&module);
         assert!(eliminate_redundant_arc(&mut module, 0, &dom));
-        assert!(module.functions[0].blocks[0]
-            .instrs
-            .iter()
-            .all(|i| !matches!(i, Instr::Retain { ..} | Instr::Release { ..})));
+        assert!(
+            module.functions[0].blocks[0]
+                .instrs
+                .iter()
+                .all(|i| !matches!(i, Instr::Retain { .. } | Instr::Release { .. }))
+        );
     }
 
     #[test]
@@ -482,18 +495,33 @@ mod tests {
             is_closure: false,
             locals: vec![LirType::Obj("C".to_string()), LirType::I64],
             blocks: vec![
-                Block { instrs: Vec::new(), term: Terminator::Br(1) },
+                Block {
+                    instrs: Vec::new(),
+                    term: Terminator::Br(1),
+                },
                 Block {
                     instrs: vec![
-                        Instr::Retain {span: UNKNOWN_SPAN,  obj: 0 },
-                        Instr::Call {span: UNKNOWN_SPAN, 
+                        Instr::Retain {
+                            span: UNKNOWN_SPAN,
+                            obj: 0,
+                        },
+                        Instr::Call {
+                            span: UNKNOWN_SPAN,
                             dsts: vec![],
                             err: None,
                             target: CallTarget::Builtin("__rnx_io_pretty".to_string()),
                             args: Vec::new(),
                         },
-                        Instr::GetField {span: UNKNOWN_SPAN,  dst: 1, obj: 0, field: 0 },
-                        Instr::Release {span: UNKNOWN_SPAN,  obj: 0 },
+                        Instr::GetField {
+                            span: UNKNOWN_SPAN,
+                            dst: 1,
+                            obj: 0,
+                            field: 0,
+                        },
+                        Instr::Release {
+                            span: UNKNOWN_SPAN,
+                            obj: 0,
+                        },
                     ],
                     term: Terminator::Ret(vec![1]),
                 },
@@ -518,13 +546,24 @@ mod tests {
             locals: vec![LirType::Obj("C".to_string()), LirType::I64],
             blocks: vec![
                 Block {
-                    instrs: vec![Instr::Retain {span: UNKNOWN_SPAN,   obj: 0 }],
+                    instrs: vec![Instr::Retain {
+                        span: UNKNOWN_SPAN,
+                        obj: 0,
+                    }],
                     term: Terminator::Br(1),
                 },
                 Block {
                     instrs: vec![
-                        Instr::GetField {span: UNKNOWN_SPAN,  dst: 1, obj: 0, field: 0 },
-                        Instr::Release {span: UNKNOWN_SPAN,  obj: 0 },
+                        Instr::GetField {
+                            span: UNKNOWN_SPAN,
+                            dst: 1,
+                            obj: 0,
+                            field: 0,
+                        },
+                        Instr::Release {
+                            span: UNKNOWN_SPAN,
+                            obj: 0,
+                        },
                     ],
                     term: Terminator::Ret(vec![1]),
                 },
@@ -533,10 +572,11 @@ mod tests {
         let dom = dom_of(&module);
         assert!(eliminate_redundant_arc(&mut module, 0, &dom));
         for b in &module.functions[0].blocks {
-            assert!(b.instrs.iter().all(|i| !matches!(
-                i,
-                Instr::Retain { ..} | Instr::Release { ..}
-            )));
+            assert!(
+                b.instrs
+                    .iter()
+                    .all(|i| !matches!(i, Instr::Retain { .. } | Instr::Release { .. }))
+            );
         }
     }
 
@@ -563,15 +603,26 @@ mod tests {
     }
 
     fn retain(obj: Local) -> Instr {
-        Instr::Retain { span: UNKNOWN_SPAN, obj }
+        Instr::Retain {
+            span: UNKNOWN_SPAN,
+            obj,
+        }
     }
 
     fn release(obj: Local) -> Instr {
-        Instr::Release { span: UNKNOWN_SPAN, obj }
+        Instr::Release {
+            span: UNKNOWN_SPAN,
+            obj,
+        }
     }
 
     fn getf(dst: Local, obj: Local) -> Instr {
-        Instr::GetField { span: UNKNOWN_SPAN, dst, obj, field: 0 }
+        Instr::GetField {
+            span: UNKNOWN_SPAN,
+            dst,
+            obj,
+            field: 0,
+        }
     }
 
     fn builtin_call() -> Instr {
@@ -605,9 +656,8 @@ mod tests {
         let dom = dom_of(&module);
         let changed = eliminate_redundant_arc(&mut module, 0, &dom);
         let (ra, la) = count_arc(&module.functions[0]);
-        let mut out = format!(
-            "=== {name} ===\nchanged={changed} retains={rb}->{ra} releases={lb}->{la}\n"
-        );
+        let mut out =
+            format!("=== {name} ===\nchanged={changed} retains={rb}->{ra} releases={lb}->{la}\n");
         for (bi, b) in module.functions[0].blocks.iter().enumerate() {
             out.push_str(&format!("block {bi} term={:?}\n", b.term));
             for ins in &b.instrs {
@@ -652,13 +702,28 @@ mod tests {
                 vec![Block {
                     instrs: vec![
                         retain(0),
-                        Instr::SetField { span: UNKNOWN_SPAN, obj: 5, field: 0, value: 6 },
+                        Instr::SetField {
+                            span: UNKNOWN_SPAN,
+                            obj: 5,
+                            field: 0,
+                            value: 6,
+                        },
                         retain(1),
-                        Instr::SetField { span: UNKNOWN_SPAN, obj: 5, field: 0, value: 0 },
+                        Instr::SetField {
+                            span: UNKNOWN_SPAN,
+                            obj: 5,
+                            field: 0,
+                            value: 0,
+                        },
                         release(0),
                         release(1),
                         retain(2),
-                        Instr::SetField { span: UNKNOWN_SPAN, obj: 2, field: 0, value: 6 },
+                        Instr::SetField {
+                            span: UNKNOWN_SPAN,
+                            obj: 2,
+                            field: 0,
+                            value: 6,
+                        },
                         release(2),
                     ],
                     term: Terminator::Ret(vec![4]),
@@ -695,7 +760,12 @@ mod tests {
                 vec![Block {
                     instrs: vec![
                         retain(0),
-                        Instr::ArrayPush { span: UNKNOWN_SPAN, arr: 5, value: 0, elem_size: 8 },
+                        Instr::ArrayPush {
+                            span: UNKNOWN_SPAN,
+                            arr: 5,
+                            value: 0,
+                            elem_size: 8,
+                        },
                         release(0),
                         retain(1),
                         Instr::ArraySet {
@@ -719,7 +789,11 @@ mod tests {
                 vec![Block {
                     instrs: vec![
                         retain(0),
-                        Instr::Copy { span: UNKNOWN_SPAN, dst: 0, src: 1 },
+                        Instr::Copy {
+                            span: UNKNOWN_SPAN,
+                            dst: 0,
+                            src: 1,
+                        },
                         release(0),
                     ],
                     term: Terminator::Ret(vec![2]),
@@ -731,10 +805,17 @@ mod tests {
             mk_func(
                 obj_locals(1, 10),
                 vec![
-                    Block { instrs: vec![retain(0), getf(2, 0)], term: Terminator::Br(1) },
+                    Block {
+                        instrs: vec![retain(0), getf(2, 0)],
+                        term: Terminator::Br(1),
+                    },
                     Block {
                         instrs: vec![
-                            Instr::GenRefOf { span: UNKNOWN_SPAN, dst: 9, obj: 0 },
+                            Instr::GenRefOf {
+                                span: UNKNOWN_SPAN,
+                                dst: 9,
+                                obj: 0,
+                            },
                             release(0),
                         ],
                         term: Terminator::Ret(vec![2]),
@@ -750,14 +831,22 @@ mod tests {
                     Block {
                         instrs: vec![
                             retain(0),
-                            Instr::Copy { span: UNKNOWN_SPAN, dst: 7, src: 0 },
+                            Instr::Copy {
+                                span: UNKNOWN_SPAN,
+                                dst: 7,
+                                src: 0,
+                            },
                             getf(2, 0),
                         ],
                         term: Terminator::Br(1),
                     },
                     Block {
                         instrs: vec![
-                            Instr::GenRefOf { span: UNKNOWN_SPAN, dst: 9, obj: 7 },
+                            Instr::GenRefOf {
+                                span: UNKNOWN_SPAN,
+                                dst: 9,
+                                obj: 7,
+                            },
                             release(0),
                         ],
                         term: Terminator::Ret(vec![2]),
@@ -781,7 +870,11 @@ mod tests {
                 obj_locals(1, 4),
                 vec![Block {
                     instrs: vec![retain(0), release(0)],
-                    term: Terminator::Throw { span: UNKNOWN_SPAN, src: 0, catch: None },
+                    term: Terminator::Throw {
+                        span: UNKNOWN_SPAN,
+                        src: 0,
+                        catch: None,
+                    },
                 }],
             ),
         ));
@@ -790,8 +883,14 @@ mod tests {
             mk_func(
                 obj_locals(1, 4),
                 vec![
-                    Block { instrs: vec![retain(0)], term: Terminator::Br(1) },
-                    Block { instrs: vec![release(0)], term: Terminator::Ret(vec![]) },
+                    Block {
+                        instrs: vec![retain(0)],
+                        term: Terminator::Br(1),
+                    },
+                    Block {
+                        instrs: vec![release(0)],
+                        term: Terminator::Ret(vec![]),
+                    },
                 ],
             ),
         ));
@@ -802,7 +901,10 @@ mod tests {
                 vec![Block {
                     instrs: vec![
                         retain(0),
-                        Instr::Defer { span: UNKNOWN_SPAN, body: vec![] },
+                        Instr::Defer {
+                            span: UNKNOWN_SPAN,
+                            body: vec![],
+                        },
                         release(0),
                     ],
                     term: Terminator::Ret(vec![1]),
@@ -842,10 +944,18 @@ mod tests {
                 vec![Block {
                     instrs: vec![
                         retain(0),
-                        Instr::PoolJoin { span: UNKNOWN_SPAN, pool: 2 },
+                        Instr::PoolJoin {
+                            span: UNKNOWN_SPAN,
+                            pool: 2,
+                        },
                         release(0),
                         retain(1),
-                        Instr::PoolInit { span: UNKNOWN_SPAN, dst: 2, id: 3, workers: 4 },
+                        Instr::PoolInit {
+                            span: UNKNOWN_SPAN,
+                            dst: 2,
+                            id: 3,
+                            workers: 4,
+                        },
                         release(1),
                     ],
                     term: Terminator::Ret(vec![3]),
@@ -869,7 +979,10 @@ mod tests {
                 vec![Block {
                     instrs: vec![
                         retain(0),
-                        Instr::Defer { span: UNKNOWN_SPAN, body: vec![] },
+                        Instr::Defer {
+                            span: UNKNOWN_SPAN,
+                            body: vec![],
+                        },
                         release(0),
                         retain(0),
                     ],
@@ -901,15 +1014,14 @@ mod tests {
         out.push_str(&dump_case(
             "pool_intra",
             mk_func(
-                vec![
-                    LirType::Obj("C".to_string()),
-                    LirType::Pool,
-                    LirType::I64,
-                ],
+                vec![LirType::Obj("C".to_string()), LirType::Pool, LirType::I64],
                 vec![Block {
                     instrs: vec![
                         retain(0),
-                        Instr::PoolJoin { span: UNKNOWN_SPAN, pool: 1 },
+                        Instr::PoolJoin {
+                            span: UNKNOWN_SPAN,
+                            pool: 1,
+                        },
                         release(0),
                         retain(0),
                     ],
@@ -954,10 +1066,21 @@ mod tests {
                 vec![
                     Block {
                         instrs: vec![retain(0)],
-                        term: Terminator::BrIf { span: UNKNOWN_SPAN, cond: 2, then_bb: 1, else_bb: 2 },
+                        term: Terminator::BrIf {
+                            span: UNKNOWN_SPAN,
+                            cond: 2,
+                            then_bb: 1,
+                            else_bb: 2,
+                        },
                     },
-                    Block { instrs: vec![release(0)], term: Terminator::Ret(vec![]) },
-                    Block { instrs: vec![release(0)], term: Terminator::Ret(vec![]) },
+                    Block {
+                        instrs: vec![release(0)],
+                        term: Terminator::Ret(vec![]),
+                    },
+                    Block {
+                        instrs: vec![release(0)],
+                        term: Terminator::Ret(vec![]),
+                    },
                 ],
             ),
         ));
@@ -975,7 +1098,9 @@ mod tests {
         assert!(dump.contains("=== spawn_intra ===\nchanged=false retains=2->2 releases=1->1"));
         assert!(dump.contains("=== pool_intra ===\nchanged=false retains=2->2 releases=1->1"));
         assert!(dump.contains("=== sparse_setfield ===\nchanged=true retains=3->1 releases=3->1"));
-        assert!(dump.contains("=== first_retain_wins ===\nchanged=true retains=2->1 releases=1->0"));
+        assert!(
+            dump.contains("=== first_retain_wins ===\nchanged=true retains=2->1 releases=1->0")
+        );
         assert!(dump.contains("=== lone_release ===\nchanged=false retains=0->0 releases=1->1"));
         assert!(dump.contains("=== array_type_ineligible ===\nchanged=false"));
     }

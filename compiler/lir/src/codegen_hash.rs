@@ -290,14 +290,26 @@ impl H {
                 self.local(*dst);
                 self.local(*src);
             }
-            Instr::Convert { span, dst, src, kind } => {
+            Instr::Convert {
+                span,
+                dst,
+                src,
+                kind,
+            } => {
                 self.u8(4);
                 self.span(span);
                 self.local(*dst);
                 self.local(*src);
                 self.convert_kind(kind);
             }
-            Instr::Arith { span, op, kind, dst, lhs, rhs } => {
+            Instr::Arith {
+                span,
+                op,
+                kind,
+                dst,
+                lhs,
+                rhs,
+            } => {
                 self.u8(5);
                 self.span(span);
                 self.arith_op(op);
@@ -314,7 +326,14 @@ impl H {
                 self.local(*b);
                 self.local(*c);
             }
-            Instr::Cmp { span, op, kind, dst, lhs, rhs } => {
+            Instr::Cmp {
+                span,
+                op,
+                kind,
+                dst,
+                lhs,
+                rhs,
+            } => {
                 self.u8(7);
                 self.span(span);
                 self.cmp_op(op);
@@ -329,14 +348,24 @@ impl H {
                 self.local(*dst);
                 self.local(*src);
             }
-            Instr::Neg { span, kind, dst, src } => {
+            Instr::Neg {
+                span,
+                kind,
+                dst,
+                src,
+            } => {
                 self.u8(9);
                 self.span(span);
                 self.num_kind(kind);
                 self.local(*dst);
                 self.local(*src);
             }
-            Instr::Concat { span, dst, lhs, rhs } => {
+            Instr::Concat {
+                span,
+                dst,
+                lhs,
+                rhs,
+            } => {
                 self.u8(10);
                 self.span(span);
                 self.local(*dst);
@@ -349,7 +378,13 @@ impl H {
                 self.local(*dst);
                 self.local(*src);
             }
-            Instr::Range { span, dst, lo, hi, inclusive } => {
+            Instr::Range {
+                span,
+                dst,
+                lo,
+                hi,
+                inclusive,
+            } => {
                 self.u8(12);
                 self.span(span);
                 self.local(*dst);
@@ -357,21 +392,36 @@ impl H {
                 self.local(*hi);
                 self.bool(*inclusive);
             }
-            Instr::Stride { span, dst, range, step } => {
+            Instr::Stride {
+                span,
+                dst,
+                range,
+                step,
+            } => {
                 self.u8(13);
                 self.span(span);
                 self.local(*dst);
                 self.local(*range);
                 self.local(*step);
             }
-            Instr::ArrayNew { span, dst, cap, elem_size } => {
+            Instr::ArrayNew {
+                span,
+                dst,
+                cap,
+                elem_size,
+            } => {
                 self.u8(14);
                 self.span(span);
                 self.local(*dst);
                 self.usize_(*cap);
                 self.usize_(*elem_size);
             }
-            Instr::ArrayPush { span, arr, value, elem_size } => {
+            Instr::ArrayPush {
+                span,
+                arr,
+                value,
+                elem_size,
+            } => {
                 self.u8(15);
                 self.span(span);
                 self.local(*arr);
@@ -390,7 +440,14 @@ impl H {
                 self.local(*dst);
                 self.local(*arr);
             }
-            Instr::ArrayGet { span, dst, arr, index, elem_size, unchecked } => {
+            Instr::ArrayGet {
+                span,
+                dst,
+                arr,
+                index,
+                elem_size,
+                unchecked,
+            } => {
                 self.u8(18);
                 self.span(span);
                 self.local(*dst);
@@ -399,7 +456,14 @@ impl H {
                 self.usize_(*elem_size);
                 self.bool(*unchecked);
             }
-            Instr::ArraySet { span, arr, index, value, elem_size, unchecked } => {
+            Instr::ArraySet {
+                span,
+                arr,
+                index,
+                value,
+                elem_size,
+                unchecked,
+            } => {
                 self.u8(19);
                 self.span(span);
                 self.local(*arr);
@@ -408,21 +472,37 @@ impl H {
                 self.usize_(*elem_size);
                 self.bool(*unchecked);
             }
-            Instr::ObjNew { span, dst, class, instance_size } => {
+            Instr::ObjNew {
+                span,
+                dst,
+                class,
+                instance_size,
+            } => {
                 self.u8(20);
                 self.span(span);
                 self.local(*dst);
                 self.usize_(*class);
                 self.usize_(*instance_size);
             }
-            Instr::StackAlloc { span, dst, class, instance_size } => {
+            Instr::StackAlloc {
+                span,
+                dst,
+                class,
+                instance_size,
+            } => {
                 self.u8(21);
                 self.span(span);
                 self.local(*dst);
                 self.usize_(*class);
                 self.usize_(*instance_size);
             }
-            Instr::EnumNew { span, dst, enu, variant, payload } => {
+            Instr::EnumNew {
+                span,
+                dst,
+                enu,
+                variant,
+                payload,
+            } => {
                 self.u8(22);
                 self.span(span);
                 self.local(*dst);
@@ -433,7 +513,12 @@ impl H {
                     self.local(*p);
                 }
             }
-            Instr::EnumPayload { span, dst, scrut, index } => {
+            Instr::EnumPayload {
+                span,
+                dst,
+                scrut,
+                index,
+            } => {
                 self.u8(23);
                 self.span(span);
                 self.local(*dst);
@@ -446,7 +531,13 @@ impl H {
                 self.local(*dst);
                 self.local(*scrut);
             }
-            Instr::Extract { span, dst, base, index, field } => {
+            Instr::Extract {
+                span,
+                dst,
+                base,
+                index,
+                field,
+            } => {
                 self.u8(25);
                 self.span(span);
                 self.local(*dst);
@@ -460,14 +551,24 @@ impl H {
                 self.local(*dst);
                 self.local(*src);
             }
-            Instr::PtrLoad { span, dst, ptr, volatile } => {
+            Instr::PtrLoad {
+                span,
+                dst,
+                ptr,
+                volatile,
+            } => {
                 self.u8(27);
                 self.span(span);
                 self.local(*dst);
                 self.local(*ptr);
                 self.bool(*volatile);
             }
-            Instr::PtrStore { span, ptr, val, volatile } => {
+            Instr::PtrStore {
+                span,
+                ptr,
+                val,
+                volatile,
+            } => {
                 self.u8(28);
                 self.span(span);
                 self.local(*ptr);
@@ -492,35 +593,62 @@ impl H {
                 self.local(*dst);
                 self.local(*range);
             }
-            Instr::GetField { span, dst, obj, field } => {
+            Instr::GetField {
+                span,
+                dst,
+                obj,
+                field,
+            } => {
                 self.u8(32);
                 self.span(span);
                 self.local(*dst);
                 self.local(*obj);
                 self.usize_(*field);
             }
-            Instr::GetFieldByName { span, dst, obj, field } => {
+            Instr::GetFieldByName {
+                span,
+                dst,
+                obj,
+                field,
+            } => {
                 self.u8(33);
                 self.span(span);
                 self.local(*dst);
                 self.local(*obj);
                 self.str(field);
             }
-            Instr::SetField { span, obj, field, value } => {
+            Instr::SetField {
+                span,
+                obj,
+                field,
+                value,
+            } => {
                 self.u8(34);
                 self.span(span);
                 self.local(*obj);
                 self.usize_(*field);
                 self.local(*value);
             }
-            Instr::SetFieldByName { span, obj, field, value } => {
+            Instr::SetFieldByName {
+                span,
+                obj,
+                field,
+                value,
+            } => {
                 self.u8(35);
                 self.span(span);
                 self.local(*obj);
                 self.str(field);
                 self.local(*value);
             }
-            Instr::ClosureNew { span, dst, func, captures, decay, decay_this } => {
+            Instr::ClosureNew {
+                span,
+                dst,
+                func,
+                captures,
+                decay,
+                decay_this,
+            } => {
                 self.u8(36);
                 self.span(span);
                 self.local(*dst);
@@ -532,7 +660,13 @@ impl H {
                 self.bool(*decay);
                 self.bool(*decay_this);
             }
-            Instr::Call { span, dsts, err, target, args } => {
+            Instr::Call {
+                span,
+                dsts,
+                err,
+                target,
+                args,
+            } => {
                 self.u8(37);
                 self.span(span);
                 self.usize_(dsts.len());
@@ -568,7 +702,13 @@ impl H {
                 self.span(span);
                 self.local(*obj);
             }
-            Instr::ThreadSpawn { span, dst, func, closure, ret_tag } => {
+            Instr::ThreadSpawn {
+                span,
+                dst,
+                func,
+                closure,
+                ret_tag,
+            } => {
                 self.u8(42);
                 self.span(span);
                 self.local(*dst);
@@ -582,14 +722,27 @@ impl H {
                 self.local(*dst);
                 self.local(*handle);
             }
-            Instr::PoolInit { span, dst, id, workers } => {
+            Instr::PoolInit {
+                span,
+                dst,
+                id,
+                workers,
+            } => {
                 self.u8(44);
                 self.span(span);
                 self.local(*dst);
                 self.local(*id);
                 self.local(*workers);
             }
-            Instr::PoolSubmit { span, dst, pool, func, arg, closure, ret_tag } => {
+            Instr::PoolSubmit {
+                span,
+                dst,
+                pool,
+                func,
+                arg,
+                closure,
+                ret_tag,
+            } => {
                 self.u8(45);
                 self.span(span);
                 self.local(*dst);
@@ -599,7 +752,15 @@ impl H {
                 self.opt_local(closure);
                 self.u32(*ret_tag);
             }
-            Instr::PoolParallelFor { span, pool, start, end, chunk, func, closure } => {
+            Instr::PoolParallelFor {
+                span,
+                pool,
+                start,
+                end,
+                chunk,
+                func,
+                closure,
+            } => {
                 self.u8(46);
                 self.span(span);
                 self.local(*pool);
@@ -619,7 +780,15 @@ impl H {
                 self.span(span);
                 self.local(*pool);
             }
-            Instr::VecNew { span, dst, kind, x, y, z, w } => {
+            Instr::VecNew {
+                span,
+                dst,
+                kind,
+                x,
+                y,
+                z,
+                w,
+            } => {
                 self.u8(49);
                 self.span(span);
                 self.local(*dst);
@@ -629,21 +798,37 @@ impl H {
                 self.local(*z);
                 self.local(*w);
             }
-            Instr::VecSplat { span, dst, kind, val } => {
+            Instr::VecSplat {
+                span,
+                dst,
+                kind,
+                val,
+            } => {
                 self.u8(50);
                 self.span(span);
                 self.local(*dst);
                 self.vec_kind(kind);
                 self.local(*val);
             }
-            Instr::VecExtract { span, dst, vec, lane } => {
+            Instr::VecExtract {
+                span,
+                dst,
+                vec,
+                lane,
+            } => {
                 self.u8(51);
                 self.span(span);
                 self.local(*dst);
                 self.local(*vec);
                 self.local(*lane);
             }
-            Instr::VecInsert { span, dst, vec, lane, val } => {
+            Instr::VecInsert {
+                span,
+                dst,
+                vec,
+                lane,
+                val,
+            } => {
                 self.u8(52);
                 self.span(span);
                 self.local(*dst);
@@ -651,7 +836,14 @@ impl H {
                 self.u8(*lane);
                 self.local(*val);
             }
-            Instr::VecArith { span, dst, op, kind, lhs, rhs } => {
+            Instr::VecArith {
+                span,
+                dst,
+                op,
+                kind,
+                lhs,
+                rhs,
+            } => {
                 self.u8(53);
                 self.span(span);
                 self.local(*dst);
@@ -669,7 +861,12 @@ impl H {
                 });
                 self.local(*src);
             }
-            Instr::VecDot { span, dst, lhs, rhs } => {
+            Instr::VecDot {
+                span,
+                dst,
+                lhs,
+                rhs,
+            } => {
                 self.u8(55);
                 self.span(span);
                 self.local(*dst);
@@ -711,7 +908,11 @@ impl H {
                 self.span(span);
                 self.usize_(*keep);
             }
-            Instr::Assert { span, cond, message } => {
+            Instr::Assert {
+                span,
+                cond,
+                message,
+            } => {
                 self.u8(62);
                 self.span(span);
                 self.local(*cond);
@@ -737,14 +938,26 @@ impl H {
                 self.u8(2);
                 self.usize_(*bb);
             }
-            Terminator::BrIf { span, cond, then_bb, else_bb } => {
+            Terminator::BrIf {
+                span,
+                cond,
+                then_bb,
+                else_bb,
+            } => {
                 self.u8(3);
                 self.span(span);
                 self.local(*cond);
                 self.usize_(*then_bb);
                 self.usize_(*else_bb);
             }
-            Terminator::BrErr { span, err, catch_bb, catch_bind, next_bb, depth } => {
+            Terminator::BrErr {
+                span,
+                err,
+                catch_bb,
+                catch_bind,
+                next_bb,
+                depth,
+            } => {
                 self.u8(4);
                 self.span(span);
                 self.local(*err);
@@ -753,7 +966,12 @@ impl H {
                 self.usize_(*next_bb);
                 self.usize_(*depth);
             }
-            Terminator::Switch { span, scrut, cases, default } => {
+            Terminator::Switch {
+                span,
+                scrut,
+                cases,
+                default,
+            } => {
                 self.u8(5);
                 self.span(span);
                 self.local(*scrut);
@@ -778,7 +996,12 @@ impl H {
                     None => self.u8(0),
                 }
             }
-            Terminator::Rethrow { span, catch_bb, err, depth } => {
+            Terminator::Rethrow {
+                span,
+                catch_bb,
+                err,
+                depth,
+            } => {
                 self.u8(7);
                 self.span(span);
                 self.usize_(*catch_bb);
@@ -1072,7 +1295,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             locals: Vec::new(),
-            blocks: vec![Block { instrs: Vec::new(), term: Terminator::Ret(Vec::new()) }],
+            blocks: vec![Block {
+                instrs: Vec::new(),
+                term: Terminator::Ret(Vec::new()),
+            }],
         }
     }
 
