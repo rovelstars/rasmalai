@@ -1,0 +1,195 @@
+import { Map } from "@std/collections"
+import { ByteBuffer } from "@std/bytes"
+import { EventLoop } from "winit/event_loop/EventLoop"
+import { Window } from "winit"
+import { Instance, Adapter, Device, Queue, Surface, Texture, TextureView, TextureFormat } from "wgpu"
+import { Adapter as A11yAdapter } from "accesskit_winit"
+import { A11yNode } from "./a11y"
+
+pub class GpuCore {
+    let instance: Instance
+    let adapter: Adapter
+    let device: Device
+    let queue: Queue
+
+    init(inst: Instance, ad: Adapter, dev: Device, q: Queue) {
+        this.instance = inst
+        this.adapter = ad
+        this.device = dev
+        this.queue = q
+    }
+}
+
+pub class HostSlot {
+    let title: String = ""
+    let reqW: Int = 1
+    let reqH: Int = 1
+    let window: Window? = null
+    let surface: Surface? = null
+    let core: GpuCore? = null
+    let target: Texture? = null
+    let targetView: TextureView? = null
+    let format: TextureFormat? = null
+    let cfgW: Int = 0
+    let cfgH: Int = 0
+    let gen: Int = 0
+    let windowIdHandle: Int = 0
+}
+
+pub class PendingEvent {
+    let kind: Int
+    let a: Int
+    let b: Int
+    let c: Int
+    let text: String
+
+    init(kindValue: Int, aValue: Int, bValue: Int, cValue: Int, textValue: String) {
+        this.kind = kindValue
+        this.a = aValue
+        this.b = bValue
+        this.c = cValue
+        this.text = textValue
+    }
+}
+
+pub class PendingAction {
+    let node: Int
+    let act: Int
+    let text: String
+
+    init(nodeId: Int, action: Int, value: String) {
+        this.node = nodeId
+        this.act = action
+        this.text = value
+    }
+}
+
+pub class HostState {
+    let handle: Int = 0
+    let backend: Int = 0
+    let eventLoop: EventLoop? = null
+    let primary: HostSlot = new HostSlot()
+    let extras: Array<HostSlot> = []
+    let width: Int = 0
+    let height: Int = 0
+    let generation: Int = 0
+    let closed: Bool = false
+    let exitRequested: Bool = false
+    let frameDue: Bool = true
+    let status: Int = 0
+    let textBytes: ByteBuffer = ByteBuffer.allocate(0)
+    let lastA: Int = 0
+    let lastB: Int = 0
+    let lastC: Int = 0
+    let eventWindow: Int = 0
+    let a11yNodes: Array<A11yNode> = []
+    let adapter: A11yAdapter? = null
+    let pendingActions: Array<PendingAction> = []
+    let pendingOut: Array<PendingEvent> = []
+    let gamepadSeen: Bool = false
+
+    fn slotFor(id: Int): HostSlot? {
+        if id <= 0 {
+            return this.primary
+        }
+        let at = id - 1
+        if at < 0 || at >= this.extras.length() {
+            return null
+        }
+        return this.extras[at]
+    }
+}
+
+pub class HostTable {
+    let byHandle: Map<Int, HostState> = new Map<Int, HostState>()
+    let next: Int = 1
+
+    pub fn get(handle: Int): HostState? {
+        if handle <= 0 {
+            return null
+        }
+        return this.byHandle.get(handle)
+    }
+
+    pub fn add(state: HostState): Int {
+        let handle = this.next
+        this.next += 1
+        state.handle = handle
+        this.byHandle.set(handle, state)
+        return handle
+    }
+
+    pub fn remove(handle: Int) {
+        this.byHandle.delete(handle)
+    }
+}
+
+fn hostFor(table: HostTable, handle: Int): HostState? {
+    return table.get(handle)
+}
+
+fn hostOpen(table: HostTable, title: String, width: Int, height: Int, backend: Int): Int {
+    if width <= 0 || height <= 0 {
+        return 0
+    }
+    let created = EventLoop.create()
+    if created.isErr() {
+        return 0
+    }
+    let state = new HostState()
+    state.backend = backend
+    let eventLoop: EventLoop = created.unwrap()
+    state.eventLoop = eventLoop
+    state.primary.title = title
+    state.primary.reqW = width
+    state.primary.reqH = height
+    state.width = width
+    state.height = height
+    return table.add(state)
+}
+
+fn hostClose(table: HostTable, handle: Int) {
+    table.remove(handle)
+}
+
+fn hostAddress(handle: Int): Int {
+    return handle
+}
+
+fn hostWidth(table: HostTable, handle: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null || state.closed {
+        return -1
+    }
+    return state.width
+}
+
+fn hostHeight(table: HostTable, handle: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null || state.closed {
+        return -1
+    }
+    return state.height
+}
+
+fn hostGeneration(table: HostTable, handle: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    return state.generation
+}
+
+fn hostSetStatus(table: HostTable, handle: Int, status: Int) {
+    let state = hostFor(table, handle)
+    if state != null {
+        state.status = status
+    }
+}
+
+fn hostStop(table: HostTable, handle: Int) {
+    let state = hostFor(table, handle)
+    if state != null {
+        state.exitRequested = true
+    }
+}

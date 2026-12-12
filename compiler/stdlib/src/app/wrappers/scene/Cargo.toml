@@ -9,6 +9,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 vello = { version = "0.11", default-features = false, features = ["wgpu"] }
+wgpu = { version = "30", default-features = false, features = ["std", "vulkan", "wgsl"] }
 parley = "0.12"
 png = "0.18"
 zune-jpeg = "0.5"

@@ -1,0 +1,145 @@
+import { ApplicationHandlerImpl, ActiveEventLoop, WindowId, WinitWindowEvent, DeviceId, DeviceEvent, StartCause } from "winit"
+import { ByteBuffer } from "@std/bytes"
+import { HostState, HostTable, PendingEvent, hostFor } from "./state"
+import { createSlotWindow } from "./window"
+import { translateWindowEvent, drainPending } from "./input"
+
+pub class HostHandlerImpl {
+    let onFrame: fn(): Void
+    let onEvent: fn(Int): Void
+    let onClose: fn(): Void
+
+    init(frame: fn(): Void, event: fn(Int): Void, close: fn(): Void) {
+        this.onFrame = frame
+        this.onEvent = event
+        this.onClose = close
+    }
+}
+
+fn emitImmediate(state: HostState, handler: HostHandlerImpl, kind: Int, a: Int, b: Int, c: Int, text: String) {
+    state.lastA = a
+    state.lastB = b
+    state.lastC = c
+    state.textBytes = ByteBuffer.fromString(text)
+    state.frameDue = true
+    if kind == 1 {
+        handler.onClose()
+    } else {
+        handler.onEvent(kind)
+    }
+}
+
+fn dropSlot(state: HostState, slotId: Int) {
+    let slot = state.slotFor(slotId)
+    if slot == null {
+        return
+    }
+    slot.surface = null
+    slot.core = null
+    slot.target = null
+    slot.targetView = null
+    slot.window = null
+}
+
+fn hostRun(table: HostTable, handle: Int, handler: HostHandlerImpl): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    let eventLoop = state.eventLoop
+    if eventLoop == null {
+        return -1
+    }
+    state.eventLoop = null
+    let appHandler = new ApplicationHandlerImpl(
+        (el: ActiveEventLoop, cause: StartCause): Void => { },
+        (el: ActiveEventLoop): Void => {
+            createSlotWindow(state, state.primary, el)
+            let xi = 0
+            while xi < state.extras.length() {
+                let extra = state.extras[xi]
+                createSlotWindow(state, extra, el)
+                xi += 1
+            }
+            state.frameDue = true
+            let window = state.primary.window
+            if window != null {
+                window.requestRedraw()
+            }
+            emitImmediate(state, handler, 2, state.width, state.height, 0, "")
+            emitImmediate(state, handler, 24, 1, 0, 0, "")
+        },
+        (el: ActiveEventLoop): Void => { },
+        (el: ActiveEventLoop, id: WindowId, event: WinitWindowEvent): Void => {
+            let slotId = 0
+            let xi = 0
+            while xi < state.extras.length() {
+                let extra = state.extras[xi]
+                if extra.windowIdHandle == id.handle {
+                    slotId = xi + 1
+                }
+                xi += 1
+            }
+            state.eventWindow = slotId
+            let adapter = state.adapter
+            let primaryWindow = state.primary.window
+            if adapter != null && primaryWindow != null {
+                adapter.processEvent(primaryWindow, event)
+            }
+            translateWindowEvent(state, slotId, event)
+            drainPending(state, handler.onEvent, handler.onClose)
+            if state.exitRequested {
+                el.exit()
+            }
+        },
+        (el: ActiveEventLoop, id: DeviceId, device: DeviceEvent): Void => { },
+        (el: ActiveEventLoop): Void => {
+            let ai = 0
+            while ai < state.pendingActions.length() {
+                let pending = state.pendingActions[ai]
+                if pending.act == 4 {
+                    emitImmediate(state, handler, 22, pending.node, ByteBuffer.fromString(pending.text).length(), 0, pending.text)
+                } else {
+                    emitImmediate(state, handler, 21, pending.node, pending.act, 0, "")
+                }
+                ai += 1
+            }
+            state.pendingActions = []
+            let frameDue = state.frameDue
+            state.frameDue = false
+            state.lastA = 0
+            if state.exitRequested {
+                el.exit()
+                return
+            }
+            if frameDue {
+                handler.onFrame()
+            }
+            if state.exitRequested {
+                el.exit()
+            }
+        },
+        (el: ActiveEventLoop): Void => {
+            emitImmediate(state, handler, 23, 1, 0, 0, "")
+        },
+        (el: ActiveEventLoop): Void => {
+            state.closed = true
+            state.adapter = null
+            dropSlot(state, 0)
+            let xi = 0
+            while xi < state.extras.length() {
+                dropSlot(state, xi + 1)
+                xi += 1
+            }
+        },
+        (el: ActiveEventLoop): Void => { })
+    let result = eventLoop.runApp(appHandler)
+    if result.isErr() {
+        return -1
+    }
+    let code = result.unwrap()
+    if code != 0 {
+        return state.status
+    }
+    return state.status
+}

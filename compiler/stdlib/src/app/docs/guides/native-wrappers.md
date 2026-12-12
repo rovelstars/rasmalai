@@ -23,7 +23,12 @@ The package declares Rust dependencies and a handful of system libraries:
 ```rnx
 dependencies: {
     vello_cpu: { rust: "0.4" },
-    host_rust: { rust: { path: "wrappers/host_rust" }, package: "host-rust" },
+    winit: { rust: "0.30" },
+    wgpu: { rust: "30" },
+    accesskit: { rust: "0.25" },
+    accesskit_winit: { rust: "0.34" },
+    raw_window_handle: { rust: "0.6", package: "raw-window-handle" },
+    scene: { rust: { path: "wrappers/scene" }, package: "scene" },
     rfd: { rust: "0.18", features: ["xdg-portal"], default_features: false },
     rodio: { rust: "0.23" },
     nokhwa: { rust: "0.10.11" },
@@ -39,11 +44,16 @@ dependencies: {
 }
 ```
 
-The CPU renderer is rnx code that calls `vello_cpu` directly.
-`wrappers/host_rust` holds the winit host and is a path source resolved against
-the package root, so the path stays relative in the manifest and in the lock
-file. Media calls `rfd`, `rodio`, `nokhwa`, and `ffmpeg-next` directly through
-generated wrappers; there is no media wrapper crate. `fontconfig`, `asound`,
+The CPU renderer is rnx code that calls `vello_cpu` directly. The window host
+is rnx code under `src/host/` that calls winit, wgpu, accesskit,
+accesskit_winit, and raw-window-handle through generated wrappers. `rnx lock`
+and `rnx build` generate those wrappers and cache the generated manifests and
+bindings under `.rnx-cache/rust-bridge`. There is no hand-written host crate.
+`wrappers/scene` is the remaining hand-written Rust crate. It decodes the
+display list for the GPU renderer, handles blur and compositing, and depends
+on vello 0.11 in its own `Cargo.toml`. Media calls `rfd`, `rodio`, `nokhwa`,
+and `ffmpeg-next` directly through generated wrappers; there is no media
+wrapper crate. `fontconfig`, `asound`,
 and the FFmpeg libraries are still system libraries linked by the bridge;
 replacing them needs pure Rust alternatives for font lookup and media decoding.
 

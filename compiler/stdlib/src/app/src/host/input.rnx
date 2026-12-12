@@ -1,0 +1,247 @@
+import { ByteBuffer } from "@std/bytes"
+import { WinitWindowEvent, MouseButton, MouseScrollDelta, TouchPhase, Ime, KeyEvent } from "winit"
+import { HostState, HostTable, PendingEvent, hostFor } from "./state"
+import { configureSlot } from "./gpu"
+
+const EV_CLOSE: Int = 1
+const EV_RESIZE: Int = 2
+const EV_POINTER_DOWN: Int = 3
+const EV_POINTER_UP: Int = 4
+const EV_POINTER_MOVE: Int = 5
+const EV_KEY_DOWN: Int = 6
+const EV_KEY_UP: Int = 7
+const EV_SURFACE_LOST: Int = 8
+const EV_SCROLL: Int = 9
+const EV_POINTER_LEAVE: Int = 10
+const EV_TEXT: Int = 11
+const EV_TEXT_MODE: Int = 12
+const EV_IME_PREEDIT: Int = 14
+const EV_IME_COMMIT: Int = 15
+const EV_IME_RESET: Int = 17
+const EV_TOUCH_DOWN: Int = 25
+const EV_TOUCH_MOVE: Int = 26
+const EV_TOUCH_UP: Int = 27
+const EV_TOUCH_CANCEL: Int = 28
+
+fn hostEventA(table: HostTable, handle: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return 0
+    }
+    return state.lastA
+}
+
+fn hostEventB(table: HostTable, handle: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return 0
+    }
+    return state.lastB
+}
+
+fn hostEventC(table: HostTable, handle: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return 0
+    }
+    return state.lastC
+}
+
+fn hostEventWindow(table: HostTable, handle: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return 0
+    }
+    return state.eventWindow
+}
+
+fn hostTextByte(table: HostTable, handle: Int, index: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return 0
+    }
+    if index < 0 || index >= state.textBytes.length() {
+        return 0
+    }
+    return state.textBytes.readUInt8(index)
+}
+
+fn hostRequestFrame(table: HostTable, handle: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    state.frameDue = true
+    let window = state.primary.window
+    if window != null {
+        window.requestRedraw()
+    }
+    return 0
+}
+
+fn pushEvent(state: HostState, kind: Int, a: Int, b: Int, c: Int, text: String) {
+    state.pendingOut.push(new PendingEvent(kind, a, b, c, text))
+}
+
+fn translateKeyboard(state: HostState, event: KeyEvent) {
+    let code = event.keyCode()
+    if code == 0 {
+        return
+    }
+    if event.keyState() == 1 {
+        pushEvent(state, EV_KEY_DOWN, code, 0, 0, "")
+        let textOpt = event.textWithAllModifiers()
+        let text = ""
+        if textOpt != null {
+            text = textOpt
+        }
+        if text != "" {
+            pushEvent(state, EV_TEXT, ByteBuffer.fromString(text).length(), 0, 0, text)
+        }
+    } else {
+        pushEvent(state, EV_KEY_UP, code, 0, 0, "")
+    }
+}
+
+fn translateWindowEvent(state: HostState, slotId: Int, event: WinitWindowEvent) {
+    switch event {
+    case .CloseRequested:
+        pushEvent(state, EV_CLOSE, 0, 0, 0, "")
+        pass;
+    case .Destroyed:
+        pushEvent(state, EV_CLOSE, 0, 0, 0, "")
+        pass;
+    case .Resized(size):
+        let slot = state.slotFor(slotId)
+        let w = state.width
+        let h = state.height
+        if slot != null {
+            slot.gen = state.generation + 1
+            configureSlot(slot, slot.reqW, slot.reqH)
+            w = slot.reqW
+            h = slot.reqH
+        }
+        state.generation = state.generation + 1
+        pushEvent(state, EV_RESIZE, w, h, 0, "")
+        pass;
+    case .KeyboardInput(deviceId, keyEvent, synthetic):
+        translateKeyboard(state, keyEvent)
+        pass;
+    case .CursorMoved(deviceId, position):
+        pushEvent(state, EV_POINTER_MOVE, Int(position.x), Int(position.y), 0, "")
+        pass;
+    case .MouseInput(deviceId, keyState, button):
+        let mouseOk = false
+        switch button {
+        case .Left:
+            mouseOk = true
+            pass;
+        case .Right:
+            mouseOk = true
+            pass;
+        case .Middle:
+            mouseOk = true
+            pass;
+        default:
+            mouseOk = false
+            pass;
+        }
+        if !mouseOk {
+            return
+        }
+        switch keyState {
+        case .Pressed:
+            pushEvent(state, EV_POINTER_DOWN, 0, 0, 0, "")
+            pass;
+        case .Released:
+            pushEvent(state, EV_POINTER_UP, 0, 0, 0, "")
+            pass;
+        default:
+            pass;
+        }
+        pass;
+    case .MouseWheel(deviceId, delta, phase):
+        let steps = 0
+        switch delta {
+        case .LineDelta(xDelta, yDelta):
+            steps = Int(yDelta * 3.0)
+            pass;
+        case .PixelDelta(position):
+            steps = Int(position.y / 16.0)
+            pass;
+        default:
+            steps = 0
+            pass;
+        }
+        pushEvent(state, EV_SCROLL, steps, 0, 0, "")
+        pass;
+    case .CursorLeft(deviceId):
+        pushEvent(state, EV_POINTER_LEAVE, 0, 0, 0, "")
+        pass;
+    case .Ime(ime):
+        switch ime {
+        case .Enabled:
+            pushEvent(state, EV_TEXT_MODE, 1, 0, 0, "")
+            pass;
+        case .Preedit(text, bounds):
+            pushEvent(state, EV_IME_PREEDIT, ByteBuffer.fromString(text).length(), 0, 0, text)
+            pass;
+        case .Commit(text):
+            pushEvent(state, EV_IME_COMMIT, ByteBuffer.fromString(text).length(), 0, 0, text)
+            pass;
+        case .Disabled:
+            pushEvent(state, EV_IME_RESET, 0, 0, 0, "")
+            pass;
+        default:
+            pass;
+        }
+        pass;
+    case .Touch(touch):
+        let x = Int(touch.location.x)
+        let y = Int(touch.location.y)
+        switch touch.phase {
+        case .Started:
+            pushEvent(state, EV_TOUCH_DOWN, touch.id, x, y, "")
+            pass;
+        case .Moved:
+            pushEvent(state, EV_TOUCH_MOVE, touch.id, x, y, "")
+            pass;
+        case .Ended:
+            pushEvent(state, EV_TOUCH_UP, touch.id, x, y, "")
+            pass;
+        case .Cancelled:
+            pushEvent(state, EV_TOUCH_CANCEL, touch.id, x, y, "")
+            pass;
+        default:
+            pass;
+        }
+        pass;
+    case .ScaleFactorChanged(scale, writer):
+        pushEvent(state, EV_SURFACE_LOST, 0, 0, 0, "")
+        pass;
+    case .RedrawRequested:
+        state.frameDue = true
+        pass;
+    default:
+        pass;
+    }
+}
+
+fn drainPending(state: HostState, onEvent: fn(Int): Void, onClose: fn(): Void) {
+    let i = 0
+    while i < state.pendingOut.length() {
+        let pending = state.pendingOut[i]
+        state.lastA = pending.a
+        state.lastB = pending.b
+        state.lastC = pending.c
+        state.textBytes = ByteBuffer.fromString(pending.text)
+        state.frameDue = true
+        if pending.kind == EV_CLOSE {
+            onClose()
+        } else {
+            onEvent(pending.kind)
+        }
+        i += 1
+    }
+    state.pendingOut = []
+}

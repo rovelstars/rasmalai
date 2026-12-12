@@ -3088,3 +3088,412 @@ mod tests {
         assert_eq!(fallback.encoding().n_open_clips, 0);
     }
 }
+
+const BLUR_SHADER: &str = r#"
+struct BlurUniforms {
+    direction: vec2<f32>,
+    sigma: f32,
+    radius: f32,
+};
+
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var source_sampler: sampler;
+@group(0) @binding(2) var<uniform> uniforms: BlurUniforms;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    return vec4<f32>(positions[vertex], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let dimensions = textureDimensions(source);
+    let size = vec2<f32>(f32(dimensions.x), f32(dimensions.y));
+    let uv = position.xy / size;
+    let sigma = max(uniforms.sigma, 0.0001);
+    let radius = i32(uniforms.radius);
+    let scale = 1.0 / (2.0 * sigma * sigma);
+    var total = vec4<f32>(0.0);
+    var weight_total = 0.0;
+    for (var offset: i32 = -radius; offset <= radius; offset = offset + 1) {
+        let x = f32(offset);
+        let weight = exp(-x * x * scale);
+        let sample_uv = uv + uniforms.direction * x / size;
+        total = total + textureSample(source, source_sampler, sample_uv) * weight;
+        weight_total = weight_total + weight;
+    }
+    return total / weight_total;
+}
+"#;
+
+struct BlurPass {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+}
+
+impl BlurPass {
+    fn new(device: &wgpu::Device) -> Option<Self> {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blur shader"),
+            source: wgpu::ShaderSource::Wgsl(BLUR_SHADER.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("blur bind group layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("blur pipeline layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("blur pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("blur sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        Some(Self {
+            layout,
+            pipeline,
+            sampler,
+        })
+    }
+
+    fn apply(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        direction: [f32; 2],
+        sigma: f32,
+        radius: u32,
+    ) {
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("blur uniform"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&direction[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&direction[1].to_le_bytes());
+        bytes[8..12].copy_from_slice(&sigma.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(radius as f32).to_le_bytes());
+        queue.write_buffer(&uniform, 0, &bytes);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blur bind group"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("blur encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("blur pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
+    }
+}
+
+fn blur_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &'static str,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+fn unregister_images(renderer: &mut vello::Renderer, images: &[ImageData]) {
+    for image in images {
+        renderer.override_image(image, None);
+    }
+}
+
+fn blur_trace(message: &str) {
+    if std::env::var_os("RNX_TRACE").is_some() {
+        eprintln!("{message}");
+    }
+}
+
+fn render_blur_body(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut vello::Renderer,
+    blur: &mut Option<BlurPass>,
+    commands: &[Command],
+    spec: &BlurSpec,
+    width: u32,
+    height: u32,
+) -> Option<ImageData> {
+    let body = commands.get(spec.start..spec.end)?;
+    let nested = collect_blurs(body, spec.transform);
+    let mut nested_images = Vec::with_capacity(nested.len());
+    for nested_spec in &nested {
+        match render_blur_body(device, queue, renderer, blur, body, nested_spec, width, height) {
+            Some(image) => nested_images.push(image),
+            None => {
+                unregister_images(renderer, &nested_images);
+                return None;
+            }
+        }
+    }
+
+    let body_scene = to_gpu_images(body, spec.transform, &nested_images);
+    let mut clipped = vello::Scene::new();
+    clipped.push_layer(
+        Fill::NonZero,
+        BlendMode::default(),
+        1.0,
+        spec.transform,
+        &Rect::new(spec.x, spec.y, spec.x + spec.w, spec.y + spec.h),
+    );
+    clipped.append(&body_scene, None);
+    clipped.pop_layer();
+
+    let (source_texture, source_view) = blur_texture(device, width, height, "blur source");
+    let (target_texture, target_view) = blur_texture(device, width, height, "blur target");
+    let params = vello::RenderParams {
+        base_color: Color::TRANSPARENT,
+        width: width.max(1),
+        height: height.max(1),
+        antialiasing_method: vello::AaConfig::Area,
+    };
+    let rendered = renderer
+        .render_to_texture(device, queue, &clipped, &source_view, &params)
+        .is_ok();
+    unregister_images(renderer, &nested_images);
+    if !rendered {
+        blur_trace("blur: body render failed, painting unblurred");
+        return None;
+    }
+
+    let sigma = if spec.sigma.is_finite() {
+        spec.sigma.max(0.0)
+    } else {
+        0.0
+    };
+    if sigma > 0.0 {
+        let radius = (3.0 * sigma).ceil().clamp(1.0, 48.0) as u32;
+        if blur.is_none() {
+            *blur = BlurPass::new(device);
+        }
+        let pass = blur.as_ref()?;
+        pass.apply(device, queue, &source_view, &target_view, [1.0, 0.0], sigma as f32, radius);
+        pass.apply(device, queue, &target_view, &source_view, [0.0, 1.0], sigma as f32, radius);
+    }
+
+    let image = ImageData {
+        data: Blob::new(Arc::new(&[])),
+        format: ImageFormat::Rgba8,
+        alpha_type: ImageAlphaType::AlphaPremultiplied,
+        width: width.max(1),
+        height: height.max(1),
+    };
+    renderer.override_image(
+        &image,
+        Some(wgpu::TexelCopyTextureInfoBase {
+            texture: source_texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        }),
+    );
+    drop(target_texture);
+    Some(image)
+}
+
+fn render_scene_to(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut vello::Renderer,
+    scene: &vello::Scene,
+    target: &wgpu::TextureView,
+    width: u32,
+    height: u32,
+) -> Result<(), i32> {
+    let params = vello::RenderParams {
+        base_color: Color::TRANSPARENT,
+        width: width.max(1),
+        height: height.max(1),
+        antialiasing_method: vello::AaConfig::Area,
+    };
+    renderer
+        .render_to_texture(device, queue, scene, target, &params)
+        .map_err(|_| -5)
+}
+
+fn render_commands_to(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut vello::Renderer,
+    blur: &mut Option<BlurPass>,
+    commands: &[Command],
+    target: &wgpu::TextureView,
+    width: u32,
+    height: u32,
+) -> Result<(), i32> {
+    let specs = collect_blurs(commands, Affine::IDENTITY);
+    if specs.is_empty() {
+        let scene = to_gpu_transformed(commands, Affine::IDENTITY);
+        return render_scene_to(device, queue, renderer, &scene, target, width, height);
+    }
+
+    let mut images = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        match render_blur_body(device, queue, renderer, blur, commands, spec, width, height) {
+            Some(image) => images.push(image),
+            None => {
+                unregister_images(renderer, &images);
+                blur_trace("blur: falling back to unblurred scene");
+                let scene = to_gpu_transformed(commands, Affine::IDENTITY);
+                return render_scene_to(device, queue, renderer, &scene, target, width, height);
+            }
+        }
+    }
+    let scene = to_gpu_images(commands, Affine::IDENTITY, &images);
+    let result = render_scene_to(device, queue, renderer, &scene, target, width, height);
+    unregister_images(renderer, &images);
+    result
+}
+
+pub fn render_list(
+    bytes: &[u8],
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: &wgpu::TextureView,
+    width: u32,
+    height: u32,
+) -> i32 {
+    let commands = match parse(bytes) {
+        Ok(commands) => commands,
+        Err(code) => return code,
+    };
+    let mut renderer = match vello::Renderer::new(
+        device,
+        vello::RendererOptions {
+            antialiasing_support: vello::AaSupport::area_only(),
+            ..Default::default()
+        },
+    ) {
+        Ok(renderer) => renderer,
+        Err(_) => return -5,
+    };
+    let mut blur: Option<BlurPass> = None;
+    match render_commands_to(device, queue, &mut renderer, &mut blur, &commands, view, width.max(1), height.max(1)) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}

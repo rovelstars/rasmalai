@@ -1,0 +1,353 @@
+import { ByteBuffer, UInt8View, UInt32View } from "@std/bytes"
+import { Instance, Adapter, Device, Queue, RequestAdapterOptionsRefSurface, PowerPreference,
+         DeviceDescriptorOptionRefStr, Features, Limits, ExperimentalFeatures, RequestDeviceResult,
+         MemoryHints, Trace, BufferDescriptorOptionRefStr, BufferUsages,
+         TextureDescriptorOptionRefStrRefSliceTextureFormat, TextureViewDescriptorOptionRefStr,
+         TextureAspect, Texture, TextureView, RequestAdapterError, RequestDeviceError, Extent3d, TextureDimension, TextureFormat, TextureUsages,
+         InstanceDescriptor, Surface, SurfaceTexture, CurrentSurfaceTexture, SurfaceConfigurationVecTextureFormat,
+         CompositeAlphaMode, PresentMode, SurfaceColorSpace,
+         CommandEncoderDescriptorOptionRefStr, TexelCopyBufferInfoRefBuffer,
+         TexelCopyBufferLayout, RangeU64, MapMode, PollType, BufferView, Backends, SurfaceTargetUnsafe } from "wgpu"
+import { renderList as sceneRenderList, registerFont } from "scene"
+import { ActiveEventLoop, Window } from "winit"
+import { HostState, HostSlot, HostTable, GpuCore, hostFor } from "./state"
+
+fn hostAbiVersion(): Int {
+    return 4
+}
+
+fn hostRegisterFont(id: Int, name: String, data: UInt8View): Int {
+    return registerFont(id, name, data)
+}
+
+fn gpuLimits(): Limits {
+    return Limits(8192, 8192, 2048, 256, 4, 24, 1000, 8, 4, 16, 16, 8, 4, 12, 0, 0, 0, 65536, 134217728, 8, 268435456, 16, 2048, 16, 256, 256, 8, 32, 16384, 256, 256, 256, 64, 65535, 0, 1000000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0, 0, 0)
+}
+
+fn requestAdapterFor(instance: Instance, surface: Surface?, fallback: Bool): Adapter? {
+    let options = RequestAdapterOptionsRefSurface(PowerPreference.None, false, surface, fallback)
+    let waited = instance.requestAdapter(options).wait()
+    let adapter: Adapter = null
+    switch waited {
+    case .Ok(inner):
+        let decoded: Result<Adapter, RequestAdapterError> = inner
+        switch decoded {
+        case .Ok(found): adapter = found; pass;
+        case .Err(e): return null; pass;
+        }
+        pass;
+    case .Err(e): return null; pass;
+    }
+    return adapter
+}
+
+fn makeCore(instance: Instance, adapter: Adapter): GpuCore? {
+    let device_desc = DeviceDescriptorOptionRefStr(null, Features.default_(), gpuLimits(), ExperimentalFeatures.default_(), MemoryHints.Performance, Trace.Off)
+    let waited = adapter.requestDevice(device_desc).wait()
+    let pair: RequestDeviceResult = null
+    switch waited {
+    case .Ok(inner):
+        let decoded: Result<RequestDeviceResult, RequestDeviceError> = inner
+        switch decoded {
+        case .Ok(found): pair = found; pass;
+        case .Err(e): return null; pass;
+        }
+        pass;
+    case .Err(e): return null; pass;
+    }
+    return new GpuCore(instance, adapter, pair.field0, pair.field1)
+}
+
+
+fn openSlotCore(state: HostState, slot: HostSlot, el: ActiveEventLoop, window: Window): Bool {
+    let windowHandle = window.windowHandle().unwrap()
+    let rawWindow = windowHandle.asRaw()
+    let candidates: Array<Int> = []
+    if state.backend == 1 {
+        candidates.push(Backends.VULKAN())
+    } else if state.backend == 2 {
+        candidates.push(Backends.GL())
+    } else {
+        candidates.push(Backends.VULKAN())
+        candidates.push(Backends.GL())
+    }
+    let at = 0
+    while at < candidates.length() {
+        let backends = candidates[at]
+        at += 1
+        let owned = el.ownedDisplayHandle()
+        let ownedRaw = owned.rawDisplayHandle().unwrap()
+        let desc = InstanceDescriptor.newWithDisplayHandle(owned)
+        desc.setBackends(backends)
+        let instance = Instance.create(desc)
+        let target = SurfaceTargetUnsafe.RawHandle(ownedRaw, rawWindow)
+        let madeSurface = instance.createSurfaceUnsafe(target)
+        if madeSurface.isErr() {
+            continue
+        }
+        let surface: Surface = madeSurface.unwrap()
+        let adapter = requestAdapterFor(instance, surface, false)
+        let chosen = adapter
+        if chosen == null {
+            let retry = requestAdapterFor(instance, surface, true)
+            if retry == null {
+                continue
+            }
+            chosen = retry
+        }
+        let core = makeCore(instance, chosen)
+        if core == null {
+            continue
+        }
+        slot.window = window
+        slot.surface = surface
+        slot.core = core
+        return true
+    }
+    return false
+}
+
+fn pickFormat(surface: Surface, adapter: Adapter): TextureFormat {
+    let caps = surface.getCapabilities(adapter)
+    let formats = caps.formats
+    let i = 0
+    while i < formats.length() {
+        if formats[i] == TextureFormat.Rgba8Unorm {
+            return TextureFormat.Rgba8Unorm
+        }
+        i += 1
+    }
+    i = 0
+    while i < formats.length() {
+        if formats[i] == TextureFormat.Bgra8Unorm {
+            return TextureFormat.Bgra8Unorm
+        }
+        i += 1
+    }
+    if formats.length() > 0 {
+        return formats[0]
+    }
+    return TextureFormat.Bgra8Unorm
+}
+
+fn configureSlot(slot: HostSlot, width: Int, height: Int): Bool {
+    let core = slot.core
+    let surface = slot.surface
+    if core == null || surface == null {
+        return false
+    }
+    let w = width
+    let h = height
+    let format = pickFormat(surface, core.adapter)
+    let config = SurfaceConfigurationVecTextureFormat(
+        TextureUsages.RENDER_ATTACHMENT() | TextureUsages.COPY_DST(), format,
+        SurfaceColorSpace.Srgb, w, h, PresentMode.AutoVsync, 2,
+        CompositeAlphaMode.Opaque, [])
+    surface.configure(core.device, config)
+    let texture_desc = TextureDescriptorOptionRefStrRefSliceTextureFormat(
+        null, Extent3d(w, h, 1), 1, 1, TextureDimension.D2, format,
+        TextureUsages.STORAGE_BINDING() | TextureUsages.TEXTURE_BINDING() | TextureUsages.COPY_SRC() | TextureUsages.COPY_DST(), [])
+    let texture = core.device.createTexture(texture_desc)
+    let view_desc = TextureViewDescriptorOptionRefStr(null, null, null, null, TextureAspect.All, 0, null, 0, null)
+    let view = texture.createView(view_desc)
+    slot.target = texture
+    slot.targetView = view
+    slot.format = format
+    slot.cfgW = w
+    slot.cfgH = h
+    return true
+}
+
+fn renderList(core: GpuCore, list: UInt8View, view: TextureView, width: Int, height: Int): Int {
+    return sceneRenderList(list, core.device, core.queue, view, width, height)
+}
+
+fn readback(core: GpuCore, texture: Texture, width: Int, height: Int, out: UInt8View): Int {
+    let unpadded = width * 4
+    let padded = ((unpadded + 255) / 256) * 256
+    let buffer_desc = BufferDescriptorOptionRefStr(null, padded * height,
+        BufferUsages.COPY_DST() | BufferUsages.MAP_READ(), false)
+    let buffer = core.device.createBuffer(buffer_desc)
+    let encoder = core.device.createCommandEncoder(CommandEncoderDescriptorOptionRefStr(null))
+    let source = texture.asImageCopy()
+    let destination = TexelCopyBufferInfoRefBuffer(buffer, TexelCopyBufferLayout(0, padded, height))
+    encoder.copyTextureToBuffer(source, destination, Extent3d(width, height, 1))
+    core.queue.submit([encoder.finish()])
+    core.device.pollNative(PollType.Poll)
+    core.instance.pollAll(false)
+    buffer.mapAsync(MapMode.Read, RangeU64(0, padded * height), (status: Int): Void => { })
+    let spins = 0
+    while spins < 200 {
+        core.device.pollNative(PollType.Poll)
+        core.instance.pollAll(false)
+        spins = spins + 1
+    }
+    let view_result = buffer.getMappedRange(RangeU64(0, padded * height))
+    if view_result.isErr() {
+        return -9
+    }
+    let view: BufferView = view_result.unwrap()
+    let slice: UInt8View = view.asSlice()
+    let need = width * height * 4
+    if out.length() < need {
+        view.close()
+        buffer.unmap()
+        return -10
+    }
+    let row = 0
+    while row < height {
+        let col = 0
+        while col < unpadded {
+            out.set(row * unpadded + col, slice.get(row * padded + col))
+            col += 1
+        }
+        row += 1
+    }
+    view.close()
+    buffer.unmap()
+    return 0
+}
+
+fn renderIntoSlot(slot: HostSlot, list: UInt8View, damage: UInt32View): Int {
+    let core = slot.core
+    let surface = slot.surface
+    let target = slot.target
+    let targetView = slot.targetView
+    if core == null || surface == null || target == null || targetView == null {
+        return -3
+    }
+    let width = slot.cfgW
+    let height = slot.cfgH
+    let count = damage.length() / 4
+    if count == 0 {
+        return 0
+    }
+    let anyRect = false
+    let di = 0
+    while di < count {
+        let x = damage.get(di * 4)
+        let y = damage.get(di * 4 + 1)
+        let w = damage.get(di * 4 + 2)
+        let h = damage.get(di * 4 + 3)
+        if w > 0 && h > 0 {
+            anyRect = true
+        }
+        di += 1
+    }
+    if !anyRect {
+        return 0
+    }
+    let current: CurrentSurfaceTexture = surface.getCurrentTexture()
+    let frame: SurfaceTexture? = null
+    switch current {
+    case .Success(tex):
+        frame = tex
+        pass;
+    case .Suboptimal(tex):
+        frame = tex
+        pass;
+    case .Outdated:
+        return -4
+        pass;
+    case .Validation:
+        return -4
+        pass;
+    case .Lost:
+        return -4
+        pass;
+    case .Timeout:
+        return 1
+        pass;
+    case .Occluded:
+        return 1
+        pass;
+    default:
+        return -4
+        pass;
+    }
+    if frame == null {
+        return -4
+    }
+    let rc = renderList(core, list, targetView, width, height)
+    if rc != 0 {
+        return rc
+    }
+    let encoder = core.device.createCommandEncoder(CommandEncoderDescriptorOptionRefStr(null))
+    let frameTexture = frame.texture()
+    encoder.copyTextureToTexture(target.asImageCopy(), frameTexture.asImageCopy(), Extent3d(width, height, 1))
+    core.queue.submit([encoder.finish()])
+    core.queue.present(frame)
+    core.device.pollNative(PollType.Poll)
+    return 0
+}
+
+fn hostPresent(table: HostTable, handle: Int, list: UInt8View, damage: UInt32View): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    return renderIntoSlot(state.primary, list, damage)
+}
+
+fn hostPresentWindow(table: HostTable, handle: Int, id: Int, list: UInt8View, damage: UInt32View): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    let slot = state.slotFor(id)
+    if slot == null {
+        return -5
+    }
+    return renderIntoSlot(slot, list, damage)
+}
+
+fn hostCapture(table: HostTable, handle: Int, out: UInt8View): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    let slot = state.primary
+    let core = slot.core
+    let target = slot.target
+    if core == null || target == null {
+        return -2
+    }
+    let need = slot.cfgW * slot.cfgH * 4
+    if out.length() < need {
+        return 0 - need
+    }
+    return readback(core, target, slot.cfgW, slot.cfgH, out)
+}
+
+fn makeOffscreenCore(): GpuCore? {
+    let instance = Instance.default_()
+    let adapter = requestAdapterFor(instance, null, false)
+    if adapter == null {
+        return null
+    }
+    return makeCore(instance, adapter)
+}
+
+fn hostRenderOffscreen(width: Int, height: Int, list: UInt8View, out: UInt8View): Int {
+    if width <= 0 || height <= 0 {
+        return -1
+    }
+    let core = makeOffscreenCore()
+    if core == null {
+        return -3
+    }
+    let texture_desc = TextureDescriptorOptionRefStrRefSliceTextureFormat(
+        null, Extent3d(width, height, 1), 1, 1, TextureDimension.D2, TextureFormat.Rgba8Unorm,
+        TextureUsages.STORAGE_BINDING() | TextureUsages.TEXTURE_BINDING() | TextureUsages.COPY_SRC() | TextureUsages.COPY_DST(), [])
+    let texture = core.device.createTexture(texture_desc)
+    let view_desc = TextureViewDescriptorOptionRefStr(null, null, null, null, TextureAspect.All, 0, null, 0, null)
+    let view = texture.createView(view_desc)
+    let rc = renderList(core, list, view, width, height)
+    if rc != 0 {
+        if rc == -5 {
+            return -5
+        }
+        return rc
+    }
+    return readback(core, texture, width, height, out)
+}

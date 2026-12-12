@@ -1,0 +1,169 @@
+import { ActiveEventLoop, Window, CursorIcon } from "winit"
+import { WindowAttributes } from "winit/window/WindowAttributes"
+import { HostState, HostSlot, HostTable, hostFor } from "./state"
+import { openSlotCore, configureSlot } from "./gpu"
+import { makeA11yAdapter } from "./a11y"
+
+fn createSlotWindow(state: HostState, slot: HostSlot, el: ActiveEventLoop): Bool {
+    let attrs = new WindowAttributes()
+    attrs = attrs.withTitle(slot.title)
+    let made = el.createWindow(attrs)
+    if made.isErr() {
+        return false
+    }
+    let window: Window = made.unwrap()
+    if !openSlotCore(state, slot, el, window) {
+        return false
+    }
+    let w = slot.reqW
+    let h = slot.reqH
+    if w <= 0 || h <= 0 {
+        return false
+    }
+    if !configureSlot(slot, w, h) {
+        return false
+    }
+    slot.windowIdHandle = window.id().handle
+    slot.gen = state.generation + 1
+    if slot == state.primary {
+        state.width = w
+        state.height = h
+        state.generation = state.generation + 1
+        state.adapter = makeA11yAdapter(state, el, window)
+    }
+    return true
+}
+
+fn hostOpenWindow(table: HostTable, handle: Int, title: String, w: Int, h: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    if state.extras.length() >= 16 {
+        return -2
+    }
+    if state.primary.window == null {
+        return -3
+    }
+    let slot = new HostSlot()
+    slot.title = title
+    slot.reqW = w
+    slot.reqH = h
+    state.extras.push(slot)
+    return state.extras.length()
+}
+
+fn hostWindowCount(table: HostTable, handle: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    return 1 + state.extras.length()
+}
+
+fn hostWindowWidth(table: HostTable, handle: Int, id: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    if id <= 0 {
+        return state.width
+    }
+    let slot = state.slotFor(id)
+    if slot == null {
+        return -1
+    }
+    if slot.cfgW > 0 {
+        return slot.cfgW
+    }
+    return slot.reqW
+}
+
+fn hostWindowHeight(table: HostTable, handle: Int, id: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    if id <= 0 {
+        return state.height
+    }
+    let slot = state.slotFor(id)
+    if slot == null {
+        return -1
+    }
+    if slot.cfgH > 0 {
+        return slot.cfgH
+    }
+    return slot.reqH
+}
+
+fn hostWindowGeneration(table: HostTable, handle: Int, id: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    if id <= 0 {
+        return state.generation
+    }
+    let slot = state.slotFor(id)
+    if slot == null {
+        return -1
+    }
+    return state.generation
+}
+
+fn hostSetCursor(table: HostTable, handle: Int, shape: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    if shape < 0 || shape > 4 {
+        return -1
+    }
+    let window = state.primary.window
+    if window != null {
+        let icon = CursorIcon.Default
+        if shape == 1 {
+            icon = CursorIcon.Text
+        } else if shape == 2 {
+            icon = CursorIcon.Pointer
+        } else if shape == 3 {
+            icon = CursorIcon.Crosshair
+        } else if shape == 4 {
+            icon = CursorIcon.NwseResize
+        }
+        window.setCursorIcon(icon)
+    }
+    return 0
+}
+
+fn hostImeEnable(table: HostTable, handle: Int, x: Int, y: Int, w: Int, h: Int): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    let window = state.primary.window
+    if window == null {
+        return -1
+    }
+    window.setImeAllowed(true)
+    return 0
+}
+
+fn hostImeDisable(table: HostTable, handle: Int) {
+    let state = hostFor(table, handle)
+    if state == null {
+        return
+    }
+    let window = state.primary.window
+    if window != null {
+        window.setImeAllowed(false)
+    }
+}
+
+fn hostPointerCapture(handle: Int, mode: Int): Int {
+    if mode == 0 {
+        return 0
+    }
+    return -1
+}

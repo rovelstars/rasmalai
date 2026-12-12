@@ -70,41 +70,12 @@ import {
     Resources,
     RoundedRect,
 } from "vello_cpu"
-import {
-    hostA11y,
-    hostFramePacket,
-    hostOpenWindow,
-    hostWindowCount,
-    hostWindowWidth,
-    hostWindowHeight,
-    hostWindowGeneration,
-    hostEventWindow,
-    hostPresentWindow,
-    hostAbiVersion,
-    hostRegisterFont,
-    hostSetCursor,
-    hostAddress,
-    hostClose,
-    hostEventA,
-    hostGeneration,
-    hostEventB,
-    hostEventC,
-    hostHeight,
-    hostImeDisable,
-    hostImeEnable,
-    hostPointerCapture,
-    hostOpen,
-    hostPresent,
-    hostCapture,
-    hostRequestFrame,
-    hostRenderOffscreen,
-    hostTextByte,
-    hostWidth,
-    hostStop,
-    hostSetStatus,
-    HostHandlerImpl,
-    hostRun,
-} from "host_rust"
+import { hostA11y, hostFramePacket } from "./src/host/a11y"
+import { hostOpenWindow, hostWindowCount, hostWindowWidth, hostWindowHeight, hostWindowGeneration, hostSetCursor, hostImeDisable, hostImeEnable, hostPointerCapture } from "./src/host/window"
+import { hostEventWindow, hostEventA, hostEventB, hostEventC, hostTextByte, hostRequestFrame } from "./src/host/input"
+import { hostPresentWindow, hostAbiVersion, hostRegisterFont, hostPresent, hostCapture, hostRenderOffscreen } from "./src/host/gpu"
+import { HostTable, hostAddress, hostClose, hostGeneration, hostHeight, hostOpen, hostWidth, hostStop, hostSetStatus } from "./src/host/state"
+import { HostHandlerImpl, hostRun } from "./src/host/loop"
 
 /** The GPU backend an app asks for. Auto prefers Vulkan and falls back to GL. */
 pub enum Renderer {
@@ -2372,6 +2343,7 @@ pub class App {
     let clipboardStale: Bool = false
     let clipboardGen: Int = 0
     let hostClipboard: Clipboards = new Clipboards()
+    let hostTableP: HostTable = new HostTable()
     // A Pointer<Byte> field here confuses method resolution in dependent packages.
     let hostAddr: Int = 0
     let imeFocused: Int = -1
@@ -2423,7 +2395,7 @@ pub class App {
         this.rootTree.setCursorHandler((shape: Int) => {
             if app.hostAddr != 0 {
                 unsafe {
-                    hostSetCursor(app.hostAddr, shape)
+                    hostSetCursor(app.hostTableP, app.hostAddr, shape)
                 }
             }
         })
@@ -2740,7 +2712,7 @@ pub class App {
         while i < n {
             let b = 0
             unsafe {
-                b = hostTextByte(host, i)
+                b = hostTextByte(this.hostTableP, host, i)
             }
             bytes.writeUInt8(i, b)
             i += 1
@@ -2752,10 +2724,7 @@ pub class App {
         if this.hostAddr == 0 {
             return
         }
-        let packet = this.accessibility().encode()
-        unsafe {
-            hostA11y(this.hostAddr, UInt8View.wrap(packet))
-        }
+        hostA11y(this.hostTableP, this.hostAddr, this.accessibility().nodes)
     }
 
     fn syncIme() {
@@ -2768,12 +2737,12 @@ pub class App {
             let node = Node(tree: this.rootTree, id: id)
             let cx = this.rootTree.x[id] + this.rootTree.caretX(node)
             unsafe {
-                hostImeEnable(this.hostAddr, cx, this.rootTree.y[id], 1, this.rootTree.h[id])
+                hostImeEnable(this.hostTableP, this.hostAddr, cx, this.rootTree.y[id], 1, this.rootTree.h[id])
             }
             this.imeFocused = id
         } else if this.imeFocused != -1 {
             unsafe {
-                hostImeDisable(this.hostAddr)
+                hostImeDisable(this.hostTableP, this.hostAddr)
             }
             this.imeFocused = -1
         }
@@ -2947,11 +2916,11 @@ pub class App {
     pub fn capture(path: String): Bool {
         if this.hostAddr != 0 {
             unsafe {
-                let w = hostWidth(this.hostAddr)
-                let h = hostHeight(this.hostAddr)
+                let w = hostWidth(this.hostTableP, this.hostAddr)
+                let h = hostHeight(this.hostTableP, this.hostAddr)
                 if w > 0 && h > 0 {
                     let pixels = ByteBuffer.allocate(w * h * 4)
-                    let n = hostCapture(this.hostAddr, UInt8View.wrap(pixels))
+                    let n = hostCapture(this.hostTableP, this.hostAddr, UInt8View.wrap(pixels))
                     if n > 0 {
                         return fs.writeBytes(path, encodePngRgba(w, h, pixels), .Overwrite).isOk()
                     }
@@ -2981,11 +2950,11 @@ pub class App {
         }
         let id = 0
         unsafe {
-            id = hostOpenWindow(this.hostAddr, title, w, h)
+            id = hostOpenWindow(this.hostTableP, this.hostAddr, title, w, h)
         }
         if id > 0 {
             unsafe {
-                this.extraWindows = hostWindowCount(this.hostAddr) - 1
+                this.extraWindows = hostWindowCount(this.hostTableP, this.hostAddr) - 1
             }
         }
         return id
@@ -2997,7 +2966,7 @@ pub class App {
         }
         let count = 0
         unsafe {
-            count = hostWindowCount(this.hostAddr)
+            count = hostWindowCount(this.hostTableP, this.hostAddr)
         }
         return count
     }
@@ -3008,7 +2977,7 @@ pub class App {
         }
         let w = 0
         unsafe {
-            w = hostWindowWidth(this.hostAddr, id)
+            w = hostWindowWidth(this.hostTableP, this.hostAddr, id)
         }
         return w
     }
@@ -3019,7 +2988,7 @@ pub class App {
         }
         let h = 0
         unsafe {
-            h = hostWindowHeight(this.hostAddr, id)
+            h = hostWindowHeight(this.hostTableP, this.hostAddr, id)
         }
         return h
     }
@@ -3030,7 +2999,7 @@ pub class App {
         }
         let gen = 0
         unsafe {
-            gen = hostWindowGeneration(this.hostAddr, id)
+            gen = hostWindowGeneration(this.hostTableP, this.hostAddr, id)
         }
         return gen
     }
@@ -3057,7 +3026,7 @@ pub class App {
         }
         let rc = 0
         unsafe {
-            rc = hostPresentWindow(this.hostAddr, id, UInt8View.wrap(f.list), UInt32View.wrap(dmg))
+            rc = hostPresentWindow(this.hostTableP, this.hostAddr, id, UInt8View.wrap(f.list), UInt32View.wrap(dmg))
         }
         return rc
     }
@@ -3591,15 +3560,16 @@ pub class App {
     fn runHost(limit: Int): Int {
         let devShot = Env.get("RNX_DEV_SHOT")
         let rs = new HostRunState()
+        let table = this.hostTableP
         let host = 0
         unsafe {
-            host = hostOpen(this.window.title, this.window.width, this.window.height, rendererId(this.rendererChoice))
-            if hostWidth(host) < 0 {
+            host = hostOpen(this.hostTableP, this.window.title, this.window.width, this.window.height, rendererId(this.rendererChoice))
+            if hostWidth(table, host) < 0 {
                 return -1
             }
         }
         this.hostAddr = hostAddress(host)
-        this.hostGenerationSeen = hostGeneration(host)
+        this.hostGenerationSeen = hostGeneration(table, host)
         this.deferCommit = true
         let app = this
         let onFrame = (): Void => {
@@ -3608,14 +3578,14 @@ pub class App {
             }
             if app.closeRequested {
                 rs.done = true
-                hostStop(host)
+                hostStop(table, host)
                 return
             }
             let tick = devTick()
             if tick == 2 {
                 app.closeRequested = true
                 rs.done = true
-                hostStop(host)
+                hostStop(table, host)
                 return
             }
             if tick == 1 {
@@ -3624,7 +3594,7 @@ pub class App {
                 rs.shotPending = true
             }
             app.hostFrameHook(app.frames)
-            let gen = hostGeneration(host)
+            let gen = hostGeneration(table, host)
             if gen != app.hostGenerationSeen {
                 app.hostGenerationSeen = gen
                 app.forceFull = true
@@ -3643,17 +3613,17 @@ pub class App {
                     di += 1
                 }
                 if (app.animatingFlag || limit > 0) && dn > 0 {
-                    hostRequestFrame(host)
+                    hostRequestFrame(table, host)
                 }
                 let rc = 0
                 unsafe {
-                    rc = hostPresent(host, UInt8View.wrap(f.list), UInt32View.wrap(dmg))
+                    rc = hostPresent(table, host, UInt8View.wrap(f.list), UInt32View.wrap(dmg))
                 }
                 rs.dirty = false
                 if rc < 0 && rc != -4 {
                     rs.status = rc
                     rs.done = true
-                    hostStop(host)
+                    hostStop(table, host)
                 } else if rc == 0 {
                     app.rootTree.commit()
                     rs.count += 1
@@ -3667,7 +3637,7 @@ pub class App {
                 }
                 if limit > 0 && rs.count >= limit {
                     rs.done = true
-                    hostStop(host)
+                    hostStop(table, host)
                 }
             }
         }
@@ -3677,27 +3647,27 @@ pub class App {
             }
             if ev == 1 {
                 rs.done = true
-                hostStop(host)
+                hostStop(table, host)
             } else if ev == 2 {
-                app.window.width = hostEventA(host)
-                app.window.height = hostEventB(host)
+                app.window.width = hostEventA(table, host)
+                app.window.height = hostEventB(table, host)
                 rs.dirty = true
             } else if ev == 8 {
-                app.window.width = hostWidth(host)
-                app.window.height = hostHeight(host)
+                app.window.width = hostWidth(table, host)
+                app.window.height = hostHeight(table, host)
                 app.forceFull = true
                 rs.dirty = true
             } else if ev == 3 {
-                app.pointerX = hostEventA(host)
-                app.pointerY = hostEventB(host)
+                app.pointerX = hostEventA(table, host)
+                app.pointerY = hostEventB(table, host)
                 app.pointerDown(app.pointerX, app.pointerY)
                 rs.dirty = true
             } else if ev == 4 {
-                app.pointerUp(hostEventA(host), hostEventB(host))
+                app.pointerUp(hostEventA(table, host), hostEventB(table, host))
                 rs.dirty = true
             } else if ev == 5 {
-                app.pointerX = hostEventA(host)
-                app.pointerY = hostEventB(host)
+                app.pointerX = hostEventA(table, host)
+                app.pointerY = hostEventB(table, host)
                 if app.pointerX < 0 || app.pointerY < 0 || app.pointerX >= app.window.width || app.pointerY >= app.window.height {
                     if app.rootTree.pointerLeave() {
                         rs.dirty = true
@@ -3706,22 +3676,22 @@ pub class App {
                     rs.dirty = true
                 }
             } else if ev == 6 {
-                let code = hostEventA(host)
+                let code = hostEventA(table, host)
                 if code == 1 && app.rootTree.firstRole(Role.dialog) == -1 {
                     rs.done = true
-                    hostStop(host)
+                    hostStop(table, host)
                 } else {
                     app.keyEvent(code, true)
                     rs.dirty = true
                 }
             } else if ev == 7 {
-                app.keyEvent(hostEventA(host), false)
+                app.keyEvent(hostEventA(table, host), false)
             } else if ev == 10 {
                 if app.pointerLeave() {
                     rs.dirty = true
                 }
             } else if ev == 11 {
-                let n = hostEventA(host)
+                let n = hostEventA(table, host)
                 if n > 0 && (app.modifiers & (1 | 2 | 8)) == 0 {
                     let id = app.rootTree.focused()
                     if id >= 0 && app.rootTree.role[id] == 11 {
@@ -3730,7 +3700,7 @@ pub class App {
                     }
                 }
             } else if ev == 14 {
-                let n = hostEventA(host)
+                let n = hostEventA(table, host)
                 let id = app.rootTree.focused()
                 if id >= 0 && app.rootTree.role[id] == 11 {
                     let node = Node(tree: app.rootTree, id: id)
@@ -3742,7 +3712,7 @@ pub class App {
                     rs.dirty = true
                 }
             } else if ev == 15 {
-                let n = hostEventA(host)
+                let n = hostEventA(table, host)
                 let id = app.rootTree.focused()
                 if n > 0 && id >= 0 && app.rootTree.role[id] == 11 {
                     let node = Node(tree: app.rootTree, id: id)
@@ -3753,7 +3723,7 @@ pub class App {
             } else if ev == 16 {
                 let id = app.rootTree.focused()
                 if id >= 0 && app.rootTree.role[id] == 11 {
-                    if app.rootTree.deleteSurrounding(Node(tree: app.rootTree, id: id), hostEventA(host), hostEventB(host)) {
+                    if app.rootTree.deleteSurrounding(Node(tree: app.rootTree, id: id), hostEventA(table, host), hostEventB(table, host)) {
                         rs.dirty = true
                     }
                 }
@@ -3764,20 +3734,20 @@ pub class App {
                     rs.dirty = true
                 }
             } else if ev == 18 {
-                app.pad.setAxis(hostEventA(host), hostEventB(host))
+                app.pad.setAxis(hostEventA(table, host), hostEventB(table, host))
                 app.gamepadHandler(app.pad)
                 rs.dirty = true
             } else if ev == 19 {
-                app.pad.setButton(hostEventA(host), hostEventB(host) != 0)
+                app.pad.setButton(hostEventA(table, host), hostEventB(table, host) != 0)
                 app.gamepadHandler(app.pad)
                 rs.dirty = true
             } else if ev == 20 {
-                app.pad.setConnected(hostEventA(host) != 0)
+                app.pad.setConnected(hostEventA(table, host) != 0)
                 app.gamepadHandler(app.pad)
                 rs.dirty = true
             } else if ev == 21 {
-                let id = hostEventA(host)
-                let act = hostEventB(host)
+                let id = hostEventA(table, host)
+                let act = hostEventB(table, host)
                 if id >= 0 && id < app.rootTree.role.length() {
                     let node = Node(tree: app.rootTree, id: id)
                     if act == 0 {
@@ -3792,8 +3762,8 @@ pub class App {
                     rs.dirty = true
                 }
             } else if ev == 22 {
-                let id = hostEventA(host)
-                let n = hostEventB(host)
+                let id = hostEventA(table, host)
+                let n = hostEventB(table, host)
                 if id >= 0 && id < app.rootTree.role.length() && n > 0 {
                     app.rootTree.setTextValue(Node(tree: app.rootTree, id: id), app.readHostText(host, n))
                     rs.dirty = true
@@ -3805,28 +3775,28 @@ pub class App {
                 app.resume()
                 rs.dirty = true
             } else if ev == 25 {
-                let id = hostEventA(host)
-                let x = hostEventB(host)
-                let y = hostEventC(host)
+                let id = hostEventA(table, host)
+                let x = hostEventB(table, host)
+                let y = hostEventC(table, host)
                 if app.touchDown(id, x, y) {
                     rs.dirty = true
                 }
             } else if ev == 26 {
-                let id = hostEventA(host)
-                let x = hostEventB(host)
-                let y = hostEventC(host)
+                let id = hostEventA(table, host)
+                let x = hostEventB(table, host)
+                let y = hostEventC(table, host)
                 if app.touchMove(id, x, y) {
                     rs.dirty = true
                 }
             } else if ev == 27 {
-                let id = hostEventA(host)
-                let x = hostEventB(host)
-                let y = hostEventC(host)
+                let id = hostEventA(table, host)
+                let x = hostEventB(table, host)
+                let y = hostEventC(table, host)
                 if app.touchUp(id, x, y) {
                     rs.dirty = true
                 }
             } else if ev == 28 {
-                if app.touchCancel(hostEventA(host)) {
+                if app.touchCancel(hostEventA(table, host)) {
                     rs.dirty = true
                 }
             } else if ev == 12 {
@@ -3836,24 +3806,24 @@ pub class App {
                 app.clipboardStale = true
                 rs.dirty = true
             } else if ev == 9 {
-                if app.rootTree.scrollAt(app.pointerX, app.pointerY, Float(hostEventA(host))) {
+                if app.rootTree.scrollAt(app.pointerX, app.pointerY, Float(hostEventA(table, host))) {
                     rs.dirty = true
                 }
             }
         }
         let onClose = (): Void => {
             rs.done = true
-            hostStop(host)
+            hostStop(table, host)
         }
         let handler = new HostHandlerImpl(onFrame, onEvent, onClose)
         unsafe {
-            hostRun(host, handler)
+            hostRun(table, host, handler)
         }
-        this.eventWindow = hostEventWindow(host)
+        this.eventWindow = hostEventWindow(table, host)
         this.releasePointer()
         unsafe {
-            hostImeDisable(host)
-            hostClose(host)
+            hostImeDisable(table, host)
+            hostClose(table, host)
         }
         this.hostAddr = 0
         this.imeFocused = -1

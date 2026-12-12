@@ -1,7 +1,9 @@
 import { Node, Role, Rect, Action, Toggled, Invalid, Live, NodeId as A11yNodeId } from "accesskit"
-import { AccesskitTreeUpdate, AccesskitNodeId, AccesskitTreeId } from "accesskit_winit"
+import { AccesskitTreeUpdate, AccesskitNodeId, AccesskitTreeId, Adapter as A11yAdapter, ActivationHandlerImpl, ActionHandlerImpl, DeactivationHandlerImpl, ActionRequest, Action as A11yAction } from "accesskit_winit"
 import { TreeId as A11yTreeId } from "accesskit"
-import { ByteBuffer, UInt64View } from "@std/bytes"
+import { ByteBuffer, UInt64View, UInt8View } from "@std/bytes"
+import { ActiveEventLoop, Window } from "winit"
+import { HostState, HostTable, PendingAction, hostFor } from "./state"
 
 /** One frame's accessibility projection of a semantic node. */
 pub class A11yNode {
@@ -412,4 +414,52 @@ pub class A11yTreeBuilder {
     treeIdValue.handle = 0
     return AccesskitTreeUpdate(UInt64View.wrap(buf), null, treeId, focusNode)
 }
+}
+
+fn hostA11y(table: HostTable, handle: Int, nodes: Array<A11yNode>): Int {
+    let state = hostFor(table, handle)
+    if state == null {
+        return -1
+    }
+    state.a11yNodes = nodes
+    return nodes.length()
+}
+
+fn hostFramePacket(handle: Int, data: UInt8View): Int {
+    return 0
+}
+
+fn makeA11yAdapter(state: HostState, el: ActiveEventLoop, window: Window): A11yAdapter? {
+    let activation = new ActivationHandlerImpl((): AccesskitTreeUpdate? => {
+        return new A11yTreeBuilder().buildTree(state.a11yNodes)
+    })
+    let action = new ActionHandlerImpl((request: ActionRequest): Void => {
+        let node = request.targetNodeId() - 1
+        let act = -1
+        switch request.actionKind() {
+        case .Click:
+            act = 0
+            pass;
+        case .Focus:
+            act = 1
+            pass;
+        case .Increment:
+            act = 2
+            pass;
+        case .Decrement:
+            act = 3
+            pass;
+        case .SetValue:
+            act = 4
+            pass;
+        default:
+            act = -1
+            pass;
+        }
+        if act >= 0 {
+            state.pendingActions.push(new PendingAction(node, act, request.dataText()))
+        }
+    })
+    let deactivation = new DeactivationHandlerImpl((): Void => { })
+    return A11yAdapter.withDirectHandlers(el, window, activation, action, deactivation)
 }
