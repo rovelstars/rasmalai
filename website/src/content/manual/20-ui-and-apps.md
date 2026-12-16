@@ -37,6 +37,8 @@ The same tree can be written with blocks when the block form reads better.
 Every node modifier returns the node, so a configured child is one expression:
 
 ```rnx
+import { Build, Node } from "@std/ui"
+
 fn screen(b: Build): Node {
     return b.column().padding(20).gap(8) {
         b.heading("Appearance")
@@ -74,6 +76,9 @@ A row uses equal slots until a child sets a fixed width or `grow`. Then the
 fixed children keep their size and the grow children share what is left:
 
 ```rnx
+import { Align, Build, TextEngine, Tree } from "@std/ui"
+
+let b = new Build(new Tree(TextEngine.fixed()))
 let root = b.column()
 let shell = b.row()
 shell.grow(1.0)
@@ -153,6 +158,9 @@ width from the content: the widest word, the full line, or the full line capped
 by the available width.
 
 ```rnx
+import { Build, TextEngine, Tree } from "@std/ui"
+
+let b = new Build(new Tree(TextEngine.fixed()))
 let page = b.scroll()
 page.fixedHeight(320)
 let row = b.row()
@@ -223,7 +231,11 @@ Images are views. `pngSize` reads the IHDR header, and `Image` fits the decoded
 PNG inside its box:
 
 ```rnx
-let png = fs.readBytes("assets/icon.png").unwrap()
+import fs from "@std/fs"
+import { ByteBuffer } from "@std/bytes"
+import { Image, ImageFit } from "@std/ui"
+
+let png = fs.readBytes("assets/icon.png").unwrapOr(ByteBuffer.allocate(0))
 Image(png, fit: ImageFit.cover, width: 320, height: 200)
 ```
 
@@ -242,14 +254,17 @@ tile, an SVG card, a decoded video frame, and a camera frame.
 
 `@std/app/media` adds audio, video, camera, and a native file picker:
 
+<!-- rnx-example: host-example needs the generated ffmpeg bridge wrapper for @std/app/media -->
 ```rnx
+import { ByteBuffer } from "@std/bytes"
 import { AudioPlayer, CameraStream, FilePicker, VideoPlayer } from "@std/app/media"
+import { Image, ImageFit } from "@std/ui"
 
 let audio = AudioPlayer.open("assets/theme.wav")
 audio?.play()
 
 let video = VideoPlayer.open("assets/clip.mp4")
-let frame = video?.next()
+let frame = video?.next() ?? ByteBuffer.allocate(0)
 let picture = Image(frame, fit: ImageFit.contain, width: 320, height: 240)
 
 let camera = CameraStream.openDefault(640, 480)
@@ -285,6 +300,9 @@ correct.
 The same theme carries the type, space, radius, elevation, and motion scales:
 
 ```rnx
+import { ElevationToken, MotionToken, RadiusToken, SpaceToken, Theme, TypeToken } from "@std/ui"
+
+let theme = Theme.dark()
 let body = theme.type(TypeToken.body)
 let gap = theme.space(SpaceToken.md)
 let radius = theme.radius(RadiusToken.md)
@@ -315,8 +333,18 @@ are merged and the window renders only those regions into a persistent target.
 - `App.setDamageOverlay(true)` outlines changed regions, like the
   show-surface-updates developer flag. `RNX_TRACE=1` prints the rectangles and timing.
 
+<!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
-let app = App.launch("Settings", 800, 600, view)
+import { App } from "@std/app"
+import { Build, Node } from "@std/ui"
+
+fn settingsView(b: Build): Node {
+    return b.column() {
+        b.heading("Settings")
+    }
+}
+
+let app = App.launch("Settings", 800, 600, (b: Build): Node => settingsView(b))
 let frame = app.frame()
 println!(frame.damage().count())
 ```
@@ -337,6 +365,8 @@ run against the app, where the real shaper and the OS font are available.
 Wrapping a paragraph is automatic once the node has a width:
 
 ```rnx
+import { Build, Node } from "@std/ui"
+
 fn screen(b: Build): Node {
     return b.column() {
         b.text("A long paragraph wraps at the column width and grows the layout.")
@@ -357,9 +387,16 @@ The headless core carries the behavior, not just the look:
 - `Shortcuts` as a chord registry the app owns
 - a virtual list viewport that builds only visible rows
 
+<!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
+import { App } from "@std/app"
+import { Build, Node } from "@std/ui"
+
+fn save() {}
+fn showHelp() {}
+
 fn Main(): Int {
-    let app = App.launch("Kit", 800, 600, view)
+    let app = App.launch("Kit", 800, 600, (b: Build): Node => b.text("Kit"))
     app.bind("ctrl+s", () => save())
     app.bind("f1", () => showHelp())
     return app.show()
@@ -372,6 +409,10 @@ Chords are normalized to lower case, so `Ctrl+S` and `ctrl+s` are the same.
 A fixed-row list is a viewport plus a visible range:
 
 ```rnx
+import { Build, TextEngine, Tree } from "@std/ui"
+
+let b = new Build(new Tree(TextEngine.fixed()))
+let root = b.column()
 let v = b.virtualList("Rows", "rows", 10000, 30, 240)
 root.addChild(v.node)
 let i = 0
@@ -379,13 +420,6 @@ while i < v.count {
     let row = b.listItem("row " + (v.first + i).toString(), () => {})
     row.fixedHeight(30)
     row.offsetY(0.0 - v.offset)
-    v.node.addChild(row)
-    i += 1
-}
-let i = 0
-while i < v.count {
-    let row = b.listItem("Item " + (v.first + i).toString(), () => {})
-    row.fixedHeight(30)
     v.node.addChild(row)
     i += 1
 }
@@ -468,7 +502,12 @@ Accessibility relations use stable tree ids. Name a label node and point a
 control at it; the host maps the relation to AccessKit:
 
 ```rnx
+import { Build, TextEngine, Tree } from "@std/ui"
+
+let b = new Build(new Tree(TextEngine.fixed()))
 let emailLabel = b.text("Email")
+let hint = b.text("We never share it")
+let onText = (v: String) => {}
 let email = b.textField("", "you@example.com", onText)
 email.labelRel(emailLabel.id)
 email.describedBy(hint.id)
@@ -522,7 +561,24 @@ reads and writes, `Worker.of(Thread.spawn(fn))` for background work, and
 
 `ViewRouter` is the declarative route surface:
 
+<!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
+import { Map } from "@std/collections"
+import { ViewRouter } from "@std/app"
+import { Text, View } from "@std/ui"
+
+fn Home(p: Map<String, String>): View {
+    return Text("Home")
+}
+
+fn Task(p: Map<String, String>): View {
+    return Text("Task")
+}
+
+fn Docs(p: Map<String, String>): View {
+    return Text("Docs")
+}
+
 let r = new ViewRouter()
 r.route("/", (p: Map<String, String>): View => Home(p))
 r.route("/task/:id", (p: Map<String, String>): View => Task(p))
@@ -544,12 +600,15 @@ the same operations to `ui.list`, `ui.press`, `ui.increment`, `ui.setValue`, and
 `ui.screenshot` with JSON results. The MCP projection is opt-in; the app owns the
 transport.
 
-`App.screenshot(path)` renders the current frame on the CPU and writes a PNG, and
-`App.screenshotBytes()` returns the same bytes. `Driver.screenshot(path)` does it
-after an action, and the MCP `ui.screenshot` tool takes the path as its value.
-No compositor screenshot is involved: tests and agents can drive the app and
-capture the exact frame they just built. `Surface.encodePng()` and
-`Surface.writePng(path)` expose the encoder directly.
+`App.screenshot(path)` renders the current frame and writes a PNG, and
+`App.screenshotBytes()` returns the same bytes. Rendering prefers the GPU
+offscreen path, so text glyphs appear in the image; it falls back to the CPU
+renderer only when no adapter answers, and that fallback does not draw text
+records. `Driver.screenshot(path)` does it after an action, and the MCP
+`ui.screenshot` tool takes the path as its value. No compositor screenshot is
+involved: tests and agents can drive the app and capture the exact frame they
+just built. `Surface.encodePng()` and `Surface.writePng(path)` expose the
+encoder directly, and `Surface.drawCpu()` renders on the CPU on purpose.
 
 For automation without a window, set `RNX_UI_SCRIPT` to a semicolon-separated
 script. `App.show()` runs it headless and returns its status:
@@ -601,6 +660,8 @@ itself. The callback gets a `Canvas` clipped to the node and works in local
 coordinates:
 
 ```rnx
+import { Build, Canvas, Node } from "@std/ui"
+
 fn orbit(b: Build, angle: Float): Node {
     return b.canvas("orbit", 240, 240, (c: Canvas) => {
         c.fill(0x1A1D24FF)
@@ -618,7 +679,23 @@ list as the built-in roles.
 Animate from the frame clock instead of a timer:
 
 ```rnx
-fn screen(b: Build, state: State): Node {
+import { Build, Canvas, Node } from "@std/ui"
+
+class OrbitState {
+    let playing: Bool = true
+    let angle: Float = 0.0
+}
+
+fn orbit(b: Build, angle: Float): Node {
+    return b.canvas("orbit", 240, 240, (c: Canvas) => {
+        c.fill(0x1A1D24FF)
+        let points = [120.0, 40.0, 200.0, 200.0, 40.0, 200.0]
+        c.polygon(0x48C4D6FF, points)
+        c.text(0xD8DBE2FF, 12.0, 20.0, 12.0, "orbit")
+    })
+}
+
+fn screen(b: Build, state: OrbitState): Node {
     let dt = b.frameClock().dt()
     if state.playing {
         state.angle += dt * 1.5
@@ -639,6 +716,9 @@ Advance physics in fixed substeps inside the view, so the result does not depend
 on the refresh rate:
 
 ```rnx
+let dt = 0.016
+let velY = 0.0
+let y = 120.0
 let left = dt
 while left > 0.0 {
     let h = 0.004166666666666667
@@ -655,6 +735,7 @@ while left > 0.0 {
 
 `@std/app` wraps the list and the renderer:
 
+<!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
 import { App } from "@std/app"
 import { Build, Node } from "@std/ui"
@@ -700,9 +781,13 @@ wgpu surface from the Wayland surface, renders each display list with vello, and
 blits the result to the swapchain. Escape closes the window. Pointer clicks and
 key presses go through the same handlers as the headless core.
 
+<!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
+import { App } from "@std/app"
+import { Build, Node } from "@std/ui"
+
 fn Main(): Int {
-    let app = App.launch("rnx window", 520, 360, view)
+    let app = App.launch("rnx window", 520, 360, (b: Build): Node => b.text("rnx window"))
     return app.show()
 }
 ```

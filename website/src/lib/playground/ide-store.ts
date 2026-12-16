@@ -23,12 +23,16 @@ export function pruneForSave(state: IdePersistedState, now: number): IdePersiste
 	};
 }
 
+const SEEDED_MIGRATED_ID = /^p[0-9a-z]+m$/;
+
 export function mergeForLoad(saved: IdePersistedState | null): { projects: IdeProject[]; activeId: string | null } {
 	if (!saved) return { projects: [], activeId: null };
 	const projects: IdeProject[] = [];
 	for (const raw of saved.projects) {
 		const p = deserializeProject(raw);
-		if (p) projects.push(p);
+		if (!p) continue;
+		if (p.name === 'Migrated snippets' && SEEDED_MIGRATED_ID.test(p.id)) continue;
+		projects.push(p);
 	}
 	const activeId = projects.some((p) => p.id === saved.activeId) ? saved.activeId : (projects[0]?.id ?? null);
 	return { projects, activeId };

@@ -1,14 +1,5 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { EditorView, hoverTooltip, keymap, lineNumbers } from '@codemirror/view';
-	import { EditorState } from '@codemirror/state';
-	import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
-	import { autocompletion, type Completion } from '@codemirror/autocomplete';
-	import { linter, type Diagnostic as LintDiagnostic } from '@codemirror/lint';
-	import { bracketMatching, indentOnInput } from '@codemirror/language';
-	import { computeIndent, dedentForClosing } from '$lib/aura/rnx-edit';
-	import { rnxTreeSitter } from '$lib/aura/rnx-treesitter';
-	import { RNX_KEYWORDS, RNX_TYPES } from '$lib/aura/keywords.gen';
 	import { engine } from '$lib/playground/engine.svelte';
 
 	let {
@@ -23,9 +14,31 @@
 		getProject?: () => { json: string; entry: string } | null;
 	} = $props();
 
-	let host: HTMLDivElement | null = $state(null);
-	let view: EditorView | null = null;
-	let syncing = false;
+	let host = $state<HTMLDivElement | null>(null);
+
+	type DiffsEditor = {
+		getText: () => string;
+		setMarkers: (markers: unknown[]) => void;
+		applyEdits: (edits: unknown[]) => void;
+		focus: (options?: unknown) => void;
+	};
+	type DiffsViewer = {
+		setup: (root: HTMLElement) => void;
+		setItems: (items: unknown[]) => void;
+		updateItem: (item: unknown) => void;
+		setOptions: (options: unknown) => void;
+		cleanUp: () => void;
+		openSearch: (options?: { mode?: 'find' | 'replace'; scope?: unknown; query?: string }) => void;
+		closeSearch: () => void;
+		isSearchOpen: () => boolean;
+		navigateSearch: (direction: 'next' | 'previous') => void;
+	};
+
+	let viewer: DiffsViewer | null = null;
+	let editor: DiffsEditor | null = null;
+	let version = 0;
+	let applyingExternal = false;
+	let diagTimer: ReturnType<typeof setTimeout> | null = null;
 
 	function offsetToLineCol(doc: string, offset: number): { line: number; character: number } {
 		const clamped = Math.max(0, Math.min(offset, doc.length));
@@ -35,244 +48,234 @@
 		return { line, character: clamped - lastNl - 1 };
 	}
 
-	function kindToType(kind: number): Completion['type'] {
-		if (kind === 14) return 'keyword';
-		if (kind === 7 || kind === 22) return 'class';
-		if (kind === 6) return 'function';
-		if (kind === 5) return 'variable';
-		return 'text';
+	function siteTheme(): string {
+		return document.documentElement.classList.contains('light') ? 'aura-light' : 'aura-dark';
 	}
 
-	const auraEditorTheme = EditorView.theme({
-		'&': { backgroundColor: 'transparent', height: '100%', color: 'rgb(var(--aura-text))' },
-		'.cm-content': {
-			fontFamily: 'var(--font-mono)',
-			fontSize: '13px',
-			lineHeight: '1.7',
-			paddingTop: '10px',
-			paddingBottom: '24px',
-			caretColor: 'rgb(var(--aura-purple))'
-		},
-		'.cm-scroller': { overflow: 'auto', minHeight: '320px' },
-		'.cm-gutters': {
-			backgroundColor: 'transparent',
-			borderRight: '1px solid rgb(var(--aura-line))',
-			color: 'rgb(var(--aura-faint))'
-		},
-		'.cm-activeLine': { backgroundColor: 'rgb(var(--aura-purple) / 0.07)' },
-		'.cm-activeLineGutter': { backgroundColor: 'transparent' },
-		'&.cm-focused': { outline: 'none' },
-		'.cm-selectionBackground, ::selection': { backgroundColor: 'rgb(var(--aura-purple) / 0.3)' },
-		'.cm-cursor': { borderLeftColor: 'rgb(var(--aura-purple))' },
-		'.cm-tooltip': {
-			backgroundColor: 'rgb(var(--aura-surfaceElevated))',
-			border: '1px solid rgb(var(--aura-lineStrong))',
-			borderRadius: '4px',
-			color: 'rgb(var(--aura-text))',
-			fontFamily: 'var(--font-mono)',
-			fontSize: '12px'
-		},
-		'.cm-tooltip-autocomplete ul li[aria-selected]': { backgroundColor: 'rgb(var(--aura-purple) / 0.22)' },
-		'.cm-diagnostic-error': { borderBottom: '2px wavy rgb(var(--aura-red))' },
-		'.cm-diagnostic-warning': { borderBottom: '2px wavy rgb(var(--aura-orange))' }
-	});
-
-	function electricEnter(target: EditorView): boolean {
-		const pos = target.state.selection.main.head;
-		const line = target.state.doc.lineAt(pos);
-		const before = line.text.slice(0, pos - line.from);
-		const after = line.text.slice(pos - line.from);
-		const indent = computeIndent(before);
-		let insert = `\n${indent}`;
-		let cursor = pos + 1 + indent.length;
-		if (/[{[(]\s*$/.test(before) && /^\s*[}\])]/.test(after)) {
-			const ded = dedentForClosing(indent);
-			insert = `\n${indent}\n${ded}`;
-		}
-		target.dispatch({ changes: { from: pos, insert }, selection: { anchor: cursor } });
-		return true;
-	}
-
-	function wordPrefix(context: { pos: number; state: EditorState }): { prefix: string; from: number } {
-		const line = context.state.doc.lineAt(context.pos);
-		const before = line.text.slice(0, context.pos - line.from);
-		const m = /[A-Za-z_][A-Za-z0-9_]*$/.exec(before);
-		return {
-			prefix: (m ? m[0] : '').toLowerCase(),
-			from: m && m.index !== undefined ? line.from + m.index : context.pos
-		};
-	}
-
-	// Word-based fallback for when the compiler cannot complete: the document
-	// has a parse error (the normal state mid-keystroke) or the engine is not
-	// downloaded yet. Keywords and types mirror the compiler oracles; the rest
-	// comes from words already in the file. Never guesswork from another
-	// language: this editor has no JS machinery installed.
-	function localOptions(doc: string, prefix: string): Completion[] {
-		const seen = new Set<string>();
-		const out: Completion[] = [];
-		const push = (label: string, type: Completion['type']): void => {
-			const key = label.toLowerCase();
-			if (seen.has(key) || (prefix && !key.startsWith(prefix))) return;
-			seen.add(key);
-			out.push({ label, type });
-		};
-		for (const k of RNX_KEYWORDS) push(k, 'keyword');
-		for (const t of RNX_TYPES) push(t, 'class');
-		for (const w of doc.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
-			if (out.length >= 64) break;
-			if (!RNX_KEYWORDS.has(w[0]) && !RNX_TYPES.has(w[0])) push(w[0], 'variable');
-		}
-		return out.slice(0, 64);
-	}
-
-	async function completeAt(context: {
-		pos: number;
-		state: EditorState;
-		explicit: boolean;
-	}): Promise<{ from: number; options: Completion[] } | null> {
-		const { prefix, from } = wordPrefix(context);
-		if (!engine.loaded) {
-			const options = localOptions(context.state.doc.toString(), prefix);
-			return options.length > 0 ? { from, options } : null;
-		}
-		const doc = context.state.doc.toString();
-		const { line, character } = offsetToLineCol(doc, context.pos);
-		let items;
+	async function refreshMarkers(doc: string): Promise<void> {
+		if (!editor || !engine.loaded) return;
 		try {
-			items = await engine.complete(doc, line, character);
+			const proj = getProject?.() ?? null;
+			const diags = proj
+				? await engine.diagProject(proj.json, proj.entry)
+				: await engine.diagJson(doc);
+			if (!editor) return;
+			const markers = [];
+			for (const d of diags) {
+				if (proj && d.file !== filePath) continue;
+				const from = Math.max(0, Math.min(d.start, doc.length));
+				const to = Math.max(from, Math.min(d.end, doc.length));
+				if (from === to) continue;
+				markers.push({
+					start: offsetToLineCol(doc, from),
+					end: offsetToLineCol(doc, to),
+					severity: d.severity === 'warning' ? 'warning' : 'error',
+					message: `${d.code}: ${d.message}`,
+					source: 'rnx'
+				});
+			}
+			editor.setMarkers(markers);
 		} catch {
-			const options = localOptions(doc, prefix);
-			return options.length > 0 ? { from, options } : null;
+			return;
 		}
-		if (items.length === 0) return null;
-		const options: Completion[] = items
-			.filter((it) => (prefix ? it.label.toLowerCase().startsWith(prefix) : true))
-			.slice(0, 64)
-			.map((it) => ({
-				label: it.label,
-				detail: it.detail,
-				apply: it.insertText,
-				type: kindToType(it.kind)
-			}));
-		if (options.length === 0) return null;
-		return { from, options };
+	}
+
+	function scheduleMarkers(doc: string): void {
+		if (diagTimer) clearTimeout(diagTimer);
+		diagTimer = setTimeout(() => void refreshMarkers(doc), 350);
 	}
 
 	onMount(() => {
 		if (!host) return;
-		const state = EditorState.create({
-			doc: value,
-			extensions: [
-				lineNumbers(),
-				history(),
-				bracketMatching(),
-				indentOnInput(),
-				rnxTreeSitter(),
-				auraEditorTheme,
-				EditorView.lineWrapping,
-				keymap.of([
-					{ key: 'Mod-Enter', run: () => (onRun(), true) },
-					{ key: 'Enter', run: electricEnter },
-					indentWithTab,
-					...defaultKeymap,
-					...historyKeymap
-				]),
-				autocompletion({ override: [completeAt] }),
-				hoverTooltip(async (innerView, pos) => {
-					if (!engine.loaded) return null;
-					const doc = innerView.state.doc.toString();
-					const { line, character } = offsetToLineCol(doc, pos);
-					let info;
-					try {
-						info = await engine.hover(doc, line, character);
-					} catch {
-						return null;
-					}
-					if (!info) return null;
-					const len = doc.length;
-					const from = Math.max(0, Math.min(info.start, len));
-					const to = Math.max(from, Math.min(info.end, len));
-					return {
-						pos,
-						create() {
-							const dom = document.createElement('div');
-							dom.className = 'px-2 py-1';
-							const sig = document.createElement('div');
-							sig.textContent = info.signature;
-							sig.style.color = 'rgb(var(--aura-purple))';
-							dom.appendChild(sig);
-							if (info.docs) {
-								const docs = document.createElement('div');
-								docs.textContent = info.docs;
-								docs.style.color = 'rgb(var(--aura-muted))';
-								dom.appendChild(docs);
-							}
-							return { dom };
+		const onKeydown = (e: KeyboardEvent) => {
+			if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+				e.preventDefault();
+				onRun();
+			}
+		};
+		host.addEventListener('keydown', onKeydown);
+		const onHostClick = (e: MouseEvent) => {
+			if (e.target !== host || !editor) return;
+			const lines = editor.getText().split('\n');
+			editor.focus({
+				lineNumber: lines.length,
+				character: lines[lines.length - 1].length
+			});
+		};
+		host.addEventListener('click', onHostClick);
+		let disposed = false;
+		let themeObserver: MutationObserver | null = null;
+		let resolveSearchShortcut: ((event: KeyboardEvent) => string | undefined) | null = null;
+		const onWindowKeydown = (e: KeyboardEvent) => {
+			if (!viewer || !resolveSearchShortcut || e.isComposing) return;
+			const shortcut = resolveSearchShortcut(e);
+			if (!shortcut) return;
+			if (shortcut === 'next' || shortcut === 'previous') {
+				if (!viewer.isSearchOpen()) return;
+				e.preventDefault();
+				e.stopPropagation();
+				viewer.navigateSearch(shortcut);
+				return;
+			}
+			e.preventDefault();
+			e.stopPropagation();
+			viewer.openSearch({ mode: shortcut as 'find' | 'replace' });
+		};
+		window.addEventListener('keydown', onWindowKeydown, { capture: true });
+		void (async () => {
+			const [{ CodeView, registerCustomLanguage, registerCustomTheme }, editModule] =
+				await Promise.all([import('@pierre/diffs'), import('@pierre/diffs/edit')]);
+			const { Editor } = editModule;
+			resolveSearchShortcut = editModule.resolveSearchShortcut as (
+				event: KeyboardEvent
+			) => string | undefined;
+			if (disposed || !host) return;
+			registerCustomLanguage(
+				'rasmalai',
+				() =>
+					import('$lib/playground/rnx.tmLanguage.json').then((m) => ({
+						default: [m.default]
+					})),
+				['rnx']
+			);
+			registerCustomTheme('aura-dark', () => import('$lib/playground/rnx-theme-dark.json'));
+			registerCustomTheme('aura-light', () => import('$lib/playground/rnx-theme-light.json'));
+			const v = new CodeView({
+				theme: siteTheme(),
+				preferredHighlighter: 'shiki-wasm',
+				useTokenTransformer: true,
+				disableFileHeader: true,
+				overflow: 'wrap',
+				searchOptions: { disableShortcuts: true },
+				createEditor(editorType: string, options: Record<string, unknown>, key?: string) {
+					const ed = new Editor(editorType as 'file', {
+						...options,
+						onAttach(attached: DiffsEditor) {
+							editor = attached;
+							lastItemId = filePath;
+							scheduleMarkers(attached.getText());
 						}
-					};
-				}),
-				linter(async (innerView) => {
-					if (!engine.loaded) return [];
-					const doc = innerView.state.doc.toString();
-					const out: LintDiagnostic[] = [];
-					try {
-						const proj = getProject?.() ?? null;
-						const diags = proj
-							? await engine.diagProject(proj.json, proj.entry)
-							: await engine.diagJson(doc);
-						const len = doc.length;
-						for (const d of diags) {
-							if (proj && d.file !== filePath) continue;
-							const from = Math.max(0, Math.min(d.start, len));
-							const to = Math.max(from, Math.min(d.end, len));
-							if (from === to) continue;
-							out.push({
-								from,
-								to,
-								severity: d.severity === 'warning' ? 'warning' : 'error',
-								message: `${d.code}: ${d.message}`
-							});
-						}
-					} catch {
-						return [];
-					}
-					return out;
-				}),
-				EditorView.updateListener.of((update) => {
-					if (!update.docChanged || syncing) return;
-					value = update.state.doc.toString();
-				})
-			]
-		});
-		view = new EditorView({ state, parent: host });
+					}, key);
+					return ed;
+				},
+				onItemEditChange(event: { file?: { contents?: string } }) {
+					const text = event.file?.contents;
+					if (typeof text !== 'string') return;
+					if (!applyingExternal) value = text;
+					scheduleMarkers(text);
+				},
+				onItemEditComplete() {
+					return 'accept';
+				}
+			}) as unknown as DiffsViewer;
+			viewer = v;
+			v.setup(host);
+			v.setItems([
+				{
+					id: filePath,
+					type: 'file',
+					file: { name: filePath, contents: value },
+					edit: true,
+					version: 0
+				}
+			]);
+			lastItemId = filePath;
+			themeObserver = new MutationObserver(() => {
+				v.setOptions({ theme: siteTheme() });
+			});
+			themeObserver.observe(document.documentElement, {
+				attributes: true,
+				attributeFilter: ['class']
+			});
+		})();
 		return () => {
-			view?.destroy();
-			view = null;
+			disposed = true;
+			window.removeEventListener('keydown', onWindowKeydown, { capture: true });
+			host?.removeEventListener('keydown', onKeydown);
+			host?.removeEventListener('click', onHostClick);
+			themeObserver?.disconnect();
+			if (diagTimer) clearTimeout(diagTimer);
+			viewer?.cleanUp();
+			viewer = null;
+			editor = null;
 		};
 	});
 
+	let lastItemId = '';
 	$effect(() => {
-		const current = view?.state.doc.toString();
-		if (view && current !== value) {
-			syncing = true;
-			view.dispatch({ changes: { from: 0, to: current?.length ?? 0, insert: value } });
-			syncing = false;
+		const next = value;
+		const name = filePath;
+		if (!viewer || !editor) return;
+		if (editor.getText() === next && name === lastItemId) return;
+		applyingExternal = true;
+		if (name !== lastItemId) {
+			version += 1;
+			viewer.updateItem({
+				id: name,
+				type: 'file',
+				file: { name, contents: next },
+				edit: true,
+				version
+			});
+			lastItemId = name;
+		} else {
+			const lines = editor.getText().split('\n');
+			editor.applyEdits([
+				{
+					range: {
+						start: { line: 0, character: 0 },
+						end: { line: lines.length - 1, character: lines[lines.length - 1].length }
+					},
+					newText: next
+				}
+			]);
 		}
+		applyingExternal = false;
 	});
 
-	export async function formatDocument(): Promise<void> {
-		if (!view) return;
-		const doc = view.state.doc.toString();
-		const out = await engine.formatSource(doc);
-		if (out !== doc) {
-			view.dispatch({ changes: { from: 0, to: doc.length, insert: out } });
-		}
+	export function openSearchPanel(mode: 'find' | 'replace' = 'find'): void {
+		if (!viewer) return;
+		viewer.openSearch({ mode });
 	}
 
 	export function focusEditor(): void {
-		view?.focus();
+		editor?.focus();
+	}
+
+	export function setFontSize(px: number): void {
+		if (!host) return;
+		host.style.setProperty('--diffs-font-size', `${px}px`);
+		host.style.setProperty('--diffs-line-height', `${Math.round(px * 1.54)}px`);
+	}
+
+	export async function formatDocument(): Promise<void> {
+		if (!editor) return;
+		const doc = editor.getText();
+		const out = await engine.formatSource(doc);
+		if (out === doc) return;
+		const lines = doc.split('\n');
+		editor.applyEdits([
+			{
+				range: {
+					start: { line: 0, character: 0 },
+					end: { line: lines.length - 1, character: lines[lines.length - 1].length }
+				},
+				newText: out
+			}
+		]);
+		value = out;
 	}
 </script>
 
-<div bind:this={host} class="min-h-[320px] font-mono text-[13px]" aria-label="Rasmalai source editor"></div>
+<div bind:this={host} class="pg-diffs-host" aria-label="Rasmalai source editor"></div>
+
+<style>
+	.pg-diffs-host {
+		flex: 1;
+		min-height: 0;
+		overflow: auto;
+		background: var(--color-paper-2);
+		font-family: var(--font-mono);
+		font-size: 13px;
+	}
+</style>

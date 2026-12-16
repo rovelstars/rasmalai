@@ -105,9 +105,10 @@ export async function load({ params, platform, setHeaders }) {
 		const mod = base.mod;
 		const toc = mod
 			? [
-					...mod.classes.map((c) => ({ id: `class-${c.name}`, text: c.name, level: 2 })),
-					...mod.enums.map((e) => ({ id: `enum-${e.name}`, text: e.name, level: 2 })),
-					...mod.functions.map((f) => ({ id: `fn-${f.name}`, text: `${f.name}()`, level: 2 }))
+					...mod.classes.map((c) => ({ id: `class-${c.name}`, text: c.name, level: 2, kind: 'class' as const })),
+					...mod.enums.map((e) => ({ id: `enum-${e.name}`, text: e.name, level: 2, kind: 'enum' as const })),
+					...mod.functions.map((f) => ({ id: `fn-${f.name}`, text: `${f.name}()`, level: 2, kind: 'function' as const })),
+					...mod.constants.map((c) => ({ id: `const-${c.name}`, text: c.name, level: 2, kind: 'constant' as const }))
 				]
 			: [];
 		return { ...base, html: null as string | null, toc, noApi: mod === null };

@@ -10,7 +10,17 @@ import { detectCapabilityUse, type CapabilityEvidence } from '../src/lib/server/
 // file keeps the old scan next to the new one and compares them over the
 // whole standard library and over the shapes that separate them.
 
-type Head = 'fs' | 'net' | 'sys' | 'env' | 'term' | 'unsafe';
+type Head =
+	| 'fs'
+	| 'net'
+	| 'process'
+	| 'env'
+	| 'term'
+	| 'c-ffi'
+	| 'raw-pointers'
+	| 'native-host'
+	| 'clock'
+	| 'random';
 
 const DOTTED_SINKS: Array<{ head: Head; names: string[] }> = [
 	{
@@ -27,7 +37,7 @@ const DOTTED_SINKS: Array<{ head: Head; names: string[] }> = [
 			'fs.symlink', 'fs.fsync', 'fs.writeText', 'fs.writeBytes', 'fs.mmap'
 		]
 	},
-	{ head: 'sys', names: ['Process.spawn', 'Process.run'] },
+	{ head: 'process', names: ['Process.spawn', 'Process.run'] },
 	{
 		head: 'env',
 		names: ['Env.get', 'Env.has', 'Env.all', 'Env.allEnv', 'env.get', 'env.has', 'env.all']
@@ -57,6 +67,7 @@ function stripToCode(source: string): string {
 	s = s.replace(/\/\/.*$/gm, ' ');
 	s = s.replace(/\bclass\s+[A-Za-z_][A-Za-z0-9_]*/g, 'class');
 	s = s.replace(/\bfn\s+[A-Za-z_][A-Za-z0-9_]*/g, 'fn');
+	s = s.replace(/\bnew\s+Request\s*\(/g, 'new (');
 	return s;
 }
 
@@ -95,8 +106,8 @@ function legacyDetect(files: Array<{ name: string; text: string }>): CapabilityE
 			const m = /\.\s*(writeText|writeBytes|readText|readBytes)\s*\(/.exec(code);
 			push('term', m ? m[1] : 'suffix-call', f.name);
 		}
-		if (/\bfrom\s+native\b/.test(code)) push('unsafe', 'from native', f.name);
-		if (/\bunsafe\b/.test(code)) push('unsafe', 'unsafe', f.name);
+		if (/\bfrom\s+native\b/.test(code)) push('c-ffi', 'from native', f.name);
+		if (/\bunsafe\b/.test(code)) push('raw-pointers', 'unsafe', f.name);
 	}
 	out.sort((a, b) => (a.head < b.head ? -1 : a.head > b.head ? 1 : a.file < b.file ? -1 : 1));
 	return out;
@@ -133,6 +144,9 @@ describe('capability scan equivalence', () => {
 			{ name: 'src/comment.rnx', text: '// print!("x");\n/* File.open("y"); */\nlet s = "fetch(u)";' },
 			// The bare sinks.
 			{ name: 'src/bare.rnx', text: 'print!("hi");\nlet r = await fetch("https://x");' },
+			// A Request constructor builds a value; a bare Request call sinks.
+			{ name: 'src/new-request.rnx', text: 'let r = new Request("GET", "/a");' },
+			{ name: 'src/bare-request.rnx', text: 'let r = Request("https://x");' },
 			// Two heads in one file.
 			{ name: 'src/two.rnx', text: 'print!("hi");\nlet t = fs.readText("f");\nlet e = Env.get("HOME") ?? "";' },
 			// The unsafe markers.

@@ -1,0 +1,12 @@
+{
+	"name": "rasmalai-wisp",
+	"private": true,
+	"type": "module",
+	"description": "Guest network proxy for the Rasmalai playground Full OS mode (unkernel Wisp dialect). Not deployed by this repo; see README.md.",
+	"scripts": {
+		"start": "node server.mjs"
+	},
+	"dependencies": {
+		"ws": "^8.18.0"
+	}
+}

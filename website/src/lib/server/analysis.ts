@@ -180,28 +180,48 @@ export async function analyzeTree(
 	// round is atomic; sources are re-provided every publish because the
 	// isolate VFS is unversioned and must never serve stale dep bytes.
 	const provided = new Set<string>();
-	// One round provides one missing module. The prelude reaches the whole
-	// stock stdlib, so the old ten-round ceiling stopped before the graph
-	// closed and reported "dependency resolution did not converge".
-	for (let round = 0; round < 32; round++) {
+	// analyze_project reports every currently known missing module, so one
+	// supply round covers all direct imports. Further rounds only cover
+	// deps that become visible once a supplied module's source is loaded;
+	// three rounds cover the stock stdlib package graph depth.
+	let supplyRounds = 0;
+	while (true) {
+		const raw = wasm.analyze_project(JSON.stringify(files), JSON.stringify(entries));
+		let out: Record<string, unknown>;
 		try {
-			const out = parseWasmOut(
-				wasm.analyze_project(JSON.stringify(files), JSON.stringify(entries)),
-				'analyze_project'
-			);
+			out = JSON.parse(raw) as Record<string, unknown>;
+		} catch {
+			throw new Error('analyze_project returned unparseable output');
+		}
+		if (out['ok']) {
 			return {
 				capabilities: (out['capabilities'] ?? []) as string[],
 				perFile: (out['perFile'] ?? {}) as TreeAnalysis['perFile'],
 				unreachable: (out['unreachable'] ?? []) as string[],
 				reportOnly: parseReportOnly(out)
 			};
-		} catch (e) {
-			const msg = e instanceof Error ? e.message : String(e);
-			const missing = /standard library module `(@std\/[^`]+)` is not preloaded/.exec(msg)?.[1];
-			if (!missing) throw e;
-			const rest = missing.replace(/^@std\//, '');
-			if (provided.has(rest)) throw e;
-			provided.add(rest);
+		}
+		const msg = String(out['error'] ?? 'analyze_project failed');
+		const primary = /standard library module `(@std\/[^`]+)` is not preloaded/.exec(msg)?.[1]?.replace(/^@std\//, '');
+		const listed = Array.isArray(out['missingStd'])
+			? (out['missingStd'] as unknown[]).filter((m): m is string => typeof m === 'string')
+			: [];
+		const seen = new Set<string>();
+		const missing: string[] = [];
+		for (const rest of [...(primary ? [primary] : []), ...listed]) {
+			const norm = rest.replace(/^@std\//, '');
+			if (norm && !seen.has(norm)) {
+				seen.add(norm);
+				missing.push(norm);
+			}
+		}
+		const pending = missing.filter((rest) => !provided.has(rest));
+		if (pending.length === 0) throw new Error(msg);
+		if (supplyRounds >= 3) throw new Error('analysis unavailable (dependency resolution did not converge)');
+		supplyRounds++;
+		const batches: Array<{ files: Record<string, string> }> = [];
+		const fetched = new Set<string>();
+		for (const rest of pending) {
 			const full = `@std/${rest.split('/')[0]}`;
 			let dep = depCache?.get(full);
 			if (dep === undefined) {
@@ -209,11 +229,17 @@ export async function analyzeTree(
 				depCache?.set(full, dep);
 			}
 			if (!dep) throw new Error(`${msg} (hint: @std/${rest.split('/')[0]} is not published; publish it first)`);
+			if (!fetched.has(full)) {
+				fetched.add(full);
+				batches.push(dep);
+			}
+			provided.add(rest);
+		}
+		for (const dep of batches) {
 			for (const [name, source] of Object.entries(dep.files)) {
 				parseWasmOut(wasm.std_provide(name, source), 'std_provide');
 				provided.add(name);
 			}
 		}
 	}
-	throw new Error('analysis unavailable (dependency resolution did not converge)');
 }

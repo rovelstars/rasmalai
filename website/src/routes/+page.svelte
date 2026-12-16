@@ -74,9 +74,23 @@
 	];
 
 	let activeSection = $state('check');
+	let lockId = $state<string | null>(null);
+	let lockStart = 0;
+	let lastScrollAt = 0;
 
-	function jump(id: string) {
+	function reducedMotion(): boolean {
+		return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+	}
+
+	function jump(e: MouseEvent, id: string) {
+		e.preventDefault();
 		activeSection = id;
+		lockId = id;
+		lockStart = performance.now();
+		lastScrollAt = lockStart;
+		const target = document.getElementById(id);
+		target?.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+		if (reducedMotion()) lockId = null;
 	}
 
 	onMount(() => {
@@ -87,6 +101,9 @@
 		// Scrollspy follows the section whose top has passed the upper third
 		// of the viewport. The previous IntersectionObserver picked whichever
 		// tall section won the ratio test, so Speed never held focus.
+		// Click-lock: while a click-driven smooth scroll is in transit the
+		// spy must not overwrite the clicked section with whichever section
+		// is passing through the viewport.
 		let ticking = false;
 		const update = () => {
 			ticking = false;
@@ -95,20 +112,35 @@
 			for (const t of targets) {
 				if (t.getBoundingClientRect().top + window.scrollY <= line) current = t.id;
 			}
-			activeSection = current;
+			if (lockId !== null) {
+				const settled = current === lockId && performance.now() - lastScrollAt > 150;
+				const timedOut = performance.now() - lockStart > 1000;
+				if (!settled && !timedOut) return;
+				lockId = null;
+			}
+			if (activeSection !== current) activeSection = current;
 		};
 		const request = () => {
+			lastScrollAt = performance.now();
 			if (!ticking) {
 				ticking = true;
 				requestAnimationFrame(update);
 			}
 		};
+		const release = () => {
+			lockId = null;
+			request();
+		};
 		update();
 		window.addEventListener('scroll', request, { passive: true });
 		window.addEventListener('resize', request);
+		window.addEventListener('wheel', release, { passive: true });
+		window.addEventListener('touchstart', release, { passive: true });
 		return () => {
 			window.removeEventListener('scroll', request);
 			window.removeEventListener('resize', request);
+			window.removeEventListener('wheel', release);
+			window.removeEventListener('touchstart', release);
 		};
 	});
 
@@ -169,8 +201,10 @@
 							</button>
 						</div>
 					</div>
-					<a href="/playground" class="mast-link">Open the playground</a>
+					<a href="/playground" class="btn btn-ghost mast-cta">Open the playground</a>
+					<a href="/guide" class="mast-link">Read the guide</a>
 				</div>
+
 			</div>
 
 			<HeapField />
@@ -180,18 +214,20 @@
 	<div class="shell report">
 		<nav class="report-index" aria-label="Sections">
 			<p class="report-index-label">On this page</p>
-			{#each SECTIONS as s, i}
-				<a
-					href="#{s.id}"
-					onclick={() => jump(s.id)}
-					class="report-index-link"
-					style="--accent: rgb(var(--aura-{s.accent}))"
-					aria-current={activeSection === s.id ? 'true' : undefined}
-				>
-					<span class="report-index-num">{String(i + 1).padStart(2, '0')}</span>
-					<span>{s.label}</span>
-				</a>
-			{/each}
+			<div class="report-index-scroll">
+				{#each SECTIONS as s, i}
+					<a
+						href="#{s.id}"
+						onclick={(e) => jump(e, s.id)}
+						class="report-index-link"
+						style="--accent: rgb(var(--aura-{s.accent}))"
+						aria-current={activeSection === s.id ? 'true' : undefined}
+					>
+						<span class="report-index-num">{String(i + 1).padStart(2, '0')}</span>
+						<span>{s.label}</span>
+					</a>
+				{/each}
+			</div>
 		</nav>
 
 		<div class="report-body">
@@ -207,11 +243,10 @@
 					</p>
 				</header>
 				<figure class="figure">
+					<HeroWorkbench />
 					<figcaption class="fig-bar">
-						<span class="fig-cap">rnx check, compiled to wasm</span>
 						<span class="fig-live"><span class="fig-dot"></span>on demand</span>
 					</figcaption>
-					<HeroWorkbench />
 				</figure>
 			</section>
 
@@ -228,9 +263,6 @@
 				</header>
 				<div class="split">
 					<figure class="figure">
-						<figcaption class="fig-bar">
-							<span class="fig-cap">scope of fn shade()</span>
-						</figcaption>
 						<ScopeLedger />
 					</figure>
 					<dl class="facts">
@@ -259,10 +291,10 @@
 					</p>
 				</header>
 				<figure class="figure">
+					<Journey />
 					<figcaption class="fig-bar">
 						<span class="fig-cap">src/shade.rnx through the compiler</span>
 					</figcaption>
-					<Journey />
 				</figure>
 			</section>
 
@@ -278,9 +310,6 @@
 					</p>
 				</header>
 				<figure class="figure">
-					<figcaption class="fig-bar">
-						<span class="fig-cap">runtime against peak RAM or build time</span>
-					</figcaption>
 					<ParetoScatter />
 				</figure>
 			</section>
@@ -296,9 +325,6 @@
 					</p>
 				</header>
 				<figure class="figure">
-					<figcaption class="fig-bar">
-						<span class="fig-cap">cost of the alternatives</span>
-					</figcaption>
 					<TradeoffSwitchboard />
 				</figure>
 			</section>
@@ -315,9 +341,6 @@
 					</p>
 				</header>
 				<figure class="figure">
-					<figcaption class="fig-bar">
-						<span class="fig-cap">rnx check, test, lint, build</span>
-					</figcaption>
 					<ToolchainStation />
 				</figure>
 			</section>
@@ -334,15 +357,24 @@
 					</p>
 				</header>
 				<figure class="figure">
+					<RegistryLedger />
 					<figcaption class="fig-bar">
 						<span class="fig-cap">schematic: one package, four stages</span>
 					</figcaption>
-					<RegistryLedger />
 				</figure>
-				<div class="end-links">
-					<a href="/packages" class="btn btn-primary">Browse packages</a>
-					<a href="/guide/08-modules-and-packages" class="btn btn-ghost">Publish a package</a>
-					<a href="/manual" class="btn btn-quiet">Manual</a>
+				<div class="cta-grid">
+					<a href="/packages" class="cta-card">
+						<span class="cta-card-title">Browse packages</span>
+						<span class="cta-card-note">Published source, audited and hashed by digest.</span>
+					</a>
+					<a href="/guide/08-modules-and-packages" class="cta-card">
+						<span class="cta-card-title">Publish a package</span>
+						<span class="cta-card-note">Modules, dependencies, and the publish steps.</span>
+					</a>
+					<a href="/manual" class="cta-card">
+						<span class="cta-card-title">Manual</span>
+						<span class="cta-card-note">The language reference, section by section.</span>
+					</a>
 				</div>
 			</section>
 		</div>
@@ -370,17 +402,16 @@
 		position: relative;
 		isolation: isolate;
 		overflow: clip;
-		min-height: clamp(660px, 78dvh, 720px);
-		padding-block: clamp(56px, 7vw, 96px) clamp(40px, 5vw, 64px);
+		padding-block: clamp(48px, 6vw, 88px) clamp(40px, 5vw, 64px);
 	}
 
 	.mast-grid {
 		position: relative;
 		z-index: 1;
 		display: grid;
-		grid-template-columns: minmax(0, 34rem) minmax(0, 1fr);
+		grid-template-columns: minmax(0, 35rem) minmax(0, 1fr);
 		align-items: stretch;
-		gap: clamp(28px, 4.4vw, 64px);
+		gap: clamp(28px, 4.4vw, 56px);
 	}
 
 	.mast-main {
@@ -390,12 +421,12 @@
 
 	.mast-title {
 		margin-top: var(--space-md);
-		max-width: 16ch;
+		max-width: 15ch;
 		font-family: var(--font-display);
 		font-weight: 700;
-		font-size: 3rem;
-		line-height: 1.02;
-		letter-spacing: -0.03em;
+		font-size: clamp(2.9rem, 5.4vw, 4.75rem);
+		line-height: 0.98;
+		letter-spacing: -0.035em;
 		color: var(--color-ink);
 		text-wrap: balance;
 	}
@@ -422,9 +453,10 @@
 
 	.install {
 		width: min(100%, 470px);
-		border: 1px solid var(--color-rule);
-		border-radius: var(--radius-sm);
-		background: var(--color-paper-2);
+		border: 1px solid var(--color-rule-strong);
+		border-radius: var(--radius-md);
+		background: var(--color-plate);
+		box-shadow: var(--shadow-raised);
 	}
 
 	.install-line {
@@ -476,18 +508,24 @@
 		display: flex;
 		align-items: stretch;
 		border: 1px solid var(--color-rule);
-		border-radius: 999px;
+		border-radius: var(--radius-sm);
+		background: var(--color-paper-2);
 		overflow: hidden;
 	}
 
 	.os-switch button {
-		padding: 5px var(--space-sm);
+		padding: var(--space-xs) var(--space-sm);
 		font-size: var(--text-2xs);
 		color: var(--color-faint);
 		white-space: nowrap;
 		transition:
 			color var(--dur-micro) ease,
 			background-color var(--dur-micro) ease;
+	}
+
+	.os-switch button:focus-visible {
+		outline: none;
+		box-shadow: inset 0 0 0 2px var(--color-warn);
 	}
 
 	.os-switch button + button {
@@ -499,14 +537,16 @@
 	}
 
 	.os-switch .os-active {
-		background: rgb(var(--aura-text) / 0.08);
+		background: var(--color-paper-3);
 		color: var(--color-ink);
+		font-weight: 600;
 	}
 
 	.copy {
 		border: 1px solid var(--color-rule);
-		border-radius: var(--radius-xs);
-		padding: 5px var(--space-sm);
+		border-radius: var(--radius-sm);
+		background: var(--color-paper-2);
+		padding: var(--space-xs) var(--space-sm);
 		font-family: var(--font-mono);
 		font-size: var(--text-2xs);
 		color: var(--color-muted);
@@ -536,16 +576,22 @@
 		}
 	}
 
+	.mast-cta {
+		min-height: 44px;
+	}
+
 	.mast-link {
 		font-size: var(--text-sm);
-		color: var(--color-signal);
+		font-weight: 600;
+		color: var(--color-ink);
 		text-decoration: underline;
-		text-decoration-color: rgb(var(--aura-purple) / 0.4);
+		text-decoration-color: var(--color-accent);
+		text-decoration-thickness: 2px;
 		text-underline-offset: 4px;
 	}
 
 	.mast-link:hover {
-		text-decoration-color: currentColor;
+		color: var(--color-accent);
 	}
 
 	.report {
@@ -557,35 +603,53 @@
 	.report-index {
 		align-self: start;
 		position: sticky;
-		top: var(--header-h);
-		max-height: calc(100dvh - var(--header-h));
-		overflow-y: auto;
-		overscroll-behavior: contain;
-		scrollbar-width: thin;
-		padding: var(--space-2xl) 0;
+		top: var(--sidebar-top);
+		max-height: calc(100dvh - var(--sidebar-top) - var(--sidebar-gap));
+		display: flex;
+		flex-direction: column;
+		overflow: hidden;
+		border: 1px solid var(--color-rule);
+		border-radius: var(--radius-md);
+		background: var(--color-plate);
+		padding: var(--space-md) var(--space-xs);
+		box-shadow: var(--shadow-raised);
 	}
 
 	.report-index-label {
+		flex: none;
 		font-family: var(--font-body);
-		font-size: var(--text-2xs);
-		color: var(--color-faint);
-		padding-left: var(--space-sm);
+		font-size: var(--text-xs);
+		font-weight: 600;
+		color: var(--color-muted);
+		padding: 0 var(--space-sm) var(--space-xs);
+	}
+
+	.report-index-scroll {
+		flex: 1;
+		min-height: 0;
+		overflow-y: auto;
+		overscroll-behavior: contain;
+		scrollbar-width: thin;
+		padding-bottom: var(--space-sm);
 	}
 
 	.report-index-link {
 		display: flex;
 		align-items: baseline;
 		gap: var(--space-xs);
-		border-left: 1px solid var(--color-rule);
-		padding: var(--space-2xs) 0 var(--space-2xs) var(--space-sm);
+		border-left: 2px solid transparent;
+		border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+		padding: var(--space-xs) var(--space-sm);
 		font-size: var(--text-sm);
 		color: var(--color-muted);
 		transition:
 			color var(--dur-micro) ease,
-			border-color var(--dur-micro) ease;
+			border-color var(--dur-micro) ease,
+			background-color var(--dur-micro) ease;
 	}
 
 	.report-index-link:hover {
+		background: rgb(var(--aura-text) / 0.04);
 		color: var(--color-ink);
 	}
 
@@ -594,6 +658,7 @@
 	}
 
 	.report-index-link[aria-current='true'] {
+		background: rgb(var(--aura-text) / 0.06);
 		border-left-color: var(--accent, var(--color-accent));
 		color: var(--color-ink);
 	}
@@ -611,6 +676,7 @@
 	.report-body {
 		min-width: 0;
 		padding-bottom: var(--space-3xl);
+		counter-reset: report-section;
 	}
 
 	.block {
@@ -634,12 +700,24 @@
 	.block-title {
 		max-width: 22ch;
 		font-family: var(--font-display);
-		font-weight: 600;
+		font-weight: 700;
 		font-size: clamp(1.8rem, 3vw, 2.5rem);
 		line-height: 1.02;
 		letter-spacing: -0.032em;
 		color: var(--color-ink);
 		text-wrap: balance;
+		counter-increment: report-section;
+	}
+
+	.block-title::before {
+		content: counter(report-section, decimal-leading-zero);
+		display: block;
+		margin-bottom: var(--space-sm);
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		font-weight: 400;
+		letter-spacing: 0;
+		color: var(--accent, var(--color-accent));
 	}
 
 	.block-note {
@@ -663,10 +741,10 @@
 		display: flex;
 		align-items: center;
 		gap: var(--space-sm);
-		border-bottom: 1px solid var(--color-rule);
-		padding-bottom: var(--space-xs);
-		font-family: var(--font-mono);
-		font-size: var(--text-2xs);
+		margin-top: var(--space-sm);
+		font-family: var(--font-body);
+		font-size: var(--text-xs);
+		line-height: 1.55;
 		color: var(--color-faint);
 	}
 
@@ -743,11 +821,62 @@
 		color: var(--color-faint);
 	}
 
-	.end-links {
-		display: flex;
-		flex-wrap: wrap;
-		gap: var(--space-sm);
+	.cta-grid {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: var(--space-md);
 		margin-top: var(--space-xl);
+	}
+
+	.cta-card {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-2xs);
+		border: 1px solid var(--color-rule);
+		border-radius: var(--radius-md);
+		background: var(--color-plate);
+		padding: var(--space-lg);
+		box-shadow: var(--shadow-raised);
+		transition:
+			border-color var(--dur-micro) ease,
+			background-color var(--dur-micro) ease,
+			transform var(--dur-micro) ease;
+	}
+
+	.cta-card:hover {
+		border-color: var(--color-accent);
+		background: var(--color-paper-2);
+		transform: translateY(-2px);
+	}
+
+	.cta-card-title {
+		font-family: var(--font-display);
+		font-size: var(--text-lg);
+		font-weight: 600;
+		letter-spacing: -0.02em;
+		color: var(--color-ink);
+	}
+
+	.cta-card-note {
+		font-size: var(--text-sm);
+		line-height: 1.55;
+		color: var(--color-muted);
+	}
+
+	@media (max-width: 760px) {
+		.cta-grid {
+			grid-template-columns: minmax(0, 1fr);
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.cta-card {
+			transition: none;
+		}
+
+		.cta-card:hover {
+			transform: none;
+		}
 	}
 
 	@media (max-width: 1199px) {
@@ -758,7 +887,7 @@
 
 	@media (min-width: 768px) {
 		.mast-title {
-			font-size: 4.5rem;
+			font-size: clamp(3.4rem, 5.4vw, 4.75rem);
 		}
 	}
 
@@ -802,12 +931,22 @@
 		.report-index {
 			position: static;
 			max-height: none;
-			overflow: visible;
-			display: flex;
-			gap: var(--space-md);
-			border-bottom: 1px solid var(--color-rule);
-			padding: var(--space-md) 0;
 			overflow-x: auto;
+			overflow-y: hidden;
+			display: flex;
+			align-items: center;
+			gap: var(--space-md);
+			margin-top: var(--space-md);
+			padding: var(--space-xs) var(--space-sm);
+		}
+
+		.report-index-scroll {
+			display: flex;
+			flex: none;
+			align-items: center;
+			gap: var(--space-md);
+			overflow: visible;
+			padding-bottom: 0;
 		}
 
 		.report-index-label {

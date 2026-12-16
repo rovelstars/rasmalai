@@ -169,10 +169,14 @@ export interface SerializedProject {
 }
 
 export function serializeProject(p: IdeProject): SerializedProject {
+	// Deep-clone the root: the live root is a Svelte state proxy, which
+	// structured clone (used by IndexedDB put) rejects with a DataCloneError,
+	// silently dropping the whole save. The tree is plain JSON data.
+	const root = JSON.parse(JSON.stringify(p.root)) as VfsDir;
 	return {
 		id: p.id,
 		name: p.name,
-		root: p.root,
+		root,
 		activePath: p.activePath,
 		entry: p.entry,
 		updatedAt: p.updatedAt
@@ -203,33 +207,6 @@ export function deserializeProject(raw: unknown): IdeProject | null {
 	const active = getNode(p.root, p.activePath);
 	if (!active || isDir(active)) p.activePath = p.entry;
 	return p;
-}
-
-export interface LegacyTab {
-	id?: unknown;
-	name?: unknown;
-	code?: unknown;
-}
-
-export function migrateLegacyTabs(tabs: LegacyTab[]): IdeProject | null {
-	const files = tabs.filter((t) => t && typeof t.code === 'string');
-	if (files.length === 0) return null;
-	const root = emptyRoot();
-	let n = 0;
-	for (const t of files.slice(0, 64)) {
-		n += 1;
-		const safe = typeof t.name === 'string' && t.name ? t.name.replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 24) : `snippet_${n}`;
-		writeFile(root, `/${safe}.rnx`, t.code as string);
-	}
-	const first = sortedFileList(root).find((f) => f.endsWith('.rnx')) ?? '/main.rnx';
-	return {
-		id: `p${Date.now().toString(36)}m`,
-		name: 'Migrated snippets',
-		root,
-		activePath: first,
-		entry: first,
-		updatedAt: Date.now()
-	};
 }
 
 export { listDir, ensureDirAll };

@@ -12,6 +12,8 @@ the block supplies that parameter. This is a general language feature, not a
 UI feature.
 
 ```rnx
+import { Heading, Page, Text } from "@std/ui"
+
 Page(padding: 20) {
     Heading("Today")
     Text("Two open tasks")
@@ -21,6 +23,8 @@ Page(padding: 20) {
 is the same call as:
 
 ```rnx
+import { Heading, Page, Text } from "@std/ui"
+
 Page(padding: 20, children: [
     Heading("Today"),
     Text("Two open tasks"),
@@ -47,6 +51,16 @@ parameter.
 - `name: { ... }` supplies a named array parameter. Braces are required.
 
 ```rnx
+import { Button, Header, List, Spacer, Text, View } from "@std/ui"
+
+fn TaskRow(title: String): View {
+    return Text(title)
+}
+
+let openCount = 2
+let clear = () => {}
+let tasks = ["Write docs", "Ship app"]
+
 List {
     Header {
         Text(openCount.toString() + " open")
@@ -62,9 +76,19 @@ List {
 ## Slots
 
 A slot is a named array parameter. It is useful when a component has more than
-one region.
+one region. The component below declares the regions as array parameters, with
+`children` last so the unnamed statements fill it:
 
 ```rnx
+import { Button, Heading, Page, Text, View } from "@std/ui"
+
+fn Sheet(detents: Array<Float>, title: Array<View> = [], actions: Array<View> = [], children: Array<View> = []): View {
+    return Page(padding: 20, gap: 12, children: [...title, ...children, ...actions])
+}
+
+let close = () => {}
+let save = () => {}
+
 Sheet(detents: [0.0, 280.0, 520.0]) {
     title: { Heading("Details") }
     Text("Body")
@@ -100,10 +124,11 @@ rejected until callee type-argument substitution lands.
 Declare the array parameter last and give it a default:
 
 ```rnx
-fn Stack(
-    gap: Int = 8,
-    children: Array<View> = [],
-): View
+import { Page, View } from "@std/ui"
+
+fn Stack(gap: Int = 8, children: Array<View> = []): View {
+    return Page(gap: gap, children: children)
+}
 ```
 
 Callers can then write `Stack { ... }` or `Stack(gap: 12) { ... }`. The block

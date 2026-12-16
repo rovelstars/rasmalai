@@ -1,4 +1,4 @@
-import { marked } from 'marked';
+import { renderToHtml } from '@pierre/words';
 import { sanitizeGuideHtml } from '$lib/server/sanitize';
 import { MAX_DOC_JSON_BYTES } from '$lib/server/db';
 
@@ -28,7 +28,7 @@ export function normalizeGuideEntry(g: unknown): { ok: true; entry: GuideEntry }
 	}
 	if (!SLUG_RE.test(e['slug'])) return { ok: false, error: 'invalid guide slug' };
 	const source = typeof e['source'] === 'string' ? e['source'] : '';
-	const html = sanitizeGuideHtml(String(marked.parse(source)));
+	const html = sanitizeGuideHtml(new TextDecoder().decode(renderToHtml(source)));
 	const description = typeof e['description'] === 'string' ? e['description'] : '';
 	return {
 		ok: true,

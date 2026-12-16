@@ -168,7 +168,7 @@ async fn compute(): Int {
 }
 
 let result = await compute();
-return result;
+println!(result);
 ```
 
 `Main` itself may be `async`; the compiler runs it and uses the resolved value as the exit code. Or skip the wrapper: the entry file runs top-level statements directly, so top-level `await` just works. From synchronous code, bridge with a blocking wait instead: `compute().wait().unwrap()`. `await` outside an `async fn` is an `E109` error, except at the top level of the entry file.

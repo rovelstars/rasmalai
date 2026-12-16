@@ -168,6 +168,16 @@ There are no fat pointers or vtables in the ABI: the compiler resolves the runti
 A field may be typed by an interface. It holds any implementing instance, keeps that instance alive, and releases it through its runtime class when the owner is destroyed:
 
 ```rnx
+interface Shape {
+    fn area(): Int;
+}
+
+class Square : Shape {
+    let side: Int;
+    init(side: Int) { this.side = side; }
+    fn area(): Int { return this.side * this.side; }
+}
+
 class Slot {
     let shape: Shape;
     init(shape: Shape) { this.shape = shape; }

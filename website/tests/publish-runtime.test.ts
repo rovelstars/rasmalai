@@ -116,7 +116,7 @@ describe('publish runtime-internal rule (rejection)', () => {
 			'runtime-ffi',
 			'1.0.0',
 			'import { fn clock(): Int as __ffi_clock } from native "rt"\nfn Main(): Int {\n    return __ffi_clock();\n}\n',
-			',\n    permissions: [{ perm: "unsafe:ffi", reason: "test declares its foreign import" }]'
+			',\n    permissions: [{ perm: "c-ffi:rt", reason: "test declares its foreign import" }]'
 		);
 		assert.equal(res.status, 201);
 		const body = (await res.json()) as Record<string, unknown>;

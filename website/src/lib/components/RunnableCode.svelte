@@ -1,8 +1,9 @@
 <script lang="ts">
-	import { Play, RotateCcw, Copy, Check, Pencil, ExternalLink, LoaderCircle } from 'lucide-svelte';
+	import { Play, RotateCcw, Copy, Check, Pencil, ExternalLink, LoaderCircle, X } from 'lucide-svelte';
 	import { highlightCode } from '$lib/aura/highlight';
 	import { cachedRnxSpans, highlightRnxSpans } from '$lib/aura/rnx-treesitter';
 	import { rnxSpansToHtml, type AuraSpan } from '$lib/aura/rnx-captures';
+	import LoadingBar from '$lib/components/LoadingBar.svelte';
 	import { engine } from '$lib/playground/engine.svelte';
 	import { encodeSnippet, runnableSnippet } from '$lib/playground/share';
 
@@ -121,6 +122,9 @@
 		closing = false;
 		drawerOpen = true;
 		duration = null;
+		stdout = [];
+		diagnostics = '';
+		retval = '';
 		progress = engine.loaded ? 'Checking...' : 'Downloading compiler engine...';
 		try {
 			await engine.ensureLoaded((f, fromCache) => {
@@ -235,9 +239,23 @@
 <div class="doc-drawer-wrap {drawerOpen && !closing ? 'open' : ''}">
 	<div class="doc-drawer-inner">
 		{#if drawerOpen}
-			<div class="doc-drawer drawer-in min-h-11" aria-live="polite">
-				{#if running && !diagnostics && stdout.length === 0 && !retval}
-					<p class="text-aura-muted">{progress || 'Running...'}</p>
+			<div class="doc-drawer drawer-in min-h-11">
+				<div class="doc-drawer-head">
+					<div class="doc-drawer-status" role="status">
+						{#if running}
+							<LoaderCircle size={13} class="doc-status-spin animate-spin" aria-hidden="true" />
+							<span>{progress || 'Running...'}</span>
+						{:else}
+							{#if duration !== null}<span class="tabular">took {duration.toFixed(1)} ms</span>{/if}
+							<span class="doc-exit" class:is-error={diagnostics}>{diagnostics ? 'exit: error' : 'exit: ok'}</span>
+						{/if}
+					</div>
+					<button onclick={closeDrawer} class="doc-drawer-close" aria-label="Close output">
+						<X size={13} aria-hidden="true" />close
+					</button>
+				</div>
+				{#if running}
+					<LoadingBar />
 				{:else}
 					{#if diagnostics}
 						<p class="doc-drawer-err">{diagnostics}</p>
@@ -252,17 +270,6 @@
 						<p class="text-aura-muted">Ran with no output.</p>
 					{/if}
 				{/if}
-					<div class="doc-drawer-meta">
-						{#if running}
-							<span class="text-aura-muted">{progress || 'Running...'}</span>
-						{:else}
-							{#if duration !== null}<span>took {duration.toFixed(1)} ms</span>{/if}
-							<span>{diagnostics ? 'exit: error' : 'exit: ok'}</span>
-						{/if}
-							<button onclick={closeDrawer} class="doc-btn" aria-label="Close output">
-								close
-							</button>
-					</div>
 			</div>
 		{/if}
 	</div>

@@ -15,7 +15,7 @@
 	import { enhanceDocCode, enhanceRnxBlocks } from '$lib/docs/enhance';
 	import { ogImageFor } from '$lib/docs/og';
 	import { canonicalUrl } from '$lib/site';
-	import ogManifest from '../../static/og/manifest.json';
+	import ogManifest from '../og/manifest.json';
 
 	let { children } = $props();
 

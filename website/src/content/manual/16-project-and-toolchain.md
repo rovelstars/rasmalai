@@ -11,7 +11,7 @@ icon: "Terminal"
 
 One static binary, `rnx`, covers editing, running, testing, formatting, documenting, and shipping. Installation places `rnx` on `PATH`; `rnx --version` confirms the install and prints the build record after the `rnx <version>` first line: commit hash, build timestamp, install kind, executable path, standard library source, target triple, and backend versions. The `binary:` line names the running executable, and `stdlib:` names where `@std/*` packages come from: `registry cache`, an `RNX_VENDOR_DIR` override, or a source checkout that is auto-vendored.
 
-Distributors building `rnx` for a managed install set two build-time variables. `RNX_INSTALLATION_MANAGED` carries the reason shown after `install: managed:`, for example how the package was installed and how to upgrade it; unset, the install reads `install: standalone`. `RNX_INSTALLATION_NO_TIMESTAMP` (any non-empty value) leaves the timestamp out, so the record reads `built: unknown`; it wins over `SOURCE_DATE_EPOCH` when both are set.
+Distributors building `rnx` for a managed install set two build-time variables. `RNX_INSTALLATION_MANAGED` carries the reason shown after `install: managed:`, for example how the package was installed and how to upgrade it; unset, the install reads `install: standalone`. `RNX_INSTALLATION_NO_TIMESTAMP` (any non-empty value) leaves the timestamp out, so the record reads `built: unknown`; it wins over `SOURCE_DATE_EPOCH` when both are set. Ordinary development builds leave the commit and timestamp at `unknown` and do not watch `.git`; set `RNX_EMBED_BUILD_INFO=1`, `RNX_RELEASE_BUILD=1`, or `SOURCE_DATE_EPOCH` when building a stamped artifact.
 
 A binary built from a source checkout auto-selects `<checkout>/compiler/stdlib/src` for `rnx dev` when `RNX_VENDOR_DIR` is unset, so edits under development compile against the checkout instead of the registry cache. `stdlib:` in `rnx --version` shows that path. Builds made in CI, or with `RNX_RELEASE_BUILD` set, bake this fallback off; set `RNX_CHECKOUT_STDLIB=1` to force it on. Release artifacts therefore use the registry cache unless the machine running them also has the build checkout.
 
@@ -26,6 +26,7 @@ cd hello
 
 The manifest is an `.rnx` module exporting a default object. It declares package identity, entry points, and dependencies. `project` requires `name` and `version`; `engine` states the minimum toolchain requirement. An optional top-level `entries` object names the files: `main` defaults to `src/main.rnx`, `lib` names the library file, `cabi` names the C surface file, `docs` the guides folder, and `bins` maps tool names to files. The old `entry` and `edition` keys are rejected outright; there is no compatibility alias.
 
+<!-- rnx-example: config-fragment complete manifest as written in a checkout; it lists two targets and aliases @std/prelude to a local ../uefi-prelude package, neither provided by the standalone checker project -->
 ```rnx
 export default {
     project: {
@@ -72,6 +73,7 @@ subcommand. See `requirements/26_I18N.md` for the contract.
 
 Manifests evaluate in a sandbox: top-level `const`, object and array spreads (`...deps`), ternaries, `switch` over the ambient `target` object (`target.os`, `target.arch`, `target.env`), and member access. Functions, loops, imports, and I/O are rejected with `E108`, including inside `profiles`. The exact allowed-versus-forbidden list lives in [Packages and Registries](/manual/18-packages-and-registries). Programs that need to read or write the same sandboxed format at runtime use [`@std/config`](/docs/@std/config/overview); it parses and renders the subset without a filesystem dependency. A conditional native dependency looks like this:
 
+<!-- rnx-example: config -->
 ```rnx
 const libs = {
     zlib: switch (target.os) {
@@ -125,6 +127,7 @@ For backtraces the order is `--backtrace` > `RNX_BACKTRACE` > `profiles.<mode>` 
 
 For example, this manifest builds the Rust bridge with thin LTO everywhere except in the watcher. Before, the settings came from environment variables at invocation time:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -140,6 +143,7 @@ RNX_RUST_LTO=0 rnx dev
 
 After, the same behavior lives in the manifest:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -160,6 +164,7 @@ Resolved values feed the build stamp, toolchain parts, the link plan's toolchain
 
 `project.targets` lists the built-in triples a package is meant to build for. The array is optional and each entry is validated when the manifest loads; an unknown triple fails as `E108` with the accepted list.
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: {
@@ -177,12 +182,13 @@ Selection follows four rules:
 - Without `--target`, more than one listed triple fails as `E108`. `rnx check` has no `--target` flag, so narrow `project.targets` to one entry (or leave it empty to use the host) before checking. `rnx build --target <triple>` selects one for a build, and `rnx lock --target <triple>` records an installed pack for that triple.
 - An absent or empty list selects the host target.
 
-The list is a compatibility guard, not the code generator. The built-in descriptor table still decides the object format, libc, loader, CPU baseline, and capabilities. Run `rnx target list` to see the triples, tiers, object formats, capabilities, and pack status; add `--json` for machine-readable output or `--tier 1` to filter. The descriptors are `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-uefi`, and `wasm32-unknown-wasi`.
+The list is a compatibility guard, not the code generator. The built-in descriptor table still decides the object format, libc, loader, CPU baseline, and facilities. Run `rnx target list` to see the triples, tiers, object formats, facilities, and pack status; add `--json` for machine-readable output or `--tier 1` to filter. The descriptors are `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-uefi`, `wasm32-unknown-wasi`, `aarch64-unknown-none`, and `x86_64-unknown-none`. There is no JavaScript target.
 
 ### Required capabilities
 
 A package can state which target facilities it needs with a top-level `capabilities` array. The accepted names are `alloc`, `console`, `clock`, `random`, `fs`, `net`, `threads`, `process`, `log`, and `firmware`; an unknown name fails as `E108`.
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "@acme/telemetry", version: "0.1.0" },
@@ -198,6 +204,7 @@ The descriptor for the active target supplies the other half of the check. Impor
 manifest equivalent of `RNX_VENDOR_DIR`, `PKG_CONFIG_PATH`, and `LD_LIBRARY_PATH`, so a
 checkout or an example can point at local or remote builds without exports.
 
+<!-- rnx-example: config-fragment complete manifest, but its patch paths point at a checkout layout (../../compiler/stdlib/src and ../../.rnx-cache/wrappers) that the standalone checker project does not contain -->
 ```rnx
 export default {
     project: { name: "demo", version: "0.1.0" },
@@ -247,6 +254,7 @@ An alias points one package name at another package: `{ alias: "@uefi/prelude" }
 
 A `rust:` entry names a Rust crate. Cargo resolves versions, features, git sources, build scripts, and the minimum supported Rust version when rnx builds a bridge locally. rnx generates a bridge project under `.rnx-cache/rust-bridge/<key>/` and asks Cargo for its graph. The resolved graph is committed in `Project.deplock`; no wrapper source is committed. A digest-pinned prebuilt bridge can replace the local Cargo build, as described below.
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "app", version: "0.1.0" },
@@ -270,6 +278,7 @@ Cross-language inlining requires the same LLVM version on both sides. rnx compar
 
 A bridge can be delivered as a digest-pinned OCI artifact. Declare the bare repository ref in `Project.config`:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "app", version: "0.1.0" },
@@ -295,7 +304,7 @@ rnx publish bridge --verify-only ./bridge-index
 
 rustdoc JSON supplies the public surface and inline doc comments. Function and method names convert to camelCase, types to PascalCase, and monomorphizations get deterministic suffixes on bridge symbols and free functions. The monomorph set is inferred from rustdoc JSON before wrappers are generated, so no manual declaration is needed. `rnx build` then emits C exports only for the native symbols the compiled program calls, which keeps the generated bridge shim small. All bridge builds share one global Cargo target directory, so upstream crates compile once per machine and only the shim changes when a program uses a different set of Rust calls. Generic opaque classes are different: when more than one monomorph is available, rnx generates one generic class and the call site picks the monomorph from the argument types. Generated wrapper files are content-addressed in the global cache: generic surfaces under `~/.cache/rnx/bridge-surfaces/<digest>/` and per-build namespaces under `~/.cache/rnx/bridge-builds/<digest>/`. The project cache holds a `wrapper-layout` marker at `.rnx-cache/rust-bridge/<key>/wrapper-layout` that records which build digest that key uses; `Project.deplock` records the surface digests. An import of a `rust:` dependency name resolves to its thin shim in `bridge-builds/<digest>/`, which re-exports from the merged `bridge.rnx` for that digest. The raw per-module fragments in `bridge-wrappers/<digest>/` are not valid modules on their own, because they call names declared in sibling modules. `rnx lock` marks every declared `rust:` dependency as used, so adding a dependency after lock still gives `rnx build` a shim to resolve. So `import { addNumbers } from "probe"` calls the Rust function directly.
 
-When several Rust dependencies are declared, wrappers resolve types against a workspace registry built before lowering. A type from a sibling crate uses that crate's canonical wrapper name, and a struct from another crate whose fields cannot lower becomes an opaque handle instead of dropping the call. A function argument written `impl Trait` in Rust binds to the generated foreign-trait adapter when the trait is known. Declared crates lower in dependency order, so the owner of a type is processed before crates that borrow it. Value structs and enums are borrowed by canonical name too: `vello` uses `WgpuTextureAspect` and `WgpuTexelCopyTextureInfoTexture` from `wgpu` instead of local lookalikes, and those borrowed values keep their struct and enum layouts. Generic struct instantiations are collected across all declared crates, so a `Holder<SiblingOpaque>` used in one wrapper registers its shape in the crate that owns `Holder`. A `Box<T>` argument crosses as `T`, an `Option<&T>` return crosses as a nullable copy of `T`, and foreign-trait callback methods can return tagged payloads through the shared out-slot buffer. An opaque with `Deref<Target = [T]>` exposes `asSlice()` returning a typed byte view plus `close()` for eager release; a `Default` impl generates `default()`. Borrowed handles passed to foreign-trait callbacks arrive as typed wrappers whose handles are cleared when the callback returns. A value struct whose Rust type implements `Default` gets a `default<Name>()` constructor that calls the upstream `Default::default()` and decodes the result, so descriptors can be created in one call. A class used in a wrapper body is declared in that wrapper's group, including bitflags iterators whose owning group is the shared `bitflags::iter::Iter` path. When a struct and an enum share a Rust name, the enum keeps a qualified wrapper name so its variants and type annotations resolve to one declaration; `dpi::Size` becomes `SizeDpi` rather than colliding with `kurbo::Size`. Opaque handles in consumed collections are cleared after the native call so a Rust function that takes ownership does not get dropped twice. Callback payload writes into raw slot buffers are grouped inside one `unsafe` block in the generated Rust trampoline. Relocations into skipped Rust sections resolve to zero so the bridge links. Imported aliases are renamed by whole identifier in one pass, so `rustBufferSlice` does not cascade into `rustBufferSliceBuffer` and a short alias does not rewrite the middle of a native symbol name. These rules keep the same Rust value from getting two different rnx identities in different wrappers. A value struct borrowed from another crate keeps the owner's canonical name only when all of its field types resolve in the borrowing wrapper. A re-exported struct whose field enums are not borrowed as values stays an opaque handle, so a foreign-trait callback still takes a handle for it. A borrowed value enum does the same for its payload types: opaque payloads borrow transitively, so the borrowing wrapper encodes the owner's enum with the owner's payload handles instead of minting local lookalike classes. Switch defaults for tuple payloads construct the named `Tuple_` struct rather than a tuple literal. The wrapper uses native FFI and raw memory, so the project must approve `unsafe:ffi` and `unsafe:raw_memory`; `rnx lock` records both capabilities for a package with Rust dependencies.
+When several Rust dependencies are declared, wrappers resolve types against a workspace registry built before lowering. A type from a sibling crate uses that crate's canonical wrapper name, and a struct from another crate whose fields cannot lower becomes an opaque handle instead of dropping the call. A function argument written `impl Trait` in Rust binds to the generated foreign-trait adapter when the trait is known. Declared crates lower in dependency order, so the owner of a type is processed before crates that borrow it. Value structs and enums are borrowed by canonical name too: `vello` uses `WgpuTextureAspect` and `WgpuTexelCopyTextureInfoTexture` from `wgpu` instead of local lookalikes, and those borrowed values keep their struct and enum layouts. Generic struct instantiations are collected across all declared crates, so a `Holder<SiblingOpaque>` used in one wrapper registers its shape in the crate that owns `Holder`. A `Box<T>` argument crosses as `T`, an `Option<&T>` return crosses as a nullable copy of `T`, and foreign-trait callback methods can return tagged payloads through the shared out-slot buffer. An opaque with `Deref<Target = [T]>` exposes `asSlice()` returning a typed byte view plus `close()` for eager release; a `Default` impl generates `default()`. Borrowed handles passed to foreign-trait callbacks arrive as typed wrappers whose handles are cleared when the callback returns. A value struct whose Rust type implements `Default` gets a `default<Name>()` constructor that calls the upstream `Default::default()` and decodes the result, so descriptors can be created in one call. A class used in a wrapper body is declared in that wrapper's group, including bitflags iterators whose owning group is the shared `bitflags::iter::Iter` path. When a struct and an enum share a Rust name, the enum keeps a qualified wrapper name so its variants and type annotations resolve to one declaration; `dpi::Size` becomes `SizeDpi` rather than colliding with `kurbo::Size`. Opaque handles in consumed collections are cleared after the native call so a Rust function that takes ownership does not get dropped twice. Callback payload writes into raw slot buffers are grouped inside one `unsafe` block in the generated Rust trampoline. Relocations into skipped Rust sections resolve to zero so the bridge links. Imported aliases are renamed by whole identifier in one pass, so `rustBufferSlice` does not cascade into `rustBufferSliceBuffer` and a short alias does not rewrite the middle of a native symbol name. These rules keep the same Rust value from getting two different rnx identities in different wrappers. A value struct borrowed from another crate keeps the owner's canonical name only when all of its field types resolve in the borrowing wrapper. A re-exported struct whose field enums are not borrowed as values stays an opaque handle, so a foreign-trait callback still takes a handle for it. A borrowed value enum does the same for its payload types: opaque payloads borrow transitively, so the borrowing wrapper encodes the owner's enum with the owner's payload handles instead of minting local lookalike classes. Switch defaults for tuple payloads construct the named `Tuple_` struct rather than a tuple literal. The wrapper uses native FFI and raw memory, so the project must approve `c-ffi:<library>` for the native libraries it calls and `raw-pointers`; `rnx lock` records both capabilities for a package with Rust dependencies.
 
 Public Rust records and fieldless enums become rnx types in the generated wrapper. A struct with all public fields becomes an rnx `struct` with the same fields and types, and a call passes those fields as separate values. This snippet assumes a `shapes` crate declared as a `rust:` dependency in `Project.config`, with its wrapper generated by `rnx lock`:
 
@@ -309,6 +318,7 @@ Named types from `std`, `core`, and `alloc`, and crate-root re-exports from othe
 
 A `rust:` dependency with `main_class: "Type"` generates a concrete-owner class when that type's constructor sits on an impl with concrete type arguments. For example `winit: { rust: "0.30", main_class: "EventLoopBuilder" }` produces `EventLoopBuilderUnit`, which calls `EventLoopBuilder::<()>::new()`. Import it under a local alias:
 
+<!-- rnx-example: host-example EventLoopBuilderUnit is generated by rnx lock for the winit rust: dependency; the generated wrapper is not built here -->
 ```rnx
 import { EventLoopBuilderUnit as winit } from "winit"
 
@@ -319,6 +329,7 @@ The generated class also carries the type's methods, including `build()`, called
 
 When a dependency re-exports an external type under its own public path, declare it with `opaquePaths`. The key is the Rust type name used in signatures and the value is a path the generated bridge can compile:
 
+<!-- rnx-example: config-fragment single vello_cpu dependencies entry, not a complete Project.config -->
 ```rnx
 vello_cpu: { rust: "0.4", opaquePaths: { Rect: "crate::vello_cpu::kurbo::Rect" } }
 ```
@@ -327,6 +338,7 @@ Each entry becomes an opaque rnx class with one `Int` handle and a destroy expor
 
 When rustdoc does not include the definition of an external type, the class only has `wrap(handle)`. Add `opaqueConstructors` to expose a named Rust constructor on that class:
 
+<!-- rnx-example: config-fragment single vello_cpu dependencies entry, not a complete Project.config -->
 ```rnx
 vello_cpu: {
     rust: "0.4",
@@ -339,6 +351,7 @@ vello_cpu: {
 
 A constructor may return `Option<Self>` instead of `Self`. The export returns `0` for `None`, a boxed handle for `Some(value)`, and the generated static method returns a nullable class:
 
+<!-- rnx-example: config-fragment single tiny_skia dependencies entry, not a complete Project.config -->
 ```rnx
 tiny_skia: {
     rust: "0.4",
@@ -347,6 +360,7 @@ tiny_skia: {
 }
 ```
 
+<!-- rnx-example: host-example PixmapMut is generated by rnx lock for the tiny_skia rust: dependency; the generated wrapper is not built here -->
 ```rnx
 import { ByteBuffer, UInt8View } from "@std/bytes"
 import { PixmapMut } from "tiny_skia"
@@ -360,6 +374,7 @@ Rust lifetimes disappear at the integer handle boundary, so the generated class 
 
 Use `opaqueMethods` to call inherent or conversion functions on those external types. The key has the same two-level shape as `opaqueConstructors`. A signature starts with `&self` or `&mut self`, or has no receiver for a conversion function:
 
+<!-- rnx-example: config-fragment single vello_cpu dependencies entry, not a complete Project.config -->
 ```rnx
 vello_cpu: {
     rust: "0.4",
@@ -405,6 +420,7 @@ A generic enum keeps a variant field that mentions its type parameter when the f
 
 The generator reports four kinds of API as unsupported instead of guessing a wrapper: a generic impl with no concrete binding from rustdoc defaults or an rnx call site, such as `EventLoop::run`; a trait object or trait method whose payload has no rnx shape, such as `ApplicationHandler::new_events`; an external type whose definition path is not publicly re-exported by the dependency, such as `kurbo::rect::Rect` reached through `vello_cpu`; and a crate-specific trait bound with no identified implementor. An opaque type that cannot be named in the generated crate is also reported in `<module>.unsupported.md`. Unbound generic parameters, unbound lifetimes, and type aliases that need a concrete target get a reason naming the type and the missing binding, and no `extern "C"` destroy function is emitted for them. Bind the missing type at a call site, expose the type through a public Rust re-export or adapter, or implement the trait in Rust and expose scalar methods. `@std/app` uses the last option for winit events.
 
+<!-- rnx-example: host-example area and Size come from the shapes rust: dependency wrapper generated by rnx lock; it is not built here -->
 ```rnx
 import { area, Size } from "shapes"
 
@@ -420,6 +436,7 @@ Inherent impls whose generic parameters are lifetimes and type parameters also p
 
 The compiler binds the type parameter from the declared rnx type name, not from the lowered scalar slot. It reads explicit type arguments first, then the type on an annotated local, then constructor argument types. `new Threshold<Int32>(5)` selects the i32 class, `new Threshold<Int64>(7)` and `new Threshold(7)` select the i64 class, and a plain integer literal means `Int`, which is `Int64`. All integer names share the `I64` or `U64` slot, so the concrete class still uses the shared signature and casts at the bridge call. The specialized constructor calls one bridge symbol, and its methods have concrete signatures, so results can be used directly. This snippet assumes `probe` is a `rust:` dependency whose wrapper `rnx lock` has generated:
 
+<!-- rnx-example: host-example Threshold is generated by rnx lock for the probe rust: dependency; the generated wrapper is not built here -->
 ```rnx
 import { Threshold } from "probe/Threshold"
 
@@ -429,6 +446,7 @@ if value.get() != 5 { return 1 }
 
 Code without a known binding uses the generic class. Its constructor uses `is` checks on the arguments to set a tag, and each method dispatches on that tag to the right bridge symbol. A method result returned through a type parameter is erased to `Any` there, so bind it to an explicit type before arithmetic or comparison. This snippet continues from the previous one with `Threshold` in scope:
 
+<!-- rnx-example: fragment continues the previous Threshold snippet with Threshold already in scope -->
 ```rnx
 let value = new Threshold(5)
 let base: Int = value.get()
@@ -463,6 +481,7 @@ The bridge ABI version is recorded in the lock file. Changing it invalidates cac
 
 Rust functions that take callbacks are generated too. A Rust parameter of type `impl Fn(i32) -> i32`, `impl FnMut(i32)`, a generic `F: FnMut(i32) -> i32`, or `extern "C" fn(i32) -> i32` becomes an rnx function parameter such as `cb: fn(Int): Int`. With `probe` declared as a `rust:` dependency and its wrapper generated, pass an rnx closure directly:
 
+<!-- rnx-example: host-example apply and forEach come from the probe rust: dependency wrapper generated by rnx lock; it is not built here -->
 ```rnx
 import { apply, forEach } from "probe"
 
@@ -517,12 +536,12 @@ The remaining blockers stay specific. `StyleProperty::FontFamily` crosses as a C
 
 `fontconfig` stays as a `native:` system dependency because parley's font context enumerates system fonts. `host_cabi` is no longer linked by `@std/app`; see the winit boundary below. The generated parley bridge covers the text backend, so `parley_cabi` is gone from `@std/app` and the old `wrappers/parley` crate has been removed from the tree.
 
-The CPU renderer is now rnx code. `@std/app` declares `vello_cpu` 0.4 directly with `opaquePaths`, `opaqueConstructors`, and `opaqueMethods` for the geometry and paint types rustdoc does not index. `renderCpuNative` reads the serialized display list from `@std/ui`, draws kinds 1, 5, and 9 with `RenderContext`, and writes straight RGBA into the caller's `ByteBuffer`. No CPU wrapper crate is declared or linked. Image decodes are no longer asynchronous, so `pendingImages` and `waitImages` return zero. The golden frame at `compiler/stdlib/src/app/tests/goldens/frame-160x120.rgba` is still checked byte for byte by the app test. The remaining native system dependencies after the media port are listed in the media section below.
+The CPU renderer is now rnx code. `@std/app` declares `vello_cpu` 0.4 directly; the few geometry and paint types rustdoc does not index are harvested from `src/shims.rnx`, and `Project.config` carries dependency metadata only. `renderCpuNative` reads the serialized display list from `@std/ui`, draws kinds 1, 5, and 9 with `RenderContext`, and writes straight RGBA into the caller's `ByteBuffer`. No CPU wrapper crate is declared or linked. Image decodes are no longer asynchronous, so `pendingImages` and `waitImages` return zero. The golden frame at `compiler/stdlib/src/app/tests/goldens/frame-160x120.rgba` is still checked byte for byte by the app test. The remaining native system dependencies after the media port are listed in the media section below.
 
 The media surface now calls native Rust crates directly. `@std/app` declares
 `rfd` 0.18, `rodio` 0.23, `nokhwa` 0.10, and `ffmpeg` 9 (`ffmpeg-next`) as
-`rust:` dependencies with `opaquePaths`, `opaqueConstructors`, and
-`opaqueMethods` for the types rustdoc does not lower. There is no media wrapper
+`rust:` dependencies; the types rustdoc does not lower are harvested from
+`src/shims.rnx`. There is no media wrapper
 crate and no `media_cabi` native dependency. `AudioPlayer`, `CameraStream`,
 `VideoPlayer`, and `FilePicker` keep their public methods. Video decoding
 creates an ffmpeg input, walks its streams for the video track, builds a
@@ -543,9 +562,9 @@ filtering, audio state transitions, camera frames, and video open and seek.
 
 winit 0.30 owns the OS event loop. rustdoc JSON was inspected for winit 0.30.13, accesskit 0.25.2, accesskit_winit 0.34.2, raw-window-handle 0.6.2, wgpu 30, and vello 0.11. Earlier releases kept winit's `ApplicationHandler` trait behind a package-relative Rust crate because several `WindowEvent` variants carried payloads with no lowerable shape. The generator now lowers those payloads, so the event loop and accessibility state now live in generated wrappers and the hand-written host crate has been removed from the tree.
 
-`@std/app` declares winit 0.30, wgpu 30, accesskit 0.25, accesskit_winit 0.34, and raw-window-handle 0.6 (package `raw_window_handle`) as `rust:` dependencies, plus `scene` as a path source at `wrappers/scene`. The host code in `src/host/` imports from `"winit"`, `"wgpu"`, `"accesskit"`, and `"accesskit_winit"` through generated wrappers that `rnx lock` and `rnx build` generate and cache under `.rnx-cache/rust-bridge`. There is no hand-written host crate and no host import to declare. `HostHandlerImpl` is an rnx class in `src/host/loop.rnx` that holds the `onFrame`, `onEvent`, and `onClose` callbacks. The internal `hostRun` helper builds a generated winit `ApplicationHandlerImpl` from those callbacks and passes it to `eventLoop.runApp(appHandler)`. Events are translated in rnx into the existing event integers that `App.runHost` already understood, so the public API and the headless driver are unchanged. winit drives redraw requests, and rnx decides when to call the internal `hostRequestFrame` and `hostPresent` helpers in `src/host/`.
+`@std/app` declares winit 0.30, wgpu 30, accesskit 0.25, accesskit_winit 0.34, raw-window-handle 0.6 (package `raw_window_handle`), and vello 0.11 as `rust:` dependencies. The host code in `src/host/` imports from `"winit"`, `"wgpu"`, `"accesskit"`, and `"accesskit_winit"` through generated wrappers that `rnx lock` and `rnx build` generate and cache under `.rnx-cache/rust-bridge`. There is no hand-written host crate and no host import to declare. `HostHandlerImpl` is an rnx class in `src/host/loop.rnx` that holds the `onFrame`, `onEvent`, and `onClose` callbacks. The internal `hostRun` helper builds a generated winit `ApplicationHandlerImpl` from those callbacks and passes it to `eventLoop.runApp(appHandler)`. Events are translated in rnx into the existing event integers that `App.runHost` already understood, so the public API and the headless driver are unchanged. winit drives redraw requests, and rnx decides when to call the internal `hostRequestFrame` and `hostPresent` helpers in `src/host/`.
 
-Each new dependency has a distinct job. winit supplies the loop, windows, input, IME, and redraw requests. accesskit builds the tree that `Driver` reads. accesskit_winit attaches that tree to the winit window and translates input events. raw-window-handle carries the raw display and window handles into wgpu surface creation. wgpu renders to the surface, and vello renders the display list inside the `scene` crate. `wrappers/scene` remains the one hand-written Rust crate. It decodes the display list, handles blur and compositing, and keeps font registration. It depends on vello 0.11 in its own `Cargo.toml`, so vello is reached through `scene` rather than declared directly in `@std/app`.
+Each new dependency has a distinct job. winit supplies the loop, windows, input, IME, and redraw requests. accesskit builds the tree that `Driver` reads. accesskit_winit attaches that tree to the winit window and translates input events. raw-window-handle carries the raw display and window handles into wgpu surface creation. wgpu renders to the surface, and vello 0.11 renders the display list through generated wrappers declared directly in `@std/app`.
 
 Clipboard is kept in-process because winit 0.30 exposes no clipboard API and no clipboard crate resolves offline in this workspace. `App.copy` and `App.paste` keep their signatures and work within one app; cross-application clipboard transfer is a documented residual risk. Pointer capture and `ImeDelete` also have no winit equivalent, so they return a negative status or emit no event, respectively. Those calls are documented in `requirements/unsupported.md`.
 
@@ -564,6 +583,7 @@ The headless `RNX_UI_SCRIPT` path does not enter the winit loop. GUI windows, pr
 | `1.2.3` (bare) | exactly `1.2.3` | anything else |
 | `*` / `latest` | any stable version | prereleases |
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -579,8 +599,8 @@ export default {
 |---|---|---|
 | `pure` | no external reach | arithmetic, data layout |
 | `delegated` | acts only on caller-provided values | `fs:delegated`, `net:delegated` |
-| `ambient` | reaches named external resources | `fs:read:/data`, `net:http:example.com` |
-| `hazard` | spawns processes, touches raw memory, or calls foreign code | `sys:exec:*`, `unsafe:ffi`, `unsafe:raw_memory` |
+| `ambient` | reaches named external resources | `fs:read:/data`, `net:http:https://example.com/*` |
+| `hazard` | spawns processes, touches raw memory, or calls foreign code | `process:spawn:*`, `c-ffi:*`, `raw-pointers`, `native-host` |
 
 Adding a dependency whose surface reaches the ambient or hazard tiers requires explicit approval through `rnx add --accept-caps <list>` or `--accept-all-caps`.
 
@@ -611,7 +631,7 @@ import "./setup";
 
 A default import binds the module namespace; `import * as ns` is the explicit spelling of the same binding; `import "./setup"` loads a file for declarations alone. Relative imports probe `<path>.rnx`, `<path>/mod.rnx`, `<path>/index.rnx` in order, and the error lists every path tried. Specifiers with a `:` are rejected as `E108` (`std:time` becomes `@std/time`). There is no `::` in the language; paths, variants, and generics use `.` and `<>`.
 
-`@std/` imports resolve from the standard library that ships with the toolchain, with no separate install step. In this checkout the sources live in `compiler/stdlib/src`; a released `rnx` resolves them from its seeded cache or the registry. Twenty-five modules ship with the compiler: `prelude`, `foundation`, `async`, `simd`, `math`, `collections`, `config`, `fs`, `bytes`, `time`, `random`, `sync`, `env`, `process`, `os`, `testing`, `web`, `json`, `net`, `io`, `log`, `uefi`, `wasi`, `ui`, and `app`. `@std/net` provides the TCP, TLS, and DNS primitives the `net:*` capability domain refers to. `@std/io` owns the terminal streams and the `term:*` capability domain: `write`/`writeError` pretty-printing, `writeRaw` for exact bytes, `read`/`readLine` line input, `isTTY`/`width`/`height`/`colorProfile` queries, `setRawMode`, and TTY-guarded `clear`. Every file also sees `@std/prelude` without importing it; local declarations and imports always win, and anything found in neither scope is `E303`. Each `@std/*` module ships reference docs at `/docs/@std/<module>/overview` (overview, getting started, API reference, and any topic guides the package ships), any published `@scope/<name>` package gets the same pages at `/docs/@scope/<name>/overview`, and unscoped packages get them at `/docs/<name>/overview`.
+`@std/` imports resolve from the standard library that ships with the toolchain, with no separate install step. In this checkout the sources live in `compiler/stdlib/src`; a released `rnx` resolves them from its seeded cache or the registry. Twenty-nine modules ship with the compiler: `prelude`, `foundation`, `async`, `simd`, `math`, `collections`, `config`, `fs`, `bytes`, `time`, `random`, `sync`, `env`, `process`, `os`, `testing`, `web`, `webserver`, `json`, `regex`, `net`, `io`, `log`, `uefi`, `wasi`, `ui`, `app`, `alloc`, and `freestanding`. `@std/net` provides the TCP, TLS, and DNS primitives the `net:*` capability domain refers to. `@std/io` owns the terminal streams and the `term:*` capability domain: `write`/`writeError` pretty-printing, `writeRaw` for exact bytes, `read`/`readLine` line input, `isTTY`/`width`/`height`/`colorProfile` queries, `setRawMode`, and TTY-guarded `clear`. Every file also sees `@std/prelude` without importing it; local declarations and imports always win, and anything found in neither scope is `E303`. Each `@std/*` module ships reference docs at `/docs/@std/<module>/overview` (overview, getting started, API reference, and any topic guides the package ships), any published `@scope/<name>` package gets the same pages at `/docs/@scope/<name>/overview`, and unscoped packages get them at `/docs/<name>/overview`.
 
 ```rnx
 import { Vec2 } from "@std/math";
@@ -629,6 +649,7 @@ Bare and scoped specifiers name registry or path dependencies from the nearest `
 
 A default import can also bind a parsed JSON or TOML file, read once at build time:
 
+<!-- rnx-example: host-example reads ./settings.json and ./cfg.toml at build time; those data files are not in the standalone checker project -->
 ```rnx
 import settings from json "./settings.json";
 import cfg from toml "./cfg.toml";
@@ -656,9 +677,9 @@ import { fn fromRgba8(r: U8, g: U8, b: U8, a: U8): Color as Color.fromRgba8 } fr
 export * from rust "vello_cpu::kurbo"
 ```
 
-`rust` is a contextual word in import sources only; it reserves nothing, so `let rust = 1` still works anywhere else. A type import (first form) asks the bridge harvest to include that Rust type under the imported name (`Rect as Square` renames it). A function import (second form) is a signature only: there are no bodies in a shim file. When the alias contains a dot, the function becomes a member of the named type and must return that type (or `Option` or `Result` of it). Without a dotted alias the import names a free function. `export * from rust "..."` asks for the public items reachable through that re-export path.
+`rust` is a contextual word in import sources only; it reserves nothing, so `let rust = 1` still works anywhere else. A type import (first form) asks the bridge harvest to include that Rust type under the imported name (`Rect as Square` renames it). When the owning crate only re-exports the type, name the defining crate after the owner (`from rust "owner::defining"`). A function import (second form) is a signature only unless it carries a receiver and a Rust template body. When the alias contains a dot, the function becomes a member of the named type. Without a receiver it is a constructor and must return that type (or `Option` or `Result` of it); a signature-only constructor is validated against the matching Rust function. A receiver fn-spec (`fn name(&self, ...)`, `fn name(&mut self, ...)`, or `fn name(self, ...)`) becomes a method, and `&param` or `&mut param` marks a by-reference parameter. A template body after `=` is Rust code with `{self}` and `{N}` placeholders for the receiver and parameters; it covers upstream items the generator cannot lower, such as generic trait methods, field access, and struct literals. Without a dotted alias the import names a free function. `export * from rust "..."` asks for the public items reachable through that re-export path.
 
-`rnx lock` loads the shim file (the path stays inside the project tree) and validates every import against the rustdoc of the declared `rust:` dependencies before generating the bridge. An unknown crate path, a type that does not exist through that path, a missing Rust function, or a signature whose parameter or return types differ from rustdoc is an `E108` at the shim import. Valid imports feed the same harvest as the `opaquePaths` and constructor entries in `Project.config`, so a shim import and a config entry for the same type name the same generated class. The shim file also compiles as part of the project, and user code can import it like any other module in the package.
+`rnx lock` loads the shim file (the path stays inside the project tree) and validates every import before generating the bridge. An unknown crate root, a signature-only function whose parameter or return types differ from rustdoc, a template body that uses a placeholder outside the declared parameters, or a method whose owner type is not imported by the shim file is an `E108` at the shim import. A type import for a generic or re-exported type the generator drops from its parsed items is accepted at lock and checked by the Rust compiler when the bridge builds, which reports the missing type at the generated path. Valid imports feed the same harvest as the `opaquePaths` and constructor entries in `Project.config`, so a shim import and a config entry for the same type name the same generated class. The shim file also compiles as part of the project, and user code can import it like any other module in the package. `@std/app` keeps its `Project.config` to dependency metadata only and puts every harvest of this kind in `src/shims.rnx`.
 
 Three commands work on the shim file:
 
@@ -676,15 +697,17 @@ rnx bridge shim draft       append those candidates to the shim file
 
 ## Permissions and capability audits
 
-Every package carries a statically deduced capability surface: what files, sockets, processes, environment variables, and `unsafe` operations its code can reach. The surface is transitive: each module is charged its own sinks plus the summaries of everything it imports, through `@std/*` wrappers and wrapper libraries alike, resolved through imports (bare, renamed, and chained calls attribute identically), so a `[permissions]` ceiling must cover the whole transitive closure and a `Project.deplock` entry records the per-package summary. Capabilities are strings in `domain:action:scope` form:
+Every package carries a statically deduced capability surface: what files, sockets, processes, environment variables, and `unsafe` operations its code can reach. The surface is transitive: each module is charged its own sinks plus the summaries of everything it imports, through `@std/*` wrappers and wrapper libraries alike, resolved through imports (bare, renamed, and chained calls attribute identically), so a `permissions` ceiling must cover the whole transitive closure and a `Project.deplock` entry records the per-package summary. Most capabilities are strings in `domain:action:scope` form. The exceptions are `c-ffi:<library>`, which takes exactly one colon, and the bare names (`fs:delegated`, `net:delegated`, `net:resolve`, `term:write`, `term:read`, `term:raw`, `clock`, `random`, `raw-pointers`, `native-host`), which take no scope. The retired spellings `unsafe:ffi`, `unsafe:raw_memory`, `sys:exec`, and `env:dump` are rejected with a hint naming the replacement:
 
 - `fs:read:<path>`, `fs:write:<path>`, `fs:delegated` (operates only on caller-provided paths)
-- `net:http:<host>`, `net:ws:<host>`, `net:delegated`
-- `sys:exec:<binary>`
-- `env:read:<name>`, `env:dump` (also written `env:read:*`)
-- `unsafe:ffi`, `unsafe:raw_memory`
+- `net:http:<url-prefix>`, `net:ws:<url-prefix>`, `net:connect:<host>[:<port>]`, `net:listen:<host>:<port>`, `net:resolve`, `net:delegated`
+- `process:spawn:<binary>`
+- `env:read:<name>` (the pattern may be `*` for every variable)
+- `c-ffi:<library>`, `raw-pointers`, `native-host`
+- `term:write`, `term:read`, `term:raw`
+- `clock`, `random`
 
-Each capability sits in one of four tiers: `pure` (no external reach), `delegated` (acts only on caller-provided values), `ambient` (reaches named external resources), `hazard` (spawns processes, touches raw memory, or calls foreign code). Static attribution covers file, process, environment, `fetch`/`WebSocket`, and `unsafe` sinks; raw TCP/TLS/DNS dial sites (`TcpStream.connect`, `TcpListener.bind`, `Dns.lookup`) are not yet attributed to a capability. `rnx audit` prints the tier badge, the capability list, and the call trace behind each entry, plus lockfile drift when the scan disagrees with `Project.deplock`:
+Each capability sits in one of four tiers: `pure` (no external reach), `delegated` (acts only on caller-provided values), `ambient` (reaches named external resources), `hazard` (spawns processes, touches raw memory, or calls foreign code). Static attribution covers file, process, environment, `fetch`/`WebSocket`, and `unsafe` sinks, plus TCP, TLS, and DNS dial sites: `TcpStream.connect` and `TcpListener.bind` as `net:connect`/`net:listen`, and `Dns.lookup` as `net:resolve`, with `net:delegated` when the arguments are caller-provided. `rnx audit` prints the tier badge, the capability list, and the call trace behind each entry, plus lockfile drift when the scan disagrees with `Project.deplock`:
 
 With a dependency checked out at `../dep` holding its own `Project.config`, these commands audit that directory and emit the report in different shapes:
 
@@ -697,21 +720,22 @@ rnx audit --registry https://rnx.acme.internal  # check advisories against anoth
 
 When the directory holds a `Project.deplock`, the audit also fetches the registry-signed advisory feed (`GET /api/v0/advisories`), verifies the operator signature, and matches the locked entries (versions and `artifactDigest` pins) against it. A `critical` finding fails the audit with a security hold; a `warning` warns exactly like a yanked version; an `info` finding is a plain note. A feed whose signature does not verify fails the audit closed; a feed that cannot be reached only warns and the audit passes on the capability report alone. `RNX_ADVISORY_KEY` pins the expected feed key id or public key for registries whose key is known out of band. The audit never rewrites the lockfile: re-pinning an affected dependency stays an explicit update step.
 
-There is no `--unsafe` flag: the default audit already prints every capability, including `unsafe:*` grants. `unsafe` is a language block, not a CLI switch, and capability checks stay enforced at compile time.
+There is no `--unsafe` flag: the default audit already prints every capability, including hazard-tier grants (`c-ffi:*`, `raw-pointers`). `unsafe` is a language block, not a CLI switch, and capability checks stay enforced at compile time.
 
 Two files bound the surface. `Project.config` takes an optional ceiling. Each entry is either a bare capability string or a `{ perm, reason }` table; the reason is shown on the package page next to the grant, and entries without one render as "no reason given":
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
     permissions: [
-        "net:http:example.com",
+        "net:http:https://example.com/*",
         { perm: "fs:read:/data", reason: "seed fixtures for the import job" }
     ]
 }
 ```
 
-Any deduced capability outside `allowed`, counting the package's own code plus every dependency, fails the build as `S102`, on `rnx check` and `rnx build` alike, with or without a `Project.deplock`. Bare `rnx run` executes without enforcing the ceiling; `rnx run --locked` enforces it. `Project.deplock` records the approved ledger: each entry stores its `tier` and `capabilities`, written by `rnx lock` and re-verified by `--locked` builds. Hand-editing the ledger does not grant anything; the next `rnx lock` overwrites it from the scan, and the next `--locked` build fails on the difference (`S101`). Adding a dependency whose surface reaches the ambient or hazard tiers requires explicit approval through `rnx add --accept-caps <list>` or `--accept-all-caps`.
+Any deduced capability outside `permissions`, counting the package's own code plus every dependency, fails the build as `S102`, on `rnx check` and `rnx build` alike, with or without a `Project.deplock`. Bare `rnx run` executes without enforcing the ceiling; `rnx run --locked` enforces it. `Project.deplock` records the approved ledger (schema version 4): each entry stores its `tier`, `requires`, and `effectiveRequires`, plus `dynamicRequires` when the package has caller-dependent requirements, and the file carries top-level `grants` and `grantsHash`; it is written by `rnx lock` and re-verified by `--locked` builds. Hand-editing the ledger does not grant anything; the next `rnx lock` overwrites it from the scan, and the next `--locked` build fails on the difference (`S101`). Adding a dependency whose surface reaches the ambient or hazard tiers requires explicit approval through `rnx add --accept-caps <list>` or `--accept-all-caps`.
 
 ## Testing and benchmarking
 
@@ -812,7 +836,7 @@ println!(quote(2.0));
 | `rnx completions` | shell completion scripts | `bash`, `zsh`, `fish`, `powershell`, `elvish` |
 | `rnx pack` | deterministic ustar plus SHA-256 | `-p`, `--out-dir`, `--gzip/-z` |
 | `rnx unpack` | verify and extract archive | `--out-dir <dir>` |
-| `rnx target list` | show built-in target triples, tiers, object formats, capabilities, and pack status | `--json`, `--tier <1\|2\|3>` |
+| `rnx target list` | show built-in target triples, tiers, object formats, facilities, and pack status | `--json`, `--tier <1\|2\|3>` |
 | `rnx cpu-tier` | print the CPU tier (0-3) this machine reports for release dispatch | none |
 | `rnx sysroot build` | seal a target pack from a source sysroot and a runtime archive | `<triple>`, `--from <dir>`, `--runtime <archive>`, `--out <dir>`, `--builtins <archive>`, `--force` |
 | `rnx sysroot publish` | push a sealed pack to an OCI registry | `[<dir>]`, `--repo <bare>`, `--tag <tag>`, `--version <version>`, `--push-url <url>` |
@@ -829,8 +853,9 @@ println!(quote(2.0));
 | `rnx x` | download and run a CLI tool from a package | `<package>[@version]`, `[bin]`, `--yes`, `-- <args>` |
 | `rnx download` | seed the registry cache with libraries (`@std/*` when no names are given) | `[packages]`, `--local`, `--registry <url>` |
 | `rnx doctor` | check the stdlib cache pin and contents, plus dep product status | `--repair-std`, `--registry <url>` |
-| `rnx cache` | report global and project cache usage, or prune least-recently-used entries | `status`, `prune` (with `--max-bytes <bytes>`) |
-| `rnx clean` | remove project build outputs and the project cache | `-p <package>` |
+| `rnx cache status` | report global and project cache usage from the cached snapshot, or rescan with `--reconcile` | `--json`, `--reconcile` |
+| `rnx cache prune` | prune reclaimable cache pools to the policy targets | `--max-bytes <bytes>`, `--dry-run`, `--projects`, `--cargo`, `--cargo-target-dir <DIR>` |
+| `rnx clean` | empty the project cache recursively | `-p <package>` |
 
 A project with `rust:` dependencies must run `rnx lock` before `rnx build`. `build` does not resolve those dependencies on its own and fails with `E108` until the generated wrappers exist. `rnx install` runs `lock` and then `fetch`.
 
@@ -848,7 +873,65 @@ Build products key on what the selected stdlib tree contains. With no pin file, 
 
 `rnx x <package> [bin] [-- args]` resolves and downloads a package, picks a bin from `entries.bins` (or `entries.main` when no bin is declared), prints the package's declared capabilities, asks once, and runs the entry in your current directory. `--yes` approves in CI. It does not add the package to your project or write a lock.
 
-`rnx fetch` downloads every dependency of the current scope and then precompiles the scope: it loads each member's entry module so the dependency resolver records its products. Each product is mirrored from the project cache into the global store at `products/<registry-host>/<package>/<version>/<toolchain>/` (git dependencies under `products/git/<name>/<rev>/<toolchain>/`), next to a `manifest` file holding the content hash, dep set, and toolchain. A product is reused only when the exact pinned version, the toolchain hash, and the content digest all match; floating ranges never populate, and a missing or corrupt entry falls back to the normal path. `rnx build` also keeps whole-program codegen units in a content-keyed global `objects/` pool, so rebuilding the same program with an empty project cache skips LLVM emission. `rnx doctor` lists each pinned dependency as `cached` or `absent` (floating ranges are reported as unpinned), and `rnx cache status` reports the content-addressed store usage alongside the other pools, including the `surfaces` and `builds` rows for generated Rust bridge wrappers. `rnx cache prune` reclaims the pools plus deletes the old `registry/` tree left by previous versions wholesale (everything in it re-derives via `rnx download`); the store itself is retained.
+`rnx fetch` downloads every dependency of the current scope and then precompiles the scope: it loads each member's entry module so the dependency resolver records its products. Each product is mirrored from the project cache into the global store at `products/<registry-host>/<package>/<version>/<toolchain>/` (git dependencies under `products/git/<name>/<rev>/<toolchain>/`), next to a `manifest` file holding the content hash, dep set, and toolchain. A product is reused only when the exact pinned version, the toolchain hash, and the content digest all match; floating ranges never populate, and a missing or corrupt entry falls back to the normal path. `rnx build` also keeps whole-program codegen units in a content-keyed global `objects/` pool, so rebuilding the same program with an empty project cache skips LLVM emission. `rnx doctor` lists each pinned dependency as `cached` or `absent` (floating ranges are reported as unpinned). Cache sizes, budgets, and pruning are covered next.
+
+### Cache budgets, status, and pruning
+
+The global cache root (`RNX_CACHE_HOME`, else `$XDG_CACHE_HOME/rnx` or `~/.cache/rnx`) holds pools with different recovery costs. `store/`, `sysroots/`, and `artifacts/` hold downloaded packages, target packs, and pinned artifact blobs. `rnx cache prune` and automatic cleanup leave those pools alone. The reclaimable pools are `products/`, `objects/`, `rust-bridge-target/`, `bridge-wrappers/`, `bridge-surfaces/`, and `bridge-builds/`, plus each project's own `.rnx-cache/`. Use `rnx sysroot prune` to drop old target pack digests. Removing an entry from `store/` is not part of cache pruning.
+
+One policy sets the budgets and watermarks for every pool:
+
+| Setting | Default | Notes |
+| --- | --- | --- |
+| Global budget | 16 GiB | `RNX_CACHE_MAX_BYTES`, or `--max-bytes <bytes>` on one `rnx cache prune` run. |
+| Low watermark | 70% of the global budget | Prune targets are shares of this value, capped by the effective budget below. |
+| High watermark | 85% of the global budget | Automatic cleanup runs when usage passes this value, or free space falls under the floor. |
+| Free-space floor | 10 GiB, or 10% of the filesystem, whichever is larger (capped at half the filesystem) | `RNX_CACHE_FREE_FLOOR_BYTES`. The effective global budget is the global budget after room for this floor is set aside. |
+| Store budget | 8 GiB | `RNX_CACHE_STORE_MAX_BYTES`. Reported in `cache status --json`; cache prune does not delete from `store/`. |
+| Project budget | 1 GiB | `RNX_CACHE_PROJECT_MAX_BYTES`. Target for one project's `.rnx-cache/`. |
+| Project orphan grace | 30 days (2592000 seconds) | `RNX_CACHE_ORPHAN_GRACE_SECS`. See the project registry below. |
+
+Byte values in these variables are plain byte counts, or a number with a `KiB`, `MiB`, `GiB`, `KB`, `MB`, or `GB` suffix. Suffixes use binary multiples (1024 based), so `16GiB` and `17179869184` mean the same thing. A value that does not parse is ignored and the default applies. The `--max-bytes` flag takes a plain byte count only. Pool targets are shares of the low watermark: `rust-bridge-target` 30%, `bridge-wrappers` 20%, `bridge-surfaces` 10%, and `bridge-builds`, `products`, and `objects` 8% each. The project and store budgets above stand on their own. When free space can be read, a pool target never drops below 64 MiB, even when the effective budget is 0.
+
+```sh
+rnx cache status
+rnx cache status --json
+rnx cache status --reconcile
+rnx cache prune --dry-run
+rnx cache prune --max-bytes 10737418240
+rnx cache prune --projects
+rnx cache prune --cargo --dry-run
+rnx cache prune --cargo
+rnx cache prune --cargo --cargo-target-dir <DIR>
+```
+
+`rnx cache status` reads a snapshot (`index/status.json` under the cache root) instead of walking the whole tree, when the snapshot is no more than one hour old. The last row of the text output names the source (`snapshot` or `scan`) and the snapshot age. A missing or expired snapshot triggers a scan, which rewrites the snapshot. `--reconcile` always rescans, rewrites the snapshot, and drops activity entries whose paths no longer exist. Deleting the snapshot by hand is safe: the next status run rescans. The text rows are `global`, `store`, `products`, `objects`, `bridge`, `wrappers`, `surfaces`, `builds`, `project`, `budget`, `free`, `projects`, and `source`. The budget row shows the high watermark with the low watermark and effective budget beside it. The free row shows free space and the floor.
+
+With `--json`, status prints one object. The policy fields are `global_budget_bytes`, `low_watermark_bytes`, `high_watermark_bytes`, `effective_global_budget_bytes`, `store_budget_bytes`, `project_budget_bytes`, `free_floor_bytes`, `free_bytes` (null when free space cannot be read), `auto_gc_enabled`, `needs_gc`, and `under_free_floor`. It also carries `snapshot` (source, generation time, and age in seconds), `buckets` (per-pool byte counts), `pools` (bytes and target bytes for `store`, `products`, `objects`, `bridge`, `wrappers`, `surfaces`, `builds`, and the current `project`, with paths where the pool has a fixed root), `projects`, and `stale_project_caches`. Scripts that need current numbers after manual deletions should pass `--reconcile`.
+
+`rnx build`, `rnx run`, `rnx test`, and `rnx check` record the project root in a registry (`index/projects.tsv` under the global cache root) when they start. `rnx cache status`, `rnx cache prune`, and `rnx clean` also record the current project there. Each record holds the root, the last-seen time, and a known byte count. Product and object hits also record last use in an activity index (`index/activity.tsv` under the owning cache root), updated at most once every 15 minutes for the same entry. Where an activity entry matches a file, pruning uses the later of the activity time and the file mtime, so a recently used product can survive on activity alone. Status counts the registered projects and lists stale candidates. A project is a stale candidate only when both its last-seen time and its `.rnx-cache/` directory mtime are older than the orphan grace (30 days by default), the cache directory exists and is a real directory rather than a symlink, and it is not the current project. Status never deletes a stale cache.
+
+`rnx cache prune` works through the reclaimable pools in order. Products (`.bin` files), global objects (`.o` files), and the current project's `.bin` files go oldest first until each pool reaches its target. The old `registry/` tree left by previous versions is deleted wholesale (everything in it re-derives via `rnx download`); `store/` is retained. The shared Rust bridge target is taken under its target lock on a non-blocking basis: when the lock is held, the bridge part frees nothing and the other pools still prune. Dead bridge output groups are removed whole. Inside the bridge target, Cargo unit directories are removed whole as well: the newest two `build/<pkg>/<hash>/` directories per package survive, and older ones whose newest file is more than 24 hours old go. `incremental/<crate>-<hash>/` directories follow the same keep-two and grace rule. A dead `rnx_bridge_<key>` package group (a key no protected entry uses) loses its keep allowance entirely. One-shot bridge builds run Cargo with `CARGO_INCREMENTAL=0`, so they add no new incremental session directories to the shared bridge target; the sweep above still clears older ones left by other runs. The generated wrapper stores (`bridge-wrappers/`, `bridge-surfaces/`, `bridge-builds/`) are swept oldest digest directory first, whole directories only, after a single-pass size scan that also clears any `.trash` leftovers. Entries used within the last hour are skipped. Each wrapper pool frees at most 32 directories and about 256 MiB per prune call and aims for 75% of its pool target, so a pool far over target can need a second `rnx cache prune` run.
+
+`--cargo` adds Cargo target garbage collection to a prune run. It is off by default, and `--cargo-target-dir <DIR>` is only accepted together with `--cargo`. Without `--cargo`, a prune run never touches a workspace Cargo target directory. The rnx bridge target is different: a normal prune already sweeps it under its target lock, as described above.
+
+With `--cargo`, the workspace target directory is chosen in this order: the `--cargo-target-dir` value, then `CARGO_TARGET_DIR` from the environment (a relative value is read against the current directory), then the `target/` directory of the nearest enclosing Cargo workspace (a directory whose `Cargo.toml` declares `[workspace]`), then `target/` under the current project root. A missing directory is reported and skipped.
+
+The selected directory is refused when it is the rnx bridge target, the global cache root, or a directory inside the global cache root. It is then taken under a non-blocking lock on `<DIR>/.cargo-lock`. When that lock is held, or the directory is refused, the Cargo part frees nothing and the other pools still prune. Under the lock, each Cargo profile directory found under the target (for example `debug/`, `release/`, or `<triple>/debug/`) follows the same rules as the bridge target: whole `build/<pkg>/<hash>/` and `incremental/<crate>-<hash>/` directories go, the newest two per package survive, and older directories go only when their newest file is more than 24 hours old. Lease entries also protect matching names. A real run reports how much it freed and how many unit directories it removed, or that the target already fits those rules.
+
+A workspace target directory grows fastest when several worktrees share one through `CARGO_TARGET_DIR`. Sharing saves cold builds because the worktrees reuse each other's compiled dependencies. Each distinct source state, profile, or feature set still leaves its own unit directories behind, and Cargo keeps them all until a prune removes them. Run the dry run after switching branches in a shared setup, and prune for real when it reports stale units past the grace window. A worktree that diverges for a long time is usually cheaper with its own target directory, since units left by its branch are ones the other worktrees will never reuse.
+
+`--dry-run` deletes nothing. It prints the usage source, then one row per pool (`products`, `objects`, `rust-bridge-target`, `bridge-wrappers`, `bridge-surfaces`, `bridge-builds`, and `project`) with the current size, the target, and how much would be pruned at least. With `--projects`, it also lists each stale project cache and its size. With `--cargo`, it also prints Cargo lines: a `cargo bridge:` line naming how many bridge unit directory entries would go (or that the bridge target lock is held), then a `cargo workspace target <DIR>:` line naming how many workspace unit directory entries would go, or that the directory is not present, or that it was skipped because the Cargo target lock is held or the target was refused. None of those lines deletes anything. Because some steps are bounded per call, a real prune can free less than the dry-run difference; run `rnx cache status --reconcile` afterwards to measure what remains.
+
+Without `--projects`, a prune run leaves other projects' caches alone. With `--projects`, it deletes the stale project caches described above, unregisters each root, and reports the count and bytes freed. The current project is never a candidate.
+
+Cleanup also runs automatically when `rnx build`, `rnx run`, `rnx test`, or `rnx check` finishes, after the main work and before the command returns its exit code. It stays quiet and best effort: a cleanup failure never changes the command outcome. It runs only when a fresh snapshot shows usage over the high watermark, or free space is under the floor. With no fresh snapshot, only the free-space check (one filesystem query, no tree walk) can trigger it. It takes a non-blocking lock and skips the run when another cleanup holds it. Each bounded sweep (`products`, `objects`, and the current project's `.bin` files) removes at most 32 files and about 256 MiB, skipping entries used within the last hour. The wrapper stores follow the same bounds per pool, and at most 4 stale project caches are removed per run. Set `RNX_CACHE_AUTO_GC=0` (or `false`) to turn completion cleanup off. A snapshot older than one hour is never trusted for the watermark check, so run `rnx cache status` (or `--reconcile`) when you want the next build to consider cleanup.
+
+Prune and automatic cleanup also read lease files from `leases/` under the cache root when present, and protect the names they list while unexpired or held. A lease whose writer still holds it stays protected even past its expiry time. A bridge build now writes one lease while it runs, when the lease file can be taken. It starts with the bridge key, adds the surface digests once they are generated, and adds the build digest once the build layout is ready. The expiry is refreshed as those names are added, and the file is removed when the build finishes, so the lease covers the bridge build itself, not the program compile that follows it.
+
+Leases are still not written on every path. The wrapper digest step, `rnx lock`, and the program compile after a bridge build write no lease. Work on those paths is protected by the grace rules above instead: the newest Cargo unit directories survive, unit directories newer than 24 hours survive, and wrapper entries used within the last hour are skipped. Do not rely on a lease file alone to keep a manual prune away from a running build.
+
+`rnx clean` empties the selected project's `.rnx-cache/` (add `-p <package>` in a workspace). It removes every entry directly under that directory: files, nested directories such as `objects/`, `deps/`, `build/`, and `rust-bridge/` recursively, and symlinks as links, without following them to their targets. A missing cache directory is not an error. The project stays registered with a known size of 0. The global cache is not touched.
 
 `rnx fmt` rewrites sources with the canonical style (4-space indents, Egyptian braces, single spaces around binary operators, at most one blank line, no trailing whitespace); comments and string contents are never altered and formatting is idempotent. `rnx lint` checks `L001` (unused variable), `L002` (unused parameter), `L003` (unreachable code), `L004` (missing doc comment), and `L005` (empty block).
 
@@ -856,6 +939,7 @@ Build products key on what the selected stdlib tree contains. With no pin file, 
 
 Native dependencies choose their source per entry: a host system library or a bundled OCI blob. The declaration carries the choice:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -875,6 +959,7 @@ Each package also declares its grant with a top-level `license` field holding on
 
 The library author declares the default, but the final consumer re-pins any transitive native dependency from the root `Project.config`:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "app", version: "1.0.0" },
@@ -891,6 +976,7 @@ The `native` table is root-only; member and dependency tables are ignored. The `
 
 Author-local automation lives in two more tables. `bindgen` drives the generator without flags:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "demo", version: "0.1.0" },
@@ -911,6 +997,7 @@ export default {
 
 `rnx task bindgen` replays the driver for every output directory, writing `<dir>/<title>` plus `<dir>/bindgen.oci.json`. (`bindgen` the task name is reserved: a `tasks.bindgen` entry is rejected.) The `tasks` table holds the rest:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "demo", version: "0.1.0" },
@@ -980,7 +1067,7 @@ Commands fall into two groups. Sessions (`rnx dev`, `rnx run`, `rnx test`, `rnx 
 
 Compiler-internal flags stay available for debugging the toolchain but are hidden from `--help`: `--opt-level <0|1>`, `--backend <interpreter|cranelift|llvm>`, `--time-passes`, `--trace <path>`, `--perf-map`, and `--expand-macros`.
 
-Exit code is `0` on success, `1` on compile errors, thrown errors, or fatals. An uncaught throw prints as `Uncaught exception: <value>` on stderr, followed by a bounded error trace controlled by `--backtrace`, `RNX_BACKTRACE`, or `diagnostics.backtrace`; `println!()` output goes to stdout on both the JIT and AOT paths through the shared `rnx_print_*` runtime symbols. See [Diagnostics Directory](/manual/17-diagnostics-directory) for the trace modes and frame format. `rnx run` prints only program output; the `Main` return value is not echoed. Performance warnings (`P201`, `P202`, `P203`) print to stderr after a successful build; performance notes (`P101`/`P102`) print only with `--show-perf-notes` (or `RNX_SHOW_PERF_NOTES=1`). `--deny-perf-lints` exits `1` when a denied warning is present without changing the built binary, and unknown codes exit `2`. `rnx build --fix` attempts the proven automatic rewrite for fixable `P201` ZeroInit cases (preview diff, `.bak` backup, re-parse plus rebuild plus output comparison, byte-for-byte rollback on any failure); anything else is refused with `no autofix available`.
+Exit code is `0` on success, `1` on compile errors, thrown errors, or fatals. An uncaught throw prints as `Uncaught exception: <value>` on stderr, followed by a bounded error trace controlled by `--backtrace`, `RNX_BACKTRACE`, or `diagnostics.backtrace`; `println!()` output goes to stdout on both the JIT and AOT paths through the shared `rnx_print_*` runtime symbols. See [Diagnostics Directory](/manual/17-diagnostics-directory) for the trace modes and frame format. `rnx run` prints only program output; the `Main` return value is not echoed. The `P201` performance warning prints to stderr after a successful build. The performance scan behind the `P202` and `P203` warnings is off by default, so a plain build does not emit them. `--show-perf-notes` (or `RNX_SHOW_PERF_NOTES=1` when the flag is absent) turns the scan on and also shows the `P101`/`P102` performance notes. Denying `P202` or `P203` with `--deny-perf-lints` turns the scan on too. `--deny-perf-lints` exits `1` when a denied warning is present without changing the built binary, and unknown codes exit `2`. `rnx build --fix` attempts the proven automatic rewrite for fixable `P201` ZeroInit cases (preview diff, `.bak` backup, re-parse plus rebuild plus output comparison, byte-for-byte rollback on any failure); anything else is refused with `no autofix available`.
 
 ## Editors and language servers
 
@@ -1097,11 +1184,14 @@ rnx sysroot publish /tmp/musl-pack
 
 The default repository is `ghcr.io/rovelstars/rnx-sysroot` and the default tag is `rnx-<toolchain-version>-<triple>`. `--repo`, `--tag`, `--version`, and `--push-url` override them. The pushed index and manifest carry `org.opencontainers.image.source=https://github.com/rovelstars/rasmalai`, so GHCR links the package to this repository. `rnx sysroot add` uses the same bearer-token exchange, which means a private package works when `RNX_OCI_PUSH_USERNAME` and `RNX_OCI_PUSH_TOKEN` are set.
 
-`rnx lock` pins the installed pack for every triple in `project.targets` and for an explicit `--target`. The lockfile is version 3 and carries a sorted `sysroots` map:
+`rnx lock` pins the installed pack for every triple in `project.targets` and for an explicit `--target`. The lockfile is version 4 and carries a sorted `sysroots` map:
 
+<!-- rnx-example: fragment abbreviated Project.deplock shape; ... stands for the locked package entries and the digest is shortened -->
 ```rnx
 export default {
-    version: 3,
+    version: 4,
+    grants: [...],
+    grantsHash: "sha256:...",
     packages: [...],
     sysroots: {
         "aarch64-unknown-linux-musl": "sha256:..."
@@ -1109,7 +1199,7 @@ export default {
 }
 ```
 
-Version 1 and 2 locks still load; a version 2 lock has no `sysroots` entry. `rnx build --locked` and `rnx lock` verification rehash the installed pack for each pinned triple and fail `E124` on a missing pack or a digest mismatch. A cross build for a triple with no pin is allowed and uses the current pack; the next `rnx lock` records it.
+Version 4 adds a top-level `grants` list with its `grantsHash`, and each package records `requires`, `effectiveRequires`, and (when present) `dynamicRequires` instead of a single `capabilities` list. The standard library lockfile shipped in the source tree (`compiler/stdlib/src/Project.deplock`) is version 4. Older locks still parse through a compatibility path: a version 3 `capabilities` list is read as both `requires` and `effectiveRequires`, and grants stay empty. Lock verification rejects any lock below version 4 with `E108` and the `rnx lock` fix, so an old lock parses and can be upgraded by relocking, but it does not pass a locked build. `rnx build --locked` and `rnx lock` verification rehash the installed pack for each pinned triple and fail `E124` on a missing pack or a digest mismatch. A cross build for a triple with no pin is allowed and uses the current pack; the next `rnx lock` records it.
 
 `--offline` and a non-empty, non-zero `CI` disable automatic pack fetch. A missing pack then fails `E124` with a hint to run `rnx sysroot add <triple>`. `--sysroot <dir>` and `RNX_SYSROOT` still override the store for local development; the custom root is validated but is not pinned. `rnx target list` reports a `PACK` column, either `installed sha256:<prefix>` or `missing`, next to each built-in descriptor.
 
@@ -1233,6 +1323,7 @@ The compiler always imports `@std/prelude`. The specifier resolves in three leve
 
 A project that wants a local prelude aliases the specifier and declares the package:
 
+<!-- rnx-example: config-fragment complete manifest, but it aliases @std/prelude to a local ../myorg-prelude package that the standalone checker project does not contain -->
 ```rnx
 export default {
     project: { name: "app", version: "0.1.0" },
@@ -1251,6 +1342,7 @@ The foundation declarations live in `@std/foundation`, not in the stock prelude.
 
 A target prelude can therefore provide the catalog without the host console and logging surface. The repository ships `@uefi/prelude` as the worked example: it re-exports the foundation names, `Date`, and the `@std/uefi` console surface. Select it with an alias:
 
+<!-- rnx-example: config-fragment complete manifest, but it aliases @std/prelude to ../../compiler/stdlib/uefi_prelude, a checkout path the standalone checker project does not contain -->
 ```rnx
 export default {
     project: {
@@ -1291,6 +1383,13 @@ listed at the end and are not part of the public contract.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `RNX_CACHE_HOME` | `$XDG_CACHE_HOME/rnx` or `~/.cache/rnx` (`%LOCALAPPDATA%\rnx` on Windows) | Global cache root for packages and downloads. |
+| `RNX_CACHE_MAX_BYTES` | 16 GiB | Global cache budget across the reclaimable pools. Plain bytes, or a `KiB`/`MiB`/`GiB`/`KB`/`MB`/`GB` suffix. `rnx cache prune --max-bytes` wins for that run. |
+| `RNX_CACHE_STORE_MAX_BYTES` | 8 GiB | Separate budget reported for the content-addressed `store/` (and sysroot caps). Cache prune and automatic cleanup do not delete from `store/`. |
+| `RNX_CACHE_PROJECT_MAX_BYTES` | 1 GiB | Per-project `.rnx-cache/` prune target. |
+| `RNX_CACHE_FREE_FLOOR_BYTES` | 10 GiB, or 10% of the filesystem if larger (capped at half the filesystem) | Free space kept aside when the effective global budget is computed. |
+| `RNX_CACHE_ORPHAN_GRACE_SECS` | 2592000 (30 days) | Age past which a registered project cache can count as stale. Plain seconds. |
+| `RNX_CACHE_AUTO_GC` | on | `0` or `false` turns off automatic cleanup at `build`/`run`/`test`/`check` completion. |
+| `CARGO_TARGET_DIR` | unset | Cargo target directory used by `rnx cache prune --cargo` when `--cargo-target-dir` is not given. A relative value is read against the current directory. |
 | `RNX_REGISTRY` | built-in registry | Registry endpoint for resolve, download, audit, and publish. `--registry` wins. |
 | `RNX_VENDOR_DIR` | unset | Extra local source tree consulted before caches and the registry. |
 | `RNX_ADVISORY_KEY` | unset | Expected advisory-feed key id or public key. |
@@ -1311,12 +1410,13 @@ listed at the end and are not part of the public contract.
 | `RNX_RUST_LTO` | unset | `0` forces the native bridge archive. |
 | `RNX_RUST_LTO_MODE` | fat | `thin` selects ThinLTO for the Rust bridge. |
 | `RNX_BACKTRACE` | auto | Backtrace mode for rnx traces: `off`, `auto`, `on`, or `full`. `RUST_BACKTRACE` is Rust's own variable and does not affect this. |
-| `RNX_SHOW_PERF_NOTES` | off | `1` shows P101/P102 performance notes. |
+| `RNX_SHOW_PERF_NOTES` | off | `1` turns on the performance scan. It shows P101/P102 performance notes and enables P202/P203 warnings. |
 | `RNX_NO_PROGRESS` | unset | Any non-empty value disables live progress blocks; results stay line based. |
 | `RNX_DENY_PERF_LINTS` | unset | Comma list of P-codes to promote to errors. `--deny-perf-lints` wins. |
 | `RNX_LINK_TIME` | off | Any non-empty value prints linker phase timings to stderr. |
 | `RNX_INSTALLATION_MANAGED` | unset | Build-time reason shown after `install: managed:`. Distributors only. |
 | `RNX_INSTALLATION_NO_TIMESTAMP` | unset | Build-time: leave the timestamp at `built: unknown`. |
+| `RNX_EMBED_BUILD_INFO` | unset | Build-time: embed the git commit and timestamp and watch git refs. `RNX_RELEASE_BUILD` and `SOURCE_DATE_EPOCH` also enable stamping. |
 | `RNX_OCI_PUSH_URL` | unset | OCI registry endpoint used by `rnx publish`. |
 | `RNX_OCI_PUSH_TOKEN` | unset | Token for the OCI endpoint. |
 

@@ -131,10 +131,11 @@ The reverse direction, calling Rasmalai from C, is `rnx build --lib`. It compile
 
 `export` means package visibility, not a C symbol. The C surface is exactly the `export fn` declarations written in the file named by `entries.cabi`. A package whose public API is classes and structs points `cabi` at a small wrapper file and exports only C-safe functions there:
 
+<!-- rnx-example: config -->
 ```rnx
 // Project.config
 export default {
-    project: { name: "com.example.grid", version: "0.3.0" },
+    project: { name: "grid", version: "0.3.0" },
     entries: {
         main: "src/main.rnx",
         cabi: "src/cabi.rnx",

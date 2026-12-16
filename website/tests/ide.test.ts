@@ -29,7 +29,6 @@ import {
 	projectFilesJson,
 	serializeProject,
 	deserializeProject,
-	migrateLegacyTabs,
 	projectImportTargets,
 	allRnxFiles
 } from '../src/lib/playground/project-model.ts';
@@ -41,8 +40,7 @@ import {
 	type ShellEngine
 } from '../src/lib/playground/shell.ts';
 import { pruneForSave, mergeForLoad } from '../src/lib/playground/ide-store.ts';
-import { computeIndent, dedentForClosing } from '../src/lib/aura/rnx-edit.ts';
-import { RNX_KEYWORDS, RNX_TYPES } from '../src/lib/aura/keywords.gen.ts';
+import { readFileSync } from 'node:fs';
 
 describe('vfs paths', () => {
 	it('normalizes relative paths against cwd', () => {
@@ -173,12 +171,16 @@ describe('project model', () => {
 		assert.equal(deserializeProject({ id: 'x' }), null);
 	});
 
-	it('migrates legacy snippet tabs', () => {
-		const p = migrateLegacyTabs([{ name: 'Hello!', code: 'println!(1);' }, { code: 'println!(2);' }]);
-		assert.ok(p);
-		assert.ok(allRnxFiles(p).length === 2);
-		assert.equal(migrateLegacyTabs([]), null);
-		assert.equal(migrateLegacyTabs([{ name: 'x' }]), null);
+	it('drops the seeded migrated-snippets project on load but keeps user projects', () => {
+		const seeded = createSingleFileProject('Migrated snippets', 'println!("old");');
+		const seededSaved = { ...serializeProject(seeded), id: 'pabc123m' };
+		const mine = createSingleFileProject('Migrated snippets', 'println!("mine");', 'user1');
+		const merged = mergeForLoad({
+			projects: [seededSaved, serializeProject(mine)],
+			activeId: 'pabc123m'
+		});
+		assert.deepEqual(merged.projects.map((p) => p.id), ['user1']);
+		assert.equal(merged.activeId, 'user1');
 	});
 
 	it('finds relative import targets for the file manager', () => {
@@ -347,18 +349,15 @@ describe('ide store hygiene', () => {
 });
 
 describe('rnx editing', () => {
-	it('keeps the grammar keyword and type sets in sync', () => {
-		for (const w of ['fn', 'let', 'import', 'export', 'pass', 'super', 'runtime']) assert.ok(RNX_KEYWORDS.has(w), w);
-		for (const w of ['Int', 'Option', 'String', 'Vec4f']) assert.ok(RNX_TYPES.has(w), w);
-		assert.ok(!RNX_KEYWORDS.has('taken'));
+	it('keeps the editor grammar keyword and type sets in sync', () => {
+		const grammar = JSON.parse(
+			readFileSync(new URL('../src/lib/playground/rnx.tmLanguage.json', import.meta.url), 'utf8')
+		) as { patterns: Array<{ match?: string }> };
+		const patternText = grammar.patterns.map((p) => p.match ?? '').join('\n');
+		for (const w of ['fn', 'let', 'import', 'export', 'pass', 'super', 'runtime']) {
+			assert.ok(patternText.includes(w), w);
+		}
+		for (const w of ['Int', 'Option', 'String', 'Vec4f']) assert.ok(patternText.includes(w), w);
+		assert.ok(!patternText.includes('taken'));
 	});
-
-	it('computes electric indentation deterministically', () => {
-		assert.equal(computeIndent('fn Main(): Int {'), '    ');
-		assert.equal(computeIndent('    return x;'), '    ');
-		assert.equal(computeIndent(''), '');
-		assert.equal(dedentForClosing('        '), '    ');
-		assert.equal(dedentForClosing(''), '');
-	});
-
 });

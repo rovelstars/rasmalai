@@ -1,0 +1,14 @@
+{
+	"name": "rasmalai-wisp-worker",
+	"private": true,
+	"type": "module",
+	"description": "Cloudflare Worker guest-network proxy for the Rasmalai playground Full OS mode (unkernel Wisp dialect). See README.md.",
+	"scripts": {
+		"dev": "wrangler dev --port 18081",
+		"deploy": "wrangler deploy"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "^4.20260101.0",
+		"wrangler": "^4.0.0"
+	}
+}

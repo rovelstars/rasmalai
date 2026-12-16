@@ -33,6 +33,6 @@
 		overflow-x: auto;
 		padding: var(--space-md);
 		font-size: var(--text-xs);
-		line-height: 1.75;
+		line-height: var(--leading-code);
 	}
 </style>

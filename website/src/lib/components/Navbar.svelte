@@ -74,11 +74,13 @@
 <header class="site-header">
 	<nav class="shell flex h-[68px] items-center gap-6" aria-label="Main">
 		<a href="/" class="wordmark" aria-label="Rasmalai home">
-			<img src="/favicon.svg" alt="" class="h-[22px] w-[22px]" />
+			<span class="wordmark-mark" aria-hidden="true">
+				<img src="/favicon.svg" alt="" class="h-[22px] w-[22px]" />
+			</span>
 			<span class="text-[16px] font-semibold tracking-tight">Rasmalai</span>
 		</a>
 
-		<div class="hidden flex-1 items-center gap-6 md:flex md:pl-4">
+		<div class="hidden flex-1 items-center gap-2 md:flex md:pl-2">
 			{#each LINKS as l}
 				<a
 					href={l.href}
@@ -234,7 +236,9 @@
 		top: 0;
 		z-index: var(--z-sticky-nav);
 		border-bottom: 1px solid var(--color-rule);
-		background: var(--color-paper);
+		background: rgb(var(--aura-bg) / 0.88);
+		backdrop-filter: blur(12px) saturate(1.25);
+		-webkit-backdrop-filter: blur(12px) saturate(1.25);
 	}
 
 	.wordmark {
@@ -245,32 +249,45 @@
 		color: var(--color-ink);
 	}
 
+	.wordmark-mark {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		border: 1px solid var(--color-rule-strong);
+		border-radius: var(--radius-sm);
+		background: var(--color-plate);
+		padding: 3px;
+		box-shadow: var(--shadow-raised);
+	}
+
+	.site-header :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+		outline: none;
+		box-shadow:
+			0 0 0 2px var(--color-paper),
+			0 0 0 4px var(--color-warn);
+	}
+
 	.nav-link {
-		position: relative;
 		display: inline-flex;
 		min-height: 32px;
 		align-items: center;
+		border-radius: var(--radius-sm);
+		padding: var(--space-2xs) var(--space-xs);
 		font-size: var(--text-sm);
 		color: var(--color-muted);
-		transition: color var(--dur-micro) ease;
+		transition:
+			color var(--dur-micro) ease,
+			background-color var(--dur-micro) ease;
 	}
 
 	.nav-link:hover {
+		background: rgb(var(--aura-text) / 0.05);
 		color: var(--color-ink);
 	}
 
 	.nav-link-active {
+		background: rgb(var(--aura-purple) / 0.14);
 		color: var(--color-ink);
-	}
-
-	.nav-link-active::after {
-		content: '';
-		position: absolute;
-		left: 0;
-		right: 0;
-		bottom: 1px;
-		height: 1px;
-		background: var(--color-accent);
 	}
 
 	.icon-btn {
@@ -280,6 +297,7 @@
 		justify-content: center;
 		border: 1px solid var(--color-rule);
 		border-radius: var(--radius-sm);
+		background: var(--color-plate);
 		color: var(--color-muted);
 	}
 
@@ -289,40 +307,67 @@
 	}
 
 	.theme-switch {
-		align-items: center;
+		display: grid;
+		grid-template-columns: repeat(3, 28px);
+		align-items: stretch;
 		gap: 2px;
+		box-sizing: border-box;
 		border: 1px solid var(--color-rule);
 		border-radius: var(--radius-sm);
+		background: var(--color-plate);
 		padding: 2px;
 	}
 
 	.theme-option {
-		display: inline-flex;
+		display: flex;
 		height: 30px;
-		width: 28px;
+		width: 100%;
+		box-sizing: border-box;
 		align-items: center;
 		justify-content: center;
-		border-radius: 2px;
-		color: var(--color-faint);
+		/* Inner radius: outer radius minus the 1px border and 2px padding. */
+		border-radius: calc(var(--radius-sm) - 3px);
+		padding: 0;
+		line-height: 0;
+		color: var(--color-muted);
+	}
+
+	.theme-option svg {
+		display: block;
+		width: 16px;
+		height: 16px;
+		flex: none;
+		stroke: currentColor;
+	}
+
+	.icon-btn svg,
+	.gh-link svg {
+		display: block;
+		flex-shrink: 0;
+		stroke: currentColor;
 	}
 
 	.theme-option:hover {
+		background: rgb(var(--aura-text) / 0.06);
 		color: var(--color-ink);
 	}
 
 	.theme-option-active {
-		background: rgb(var(--aura-text) / 0.08);
+		background: var(--color-paper-3);
+		box-shadow: inset 0 0 0 1px var(--color-rule-strong);
 		color: var(--color-ink);
 	}
 
 	.gh-link {
 		align-items: center;
 		gap: 5px;
+		border-radius: var(--radius-sm);
 		padding: 0 var(--space-xs);
 		color: var(--color-muted);
 	}
 
 	.gh-link:hover {
+		background: rgb(var(--aura-text) / 0.05);
 		color: var(--color-ink);
 	}
 
@@ -337,12 +382,16 @@
 		min-height: 44px;
 		align-items: center;
 		border-bottom: 1px solid var(--color-rule);
+		border-radius: var(--radius-sm);
 		font-family: var(--font-display);
 		font-size: 1.35rem;
 		color: var(--color-ink);
 	}
 
 	.mobile-link[aria-current='page'] {
-		color: var(--color-accent);
+		background: rgb(var(--aura-purple) / 0.12);
+		color: var(--color-ink);
+		font-weight: 600;
+		box-shadow: inset 2px 0 0 var(--color-accent);
 	}
 </style>

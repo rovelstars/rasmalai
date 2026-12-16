@@ -103,7 +103,7 @@
 				<AuraCode source={def.after} />
 			</div>
 		</div>
-		<p class="artifact-foot text-aura-signal">{def.badge}</p>
+		<p class="artifact-foot">{def.badge}</p>
 	{:else if def.kind === 'check'}
 		<AuraCode source={def.code} />
 		<div class="space-y-2 border-t border-aura-border p-4">

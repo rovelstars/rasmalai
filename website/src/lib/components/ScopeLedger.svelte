@@ -1,11 +1,13 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { Pause, Play, RotateCcw } from 'lucide-svelte';
 
 	interface Slot {
 		name: string;
 		type: string;
 		from: number;
 		to: number;
+		scalar?: boolean;
 	}
 
 	const VALUES: Slot[] = [
@@ -13,13 +15,17 @@
 		{ name: 'acc', type: 'Vec4f', from: 3, to: 96 },
 		{ name: 'v', type: 'Vec4f', from: 9, to: 88 },
 		{ name: 'lit', type: 'Vec4f', from: 22, to: 91 },
-		{ name: 'dot', type: 'Float', from: 78, to: 100 }
+		{ name: 'dot', type: 'Float', from: 78, to: 100, scalar: true }
 	];
+
+	const TOTAL_US = 400;
+	const TICKS = [0, 0.25, 0.5, 0.75, 1];
 
 	let t = $state(0.62);
 	let playing = $state(false);
 	let frame = 0;
-	let started = 0;
+	let lastTs = 0;
+	let scrubbing = false;
 
 	const reduced =
 		typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -32,27 +38,45 @@
 
 	let live = $derived(VALUES.filter((v) => stateOf(v) === 'live').length);
 	let released = $derived(VALUES.filter((v) => stateOf(v) === 'released').length);
+	let elapsedUs = $derived(Math.round(t * TOTAL_US));
 
 	function tick(now: number) {
-		if (!started) started = now;
-		const elapsed = (now - started) / 2400;
-		if (elapsed >= 1) {
+		if (!lastTs) lastTs = now;
+		const dt = now - lastTs;
+		lastTs = now;
+		t += dt / 2400;
+		if (t >= 1) {
 			t = 1;
 			playing = false;
+			frame = 0;
 			return;
 		}
-		t = elapsed;
 		frame = requestAnimationFrame(tick);
 	}
 
 	function stop() {
 		playing = false;
 		cancelAnimationFrame(frame);
+		frame = 0;
+		lastTs = 0;
 	}
 
-	function scrub(e: Event) {
-		stop();
-		t = Number((e.target as HTMLInputElement).value) / 1000;
+	function togglePlay() {
+		if (playing) {
+			stop();
+			return;
+		}
+		if (reduced) {
+			t = 1;
+			return;
+		}
+		if (t >= 1) {
+			t = 0;
+			lastTs = 0;
+		}
+		playing = true;
+		lastTs = 0;
+		frame = requestAnimationFrame(tick);
 	}
 
 	function replay() {
@@ -63,8 +87,52 @@
 		stop();
 		t = 0;
 		playing = true;
-		started = 0;
+		lastTs = 0;
 		frame = requestAnimationFrame(tick);
+	}
+
+	function setFromClientX(el: HTMLElement, clientX: number) {
+		const r = el.getBoundingClientRect();
+		if (r.width === 0) return;
+		stop();
+		t = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
+	}
+
+	function onSliderDown(e: PointerEvent) {
+		const el = e.currentTarget as HTMLElement;
+		el.setPointerCapture(e.pointerId);
+		scrubbing = true;
+		setFromClientX(el, e.clientX);
+	}
+
+	function onSliderMove(e: PointerEvent) {
+		if (!scrubbing) return;
+		setFromClientX(e.currentTarget as HTMLElement, e.clientX);
+	}
+
+	function onSliderUp() {
+		scrubbing = false;
+	}
+
+	function onSliderKeys(e: KeyboardEvent) {
+		const step = e.shiftKey ? 0.05 : 0.01;
+		if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+			e.preventDefault();
+			stop();
+			t = Math.min(1, t + step);
+		} else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+			e.preventDefault();
+			stop();
+			t = Math.max(0, t - step);
+		} else if (e.key === 'Home') {
+			e.preventDefault();
+			stop();
+			t = 0;
+		} else if (e.key === 'End') {
+			e.preventDefault();
+			stop();
+			t = 1;
+		}
 	}
 
 	onMount(() => () => cancelAnimationFrame(frame));
@@ -73,16 +141,10 @@
 <div class="ledger" data-testid="scope-ledger">
 	<div class="ledger-head">
 		<span class="mono-label">scope · fn shade()</span>
-		<span class="tabular time">{(t * 0.42).toFixed(3)} ms</span>
+		<span class="tabular time">{elapsedUs} µs</span>
 	</div>
 
-	<div class="ledger-body">
-		<div class="track" aria-hidden="true">
-			<span class="tick" style="left:0%"></span>
-			<span class="tick" style="left:50%"></span>
-			<span class="tick" style="left:100%"></span>
-		</div>
-
+	<div class="chart" style="--t:{t}">
 		{#each VALUES as v}
 			{@const state = stateOf(v)}
 			<div class="row" class:row-live={state === 'live'} class:row-released={state === 'released'}>
@@ -91,54 +153,98 @@
 				<span class="bar-track">
 					<span
 						class="bar"
+						class:bar-scalar={v.scalar}
 						style="left:{v.from}%; width:{Math.max(v.to - v.from, 1)}%"
 					></span>
-					<span class="free" style="left:{v.to}%"></span>
+					{#if state !== 'pending'}
+						<span class="endmark" style="left:{v.to}%"></span>
+					{/if}
 				</span>
-				<span class="state">{state === 'live' ? 'live' : state === 'released' ? 'freed' : ''}</span>
+				<span class="state tabular">
+					{state === 'live' ? 'live' : state === 'released' ? 'freed' : '—'}
+				</span>
 			</div>
 		{/each}
 
-		<div class="playhead" style="--t:{t}"></div>
+		<div class="axis-row" aria-hidden="true">
+			<span></span>
+			<span></span>
+			<span class="axis-labels">
+				{#each TICKS as p, i}
+					<span
+						class="axis-label tabular"
+						class:axis-first={i === 0}
+						class:axis-last={i === TICKS.length - 1}
+						style="left:{p * 100}%">{i === TICKS.length - 1 ? `${TOTAL_US} µs` : p * TOTAL_US}</span
+					>
+				{/each}
+			</span>
+			<span></span>
+		</div>
+
+		<div class="scrub-row">
+			<span></span>
+			<span></span>
+			<div
+				class="slider"
+				role="slider"
+				tabindex="0"
+				aria-label="Scope timeline"
+				aria-valuemin={0}
+				aria-valuemax={TOTAL_US}
+				aria-valuenow={elapsedUs}
+				aria-valuetext="{elapsedUs} microseconds"
+				onpointerdown={onSliderDown}
+				onpointermove={onSliderMove}
+				onpointerup={onSliderUp}
+				onpointercancel={onSliderUp}
+				onkeydown={onSliderKeys}
+			>
+				<span class="slider-track"></span>
+			</div>
+			<span></span>
+		</div>
+
+		{#each TICKS as p}
+			<span class="hair" style="--p:{p}" aria-hidden="true"></span>
+		{/each}
+		<span class="playhead" aria-hidden="true"></span>
+		<span class="thumb" aria-hidden="true"></span>
 	</div>
 
 	<div class="ledger-foot">
 		<div class="counts tabular">
-			<span class="text-aura-green">{live} live</span>
+			<span>{live} live</span>
 			<span class="sep">/</span>
 			<span>{released} freed</span>
 			<span class="sep">/</span>
-			<span>0 retained</span>
+			<span class="muted">0 retained</span>
 		</div>
-		<button class="replay" onclick={replay} aria-label="Play the scope timeline once">
-			{playing ? 'playing' : 'play'}
-		</button>
+		<span class="transport">
+			<button
+				class="icon-btn"
+				onclick={togglePlay}
+				aria-label={playing ? 'Pause the scope timeline' : 'Play the scope timeline'}
+				title={playing ? 'Pause' : 'Play'}
+			>
+				{#if playing}<Pause size={14} />{:else}<Play size={14} />{/if}
+			</button>
+			<button class="icon-btn" onclick={replay} aria-label="Replay the scope timeline" title="Replay">
+				<RotateCcw size={14} />
+			</button>
+		</span>
 	</div>
-
-	<label class="scrubber">
-		<span class="sr-only">Scope timeline</span>
-		<input
-			type="range"
-			min="0"
-			max="1000"
-			value={Math.round(t * 1000)}
-			oninput={scrub}
-			aria-label="Scope timeline"
-		/>
-	</label>
 </div>
-
-<p class="ledger-note">
-	Values are released at the closing brace. Nothing is traced, scanned, or collected.
-</p>
 
 <style>
 	.ledger {
 		border: 1px solid var(--color-rule);
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-md);
 		background:
 			linear-gradient(rgb(var(--aura-text) / 0.02), transparent 40%),
 			var(--color-paper-2);
+		box-shadow: var(--shadow-raised);
+		overflow: hidden;
 	}
 
 	.ledger-head {
@@ -146,6 +252,7 @@
 		align-items: center;
 		justify-content: space-between;
 		border-bottom: 1px solid var(--color-rule);
+		background: var(--color-paper-3);
 		padding: var(--space-sm) var(--space-md);
 	}
 
@@ -156,43 +263,34 @@
 	}
 
 	.time {
+		font-family: var(--font-mono);
 		font-size: var(--text-xs);
-		color: var(--color-signal);
+		color: var(--color-ink);
 	}
 
-	.ledger-body {
+	.chart {
 		position: relative;
 		padding: var(--space-md) var(--space-md) var(--space-sm);
 		--name-w: 52px;
 		--type-w: 54px;
-		--state-w: 42px;
+		--state-w: 56px;
+		--track-x: calc(var(--space-md) + var(--name-w) + var(--type-w));
+		--track-w: calc(100% - var(--track-x) - var(--state-w) - var(--space-md));
+		--play-x: calc(var(--track-x) + var(--track-w) * var(--t));
 	}
 
-	.track {
-		position: absolute;
-		inset: var(--space-md) var(--space-md) var(--space-sm)
-			calc(var(--space-md) + var(--name-w) + var(--type-w));
-		pointer-events: none;
-	}
-
-	.tick {
-		position: absolute;
-		top: 0;
-		bottom: 0;
-		width: 1px;
-		background: var(--color-rule);
-		opacity: 0.55;
+	.row,
+	.axis-row,
+	.scrub-row {
+		display: grid;
+		grid-template-columns: var(--name-w) var(--type-w) minmax(0, 1fr) var(--state-w);
+		align-items: center;
 	}
 
 	.row {
 		position: relative;
-		display: grid;
-		grid-template-columns: var(--name-w) var(--type-w) minmax(0, 1fr) 42px;
-		align-items: center;
 		height: 34px;
-		gap: 0;
 		color: var(--color-faint);
-		transition: color var(--dur-micro) ease;
 	}
 
 	.row-live {
@@ -204,6 +302,10 @@
 		font-size: var(--text-xs);
 	}
 
+	.row-released .name {
+		color: var(--color-muted);
+	}
+
 	.type {
 		font-family: var(--font-mono);
 		font-size: var(--text-2xs);
@@ -213,44 +315,66 @@
 	.bar-track {
 		position: relative;
 		height: 100%;
-		margin-inline: 4px;
-	}
+		}
 
 	.bar {
 		position: absolute;
 		top: 50%;
-		height: 6px;
-		transform: translateY(-50%) scaleY(0.3333);
+		height: 2px;
+		transform: translateY(-50%);
+		border-radius: 1px;
 		background: var(--color-rule-strong);
 		transition:
-			background-color var(--dur-short) ease,
-			transform var(--dur-short) ease;
+			height var(--dur-short) ease,
+			background-color var(--dur-short) ease;
 	}
 
 	.row-live .bar {
-		transform: translateY(-50%) scaleY(1);
-		background: rgb(var(--aura-purple) / 0.55);
+		height: 6px;
+		border-radius: 3px;
+		background: rgb(var(--aura-purple) / 0.85);
 	}
 
 	.row-released .bar {
-		background: rgb(var(--aura-green) / 0.45);
+		height: 6px;
+		border-radius: 3px;
+		background: rgb(var(--aura-text) / 0.32);
 	}
 
-	.free {
+	.bar-scalar {
+		background: transparent;
+		border: 1px solid rgb(var(--aura-text) / 0.35);
+	}
+
+	.row-live .bar-scalar {
+		background: transparent;
+		border-color: rgb(var(--aura-text) / 0.75);
+	}
+
+	.row-released .bar-scalar {
+		background: transparent;
+		border-color: rgb(var(--aura-text) / 0.3);
+	}
+
+	.endmark {
 		position: absolute;
 		top: 50%;
-		width: 1px;
-		height: 12px;
+		width: 2px;
+		height: 10px;
 		transform: translate(-50%, -50%);
 		background: var(--color-rule-strong);
 	}
 
-	.row-released .free {
-		background: var(--color-signal);
+	.row-live .endmark {
+		background: rgb(var(--aura-purple) / 0.85);
+	}
+
+	.row-released .endmark {
+		background: var(--color-ink-2);
 	}
 
 	.state {
-		font-family: var(--font-body);
+		font-family: var(--font-mono);
 		font-size: var(--text-2xs);
 		text-align: right;
 		color: var(--color-faint);
@@ -261,22 +385,98 @@
 	}
 
 	.row-released .state {
-		color: var(--color-signal);
+		color: var(--color-muted);
+	}
+
+	.axis-row {
+		height: 18px;
+		margin-top: var(--space-2xs);
+	}
+
+	.axis-labels {
+		position: relative;
+		height: 100%;
+	}
+
+	.axis-label {
+		position: absolute;
+		top: 0;
+		transform: translateX(-50%);
+		font-family: var(--font-mono);
+		font-size: var(--text-2xs);
+		color: var(--color-faint);
+		white-space: nowrap;
+	}
+
+	.axis-first {
+		transform: none;
+	}
+
+	.axis-last {
+		transform: translateX(-100%);
+	}
+
+	.hair {
+		position: absolute;
+		top: var(--space-md);
+		bottom: calc(var(--space-sm) + 28px + 18px + var(--space-2xs));
+		left: calc(var(--track-x) + var(--track-w) * var(--p));
+		width: 1px;
+		background: var(--color-rule);
+		opacity: 0.5;
+		pointer-events: none;
 	}
 
 	.playhead {
 		position: absolute;
 		top: var(--space-md);
-		bottom: var(--space-sm);
-		left: calc(
-			var(--space-md) + var(--name-w) + var(--type-w) +
-				(100% - 2 * var(--space-md) - var(--name-w) - var(--type-w) - var(--state-w)) *
-				var(--t)
-		);
+		bottom: calc(var(--space-sm) + 14px);
+		left: var(--play-x);
 		width: 1px;
 		background: var(--color-ink);
-		opacity: 0.55;
+		opacity: 0.65;
 		pointer-events: none;
+	}
+
+	.thumb {
+		position: absolute;
+		bottom: calc(var(--space-sm) + 14px);
+		left: var(--play-x);
+		width: 11px;
+		height: 11px;
+		transform: translate(-50%, 50%);
+		border-radius: 50%;
+		border: 2px solid var(--color-paper-2);
+		background: var(--color-ink);
+		pointer-events: none;
+	}
+
+	.scrub-row {
+		height: 28px;
+	}
+
+	.slider {
+		position: relative;
+		height: 28px;
+		cursor: ew-resize;
+		touch-action: none;
+		border-radius: var(--radius-xs);
+	}
+
+	.slider:focus-visible {
+		outline: 2px solid var(--color-accent);
+		outline-offset: 2px;
+	}
+
+	.slider-track {
+		position: absolute;
+		left: 0;
+		right: 0;
+		top: 50%;
+		height: 2px;
+		transform: translateY(-50%);
+		background: var(--color-rule);
+		border-radius: 1px;
 	}
 
 	.ledger-foot {
@@ -293,82 +493,62 @@
 		display: flex;
 		align-items: center;
 		gap: 6px;
+		color: var(--color-ink-2);
 	}
 
 	.sep {
 		color: var(--color-rule-strong);
 	}
 
-	.replay {
-		font-size: var(--text-2xs);
+	.muted {
 		color: var(--color-faint);
-		text-decoration: underline;
-		text-underline-offset: 3px;
 	}
 
-	.replay:hover {
+	.transport {
+		display: inline-flex;
+		gap: var(--space-xs);
+	}
+
+	.icon-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 28px;
+		height: 28px;
+		border: 1px solid var(--color-rule);
+		border-radius: var(--radius-sm);
+		color: var(--color-muted);
+		background: var(--color-paper-2);
+	}
+
+	.icon-btn:hover {
+		border-color: var(--color-rule-strong);
 		color: var(--color-ink);
 	}
 
-	.scrubber {
-		display: block;
-		padding: 0 var(--space-md) var(--space-md);
-	}
-
-	.scrubber input {
-		width: 100%;
-		height: 2px;
-		appearance: none;
-		background: var(--color-rule);
-		outline: none;
-		cursor: ew-resize;
-	}
-
-	.scrubber input::-webkit-slider-thumb {
-		appearance: none;
-		width: 9px;
-		height: 9px;
-		border-radius: 50%;
-		background: var(--color-ink);
-	}
-
-	.scrubber input::-moz-range-thumb {
-		width: 9px;
-		height: 9px;
-		border: 0;
-		border-radius: 50%;
-		background: var(--color-ink);
-	}
-
-	.ledger-note {
-		margin-top: var(--space-sm);
-		font-size: var(--text-xs);
-		color: var(--color-faint);
+	.icon-btn:focus-visible {
+		outline: 2px solid var(--color-accent);
+		outline-offset: 2px;
 	}
 
 	@media (max-width: 480px) {
-		.ledger-body {
-			--name-w: 44px;
-			--type-w: 46px;
-			--state-w: 0px;
+		.chart {
+			--name-w: 42px;
+			--type-w: 42px;
+			--state-w: 46px;
 		}
-		.row {
-			grid-template-columns: var(--name-w) var(--type-w) minmax(0, 1fr);
+
+		.type {
+			font-size: 10px;
 		}
+
 		.state {
+			font-size: 10px;
+		}
+
+		.axis-label:nth-child(2),
+		.axis-label:nth-child(4) {
 			display: none;
 		}
-	}
-
-	.sr-only {
-		position: absolute;
-		width: 1px;
-		height: 1px;
-		padding: 0;
-		margin: -1px;
-		overflow: hidden;
-		clip: rect(0, 0, 0, 0);
-		white-space: nowrap;
-		border: 0;
 	}
 </style>

@@ -57,13 +57,13 @@
 	);
 	const LANG_ORDER = ['rnx', 'c', 'rust', 'go', 'node', 'java', 'dart'];
 	const LANG_COLOR: Record<string, string> = {
-		rnx: 'rgb(var(--aura-green))',
+		rnx: 'rgb(var(--aura-purple))',
 		c: 'rgb(var(--aura-faint))',
-		rust: 'rgb(var(--aura-orange))',
-		go: 'rgb(var(--aura-cyan))',
-		node: 'rgb(var(--aura-green))',
-		java: 'rgb(var(--aura-red))',
-		dart: 'rgb(var(--aura-pink))'
+		rust: 'rgb(var(--aura-faint))',
+		go: 'rgb(var(--aura-faint))',
+		node: 'rgb(var(--aura-faint))',
+		java: 'rgb(var(--aura-faint))',
+		dart: 'rgb(var(--aura-faint))'
 	};
 
 	const measuredOn = $derived(snapshot?.system?.cpu ?? 'unknown machine');
@@ -94,9 +94,7 @@
 			)
 	);
 	const yOf = $derived((r: Result) => (yMode === 'ram' ? r.peak_rss_mb : r.build_ms));
-	const yLabel = $derived(
-		yMode === 'ram' ? 'peak RAM (MB, log scale)' : 'build time (ms, log scale)'
-	);
+	const yLabel = $derived(yMode === 'ram' ? 'peak RAM (MB, log)' : 'build time (ms, log)');
 	const yMetric = $derived(yMode === 'ram' ? 'peak memory' : 'build time');
 	// The headline number and the speedup denominator. In release mode that is
 	// rnx release; in dev mode, where rnx release is filtered out, it is rnx dev.
@@ -127,12 +125,12 @@
 	const rankPool = $derived(ordered.filter((r) => r.mode === (mode === 'dev' ? 'dev' : 'rel')));
 
 	// Chart geometry + log scales. `shown` tweens toward targets on tab/mode change.
-	const W = 680;
-	const H = 430;
-	const L = 58;
-	const R = 18;
-	const T = 18;
-	const B = 46;
+	const W = 720;
+	const H = 460;
+	const L = 64;
+	const R = 28;
+	const T = 26;
+	const B = 64;
 	const plotW = W - L - R;
 	const plotH = H - T - B;
 
@@ -181,7 +179,7 @@
 		let lo = Math.min(...vals);
 		let hi = Math.max(...vals);
 		const span = hi - lo;
-		const pad = span > 0 ? Math.max(0.12 * span, 0.05) : 0.3;
+		const pad = span > 0 ? Math.max(0.18 * span, 0.08) : 0.3;
 		lo -= pad;
 		hi += pad;
 		return [snapDown(lo), snapUp(hi)];
@@ -240,60 +238,86 @@
 			out.push({ v: d1, label: fmtVal(Math.pow(10, d1)) });
 		return out;
 	}
-	function minorTicks(d0: number, d1: number): number[] {
-		const out: number[] = [];
-		for (let p = Math.floor(d0); p <= Math.ceil(d1); p++) {
-			for (let m = 2; m <= 9; m++) {
-				const v = p + Math.log10(m);
-				if (v > d0 && v < d1) out.push(v);
-			}
-		}
-		return out;
-	}
 	const xticks = $derived(shown ? scaleTicks(shown.dx0, shown.dx1) : []);
 	const yticks = $derived(shown ? scaleTicks(shown.dy0, shown.dy1) : []);
-	const xminors = $derived(shown ? minorTicks(shown.dx0, shown.dx1) : []);
-	const yminors = $derived(shown ? minorTicks(shown.dy0, shown.dy1) : []);
 
-	// Label placement: every dot is named, anchored right, staggered so no
-	// two labels share a row and no label covers a dot. Near the right
-	// edge the label flips left.
-	const labelLayout = $derived.by((): { dx: number; dy: number; anchor: 'start' | 'end' }[] => {
-		const idle = { dx: 11, dy: 4, anchor: 'start' as const };
+	// Label placement: deterministic candidate fan. Each point tries a fixed
+	// priority list of anchor offsets (near placements first, fanned leader
+	// positions later); the first whose rectangle clears every dot and every
+	// already-placed label wins. Points are placed rnx-first, then top to
+	// bottom, so the same data always yields the same layout. Coincident
+	// points (rnx/c/rust release in the bottom-left) fan out to different
+	// candidates instead of stacking.
+	type LabelAnchor = 'start' | 'end' | 'middle';
+	interface LabelLayout {
+		dx: number;
+		dy: number;
+		anchor: LabelAnchor;
+		leader: boolean;
+	}
+	const LABEL_CANDIDATES: { dx: number; dy: number; anchor: LabelAnchor }[] = [
+		{ dx: 10, dy: 4, anchor: 'start' },
+		{ dx: -10, dy: 4, anchor: 'end' },
+		{ dx: 14, dy: -12, anchor: 'start' },
+		{ dx: -14, dy: -12, anchor: 'end' },
+		{ dx: 14, dy: 18, anchor: 'start' },
+		{ dx: -14, dy: 18, anchor: 'end' },
+		{ dx: 0, dy: -16, anchor: 'middle' },
+		{ dx: 0, dy: 26, anchor: 'middle' },
+		{ dx: 24, dy: -6, anchor: 'start' },
+		{ dx: -24, dy: -6, anchor: 'end' },
+		{ dx: 24, dy: 12, anchor: 'start' },
+		{ dx: -24, dy: 12, anchor: 'end' },
+		{ dx: 0, dy: -28, anchor: 'middle' },
+		{ dx: 0, dy: 38, anchor: 'middle' },
+		{ dx: 34, dy: -16, anchor: 'start' },
+		{ dx: -34, dy: -16, anchor: 'end' },
+		{ dx: 34, dy: 4, anchor: 'start' },
+		{ dx: -34, dy: 4, anchor: 'end' },
+		{ dx: 34, dy: 22, anchor: 'start' },
+		{ dx: -34, dy: 22, anchor: 'end' },
+		{ dx: 0, dy: -40, anchor: 'middle' },
+		{ dx: 0, dy: 50, anchor: 'middle' }
+	];
+	const labelLayout = $derived.by((): LabelLayout[] => {
+		const idle: LabelLayout = { dx: 10, dy: 4, anchor: 'start', leader: false };
 		if (!shown) return ordered.map(() => ({ ...idle }));
-		const tgt = computeTargets().pts;
+		const tgt = computeTargets();
+		const tx = (lx: number) => L + ((lx - tgt.dx0) / (tgt.dx1 - tgt.dx0)) * plotW;
+		const ty = (ly: number) => T + plotH - ((ly - tgt.dy0) / (tgt.dy1 - tgt.dy0)) * plotH;
 		const items = ordered.map((r, i) => {
-			const p = shown!.pts[i] ?? tgt[i];
-			return { i, x: p ? sx(p.x) : 0, y: p ? sy(p.y) : 0, w: 10 + displayLabel(r.label).length * 6.8 };
+			const p = tgt.pts[i];
+			const pri =
+				r.lang === 'rnx' && r.mode === 'rel' ? 0 : r.lang === 'rnx' ? 1 : 2;
+			return { i, r, pri, x: p ? tx(p.x) : 0, y: p ? ty(p.y) : 0 };
 		});
-		// Dots are blockers too: a label may not cover any dot but its own.
-		const dots = items.map((d) => ({ x0: d.x - 10, x1: d.x + 10, y0: d.y - 10, y1: d.y + 10 }));
+		const dots = items.map((d) => ({ x0: d.x - 8, x1: d.x + 8, y0: d.y - 8, y1: d.y + 8 }));
 		const placed: { x0: number; x1: number; y0: number; y1: number }[] = [];
-		const out: { dx: number; dy: number; anchor: 'start' | 'end' }[] = items.map(() => ({
-			dx: 11,
-			dy: 4,
-			anchor: 'start' as const
-		}));
-		for (const { i, x, y, w } of [...items].sort((a, b) => a.y - b.y)) {
-			const flips = x > W - 130;
-			const anchor = flips ? 'end' : 'start';
-			const x0 = flips ? x - 9 - w : x + 11;
-			const x1 = flips ? x - 9 : x + 11 + w;
-			let dy = 4;
-			for (let round = 0; round < 12; round++) {
-				const y0 = y + dy - 11;
-				const y1 = y + dy + 4;
-				const hit = [...dots.filter((_, di) => di !== i), ...placed].find(
-					(b) => x0 < b.x1 && x1 > b.x0 && y0 < b.y1 && y1 > b.y0
-				);
-				if (!hit) {
-					placed.push({ x0, x1, y0, y1 });
-					break;
-				}
-				dy = hit.y1 - y + 12;
-				if (round === 11) placed.push({ x0, x1, y0: y + dy - 11, y1: y + dy + 4 });
+		const out: LabelLayout[] = items.map(() => ({ ...idle }));
+		const overlaps = (
+			a: { x0: number; x1: number; y0: number; y1: number },
+			b: { x0: number; x1: number; y0: number; y1: number },
+			pad: number
+		) => a.x0 < b.x1 + pad && a.x1 > b.x0 - pad && a.y0 < b.y1 + pad && a.y1 > b.y0 - pad;
+		for (const it of [...items].sort((a, b) => a.pri - b.pri || a.y - b.y || a.x - b.x)) {
+			const w = displayLabel(it.r.label).length * 6.7;
+			for (const cand of LABEL_CANDIDATES) {
+				const x1t = it.x + cand.dx;
+				const rect = {
+					x0: cand.anchor === 'start' ? x1t : cand.anchor === 'end' ? x1t - w : x1t - w / 2,
+					x1: cand.anchor === 'start' ? x1t + w : cand.anchor === 'end' ? x1t : x1t + w / 2,
+					y0: it.y + cand.dy - 11,
+					y1: it.y + cand.dy + 3
+				};
+				if (rect.x0 < 2 || rect.x1 > W - 2 || rect.y0 < 2 || rect.y1 > T + plotH + 4) continue;
+				if (dots.some((d) => overlaps(rect, d, 0))) continue;
+				if (placed.some((p) => overlaps(rect, p, 2))) continue;
+				placed.push(rect);
+				const near =
+					(cand.dx === 10 && cand.dy === 4) || (cand.dx === -10 && cand.dy === 4);
+				out[it.i] = { ...cand, leader: !near };
+				break;
 			}
-			out[i] = { dx: flips ? -9 : 11, dy, anchor };
 		}
 		return out;
 	});
@@ -386,31 +410,39 @@
 			<div class="speed-controls">
 				<span class="speed-group" role="group" aria-label="Y axis metric">
 					<span class="speed-group-cap">against</span>
-					{#each [['ram', 'peak RAM'], ['build', 'build time']] as [m, label]}
-						<button
-							onclick={() => (yMode = m as 'ram' | 'build')}
-							aria-pressed={yMode === m}
-							class="speed-toggle"
-							class:speed-toggle-active={yMode === m}
-						>
-							{label}
-						</button>
-					{/each}
+					<span class="speed-seg">
+						{#each [['ram', 'peak RAM'], ['build', 'build time']] as [m, label]}
+							<button
+								onclick={() => (yMode = m as 'ram' | 'build')}
+								aria-pressed={yMode === m}
+								class="speed-toggle"
+								class:speed-toggle-active={yMode === m}
+							>
+								{label}
+							</button>
+						{/each}
+					</span>
 				</span>
 				<span class="speed-group" role="group" aria-label="Build mode filter">
 					<span class="speed-group-cap">builds</span>
-					{#each [['all', 'all'], ['rel', 'release'], ['dev', 'dev']] as [m, label]}
-						<button
-							onclick={() => (mode = m as 'all' | 'dev' | 'rel')}
-							aria-pressed={mode === m}
-							class="speed-toggle"
-							class:speed-toggle-active={mode === m}
-						>
-							{label}
-						</button>
-					{/each}
+					<span class="speed-seg">
+						{#each [['all', 'all'], ['rel', 'release'], ['dev', 'dev']] as [m, label]}
+							<button
+								onclick={() => (mode = m as 'all' | 'dev' | 'rel')}
+								aria-pressed={mode === m}
+								class="speed-toggle"
+								class:speed-toggle-active={mode === m}
+							>
+								{label}
+							</button>
+						{/each}
+					</span>
 				</span>
-				<span class="speed-key">filled is release, hollow is dev, both axes log</span>
+				<span class="speed-legend" aria-hidden="true">
+					<span class="speed-legend-dot speed-legend-filled"></span>release
+					<span class="speed-legend-dot speed-legend-hollow"></span>dev
+				</span>
+				<span class="sr-only">Filled dot is release, hollow dot is dev. Both axes use a log scale.</span>
 			</div>
 
 			<div class="speed-plot hidden md:block">
@@ -420,38 +452,21 @@
 					role="group"
 					aria-label="{sel.name}: runtime versus {yMetric} by language and build mode"
 				>
-					{#each xminors as v}
-						<line
-							x1={L + ((v - shown!.dx0) / (shown!.dx1 - shown!.dx0)) * plotW}
-							y1={T}
-							x2={L + ((v - shown!.dx0) / (shown!.dx1 - shown!.dx0)) * plotW}
-							y2={T + plotH}
-							stroke="rgb(var(--aura-text) / 0.05)"
-						/>
-					{/each}
-					{#each yminors as v}
-						<line
-							x1={L}
-							y1={T + plotH - ((v - shown!.dy0) / (shown!.dy1 - shown!.dy0)) * plotH}
-							x2={L + plotW}
-							y2={T + plotH - ((v - shown!.dy0) / (shown!.dy1 - shown!.dy0)) * plotH}
-							stroke="rgb(var(--aura-text) / 0.05)"
-						/>
-					{/each}
 					{#each xticks as t}
 						<line
 							x1={L + ((t.v - shown!.dx0) / (shown!.dx1 - shown!.dx0)) * plotW}
 							y1={T}
 							x2={L + ((t.v - shown!.dx0) / (shown!.dx1 - shown!.dx0)) * plotW}
 							y2={T + plotH}
-							stroke="rgb(var(--aura-text) / 0.1)"
+							stroke="rgb(var(--aura-text) / 0.08)"
 						/>
+						{@const txv = L + ((t.v - shown!.dx0) / (shown!.dx1 - shown!.dx0)) * plotW}
 						<text
-							x={L + ((t.v - shown!.dx0) / (shown!.dx1 - shown!.dx0)) * plotW}
+							x={txv}
 							y={T + plotH + 18}
 							fill="rgb(var(--aura-faint))"
 							font-size="10"
-							text-anchor="middle"
+							text-anchor={txv < L + 18 ? 'start' : txv > L + plotW - 18 ? 'end' : 'middle'}
 							font-family="JetBrains Mono, Menlo, monospace">{t.label}</text
 						>
 					{/each}
@@ -461,7 +476,7 @@
 							y1={T + plotH - ((t.v - shown!.dy0) / (shown!.dy1 - shown!.dy0)) * plotH}
 							x2={L + plotW}
 							y2={T + plotH - ((t.v - shown!.dy0) / (shown!.dy1 - shown!.dy0)) * plotH}
-							stroke="rgb(var(--aura-text) / 0.1)"
+							stroke="rgb(var(--aura-text) / 0.08)"
 						/>
 						<text
 							x={L - 8}
@@ -490,21 +505,20 @@
 					/>
 
 					<text
-						x={L + plotW / 2}
-						y={H - 6}
+						x={L}
+						y={T - 10}
 						fill="rgb(var(--aura-faint))"
 						font-size="10"
-						text-anchor="middle"
-						font-family="JetBrains Mono, Menlo, monospace">runtime (ms, log scale)</text
+						text-anchor="start"
+						font-family="JetBrains Mono, Menlo, monospace">{yLabel}</text
 					>
 					<text
-						x={14}
-						y={T + plotH / 2}
+						x={L + plotW / 2}
+						y={H - 12}
 						fill="rgb(var(--aura-faint))"
 						font-size="10"
 						text-anchor="middle"
-						transform="rotate(-90 14 {T + plotH / 2})"
-						font-family="JetBrains Mono, Menlo, monospace">{yLabel}</text
+						font-family="JetBrains Mono, Menlo, monospace">runtime (ms, log)</text
 					>
 
 					{#if shown}
@@ -515,7 +529,10 @@
 								{@const cy = sy(pt.y)}
 								{@const isRnx = r.lang === 'rnx' && r.mode === 'rel'}
 								{@const isActive = hovered === r.label || pinned === r.label}
-								{@const lay = labelLayout[i] ?? { dx: 11, dy: 4, anchor: 'start' as const }}
+								{@const lay = labelLayout[i] ?? { dx: 10, dy: 4, anchor: 'start' as const, leader: false }}
+								{@const labelW = displayLabel(r.label).length * 6.7}
+								{@const labX = lay.anchor === 'start' ? cx + lay.dx : lay.anchor === 'end' ? cx + lay.dx - labelW : cx + lay.dx - labelW / 2}
+								{@const labY0 = cy + lay.dy - 11}
 								<g
 									class="dot"
 									role="button"
@@ -528,47 +545,43 @@
 									onblur={() => (hovered = null)}
 									onclick={() => togglePin(r.label)}
 									onkeydown={(event) => onDotKeydown(event, r.label)}
-									style="cursor: crosshair"
+									style="cursor: pointer"
 								>
-									{#if isRnx || isActive}
-										<circle cx={cx} cy={cy} r="10" fill="none" stroke="rgb(var(--aura-green))" stroke-opacity="0.45" />
-									{/if}
-									<circle
-										cx={cx}
-										cy={cy}
-										r={isRnx ? 7 : isActive ? 7 : 5.5}
-										fill={r.mode === 'dev' ? 'rgb(var(--aura-bg))' : LANG_COLOR[r.lang] ?? 'rgb(var(--aura-faint))'}
-										opacity={isRnx || isActive ? 1 : 0.85}
-										stroke={LANG_COLOR[r.lang] ?? 'rgb(var(--aura-faint))'}
-										stroke-width={r.mode === 'dev' ? 2 : 1.5}
-										stroke-opacity={r.mode === 'dev' ? 0.9 : 1}
-										style={isRnx
-											? 'filter: drop-shadow(0 0 6px rgb(var(--aura-green) / 0.8))'
-											: undefined}
-									/>
-									<title>{displayLabel(r.label)}</title>
-									{#if lay.dy > 16}
+									{#if lay.leader}
 										<line
-											x1={cx + (lay.anchor === 'start' ? 6 : -6)}
+											x1={cx}
 											y1={cy}
-											x2={cx + lay.dx}
-											y2={cy + lay.dy - 3}
-											stroke={LANG_COLOR[r.lang] ?? 'rgb(var(--aura-faint))'}
-											stroke-opacity="0.35"
+											x2={Math.min(Math.max(cx, labX), labX + labelW)}
+											y2={Math.min(Math.max(cy, labY0), labY0 + 14)}
+											stroke="rgb(var(--aura-faint))"
+											stroke-opacity="0.5"
 											stroke-width="1"
 										/>
 									{/if}
+									{#if isActive}
+										<circle cx={cx} cy={cy} r="9" fill="none" stroke="rgb(var(--aura-text) / 0.35)" stroke-width="1" />
+									{/if}
+									<circle
+											cx={cx}
+											cy={cy}
+											r="5.5"
+											fill={r.mode === 'dev' ? 'rgb(var(--aura-bg))' : LANG_COLOR[r.lang] ?? 'rgb(var(--aura-faint))'}
+											opacity={isRnx || isActive ? 1 : 0.88}
+											stroke={LANG_COLOR[r.lang] ?? 'rgb(var(--aura-faint))'}
+											stroke-width={r.mode === 'dev' ? 2 : 1.5}
+										/>
+									<title>{displayLabel(r.label)}</title>
 									<text
-										x={cx + lay.dx}
-										y={cy + lay.dy}
-										text-anchor={lay.anchor === 'start' ? 'start' : 'end'}
-										fill={isRnx ? 'rgb(var(--aura-green))' : 'rgb(var(--aura-text))'}
-										opacity={isRnx || isActive ? 1 : 0.75}
-										font-size="11"
-										font-weight={isRnx ? 'bold' : 'normal'}
-										font-family="JetBrains Mono, Menlo, monospace"
-										style="paint-order: stroke; stroke: rgb(var(--aura-bg)); stroke-width: 3px;">{displayLabel(r.label)}</text
-									>
+											x={cx + lay.dx}
+											y={cy + lay.dy}
+											text-anchor={lay.anchor}
+											fill={isRnx ? 'rgb(var(--aura-purple))' : 'rgb(var(--aura-text))'}
+											opacity={isRnx || isActive ? 1 : 0.85}
+											font-size="11"
+											font-weight={isRnx ? '600' : '400'}
+											font-family="JetBrains Mono, Menlo, monospace"
+											style="paint-order: stroke; stroke: rgb(var(--aura-bg)); stroke-width: 3px;">{displayLabel(r.label)}</text
+										>
 								</g>
 							{/if}
 						{/each}
@@ -584,7 +597,7 @@
 							(tipPt.y - 40) / H * 100
 						)}%"
 					>
-						<p class="speed-tip-name" style="color: {LANG_COLOR[tipResult.lang]}">
+						<p class="speed-tip-name" style="color: {tipResult.lang === 'rnx' ? 'rgb(var(--aura-purple))' : 'rgb(var(--aura-text))'}">
 							{tipResult.label}
 						</p>
 						<p class="speed-tip-ver">{versions[tipResult.lang] ?? ''}</p>
@@ -793,10 +806,10 @@
 	.speed-figure {
 		font-family: var(--font-display);
 		font-weight: 600;
-		font-size: clamp(2rem, 3vw, 2.6rem);
+		font-size: clamp(1.55rem, 2.2vw, 1.95rem);
 		line-height: 1;
 		font-variant-numeric: tabular-nums;
-		color: var(--color-signal);
+		color: var(--color-ink);
 	}
 
 	.speed-sub {
@@ -808,14 +821,14 @@
 	.speed-controls {
 		display: flex;
 		flex-wrap: wrap;
-		align-items: baseline;
-		gap: var(--space-xs) var(--space-xl);
+		align-items: center;
+		gap: var(--space-sm) var(--space-xl);
 		margin-top: var(--space-md);
 	}
 
 	.speed-group {
 		display: inline-flex;
-		align-items: baseline;
+		align-items: center;
 		gap: var(--space-sm);
 	}
 
@@ -825,28 +838,64 @@
 		color: var(--color-faint);
 	}
 
+	.speed-seg {
+		display: inline-flex;
+		gap: 2px;
+		border: 1px solid var(--color-rule);
+		border-radius: var(--radius-sm);
+		background: var(--color-plate);
+		padding: 2px;
+	}
+
 	.speed-toggle {
-		font-size: var(--text-sm);
-		color: var(--color-faint);
-		transition: color var(--dur-micro) ease;
+		display: inline-flex;
+		min-height: 28px;
+		align-items: center;
+		border-radius: calc(var(--radius-sm) - 3px);
+		padding: var(--space-2xs) var(--space-sm);
+		font-size: var(--text-xs);
+		color: var(--color-muted);
+		transition:
+			color var(--dur-micro) ease,
+			background-color var(--dur-micro) ease;
 	}
 
 	.speed-toggle:hover {
+		background: rgb(var(--aura-text) / 0.05);
 		color: var(--color-ink);
 	}
 
 	.speed-toggle-active {
+		background: rgb(var(--aura-purple) / 0.14);
 		color: var(--color-ink);
-		text-decoration: underline;
-		text-decoration-color: var(--color-accent);
-		text-decoration-thickness: 1px;
-		text-underline-offset: 5px;
 	}
 
-	.speed-key {
-		margin-top: var(--space-sm);
+	.speed-legend {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-2xs);
 		font-size: var(--text-xs);
 		color: var(--color-faint);
+	}
+
+	.speed-legend-dot {
+		width: 9px;
+		height: 9px;
+		margin-left: var(--space-xs);
+		border-radius: 999px;
+	}
+
+	.speed-legend-dot:first-child {
+		margin-left: 0;
+	}
+
+	.speed-legend-filled {
+		background: rgb(var(--aura-faint));
+	}
+
+	.speed-legend-hollow {
+		border: 2px solid rgb(var(--aura-faint));
+		background: transparent;
 	}
 
 	.speed-plot {
@@ -936,7 +985,7 @@
 
 	.speed-row-rnx .speed-row-name {
 		font-weight: 600;
-		color: var(--color-signal);
+		color: var(--color-accent);
 	}
 
 	.speed-row-name {
@@ -963,17 +1012,8 @@
 		grid-template-columns: repeat(3, minmax(0, 1fr));
 		gap: 0 var(--space-lg);
 		margin: var(--space-xl) 0 0;
-		padding: 0;
-	}
-
-	.speed-fact {
-		border-left: 1px solid var(--color-rule);
-		padding-left: var(--space-md);
-	}
-
-	.speed-fact:first-child {
-		border-left: 0;
-		padding-left: 0;
+		border-top: 1px solid var(--color-rule);
+		padding: var(--space-md) 0 0;
 	}
 
 	.speed-fact dt {
@@ -987,6 +1027,8 @@
 		font-family: var(--font-mono);
 		font-size: var(--text-xs);
 		line-height: 1.6;
+		font-variant-numeric: tabular-nums;
+		white-space: nowrap;
 		color: var(--color-ink);
 	}
 
@@ -1044,14 +1086,10 @@
 		}
 
 		.speed-fact {
-			border-left: 0;
-			border-top: 1px solid var(--color-rule);
-			padding-left: 0;
 			padding-top: var(--space-xs);
 		}
 
 		.speed-fact:first-child {
-			border-top: 0;
 			padding-top: 0;
 		}
 

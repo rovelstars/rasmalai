@@ -177,5 +177,9 @@ try {
 	console.warn(`og: catalog unreachable (${e.message ?? e}), package banners skipped`);
 }
 
-writeFileSync(join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+const manifestText = JSON.stringify(manifest, null, 2) + '\n';
+const srcDir = join(root, 'src', 'og');
+mkdirSync(srcDir, { recursive: true });
+writeFileSync(join(srcDir, 'manifest.json'), manifestText);
+writeFileSync(join(outDir, 'manifest.json'), manifestText);
 console.log(`og: ${Object.keys(manifest).length} entries`);

@@ -20,6 +20,7 @@ An upload holds only the source tree plus readme, docs, and license. The client 
 - Every `**/*.md` under the folder named by `entries.docs`.
 - `README` or `README.md`, and `LICENSE` or `LICENSE.txt`, at the package root.
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -49,6 +50,7 @@ Every `*.md` directly under `entries.docs`, plus one nesting level down, becomes
 
 Compiled artifacts are never uploaded with source, neither per-platform native libraries nor `.wasm` modules. They ship as OCI artifacts: the registry stores no artifact bytes, only a pin. One image per package version; composition is the image author's job (an image bundles everything its version needs). A package that needs artifacts declares one bare repo ref, no tags, no digests:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "codec", version: "0.3.0" },

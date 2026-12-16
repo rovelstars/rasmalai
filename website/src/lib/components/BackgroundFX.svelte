@@ -34,7 +34,7 @@
 		height: 560px;
 		left: 8%;
 		top: -180px;
-		background: rgb(var(--aura-purple) / 0.1);
+		background: rgb(var(--aura-purple) / 0.07);
 		animation: drift-a 16s ease-in-out infinite alternate;
 	}
 	.fx-orb-b {
@@ -42,7 +42,7 @@
 		height: 480px;
 		right: 4%;
 		top: -120px;
-		background: rgb(var(--aura-cyan) / 0.07);
+		background: rgb(var(--aura-cyan) / 0.04);
 		animation: drift-b 16s ease-in-out infinite alternate-reverse;
 	}
 	@keyframes drift-a {

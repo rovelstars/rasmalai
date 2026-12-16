@@ -5,7 +5,7 @@
 	import DocsShell from '$lib/components/DocsShell.svelte';
 	import { STDLIB_ICONS } from '$lib/docs/nav';
 	import { buildPackagePageNav } from '$lib/docs/package-pages';
-	import { stdApiModule, quickstartFor } from '$lib/docs/stdlib';
+	import { quickstartFor } from '$lib/docs/stdlib';
 	import { LATEST_REF } from '$lib/versions';
 	import { encodeSnippet } from '$lib/playground/share';
 
@@ -15,20 +15,6 @@
 	let scope = $derived((page.data.scope as string | undefined) ?? page.params.scope ?? '');
 	let full = $derived(page.data.full ?? `${scope}/${modName}`);
 	let Icon = $derived(modName ? STDLIB_ICONS[modName] : null);
-
-	let symbols = $derived.by(() => {
-		const mod = (page.data.mod ?? (scope === '@std' ? stdApiModule(modName) : null)) as {
-			classes: Array<{ name: string }>;
-			enums: Array<{ name: string }>;
-			functions: Array<{ name: string }>;
-		} | null;
-		if (!mod) return [];
-		return [
-			...mod.classes.map((c) => ({ kind: 'Class', name: c.name, href: 'api' as const, anchor: `class-${c.name}` })),
-			...mod.enums.map((e) => ({ kind: 'Enum', name: e.name, href: 'api' as const, anchor: `enum-${e.name}` })),
-			...mod.functions.map((f) => ({ kind: 'Fn', name: f.name, href: 'api' as const, anchor: `fn-${f.name}` }))
-		];
-	});
 
 	const SECTIONS = [
 		{ slug: 'overview', title: 'Overview' },
@@ -148,25 +134,9 @@
 				All symbols
 			</a>
 		</li>
-		{#each symbols as s}
-			<li>
-				<a href="/docs/{full}/{s.href}#{s.anchor}" class="font-mono text-[12px]">
-					<span class="text-aura-pink">{s.kind[0]}</span>
-					<span class="ml-1.5">{s.name}</span>
-				</a>
-			</li>
-		{/each}
 	</ul>
 {/snippet}
 
-{#snippet header()}
-	<nav class="docs-crumb" aria-label="Breadcrumb">
-		<a href="/packages">Packages</a>
-		<span class="sep" aria-hidden="true">/</span>
-		<a href="/packages/{full}">{full}</a>
-	</nav>
-{/snippet}
-
-<DocsShell label="Package docs" drawerLabel="Package" toc={page.data.toc ?? []} {nav} {header}>
+<DocsShell label="Package docs" drawerLabel="Package" toc={page.data.toc ?? []} {nav}>
 	{@render children()}
 </DocsShell>

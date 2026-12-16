@@ -111,10 +111,26 @@ Closures capture `this` strongly by default, like any other value. A closure sto
 A block after a call is a child list, not a callback. The call runs first, then each expression statement in the block is passed to `addChild` on the result, and the result is the value of the whole expression:
 
 ```rnx
-Column {
-    Text("Count: 3")
-    Button("Add", onTap: () => count += 1)
+record Text(label: String)
+record Button(label: String, onTap: fn(): Void)
+
+class Stack {
+    let children: Array<Any> = [];
+    fn addChild(child: Any) {
+        this.children.push(child);
+    }
 }
+
+fn Column(): Stack {
+    return new Stack();
+}
+
+let count = 3;
+let ui = Column {
+    Text("Count: 3")
+    Button("Add", onTap: () => { count = count + 1; })
+};
+println!(ui.children.length());
 ```
 
 `let` is scoped to the block. `if`, `for`, and `switch` flatten, so the statements in the taken branch or the loop body become children in source order. The callee's type must provide `addChild`, or the block is an `E108` naming that type. Handlers stay named parameters, which is what keeps the block unambiguous.

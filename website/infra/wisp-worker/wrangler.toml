@@ -1,0 +1,16 @@
+name = "rasmalai-wisp"
+main = "src/index.ts"
+compatibility_date = "2025-09-01"
+
+routes = [
+  { pattern = "wisp.rovelstars.com", custom_domain = true }
+]
+
+[observability]
+enabled = true
+
+# CPU time: free plan caps at 10 ms/request and rejects [limits] cpu_ms
+# (error 100328, verified on this account 2026-12-13). On Workers Paid,
+# uncomment to raise the ceiling:
+# [limits]
+# cpu_ms = 300_000

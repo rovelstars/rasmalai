@@ -164,11 +164,11 @@ describe('detectCapabilityUse', () => {
 		const heads = new Set(out.map((e) => `${e.file}:${e.head}`));
 		assert.ok(heads.has('src/a.rnx:fs'));
 		assert.ok(heads.has('src/a.rnx:net'));
-		assert.ok(heads.has('src/b.rnx:sys'));
+		assert.ok(heads.has('src/b.rnx:process'));
 		assert.ok(heads.has('src/b.rnx:env'));
 		assert.ok(heads.has('src/c.rnx:term'));
-		assert.ok(heads.has('src/c.rnx:unsafe'));
-		assert.ok(heads.has('src/d.rnx:unsafe'));
+		assert.ok(heads.has('src/c.rnx:raw-pointers'));
+		assert.ok(heads.has('src/d.rnx:c-ffi'));
 	});
 
 	it('ignores comments, string literals, declarations, and non-rnx files', () => {
@@ -189,6 +189,24 @@ describe('detectCapabilityUse', () => {
 			{ name: 'Project.config', text: 'permissions: ["term:write"]' }
 		]);
 		assert.deepEqual(out, []);
+	});
+
+	it('does not treat a Request constructor as a network call', () => {
+		const out = detectCapabilityUse([
+			{
+				name: 'src/lib.rnx',
+				text: 'let r = new Request("POST", "https://a.com/x", null, "hi");\nlet q = Request.textBody("https://a.com/y", "hi");'
+			}
+		]);
+		assert.deepEqual(out, []);
+	});
+
+	it('still treats a bare Request call as a network sink', () => {
+		const out = detectCapabilityUse([{ name: 'src/lib.rnx', text: 'let r = Request("https://a.com/x");' }]);
+		assert.deepEqual(
+			out.map((e) => e.head),
+			['net']
+		);
 	});
 
 	it('still sees through qualified receivers on the fallback suffixes', () => {
@@ -261,11 +279,11 @@ describe('stdlib capability baseline', () => {
 		const sub = readFileSync(join(STD, 'net', 'http.rnx'), 'utf8');
 		assert.deepEqual(detectCapabilityUse([{ name: 'src/http.rnx', text: sub }]), []);
 		for (const [name, heads] of got) {
-			if (name === 'fs') assert.deepEqual(heads, ['unsafe'], name);
+			if (name === 'fs') assert.deepEqual(heads, ['raw-pointers'], name);
 			else if (name === 'io') assert.deepEqual(heads, ['env', 'term'], name);
 			else if (name === 'log') assert.deepEqual(heads, ['env', 'term'], name);
 			else if (name === 'process') assert.deepEqual(heads, ['env'], name);
-			else if (name === 'app') assert.deepEqual(heads, ['env', 'fs', 'term', 'unsafe'], name);
+			else if (name === 'app') assert.deepEqual(heads, ['env', 'fs', 'raw-pointers', 'term'], name);
 			else assert.deepEqual(heads, [], name);
 		}
 	});

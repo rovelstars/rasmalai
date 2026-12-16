@@ -13,7 +13,15 @@ describe('splitPermission', () => {
 			domain: 'net:http',
 			arg: 'example.com'
 		});
-		assert.deepEqual(splitPermission('sys:exec:ffmpeg'), { domain: 'sys:exec', arg: 'ffmpeg' });
+		assert.deepEqual(splitPermission('process:spawn:ffmpeg'), {
+			domain: 'process:spawn',
+			arg: 'ffmpeg'
+		});
+		assert.deepEqual(splitPermission('net:listen:127.0.0.1:*'), {
+			domain: 'net:listen',
+			arg: '127.0.0.1:*'
+		});
+		assert.deepEqual(splitPermission('c-ffi:sqlite3'), { domain: 'c-ffi', arg: 'sqlite3' });
 		assert.deepEqual(splitPermission('env:read:HOME'), { domain: 'env:read', arg: 'HOME' });
 		assert.deepEqual(splitPermission('env:read:*'), { domain: 'env:read', arg: '*' });
 	});
@@ -26,19 +34,33 @@ describe('splitPermission', () => {
 		for (const bare of [
 			'fs:delegated',
 			'net:delegated',
-			'unsafe:ffi',
-			'unsafe:raw_memory',
+			'net:resolve',
+			'clock',
+			'random',
+			'raw-pointers',
+			'native-host',
 			'term:write',
 			'term:read',
-			'term:raw',
-			'env:dump'
+			'term:raw'
 		]) {
 			assert.deepEqual(splitPermission(bare), { domain: bare, arg: '' });
 		}
 	});
 
 	it('rejects malformed and unknown permissions', () => {
-		for (const bad of ['', 'bogus', 'bogus:cap', 'fs:read', 'native:zlib', 'term:write:x', 'fs:run:/x']) {
+		for (const bad of [
+			'',
+			'bogus',
+			'bogus:cap',
+			'fs:read',
+			'native:zlib',
+			'term:write:x',
+			'fs:run:/x',
+			'unsafe:ffi',
+			'unsafe:raw_memory',
+			'sys:exec:ffmpeg',
+			'env:dump'
+		]) {
 			assert.throws(() => splitPermission(bad), /malformed|unknown/);
 		}
 	});
@@ -46,7 +68,7 @@ describe('splitPermission', () => {
 	it('covers every domain head it can return', () => {
 		const domains: Set<string> = new Set(CAPABILITY_DOMAINS);
 		assert.equal(domains.size, CAPABILITY_DOMAINS.length);
-		for (const d of ['fs:read', 'net:http', 'sys:exec', 'env:read', 'unsafe:ffi', 'term:write']) {
+		for (const d of ['fs:read', 'net:http', 'net:listen', 'process:spawn', 'env:read', 'c-ffi', 'term:write', 'raw-pointers', 'native-host']) {
 			assert.ok(domains.has(d), d);
 		}
 	});

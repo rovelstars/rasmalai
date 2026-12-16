@@ -4,9 +4,10 @@
 	import { escapeRnxHtml } from '$lib/aura/rnx-captures';
 	import { highlightRnxLines } from '$lib/aura/rnx-treesitter';
 
-	const CW = 8;
-	const CH = 16;
-	const FONT = 13;
+	const FONT = 14;
+	let cw = 8;
+	let ch = 17;
+	let scale = 1;
 	const MONO = '"JetBrains Mono", ui-monospace, monospace';
 
 	interface Scene {
@@ -67,6 +68,7 @@
 
 	let canvas: HTMLCanvasElement;
 	let host: HTMLDivElement;
+	let textHost: HTMLDivElement;
 
 	function plainLine(text: string): string {
 		return `<span class="text-aura-text">${escapeRnxHtml(text)}</span>`;
@@ -163,9 +165,68 @@
 
 	let geo: Geo;
 
+	function calibrate() {
+		if (!ctx) return;
+		ctx.font = `600 ${FONT}px ${MONO}`;
+		cw = ctx.measureText('MMMMMMMMMM').width / 10;
+		ch = Math.ceil(FONT * 1.2);
+	}
+
+	function snap(v: number) {
+		return Math.round(v * scale) / scale;
+	}
+
+	function thick() {
+		return Math.max(1, Math.round(scale)) / scale;
+	}
+
+	function rect(x0: number, y0: number, x1: number, y1: number, color: string, alpha: number) {
+		if (!ctx || alpha <= 0.012) return;
+		ctx.globalAlpha = Math.min(1, alpha);
+		ctx.fillStyle = color;
+		const sx = snap(x0);
+		const sy = snap(y0);
+		ctx.fillRect(sx, sy, snap(x1) - sx, snap(y1) - sy);
+	}
+
+	function hDash(c: number, r: number, n: number, color: string, alpha: number) {
+		if (!ctx || alpha <= 0.012 || n <= 0) return;
+		const cy = r * ch + ch / 2;
+		const th = thick();
+		for (let i = 0; i < n; i++) {
+			const x = (c + i) * cw;
+			rect(x + cw * 0.18, cy - th / 2, x + cw * 0.82, cy + th / 2, color, alpha);
+		}
+	}
+
+	function vSeg(c: number, r: number, color: string, alpha: number) {
+		if (!ctx || alpha <= 0.012) return;
+		const cx = c * cw + cw / 2;
+		const th = thick();
+		rect(cx - th / 2, r * ch + ch * 0.19, cx + th / 2, r * ch + ch * 0.81, color, alpha);
+	}
+
+	function dotPx(c: number, r: number, color: string, alpha: number) {
+		if (!ctx || alpha <= 0.012) return;
+		const s = Math.max(2, Math.round(2 * scale)) / scale;
+		const cx = c * cw + cw / 2;
+		const cy = r * ch + ch / 2;
+		rect(cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2, color, alpha);
+	}
+
+	function plusMark(c: number, r: number, color: string, alpha: number) {
+		if (!ctx || alpha <= 0.012) return;
+		const cx = c * cw + cw / 2;
+		const cy = r * ch + ch / 2;
+		const arm = cw * 0.95;
+		const th = thick();
+		rect(cx - arm / 2, cy - th / 2, cx + arm / 2, cy + th / 2, color, alpha);
+		rect(cx - th / 2, cy - arm / 2, cx + th / 2, cy + arm / 2, color, alpha);
+	}
+
 	function measure(): Geo {
-		const cols = Math.max(26, Math.floor(width / CW));
-		const rows = Math.max(14, Math.floor(height / CH));
+		const cols = Math.max(26, Math.floor(width / cw));
+		const rows = Math.max(14, Math.floor(height / ch));
 		const gutter = 2;
 		const panelX = gutter;
 		const panelW = cols - gutter * 2;
@@ -212,28 +273,79 @@
 		return geo.heapTop + index * geo.slotH;
 	}
 
-	function put(c: number, r: number, ch: string, color: string, alpha: number) {
-		if (!ctx || alpha <= 0.012 || c < 0 || r < 0 || c >= geo.cols || r >= geo.rows) return;
-		ctx.globalAlpha = Math.min(1, alpha);
-		ctx.fillStyle = color;
-		ctx.fillText(ch, c * CW, r * CH + CH / 2 + 1);
-	}
-
 	type CellPut = (c: number, r: number, ch: string, color: string, alpha: number) => void;
 
-	function txt(c: number, r: number, s: string, color: string, alpha: number, over?: CellPut) {
-		for (let i = 0; i < s.length; i++) {
-			if (over) over(c + i, r, s[i], color, alpha);
-			else put(c + i, r, s[i], color, alpha);
+	interface TextRun {
+		c: number;
+		r: number;
+		text: string;
+		color: string;
+		alpha: number;
+	}
+
+	let frameRuns: TextRun[] = [];
+	let pool: HTMLSpanElement[] = [];
+
+	function textRun(c: number, r: number, text: string, color: string, alpha: number) {
+		if (alpha <= 0.012 || text.length === 0 || c < 0 || r < 0 || c >= geo.cols || r >= geo.rows) return;
+		frameRuns.push({ c, r, text, color, alpha: Math.min(1, alpha) });
+	}
+
+	function flushText() {
+		if (!textHost) return;
+		const merged: TextRun[] = [];
+		for (const runItem of frameRuns) {
+			const last = merged[merged.length - 1];
+			if (
+				last &&
+				last.r === runItem.r &&
+				last.c + last.text.length === runItem.c &&
+				last.color === runItem.color &&
+				last.alpha === runItem.alpha
+			) {
+				last.text += runItem.text;
+			} else {
+				merged.push({ ...runItem });
+			}
 		}
+		for (let i = 0; i < merged.length; i++) {
+			const item = merged[i];
+			let span = pool[i];
+			if (!span) {
+				span = document.createElement('span');
+				span.style.lineHeight = '1';
+				pool[i] = span;
+				textHost.appendChild(span);
+			}
+			const left = `${item.c * cw}px`;
+			const top = `${item.r * ch + ch / 2}px`;
+			if (span.textContent !== item.text) span.textContent = item.text;
+			if (span.style.left !== left) span.style.left = left;
+			if (span.style.top !== top) span.style.top = top;
+			if (span.style.color !== item.color) span.style.color = item.color;
+			const op = String(item.alpha);
+			if (span.style.opacity !== op) span.style.opacity = op;
+			if (span.style.display !== 'block') span.style.display = 'block';
+		}
+		for (let i = merged.length; i < pool.length; i++) {
+			if (pool[i].style.display !== 'none') pool[i].style.display = 'none';
+		}
+	}
+
+	function txt(c: number, r: number, s: string, color: string, alpha: number, over?: CellPut) {
+		if (!over) {
+			textRun(c, r, s, color, alpha);
+			return;
+		}
+		for (let i = 0; i < s.length; i++) over(c + i, r, s[i], color, alpha);
 	}
 
 	function txtRight(end: number, r: number, s: string, color: string, alpha: number, over?: CellPut) {
 		txt(end - s.length, r, s, color, alpha, over);
 	}
 
-	function rule(c: number, r: number, n: number, color: string, alpha: number, ch = '-') {
-		for (let i = 0; i < n; i++) put(c + i, r, ch, color, alpha);
+	function rule(c: number, r: number, n: number, color: string, alpha: number) {
+		hDash(c, r, Math.max(0, n), color, alpha);
 	}
 
 	function clamp01(v: number) {
@@ -256,41 +368,41 @@
 		const y0 = g.panelTop;
 		const y1 = g.panelBottom;
 
-		put(x, y0, '+', palette.rule, 0.72);
-		put(x + w - 1, y0, '+', palette.rule, 0.72);
-		put(x, y1, '+', palette.rule, 0.72);
-		put(x + w - 1, y1, '+', palette.rule, 0.72);
+		plusMark(x, y0, palette.rule, 0.72);
+		plusMark(x + w - 1, y0, palette.rule, 0.72);
+		plusMark(x, y1, palette.rule, 0.72);
+		plusMark(x + w - 1, y1, palette.rule, 0.72);
 		rule(x + 1, y0, w - 2, palette.rule, 0.38);
 		rule(x + 1, y1, w - 2, palette.rule, 0.38);
 		for (let r = y0 + 1; r < y1; r++) {
-			put(x, r, '|', palette.rule, 0.3);
-			put(x + w - 1, r, '|', palette.rule, 0.24);
+			vSeg(x, r, palette.rule, 0.3);
+			vSeg(x + w - 1, r, palette.rule, 0.24);
 		}
 
 		const sep2 = g.heapTop - 1;
 		rule(x + 1, sep2, g.leftW - 2, palette.rule, 0.3);
-		put(x + g.leftW - 1, sep2, '+', palette.rule, 0.5);
+		plusMark(x + g.leftW - 1, sep2, palette.rule, 0.5);
 
 		for (let i = 1; i < g.slots; i++) {
 			const r = slotRow(i) - 1;
 			rule(x + 1, r, g.leftW - 2, palette.rule, 0.22);
-			put(x + g.leftW - 1, r, '+', palette.rule, 0.45);
+			plusMark(x + g.leftW - 1, r, palette.rule, 0.45);
 		}
 
 		for (let r = g.heapTop; r < g.panelBottom; r++) {
-			for (let c = x + 2; c < x + g.leftW - 2; c += 2) put(c, r, '.', palette.faint, 0.11);
+			for (let c = x + 2; c < x + g.leftW - 2; c += 2) dotPx(c, r, palette.faint, 0.11);
 		}
 
 		if (g.split) {
 			const dx = g.divX;
-			for (let r = g.panelTop + 1; r < g.panelBottom; r++) put(dx, r, '|', palette.rule, 0.3);
+			for (let r = g.panelTop + 1; r < g.panelBottom; r++) vSeg(dx, r, palette.rule, 0.3);
 		}
 	}
 
 	function heading(row: number, label: string, note: string) {
 		const g = geo;
-		txt(g.panelX + 2, row, label, palette.faint, 0.72);
-		if (note) txtRight(g.panelX + g.leftW - 3, row, note, palette.faint, 0.52);
+		txt(g.panelX + 2, row, label, palette.faint, 1.0);
+		if (note) txtRight(g.panelX + g.leftW - 3, row, note, palette.faint, 0.85);
 	}
 
 	interface Entry {
@@ -304,21 +416,21 @@
 	function drawLog(entries: Entry[], u: number) {
 		const g = geo;
 		if (!g.split) return;
-		txt(g.logX, g.panelTop + 1, 'events', palette.faint, 0.62);
+		txt(g.logX, g.panelTop + 1, 'events', palette.faint, 0.95);
 		const live = entries.filter((e) => u >= e.at);
-		txtRight(g.panelX + g.panelW - 3, g.panelTop + 1, String(live.length), palette.faint, 0.36);
+		txtRight(g.panelX + g.panelW - 3, g.panelTop + 1, String(live.length), palette.faint, 0.7);
 		const rows = g.panelBottom - g.panelTop - 3;
 		const shown = live.slice(-rows);
 		const wide = g.logW >= 27;
 		shown.forEach((e, i) => {
 			const y = g.panelTop + 2 + i;
 			const fresh = clamp01((u - e.at) / 0.03);
-			txt(g.logX, y, e.op, e.tone, 0.85 * fresh);
+			txt(g.logX, y, e.op, e.tone, fresh);
 			if (wide) {
-				txt(g.logX + 10, y, e.addr, palette.ink2, 0.7 * fresh);
-				txt(g.logX + 18, y, e.note, palette.faint, 0.7 * fresh);
+				txt(g.logX + 10, y, e.addr, palette.ink2, 0.95 * fresh);
+				txt(g.logX + 18, y, e.note, palette.faint, 0.85 * fresh);
 			} else {
-				txt(g.logX + 9, y, e.note, palette.ink2, 0.62 * fresh);
+				txt(g.logX + 9, y, e.note, palette.ink2, 0.9 * fresh);
 			}
 		});
 	}
@@ -344,15 +456,13 @@
 			if (b.alpha <= 0.02) return;
 			const y = g.localsTop + i;
 			const dead = b.struck > 0;
-			txt(colName, y, b.name, dead ? palette.faint : palette.ink2, b.alpha * (dead ? 0.45 : 0.92));
+			txt(colName, y, b.name, dead ? palette.faint : palette.ink2, b.alpha * (dead ? 0.6 : 1.0));
 			if (dead) rule(colName, y, b.name.length, palette.red, b.alpha * b.struck * 0.5);
 			const tone = b.dotted ? palette.cyan : palette.purple;
 			const glyph = b.dotted ? ':' : '-';
-			for (let c = colArrow; c < colArrow + 3; c++) {
-				put(c, y, glyph, tone, b.alpha * (dead ? 0.14 : 0.55));
-			}
-			put(colArrow + 3, y, '>', tone, b.alpha * (dead ? 0.14 : 0.85));
-			const valueAlpha = b.alpha * (dead ? 0.3 : 0.95);
+			txt(colArrow, y, glyph.repeat(3), tone, b.alpha * (dead ? 0.2 : 0.85));
+			txt(colArrow + 3, y, '>', tone, b.alpha * (dead ? 0.2 : 1.0));
+			const valueAlpha = b.alpha * (dead ? 0.45 : 1.0);
 			const flash = b.flash ?? 0;
 			if (flash > 0) {
 				txt(colTarget, y, b.target, tone, valueAlpha * (1 - flash));
@@ -360,7 +470,7 @@
 			} else {
 				txt(colTarget, y, b.target, tone, valueAlpha);
 			}
-			if (g.wide) txt(colType, y, b.type, palette.faint, b.alpha * (dead ? 0.25 : 0.7));
+			if (g.wide) txt(colType, y, b.type, palette.faint, b.alpha * (dead ? 0.4 : 0.9));
 		});
 	}
 
@@ -385,42 +495,40 @@
 		const left = x0 + 8;
 
 		if (!b) {
-			txt(x0, y, addr, palette.faint, 0.5);
-			txt(left, y, 'free', palette.faint, 0.46);
-			if (freed) txtRight(right, y, freed, palette.faint, 0.4);
+			txt(x0, y, addr, palette.faint, 0.8);
+			txt(left, y, 'free', palette.faint, 0.75);
+			if (freed) txtRight(right, y, freed, palette.faint, 0.7);
 			for (let r = y + 1; r < y + g.slotH; r++) {
-				for (let c = x0; c < right; c += 2) put(c, r, '.', palette.faint, 0.24);
+				for (let c = x0; c < right; c += 2) dotPx(c, r, palette.faint, 0.24);
 			}
 			return;
 		}
 
 		const d = b.dissolve;
 		const wipe = d > 0 ? x0 + (right - x0) - Math.ceil((right - x0) * ease(d)) : 1e9;
-		const over: CellPut = (c, r, ch, colour, alpha) => {
+		const over: CellPut = (c, r, glyph, colour, alpha) => {
 			if (c >= wipe) {
-				if (d > 0) put(c, r, (c + r) % 5 === 0 ? ':' : '.', palette.faint, 0.22 * (1 - d));
+				if (d > 0) dotPx(c, r, palette.faint, 0.22 * (1 - d));
 				return;
 			}
-			put(c, r, ch, colour, alpha);
+			textRun(c, r, glyph, colour, alpha);
 		};
 
 		const dim = b.alpha * (d > 0 ? 1 - d * 0.7 : 1);
 
-		txt(x0, y, b.addr, palette.faint, dim * 0.8, over);
-		txt(left, y, b.type, palette.ink2, dim * 0.95, over);
-		txtRight(right - 2, y, 'rc', palette.faint, dim * 0.6, over);
+		txt(x0, y, b.addr, palette.faint, dim * 0.95, over);
+		txt(left, y, b.type, palette.ink2, dim, over);
+		txtRight(right - 2, y, 'rc', palette.faint, dim * 0.85, over);
 		txtRight(right, y, String(b.rc ?? 0), b.rc === 0 ? palette.red : palette.purple, dim, over);
 		txt(left, y + 1, b.detail, palette.ink, dim, over);
-		if (b.size) txtRight(right, y + 1, b.size, palette.faint, dim * 0.6, over);
+		if (b.size) txtRight(right, y + 1, b.size, palette.faint, dim * 0.85, over);
 		if (d > 0.3) {
-			txt(left, y + 2, 'deinit - bytes returned', palette.green, clamp01((d - 0.3) * 2.4), over);
+			txt(left, y + 2, 'deinit - bytes returned', palette.green, clamp01((d - 0.3) * 3.2), over);
 		} else {
-			if (g.slotH >= 4) txt(left, y + 2, b.meta, palette.faint, dim * 0.75, over);
-			if (g.slotH >= 5 && b.owners) txt(left, y + 3, b.owners, palette.muted, dim * 0.6, over);
+			if (g.slotH >= 4) txt(left, y + 2, b.meta, palette.faint, dim * 0.9, over);
+			if (g.slotH >= 5 && b.owners) txt(left, y + 3, b.owners, palette.muted, dim * 0.85, over);
 		}
-		if (b.hot > 0) {
-			for (let c = x0; c < right; c++) put(c, y, '-', palette.purple, b.hot * 0.16);
-		}
+		if (b.hot > 0) hDash(x0, y, Math.max(0, right - x0), palette.purple, b.hot * 0.16);
 	}
 
 	function pulse(row: number, from: number, to: number, t: number, glyph: string, color: string) {
@@ -428,33 +536,33 @@
 		const lo = Math.min(from, to);
 		const hi = Math.max(from, to) - glyph.length + 1;
 		const c = Math.max(lo, Math.min(hi, Math.round(from + (to - from) * ease(t))));
-		txt(c, row, glyph, color, Math.sin(Math.PI * t) * 0.95);
+		txt(c, row, glyph, color, Math.sin(Math.PI * t));
 	}
 
 	function drawRails(s: Scene) {
 		const g = geo;
 		if (!g.wide) {
-			if (g.railY < g.rows) txt(g.panelX + 2, g.railY, '4 backends - one output', palette.cyan, 0.5);
-			if (g.tickY < g.rows) txt(g.panelX + 2, g.tickY, 'no collector - 0 pauses', palette.faint, 0.45);
+			if (g.railY < g.rows) txt(g.panelX + 2, g.railY, '4 backends - one output', palette.cyan, 0.85);
+			if (g.tickY < g.rows) txt(g.panelX + 2, g.tickY, 'no collector - 0 pauses', palette.faint, 0.75);
 			return;
 		}
 		if (g.railY >= g.rows) return;
-		txt(g.panelX + 2, g.railY, 'lir', palette.faint, 0.5);
+		txt(g.panelX + 2, g.railY, 'lir', palette.faint, 0.85);
 		let c = g.panelX + 6;
 		const width = g.panelX + g.panelW - 2;
 		for (const op of s.lir.split('   ')) {
 			if (c + op.length >= width) break;
-			txt(c, g.railY, op, palette.cyan, 0.44);
+			txt(c, g.railY, op, palette.cyan, 0.9);
 			c += op.length + 3;
 		}
 		if (g.tickY >= g.rows) return;
 		let x = g.panelX + 2;
-		txt(x, g.tickY, 'same program', palette.faint, 0.42);
+		txt(x, g.tickY, 'same program', palette.faint, 0.85);
 		x += 14;
 		for (const label of ['interp', 'cranelift', 'llvm', 'aot']) {
 			if (x + label.length + 4 >= width) break;
-			txt(x, g.tickY, label, palette.muted, 0.5);
-			txt(x + label.length + 1, g.tickY, 'ok', palette.green, 0.62);
+			txt(x, g.tickY, label, palette.muted, 0.85);
+			txt(x + label.length + 1, g.tickY, 'ok', palette.green, 0.95);
 			x += label.length + 6;
 		}
 	}
@@ -681,10 +789,8 @@
 
 	function draw() {
 		if (!ctx || width === 0 || height === 0) return;
+		frameRuns = [];
 		ctx.clearRect(0, 0, width, height);
-		ctx.font = `500 ${FONT}px ${MONO}`;
-		ctx.textAlign = 'left';
-		ctx.textBaseline = 'middle';
 		ctx.globalAlpha = 1;
 
 		const { index, u } = locate(clock);
@@ -693,19 +799,37 @@
 		else drawSceneTwo(u);
 		drawRails(SCENES[index]);
 		ctx.globalAlpha = 1;
+		flushText();
 	}
 
 	function onResize() {
 		if (!canvas || !host) return;
-		const rect = host.getBoundingClientRect();
-		dpr = Math.min(window.devicePixelRatio || 1, 2);
+		const rect = canvas.getBoundingClientRect();
+		if (rect.width === 0 || rect.height === 0) return;
+		dpr = window.devicePixelRatio || 1;
 		width = rect.width;
 		height = rect.height;
-		canvas.width = Math.round(width * dpr);
-		canvas.height = Math.round(height * dpr);
-		ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+		canvas.width = Math.round(rect.width * dpr);
+		canvas.height = Math.round(rect.height * dpr);
+		ctx?.setTransform(canvas.width / rect.width, 0, 0, canvas.height / rect.height, 0, 0);
+		scale = canvas.width / rect.width;
+		if (textHost) textHost.style.font = `600 ${FONT}px ${MONO}`;
+		calibrate();
 		geo = measure();
 		draw();
+	}
+
+	let dprQuery: MediaQueryList | null = null;
+
+	function onDprChange() {
+		watchDpr();
+		onResize();
+	}
+
+	function watchDpr() {
+		dprQuery?.removeEventListener('change', onDprChange);
+		dprQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+		dprQuery.addEventListener('change', onDprChange);
 	}
 
 	function tick(now: number) {
@@ -787,6 +911,7 @@
 		reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 		resizeObserver = new ResizeObserver(onResize);
 		resizeObserver.observe(host);
+		resizeObserver.observe(canvas);
 		themeObserver = new MutationObserver(() => {
 			palette = readPalette();
 			draw();
@@ -795,7 +920,12 @@
 			attributes: true,
 			attributeFilter: ['class']
 		});
+		document.fonts
+			.load(`600 ${FONT}px "JetBrains Mono"`)
+			.then(() => onResize())
+			.catch(() => onResize());
 		document.fonts.ready.then(onResize).catch(() => onResize());
+		watchDpr();
 		onResize();
 		playing = !reduced;
 		if (reduced) clock = 7.2;
@@ -817,6 +947,7 @@
 		else draw();
 		return () => {
 			stop();
+			dprQuery?.removeEventListener('change', onDprChange);
 			resizeObserver?.disconnect();
 			themeObserver?.disconnect();
 			intersectionObserver?.disconnect();
@@ -865,6 +996,7 @@
 
 	<div class="field-box" bind:this={host}>
 		<canvas bind:this={canvas} aria-hidden="true"></canvas>
+		<div class="field-text" bind:this={textHost} aria-hidden="true"></div>
 	</div>
 
 	<figcaption class="field-caption">
@@ -984,14 +1116,14 @@
 		width: 28px;
 		height: 28px;
 		flex-shrink: 0;
-		border: 1px solid var(--color-rule);
+		border: 1px solid transparent;
 		border-radius: var(--radius-sm);
 		color: var(--color-muted);
-		background: var(--color-paper-2);
+		background: transparent;
 	}
 
 	.field-tool:hover {
-		border-color: var(--color-rule-strong);
+		background: rgb(var(--aura-text) / 0.07);
 		color: var(--color-ink);
 	}
 
@@ -1009,6 +1141,21 @@
 		display: block;
 		width: 100%;
 		height: 100%;
+	}
+
+	.field-text {
+		position: absolute;
+		inset: 0;
+		overflow: hidden;
+		pointer-events: none;
+	}
+
+	.field-text :global(span) {
+		position: absolute;
+		display: block;
+		transform: translateY(-50%);
+		white-space: pre;
+		letter-spacing: 0;
 	}
 
 	.field-caption {

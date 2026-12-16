@@ -197,6 +197,7 @@ export const STDLIB = [
 	'os',
 	'testing',
 	'web',
+	'webserver',
 	'net',
 	'json',
 	'regex',
@@ -205,7 +206,9 @@ export const STDLIB = [
 	'uefi',
 	'wasi',
 	'ui',
-	'app'
+	'app',
+	'alloc',
+	'freestanding'
 ];
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any

@@ -221,7 +221,7 @@ import {
 		padding: var(--space-md) var(--space-lg);
 		font-family: var(--font-mono);
 		font-size: var(--text-xs);
-		line-height: 1.9;
+		line-height: var(--leading-code);
 	}
 
 	.line {

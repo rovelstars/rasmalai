@@ -110,7 +110,7 @@
 		})();
 		function global(e: KeyboardEvent) {
 			const mod = e.metaKey || e.ctrlKey;
-			if ((mod && e.key.toLowerCase() === 'k') || (e.key === '/' && !open)) {
+			if ((mod && !e.shiftKey && e.key.toLowerCase() === 'k') || (e.key === '/' && !open)) {
 				if (e.key === '/' && isTypingTarget(e.target)) return;
 				e.preventDefault();
 				open = true;
@@ -167,7 +167,7 @@
 		role="presentation"
 	>
 		<div
-			class="panel modal-pop max-h-[80vh] w-full max-w-2xl overflow-hidden bg-aura-bg"
+			class="panel search-modal modal-pop max-h-[80vh] w-full max-w-2xl overflow-hidden bg-aura-bg"
 			role="dialog"
 			tabindex="-1"
 			aria-modal="true"
@@ -180,7 +180,7 @@
 					bind:this={input}
 					bind:value={query}
 					placeholder="Search the manual, guide, packages and API"
-					class="w-full bg-transparent py-4 text-[15px] text-aura-text outline-none placeholder:text-aura-faint"
+					class="search-input w-full bg-transparent py-4 text-[15px] text-aura-text outline-none placeholder:text-aura-faint"
 					aria-label="Search query"
 				/>
 				<kbd class="search-key shrink-0">esc</kbd>
@@ -241,6 +241,45 @@
 	.search-trigger:hover {
 		border-color: var(--color-rule-strong);
 		color: var(--color-ink);
+	}
+
+	.search-trigger:focus-visible {
+		outline: none;
+		box-shadow:
+			0 0 0 2px var(--color-paper),
+			0 0 0 4px var(--color-warn);
+	}
+
+	.search-trigger svg {
+		display: block;
+		flex-shrink: 0;
+		stroke: currentColor;
+	}
+
+	.search-input {
+		border-radius: var(--radius-sm);
+		padding-inline: var(--space-xs);
+	}
+
+	.search-input:focus-visible {
+		outline: none;
+		background: rgb(var(--aura-text) / 0.04);
+		box-shadow:
+			0 0 0 3px rgb(var(--aura-purple) / 0.22),
+			inset 0 0 0 1px var(--color-rule-strong);
+	}
+
+	.search-modal :focus-visible {
+		outline: none;
+		box-shadow:
+			0 0 0 2px var(--color-paper),
+			0 0 0 4px rgb(var(--aura-purple) / 0.55);
+	}
+
+	.search-modal .search-input:focus-visible {
+		box-shadow:
+			0 0 0 3px rgb(var(--aura-purple) / 0.22),
+			inset 0 0 0 1px var(--color-rule-strong);
 	}
 
 	@media (min-width: 1024px) {

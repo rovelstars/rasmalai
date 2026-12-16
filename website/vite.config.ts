@@ -1,5 +1,6 @@
 import adapter from '@sveltejs/adapter-cloudflare';
 import { sveltekit } from '@sveltejs/kit/vite';
+import { wraith } from 'wraithterm/vite';
 import { defineConfig, type Plugin } from 'vite';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -52,6 +53,7 @@ function compiledWasm(): Plugin {
 
 export default defineConfig({
 	plugins: [
+		wraith(),
 		compiledWasm(),
 		sveltekit({
 			compilerOptions: {

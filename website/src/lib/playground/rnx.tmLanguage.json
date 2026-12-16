@@ -1,0 +1,199 @@
+{
+	"$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+	"name": "rasmalai",
+	"aliases": [
+		"rnx"
+	],
+	"scopeName": "source.rnx",
+	"patterns": [
+		{
+			"name": "comment.documentation.rnx",
+			"match": "///.*$"
+		},
+		{
+			"name": "comment.documentation.rnx",
+			"match": "//[!/].*$"
+		},
+		{
+			"name": "comment.documentation.rnx",
+			"begin": "/\\*\\*",
+			"end": "\\*/"
+		},
+		{
+			"name": "comment.block.rnx",
+			"begin": "/\\*",
+			"end": "\\*/"
+		},
+		{
+			"name": "comment.line.double-slash.rnx",
+			"match": "//.*$"
+		},
+		{
+			"match": "(#)(\\[)?([A-Za-z_][A-Za-z0-9_.]*)",
+			"name": "meta.attribute.rnx",
+			"captures": {
+				"1": {
+					"name": "punctuation.definition.attribute.rnx"
+				},
+				"3": {
+					"name": "entity.name.function.attribute.rnx"
+				}
+			}
+		},
+		{
+			"name": "string.quoted.double.rnx",
+			"begin": "\"",
+			"end": "\"",
+			"patterns": [
+				{
+					"name": "constant.character.escape.rnx",
+					"match": "\\\\."
+				},
+				{
+					"name": "string.special.interpolation.rnx",
+					"begin": "\\$\\{",
+					"end": "\\}",
+					"patterns": [
+						{
+							"include": "$self"
+						}
+					]
+				}
+			]
+		},
+		{
+			"match": "\\b(0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9]+)?)\\b",
+			"name": "constant.numeric.rnx"
+		},
+		{
+			"match": "\\b(true|false)\\b",
+			"name": "constant.language.boolean.rnx"
+		},
+		{
+			"match": "\\bnull\\b",
+			"name": "constant.language.null.rnx"
+		},
+		{
+			"match": "\\b(this|super)\\b",
+			"name": "variable.language.rnx"
+		},
+		{
+			"match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+			"name": "meta.function.rnx",
+			"captures": {
+				"1": {
+					"name": "keyword.declaration.rnx"
+				},
+				"2": {
+					"name": "entity.name.function.rnx"
+				}
+			}
+		},
+		{
+			"match": "\\b(class|struct|record|trait|interface|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+			"name": "meta.type.rnx",
+			"captures": {
+				"1": {
+					"name": "keyword.declaration.rnx"
+				},
+				"2": {
+					"name": "entity.name.type.rnx"
+				}
+			}
+		},
+		{
+			"match": "\\b(import|from|export)\\b",
+			"name": "keyword.control.import.rnx"
+		},
+		{
+			"match": "\\b(if|else|while|for|in|switch|case|default|return|break|continue|pass|fallthrough|async|await|defer|throw|throws|try|catch|finally|guard|do|is|unsafe|as)\\b",
+			"name": "keyword.control.rnx"
+		},
+		{
+			"match": "\\b(test|bench)\\b",
+			"name": "keyword.special.rnx"
+		},
+		{
+			"match": "\\b(pub|public|private|static|fn|let|const|class|struct|record|trait|interface|extension|enum|with|extends|native|runtime|decay|new)\\b",
+			"name": "keyword.declaration.rnx"
+		},
+		{
+			"match": "\\b(init|deinit|onReload)\\s*\\(",
+			"name": "meta.function-call.rnx",
+			"captures": {
+				"1": {
+					"name": "entity.name.function.rnx"
+				}
+			}
+		},
+		{
+			"match": "\\b(Any|Array|Bool|FastFloat|Float|GenRef|Int|Map|Option|Result|Set|String|Vec2|Vec4f|Vec4i|Void)\\b",
+			"name": "support.type.builtin.rnx"
+		},
+		{
+			"match": "([A-Za-z_][A-Za-z0-9_]*)(!)",
+			"name": "support.function.macro.rnx",
+			"captures": {
+				"1": {
+					"name": "entity.name.function.macro.rnx"
+				},
+				"2": {
+					"name": "punctuation.definition.macro.rnx"
+				}
+			}
+		},
+		{
+			"match": "(\\.)([A-Z][A-Za-z0-9_]*)",
+			"name": "meta.constructor.rnx",
+			"captures": {
+				"1": {
+					"name": "punctuation.accessor.rnx"
+				},
+				"2": {
+					"name": "entity.name.type.constructor.rnx"
+				}
+			}
+		},
+		{
+			"match": "(\\.)([A-Za-z_][A-Za-z0-9_]*)",
+			"name": "meta.member.rnx",
+			"captures": {
+				"1": {
+					"name": "punctuation.accessor.rnx"
+				},
+				"2": {
+					"name": "variable.other.property.rnx"
+				}
+			}
+		},
+		{
+			"match": "\\b([A-Z][A-Za-z0-9_]*)\\b",
+			"name": "entity.name.type.rnx"
+		},
+		{
+			"match": "\\b([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+			"name": "support.function.call.rnx",
+			"captures": {
+				"1": {
+					"name": "support.function.rnx"
+				}
+			}
+		},
+		{
+			"match": "=>|\\?\\?|\\?\\.|\\.\\.\\.?|\\.\\.=",
+			"name": "keyword.operator.arrow.rnx"
+		},
+		{
+			"match": "==|!=|<=|>=|&&|\\|\\||<<|>>|>>>|\\+=|-=|\\*=|/=|%=|<<=|>>=|>>>=|\\+\\+|--|\\+|-|\\*|/|%|!|~|&|\\||\\^|\\?",
+			"name": "keyword.operator.rnx"
+		},
+		{
+			"match": "\\(|\\)|\\{|\\}|\\[|\\]",
+			"name": "punctuation.bracket.rnx"
+		},
+		{
+			"match": "[,;.:]",
+			"name": "punctuation.delimiter.rnx"
+		}
+	]
+}

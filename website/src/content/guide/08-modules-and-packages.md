@@ -60,6 +60,7 @@ That prints `entries: 1`. Every file pulled in through `import` is declarative-o
 
 Most imports name a module path (`"./util"`, `"@std/fs"`). Two `from` forms declare functions the package does not define:
 
+<!-- rnx-example: expect-error E108 -->
 ```rnx
 import { fn puts(text: String): Int } from native "c";
 import { fn __rnx_clock_mono(): Int } from runtime "time";
@@ -69,7 +70,7 @@ import { fn __rnx_clock_mono(): Int } from runtime "time";
 
 ## The standard library is seeded, not embedded
 
-`@std/` imports resolve from a global cache the installer seeds. Nothing to install by hand, versions pinned automatically. Twenty-five modules ship with the compiler:
+`@std/` imports resolve from a global cache the installer seeds. Nothing to install by hand, versions pinned automatically. Twenty-nine modules ship with the compiler:
 
 | Module | What it holds |
 |---|---|
@@ -88,8 +89,10 @@ import { fn __rnx_clock_mono(): Int } from runtime "time";
 | `@std/random` | Seeded random generation |
 | `@std/env` | Environment variables and `RnxHost` |
 | `@std/testing` | Test helpers |
-| `@std/web` | `URL`, `Headers`, status codes, query strings |
+| `@std/web` | `URL`, `Headers`, status codes, query strings, streams, fetch and fetchStream, DOM core |
+| `@std/webserver` | HTTP/1.1 wire parser, response serializer, streamed bodies, and reactor listener |
 | `@std/json` | `JSON` parsing and stringification |
+| `@std/regex` | Linear-time regular expressions over compiled patterns |
 | `@std/net` | `TcpStream`, `TcpListener`, TLS, DNS |
 | `@std/io` | Terminal streams with pretty-printing, line input, size queries, and raw mode |
 | `@std/log` | Leveled logging macros writing to stderr, filtered by `RNX_LOG` |
@@ -97,6 +100,8 @@ import { fn __rnx_clock_mono(): Int } from runtime "time";
 | `@std/wasi` | Prelude and runtime surface for `wasm32-unknown-wasi` |
 | `@std/ui` | Declarative View values, layout, controls, text, themes, and accessibility |
 | `@std/app` | Native window, frame clock, input, routing, and the headless Driver |
+| `@std/alloc` | `FrameArena` bump allocation and the optional global arena |
+| `@std/freestanding` | Prelude for none targets with no OS packages |
 | `@std/prelude` | Foundation types (auto-imported) |
 
 Each module has a generated reference page under [its module docs](/docs/@std/simd/overview), rendered from the same `/** */` doc comments you write with `rnx doc`. Every registry package gets the same treatment: `/docs/@scope/name/overview` serves the overview, getting-started, and API reference for any published scoped package, std included, and unscoped packages serve the same pages at `/docs/<name>/overview`. Standard library packages also ship `docs/` guides with each release, readable on the same pages and on the package's Guides tab.
@@ -124,6 +129,7 @@ This example is local-only. The browser playground cannot start child processes,
 
 `Project.config` is an `.rnx` module exporting a default object. It declares the package name, version, and entry file. Dependencies use SemVer ranges, local paths, or git pins. The manifest language is the sandboxed subset described in [Packages and Registries](/manual/18-packages-and-registries); programs that read or write the same format at runtime use [`@std/config`](/docs/@std/config/overview):
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: {

@@ -1,7 +1,6 @@
 import { readFileSync, readdirSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { marked } from 'marked';
 import { Language, Parser, Query } from 'web-tree-sitter';
 import { spansFromCaptures, type AuraSpan, type RnxCapture } from '../src/lib/aura/rnx-captures.ts';
 
@@ -33,22 +32,27 @@ function captureSpans(src: string): AuraSpan[] {
 	return spansFromCaptures(src, captures);
 }
 
-function walk(value: unknown, blocks: Set<string>, seen = new Set<object>()): void {
-	if (value === null || value === undefined) return;
-	if (typeof value === 'string') return;
-	if (Array.isArray(value)) {
-		for (const item of value) walk(item, blocks, seen);
-		return;
-	}
-	if (typeof value !== 'object') return;
-	if (seen.has(value)) return;
-	seen.add(value);
-	const record = value as Record<string, unknown>;
-	if (record.type === 'code' && typeof record.text === 'string' && String(record.lang).toLowerCase().split(/\s+/)[0] === 'rnx') {
-		blocks.add(record.text);
-	}
-	for (const key of ['tokens', 'items', 'header', 'rows']) {
-		if (key in record) walk(record[key], blocks, seen);
+function collectRnxFences(src: string, blocks: Set<string>): void {
+	const lines = src.split(/\r?\n/);
+	let i = 0;
+	while (i < lines.length) {
+		const open = /^(\s*)(`{3,}|~{3,})([^`~]*)$/.exec(lines[i]);
+		if (!open) {
+			i += 1;
+			continue;
+		}
+		const marker = open[2];
+		const ch = marker[0];
+		const len = marker.length;
+		const lang = (open[3].trim().split(/\s+/)[0] ?? '').toLowerCase();
+		let j = i + 1;
+		const closeRe = new RegExp(`^\\s*${ch === '`' ? '`' : '~'}{${len},}\\s*$`);
+		while (j < lines.length && !closeRe.test(lines[j])) j += 1;
+		if (lang === 'rnx') {
+			const dedent = new RegExp(`^ {0,${open[1].length}}`);
+			blocks.add(lines.slice(i + 1, j).map((l) => l.replace(dedent, '')).join('\n'));
+		}
+		i = j < lines.length ? j + 1 : j;
 	}
 }
 
@@ -63,7 +67,7 @@ function collectMarkdown(dir: string): void {
 }
 collectMarkdown(content);
 for (const file of markdownFiles) {
-	walk(marked.lexer(readFileSync(file, 'utf8')) as unknown[], blocks);
+	collectRnxFences(readFileSync(file, 'utf8'), blocks);
 }
 
 const blockSpans: Record<string, AuraSpan[]> = {};

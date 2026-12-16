@@ -11,7 +11,43 @@ icon: "Boxes"
 `Node`, and `@std/app` mounts it into the node arena.
 
 ```rnx
-import { Button, Header, List, ListRow, Page, Spacer, Text, TextField, Toolbar, View } from "@std/ui"
+import { Button, Checkbox, Header, List, ListRow, Page, Spacer, Text, TextField, Toolbar, View } from "@std/ui"
+
+class Task {
+    let id: Int
+    let title: String
+    let done: Bool
+    init(id: Int, title: String, done: Bool) {
+        this.id = id
+        this.title = title
+        this.done = done
+    }
+    fn status(): String {
+        if this.done {
+            return "done"
+        }
+        return "open"
+    }
+}
+
+class Tasks {
+    let items: Array<Task> = [new Task(1, "Write docs", false), new Task(2, "Ship app", true)]
+    let draft: String = ""
+    fn openCount(): Int {
+        return this.items.length()
+    }
+    fn clear() {}
+    fn toggle(id: Int) {}
+    fn add() {}
+}
+
+fn TaskRow(task: Task, state: Tasks): View {
+    return ListRow(padding: 10) {
+        Checkbox(task.title, task.done, () => state.toggle(task.id))
+        Spacer()
+        Text(task.status())
+    }.keyed(task.id.toString())
+}
 
 fn TaskScreen(state: Tasks): View {
     return Page(title: "Today", padding: 20, gap: 12) {
@@ -35,7 +71,10 @@ fn TaskScreen(state: Tasks): View {
 
 Start the app with `launchView`:
 
+<!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
+import { App } from "@std/app"
+
 fn Main(): Int {
     let state = new Tasks()
     let app = App.launchView("Today", 480, 360, () => TaskScreen(state))
@@ -71,6 +110,29 @@ The examples use collection blocks from
 Use `keyed` when rows can reorder:
 
 ```rnx
+import { Checkbox, ListRow, Spacer, Text, View } from "@std/ui"
+
+class Task {
+    let id: Int
+    let title: String
+    let done: Bool
+    init(id: Int, title: String, done: Bool) {
+        this.id = id
+        this.title = title
+        this.done = done
+    }
+    fn status(): String {
+        if this.done {
+            return "done"
+        }
+        return "open"
+    }
+}
+
+class Tasks {
+    fn toggle(id: Int) {}
+}
+
 fn TaskRow(task: Task, state: Tasks): View {
     return ListRow(padding: 10) {
         Checkbox(task.title, task.done, () => state.toggle(task.id))
@@ -88,7 +150,9 @@ reordering.
 `DisplayText` uses the `display` text role, 56px by default:
 
 ```rnx
-DisplayText(state.label(), align: Align.end, width: 312)
+import { Align, DisplayText } from "@std/ui"
+
+DisplayText("Quarterly report", align: Align.end, width: 312)
 ```
 
 Text views carry a single style. Set `fontWeight` (100 to 900), `italic`,
@@ -96,6 +160,8 @@ Text views carry a single style. Set `fontWeight` (100 to 900), `italic`,
 before mounting:
 
 ```rnx
+import { Align, Text } from "@std/ui"
+
 let title = Text("Quarterly report", align: Align.start)
 title.fontWeight = 700
 let body = Text("Wrapped paragraph", align: Align.start)
@@ -113,6 +179,9 @@ Inline spans shape one paragraph with mixed styles. Offsets count characters,
 the same way `String.slice` does, and a later span wins on overlap:
 
 ```rnx
+import { Align, FontFamily, RichText, TextDecoration, TextSpan, Theme } from "@std/ui"
+
+let theme = Theme.dark()
 let spans = [
     new TextSpan(0, 4, 700),
     new TextSpan(5, 11, 400, true),
@@ -136,24 +205,39 @@ boundaries.
 carries the face, and the frame packs its id into the text record. Font bytes
 register with the renderer once, not once per frame:
 
+<!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app and the assets/Inter.ttf font file -->
 ```rnx
+import fs from "@std/fs"
 import { App, registerFont } from "@std/app"
-import { Fonts, FontHash, FontSource } from "@std/app/fonts"
-import { FontRegistry, TextSpan } from "@std/ui"
+import { FontFace, FontFamily, FontRegistry, RichText, TextDecoration, TextSpan, View } from "@std/ui"
+
+fn FontDemo(face: FontFace?): View {
+    return RichText("Inter sample", [new TextSpan(0, 5, 400, false, 0.0, -1, FontFamily.sans, TextDecoration.none, face)])
+}
 
 let registry = new FontRegistry()
 let face = registry.register("Inter", fs.readBytes("assets/Inter.ttf").unwrap())
-let app = App.launchView("Fonts", 800, 500, () => FontDemo(face))
-registerFont(face)
+if face != null {
+    let app = App.launchView("Fonts", 800, 500, () => FontDemo(face))
+    registerFont(face)
+}
 ```
 
 `@std/app/fonts` adds a content-addressed cache and provider-neutral sources.
 A `FontSource` names a URL, an optional SHA-256, a license, and a size cap:
 
 ```rnx
+import fs from "@std/fs"
+import { ByteBuffer } from "@std/bytes"
+import { Fonts, FontSource } from "@std/app/fonts"
+import { FontRegistry } from "@std/ui"
+
+let registry = new FontRegistry()
+let path = "assets/Inter.ttf"
+let digest = ""
 let fonts = new Fonts(registry, ".rnx-cache/fonts")
 let source = new FontSource("local", "Inter", 400, false, path, digest, "OFL-1.1")
-let face = fonts.loadSource(source, (url) => fs.readBytes(url).unwrap())
+let face = fonts.loadSource(source, (url: String): ByteBuffer? => fs.readBytes(url).unwrapOr(ByteBuffer.allocate(0)))
 ```
 
 Pinned sources are stored as `<hash>.ttf` and verified on every load. Unpinned
@@ -171,6 +255,8 @@ A span with a `link` URL is a link. Links paint in the theme accent with an
 underline unless the span sets its own color or decoration:
 
 ```rnx
+import { FontFamily, RichText, TextDecoration, TextSpan } from "@std/ui"
+
 let spans = [
     new TextSpan(9, 13, 500, false, 0.0, -1, FontFamily.sans, TextDecoration.none, null, "https://example.test/docs"),
 ]
@@ -189,6 +275,14 @@ name, and the URL as value and description. `Driver.openLink(name)` and MCP
 new value and the adjusted spans, so the app can store both:
 
 ```rnx
+import { RichTextField, TextSpan } from "@std/ui"
+
+class EditorState {
+    let value: String = "Read the docs."
+    let spans: Array<TextSpan> = [new TextSpan(9, 13, 500)]
+}
+
+let state = new EditorState()
 let editor = RichTextField(state.value, state.spans, (value, spans) => {
     state.value = value
     state.spans = spans
@@ -206,22 +300,62 @@ under a pointer, `onLink`, and the accessibility children.
 or screen coordinates.
 
 ```rnx
-let overlay = Overlay {
-    Hud(state)
-    if state.sheetOpen {
-        SheetView(state)
-    }
+import { Inset, Overlay, Page, Text, View } from "@std/ui"
+
+class ScreenState {
+    let sheetOpen: Bool = true
 }
-return Page(padding: 0, gap: 0) {
-    World(state)
-    Inset(overlay, 0, 0, 0, 0)
+
+fn Hud(state: ScreenState): View {
+    return Text("hud")
+}
+
+fn World(state: ScreenState): View {
+    return Text("world")
+}
+
+fn SheetView(state: ScreenState): View {
+    return Text("sheet")
+}
+
+fn Screen(state: ScreenState): View {
+    let overlay = Overlay {
+        Hud(state)
+        if state.sheetOpen {
+            SheetView(state)
+        }
+    }
+    return Page(padding: 0, gap: 0) {
+        World(state)
+        Inset(overlay, 0, 0, 0, 0)
+    }
 }
 ```
 
 Routes can nest. A parent build receives a `RouteMatch` and calls `outlet()` to
 mount the child that matches the remaining path:
 
+<!-- rnx-example: host-example needs the generated parley bridge wrapper for @std/app -->
 ```rnx
+import { Route, RouteMatch, ViewRouter } from "@std/app"
+import { Page, Text, View } from "@std/ui"
+
+fn TasksLayout(m: RouteMatch): View {
+    return Page(title: "Tasks", children: [m.outlet()])
+}
+
+fn TaskList(m: RouteMatch): View {
+    return Text("Tasks")
+}
+
+fn TaskDetail(m: RouteMatch): View {
+    return Text("Task")
+}
+
+fn NotFound(m: RouteMatch): View {
+    return Text("Not found")
+}
+
 let root = new Route("/", (m: RouteMatch): View => {
     return Page(title: "Home", children: [m.outlet()])
 }, [
@@ -251,27 +385,35 @@ spring, and keeps the content inert with `Stage.sync()` after each rebuild.
 For immediate-mode drawing, `Canvas` exposes paths as well as rects and text:
 
 ```rnx
-let p = new Path()
-p.moveTo(20.0, 80.0)
-p.cubicTo(60.0, 0.0, 120.0, 160.0, 180.0, 80.0)
-c.pathStroke(p, theme.text, 4.0, StrokeCap.round, StrokeJoin.round)
+import { Canvas, Path, StrokeCap, StrokeJoin, Theme } from "@std/ui"
 
-c.pushLayer(0.55)
-c.roundRect(theme.accent, 200.0, 60.0, 80.0, 80.0, 40.0)
-c.popLayer()
+fn paint(c: Canvas, theme: Theme) {
+    let p = new Path()
+    p.moveTo(20.0, 80.0)
+    p.cubicTo(60.0, 0.0, 120.0, 160.0, 180.0, 80.0)
+    c.pathStroke(p, theme.text, 4.0, StrokeCap.round, StrokeJoin.round)
+
+    c.pushLayer(0.55)
+    c.roundRect(theme.accent, 200.0, 60.0, 80.0, 80.0, 40.0)
+    c.popLayer()
+}
 ```
 
 Paths use the v3 display-list records, and group opacity is one layer record.
 Multi-stop linear and radial fills use kind 25:
 
 ```rnx
-let stops = [
-    new GradientStop(0.0, rgba(80, 140, 255, 255)),
-    new GradientStop(0.55, rgba(230, 90, 220, 255)),
-    new GradientStop(1.0, rgba(255, 150, 60, 255)),
-]
-c.linearGradient(LinearGradient.vertical(stops), 20.0, 20.0, 300.0, 120.0)
-c.radialGradient(new RadialGradient(stops, 0.0), 340.0, 20.0, 300.0, 120.0)
+import { Canvas, GradientStop, LinearGradient, RadialGradient, rgba } from "@std/ui"
+
+fn paint(c: Canvas) {
+    let stops = [
+        new GradientStop(0.0, rgba(80, 140, 255, 255)),
+        new GradientStop(0.55, rgba(230, 90, 220, 255)),
+        new GradientStop(1.0, rgba(255, 150, 60, 255)),
+    ]
+    c.linearGradient(LinearGradient.vertical(stops), 20.0, 20.0, 300.0, 120.0)
+    c.radialGradient(new RadialGradient(stops, 0.0), 340.0, 20.0, 300.0, 120.0)
+}
 ```
 
 Stops are sorted and clamped to 0..1. A radial radius of 0 means
@@ -283,6 +425,12 @@ layer; `maskRadius` emits a rounded-rect alpha mask, so pixels outside the
 rounded shape are cut rather than clipped:
 
 ```rnx
+import { Canvas, Card, Scene } from "@std/ui"
+
+let painter = (c: Canvas) => {
+    c.fill(0x1A1D24FF)
+}
+
 let card = Card(padding: 0) {
     Scene("sharp", 720, 140, painter)
 }
@@ -304,6 +452,9 @@ Motion uses the same value API. `Spring`, `Curve`, `Decay`, and `Motion` share a
 clock and never read global time inside `step`:
 
 ```rnx
+import { FrameClock, Motion, Spring } from "@std/ui"
+
+let clock = new FrameClock()
 let spring = Motion.ofSpring(Spring.fromResponse(0.45, 0.55, 80.0))
 spring.to(600.0)
 spring.step(clock.dt())
@@ -317,6 +468,9 @@ fling restarts decay from the present position.
 Keyframes are a pure track:
 
 ```rnx
+import { Curve, FrameClock, Keyframe, KeyframeTrack } from "@std/ui"
+
+let clock = new FrameClock()
 let track = new KeyframeTrack([
     new Keyframe(0.0, 40.0),
     new Keyframe(0.5, 340.0),
@@ -332,6 +486,8 @@ same value; the track owns no clock.
 Reactive state uses an explicit graph. There is no process-global observer:
 
 ```rnx
+import { Reactive } from "@std/ui"
+
 let rx = new Reactive()
 let count = rx.signal(0)
 let doubled = rx.computed<Int>(() => count.get() * 2)
@@ -355,13 +511,15 @@ A component is a keyed subtree boundary. The builder runs inside the reactive
 scope, so signals read there subscribe that component and nothing else:
 
 ```rnx
+import { Grid, Reactive, Text } from "@std/ui"
+
 let rx = new Reactive()
 let left = rx.signal(0)
 let right = rx.signal(0)
 
 let panels = Grid(columns: 2, gap: 12) {
-    rx.component("left", () => Text("left " + left.get().toString()))
-    rx.component("right", () => Text("right " + right.get().toString()))
+    rx.component("left", () => Text("left " + (left.get() as Int).toString()))
+    rx.component("right", () => Text("right " + (right.get() as Int).toString()))
 }
 ```
 
@@ -375,6 +533,8 @@ whose rebuild counters move independently.
 Views composite as groups:
 
 ```rnx
+import { BlendMode, Card } from "@std/ui"
+
 Card()
     .opacity(0.6)
     .blend(BlendMode.screen)
@@ -389,9 +549,18 @@ covers group opacity, blend modes, and the full-paint fallback.
 Shadows and rounded clips are view attributes:
 
 ```rnx
-Card()
-    .shadow(rgba(0, 0, 0, 170), 0.0, 10.0, 12.0, 12.0)
+import { Canvas, Card, Scene, rgba } from "@std/ui"
 
+let card = Card()
+card.shadowColor = rgba(0, 0, 0, 170)
+card.shadowDx = 0.0
+card.shadowDy = 10.0
+card.shadowBlur = 12.0
+card.shadowRadius = 12.0
+
+let paint = (c: Canvas) => {
+    c.fill(0x1A1D24FF)
+}
 Scene("art", 560, 180, paint).clipRadius = 22.0
 ```
 
@@ -419,6 +588,13 @@ and pinch state after each driver call.
 Drag and drop carries a typed payload:
 
 ```rnx
+import { Card, DragData } from "@std/ui"
+
+class DropState {
+    let last: String = ""
+}
+
+let state = new DropState()
 let card = Card(title: "drag me")
 card.draggable("text", "hello drop")
 
@@ -443,8 +619,14 @@ back to the bound.
 Declarative presence uses a keyed fade:
 
 ```rnx
-Presence(state.show, "panel", Transition.normal()) {
-    Card(...)
+import { Card, Presence, Text, Transition } from "@std/ui"
+
+let show = true
+
+Presence(show, "panel", Transition.normal()) {
+    Card(title: "Panel") {
+        Text("Panel body")
+    }
 }
 ```
 

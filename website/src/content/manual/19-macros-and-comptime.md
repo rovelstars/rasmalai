@@ -13,6 +13,7 @@ Rasmalai macro expansion has two stages. Syntax expansion rewrites syntax before
 
 Two forms expand before typechecking. They cannot see types.
 
+<!-- rnx-example: host-example EmbedBytes! reads assets/icon.bin at build time; that asset is not in the standalone checker project -->
 ```rnx
 let v = vec![1, 2, 3];
 let bytes = EmbedBytes!("assets/icon.bin");
@@ -61,6 +62,7 @@ fn Main(): Int {
 
 A macro function is declared in a package like any other export:
 
+<!-- rnx-example: fragment macro declaration shape; writeArgs abbreviates the internal argument writer used by the @std/io implementation -->
 ```rnx
 #[Macro]
 export fn println(args: Array<Any>) {
@@ -129,7 +131,8 @@ StaticAssert!(2 + 2 == 4, "arithmetic is broken");
 ```rnx
 fn Main(): Int {
   static FACTOR: Int = CompTime!(6 * 7);
-  return FACTOR;
+  println!(FACTOR);
+  return 0;
 }
 ```
 

@@ -44,16 +44,6 @@
 	</ul>
 {/snippet}
 
-{#snippet header()}
-	<nav class="docs-crumb" aria-label="Breadcrumb">
-		{#if page.url.pathname === '/manual'}
-			<span class="here">Manual</span>
-		{:else}
-			<a href="/manual">Manual</a>
-		{/if}
-	</nav>
-{/snippet}
-
-<DocsShell label="Manual" drawerLabel="Manual" toc={page.data.toc ?? []} {nav} {header}>
+<DocsShell label="Manual" drawerLabel="Manual" toc={page.data.toc ?? []} {nav}>
 	{@render children()}
 </DocsShell>

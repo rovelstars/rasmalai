@@ -30,9 +30,10 @@ describe('tier presentation contract', () => {
 	});
 
 	it('flags hazard capabilities', () => {
-		assert.equal(isHazardCapability('sys:exec:ffmpeg'), true);
-		assert.equal(isHazardCapability('unsafe:ffi'), true);
-		assert.equal(isHazardCapability('unsafe:raw_memory'), true);
+		assert.equal(isHazardCapability('process:spawn:ffmpeg'), true);
+		assert.equal(isHazardCapability('c-ffi:sqlite3'), true);
+		assert.equal(isHazardCapability('raw-pointers'), true);
+		assert.equal(isHazardCapability('native-host'), true);
 		assert.equal(isHazardCapability('fs:delegated'), false);
 		assert.equal(isHazardCapability('net:http:https://a.b/*'), false);
 	});
@@ -98,7 +99,7 @@ describe('manifest validation (rnx audit --json contract)', () => {
 			version: '1.0.0',
 			tier: 'hazard',
 			has_hazard: false,
-			capabilities: ['sys:exec:oxipng']
+			capabilities: ['process:spawn:oxipng']
 		});
 		assert.equal(m.has_hazard, true);
 	});

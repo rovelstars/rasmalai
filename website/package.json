@@ -4,7 +4,7 @@
 	"version": "0.0.1",
 	"type": "module",
 	"scripts": {
-		"predev": "node scripts/ensure-wasm.mjs && npm run build:rnx",
+		"predev": "node scripts/ensure-wasm.mjs && node scripts/ensure-fullos.mjs && npm run build:rnx",
 		"dev": "vite dev",
 		"build": "vite build",
 		"preview": "vite preview",
@@ -16,12 +16,13 @@
 		"precheck": "npm run build:rnx",
 		"build:rnx": "node scripts/build-rnx-wasm.mjs && tsx scripts/build-rnx-highlight.ts",
 		"check:registry": "node scripts/operator-check.mjs",
-		"build:wasm": "wasm-pack build ../compiler/wasm_playground --target web --out-dir ../../website/src/lib/wasm",
-		"build:wasm:ci": "wasm-pack build ../compiler/wasm_playground --target web --out-dir ../../website/src/lib/wasm --no-opt",
+		"check:examples": "tsx scripts/check-examples.ts",
+		"build:wasm": "wasm-pack build ../compiler/wasm_playground --target web --profile wasm-release --out-dir ../../website/src/lib/wasm --no-opt",
+		"build:wasm:ci": "wasm-pack build ../compiler/wasm_playground --target web --profile wasm-release --out-dir ../../website/src/lib/wasm --no-opt",
 		"build:docs": "node scripts/build-docs.mjs",
-		"check:content": "node scripts/check-content.mjs",
+		"check:content": "node scripts/check-content.mjs && tsx scripts/check-examples.ts",
 		"db:seed": "tsx scripts/seed-turso.ts",
-		"prebuild": "node scripts/build-docs.mjs || true; node scripts/build-cli-demos.mjs || true; node scripts/build-search-index.mjs; node scripts/build-og.mjs || true; node scripts/build-keywords.mjs; npm run build:rnx; node scripts/version-data.mjs",
+		"prebuild": "node scripts/build-docs.mjs || true; node scripts/build-cli-demos.mjs || true; node scripts/build-search-index.mjs; node scripts/build-og.mjs || true; node scripts/ensure-fullos.mjs; npm run build:rnx; node scripts/version-data.mjs",
 		"postbuild": "node scripts/inline-critical.mjs"
 	},
 	"devDependencies": {
@@ -43,21 +44,19 @@
 		"vite": "^8.0.16"
 	},
 	"dependencies": {
-		"@codemirror/autocomplete": "^6.20.3",
-		"@codemirror/commands": "^6.11.1",
-		"@codemirror/language": "^6.13.1",
-		"@codemirror/lint": "^6.9.7",
-		"@codemirror/state": "^6.7.6",
-		"@codemirror/view": "^6.43.14",
 		"@fontsource/inter": "^5.3.0",
 		"@fontsource/jetbrains-mono": "^5.3.0",
-		"@lezer/highlight": "^1.2.5",
 		"@libsql/client": "^0.18.0",
+		"@pierre/diffs": "^1.7.3",
+		"@pierre/trees": "^1.3.0",
+		"@pierre/words": "^0.3.0",
+		"@xterm/addon-fit": "^0.11.0",
 		"drizzle-orm": "0.45.3",
 		"hash-wasm": "^4.12.0",
 		"lucide-svelte": "^1.0.1",
-		"marked": "^18.0.13",
-		"web-tree-sitter": "^0.27.2"
+		"unkernel": "0.3.0-261211-8c60aa6",
+		"web-tree-sitter": "^0.27.2",
+		"wraithterm": "^0.6.1"
 	},
 	"allowScripts": {
 		"tree-sitter-cli@0.27.2": true

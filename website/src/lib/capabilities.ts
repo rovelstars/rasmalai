@@ -60,7 +60,12 @@ export function isTier(value: unknown): value is CapabilityTier {
 }
 
 export function isHazardCapability(capability: string): boolean {
-	return capability.startsWith('sys:exec:') || capability.startsWith('unsafe:');
+	return (
+		capability.startsWith('process:spawn:') ||
+		capability.startsWith('c-ffi:') ||
+		capability === 'raw-pointers' ||
+		capability === 'native-host'
+	);
 }
 
 export function nodeLocation(node: CallTraceNode): string {

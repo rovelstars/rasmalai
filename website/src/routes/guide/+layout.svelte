@@ -68,16 +68,6 @@
 	</ul>
 {/snippet}
 
-{#snippet header()}
-	<nav class="docs-crumb" aria-label="Breadcrumb">
-		{#if page.url.pathname === '/guide'}
-			<span class="here">Guide</span>
-		{:else}
-			<a href="/guide">Guide</a>
-		{/if}
-	</nav>
-{/snippet}
-
-<DocsShell label="Guide" drawerLabel="Guide" toc={page.data.toc ?? []} {nav} {header}>
+<DocsShell label="Guide" drawerLabel="Guide" toc={page.data.toc ?? []} {nav}>
 	{@render children()}
 </DocsShell>

@@ -44,17 +44,8 @@
 {/snippet}
 
 {#snippet header()}
-	<div class="flex items-center justify-between gap-4">
-		<nav class="docs-crumb" aria-label="Breadcrumb">
-			{#if page.url.pathname === '/docs'}
-				<span class="here">Docs</span>
-			{:else}
-				<a href="/docs">Docs</a>
-			{/if}
-		</nav>
-		<div class="hidden shrink-0 sm:block">
-			<DialectLens compact />
-		</div>
+	<div class="hidden shrink-0 sm:block">
+		<DialectLens compact />
 	</div>
 {/snippet}
 

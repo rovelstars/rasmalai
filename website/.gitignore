@@ -4,6 +4,8 @@ node_modules
 # Generated social banners (rebuild with `node scripts/build-og.mjs`, runs in prebuild)
 static/og-banner.png
 static/og/
+static/fullos/
+src/og/
 
 # Local stdlib doc snapshot (written by scripts/seed-std.mjs)
 .std-doc/

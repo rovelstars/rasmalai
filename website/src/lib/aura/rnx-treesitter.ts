@@ -1,5 +1,3 @@
-import type { Extension } from '@codemirror/state';
-import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { base } from '$app/paths';
 import {
 	escapeRnxHtml,
@@ -88,43 +86,3 @@ export async function highlightRnxLines(lines: readonly string[]): Promise<strin
 	return out;
 }
 
-class RnxHighlightPlugin {
-	decorations: DecorationSet = Decoration.none;
-	private destroyed = false;
-
-	constructor(view: EditorView) {
-		this.rebuild(view);
-	}
-
-	update(update: ViewUpdate): void {
-		if (update.docChanged || update.viewportChanged) this.rebuild(update.view);
-	}
-
-	destroy(): void {
-		this.destroyed = true;
-	}
-
-	private rebuild(view: EditorView): void {
-		initRnxHighlighter().then((highlighter) => {
-			if (this.destroyed || !highlighter) return;
-			const spans = highlighter.spans(view.state.doc.toString());
-			const ranges = [];
-			let offset = 0;
-			for (const span of spans) {
-				const end = offset + span.text.length;
-				if (span.cls !== 'text-aura-text' && end > offset) {
-					ranges.push(Decoration.mark({ class: span.cls }).range(offset, end));
-				}
-				offset = end;
-			}
-			this.decorations = Decoration.set(ranges, true);
-			view.dispatch({});
-		});
-	}
-}
-
-export function rnxTreeSitter(): Extension {
-	return ViewPlugin.fromClass(RnxHighlightPlugin, {
-		decorations: (plugin) => plugin.decorations
-	});
-}

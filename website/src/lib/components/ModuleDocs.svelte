@@ -49,7 +49,7 @@ import { stdApiModules } from '$lib/docs/stdlib';
 </script>
 
 {#each mod.classes as c}
-	<section id="{idPrefix}class-{c.name}" class="api-sym mt-6 scroll-mt-24">
+	<section id="{idPrefix}class-{c.name}" class="api-sym mt-6">
 		<div class="api-sym-head">
 			<span class="font-mono text-xs text-aura-pink">class{' '}</span><span
 				class="font-mono text-sm font-semibold">{c.name}</span
@@ -105,7 +105,7 @@ import { stdApiModules } from '$lib/docs/stdlib';
 {/each}
 
 {#each mod.enums as e}
-	<section id="{idPrefix}enum-{e.name}" class="api-sym mt-6 scroll-mt-24">
+	<section id="{idPrefix}enum-{e.name}" class="api-sym mt-6">
 		<div class="api-sym-head">
 			<span class="font-mono text-xs text-aura-pink">enum{' '}</span><span
 				class="font-mono text-sm font-semibold">{e.name}</span
@@ -126,7 +126,7 @@ import { stdApiModules } from '$lib/docs/stdlib';
 {#if mod.functions.length > 0}
 	<h2 class="api-sub">Functions</h2>
 	{#each mod.functions as f}
-		<section id="{idPrefix}fn-{f.name}" class="api-sym mt-4 scroll-mt-24">
+		<section id="{idPrefix}fn-{f.name}" class="api-sym mt-4">
 			<div class="api-sym-body">
 				<div class="api-sig"><AuraCode source={f.sig} links={resolvedTypeLinks} /></div>
 				{#if f.docs.description}<div class="mt-2 text-sm [&>p]:m-0">{@html md(f.docs.description, f.name)}</div>{/if}
@@ -160,7 +160,7 @@ import { stdApiModules } from '$lib/docs/stdlib';
 	<h2 class="api-sub">Constants</h2>
 	<ul class="mt-2 space-y-1 font-mono text-[13px]">
 		{#each mod.constants as c}
-			<li id="{idPrefix}const-{c.name}" class="scroll-mt-24">
+			<li id="{idPrefix}const-{c.name}">
 				<span class="text-aura-text">{c.name}</span><span class="text-aura-pink">: {c.ty}</span>
 			</li>
 		{/each}

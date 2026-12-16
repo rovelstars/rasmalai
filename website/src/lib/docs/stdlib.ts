@@ -302,7 +302,7 @@ export const STD_MODULES: StdModuleMeta[] = [
 		tagline: 'Non-blocking TCP, TLS, and DNS over the background reactor.',
 		primaryExport: 'TcpStream',
 		whenToUse:
-			'Reach for @std/net when a program touches the network directly: TcpStream.connect for clients, TcpListener.bind plus accept for servers, TlsStream for encrypted sessions, Dns.lookup for resolution. Every operation parks in the kernel until ready; nothing spins.',
+			'Reach for @std/net when a program touches the network directly: TcpStream.connect for clients, TcpListener.bind plus accept for servers, TcpListener.bindReusePort when several listeners share one port, TlsStream for encrypted sessions, Dns.lookup for resolution. Every operation parks in the kernel until ready; nothing spins.',
 		capabilities: ['TcpStream connect/read/write', 'TcpListener bind/accept', 'TlsStream sessions', 'Dns.lookup'],
 		quickstart: QUICKSTART_NET
 	},
@@ -353,6 +353,44 @@ export const STD_MODULES: StdModuleMeta[] = [
 		whenToUse:
 			'Reach for @std/app when a @std/ui view needs a window: App.launchView mounts the view, owns the frame clock and renderer, and routes pointer, keyboard, scroll, and accessibility events through the same handlers the headless driver uses. Text shaping uses generated parley wrappers, so measureText, styled text, rich spans, and grapheme helpers no longer call parley_cabi.',
 		capabilities: ['App.launchView and show', 'Frame clock and damage', 'Pointer and keyboard input', 'Headless Driver and MCP projection', 'Generated parley text layout']
+	},
+	{
+		name: 'webserver',
+		tagline: 'HTTP/1.1 wire parsing, response framing, and a reactor listener over @std/web types.',
+		primaryExport: 'Server',
+		whenToUse:
+			'Reach for @std/webserver when a native program needs to serve HTTP/1.1: HttpRequestParser turns bytes into a core Request, serializeResponse frames a core Response, and Server.listen runs a reactor-task listener with timeouts and keep-alive. ServerOptions.workers runs extra accept loops on their own threads behind SO_REUSEPORT listeners. Routing, middleware, and response helpers stay in third-party packages built on the handler shape fn(Request): Promise<Response>.',
+		capabilities: ['HTTP/1.1 request parser', 'Response serializer and chunked encoder', 'Reactor listener and ServerOptions', 'Throws/rejects become 500'],
+		quickstart:
+			'import { Server } from "@std/webserver";\nimport { Headers, Request, Response } from "@std/web";\n\nasync fn app(req: Request): Promise<Response> {\n    if req.url.pathname() == "/ping" {\n        return new Response(200, "OK", Headers.fromPairs([["Content-Type", "text/plain"]]), "pong");\n    }\n    return new Response(404, "Not Found", new Headers(), "");\n}\n'
+	},
+	{
+		name: 'regex',
+		tagline: 'Linear-time regular expressions over compiled patterns.',
+		primaryExport: 'Pattern',
+		whenToUse:
+			'Reach for @std/regex when a program needs pattern matching beyond literal search: Pattern.compile builds one immutable pattern that can be shared, tested, searched, and replaced many times. The engine guarantees linear time and rejects lookaround and backreferences at compile time.',
+		capabilities: ['Pattern.compile and tryCompile', 'Linear-time search and matching', 'Capture groups and replacement'],
+		quickstart:
+			'import { Pattern } from "@std/regex";\n\nlet p = Pattern.compile("[0-9]+");\nprintln!(p.isMatch("abc123"));\n'
+	},
+	{
+		name: 'alloc',
+		tagline: 'Bump allocation arenas with bulk release.',
+		primaryExport: 'FrameArena',
+		whenToUse:
+			'Reach for @std/alloc when a program needs fast short-lived allocations that are released together: FrameArena hands out blocks from preallocated chunks and reset or destroy reclaims them at once, while install_global_arena swaps the program allocator for one shared arena.',
+		capabilities: ['FrameArena bump allocation', 'Bulk reset and destroy', 'Set-once global arena swap'],
+		quickstart:
+			'import { FrameArena } from "@std/alloc";\n\nfn Main(): Int {\n    let scratch = new FrameArena(4096);\n    let p = scratch.alloc(16, 8);\n    scratch.reset();\n    println!(scratch.alloc(16, 8) == p);\n    return 0;\n}\n'
+	},
+	{
+		name: 'freestanding',
+		tagline: 'Prelude for none targets with no clock, console, or log packages.',
+		primaryExport: 'String',
+		whenToUse:
+			'@std/freestanding is the prelude on x86_64-unknown-none and aarch64-unknown-none. It re-exports the foundation catalog and RnxHost from @std/env, and leaves out the packages that need OS capabilities so a none target includes only what the alloc capability can serve.',
+		capabilities: ['Foundation catalog re-exports', 'RnxHost from @std/env', 'No clock, console, or log packages']
 	}
 ];
 

@@ -7,6 +7,8 @@
 	import { canonicalUrl } from '$lib/site';
 	import AuraCode from '$lib/components/AuraCode.svelte';
 	import ModuleDocs from '$lib/components/ModuleDocs.svelte';
+	import { Box, Check, Component, Copy, ListOrdered, SquareFunction, Type, Variable } from 'lucide-svelte';
+	import type { TocKind } from '$lib/docs/markdown';
 	import type { DocModule } from '$lib/docs/api';
 	import { displayModuleName, isGeneratedModule } from '$lib/docs/api';
 	import { humanDate } from '$lib/packages-meta';
@@ -72,6 +74,94 @@ import { isFormattablePackagePath, selectPackageText } from '$lib/packages-forma
 	};
 
 	const visibleTabs = $derived(TABS.filter((t) => t !== 'api' || apiMods.length > 0));
+
+	const KIND_ICONS: Record<TocKind, typeof Box> = {
+		function: SquareFunction,
+		class: Box,
+		enum: ListOrdered,
+		constant: Variable,
+		trait: Component,
+		type: Type
+	};
+
+	interface ApiRailEntry {
+		id: string;
+		text: string;
+		kind: TocKind;
+	}
+
+	let apiRail = $derived.by((): Array<{ module: string; entries: ApiRailEntry[] }> =>
+		apiMods.map((m) => ({
+			module: m.name,
+			entries: [
+				...m.classes.map((c) => ({ id: `${m.name}-class-${c.name}`, text: c.name, kind: 'class' as const })),
+				...m.enums.map((e) => ({ id: `${m.name}-enum-${e.name}`, text: e.name, kind: 'enum' as const })),
+				...m.functions.map((f) => ({ id: `${m.name}-fn-${f.name}`, text: `${f.name}()`, kind: 'function' as const })),
+				...m.constants.map((c) => ({ id: `${m.name}-const-${c.name}`, text: c.name, kind: 'constant' as const }))
+			]
+		}))
+	);
+	let apiRailCount = $derived(apiRail.reduce((n, g) => n + g.entries.length, 0));
+
+	let apiActive = $state('');
+	let apiLock: string | null = null;
+	let apiLockStart = 0;
+
+	function jumpApi(event: MouseEvent, id: string) {
+		event.preventDefault();
+		apiActive = id;
+		const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (!reduced) {
+			apiLock = id;
+			apiLockStart = performance.now();
+		}
+		document.getElementById(id)?.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+	}
+
+	$effect(() => {
+		if (!browser || tab !== 'api' || apiRailCount === 0) return;
+		const ids = apiRail.flatMap((g) => g.entries.map((e) => e.id));
+		const onWheel = () => (apiLock = null);
+		window.addEventListener('wheel', onWheel, { passive: true });
+		let pending: string | null = null;
+		let ticking = false;
+		const flush = () => {
+			ticking = false;
+			if (apiLock !== null) {
+				const settled = pending === apiLock;
+				const timedOut = performance.now() - apiLockStart > 1000;
+				if (!settled && !timedOut) {
+					pending = null;
+					return;
+				}
+				apiLock = null;
+			}
+			if (pending !== null && pending !== apiActive) apiActive = pending;
+			pending = null;
+		};
+		const offset =
+			Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--anchor-offset')) || 93;
+		const obs = new IntersectionObserver(
+			(entries) => {
+				for (const e of entries) {
+					if (e.isIntersecting) pending = e.target.id;
+				}
+				if (!ticking) {
+					ticking = true;
+					requestAnimationFrame(flush);
+				}
+			},
+			{ rootMargin: `-${offset}px 0px -60% 0px` }
+		);
+		for (const id of ids) {
+			const el = document.getElementById(id);
+			if (el) obs.observe(el);
+		}
+		return () => {
+			obs.disconnect();
+			window.removeEventListener('wheel', onWheel);
+		};
+	});
 
 	let tab = $derived.by((): TabId => {
 		let t: TabId = 'readme';
@@ -479,13 +569,7 @@ import { isFormattablePackagePath, selectPackageText } from '$lib/packages-forma
 	<link rel="canonical" href={canonicalUrl(`/packages/${pkg.name}`)} />
 </svelte:head>
 
-<main class="shell pb-16">
-	<div class="docs-bar">
-		<nav class="docs-crumb" aria-label="Breadcrumb">
-			<a href="/packages">Packages</a>
-		</nav>
-	</div>
-
+<main class="dossier shell pb-16">
 	<header class="dossier-mast">
 		<div class="dossier-head">
 			<h1 class="dossier-title">{pkg.name}</h1>
@@ -516,8 +600,8 @@ import { isFormattablePackagePath, selectPackageText } from '$lib/packages-forma
 			<p class="dossier-install-label">Install</p>
 			<div class="dossier-install-line">
 				<code>rnx add {pkg.name}</code>
-				<button onclick={copyInstall} class="dossier-copy" style="white-space: nowrap" aria-label="Copy install command">
-					{copied ? 'copied' : 'copy'}
+				<button onclick={copyInstall} class="dossier-copy" aria-label="Copy install command">
+					{#if copied}<Check size={12} />copied{:else}<Copy size={12} />copy{/if}
 				</button>
 			</div>
 			{#if pkg.versions.length > 1}
@@ -547,74 +631,76 @@ import { isFormattablePackagePath, selectPackageText } from '$lib/packages-forma
 		</div>
 	{/if}
 
-	<div class="dossier-body">
+	<div class="dossier-body" class:dossier-body-rail={tab === 'api' && apiRailCount > 0}>
 		<aside class="dossier-spine">
-			<div class="dossier-tabs" role="tablist" aria-label="Package views">
-				{#each visibleTabs as t}
-					<button
-						id={`pkg-view-tab-${t}`}
-						role="tab"
-						aria-selected={tab === t}
-						aria-controls="pkg-view-panel"
-						tabindex={tab === t ? 0 : -1}
-						onclick={() => nav({ tab: t })}
-						onkeydown={(event) => onSpineKeydown(event, t)}
-						class="dossier-tab"
-					>
-						{TAB_LABELS[t]}
-					</button>
-				{/each}
-			</div>
-
-			<div class="dossier-block">
-				<p class="dossier-label">Links</p>
-				<div class="dossier-link-list">
-					{#if pkg.name.startsWith('@std/')}
-						<a href="/docs/@std/{pkg.name.slice('@std/'.length)}/overview" class="dossier-link"
-							>guides</a
-						>
-						<a href="/docs/@std/{pkg.name.slice('@std/'.length)}/api" class="dossier-link"
-							>api reference</a
-						>
-					{:else}
-						{#if guides.length > 0}
-							<a href={`/docs/${pkg.name}/${guides[0].slug}`} class="dossier-link">guides</a>
-						{/if}
-						{#if apiMods.length > 0}
-							<button onclick={() => nav({ tab: 'api' })} class="dossier-link">api reference</button>
-						{/if}
-					{/if}
-					{#if pkg.repository}
-						<a href={pkg.repository} rel="external" class="dossier-link">repository</a>
-					{/if}
-					{#if homepage}
-						<a href={homepage} rel="external" class="dossier-link">homepage</a>
-					{/if}
-					{#if !pkg.repository && !homepage && !pkg.name.startsWith('@std/') && guides.length === 0 && apiMods.length === 0}
-						<p class="dossier-link dossier-link-empty">No links listed.</p>
-					{/if}
-				</div>
-			</div>
-
-			{#if permissions.length > 0}
-				<div class="dossier-block">
-					<p class="dossier-label">Permissions</p>
-					<ul class="dossier-perms">
-						{#each permissions as p}
+			<p class="docs-panel-title">Package</p>
+			<div class="docs-panel-scroll">
+				<nav class="docs-nav dossier-nav" aria-label="Package">
+					<ul class="docs-list dossier-tabs" role="tablist" aria-label="Package views">
+						{#each visibleTabs as t}
 							<li>
-								<p class="dossier-perm" title={p.arg ? `${p.domain}:${p.arg}` : p.domain}>
-									{p.domain}{#if p.arg}<span>:{p.arg}</span>{/if}
-								</p>
-								{#if p.reason}
-									<p class="dossier-perm-reason">{p.reason}</p>
-								{:else}
-									<p class="dossier-perm-reason dossier-perm-empty">no reason given</p>
-								{/if}
+								<button
+									id={`pkg-view-tab-${t}`}
+									role="tab"
+									aria-selected={tab === t}
+									aria-controls="pkg-view-panel"
+									tabindex={tab === t ? 0 : -1}
+									onclick={() => nav({ tab: t })}
+									onkeydown={(event) => onSpineKeydown(event, t)}
+								>
+									{TAB_LABELS[t]}
+								</button>
 							</li>
 						{/each}
 					</ul>
-				</div>
-			{/if}
+
+					<p class="docs-group">Links</p>
+					<ul class="docs-list">
+						{#if pkg.name.startsWith('@std/')}
+							<li>
+								<a href="/docs/@std/{pkg.name.slice('@std/'.length)}/overview">guides</a>
+							</li>
+							<li>
+								<a href="/docs/@std/{pkg.name.slice('@std/'.length)}/api">api reference</a>
+							</li>
+						{:else}
+							{#if guides.length > 0}
+								<li><a href={`/docs/${pkg.name}/${guides[0].slug}`}>guides</a></li>
+							{/if}
+							{#if apiMods.length > 0}
+								<li><button onclick={() => nav({ tab: 'api' })}>api reference</button></li>
+							{/if}
+						{/if}
+						{#if pkg.repository}
+							<li><a href={pkg.repository} rel="external">repository</a></li>
+						{/if}
+						{#if homepage}
+							<li><a href={homepage} rel="external">homepage</a></li>
+						{/if}
+						{#if !pkg.repository && !homepage && !pkg.name.startsWith('@std/') && guides.length === 0 && apiMods.length === 0}
+							<li><p class="docs-empty">No links listed.</p></li>
+						{/if}
+					</ul>
+
+					{#if permissions.length > 0}
+						<p class="docs-group">Permissions</p>
+						<ul class="dossier-perms">
+							{#each permissions as p}
+								<li>
+									<p class="dossier-perm" title={p.arg ? `${p.domain}:${p.arg}` : p.domain}>
+										{p.domain}{#if p.arg}<span>:{p.arg}</span>{/if}
+									</p>
+									{#if p.reason}
+										<p class="dossier-perm-reason">{p.reason}</p>
+									{:else}
+										<p class="dossier-perm-reason dossier-perm-empty">no reason given</p>
+									{/if}
+								</li>
+							{/each}
+						</ul>
+					{/if}
+				</nav>
+			</div>
 		</aside>
 
 		<div
@@ -775,6 +861,36 @@ import { isFormattablePackagePath, selectPackageText } from '$lib/packages-forma
 			{/if}
 		</div>
 
+		{#if tab === 'api' && apiRailCount > 0}
+			<aside class="dossier-rail" aria-label="API Reference">
+				<p class="docs-panel-title">API Reference</p>
+				<div class="docs-panel-scroll">
+					{#each apiRail as g (g.module)}
+						{#if apiRail.length > 1}
+							<p class="docs-group">{displayModuleName(g.module)}</p>
+						{/if}
+						<nav class="docs-toc dossier-rail-nav" aria-label={displayModuleName(g.module)}>
+							<ul class="docs-toc-list">
+								{#each g.entries as e (e.id)}
+									{@const RailIcon = KIND_ICONS[e.kind]}
+									<li>
+										<a
+											href="#{e.id}"
+											class="docs-toc-api"
+											onclick={(event) => jumpApi(event, e.id)}
+											aria-current={apiActive === e.id ? 'location' : undefined}
+										>
+											<span class="api-kind api-kind-{e.kind}" aria-hidden="true"><RailIcon size={11} strokeWidth={1.75} /></span>
+											<span class="docs-toc-name">{e.text}</span>
+										</a>
+									</li>
+								{/each}
+							</ul>
+						</nav>
+					{/each}
+				</div>
+			</aside>
+		{/if}
 	</div>
 </main>
 

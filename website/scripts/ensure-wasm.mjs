@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, readdirSync, renameSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -50,3 +51,39 @@ execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build:wa
 	cwd: root,
 	stdio: 'inherit'
 });
+
+// wasm-pack's built-in wasm-opt call passes no feature flags and rejects the
+// bulk-memory operations rustc emits, so the npm scripts build with --no-opt.
+// Apply wasm-opt -Oz here when a binary is reachable, best effort only.
+function findWasmOpt() {
+	const onPath = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['wasm-opt'], {
+		encoding: 'utf8'
+	});
+	const found = (onPath.stdout ?? '').trim().split('\n')[0]?.trim();
+	if (found && existsSync(found)) return found;
+	const cache = join(homedir(), '.cache', '.wasm-pack');
+	try {
+		for (const entry of readdirSync(cache).sort()) {
+			const candidate = join(cache, entry, 'bin', 'wasm-opt');
+			if (existsSync(candidate)) return candidate;
+		}
+	} catch {
+		return undefined;
+	}
+	return undefined;
+}
+
+const wasmOpt = findWasmOpt();
+if (wasmOpt && existsSync(wasm)) {
+	const tmp = `${wasm}.oz-tmp`;
+	const before = statSync(wasm).size;
+	const result = spawnSync(
+		wasmOpt,
+		[wasm, '-o', tmp, '-Oz', '--enable-bulk-memory', '--enable-nontrapping-float-to-int'],
+		{ stdio: 'inherit' }
+	);
+	if (result.status === 0 && existsSync(tmp) && statSync(tmp).size < before) {
+		renameSync(tmp, wasm);
+		console.log(`wasm-opt -Oz: ${before} -> ${statSync(wasm).size} bytes`);
+	}
+}

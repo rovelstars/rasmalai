@@ -284,6 +284,7 @@ Server-side auth is an exact match against the configured org token. A local ser
 
 A manifest can name its own registry and per-scope overrides:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -303,6 +304,7 @@ Each table needs `url` and accepts `token_env` (the environment variable holding
 
 A package that ships platform binaries or generated bindings declares one bare OCI repo ref, intent only, with no tags and no digests:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "codec", version: "0.3.0" },
@@ -327,6 +329,7 @@ Locked builds pin the artifact like the version: `Project.deplock` records an `a
 
 A registry requirement is a range string:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -341,6 +344,7 @@ It resolves through the range rules above: `rnx lock` writes the picked versions
 
 A path dependency is a string starting with `.` or containing `/`, or an object with `path`:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -354,6 +358,7 @@ The directory must contain its own `Project.config`. Members of the same workspa
 
 A git dependency pins exactly one of `rev`, `tag`, or `branch`:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -367,6 +372,7 @@ export default {
 
 A tarball dependency pairs a version with a URL and an optional checksum:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -378,6 +384,7 @@ export default {
 
 An alias points one package name at another package:
 
+<!-- rnx-example: config-fragment complete manifest, but it aliases @std/prelude to a local ../uefi-prelude package that the standalone checker project does not contain -->
 ```rnx
 export default {
     project: { name: "boot", version: "0.1.0" },
@@ -396,6 +403,7 @@ Resolution order is fixed:
 
 1. If `dependencies` declares the target package, that entry wins.
 2. Otherwise, an inline `version` fetches the target from the registry:
+<!-- rnx-example: fragment single dependencies entry, not a complete Project.config -->
    ```rnx
    "@std/prelude": { alias: "@uefi/prelude", version: "0.2.2" }
    ```
@@ -403,8 +411,9 @@ Resolution order is fixed:
 
 Aliases may chain, for example `a -> b -> c`, up to 16 links. A cycle or an over-deep chain fails as `E108` and prints the whole chain. An alias carries no `link` preference of its own; the resolved package carries its own.
 
-`rnx lock` records the alias key as `name`, the target in an `alias` field, and the target's real package and source in `source`:
+`rnx lock` records the alias key as `name`, the target in an `alias` field, and the target's real package and source in `source`. Lockfiles use schema version 4: top-level `grants` and `grantsHash`, and per-package `requires`, `effectiveRequires`, and `dynamicRequires` (the writer omits `dynamicRequires` when it is empty):
 
+<!-- rnx-example: fragment one Project.deplock package entry, not a complete lockfile -->
 ```rnx
 {
     name: "@std/prelude",
@@ -414,7 +423,8 @@ Aliases may chain, for example `a -> b -> c`, up to 16 links. A cycle or an over
     checksum: "sha256:...",
     dependencies: [],
     tier: "pure",
-    capabilities: []
+    requires: [],
+    effectiveRequires: []
 }
 ```
 
@@ -430,6 +440,7 @@ Profiles change build knobs, not package identity. They never change dependency 
 
 A `.vendor/<pkg>/` directory containing a `Project.config` wins over the registry cache for a registry (`version`) dependency, with no flag and no manifest change, under the same rule that already applies to git dependencies. `RNX_VENDOR_DIR` names one extra lookup directory with the same layout (`<dir>/<pkg>/Project.config`); it is checked before the project `.vendor/` directory. The first hit takes the source, and resolution performs zero network requests for that package. `rnx init` gitignores `.vendor/` alongside `.rnx-cache/`.
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -449,6 +460,7 @@ The override is read live from disk on every build, so editing the vendored tree
 
 A native dependency names a system library and never mixes with `git`, `version`, or `url` (a `link` key may ride alongside any shape: `static`, `dynamic`, or `auto`, with `dynamic` reserved for native entries):
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -466,6 +478,7 @@ Bare versus subpath imports resolve against the dependency's `entries`. A bare `
 
 The manifest is rnx syntax but not normal rnx. The module may hold only `const` declarations and exactly one `export default`; the default must evaluate to an object. Everything else is `E108`, phrased as `<thing> is not permitted in configuration files`. The full reference is:
 
+<!-- rnx-example: config -->
 ```rnx
 const lib = target.os == "windows" ? "zlibstatic" : "z";
 
@@ -507,6 +520,7 @@ sed -n '/---BEGIN Project.config---/,/---END Project.config---/p' run.log \
 
 The generated layout is `src/lib.rnx` (foreign signatures ending in `} from native "sqlite3"`), `src/types.rnx` (structs and constants), and a manifest of this shape:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "sqlite3", version: "3.53.4" },
@@ -519,12 +533,13 @@ export default {
             system: true
         }
     },
-    permissions: ["unsafe:ffi"]
+    permissions: ["c-ffi:sqlite3"]
 }
 ```
 
 Depend on it by path while iterating:
 
+<!-- rnx-example: config -->
 ```rnx
 export default {
     project: { name: "colony", version: "0.4.0" },
@@ -534,13 +549,14 @@ export default {
 }
 ```
 
+<!-- rnx-example: host-example sqlite3_open comes from the generated sqlite3 native package; that generated bridge is not built here -->
 ```rnx
 import { sqlite3_open } from "sqlite3";
 
 println!(sqlite3_open);
 ```
 
-Publish with `rnx pack` then `rnx publish` as above; once registry fetching lands, the same name works as a `"^3.53.4"` range without the path line. The `unsafe:ffi` permission stays in the manifest: foreign calls need it, and `rnx audit` reports it. When a grant needs justification, declare it as `{ perm: "unsafe:ffi", reason: "calls into libsqlite3" }` instead of the bare string; the registry stores the reason and the package page lists it beside the grant.
+Publish with `rnx pack` then `rnx publish` as above; once registry fetching lands, the same name works as a `"^3.53.4"` range without the path line. The `c-ffi:sqlite3` permission stays in the manifest: foreign calls need it, and `rnx audit` reports it. When a grant needs justification, declare it as `{ perm: "c-ffi:sqlite3", reason: "calls into libsqlite3" }` instead of the bare string; the registry stores the reason and the package page lists it beside the grant.
 
 ## Dist-tags roadmap
 

@@ -1,12 +1,15 @@
-import { marked, type Token, type Tokens } from 'marked';
+import { renderToHtml } from '@pierre/words';
 import { highlightCode } from '$lib/aura/highlight';
 import { rnxSpansToHtml } from '$lib/aura/rnx-captures';
 import { RNX_BLOCK_SPANS } from '$lib/aura/rnx-highlight.gen';
+
+export type TocKind = 'function' | 'class' | 'enum' | 'constant' | 'trait' | 'type';
 
 export interface TocEntry {
 	id: string;
 	text: string;
 	level: number;
+	kind?: TocKind;
 }
 
 function escHtml(s: string): string {
@@ -137,49 +140,156 @@ const ROSETTA_LANGS: Record<string, string> = {
 	typescript: 'TypeScript'
 };
 
-export function splitSections(src: string): { sections: DocSection[]; toc: TocEntry[] } {
-	const { body } = parseFrontmatter(src);
-	const tokens = marked.lexer(body);
-	while (tokens.length > 0 && tokens[0].type === 'space') {
-		tokens.shift();
+interface Fence {
+	start: number;
+	end: number;
+	lang: string;
+	code: string;
+}
+
+interface HeadingLine {
+	start: number;
+	end: number;
+	depth: number;
+	text: string;
+}
+
+function scanFences(lines: string[]): Fence[] {
+	const fences: Fence[] = [];
+	let i = 0;
+	while (i < lines.length) {
+		const open = /^(\s*)(`{3,}|~{3,})([^`~]*)$/.exec(lines[i]);
+		if (!open) {
+			i += 1;
+			continue;
+		}
+		const marker = open[2];
+		const ch = marker[0];
+		const len = marker.length;
+		const info = open[3].trim();
+		const lang = (info.split(/\s+/)[0] ?? '').toLowerCase();
+		let j = i + 1;
+		while (j < lines.length) {
+			const closeRe = new RegExp(`^\\s*${ch === '`' ? '`' : '~'}{${len},}\\s*$`);
+			if (closeRe.test(lines[j])) break;
+			j += 1;
+		}
+		const dedent = new RegExp(`^ {0,${open[1].length}}`);
+		fences.push({
+			start: i,
+			end: j < lines.length ? j + 1 : j,
+			lang,
+			code: lines.slice(i + 1, j).map((l) => l.replace(dedent, '')).join('\n')
+		});
+		i = j < lines.length ? j + 1 : j;
 	}
-	if (tokens.length > 0 && tokens[0].type === 'heading' && tokens[0].depth === 1) {
-		tokens.shift();
+	return fences;
+}
+
+function inFenceFlags(lines: string[], fences: Fence[]): boolean[] {
+	const flags = new Array<boolean>(lines.length).fill(false);
+	for (const f of fences) {
+		for (let i = f.start; i < f.end && i < lines.length; i++) flags[i] = true;
 	}
-	const toc: TocEntry[] = [];
-	for (const t of tokens) {
-		if (t.type === 'heading' && (t.depth === 2 || t.depth === 3)) {
-			const inline = marked.parseInline(t.text) as string;
-			toc.push({
-				id: slugify(stripTags(t.text)),
-				text: stripTags(inline),
-				level: t.depth
+	return flags;
+}
+
+function scanHeadings(lines: string[], inFence: boolean[]): HeadingLine[] {
+	const headings: HeadingLine[] = [];
+	for (let i = 0; i < lines.length; i++) {
+		if (inFence[i]) continue;
+		const line = lines[i];
+		const atx = /^ {0,3}(#{1,6})(?:\s+(.*?))?\s*$/.exec(line);
+		if (atx && (atx[2] !== undefined || line.trim() === atx[1])) {
+			if (!(atx[1] === '#' && atx[2] === undefined && line.trim() !== '#')) {
+				const text = (atx[2] ?? '').replace(/\s+#+\s*$/, '');
+				headings.push({ start: i, end: i + 1, depth: atx[1].length, text });
+				continue;
+			}
+		}
+		const next = lines[i + 1];
+		if (
+			next !== undefined &&
+			!inFence[i + 1] &&
+			line.trim() !== '' &&
+			!/^\s*(>|[-+*]\s|\d+[.)]\s|#{1,6}\s)/.test(line) &&
+			/^ {0,3}(=+|-+)\s*$/.test(next)
+		) {
+			headings.push({
+				start: i,
+				end: i + 2,
+				depth: next.trim().startsWith('=') ? 1 : 2,
+				text: line.trim()
 			});
+			i += 1;
 		}
 	}
-	const groups: Token[][] = [[]];
-	for (const t of tokens) {
-		if (t.type === 'heading' && t.depth === 2) groups.push([t]);
-		else groups[groups.length - 1].push(t);
+	return headings;
+}
+
+function mdInlineText(raw: string): string {
+	let t = raw;
+	t = t.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+	t = t.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1');
+	t = t.replace(/\[([^\]]*)\]\[[^\]]*\]/g, '$1');
+	t = t.replace(/\\([\\`*{}\[\]()#+\-.!_>])/g, '$1');
+	t = t.replace(/(\*\*|__)([\s\S]*?)\1/g, '$2');
+	t = t.replace(/~~([\s\S]*?)~~/g, '$1');
+	t = t.replace(/`([^`]*)`/g, '$1');
+	t = t.replace(/\*([^*\n]+)\*/g, '$1');
+	return stripTags(t).trim();
+}
+
+function headingId(rawText: string): string {
+	return slugify(stripTags(rawText));
+}
+
+export function splitSections(src: string): { sections: DocSection[]; toc: TocEntry[] } {
+	const { body } = parseFrontmatter(src);
+	const lines = body.split(/\r?\n/);
+	const fences = scanFences(lines);
+	const inFence = inFenceFlags(lines, fences);
+	const headings = scanHeadings(lines, inFence);
+
+	const firstContent = lines.findIndex((l) => l.trim() !== '');
+	const dropH1 = headings.find((h) => h.depth === 1 && h.start === firstContent);
+
+	const toc: TocEntry[] = headings
+		.filter((h) => h.depth === 2 || h.depth === 3)
+		.map((h) => ({ id: headingId(h.text), text: mdInlineText(h.text), level: h.depth }));
+
+	const h2s = headings.filter((h) => h.depth === 2);
+	const groups: { start: number; end: number; heading?: HeadingLine }[] = [];
+	let groupStart = dropH1 ? dropH1.end : 0;
+	for (const h of h2s) {
+		groups.push({ start: groupStart, end: h.start });
+		groupStart = h.start;
 	}
+	groups.push({ start: groupStart, end: lines.length });
+
 	const sections: DocSection[] = [];
 	for (const g of groups) {
-		if (g.length === 0) continue;
-		const codes = g.filter((t) => t.type === 'code') as Tokens.Code[];
-		const rnx = codes.find((c) => (c.lang ?? '').toLowerCase() === 'rnx');
-		const other = codes.find((c) => ROSETTA_LANGS[(c.lang ?? '').toLowerCase()] !== undefined);
+		const groupLines = lines.slice(g.start, g.end);
+		if (groupLines.length === 0) continue;
+		const groupFences = scanFences(groupLines);
+		const rnx = groupFences.find((f) => f.lang === 'rnx');
+		const other = groupFences.find((f) => ROSETTA_LANGS[f.lang] !== undefined);
 		if (rnx && other) {
-			const rest = g.filter((t) => t !== rnx && t !== other);
+			const drop = new Set<number>();
+			for (const f of [rnx, other]) {
+				for (let i = f.start; i < f.end; i++) drop.add(i);
+			}
+			const rest = groupLines.filter((_, i) => !drop.has(i)).join('\n');
 			sections.push({
-				html: marked.parser(rest) as string,
+				html: renderMarkdown(rest).html,
 				compare: {
-					lang: ROSETTA_LANGS[other.lang!.toLowerCase()],
-					other: other.text,
-					rnx: rnx.text
+					lang: ROSETTA_LANGS[other.lang],
+					other: other.code,
+					rnx: rnx.code
 				}
 			});
 		} else {
-			sections.push({ html: marked.parser(g) as string });
+			sections.push({ html: renderMarkdown(groupLines.join('\n')).html });
 		}
 	}
 	return { sections, toc };
@@ -198,46 +308,22 @@ export interface RawSection {
 // preamble) belongs to no section.
 export function splitRawSections(src: string): RawSection[] {
 	const { body } = parseFrontmatter(src);
-	const tokens = marked.lexer(body);
-	while (tokens.length > 0 && tokens[0].type === 'space') {
-		tokens.shift();
-	}
-	if (tokens.length > 0 && tokens[0].type === 'heading' && tokens[0].depth === 1) {
-		tokens.shift();
-	}
+	const lines = body.split(/\r?\n/);
+	const fences = scanFences(lines);
+	const inFence = inFenceFlags(lines, fences);
+	const headings = scanHeadings(lines, inFence).filter((h) => h.depth === 2);
 	const sections: RawSection[] = [];
-	let current: { title: string; id: string; raws: string[] } | null = null;
-	const rawOf = (t: Token): string => (t as { raw?: string }).raw ?? '';
-	for (const t of tokens) {
-		if (t.type === 'heading' && t.depth === 2) {
-			if (current) {
-				sections.push({
-					id: current.id,
-					title: current.title,
-					markdown: current.raws.join('').trim() + '\n'
-				});
-			}
-			const inline = marked.parseInline(t.text) as string;
-			current = {
-				title: stripTags(inline),
-				id: slugify(stripTags(t.text)),
-				raws: [rawOf(t)]
-			};
-		} else if (current) {
-			current.raws.push(rawOf(t));
-		}
-	}
-	if (current) {
+	for (let i = 0; i < headings.length; i++) {
+		const h = headings[i];
+		const end = i + 1 < headings.length ? headings[i + 1].start : lines.length;
 		sections.push({
-			id: current.id,
-			title: current.title,
-			markdown: current.raws.join('').trim() + '\n'
+			id: headingId(h.text),
+			title: mdInlineText(h.text),
+			markdown: lines.slice(h.start, end).join('\n').trim() + '\n'
 		});
 	}
 	return sections;
 }
-
-let tocSink: TocEntry[] | null = null;
 
 // Inline SVGs below reuse verbatim path data from lucide.dev icons
 // (info, lightbulb, circle-alert, triangle-alert, octagon-alert),
@@ -267,46 +353,45 @@ function admonitionIcon(kind: string): string {
 	);
 }
 
-const renderer = {
-	heading({ text, depth }: Tokens.Heading) {
-		const inline = marked.parseInline(text) as string;
-		const id = slugify(stripTags(text));
-		const plain = stripTags(inline);
-		if (tocSink && (depth === 2 || depth === 3)) tocSink.push({ id, text: plain, level: depth });
-		return `<h${depth} id="${id}" class="doc-h">${inline}<a href="#${id}" class="doc-anchor" aria-label=".Anchor"> ${LINK_ICON}</a></h${depth}>`;
-	},
-	code({ text, lang }: Tokens.Code) {
-		return renderCode(text, (lang ?? '').toLowerCase());
-	},
-	codespan({ text }: Tokens.Codespan) {
-		return `<code>${escHtml(text)}</code>`;
-	},
-	blockquote({ tokens }: Tokens.Blockquote) {
-		const inner = marked.parser(tokens) as string;
-		const m = inner.match(/^<p>\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/);
-		if (!m) return `<blockquote>${inner}</blockquote>`;
+function unescapeHtml(s: string): string {
+	return s
+		.replace(/&lt;/g, '<')
+		.replace(/&gt;/g, '>')
+		.replace(/&quot;/g, '"')
+		.replace(/&#39;/g, "'")
+		.replace(/&amp;/g, '&');
+}
+
+function postProcess(html: string, toc: TocEntry[]): string {
+	let out = html.replace(
+		/<pre><code(?: class="language-([^"]*)")?>([\s\S]*?)<\/code><\/pre>/g,
+		(_all, lang: string | undefined, inner: string) => {
+			const code = unescapeHtml(inner).replace(/\n$/, '');
+			return renderCode(code, (lang ?? '').toLowerCase().split(/\s+/)[0] ?? '');
+		}
+	);
+	out = out.replace(/<h([1-6])>([\s\S]*?)<\/h\1>/g, (_all, depth: string, inner: string) => {
+		const d = Number(depth);
+		const id = slugify(stripTags(inner));
+		if (d === 2 || d === 3) toc.push({ id, text: stripTags(inner), level: d });
+		return `<h${d} id="${id}" class="doc-h">${inner}<a href="#${id}" class="doc-anchor" aria-label=".Anchor"> ${LINK_ICON}</a></h${d}>`;
+	});
+	out = out.replace(/<blockquote>([\s\S]*?)<\/blockquote>/g, (all, inner: string) => {
+		const m = /^\s*<p>\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/.exec(inner);
+		if (!m) return all;
 		const kind = m[1].toLowerCase();
 		return `<aside class="callout callout-${kind}"><p class="callout-label">${admonitionIcon(kind)}</p>${inner.slice(m[0].length)}</aside>`;
-	},
-	table({ header, rows }: Tokens.Table) {
-		const head = `<tr>${header.map((c) => `<th>${marked.parseInline(c.text)}</th>`).join('')}</tr>`;
-		const body = rows.map(
-			(r) => `<tr>${r.map((c) => `<td>${marked.parseInline(c.text)}</td>`).join('')}</tr>`
-		);
-		return `<div class="doc-table-wrap"><table class="doc-table"><thead>${head}</thead><tbody>${body.join('')}</tbody></table></div>`;
-	}
-};
-
-marked.use({ renderer });
+	});
+	out = out.replace(
+		/<table>([\s\S]*?)<\/table>/g,
+		'<div class="doc-table-wrap"><table class="doc-table">$1</table></div>'
+	);
+	return out;
+}
 
 export function renderMarkdown(src: string): { html: string; toc: TocEntry[] } {
 	const { body } = parseFrontmatter(src);
 	const toc: TocEntry[] = [];
-	tocSink = toc;
-	try {
-		const html = marked.parse(body, { async: false }) as string;
-		return { html, toc };
-	} finally {
-		tocSink = null;
-	}
+	const html = new TextDecoder().decode(renderToHtml(body));
+	return { html: postProcess(html, toc), toc };
 }

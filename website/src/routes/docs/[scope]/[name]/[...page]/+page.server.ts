@@ -29,6 +29,7 @@ const STD_TOPS = [
 	'os',
 	'testing',
 	'web',
+	'webserver',
 	'net',
 	'json',
 	'regex',
@@ -37,7 +38,9 @@ const STD_TOPS = [
 	'uefi',
 	'wasi',
 	'ui',
-	'app'
+	'app',
+	'alloc',
+	'freestanding'
 ];
 
 interface GuideOut {

@@ -14,28 +14,35 @@ export const CAPABILITY_DOMAINS = [
 	'fs:delegated',
 	'net:http',
 	'net:ws',
+	'net:connect',
+	'net:listen',
+	'net:resolve',
 	'net:delegated',
-	'sys:exec',
+	'process:spawn',
 	'env:read',
-	'env:dump',
+	'clock',
+	'random',
+	'raw-pointers',
+	'native-host',
 	'term:write',
 	'term:read',
 	'term:raw',
-	'unsafe:ffi',
-	'unsafe:raw_memory'
+	'c-ffi'
 ] as const;
 
 export type CapabilityDomain = (typeof CAPABILITY_DOMAINS)[number];
 
 const BARE_DOMAINS = new Set<string>([
 	'fs:delegated',
+	'net:resolve',
 	'net:delegated',
-	'unsafe:ffi',
-	'unsafe:raw_memory',
+	'clock',
+	'random',
+	'raw-pointers',
+	'native-host',
 	'term:write',
 	'term:read',
-	'term:raw',
-	'env:dump'
+	'term:raw'
 ]);
 
 const PARAMETRIC_DOMAINS = new Set<string>([
@@ -43,8 +50,11 @@ const PARAMETRIC_DOMAINS = new Set<string>([
 	'fs:write',
 	'net:http',
 	'net:ws',
-	'sys:exec',
-	'env:read'
+	'net:connect',
+	'net:listen',
+	'process:spawn',
+	'env:read',
+	'c-ffi'
 ]);
 
 export interface DeclaredPermission {
@@ -59,15 +69,26 @@ export function splitPermission(perm: string): { domain: string; arg: string } {
 	}
 	if (BARE_DOMAINS.has(perm)) return { domain: perm, arg: '' };
 	const first = perm.indexOf(':');
-	const second = first < 0 ? -1 : perm.indexOf(':', first + 1);
-	if (first <= 0 || second <= first + 1) {
+	if (first <= 0) {
+		throw new Error(`malformed permission \`${perm}\``);
+	}
+	const singleDomain = perm.slice(0, first);
+	if (PARAMETRIC_DOMAINS.has(singleDomain)) {
+		const arg = perm.slice(first + 1);
+		if (!arg) throw new Error(`malformed permission \`${perm}\``);
+		return { domain: singleDomain, arg };
+	}
+	const second = perm.indexOf(':', first + 1);
+	if (second <= first + 1) {
 		throw new Error(`malformed permission \`${perm}\``);
 	}
 	const domain = perm.slice(0, second);
 	if (!PARAMETRIC_DOMAINS.has(domain)) {
 		throw new Error(`unknown permission \`${perm}\``);
 	}
-	return { domain, arg: perm.slice(second + 1) };
+	const arg = perm.slice(second + 1);
+	if (!arg) throw new Error(`malformed permission \`${perm}\``);
+	return { domain, arg };
 }
 
 function toDeclared(item: unknown): DeclaredPermission {
@@ -105,7 +126,17 @@ export function parseManifestPermissions(manifestJson: string): DeclaredPermissi
 	return raw.map(toDeclared);
 }
 
-export type CapabilityHead = 'fs' | 'net' | 'sys' | 'env' | 'term' | 'unsafe';
+export type CapabilityHead =
+	| 'fs'
+	| 'net'
+	| 'process'
+	| 'env'
+	| 'term'
+	| 'c-ffi'
+	| 'raw-pointers'
+	| 'native-host'
+	| 'clock'
+	| 'random';
 
 export interface CapabilityEvidence {
 	head: CapabilityHead;
@@ -132,7 +163,7 @@ const DOTTED_SINKS: Array<{ head: CapabilityHead; names: string[] }> = [
 			'fs.symlink', 'fs.fsync', 'fs.writeText', 'fs.writeBytes', 'fs.mmap'
 		]
 	},
-	{ head: 'sys', names: ['Process.spawn', 'Process.run'] },
+	{ head: 'process', names: ['Process.spawn', 'Process.run'] },
 	{
 		head: 'env',
 		names: ['Env.get', 'Env.has', 'Env.all', 'Env.allEnv', 'env.get', 'env.has', 'env.all']
@@ -164,6 +195,9 @@ function stripToCode(source: string): string {
 	s = s.replace(/\/\/.*$/gm, ' ');
 	s = s.replace(/\bclass\s+[A-Za-z_][A-Za-z0-9_]*/g, 'class');
 	s = s.replace(/\bfn\s+[A-Za-z_][A-Za-z0-9_]*/g, 'fn');
+	// A Request constructor only builds a value offline; the compiler
+	// analyzer sinks bare Request calls, not new expressions.
+	s = s.replace(/\bnew\s+Request\s*\(/g, 'new (');
 	return s;
 }
 
@@ -226,8 +260,8 @@ export function detectCapabilityUse(
 			const m = /\.\s*(writeText|writeBytes|readText|readBytes)\s*\(/.exec(code);
 			push('term', m ? m[1] : 'suffix-call', f.name);
 		}
-		if (/\bfrom\s+native\b/.test(code)) push('unsafe', 'from native', f.name);
-		if (/\bunsafe\b/.test(code)) push('unsafe', 'unsafe', f.name);
+		if (/\bfrom\s+native\b/.test(code)) push('c-ffi', 'from native', f.name);
+		if (/\bunsafe\b/.test(code)) push('raw-pointers', 'unsafe', f.name);
 	}
 	out.sort((a, b) => (a.head < b.head ? -1 : a.head > b.head ? 1 : a.file < b.file ? -1 : 1));
 	return out;
