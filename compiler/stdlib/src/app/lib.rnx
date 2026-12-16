@@ -8,7 +8,7 @@
 //! An app owns its surface. `App.frame` builds a tree and encodes a display
 //! list; `App.tick` hands that list to the renderer and returns the pixels. No
 //! frame, damage, or present call reaches app code.
-import { ByteBuffer, UInt8View, UInt32View } from "@std/bytes"
+import { ByteBuffer, Float32View, UInt8View, UInt32View } from "@std/bytes"
 import { Clipboards } from "./src/host/clipboard"
 import { A11yNode } from "./src/host/a11y"
 import { fn __rnx_dev_tick(): Int as devTick } from runtime "dev"
@@ -61,14 +61,17 @@ import {
 } from "parley"
 import {
     Affine,
+    AlphaColor,
     BezPath,
-    Color,
     PaintType,
+    PathEl,
     PixmapMut,
+    Point,
     Rect,
     RenderContext,
     Resources,
     RoundedRect,
+    RoundedRectRadii,
 } from "vello_cpu"
 import { hostA11y, hostFramePacket } from "./src/host/a11y"
 import { hostOpenWindow, hostWindowCount, hostWindowWidth, hostWindowHeight, hostWindowGeneration, hostSetCursor, hostImeDisable, hostImeEnable, hostPointerCapture } from "./src/host/window"
@@ -688,7 +691,12 @@ fn cpuSolidPaint(color: Int): PaintType {
     let g = (color >> 16) & 255
     let b = (color >> 8) & 255
     let a = color & 255
-    return PaintType.fromColor(Color.fromRgba8(r, g, b, a))
+    let components = ByteBuffer.allocate(16)
+    components.writeFloat32LE(0, Float(r) / 255.0)
+    components.writeFloat32LE(4, Float(g) / 255.0)
+    components.writeFloat32LE(8, Float(b) / 255.0)
+    components.writeFloat32LE(12, Float(a) / 255.0)
+    return PaintType.Solid(AlphaColor.create(Float32View.wrap(components)))
 }
 
 fn cpuStraighten(out: ByteBuffer, byteCount: Int): Int {
@@ -756,25 +764,25 @@ pub fn renderCpuNative(list: ByteBuffer, width: Int, height: Int, out: ByteBuffe
             ctx.setPaint(cpuSolidPaint(list.readUInt32LE(o + 4)))
         }
         if kind == 1 {
-            ctx.fillRect(Rect.create(x, y, x + w, y + h))
+            ctx.fillRect(new Rect(x, y, x + w, y + h))
         } else if kind == 5 {
             let radius = list.readFloat64LE(o + 48)
-            ctx.fillPath(RoundedRect.create(x, y, x + w, y + h, radius).toPath(0.1))
+            ctx.fillPath(new RoundedRect(x, y, x + w, y + h, RoundedRectRadii(radius, radius, radius, radius)).toPath(0.1))
         } else if kind == 9 {
             let at = list.readUInt32LE(o + 8)
             let points = list.readUInt32LE(o + 12)
             if blobStart + at + points * 16 > list.length() {
                 return -3
             }
-            let path = BezPath.create()
+            let path = new BezPath()
             let j = 0
             while j < points {
                 let px = list.readFloat64LE(blobStart + at + j * 16)
                 let py = list.readFloat64LE(blobStart + at + j * 16 + 8)
                 if j == 0 {
-                    path.moveTo(px, py)
+                    path.push(PathEl.MoveTo(Point(px, py)))
                 } else {
-                    path.lineTo(px, py)
+                    path.push(PathEl.LineTo(Point(px, py)))
                 }
                 j += 1
             }
@@ -2895,14 +2903,20 @@ pub class App {
         return s
     }
 
-    /** Render the current frame on the CPU and return a PNG. */
+    /**
+     * Render the current frame and return a PNG. Prefers the GPU offscreen
+     * path, which draws text glyphs; falls back to the CPU renderer only
+     * when no GPU adapter answers. The CPU renderer does not draw text
+     * records, so a CPU fallback screenshot can miss text that the GPU
+     * path shows.
+     */
     pub fn screenshotBytes(): ByteBuffer {
         let f = this.frame()
         let s = new Surface(this.window.width, this.window.height, f.list)
-        s.drawCpu()
+        s.draw()
         if s.pendingImages() > 0 {
             s.waitImages(5000)
-            s.drawCpu()
+            s.draw()
         }
         return s.encodePng()
     }

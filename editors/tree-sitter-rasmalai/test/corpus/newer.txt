@@ -23,7 +23,8 @@ export fn println(args: Array<Any>) {
       (type
         (primitive_type)))
     (import_source
-      (string_literal)))
+      (string_literal
+        (string_fragment))))
   (import_declaration
     (import_specifier
       (identifier)
@@ -35,7 +36,8 @@ export fn println(args: Array<Any>) {
       (type
         (primitive_type)))
     (import_source
-      (string_literal)))
+      (string_literal
+        (string_fragment))))
   (attribute
     (identifier))
   (export_declaration
@@ -57,4 +59,5 @@ export fn println(args: Array<Any>) {
               (argument_list
                 (argument
                   (expression
-                    (string_literal)))))))))))
+                    (string_literal
+                      (string_fragment))))))))))))

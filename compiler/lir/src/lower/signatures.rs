@@ -1,10 +1,10 @@
 use super::*;
 
-impl Lower {
+impl<'x> Lower<'x> {
     pub(super) fn iface_desc(
         &mut self,
         name: &str,
-        type_params: &[String],
+        type_params: &[std::sync::Arc<str>],
         members: &[A::Spanned<A::ClassMember>],
         span: Span,
     ) -> Result<(), Diagnostic> {
@@ -16,8 +16,8 @@ impl Lower {
             ));
         }
         let mut desc = InterfaceDesc {
-            name: name.to_string(),
-            type_params: type_params.to_vec(),
+            name: Arc::from(name),
+            type_params: type_params.iter().map(|t| t.clone()).collect(),
             methods: Vec::new(),
             method_index: BTreeMap::new(),
         };
@@ -36,9 +36,9 @@ impl Lower {
                         match &r {
                             LirType::Obj(n) => {
                                 let short = n.rsplit('.').next().unwrap_or(n);
-                                let known = self.out.class_index.contains_key(n)
-                                    || self.out.enum_index.contains_key(n)
-                                    || self.out.interface_index.contains_key(n)
+                                let known = self.out.class_index.contains_key(&**n)
+                                    || self.out.enum_index.contains_key(&**n)
+                                    || self.out.interface_index.contains_key(&**n)
                                     || self
                                         .out
                                         .classes
@@ -59,7 +59,7 @@ impl Lower {
                     desc.method_index.insert(f.name.clone(), desc.methods.len());
                     desc.methods.push(IfaceMethod {
                         name: f.name.clone(),
-                        params,
+                        params: Arc::from(params),
                         ret,
                         throws: f.throws,
                     });
@@ -75,13 +75,13 @@ impl Lower {
         }
         self.out
             .interface_index
-            .insert(name.to_string(), self.out.interfaces.len());
+            .insert(Arc::from(name), self.out.interfaces.len());
         self.out.interfaces.push(desc);
         Ok(())
     }
 
-    pub(super) fn signatures(&mut self, m: &A::Module) -> Result<(), Diagnostic> {
-        for decl in &m.decls {
+    pub(super) fn signatures(&mut self, m: &'x A::Module) -> Result<(), Diagnostic> {
+        for decl in m.decls.iter() {
             match &decl.node {
                 A::Decl::Fn(f) => {
                     let id = self.out.functions.len();
@@ -100,7 +100,7 @@ impl Lower {
                     }
                     self.out.fn_index.insert(f.name.clone(), id);
                     self.ret_tys.insert(
-                        f.name.clone(),
+                        f.name.to_string(),
                         f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
                     );
                     if let Err(d) = self.record_params(&f.name, &f.params) {
@@ -112,15 +112,15 @@ impl Lower {
                             .iter()
                             .map(|p| {
                                 (
-                                    p.name.clone(),
+                                    p.name.to_string(),
                                     p.ty.clone().unwrap_or_else(|| A::Type::named("Any")),
                                 )
                             })
                             .collect();
                         self.generic_fns.insert(
-                            f.name.clone(),
+                            f.name.to_string(),
                             GenericSig {
-                                tparams: f.type_params.clone(),
+                                tparams: f.type_params.iter().map(|t| t.to_string()).collect(),
                                 params,
                                 ret: f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
                             },
@@ -128,7 +128,7 @@ impl Lower {
                     }
                 }
                 A::Decl::Class { name, members, .. } | A::Decl::Struct { name, members, .. } => {
-                    let ci = self.out.class_index[name];
+                    let ci = self.out.class_index[&**name];
                     for mem in members {
                         match &mem.node {
                             A::ClassMember::Method(f) => {
@@ -141,10 +141,10 @@ impl Lower {
                                     f.ret.as_ref(),
                                     f.throws,
                                     f.is_unsafe,
-                                    Some(name.clone()),
+                                    Some(name.to_string()),
                                     &f.type_params,
                                 ));
-                                self.out.fn_index.insert(q.clone(), id);
+                                self.out.fn_index.insert(Arc::from(q.as_str()), id);
                                 self.ret_tys.insert(
                                     q.clone(),
                                     f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
@@ -158,7 +158,7 @@ impl Lower {
                                         .iter()
                                         .map(|p| {
                                             (
-                                                p.name.clone(),
+                                                p.name.to_string(),
                                                 p.ty.clone()
                                                     .unwrap_or_else(|| A::Type::named("Any")),
                                             )
@@ -167,7 +167,7 @@ impl Lower {
                                     self.generic_fns.insert(
                                         q.clone(),
                                         GenericSig {
-                                            tparams: f.type_params.clone(),
+                                            tparams: f.type_params.iter().map(|t| t.to_string()).collect(),
                                             params,
                                             ret: f
                                                 .ret
@@ -187,7 +187,7 @@ impl Lower {
                             }
                             A::ClassMember::Init { params, body } => {
                                 let q = format!("{name}.init");
-                                if self.out.fn_index.contains_key(&q) {
+                                if self.out.fn_index.contains_key(q.as_str()) {
                                     self.diags.push(
                                         Diagnostic::new(
                                             Code::E108,
@@ -206,10 +206,10 @@ impl Lower {
                                     None,
                                     throws,
                                     false,
-                                    Some(name.clone()),
-                                    &[],
+                                    Some(name.to_string()),
+                                    &[] as &[String],
                                 ));
-                                self.out.fn_index.insert(q.clone(), id);
+                                self.out.fn_index.insert(Arc::from(q.as_str()), id);
                                 if let Err(d) = self.record_params(&q, params) {
                                     self.diags.push(d);
                                 }
@@ -224,12 +224,12 @@ impl Lower {
                                     None,
                                     false,
                                     false,
-                                    Some(name.clone()),
-                                    &[],
+                                    Some(name.to_string()),
+                                    &[] as &[String],
                                 );
                                 f.ret = LirType::Void;
                                 self.out.functions.push(f);
-                                self.out.fn_index.insert(q, id);
+                                self.out.fn_index.insert(Arc::from(q), id);
                                 self.out.classes[ci].deinit = Some(id);
                             }
                             A::ClassMember::OnReload { params, .. } => {
@@ -242,17 +242,17 @@ impl Lower {
                                     None,
                                     false,
                                     false,
-                                    Some(name.clone()),
-                                    &[],
+                                    Some(name.to_string()),
+                                    &[] as &[String],
                                 ));
-                                self.out.fn_index.insert(q, id);
+                                self.out.fn_index.insert(Arc::from(q), id);
                             }
                             _ => {}
                         }
                     }
                     if let A::Decl::Class { with, .. } = &decl.node {
                         if !with.is_empty() {
-                            let ci = self.out.class_index[name];
+                            let ci = self.out.class_index[&**name];
                             if let Err(d) = self.check_conformance(name, ci, with, decl.span) {
                                 self.diags.push(d);
                             }
@@ -291,7 +291,7 @@ impl Lower {
                     Ok(short_name(n).to_string())
                 } else {
                     let short = short_name(n);
-                    let is_enum = self.out.enum_index.contains_key(n)
+                    let is_enum = self.out.enum_index.contains_key(&**n)
                         || self.out.enums.iter().any(|e| short_name(&e.name) == short);
                     if is_enum {
                         Ok(short.to_string())
@@ -321,7 +321,7 @@ impl Lower {
     pub(super) fn register_extension(
         &mut self,
         target: &A::Type,
-        members: &[A::Spanned<A::ClassMember>],
+        members: &'x [A::Spanned<A::ClassMember>],
         span: Span,
     ) -> Result<(), Diagnostic> {
         let tname = self.ext_target_name(target, span)?;
@@ -335,13 +335,13 @@ impl Lower {
                     && a.path.len() == 1
                     && a.tuple.is_empty()
                 {
-                    Some(a.path[0].clone())
+                    Some(a.path[0].to_string())
                 } else {
                     None
                 }
             })
             .collect();
-        let target_ty = erase_tparams(target_ty, &target_tparams, &[]);
+        let target_ty = erase_tparams(target_ty, &target_tparams, &[] as &[String]);
         for mem in members {
             let f = match &mem.node {
                 A::ClassMember::Method(f) => f,
@@ -357,7 +357,7 @@ impl Lower {
                 );
             }
             let q = format!("__ext_{tname}__{}", f.name);
-            if self.out.fn_index.contains_key(&q) {
+            if self.out.fn_index.contains_key(q.as_str()) {
                 return Err(Diagnostic::new(
                     Code::E108,
                     format!("duplicate extension method `{tname}.{}`", f.name),
@@ -365,7 +365,7 @@ impl Lower {
                 .with_span(mem.span));
             }
             let id = self.out.functions.len();
-            let mut all_tparams = f.type_params.clone();
+            let mut all_tparams: Vec<String> = f.type_params.iter().map(|t| t.to_string()).collect();
             for tp in &target_tparams {
                 if !all_tparams.iter().any(|p| p == tp) {
                     all_tparams.push(tp.clone());
@@ -382,11 +382,19 @@ impl Lower {
                 &all_tparams,
             );
             shell_fn.locals.insert(0, target_ty.clone());
-            shell_fn.params.insert(0, target_ty.clone());
-            shell_fn.sig_params.insert(0, target_ty.clone());
+            shell_fn.params = Arc::from(
+                std::iter::once(target_ty.clone())
+                    .chain(shell_fn.params.iter().cloned())
+                    .collect::<Vec<_>>(),
+            );
+            shell_fn.sig_params = Arc::from(
+                std::iter::once(target_ty.clone())
+                    .chain(shell_fn.sig_params.iter().cloned())
+                    .collect::<Vec<_>>(),
+            );
             shell_fn.method_self = true;
             self.out.functions.push(shell_fn);
-            self.out.fn_index.insert(q.clone(), id);
+            self.out.fn_index.insert(Arc::from(q.as_str()), id);
             self.ret_tys.insert(
                 q.clone(),
                 f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
@@ -400,7 +408,7 @@ impl Lower {
                     .iter()
                     .map(|p| {
                         (
-                            p.name.clone(),
+                            p.name.to_string(),
                             p.ty.clone().unwrap_or_else(|| A::Type::named("Any")),
                         )
                     })
@@ -408,13 +416,13 @@ impl Lower {
                 self.generic_fns.insert(
                     q.clone(),
                     GenericSig {
-                        tparams: f.type_params.clone(),
+                        tparams: f.type_params.iter().map(|t| t.to_string()).collect(),
                         params,
                         ret: f.ret.clone().unwrap_or_else(|| A::Type::named("Any")),
                     },
                 );
             }
-            self.extensions.insert((tname.clone(), f.name.clone()), id);
+            self.extensions.insert((tname.clone(), f.name.to_string()), id);
             self.ext_self.insert(q.clone(), (*target).clone());
         }
         Ok(())
@@ -440,8 +448,8 @@ impl Lower {
                     ));
                 }
             };
-            let iface = self.out.interfaces[ii].clone();
-            for m in &iface.methods {
+            for mi in 0..self.out.interfaces[ii].methods.len() {
+                let m = &self.out.interfaces[ii].methods[mi];
                 let mr = self.conformance_method(ci, &m.name).ok_or_else(|| {
                     Lower::derr(
                         Code::E108,
@@ -449,12 +457,15 @@ impl Lower {
                         span,
                     )
                 })?;
-                let f = self.out.functions[mr.id].clone();
+                let f = &self.out.functions[mr.id];
                 let have = &f.sig_params[1..];
                 let generic = |t: &LirType| match t {
                     LirType::Obj(n) => {
-                        iface.type_params.iter().any(|p| p == n)
-                            || self.out.classes[ci].type_params.iter().any(|p| p == n)
+                        self.out.interfaces[ii]
+                            .type_params
+                            .iter()
+                            .any(|p| &**p == &**n)
+                            || self.out.classes[ci].type_params.iter().any(|p| &**p == &**n)
                     }
                     _ => false,
                 };
@@ -473,7 +484,7 @@ impl Lower {
                         Code::E108,
                         format!(
                             "`{cname}.{}` signature does not match interface `{}`: have params {:?} ret {:?}, want params {:?} ret {:?}",
-                            m.name, iface.name, have, f.ret, m.params, m.ret
+                            m.name, self.out.interfaces[ii].name, have, f.ret, m.params, m.ret
                         ),
                         span,
                     ));

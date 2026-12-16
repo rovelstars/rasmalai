@@ -70,7 +70,8 @@ fn arms(c: Int): Int {
                   (argument_list
                     (argument
                       (expression
-                        (string_literal))))))))))
+                        (string_literal
+                          (string_fragment)))))))))))
       (statement
         (for_statement
           (identifier)

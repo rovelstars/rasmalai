@@ -1,5 +1,6 @@
 use diagnostics::{Code, Diagnostic, Span};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::process::Command;
 
 #[derive(Debug)]
@@ -236,7 +237,25 @@ pub struct PushSite {
     pub value: String,
 }
 
+struct PushSiteRef {
+    arg_start: usize,
+    arg_end: usize,
+    value_start: usize,
+    value_end: usize,
+}
+
 pub fn find_push_sites(text: &str, array: &str) -> Vec<PushSite> {
+    find_push_sites_ref(text, array)
+        .into_iter()
+        .map(|site| PushSite {
+            arg_start: site.arg_start,
+            arg_end: site.arg_end,
+            value: text[site.value_start..site.value_end].to_string(),
+        })
+        .collect()
+}
+
+fn find_push_sites_ref(text: &str, array: &str) -> Vec<PushSiteRef> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -262,11 +281,14 @@ pub fn find_push_sites(text: &str, array: &str) -> Vec<PushSite> {
         }
         match match_close(bytes, j, b'(', b')') {
             Some(close) => {
-                let value = text[j + 1..close].trim().to_string();
-                out.push(PushSite {
+                let raw = &text[j + 1..close];
+                let value_start = j + 1 + (raw.len() - raw.trim_start().len());
+                let value_end = value_start + raw.trim().len();
+                out.push(PushSiteRef {
                     arg_start: j + 1,
                     arg_end: close,
-                    value,
+                    value_start,
+                    value_end,
                 });
                 i = close + 1;
             }
@@ -285,7 +307,27 @@ pub struct SetSite {
     pub value: String,
 }
 
+struct SetSiteRef {
+    full_start: usize,
+    value_start: usize,
+    value_end: usize,
+    trimmed_start: usize,
+    trimmed_end: usize,
+}
+
 pub fn find_array_sets(text: &str, array: &str) -> Vec<SetSite> {
+    find_array_sets_ref(text, array)
+        .into_iter()
+        .map(|site| SetSite {
+            full_start: site.full_start,
+            value_start: site.value_start,
+            value_end: site.value_end,
+            value: text[site.trimmed_start..site.trimmed_end].to_string(),
+        })
+        .collect()
+}
+
+fn find_array_sets_ref(text: &str, array: &str) -> Vec<SetSiteRef> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -333,16 +375,19 @@ pub fn find_array_sets(text: &str, array: &str) -> Vec<SetSite> {
                 continue;
             }
         };
-        let value = text[vs..semi].trim().to_string();
-        if value.is_empty() {
+        let raw = &text[vs..semi];
+        let trimmed_start = vs + (raw.len() - raw.trim_start().len());
+        let trimmed_end = trimmed_start + raw.trim().len();
+        if trimmed_start == trimmed_end {
             i = j + 1;
             continue;
         }
-        out.push(SetSite {
+        out.push(SetSiteRef {
             full_start: i,
             value_start: vs,
             value_end: semi,
-            value,
+            trimmed_start,
+            trimmed_end,
         });
         i = semi + 1;
     }
@@ -396,8 +441,8 @@ pub fn find_while_ranges(text: &str) -> Vec<WhileRange> {
             .position(|&b| b == b'\n')
             .map(|k| i + k)
             .unwrap_or(bytes.len());
-        let header = text[i..line_end].to_string();
-        let brace = match header.find('{') {
+        let header_text = &text[i..line_end];
+        let brace = match header_text.find('{') {
             Some(k) => i + k,
             None => {
                 i += 5;
@@ -421,7 +466,7 @@ pub fn find_while_ranges(text: &str) -> Vec<WhileRange> {
             open_brace: brace,
             close_brace: close,
             line_end: close_line_end,
-            header,
+            header: header_text.to_string(),
         });
         i = brace + 1;
     }
@@ -442,7 +487,7 @@ pub fn store_array_name(text: &str, anchor: Span) -> Option<String> {
         .position(|&b| b == b'\n')
         .map(|k| s + k)
         .unwrap_or(bytes.len());
-    let mut found: Option<(String, usize)> = None;
+    let mut found: Option<(usize, usize, usize)> = None;
     let mut i = line_start;
     while i < line_end {
         let b = bytes[i];
@@ -451,20 +496,19 @@ pub fn store_array_name(text: &str, anchor: Span) -> Option<String> {
             while j < line_end && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                 j += 1;
             }
-            let name = text[i..j].to_string();
             let k = skip_spaces(bytes, j);
             if k < line_end && bytes[k] == b'[' {
                 if found.is_some() {
                     return None;
                 }
-                found = Some((name, k));
+                found = Some((i, j, k));
             }
             i = j;
         } else {
             i += 1;
         }
     }
-    let (name, bracket) = found?;
+    let (name_start, name_end, bracket) = found?;
     let after: usize = {
         let mut depth = 0usize;
         let mut k = bracket;
@@ -490,7 +534,7 @@ pub fn store_array_name(text: &str, anchor: Span) -> Option<String> {
     if rest.as_bytes().get(1) == Some(&b'=') {
         return None;
     }
-    Some(name)
+    Some(text[name_start..name_end].to_string())
 }
 
 pub fn fn_range(text: &str, func: &str) -> Option<(usize, usize)> {
@@ -568,11 +612,13 @@ pub fn detect_indent_unit(text: &str, anchor_line_start: usize) -> String {
     "    ".to_string()
 }
 
-fn indent_of(line: &str) -> String {
-    line.bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .map(|b| b as char)
-        .collect()
+fn indent_of(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && (bytes[end] == b' ' || bytes[end] == b'\t') {
+        end += 1;
+    }
+    &line[..end]
 }
 
 pub fn zero_fill_template(
@@ -662,8 +708,8 @@ pub fn plan_zeroinit_fix(
         ));
     }
     let anchor_s = anchor.start as usize;
-    let pushes = find_push_sites(ftext, array);
-    let sets = find_array_sets(ftext, array);
+    let pushes = find_push_sites_ref(ftext, array);
+    let sets = find_array_sets_ref(ftext, array);
     let store_idx = sets
         .iter()
         .position(|s| off(s.full_start) <= anchor_s && anchor_s < off(s.value_end) + 1);
@@ -675,14 +721,14 @@ pub fn plan_zeroinit_fix(
             ));
         }
     };
-    let mut garbage_pushes: Vec<&PushSite> = Vec::new();
+    let mut garbage_pushes: Vec<&PushSiteRef> = Vec::new();
     for p in &pushes {
         if off(p.arg_end) > anchor_s {
             return Err(format!(
                 "no autofix available for P201 (zero-init): array `{array}` is pushed after the nest in `{func}`"
             ));
         }
-        if p.value != "0" {
+        if &ftext[p.value_start..p.value_end] != "0" {
             garbage_pushes.push(p);
         }
     }
@@ -691,7 +737,7 @@ pub fn plan_zeroinit_fix(
         if i == store {
             continue;
         }
-        if s.value == "0" {
+        if &ftext[s.trimmed_start..s.trimmed_end] == "0" {
             return Err(format!(
                 "no autofix available for P201 (zero-init): array `{array}` has an extra zero write outside the nest in `{func}`"
             ));
@@ -743,7 +789,7 @@ pub fn plan_zeroinit_fix(
     plan_fill_insert(text, fstart, fend, func, array, anchor_s)
 }
 
-fn while_header_iv(header: &str) -> Option<String> {
+fn while_header_iv(header: &str) -> Option<&str> {
     let h = header.trim();
     let h = h.strip_prefix("while")?;
     let h = h.trim_start();
@@ -753,10 +799,10 @@ fn while_header_iv(header: &str) -> Option<String> {
     if iv.is_empty() || !iv.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return None;
     }
-    Some(iv.to_string())
+    Some(iv)
 }
 
-fn while_bound_text(header: &str) -> Option<String> {
+fn while_bound_text(header: &str) -> Option<&str> {
     let h = header.trim();
     let h = h.strip_prefix("while")?;
     let h = h.trim_start();
@@ -766,7 +812,7 @@ fn while_bound_text(header: &str) -> Option<String> {
     if bound.is_empty() || bound.starts_with('=') {
         return None;
     }
-    Some(bound.to_string())
+    Some(bound)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -777,9 +823,9 @@ fn plan_garbage_loop_delete(
     func: &str,
     array: &str,
     anchor_s: usize,
-    sets: &[SetSite],
+    sets: &[SetSiteRef],
     garbage: &[usize],
-    pushes: &[PushSite],
+    pushes: &[PushSiteRef],
 ) -> Result<FileFix, String> {
     let ranges = find_while_ranges(&text[fstart..fend]);
     let off = |p: usize| p + fstart;
@@ -834,14 +880,17 @@ fn plan_garbage_loop_delete(
         }
         let is_push =
             t.contains(&format!("{array}.push(")) || t.contains(&format!("{array} .push("));
-        let is_set = find_array_sets(t, array).len() == 1;
+        let is_set = find_array_sets_ref(t, array).len() == 1;
         if !is_push && !is_set {
             return Err(format!(
                 "no autofix available for P201 (zero-init): garbage loop in `{func}` does other work"
             ));
         }
     }
-    if !pushes.iter().any(|p| p.value == "0") {
+    if !pushes
+        .iter()
+        .any(|p| &text[fstart + p.value_start..fstart + p.value_end] == "0")
+    {
         return Err(format!(
             "no autofix available for P201 (zero-init): no clean base fill for `{array}` in `{func}`"
         ));
@@ -942,7 +991,7 @@ fn plan_fill_insert(
             ));
         }
     };
-    let mut sibling: Option<(&WhileRange, String)> = None;
+    let mut sibling: Option<(&WhileRange, &str)> = None;
     for r in &ranges {
         if off(r.close_brace) > off(outer.line_start) {
             continue;
@@ -968,7 +1017,7 @@ fn plan_fill_insert(
     let indent = indent_of(line_text);
     let unit = detect_indent_unit(&text[fstart..fend], anchor_line - fstart);
     let fresh = fresh_name(text, "fixfill");
-    let rendered = zero_fill_template(&indent, &unit, &bound, array, &fresh);
+    let rendered = zero_fill_template(indent, &unit, bound, array, &fresh);
     Ok(FileFix {
         edits: vec![SpanEdit {
             span: Span {
@@ -978,6 +1027,471 @@ fn plan_fill_insert(
             replacement: rendered,
         }],
         summary: format!("insert zero-fill loop for `{array}` before the nest"),
+    })
+}
+
+fn count_whole_word(text: &str, word: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if whole_ident_at(bytes, i, word) {
+            count += 1;
+            i += word.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn closure_brace_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut in_line_comment = false;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes[i + 1] == b'/' {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'=' && bytes[i + 1] == b'>' {
+            let mut j = i + 2;
+            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'{' {
+                if let Some(close) = match_close(bytes, j, b'{', b'}') {
+                    out.push((j, close + 1));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn leading_ident(s: &str) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return None;
+    }
+    let mut e = 1;
+    while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
+        e += 1;
+    }
+    Some((s[..e].to_string(), e))
+}
+
+struct AppendShape {
+    acc: String,
+    piece: String,
+    plus_eq: bool,
+}
+
+fn parse_append_shape(stmt: &str, func: &str) -> Result<AppendShape, String> {
+    let not_append = || {
+        format!("no autofix available for P203 (concat): span is not a string-append statement in `{func}`")
+    };
+    let (first, e1) = leading_ident(stmt).ok_or_else(not_append)?;
+    let is_let = first == "let";
+    let (target, tend) = if is_let {
+        let rest = stmt[e1..].trim_start();
+        let (name, ne) = leading_ident(rest).ok_or_else(not_append)?;
+        (name, stmt.len() - rest.len() + ne)
+    } else {
+        (first, e1)
+    };
+    let rest = stmt[tend..].trim_start();
+    let rhs: &str;
+    if is_let {
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let eq = after_colon.find('=').ok_or_else(not_append)?;
+            if after_colon.as_bytes().get(eq + 1) == Some(&b'=') {
+                return Err(not_append());
+            }
+            rhs = after_colon[eq + 1..].trim_start();
+        } else if rest.starts_with('=') && !rest.starts_with("==") {
+            rhs = rest[1..].trim_start();
+        } else {
+            return Err(not_append());
+        }
+    } else if let Some(after) = rest.strip_prefix("+=") {
+        return Ok(AppendShape {
+            acc: target,
+            piece: after.trim().to_string(),
+            plus_eq: true,
+        });
+    } else if rest.starts_with('=') && !rest.starts_with("==") {
+        rhs = rest[1..].trim_start();
+    } else {
+        return Err(not_append());
+    }
+    if rhs.starts_with('[') {
+        return Err(format!(
+            "no autofix available for P203 (inner-alloc): array `{target}` is created inside the loop in `{func}`; moving the creation out of the loop would change what each iteration observes"
+        ));
+    }
+    if is_let {
+        return Err(not_append());
+    }
+    let (_, re) = match leading_ident(rhs) {
+        Some((n, e)) if n == target => (n, e),
+        _ => {
+            if whole_word_present(rhs.as_bytes(), &target) {
+                return Err(format!(
+                    "no autofix available for P203 (concat): accumulator `{target}` is not the first operand of the append in `{func}`"
+                ));
+            }
+            return Err(not_append());
+        }
+    };
+    let after = rhs[re..].trim_start();
+    if let Some(piece) = after.strip_prefix('+') {
+        if piece.trim_start().starts_with('=') {
+            return Err(not_append());
+        }
+        return Ok(AppendShape {
+            acc: target,
+            piece: piece.trim().to_string(),
+            plus_eq: false,
+        });
+    }
+    Err(not_append())
+}
+
+fn piece_refusal(piece: &str, acc: &str) -> Option<String> {
+    if piece.is_empty() {
+        return Some("the appended piece is empty".to_string());
+    }
+    if whole_word_present(piece.as_bytes(), acc) {
+        return Some(format!("the appended piece reads accumulator `{acc}`"));
+    }
+    let bytes = piece.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                return Some("the appended piece contains a comment".to_string());
+            }
+            b'(' => {
+                let mut p = i;
+                while p > 0 && (bytes[p - 1] == b' ' || bytes[p - 1] == b'\t') {
+                    p -= 1;
+                }
+                if p > 0
+                    && (is_ident_char(bytes[p - 1]) || bytes[p - 1] == b']' || bytes[p - 1] == b')')
+                {
+                    return Some(
+                        "the appended piece contains a call whose side effects cannot be proven pure"
+                            .to_string(),
+                    );
+                }
+                depth += 1;
+            }
+            b'[' => depth += 1,
+            b'{' => {
+                return Some(
+                    "the appended piece contains a block whose side effects cannot be proven pure"
+                        .to_string(),
+                );
+            }
+            b')' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Some("the appended piece has unbalanced delimiters".to_string());
+                }
+            }
+            b'+' | b'-' if depth == 0 => {
+                return Some("the appended piece is a compound expression".to_string());
+            }
+            b'+' | b'-' if bytes.get(i + 1) == Some(&b) => {
+                return Some("the appended piece mutates a value".to_string());
+            }
+            b'=' | b';' | b'!' => {
+                return Some(
+                    "the appended piece contains an operator whose side effects cannot be proven pure"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_str || depth != 0 {
+        return Some("the appended piece has unbalanced delimiters".to_string());
+    }
+    None
+}
+
+fn is_string_literal(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return i == bytes.len() - 1,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+pub fn plan_concat_fix(text: &str, func: &str, anchor: Span) -> Result<FileFix, String> {
+    let refuse = |why: String| format!("no autofix available for P203 (concat): {why} in `{func}`");
+    let (fstart, fend) = fn_range(text, func)
+        .ok_or_else(|| refuse(format!("cannot locate function `{func}`")))?;
+    let ftext = &text[fstart..fend];
+    let off = |p: usize| p + fstart;
+    let anchor_s = anchor.start as usize;
+    if anchor_s < fstart || anchor_s >= fend {
+        return Err(refuse("cannot locate the append at the diagnostic span".to_string()));
+    }
+    let a_ls = line_start_of(text, anchor_s);
+    let a_le = line_end_of(text, anchor_s);
+    let trimmed = text[a_ls..a_le].trim();
+    if !trimmed.ends_with(';') {
+        return Err(refuse(
+            "append statement does not end its line".to_string(),
+        ));
+    }
+    let stmt = trimmed[..trimmed.len() - 1].trim_end();
+    let shape = parse_append_shape(stmt, func)?;
+    if let Some(why) = piece_refusal(&shape.piece, &shape.acc) {
+        return Err(refuse(why));
+    }
+    let acc = shape.acc;
+    let ranges = find_while_ranges(ftext);
+    let mut containing: Vec<&WhileRange> = Vec::new();
+    for r in &ranges {
+        if off(r.line_start) <= a_ls && a_ls <= off(r.close_brace) {
+            containing.push(r);
+        }
+    }
+    if containing.is_empty() {
+        return Err(refuse(
+            "append is not inside a while loop".to_string(),
+        ));
+    }
+    if containing.len() > 1 {
+        return Err(refuse(
+            "append is nested inside multiple loops".to_string(),
+        ));
+    }
+    let r = containing[0];
+    if a_ls <= off(r.line_start) {
+        return Err(refuse(
+            "append shares the loop header line".to_string(),
+        ));
+    }
+    let close_ls = line_start_of(text, off(r.close_brace));
+    let close_le = line_end_of(text, off(r.close_brace));
+    if text[close_ls..close_le].trim() != "}" {
+        return Err(refuse(
+            "loop closing brace shares its line".to_string(),
+        ));
+    }
+    if count_whole_word(&text[off(r.line_start)..=off(r.open_brace)], &acc) > 0 {
+        return Err(refuse(
+            "accumulator is read in the loop header".to_string(),
+        ));
+    }
+    let expected = if shape.plus_eq { 1 } else { 2 };
+    let body = &text[off(r.open_brace) + 1..off(r.close_brace)];
+    if count_whole_word(body, &acc) != expected {
+        return Err(refuse(format!(
+            "accumulator `{acc}` is read or reassigned elsewhere in the loop"
+        )));
+    }
+    let mut decls: Vec<(usize, bool)> = Vec::new();
+    let mut rel = 0usize;
+    for line in ftext.lines() {
+        let g = fstart + rel;
+        rel += line.len() + 1;
+        let t = line.trim();
+        let Some(after_let) = t.strip_prefix("let") else {
+            continue;
+        };
+        if !(after_let.starts_with(' ') || after_let.starts_with('\t')) {
+            continue;
+        }
+        let rest = after_let.trim_start();
+        let Some((name, ne)) = leading_ident(rest) else {
+            continue;
+        };
+        if name != acc {
+            continue;
+        }
+        let after = rest[ne..].trim_start();
+        let value = if let Some(after_colon) = after.strip_prefix(':') {
+            match after_colon.find('=') {
+                Some(eq) => after_colon[eq + 1..].trim(),
+                None => "",
+            }
+        } else if let Some(v) = after.strip_prefix('=') {
+            v.trim()
+        } else {
+            ""
+        };
+        let empty = value.strip_suffix(';').unwrap_or(value).trim() == "\"\"";
+        decls.push((g, empty));
+    }
+    if decls.len() > 1 {
+        return Err(refuse(format!(
+            "accumulator `{acc}` is declared more than once"
+        )));
+    }
+    if decls.is_empty() {
+        return Err(refuse(format!(
+            "accumulator `{acc}` has no declaration"
+        )));
+    }
+    if !decls[0].1 {
+        return Err(refuse(format!(
+            "accumulator `{acc}` is not initialized to an empty string literal"
+        )));
+    }
+    if decls[0].0 >= off(r.line_start) {
+        return Err(refuse(format!(
+            "accumulator `{acc}` is not declared before the loop"
+        )));
+    }
+    let decl_offsets: Vec<usize> = decls.iter().map(|d| d.0).collect();
+    let mut rel = 0usize;
+    for line in ftext.lines() {
+        let g = fstart + rel;
+        rel += line.len() + 1;
+        if g == a_ls || decl_offsets.contains(&g) {
+            continue;
+        }
+        let t = line.trim();
+        let plus_pat = format!("{acc}++");
+        let pre_pat = format!("++{acc}");
+        if t.contains(&plus_pat) || t.contains(&pre_pat) {
+            return Err(refuse(format!(
+                "accumulator `{acc}` is reassigned outside the append"
+            )));
+        }
+        if let Some(after_for) = t.strip_prefix("for ") {
+            if let Some((name, _)) = leading_ident(after_for.trim_start()) {
+                if name == acc {
+                    return Err(refuse(format!(
+                        "accumulator `{acc}` is shadowed by a loop variable"
+                    )));
+                }
+            }
+            continue;
+        }
+        let Some((name, ne)) = leading_ident(t) else {
+            continue;
+        };
+        if name != acc {
+            continue;
+        }
+        let after = t[ne..].trim_start();
+        if after.starts_with("+=")
+            || (after.starts_with('=') && !after.starts_with("=="))
+        {
+            return Err(refuse(format!(
+                "accumulator `{acc}` is reassigned outside the append"
+            )));
+        }
+    }
+    for (cs, ce) in closure_brace_spans(ftext) {
+        if count_whole_word(&ftext[cs..ce], &acc) > 0 {
+            return Err(refuse(format!(
+                "accumulator `{acc}` is captured by a closure"
+            )));
+        }
+    }
+    let parts = fresh_name(text, "fixparts");
+    let loop_indent = indent_of(&text[off(r.line_start)..]).to_string();
+    let append_indent = indent_of(&text[a_ls..]).to_string();
+    let arg = if is_string_literal(&shape.piece) {
+        shape.piece.clone()
+    } else {
+        format!("\"\" + ({})", shape.piece)
+    };
+    let mut ins = off(r.line_end);
+    let mut prefix = "";
+    if text.as_bytes().get(ins) == Some(&b'\n') {
+        ins += 1;
+    } else {
+        prefix = "\n";
+    }
+    let mut edits = vec![
+        SpanEdit {
+            span: Span {
+                start: off(r.line_start) as u32,
+                end: off(r.line_start) as u32,
+            },
+            replacement: format!("{loop_indent}let {parts}: Array<String> = [];\n"),
+        },
+        SpanEdit {
+            span: Span {
+                start: a_ls as u32,
+                end: a_le as u32,
+            },
+            replacement: format!("{append_indent}{parts}.push({arg});"),
+        },
+        SpanEdit {
+            span: Span {
+                start: ins as u32,
+                end: ins as u32,
+            },
+            replacement: format!("{prefix}{loop_indent}{acc} = {parts}.join(\"\");\n"),
+        },
+    ];
+    edits.sort_by_key(|e| (e.span.start, e.span.end));
+    Ok(FileFix {
+        edits,
+        summary: format!("collect `{acc}` pieces and join once after the loop"),
     })
 }
 
@@ -1000,7 +1514,7 @@ pub fn refusal_for_reason(reason: &lir::perflint::MissedReason) -> Option<String
 
 pub fn refusal_for_perf_code(code: &str) -> Option<String> {
     match code {
-        "P101" | "P102" | "P201" => None,
+        "P101" | "P102" | "P201" | "P203" => None,
         _ => Some(format!(
             "no autofix available for {code}: suggest-only lint; apply the hint manually"
         )),
@@ -1028,19 +1542,24 @@ pub enum FixOutcome {
 
 struct Baseline {
     tier2_total: usize,
-    func_tier2: Vec<String>,
+    func_tier2: Vec<(Arc<str>, lir::perflint::PerfCode)>,
 }
 
-fn warn_key(diags: &[Diagnostic]) -> Vec<(String, Option<Span>, String)> {
-    let mut out: Vec<(String, Option<Span>, String)> = diags
+fn warn_key(diags: &[Diagnostic]) -> Vec<(Code, Option<Span>, String)> {
+    let mut out: Vec<(Code, Option<Span>, String)> = diags
         .iter()
-        .map(|d| (d.code.as_str().to_string(), d.span, d.message.clone()))
+        .map(|d| (d.code, d.span, d.message.clone()))
         .collect();
-    out.sort();
+    out.sort_by(|a, b| {
+        a.0.as_str()
+            .cmp(b.0.as_str())
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
     out
 }
 
-fn parse_warnings(text: &str) -> Result<Vec<(String, Option<Span>, String)>, Vec<Diagnostic>> {
+fn parse_warnings(text: &str) -> Result<Vec<(Code, Option<Span>, String)>, Vec<Diagnostic>> {
     match frontend::parser::Parser::parse_module_all(text) {
         Ok(m) => Ok(warn_key(&m.warnings)),
         Err(e) => Err(e),
@@ -1065,9 +1584,9 @@ fn attribute_path(
     entry: &Path,
     span: Option<Span>,
 ) -> Option<PathBuf> {
-    let mut failed = failed.to_vec();
     let probe = Diagnostic::new(Code::P201, "fix probe").with_span(span?);
-    let (attr, _) = crate::report::attribute_lenient(files, &mut failed, &probe, entry);
+    let mut consumed = crate::report::failed_consumed(failed);
+    let (attr, _) = crate::report::attribute_lenient(files, failed, &mut consumed, &probe, entry);
     Some(attr.path)
 }
 
@@ -1090,11 +1609,13 @@ fn child_build_artifact(req: &FixRequest) -> Result<PathBuf, String> {
     }
     cmd.env_remove("RNX_DENY_PERF_LINTS");
     cmd.env_remove("RNX_SHOW_PERF_NOTES");
+    cmd.env(crate::test_runner::CHILD_WORKER_ENV, "1");
+    cmd.env_remove(crate::test_runner::CHILD_WORKER_CONFIG_ENV);
     let out = cmd
         .output()
         .map_err(|e| format!("build failed to run: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         let tail: Vec<&str> = stderr.lines().rev().take(5).collect();
         let tail: Vec<&str> = tail.into_iter().rev().collect();
@@ -1118,9 +1639,11 @@ fn run_artifact(path: &Path, root: &Path) -> (i32, Vec<u8>) {
 
 struct PlannedFile {
     path: PathBuf,
-    func: String,
+    func: Arc<str>,
     edits: Vec<SpanEdit>,
     summary: String,
+    p201: bool,
+    p203: usize,
 }
 
 pub fn run_fix(req: &FixRequest) -> FixOutcome {
@@ -1139,7 +1662,8 @@ pub fn run_fix(req: &FixRequest) -> FixOutcome {
     let pre_tier2: Vec<&lir::perflint::PerfLint> = tier2_of(&pre.lir.perf_lints);
     let mut plans: Vec<PlannedFile> = Vec::new();
     let mut refusals: Vec<String> = Vec::new();
-    let mut missed_spans: Vec<(String, Option<Span>)> = Vec::new();
+    let mut missed_spans: Vec<(Arc<str>, Option<Span>)> = Vec::new();
+    let mut concat_spans: Vec<(Arc<str>, Span)> = Vec::new();
     let mut missed: Vec<&lir::perflint::MissedReduction> = pre
         .lir
         .missed_reductions
@@ -1157,7 +1681,12 @@ pub fn run_fix(req: &FixRequest) -> FixOutcome {
         missed_spans.push((m.func.clone(), Some(m.span)));
         match m.reason {
             lir::perflint::MissedReason::ZeroInit => {
-                let path = match attribute_path(&discovered_files, &discovered_failed, entry_path, Some(m.span)) {
+                let path = match attribute_path(
+                    &discovered_files,
+                    &discovered_failed,
+                    entry_path,
+                    Some(m.span),
+                ) {
                     Some(p) => p,
                     None => {
                         refusals.push(format!(
@@ -1192,6 +1721,7 @@ pub fn run_fix(req: &FixRequest) -> FixOutcome {
                             .iter_mut()
                             .find(|p| p.path == path && p.func == m.func)
                         {
+                            p.p201 = true;
                             p.edits.extend(plan.edits);
                             p.summary = format!("{}; {}", p.summary, plan.summary);
                         } else {
@@ -1200,6 +1730,8 @@ pub fn run_fix(req: &FixRequest) -> FixOutcome {
                                 func: m.func.clone(),
                                 edits: plan.edits,
                                 summary: plan.summary,
+                                p201: true,
+                                p203: 0,
                             });
                         }
                     }
@@ -1226,6 +1758,63 @@ pub fn run_fix(req: &FixRequest) -> FixOutcome {
             }
             continue;
         }
+        if matches!(l.code, lir::perflint::PerfCode::P203) {
+            if concat_spans.contains(&(l.func.clone(), l.span)) {
+                continue;
+            }
+            concat_spans.push((l.func.clone(), l.span));
+            let path = match attribute_path(
+                &discovered_files,
+                &discovered_failed,
+                entry_path,
+                Some(l.span),
+            ) {
+                Some(p) => p,
+                None => {
+                    refusals.push(format!(
+                        "no autofix available for P203 (concat): cannot attribute span to a file"
+                    ));
+                    continue;
+                }
+            };
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    refusals.push(format!(
+                        "no autofix available for P203 (concat): cannot read {}: {e}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            match plan_concat_fix(&text, &l.func, l.span) {
+                Ok(plan) => {
+                    if let Some(p) = plans
+                        .iter_mut()
+                        .find(|p| p.path == path && p.func == l.func)
+                    {
+                        p.p203 += 1;
+                        p.edits.extend(plan.edits);
+                        p.summary = format!("{}; {}", p.summary, plan.summary);
+                    } else {
+                        plans.push(PlannedFile {
+                            path,
+                            func: l.func.clone(),
+                            edits: plan.edits,
+                            summary: plan.summary,
+                            p201: false,
+                            p203: 1,
+                        });
+                    }
+                }
+                Err(r) => {
+                    if !refusals.contains(&r) {
+                        refusals.push(r);
+                    }
+                }
+            }
+            continue;
+        }
         let code = match l.code {
             lir::perflint::PerfCode::P101 | lir::perflint::PerfCode::P102 => continue,
             _ => format!("{:?}", l.code),
@@ -1244,7 +1833,7 @@ pub fn run_fix(req: &FixRequest) -> FixOutcome {
         for r in &refusals {
             eprintln!("rnx: {r}");
         }
-        eprintln!("error: --fix found no qualifying P201 ZeroInit lints (no autofix available)");
+        eprintln!("error: --fix found no qualifying P201/P203 lints (no autofix available)");
         return FixOutcome::Exit(1);
     }
     plans.sort_by(|a, b| a.path.cmp(&b.path).then(a.func.cmp(&b.func)));
@@ -1253,10 +1842,7 @@ pub fn run_fix(req: &FixRequest) -> FixOutcome {
     }
     let baseline = Baseline {
         tier2_total: pre_tier2.len(),
-        func_tier2: pre_tier2
-            .iter()
-            .map(|l| format!("{}:{:?}:{}..{}", l.func, l.code, l.span.start, l.span.end))
-            .collect(),
+        func_tier2: pre_tier2.iter().map(|l| (l.func.clone(), l.code)).collect(),
     };
     for plan in &plans {
         match fix_one_file(req, &baseline, plan) {
@@ -1272,11 +1858,14 @@ pub fn run_fix(req: &FixRequest) -> FixOutcome {
     FixOutcome::Done
 }
 
-fn func_tier2_codes(lints: &[lir::perflint::PerfLint], func: &str) -> Vec<String> {
-    let mut out: Vec<String> = tier2_of(lints)
+fn func_tier2_codes(
+    lints: &[lir::perflint::PerfLint],
+    func: &str,
+) -> Vec<lir::perflint::PerfCode> {
+    let mut out: Vec<lir::perflint::PerfCode> = tier2_of(lints)
         .into_iter()
-        .filter(|l| l.func == func)
-        .map(|l| format!("{:?}", l.code))
+        .filter(|l| &*l.func == func)
+        .map(|l| l.code)
         .collect();
     out.sort();
     out
@@ -1291,7 +1880,7 @@ fn fix_one_file(req: &FixRequest, baseline: &Baseline, plan: &PlannedFile) -> Re
             return Err(1);
         }
     };
-    let orig_text = match String::from_utf8(orig_bytes.clone()) {
+    let orig_text = match String::from_utf8(orig_bytes) {
         Ok(s) => s,
         Err(_) => {
             eprintln!("error: --fix cannot handle non-UTF8 {}", display);
@@ -1329,7 +1918,7 @@ fn fix_one_file(req: &FixRequest, baseline: &Baseline, plan: &PlannedFile) -> Re
         }
     };
     print!("{}", unified_diff(&display, &orig_text, &new_text));
-    if let Err(e) = std::fs::write(&bak, &orig_bytes) {
+    if let Err(e) = std::fs::write(&bak, orig_text.as_bytes()) {
         eprintln!("error: --fix cannot write backup {}: {e}", bak.display());
         return Err(1);
     }
@@ -1338,7 +1927,7 @@ fn fix_one_file(req: &FixRequest, baseline: &Baseline, plan: &PlannedFile) -> Re
         return Err(1);
     }
     let fail = |stage: &str| -> Result<(), i32> {
-        let _ = std::fs::write(&plan.path, &orig_bytes);
+        let _ = std::fs::write(&plan.path, orig_text.as_bytes());
         eprintln!(
             "error: --fix verification failed for {display} at {stage}; restored from backup"
         );
@@ -1353,28 +1942,46 @@ fn fix_one_file(req: &FixRequest, baseline: &Baseline, plan: &PlannedFile) -> Re
         Ok(p) => p,
         Err(_) => return fail("rebuild"),
     };
-    if !post
-        .lir
-        .transform_receipts
-        .iter()
-        .any(|r| r.func == plan.func && r.kind == lir::perflint::ReceiptKind::AccumV1)
-    {
-        return fail("closed-loop receipt check (no P101 AccumV1)");
+    if plan.p201 {
+        if !post
+            .lir
+            .transform_receipts
+            .iter()
+            .any(|r| r.func == plan.func && r.kind == lir::perflint::ReceiptKind::AccumV1)
+        {
+            return fail("closed-loop receipt check (no P101 AccumV1)");
+        }
+        if post
+            .lir
+            .missed_reductions
+            .iter()
+            .any(|m| m.func == plan.func && m.reason == lir::perflint::MissedReason::ZeroInit)
+        {
+            return fail("closed-loop receipt check (P201 ZeroInit remains)");
+        }
     }
-    if post
-        .lir
-        .missed_reductions
-        .iter()
-        .any(|m| m.func == plan.func && m.reason == lir::perflint::MissedReason::ZeroInit)
-    {
-        return fail("closed-loop receipt check (P201 ZeroInit remains)");
+    if plan.p203 > 0 {
+        let pre_p203 = baseline
+            .func_tier2
+            .iter()
+            .filter(|(f, c)| f == &plan.func && *c == lir::perflint::PerfCode::P203)
+            .count();
+        let post_p203 = post
+            .lir
+            .perf_lints
+            .iter()
+            .filter(|l| l.func == plan.func && l.code == lir::perflint::PerfCode::P203)
+            .count();
+        if post_p203 + plan.p203 > pre_p203 {
+            return fail("closed-loop receipt check (P203 remains)");
+        }
     }
     let post_codes = func_tier2_codes(&post.lir.perf_lints, &plan.func);
-    let mut pre_func_codes: Vec<String> = baseline
+    let mut pre_func_codes: Vec<lir::perflint::PerfCode> = baseline
         .func_tier2
         .iter()
-        .filter(|e| e.starts_with(&format!("{}:", plan.func)))
-        .map(|e| e.split(':').nth(1).unwrap_or_default().to_string())
+        .filter(|(func, _)| func == &plan.func)
+        .map(|(_, code)| *code)
         .collect();
     pre_func_codes.sort();
     for c in &post_codes {
@@ -1524,6 +2131,32 @@ mod tests {
     }
 
     #[test]
+    fn attribute_path_restores_consumed_failed_diag() {
+        let span = Span { start: 2, end: 5 };
+        let failed = vec![(
+            PathBuf::from("entry.rnx"),
+            "let x = 1;\n".to_string(),
+            vec![(Code::P201, Some(span))],
+        )];
+        let first = attribute_path(&[], &failed, Path::new("entry.rnx"), Some(span));
+        let second = attribute_path(&[], &failed, Path::new("entry.rnx"), Some(span));
+        assert_eq!(first, Some(PathBuf::from("entry.rnx")));
+        assert_eq!(second, first);
+        assert_eq!(failed[0].2.len(), 1);
+        let fallback = attribute_path(
+            &[],
+            &failed,
+            Path::new("entry.rnx"),
+            Some(Span { start: 0, end: 1 }),
+        );
+        assert_eq!(fallback, Some(PathBuf::from("entry.rnx")));
+        assert_eq!(
+            attribute_path(&[], &failed, Path::new("entry.rnx"), None),
+            None
+        );
+    }
+
+    #[test]
     fn refusals_name_every_nonqualifying_reason() {
         assert!(refusal_for_reason(&lir::perflint::MissedReason::ZeroInit).is_none());
         for r in [
@@ -1535,9 +2168,82 @@ mod tests {
             assert!(msg.contains("no autofix available"), "{msg}");
         }
         assert!(refusal_for_perf_code("P201").is_none());
-        for c in ["P202", "P203", "P999"] {
+        assert!(refusal_for_perf_code("P203").is_none());
+        for c in ["P202", "P999"] {
             let msg = refusal_for_perf_code(c).expect("refusal");
             assert!(msg.contains("no autofix available"), "{msg}");
         }
+    }
+
+    const CONCAT_SRC: &str = "fn Main(): Int {\n    let s = \"\";\n    let i = 0;\n    while i < 64 {\n        s = s + \"x\";\n        i = i + 1;\n    }\n    println!(\"built\", s);\n    return 0;\n}\n";
+
+    #[test]
+    fn concat_plan_pushes_and_joins() {
+        let anchor = anchor_of(CONCAT_SRC, "s = s + \"x\";");
+        let plan = plan_concat_fix(CONCAT_SRC, "Main", anchor).expect("plan");
+        assert_eq!(plan.edits.len(), 3);
+        let fixed = apply_edits(CONCAT_SRC, &plan.edits).unwrap();
+        assert!(
+            fixed.contains("    let fixparts: Array<String> = [];\n    while i < 64 {"),
+            "{fixed}"
+        );
+        assert!(fixed.contains("        fixparts.push(\"x\");"), "{fixed}");
+        assert!(
+            fixed.contains("    }\n    s = fixparts.join(\"\");\n    println!"),
+            "{fixed}"
+        );
+        assert!(!fixed.contains("s = s +"), "{fixed}");
+    }
+
+    #[test]
+    fn concat_plan_plus_eq_and_ident_piece() {
+        let src = "fn Main(): Int {\n    let word = \"y\";\n    let s = \"\";\n    let i = 0;\n    while i < 64 {\n        s += word;\n        i = i + 1;\n    }\n    println!(\"built\", s);\n    return 0;\n}\n";
+        let anchor = anchor_of(src, "s += word;");
+        let plan = plan_concat_fix(src, "Main", anchor).expect("plan");
+        let fixed = apply_edits(src, &plan.edits).unwrap();
+        assert!(fixed.contains("fixparts.push(\"\" + (word));"), "{fixed}");
+        assert!(fixed.contains("s = fixparts.join(\"\");"), "{fixed}");
+    }
+
+    #[test]
+    fn concat_plan_refusals_name_each_unsafe_shape() {
+        let read_in_loop = CONCAT_SRC.replacen(
+            "        i = i + 1;",
+            "        println!(\"len\", s.len());\n        i = i + 1;",
+            1,
+        );
+        let err = plan_concat_fix(
+            &read_in_loop,
+            "Main",
+            anchor_of(&read_in_loop, "s = s + \"x\";"),
+        )
+        .unwrap_err();
+        assert!(err.contains("read or reassigned elsewhere in the loop"), "{err}");
+
+        let nonempty = CONCAT_SRC.replacen("let s = \"\";", "let s = \"pre\";", 1);
+        let err = plan_concat_fix(&nonempty, "Main", anchor_of(&nonempty, "s = s + \"x\";"))
+            .unwrap_err();
+        assert!(err.contains("empty string literal"), "{err}");
+
+        let call_piece = CONCAT_SRC.replacen("s = s + \"x\";", "s = s + word.len();", 1);
+        let err = plan_concat_fix(&call_piece, "Main", anchor_of(&call_piece, "word.len()"))
+            .unwrap_err();
+        assert!(err.contains("call"), "{err}");
+
+        let prepend = CONCAT_SRC.replacen("s = s + \"x\";", "s = \"x\" + s;", 1);
+        let err = plan_concat_fix(&prepend, "Main", anchor_of(&prepend, "s = \"x\" + s;"))
+            .unwrap_err();
+        assert!(err.contains("first operand"), "{err}");
+
+        let nested = "fn Main(): Int {\n    let s = \"\";\n    let i = 0;\n    while i < 64 {\n        let j = 0;\n        while j < 4 {\n            s = s + \"x\";\n            j = j + 1;\n        }\n        i = i + 1;\n    }\n    println!(\"built\", s);\n    return 0;\n}\n";
+        let err = plan_concat_fix(nested, "Main", anchor_of(nested, "s = s + \"x\";"))
+            .unwrap_err();
+        assert!(err.contains("nested inside multiple loops"), "{err}");
+
+        let inner_alloc = "fn Main(): Int {\n    let n = 64;\n    let buf: Array<Int> = [];\n    let i = 0;\n    while i < n {\n        buf = [];\n        buf.push(i);\n        i = i + 1;\n    }\n    return buf[0];\n}\n";
+        let err = plan_concat_fix(inner_alloc, "Main", anchor_of(inner_alloc, "buf = [];"))
+            .unwrap_err();
+        assert!(err.contains("P203 (inner-alloc)"), "{err}");
+        assert!(err.contains("no autofix available"), "{err}");
     }
 }

@@ -48,9 +48,11 @@ import {
     fn __rnx_gmap_free(handle: Int): Void,
     fn __rnx_gmap_get(handle: Int, key: Any): Any,
     fn __rnx_gmap_has(handle: Int, key: Any): Bool,
+    fn __rnx_gmap_key_at(handle: Int, idx: Int): Any,
     fn __rnx_gmap_keys(handle: Int): Array<Any>,
     fn __rnx_gmap_len(handle: Int): Int,
     fn __rnx_gmap_new(): Int,
+    fn __rnx_gmap_next_key(handle: Int, pos: Int): Int,
     fn __rnx_gmap_set(handle: Int, key: Any, value: Any): Void,
     fn __rnx_gmap_values(handle: Int): Array<Any>,
 } from runtime "core";
@@ -250,7 +252,12 @@ class Map<K, V> with Iterable<K> {
     /**
     * Fresh iterator over the keys in insertion order. This is what
     * `for..in` calls, and every call restarts at the first key; `next()`
-    * yields `null` once the keys run out.
+    * yields `null` once the keys run out. The iterator is a live view
+    * over the map, not a snapshot: entries added after it starts are
+    * visited when the cursor reaches them, entries deleted ahead of
+    * the cursor are skipped, and a key deleted then set again is
+    * visited at the end. The iterator holds the map itself, so it stays
+    * alive for as long as the iteration does.
     * @returns an iterator over the keys.
     * @example
     * import { Map } from "@std/collections";
@@ -263,7 +270,48 @@ class Map<K, V> with Iterable<K> {
     * }
     */
     iterator(): Iterator<K> {
-        return new ArrayIter<K>(this.keys());
+        return new MapIter<K, V>(this);
+    }
+}
+
+/**
+* Cursor iterator over map keys. It holds the map and a raw entry
+* position, so each `next()` asks the table for the next live entry
+* at or after the position instead of copying the key list up front.
+* Holding the map keeps its table alive while the cursor walks it.
+* Iteration is a live view: appends after the cursor are visited,
+* deletions ahead of the cursor are skipped, and a deleted key set
+* again lands at the end.
+* @example
+* import { Map } from "@std/collections";
+*
+* let m = new Map<String, Int>();
+* m.set("iron", 12);
+* let it = m.iterator();
+* m.set("coal", 7);
+* println!(it.next() ?? "", it.next() ?? "", it.next() == null);
+*/
+pub class MapIter<K, V> with Iterator<K> {
+    let map: Map<K, V>;
+    let pos: Int;
+
+    init(map: Map<K, V>) {
+        this.map = map;
+        this.pos = 0;
+    }
+
+    fn next(): K? {
+        while true {
+            let idx = __rnx_gmap_next_key(this.map.handle, this.pos);
+            if idx < 0 {
+                return null;
+            }
+            this.pos = idx + 1;
+            let k = __rnx_gmap_key_at(this.map.handle, idx);
+            if k != null {
+                return k;
+            }
+        }
     }
 }
 
@@ -406,7 +454,13 @@ class Set<T> with Iterable<T> {
     /**
     * Fresh iterator over the members in insertion order. This is what
     * `for..in` calls, and every call restarts at the first member;
-    * `next()` yields `null` once the members run out.
+    * `next()` yields `null` once the members run out. Like `Map`, the
+    * iterator is a live view over the backing map, not a snapshot:
+    * members added after it starts are visited when the cursor
+    * reaches them, members deleted ahead of the cursor are skipped,
+    * and a member deleted then added again is visited at the end.
+    * The iterator holds the backing map itself, so it stays alive
+    * for as long as the iteration does.
     * @returns an iterator over the members.
     * @example
     * import { Set } from "@std/collections";
@@ -419,6 +473,46 @@ class Set<T> with Iterable<T> {
     * }
     */
     iterator(): Iterator<T> {
-        return new ArrayIter<T>(this.values());
+        return new SetIter<T>(this.inner);
+    }
+}
+
+/**
+* Cursor iterator over set members. A set is a `Map<T, Bool>` whose
+* members are its keys, so this walks the backing map's entries by
+* raw position, exactly like `MapIter`: appends after the cursor are
+* visited, deletions ahead of the cursor are skipped, and a member
+* deleted then added again lands at the end. Holding the backing
+* map keeps its table alive while the cursor walks it.
+* @example
+* import { Set } from "@std/collections";
+*
+* let s = new Set<String>();
+* s.add("iron");
+* let it = s.iterator();
+* s.add("coal");
+* println!(it.next() ?? "", it.next() ?? "", it.next() == null);
+*/
+pub class SetIter<T> with Iterator<T> {
+    let inner: Map<T, Bool>;
+    let pos: Int;
+
+    init(inner: Map<T, Bool>) {
+        this.inner = inner;
+        this.pos = 0;
+    }
+
+    fn next(): T? {
+        while true {
+            let idx = __rnx_gmap_next_key(this.inner.handle, this.pos);
+            if idx < 0 {
+                return null;
+            }
+            this.pos = idx + 1;
+            let k = __rnx_gmap_key_at(this.inner.handle, idx);
+            if k != null {
+                return k;
+            }
+        }
     }
 }

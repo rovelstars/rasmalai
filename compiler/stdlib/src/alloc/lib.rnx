@@ -1,0 +1,212 @@
+//! Bump allocation arenas: fast blocks from a preallocated chunk,
+//! released all at once by resetting or destroying the arena.
+//!
+//! `FrameArena` hands out raw blocks with `alloc`. Each block comes from
+//! the arena's current chunk, so allocating is a bounds check and a
+//! pointer bump, with no per-block free. Freeing individual blocks is
+//! not supported and is not needed: call `reset` to make every block
+//! reusable at once, or `destroy` (or let the arena go out of scope) to
+//! release the chunks.
+//!
+//! `install_global_arena` swaps the allocator behind every normal
+//! allocation in the program for a single shared arena. That install
+//! is set-once and must run before the first allocation of any kind,
+//! so call it as the very first statement in `Main`. A later call, or
+//! a call after anything has already allocated, stops the program.
+//!
+//! Distances and sizes are plain `Int`. `alloc` returns the block
+//! address as an `Int`, or 0 when the request cannot be served. Turn
+//! the address into a typed pointer with `Pointer.fromAddress` inside
+//! an `unsafe` block, as `@std/bytes` does with a buffer address.
+import {
+    fn __rnx_arena_new(chunkBytes: Int): Int,
+    fn __rnx_arena_alloc(handle: Int, bytes: Int, align: Int): Int,
+    fn __rnx_arena_reset(handle: Int): Void,
+    fn __rnx_arena_destroy(handle: Int): Void,
+    fn __rnx_arena_global_reset(): Void,
+    fn __rnx_arena_install_global(): Void,
+} from runtime "alloc";
+
+/**
+ * A bump arena over runtime chunks.
+ *
+ * Blocks come out of the current chunk in order, so an `alloc` call
+ * never moves an earlier block and never fails for lack of a small
+ * hole. There is no per-block free. `reset` rewinds the arena so the
+ * next `alloc` reuses the first chunk from its start, and `destroy`
+ * releases every chunk. Both actions invalidate every block handed
+ * out so far: a pointer kept from before the `reset` or `destroy`
+ * points at memory that may be handed out again or returned to the
+ * operating system, and reading or writing through it is undefined.
+ *
+ * An instance arena is not thread-safe. Use one arena from one thread
+ * at a time. Arenas on different threads are fine as long as each
+ * arena stays on its own thread.
+ *
+ * When the arena goes out of scope it is destroyed automatically, so
+ * an explicit `destroy` is only needed to release the chunks early.
+ * After `destroy`, `alloc` returns 0 and `reset` does nothing.
+ */
+class FrameArena {
+    /**
+     * Opaque handle to the native arena. Do not invent a handle by
+     * hand: start from `new FrameArena(chunkBytes)`.
+     */
+    let handle: Int;
+
+    /**
+     * Build an arena whose chunks hold at least `chunkBytes` bytes.
+     *
+     * A request larger than the chunk size gets a chunk of its own,
+     * sized to fit the request, so `chunkBytes` is a packing hint,
+     * not a limit. Pass 0 for the runtime default chunk size of
+     * 64 KiB.
+     *
+     * @param chunkBytes bytes per chunk; 0 picks the default.
+     * @example
+     * import { FrameArena } from "@std/alloc";
+     *
+     * let a = new FrameArena(4096);
+     * let p = a.alloc(16, 8);
+     * println!(p != 0);
+     */
+    init(chunkBytes: Int) {
+        this.handle = __rnx_arena_new(chunkBytes);
+    }
+
+    deinit {
+        if this.handle != 0 {
+            __rnx_arena_destroy(this.handle);
+        }
+    }
+
+    /**
+     * Take `bytes` bytes aligned to `align` from the arena.
+     *
+     * The block is uninitialized: it holds whatever bytes the chunk
+     * already had, so write before you read. `align` must be a power
+     * of two; 0 and any non-power-of-two value return 0. A negative
+     * `bytes` also returns 0, and so does allocation from a destroyed
+     * arena. The returned address stays valid until `reset` or
+     * `destroy` runs on this arena.
+     *
+     * @param bytes block size in bytes.
+     * @param align required alignment; a power of two.
+     * @returns the block address, or 0 if the request was refused.
+     * @example
+     * import { FrameArena } from "@std/alloc";
+     *
+     * let a = new FrameArena(4096);
+     * let p = a.alloc(16, 8);
+     * unsafe {
+     *     let b = Pointer.fromAddress<Byte>(p);
+     *     b.write(65);
+     *     println!(b.read());
+     * }
+     */
+    fn alloc(bytes: Int, align: Int): Int {
+        return __rnx_arena_alloc(this.handle, bytes, align);
+    }
+
+    /**
+     * Rewind the arena so later allocations reuse its first chunk.
+     *
+     * Every block handed out so far becomes invalid at this call,
+     * including blocks still in use. Chunks after the first are
+     * released, and the first chunk is kept for reuse. Nothing is
+     * reachable through an old block afterwards: the next `alloc` of
+     * the same size and alignment returns the same address if it fits
+     * in the first chunk.
+     *
+     * @example
+     * import { FrameArena } from "@std/alloc";
+     *
+     * let a = new FrameArena(4096);
+     * let p = a.alloc(16, 8);
+     * a.reset();
+     * println!(a.alloc(16, 8) == p);
+     */
+    fn reset(): Void {
+        __rnx_arena_reset(this.handle);
+    }
+
+    /**
+     * Release every chunk and invalidate every block.
+     *
+     * The arena object stays usable after this call: `alloc` returns
+     * 0, `reset` does nothing, and dropping the arena does not
+     * destroy it a second time. Leaving the arena to go out of scope
+     * has the same effect, so call `destroy` when the chunks should
+     * be released at a chosen point rather than at scope exit.
+     *
+     * @example
+     * import { FrameArena } from "@std/alloc";
+     *
+     * let a = new FrameArena(4096);
+     * a.destroy();
+     * println!(a.alloc(8, 8) == 0);
+     */
+    fn destroy(): Void {
+        __rnx_arena_destroy(this.handle);
+        this.handle = 0;
+    }
+}
+
+/**
+ * Install the shared arena as the allocator for the whole program.
+ *
+ * After this call, every normal allocation (strings, arrays, objects)
+ * comes from one runtime arena behind a lock, and freeing a block
+ * does nothing. Blocks are reclaimed only by `global_reset` in bulk,
+ * or never.
+ *
+ * The install is set-once and happens before the first allocation or
+ * not at all. Call this as the very first statement in `Main`, before
+ * creating any string, array, or object. Calling it late, or calling
+ * it twice, stops the program with an allocator error: a block freed
+ * through the wrong allocator would corrupt the heap.
+ *
+ * @example
+ * import { install_global_arena } from "@std/alloc";
+ *
+ * fn Main(): Int {
+ *     install_global_arena();
+ *     let s = "first allocation after install";
+ *     println!(s.length());
+ *     return 0;
+ * }
+ */
+export fn install_global_arena(): Void {
+    __rnx_arena_install_global();
+}
+
+/**
+ * Rewind the shared arena installed by `install_global_arena`.
+ *
+ * Every block allocated through the global allocator becomes invalid
+ * at this call, including strings, arrays, and objects still in use.
+ * Only call this at a point where no such block is reachable any
+ * more, for example when a frame of work is done and its results have
+ * been consumed. Calling it before `install_global_arena` has run
+ * rewinds an arena nothing allocates from, and does no harm.
+ *
+ * The runtime locks the shared arena while it resets, so unlike an
+ * instance arena this call is safe to make from any thread. The lock
+ * makes the reset atomic; it does not keep other threads from holding
+ * pointers into blocks the reset just invalidated.
+ *
+ * @example
+ * import { install_global_arena, global_reset } from "@std/alloc";
+ *
+ * fn Main(): Int {
+ *     install_global_arena();
+ *     let s = "one frame of work";
+ *     println!(s.length());
+ *     global_reset();
+ *     println!("second".length());
+ *     return 0;
+ * }
+ */
+export fn global_reset(): Void {
+    __rnx_arena_global_reset();
+}

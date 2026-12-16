@@ -33,7 +33,7 @@ SOURCE
   cd "$fixture"
   "$work/$rnx_bin" --no-color lock
   "$work/$rnx_bin" --no-color build --emit-obj
-  "$work/$rnx_bin" --no-color bridge stage --target "$triple"
+  "$work/$rnx_bin" --no-color publish bridge --stage-only --target "$triple"
 )
 
 mkdir -p "$stage/$triple/rust-bridge"

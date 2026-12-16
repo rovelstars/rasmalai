@@ -1,7 +1,7 @@
 import { Node, Role, Rect, Action, Toggled, Invalid, Live, NodeId as A11yNodeId } from "accesskit"
-import { AccesskitTreeUpdate, AccesskitNodeId, AccesskitTreeId, Adapter as A11yAdapter, ActivationHandlerImpl, ActionHandlerImpl, DeactivationHandlerImpl, ActionRequest, Action as A11yAction } from "accesskit_winit"
+import { AccesskitTreeUpdate, AccesskitNodeId, AccesskitTreeId, Adapter as A11yAdapter, ActivationHandlerImpl, ActionHandlerImpl, DeactivationHandlerImpl, ActionRequest, Tuple_AccesskitNodeId_Node } from "accesskit_winit"
 import { TreeId as A11yTreeId } from "accesskit"
-import { ByteBuffer, UInt64View, UInt8View } from "@std/bytes"
+import { UInt8View } from "@std/bytes"
 import { ActiveEventLoop, Window } from "winit"
 import { HostState, HostTable, PendingAction, hostFor } from "./state"
 
@@ -396,14 +396,15 @@ pub class A11yTreeBuilder {
     if !seenFocus {
         focus = root
     }
-    let buf: ByteBuffer = ByteBuffer.allocate(nodes.length() * 16)
+    let pairs: Array<Tuple_AccesskitNodeId_Node> = []
     i = 0
     while i < nodes.length() {
         let entry = nodes[i]
         let nodeId = A11yNodeId.from_(entry.id + 1)
-        buf.writeInt64LE(i * 16, nodeId.handle)
+        let wrappedId = AccesskitNodeId.wrap(nodeId.handle)
         nodeId.handle = 0
-        buf.writeInt64LE(i * 16 + 8, this.buildNode(entry, nodes).handle)
+        let builtNode = this.buildNode(entry, nodes)
+        pairs.push(Tuple_AccesskitNodeId_Node(wrappedId, builtNode))
         i += 1
     }
     let focusId = A11yNodeId.from_(focus.id + 1)
@@ -412,7 +413,7 @@ pub class A11yTreeBuilder {
     let treeIdValue = A11yTreeId.root()
     let treeId = AccesskitTreeId.wrap(treeIdValue.handle)
     treeIdValue.handle = 0
-    return AccesskitTreeUpdate(UInt64View.wrap(buf), null, treeId, focusNode)
+    return AccesskitTreeUpdate(pairs, null, treeId, focusNode)
 }
 }
 

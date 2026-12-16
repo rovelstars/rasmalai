@@ -108,17 +108,20 @@ fn takes(predicate: fn(Int): Bool, pair: (Int, String)): Bool {
             (primitive_type))))))
   (import_declaration
     (import_source
-      (string_literal)))
+      (string_literal
+        (string_fragment))))
   (import_declaration
     (identifier)
     (import_source
-      (string_literal)))
+      (string_literal
+        (string_fragment))))
   (import_declaration
     (identifier)
     (import_specifier
       (identifier))
     (import_source
-      (string_literal)))
+      (string_literal
+        (string_fragment))))
   (function_declaration
     (identifier)
     (parameter_list

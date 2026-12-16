@@ -2,6 +2,7 @@
 #[path = "../../testkit/scratch.rs"]
 mod scratch;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use sysroot::target::{Libc, Os, Target as TargetDescriptor};
@@ -217,6 +218,15 @@ pub fn bundle_static_library(
     runtime_archive: &[u8],
     output_path: &Path,
 ) -> Result<(), LinkError> {
+    bundle_static_library_with_seeds(user_object, runtime_archive, output_path, &[])
+}
+
+pub fn bundle_static_library_with_seeds(
+    user_object: &[u8],
+    runtime_archive: &[u8],
+    output_path: &Path,
+    seeds: &[&str],
+) -> Result<(), LinkError> {
     let archive = crate::core::archive::Archive::parse(runtime_archive, "runtime archive")?;
     let mut order: Vec<usize> = (0..archive.member_count()).collect();
     order.sort_by(|&a, &b| {
@@ -225,19 +235,120 @@ pub fn bundle_static_library(
             .cmp(archive.member_name(b))
             .then(a.cmp(&b))
     });
-    let mut entries: Vec<(String, &[u8])> = vec![("user.o".to_string(), user_object)];
-    for idx in order {
-        entries.push((
-            archive.member_name(idx).to_string(),
+    let user = object_symbol_sets(user_object, "user.o")?;
+    let mut members: Vec<ObjectSymbolSets> = Vec::with_capacity(order.len());
+    for &idx in &order {
+        members.push(object_symbol_sets(
             archive.member_bytes(idx)?,
-        ));
+            archive.member_name(idx),
+        )?);
+    }
+    let user_defined: BTreeSet<String> = user.defined.iter().cloned().collect();
+    let pulled = select_runtime_members(&user_defined, &user.undefined_strong, seeds, &members);
+    let mut entries: Vec<(String, &[u8])> = vec![("user.o".to_string(), user_object)];
+    for (pos, &idx) in order.iter().enumerate() {
+        // An empty closure proves nothing about direct consumer references
+        // to runtime symbols, which are invisible in the user object; keep
+        // the full archive rather than emit a library with no runtime.
+        if pulled.is_empty() || pulled.contains(&pos) {
+            entries.push((
+                archive.member_name(idx).to_string(),
+                archive.member_bytes(idx)?,
+            ));
+        }
     }
     let bytes = write_deterministic_archive(&entries)?;
     std::fs::write(output_path, &bytes).map_err(|e| LinkError::Io(e.to_string()))
 }
 
+struct ObjectSymbolSets {
+    provides: Vec<String>,
+    defined: Vec<String>,
+    undefined_strong: Vec<String>,
+}
+
+fn object_symbol_sets(bytes: &[u8], label: &str) -> Result<ObjectSymbolSets, LinkError> {
+    use crate::core::obj::{Object, SHN_COMMON, SHN_UNDEF, STB_GLOBAL, STB_WEAK, STT_FILE};
+    let obj = Object::parse(bytes, label)?;
+    let mut sets = ObjectSymbolSets {
+        provides: Vec::new(),
+        defined: Vec::new(),
+        undefined_strong: Vec::new(),
+    };
+    for (i, sym) in obj.symbols.iter().enumerate() {
+        if sym.bind != STB_GLOBAL && sym.bind != STB_WEAK {
+            continue;
+        }
+        if sym.kind == STT_FILE {
+            continue;
+        }
+        let name = obj.symbol_name(i)?.to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if sym.shndx == SHN_UNDEF {
+            if sym.bind == STB_GLOBAL {
+                sets.undefined_strong.push(name);
+            }
+        } else if sym.shndx == SHN_COMMON {
+            if sym.bind == STB_GLOBAL {
+                sets.defined.push(name);
+            }
+        } else {
+            sets.provides.push(name.clone());
+            sets.defined.push(name);
+        }
+    }
+    Ok(sets)
+}
+
+fn select_runtime_members(
+    user_defined: &BTreeSet<String>,
+    user_undefined_strong: &[String],
+    seeds: &[&str],
+    members: &[ObjectSymbolSets],
+) -> BTreeSet<usize> {
+    let mut providers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (pos, member) in members.iter().enumerate() {
+        for name in &member.provides {
+            providers.entry(&**name).or_default().push(pos);
+        }
+    }
+    let mut defined: BTreeSet<String> = user_defined.clone();
+    let mut pending: BTreeSet<String> = BTreeSet::new();
+    for name in seeds.iter().copied().chain(user_undefined_strong.iter().map(String::as_str)) {
+        if !defined.contains(name) {
+            pending.insert(name.to_string());
+        }
+    }
+    let mut pulled: BTreeSet<usize> = BTreeSet::new();
+    while let Some(name) = pending.iter().next().cloned() {
+        pending.remove(&name);
+        if defined.contains(&name) {
+            continue;
+        }
+        let provider = providers
+            .get(name.as_str())
+            .and_then(|candidates| candidates.iter().copied().find(|pos| !pulled.contains(pos)));
+        let Some(pos) = provider else {
+            continue;
+        };
+        pulled.insert(pos);
+        for defined_name in &members[pos].defined {
+            defined.insert(defined_name.clone());
+            pending.remove(defined_name);
+        }
+        for undefined_name in &members[pos].undefined_strong {
+            if !defined.contains(undefined_name) {
+                pending.insert(undefined_name.clone());
+            }
+        }
+    }
+    pulled
+}
+
 fn archive_header(name_field: &str, size: usize, out: &mut Vec<u8>) {
-    let mut field = |text: &str, width: usize, out: &mut Vec<u8>| {
+    let field = |text: &str, width: usize, out: &mut Vec<u8>| {
         out.extend_from_slice(text.as_bytes());
         for _ in text.len()..width {
             out.push(b' ');
@@ -389,8 +500,60 @@ fn stage_inputs(inputs: &[LinkInput], dir: &Path) -> Result<Vec<PathBuf>, LinkEr
 
 #[cfg(test)]
 mod tests {
-    use super::link_argument_order;
+    use super::{ObjectSymbolSets, link_argument_order, select_runtime_members};
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
+
+    fn member(provides: &[&str], undefined_strong: &[&str]) -> ObjectSymbolSets {
+        let provides: Vec<String> = provides.iter().map(|s| s.to_string()).collect();
+        ObjectSymbolSets {
+            provides: provides.clone(),
+            defined: provides,
+            undefined_strong: undefined_strong.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn names(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn select_runtime_members_follows_transitive_undefineds() {
+        let members = vec![
+            member(&["b_fn"], &["c_fn", "libc_fn"]),
+            member(&["c_fn"], &["d_fn"]),
+            member(&["d_fn"], &[]),
+            member(&["unused_fn"], &[]),
+            member(&["seed_fn"], &["b_fn"]),
+        ];
+        let user_defined: BTreeSet<String> = names(&["user_fn"]).into_iter().collect();
+        let pulled = select_runtime_members(
+            &user_defined,
+            &names(&["b_fn", "absent_fn"]),
+            &[],
+            &members,
+        );
+        let want: BTreeSet<usize> = [0, 1, 2].into_iter().collect();
+        assert_eq!(pulled, want);
+
+        let pulled = select_runtime_members(&user_defined, &names(&["absent_fn"]), &["seed_fn"], &members);
+        let want: BTreeSet<usize> = [0, 1, 2, 4].into_iter().collect();
+        assert_eq!(pulled, want);
+    }
+
+    #[test]
+    fn select_runtime_members_respects_user_definitions() {
+        let members = vec![
+            member(&["b_fn"], &["c_fn"]),
+            member(&["c_fn"], &["d_fn"]),
+            member(&["d_fn"], &[]),
+        ];
+        let user_defined: BTreeSet<String> = names(&["c_fn"]).into_iter().collect();
+        let pulled = select_runtime_members(&user_defined, &names(&["b_fn"]), &[], &members);
+        let want: BTreeSet<usize> = [0].into_iter().collect();
+        assert_eq!(pulled, want);
+        assert!(select_runtime_members(&user_defined, &names(&["c_fn"]), &[], &members).is_empty());
+    }
 
     #[test]
     fn native_link_places_libraries_after_archives() {

@@ -190,6 +190,8 @@ fn run_entry(entry: &Path, args: &[String]) -> i32 {
         )),
     };
     let mut command = std::process::Command::new(exe);
+    command.env(cli::test_runner::CHILD_WORKER_ENV, "1");
+    command.env_remove(cli::test_runner::CHILD_WORKER_CONFIG_ENV);
     command.arg("run").arg(entry).arg("--");
     command.args(args);
     command.current_dir(cwd);
@@ -229,6 +231,7 @@ mod tests {
             keywords: Vec::new(),
             artifacts: None,
             rust_bridge_artifacts: None,
+            shims: None,
             license: None,
             native_pins: BTreeMap::new(),
             patch: None,

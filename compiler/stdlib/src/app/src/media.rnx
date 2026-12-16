@@ -117,7 +117,7 @@ pub class AudioPlayer {
             let params = stream.parameters()
             if params.medium() == 2 {
                 let ctx = FFCodecContext.fromParameters(params)
-                if ctx.handle != 0 {
+                if ctx != null && ctx.handle != 0 {
                     let dec = ctx.decoder()
                     let audio = dec.audio()
                     if audio != null {
@@ -136,7 +136,7 @@ pub class AudioPlayer {
         }
         FFInput.initialize()
         let input = FFInput.open(path)
-        if input.handle == 0 {
+        if input == null || input.handle == 0 {
             return null
         }
         let decoder = AudioPlayer.decoderOf(input)
@@ -311,7 +311,7 @@ pub class VideoPlayer {
             let params = stream.parameters()
             if params.medium() == 1 {
                 let ctx = FFCodecContext.fromParameters(params)
-                if ctx.handle != 0 {
+                if ctx != null && ctx.handle != 0 {
                     let dec = ctx.decoder()
                     let video = dec.video()
                     if video != null {
@@ -330,7 +330,7 @@ pub class VideoPlayer {
         }
         FFInput.initialize()
         let input = FFInput.open(path)
-        if input.handle == 0 {
+        if input == null || input.handle == 0 {
             return null
         }
         let decoder = VideoPlayer.decoderOf(input)
@@ -410,7 +410,7 @@ pub class VideoPlayer {
             return false
         }
         let input = FFInput.open(this.path)
-        if input.handle == 0 {
+        if input == null || input.handle == 0 {
             return false
         }
         let decoder = VideoPlayer.decoderOf(input)

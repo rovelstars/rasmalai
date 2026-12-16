@@ -62,7 +62,6 @@ struct ThreadOut {
     output: Vec<String>,
 }
 
-#[derive(Clone)]
 struct ThreadOutcome {
     value: Value,
     err: Option<String>,
@@ -113,6 +112,27 @@ fn await_slot(slot: &ThreadSlot) -> Option<ThreadOutcome> {
         if now >= deadline {
             return None;
         }
+        if crate::native::in_shared_pool_worker() {
+            drop(s);
+            let helped = crate::native::shared_pool_help_once();
+            s = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.is_some() {
+                break;
+            }
+            if helped {
+                continue;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let slice = (deadline - now).min(Duration::from_millis(2));
+            s = match slot.cond.wait_timeout(s, slice) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+            continue;
+        }
         s = match slot.cond.wait_timeout(s, deadline - now) {
             Ok((g, _)) => g,
             Err(e) => e.into_inner().0,
@@ -155,23 +175,22 @@ pub fn spawn_with(module: *const Module, func: usize, heaps: Heaps) -> i64 {
     }
     let (token, slot) = alloc_slot();
     let req = RawArg(Box::into_raw(Box::new(ThreadReq { module, func, heaps })) as usize);
-    let h = std::thread::Builder::new()
-        .spawn(move || {
-            crate::guard::guard_thread_init();
-            let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thread_run(req.0))) {
-                Ok(o) => ThreadOutcome { value: o.value, err: None, output: o.output },
-                Err(_) => ThreadOutcome {
-                    value: Value::Null,
-                    err: Some("Thread panicked".to_string()),
-                    output: Vec::new(),
-                },
-            };
-            complete_slot(&slot, out);
-        })
-        .ok();
-    match h {
-        Some(_) => token,
-        None => {
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        crate::guard::guard_thread_init();
+        let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| thread_run(req.0))) {
+            Ok(o) => ThreadOutcome { value: o.value, err: None, output: o.output },
+            Err(_) => ThreadOutcome {
+                value: Value::Null,
+                err: Some("Thread panicked".to_string()),
+                output: Vec::new(),
+            },
+        };
+        complete_slot(&slot, out);
+    });
+    match crate::native::submit_shared_job(job) {
+        Ok(()) => token,
+        Err(_job) => {
+            drop(_job);
             drop_slot(token);
             -token
         }
@@ -230,6 +249,7 @@ pub fn spawn_closure_with(    module: *const Module,
         machine.arrays = req.heaps.arrs.share();
         machine.maps = req.heaps.maps.share();
         machine.gmaps = req.heaps.gmaps.share();
+        let caps = req.captures.clone();
         let (value, err) = match machine
             .run_fn_public(req.func, req.captures)
             .map(|vs| vs.into_iter().next().unwrap_or(Value::Null)) {
@@ -237,6 +257,7 @@ pub fn spawn_closure_with(    module: *const Module,
             Err(ExecError::Fatal(m)) => (Value::Null, Some(m)),
             Err(ExecError::Throw(v)) => (Value::Null, Some(format!("uncaught {}", v.display()))),
         };
+        machine.drop_thread_captures(&caps);
         if err.is_some() {
             eprintln!("worker-err func={} err={}", req.func, err.as_deref().unwrap_or(""));
         }
@@ -244,23 +265,22 @@ pub fn spawn_closure_with(    module: *const Module,
     }
     let (token, slot) = alloc_slot();
     let req = Box::into_raw(Box::new(ClosureReq { module, func, captures, heaps })) as usize;
-    let h = std::thread::Builder::new()
-        .spawn(move || {
-            crate::guard::guard_thread_init();
-            let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(req))) {
-                Ok(o) => o,
-                Err(_) => ThreadOutcome {
-                    value: Value::Null,
-                    err: Some("Thread panicked".to_string()),
-                    output: Vec::new(),
-                },
-            };
-            complete_slot(&slot, out);
-        })
-        .ok();
-    match h {
-        Some(_) => token,
-        None => {
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        crate::guard::guard_thread_init();
+        let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(req))) {
+            Ok(o) => o,
+            Err(_) => ThreadOutcome {
+                value: Value::Null,
+                err: Some("Thread panicked".to_string()),
+                output: Vec::new(),
+            },
+        };
+        complete_slot(&slot, out);
+    });
+    match crate::native::submit_shared_job(job) {
+        Ok(()) => token,
+        Err(_job) => {
+            drop(_job);
             drop_slot(token);
             -token
         }
@@ -440,9 +460,9 @@ fn box_captures(box_ptr: usize) -> Option<(usize, Vec<Value>)> {
             caps.push(match tag {
                 TAG_BOOL => Value::Bool(val != 0),
                 TAG_FLOAT => Value::Float(f64::from_bits(val), lir::instr::FloatKind::Strict),
-                TAG_STR => Value::Str(crate::native::native_str(val as *const u8)),
+                TAG_STR => Value::Str(std::sync::Arc::from(crate::native::native_str(val as *const u8))),
                 TAG_CLOSURE => match box_captures(val as usize) {
-                    Some((inner_fid, inner_caps)) => Value::Closure(Box::new(crate::value::ClosureVal {
+                    Some((inner_fid, inner_caps)) => Value::Closure(Arc::new(crate::value::ClosureVal {
                         func: inner_fid,
                         captures: inner_caps,
                         decay: false,

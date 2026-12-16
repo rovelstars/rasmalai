@@ -75,27 +75,54 @@ impl Jit {
         spare: usize,
         jobs: usize,
     ) -> Result<(Jit, CodegenTimings), Diagnostic> {
+        Self::compile_inner_timed_jobs_in(lir, hot, spare, jobs, &frontend::cache::global_cache_dir())
+    }
+
+    pub(super) fn compile_inner_timed_jobs_in(
+        lir: &LirModule,
+        hot: bool,
+        spare: usize,
+        jobs: usize,
+        cache_root: &std::path::Path,
+    ) -> Result<(Jit, CodegenTimings), Diagnostic> {
         use std::time::Instant;
         let mut timings = CodegenTimings::default();
         let mut step = Instant::now();
-        let mut module = Self::jit_module_for(lir)?;
+        let loaded = runtime::stdlib_cache::open_cached_stdlib_in(cache_root);
+        let mut imports = super::prebuilt_import_names(lir, loaded.as_ref());
+        let mut import_addrs: BTreeMap<Arc<str>, usize> = BTreeMap::new();
+        if !imports.is_empty() {
+            if let Some(loaded_ref) = loaded.as_ref() {
+                for name in &imports {
+                    if let Some(addr) = loaded_ref.symbol(name) {
+                        import_addrs.insert(name.clone(), addr as usize);
+                    }
+                }
+            }
+            if import_addrs.len() != imports.len() {
+                imports.clear();
+                import_addrs.clear();
+            }
+        }
+        let mut module = Self::jit_module_for(lir, loaded.as_ref())?;
         timings.init = step.elapsed();
         step = Instant::now();
-        let (ids, sigs, rt, bytes_fns, statics, foreign_ids) = Self::declare_imports(&mut module, lir, Linkage::Local, None)?;
+        let (ids, sigs, rt, bytes_fns, statics, foreign_ids, cells) = Self::declare_imports(&mut module, lir, Linkage::Local, None, &imports)?;
         timings.declare = step.elapsed();
         step = Instant::now();
         timings.fn_count = lir.functions.len();
         let mut ctx = FunctionBuilderContext::new();
-        let (slots, slot_names, table, sizes) = Self::define_functions(&mut module, lir, &ids, &sigs, &foreign_ids, &rt, &bytes_fns, &statics, &mut ctx, hot, spare, jobs, true, &mut timings)?;
+        let (slots, slot_names, table, sizes) = Self::define_functions(&mut module, lir, &ids, &sigs, &foreign_ids, &rt, &bytes_fns, &statics, &cells, &imports, &mut ctx, hot, spare, jobs, true, &mut timings)?;
         timings.define = step.elapsed();
         step = Instant::now();
-        let vec_rets = Self::finalize_module(&mut module, lir, &ids, &table)?;
+        let vec_rets = Self::finalize_module(&mut module, lir, &ids, &table, &import_addrs)?;
         timings.finalize = step.elapsed();
         let static_seq = statics.len();
-        Ok((Jit { module, funcs: ids, sizes, vec_rets, hot, slots, slot_names, table, versions: BTreeMap::new(), sigs, rt, bytes_fns, statics, static_seq, foreign_ids, epoch: runtime::native::current_closure_epoch() }, timings))
+        let cell_seq = cells.len();
+        Ok((Jit { module, funcs: ids, sizes, vec_rets, hot, slots, slot_names, table, versions: BTreeMap::new(), sigs, rt, bytes_fns, statics, static_seq, cells, cell_seq, foreign_ids, imports: import_addrs, epoch: runtime::native::current_closure_epoch() }, timings))
     }
 
-    fn jit_module_for(lir: &LirModule) -> Result<JITModule, Diagnostic> {
+    fn jit_module_for(lir: &LirModule, loaded: Option<&runtime::stdlib_cache::LoadedStdlib>) -> Result<JITModule, Diagnostic> {
         runtime::native::rnx_set_closure_epoch(runtime::native::rnx_claim_closure_epoch());
         let mut builder = JITBuilder::with_flags(SHARED_FLAGS, default_libcall_names())
             .map_err(|e| Diagnostic::new(Code::E108, format!("jit init: {e}")))?;
@@ -209,6 +236,8 @@ impl Jit {
             ("rnx_gmap_clear", runtime::native::rnx_gmap_clear as *const u8),
             ("rnx_gmap_keys", runtime::native::rnx_gmap_keys as *const u8),
             ("rnx_gmap_values", runtime::native::rnx_gmap_values as *const u8),
+            ("rnx_gmap_next_key", runtime::native::rnx_gmap_next_key as *const u8),
+            ("rnx_gmap_key_at", runtime::native::rnx_gmap_key_at as *const u8),
             ("rnx_json_parse", runtime::native::rnx_json_parse as *const u8),
             ("rnx_json_parse_typed", runtime::native::rnx_json_parse_typed as *const u8),
             ("rnx_json_stringify_into", runtime::native::rnx_json_stringify_into as *const u8),
@@ -322,10 +351,28 @@ impl Jit {
         builder.symbol("rnx_net_send_buf", runtime::native::rnx_net_send_buf as *const u8);
         builder.symbol("rnx_net_recv_array", runtime::native::rnx_net_recv_array as *const u8);
         builder.symbol("rnx_bytes_to_array", runtime::native::rnx_bytes_to_array as *const u8);
+        for (name, fptr) in [
+            ("rnx_regex_compile", runtime::native::rnx_regex_compile as *const u8),
+            ("rnx_regex_error", runtime::native::rnx_regex_error as *const u8),
+            ("rnx_regex_free", runtime::native::rnx_regex_free as *const u8),
+            ("rnx_regex_escape", runtime::native::rnx_regex_escape as *const u8),
+            ("rnx_regex_fail", runtime::native::rnx_regex_fail as *const u8),
+            ("rnx_regex_is_match", runtime::native::rnx_regex_is_match as *const u8),
+            ("rnx_regex_capture_count", runtime::native::rnx_regex_capture_count as *const u8),
+            ("rnx_regex_group_names", runtime::native::rnx_regex_group_names as *const u8),
+            ("rnx_regex_group_index", runtime::native::rnx_regex_group_index as *const u8),
+            ("rnx_regex_captures_spans", runtime::native::rnx_regex_captures_spans as *const u8),
+            ("rnx_regex_capture_texts", runtime::native::rnx_regex_capture_texts as *const u8),
+            ("rnx_regex_replace", runtime::native::rnx_regex_replace as *const u8),
+            ("rnx_regex_split", runtime::native::rnx_regex_split as *const u8),
+        ] {
+            builder.symbol(name, fptr);
+        }
         builder.symbol("rnx_bytes_from_array", runtime::native::rnx_bytes_from_array as *const u8);
         builder.symbol("rnx_net_error_text", runtime::native::rnx_net_error_text as *const u8);
         builder.symbol("rnx_net_close", runtime::native::rnx_net_close as *const u8);
         builder.symbol("rnx_net_listener_bind", runtime::native::rnx_net_listener_bind as *const u8);
+        builder.symbol("rnx_net_listener_bind_reuseport", runtime::native::rnx_net_listener_bind_reuseport as *const u8);
         builder.symbol("rnx_net_listener_port", runtime::native::rnx_net_listener_port as *const u8);
         builder.symbol("rnx_net_listener_accept_start", runtime::native::rnx_net_listener_accept_start as *const u8);
         builder.symbol("rnx_net_listener_accept_wait", runtime::native::rnx_net_listener_accept_wait as *const u8);
@@ -341,6 +388,9 @@ impl Jit {
         builder.symbol("__rnx_reactor_bind_connect", runtime::native::reactor::__rnx_reactor_bind_connect as *const u8);
         builder.symbol("__rnx_reactor_bind_recv", runtime::native::reactor::__rnx_reactor_bind_recv as *const u8);
         builder.symbol("__rnx_reactor_bind_send", runtime::native::reactor::__rnx_reactor_bind_send as *const u8);
+        builder.symbol("__rnx_reactor_bind_recv_buf", runtime::native::reactor::__rnx_reactor_bind_recv_buf as *const u8);
+        builder.symbol("__rnx_reactor_bind_send_buf", runtime::native::reactor::__rnx_reactor_bind_send_buf as *const u8);
+        builder.symbol("__rnx_reactor_cancel_task", runtime::native::reactor::__rnx_reactor_cancel_task as *const u8);
         builder.symbol("__rnx_reactor_bind_accept", runtime::native::reactor::__rnx_reactor_bind_accept as *const u8);
         builder.symbol("__rnx_reactor_bind_dns", runtime::native::reactor::__rnx_reactor_bind_dns as *const u8);
         builder.symbol("__rnx_reactor_bind_handshake", runtime::native::reactor::tls::__rnx_reactor_bind_handshake as *const u8);
@@ -449,6 +499,12 @@ impl Jit {
         );
         builder.symbol("__rnx_sched_after", runtime::native::__rnx_sched_after as *const u8);
         builder.symbol("__rnx_sched_drain", runtime::native::__rnx_sched_drain as *const u8);
+        builder.symbol("__rnx_sched_poke", runtime::native::__rnx_sched_poke as *const u8);
+        builder.symbol("__rnx_sync_evict", runtime::native::__rnx_sync_evict as *const u8);
+        builder.symbol(
+            "__rnx_sched_wait_activity",
+            runtime::native::__rnx_sched_wait_activity as *const u8,
+        );
         builder.symbol("__rnx_sched_cancel", runtime::native::__rnx_sched_cancel as *const u8);
         builder.symbol("__rnx_future_start", runtime::native::__rnx_future_start as *const u8);
         builder.symbol("__rnx_future_poll", runtime::native::__rnx_future_poll as *const u8);
@@ -480,27 +536,34 @@ impl Jit {
                     format!("unknown foreign symbol `{}` in native lib `{}`", f.symbol, f.lib),
                 )
             })?;
-            builder.symbol(&f.symbol, addr);
+            builder.symbol(&*f.symbol, addr);
         }
-        // Prebuilt release stdlib: dlopen the cached artifact when fresh and
-        // register its symbols through JITBuilder::symbol. Program functions
-        // declare Linkage::Local, so these registrations stay inert until a
-        // later change marks stdlib functions Import; a missing or stale
-        // artifact falls back to JIT-compiling stdlib inline as today.
-        let _ = super::try_register_prebuilt_stdlib(&mut builder, lir);
+        // Same loaded handle that produced the import set in
+        // compile_inner_timed_jobs_in: every imported name below already has
+        // a builder symbol here, so finalize cannot fail on a missing import.
+        if let Some(loaded) = loaded {
+            super::register_loaded_prebuilt_stdlib(&mut builder, lir, loaded);
+        }
         let module = JITModule::new(builder);
         Ok(module)
     }
 
-    pub(super) fn declare_imports<M: Module>(module: &mut M, lir: &LirModule, user_linkage: Linkage, entry: Option<&str>) -> Result<(BTreeMap<String, FuncId>, BTreeMap<FuncId, Signature>, RtIds, BTreeMap<String, FuncId>, BTreeMap<String, DataId>, BTreeMap<(String, String), FuncId>), Diagnostic> {
-        let mut ids: BTreeMap<String, FuncId> = BTreeMap::new();
+    pub(super) fn declare_imports<M: Module>(module: &mut M, lir: &LirModule, user_linkage: Linkage, entry: Option<&str>, prebuilt_imports: &BTreeSet<Arc<str>>) -> Result<(BTreeMap<Arc<str>, FuncId>, BTreeMap<FuncId, Signature>, RtIds, BTreeMap<String, FuncId>, BTreeMap<String, DataId>, BTreeMap<(Arc<str>, Arc<str>), FuncId>, Vec<DataId>), Diagnostic> {
+        let mut ids: BTreeMap<Arc<str>, FuncId> = BTreeMap::new();
         let mut sigs: BTreeMap<FuncId, Signature> = BTreeMap::new();
         for f in &lir.functions {
-            check_supported(lir, f)?;
+            let linkage = if prebuilt_imports.contains(&*f.name) {
+                Linkage::Import
+            } else {
+                user_linkage
+            };
+            if linkage != Linkage::Import {
+                check_supported(lir, f)?;
+            }
             let sig = fn_sig(f);
-            let sym = if f.name == "main" && entry == Some("main") { "__rnx_user_main" } else { &f.name };
+            let sym = if &*f.name == "main" && entry == Some("main") { "__rnx_user_main" } else { &*f.name };
             let id = module
-                .declare_function(sym, user_linkage, &sig)
+                .declare_function(sym, linkage, &sig)
                 .map_err(|e| Diagnostic::new(Code::E108, format!("declare {}: {e}", f.name)))?;
             ids.insert(f.name.clone(), id);
             sigs.insert(id, sig);
@@ -565,18 +628,6 @@ impl Jit {
         let strcmp = module
             .declare_function("rnx_string_cmp", Linkage::Import, &cmp_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_string_cmp: {e}")))?;
-        let mut print_val_sig = Signature::new(host_call_conv());
-        print_val_sig.params.push(AbiParam::new(types::I64));
-        print_val_sig.params.push(AbiParam::new(types::I32));
-        let print_val = module
-            .declare_function("rnx_print_val", Linkage::Import, &print_val_sig)
-            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_print_val: {e}")))?;
-        let mut print_str_sig = Signature::new(host_call_conv());
-        print_str_sig.params.push(AbiParam::new(types::I64));
-        print_str_sig.params.push(AbiParam::new(types::I64));
-        let print_str = module
-            .declare_function("rnx_print_str", Linkage::Import, &print_str_sig)
-            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_print_str: {e}")))?;
         let mut int_to_str_sig = Signature::new(host_call_conv());
         int_to_str_sig.params.push(AbiParam::new(types::I64));
         int_to_str_sig.returns.push(AbiParam::new(types::I64));
@@ -718,7 +769,6 @@ impl Jit {
             decl_isig(&mut *module, "rnx_closure_set", &sig)?
         };
         let closure_release = decl_isig(&mut *module, "rnx_closure_release", &str1_sig)?;
-        let panic_str = decl_isig(&mut *module, "rnx_panic_str", &str1_sig)?;
         let fatal_span = {
             let mut sig = Signature::new(host_call_conv());
             for _ in 0..3 {
@@ -887,6 +937,9 @@ impl Jit {
         gmap_bool2_sig.params.push(AbiParam::new(types::I64));
         gmap_bool2_sig.params.push(AbiParam::new(types::I64));
         gmap_bool2_sig.returns.push(AbiParam::new(types::I8));
+        let mut void2_sig = Signature::new(host_call_conv());
+        void2_sig.params.push(AbiParam::new(types::I64));
+        void2_sig.params.push(AbiParam::new(types::I64));
         let mut bytes_fns: BTreeMap<String, FuncId> = BTreeMap::new();
         let mut bytes4_sig = Signature::new(host_call_conv());
         bytes4_sig.params.push(AbiParam::new(types::I64));
@@ -899,6 +952,11 @@ impl Jit {
         bytes4r_sig.params.push(AbiParam::new(types::I64));
         bytes4r_sig.params.push(AbiParam::new(types::I64));
         bytes4r_sig.returns.push(AbiParam::new(types::I64));
+        let mut regex5_sig = Signature::new(host_call_conv());
+        for _ in 0..5 {
+            regex5_sig.params.push(AbiParam::new(types::I64));
+        }
+        regex5_sig.returns.push(AbiParam::new(types::I64));
         for (name, sig) in [
             ("rnx_io_warn_missing_arg", &io_warn_missing_arg_sig),
             ("rnx_bytes_alloc", &str1_sig),
@@ -948,6 +1006,8 @@ impl Jit {
             ("rnx_gmap_clear", &file_close_sig),
             ("rnx_gmap_keys", &str1_sig),
             ("rnx_gmap_values", &str1_sig),
+            ("rnx_gmap_next_key", &str2_sig),
+            ("rnx_gmap_key_at", &str2_sig),
             ("rnx_json_parse", &str1_sig),
             ("rnx_json_parse_typed", &str2_sig),
             ("rnx_json_stringify_into", &str3_sig),
@@ -993,11 +1053,32 @@ impl Jit {
             ("rnx_fs_mmap_close", &file_close_sig),
             ("rnx_bytes_read_string", &str3_sig),
             ("rnx_bytes_write_string", &str3_sig),
+            ("rnx_regex_compile", &regex5_sig),
+            ("rnx_regex_error", &gmap_new_sig),
+            ("rnx_regex_free", &file_close_sig),
+            ("rnx_regex_escape", &str1_sig),
+            ("rnx_regex_fail", &file_close_sig),
+            ("rnx_regex_is_match", &gmap_bool2_sig),
+            ("rnx_regex_capture_count", &str1_sig),
+            ("rnx_regex_group_names", &str1_sig),
+            ("rnx_regex_group_index", &str2_sig),
+            ("rnx_regex_captures_spans", &str3_sig),
+            ("rnx_regex_capture_texts", &str3_sig),
+            ("rnx_regex_replace", &bytes4r_sig),
+            ("rnx_regex_split", &str3_sig),
             ("rnx_file_read_text_err", &str1_sig),
             ("rnx_float_nan", &gmap_new_sig),
             ("rnx_float_to_bits", &file_read_sig),
             ("rnx_float_from_bits", &file_read_sig),
             ("rnx_float_fma", &str3_sig),
+            ("rnx_arena_new", &str1_sig),
+            ("rnx_arena_alloc", &str3_sig),
+            ("rnx_arena_reset", &file_close_sig),
+            ("rnx_arena_destroy", &file_close_sig),
+            ("rnx_arena_global_reset", &io_warn_missing_arg_sig),
+            ("rnx_set_allocator", &void2_sig),
+            ("rnx_arena_alloc_fn", &str2_sig),
+            ("rnx_arena_free_fn", &array_push_sig),
         ] {
             let fid = module
                 .declare_function(name, Linkage::Import, sig)
@@ -1110,6 +1191,9 @@ impl Jit {
         let net_listener_bind = module
             .declare_function("rnx_net_listener_bind", Linkage::Import, &file_open_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_net_listener_bind: {e}")))?;
+        let net_listener_bind_reuseport = module
+            .declare_function("rnx_net_listener_bind_reuseport", Linkage::Import, &file_open_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_net_listener_bind_reuseport: {e}")))?;
         let net_listener_port = module
             .declare_function("rnx_net_listener_port", Linkage::Import, &net_i64_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_net_listener_port: {e}")))?;
@@ -1283,6 +1367,9 @@ impl Jit {
         let mutex_lock = module
             .declare_function("rnx_mutex_lock", Linkage::Import, &sync_void1_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_mutex_lock: {e}")))?;
+        let sync_evict = module
+            .declare_function("__rnx_sync_evict", Linkage::Import, &sync_void1_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sync_evict: {e}")))?;
         let mutex_unlock = module
             .declare_function("rnx_mutex_unlock", Linkage::Import, &sync_void1_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_mutex_unlock: {e}")))?;
@@ -1411,7 +1498,7 @@ impl Jit {
         let error_str = module
             .declare_function("rnx_error_str", Linkage::Import, &u64_fn_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_str: {e}")))?;
-        let error_release = module
+        let _error_release = module
             .declare_function("rnx_error_release", Linkage::Import, &void1_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_release: {e}")))?;
         let type_name = module
@@ -1556,6 +1643,16 @@ impl Jit {
         let sched_drain = module
             .declare_function("__rnx_sched_drain", Linkage::Import, &sched1_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sched_drain: {e}")))?;
+        let mut sched_poke_sig = Signature::new(host_call_conv());
+        sched_poke_sig.returns.push(AbiParam::new(types::I64));
+        let sched_poke = module
+            .declare_function("__rnx_sched_poke", Linkage::Import, &sched_poke_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sched_poke: {e}")))?;
+        let sched_wait_activity = module
+            .declare_function("__rnx_sched_wait_activity", Linkage::Import, &sched1_sig)
+            .map_err(|e| {
+                Diagnostic::new(Code::E108, format!("declare __rnx_sched_wait_activity: {e}"))
+            })?;
         let sched_cancel = module
             .declare_function("__rnx_sched_cancel", Linkage::Import, &sched1_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_sched_cancel: {e}")))?;
@@ -1599,25 +1696,28 @@ impl Jit {
         let error_frame_count = module
             .declare_function("rnx_error_frame_count", Linkage::Import, &error1_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_frame_count: {e}")))?;
-        let error_release = module
+        let error_record_release = module
             .declare_function("rnx_error_record_release", Linkage::Import, &error1_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_error_record_release: {e}")))?;
-        ids.insert("__rnx_sched_register".to_string(), sched_register);
-        ids.insert("__rnx_sched_register3".to_string(), sched_register3);
-        ids.insert("__rnx_sched_signal".to_string(), sched_signal);
-        ids.insert("__rnx_sched_signal_error".to_string(), sched_signal_error);
-        ids.insert("__rnx_error_record_message".to_string(), error_message);
-        ids.insert("__rnx_error_record_location".to_string(), error_location);
-        ids.insert("__rnx_error_record_backtrace".to_string(), error_backtrace);
-        ids.insert("__rnx_error_record_kind".to_string(), error_kind);
-        ids.insert("__rnx_error_record_origin".to_string(), error_origin);
-        ids.insert("__rnx_error_record_frame_count".to_string(), error_frame_count);
-        ids.insert("__rnx_error_record_release".to_string(), error_release);
-        ids.insert("__rnx_async_reject".to_string(), async_reject);
-        ids.insert("__rnx_error_take_last".to_string(), error_take_last);
-        ids.insert("__rnx_sched_after".to_string(), sched_after);
-        ids.insert("__rnx_sched_drain".to_string(), sched_drain);
-        ids.insert("__rnx_sched_cancel".to_string(), sched_cancel);
+        ids.insert(Arc::from("__rnx_sched_register"), sched_register);
+        ids.insert(Arc::from("__rnx_sched_register3"), sched_register3);
+        ids.insert(Arc::from("__rnx_sched_signal"), sched_signal);
+        ids.insert(Arc::from("__rnx_sched_signal_error"), sched_signal_error);
+        ids.insert(Arc::from("__rnx_error_record_message"), error_message);
+        ids.insert(Arc::from("__rnx_error_record_location"), error_location);
+        ids.insert(Arc::from("__rnx_error_record_backtrace"), error_backtrace);
+        ids.insert(Arc::from("__rnx_error_record_kind"), error_kind);
+        ids.insert(Arc::from("__rnx_error_record_origin"), error_origin);
+        ids.insert(Arc::from("__rnx_error_record_frame_count"), error_frame_count);
+        ids.insert(Arc::from("__rnx_error_record_release"), error_record_release);
+        ids.insert(Arc::from("__rnx_async_reject"), async_reject);
+        ids.insert(Arc::from("__rnx_error_take_last"), error_take_last);
+        ids.insert(Arc::from("__rnx_sched_after"), sched_after);
+        ids.insert(Arc::from("__rnx_sched_drain"), sched_drain);
+        ids.insert(Arc::from("__rnx_sched_poke"), sched_poke);
+        ids.insert(Arc::from("__rnx_sync_evict"), sync_evict);
+        ids.insert(Arc::from("__rnx_sched_wait_activity"), sched_wait_activity);
+        ids.insert(Arc::from("__rnx_sched_cancel"), sched_cancel);
         let mut future5_sig = Signature::new(host_call_conv());
         for _ in 0..5 {
             future5_sig.params.push(AbiParam::new(types::I64));
@@ -1632,13 +1732,16 @@ impl Jit {
         let future_cancel = module
             .declare_function("__rnx_future_cancel", Linkage::Import, &sched1_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare __rnx_future_cancel: {e}")))?;
-        ids.insert("__rnx_future_start".to_string(), future_start);
-        ids.insert("__rnx_future_poll".to_string(), future_poll);
-        ids.insert("__rnx_future_cancel".to_string(), future_cancel);
+        ids.insert(Arc::from("__rnx_future_start"), future_start);
+        ids.insert(Arc::from("__rnx_future_poll"), future_poll);
+        ids.insert(Arc::from("__rnx_future_cancel"), future_cancel);
         for (name, arity) in [
             ("__rnx_reactor_bind_connect", 2usize),
             ("__rnx_reactor_bind_recv", 3),
             ("__rnx_reactor_bind_send", 3),
+            ("__rnx_reactor_bind_recv_buf", 6),
+            ("__rnx_reactor_bind_send_buf", 6),
+            ("__rnx_reactor_cancel_task", 1),
             ("__rnx_reactor_bind_accept", 2),
             ("__rnx_reactor_bind_dns", 2),
             ("__rnx_reactor_bind_handshake", 2),
@@ -1653,9 +1756,9 @@ impl Jit {
             let id = module
                 .declare_function(name, Linkage::Import, &sig)
                 .map_err(|e| Diagnostic::new(Code::E108, format!("declare {name}: {e}")))?;
-            ids.insert(name.to_string(), id);
+            ids.insert(Arc::from(name), id);
         }
-        let mut foreign_ids: BTreeMap<(String, String), FuncId> = BTreeMap::new();
+        let mut foreign_ids: BTreeMap<(Arc<str>, Arc<str>), FuncId> = BTreeMap::new();
         for f in &lir.foreign {
             let sig = foreign_sig(f);
             let id = module
@@ -1664,6 +1767,7 @@ impl Jit {
             foreign_ids.insert((f.lib.clone(), f.symbol.clone()), id);
         }
         let statics = declare_statics(&mut *module, lir)?;
+        let cells = declare_cells(&mut *module, lir)?;
         let rt = RtIds {
             alloc,
             release,
@@ -1675,8 +1779,6 @@ impl Jit {
             concat,
             streq,
             strcmp,
-            print_val,
-            print_str,
             int_to_str,
             uint_to_str,
             float_to_str,
@@ -1735,6 +1837,7 @@ impl Jit {
             net_error_text,
             net_close,
             net_listener_bind,
+            net_listener_bind_reuseport,
             net_listener_port,
             net_listener_accept_start,
             net_listener_accept_wait,
@@ -1845,7 +1948,6 @@ impl Jit {
             closure_new,
             closure_set,
             closure_release,
-            panic_str,
             fatal_span,
             spawn_closure,
             join_val,
@@ -1866,7 +1968,7 @@ impl Jit {
             error_class,
             error_unbox,
             error_str,
-            error_release,
+            error_release: _error_release,
             note_type,
             type_name,
             typeof_any,
@@ -1876,12 +1978,12 @@ impl Jit {
             note_enum,
             array_slice,
         };
-        Ok((ids, sigs, rt, bytes_fns, statics, foreign_ids))
+        Ok((ids, sigs, rt, bytes_fns, statics, foreign_ids, cells))
     }
 
-    pub(super) fn define_functions<M: Module>(module: &mut M, lir: &LirModule, ids: &BTreeMap<String, FuncId>, sigs: &BTreeMap<FuncId, Signature>, foreign_ids: &BTreeMap<(String, String), FuncId>, rt: &RtIds, bytes_fns: &BTreeMap<String, FuncId>, statics: &BTreeMap<String, DataId>, ctx: &mut FunctionBuilderContext, hot: bool, spare: usize, jobs: usize, precompiled: bool, timings: &mut CodegenTimings) -> Result<(BTreeMap<String, FunctionSlotId>, Vec<String>, Option<Box<[AtomicU64]>>, BTreeMap<String, usize>), Diagnostic> {
+    pub(super) fn define_functions<M: Module>(module: &mut M, lir: &LirModule, ids: &BTreeMap<Arc<str>, FuncId>, sigs: &BTreeMap<FuncId, Signature>, foreign_ids: &BTreeMap<(Arc<str>, Arc<str>), FuncId>, rt: &RtIds, bytes_fns: &BTreeMap<String, FuncId>, statics: &BTreeMap<String, DataId>, cells: &[DataId], prebuilt_imports: &BTreeSet<Arc<str>>, ctx: &mut FunctionBuilderContext, hot: bool, spare: usize, jobs: usize, precompiled: bool, timings: &mut CodegenTimings) -> Result<(BTreeMap<Arc<str>, FunctionSlotId>, Vec<Arc<str>>, Option<Box<[AtomicU64]>>, BTreeMap<Arc<str>, usize>), Diagnostic> {
         use std::time::Instant;
-        let mut sizes: BTreeMap<String, usize> = BTreeMap::new();
+        let mut sizes: BTreeMap<Arc<str>, usize> = BTreeMap::new();
         let (slots, slot_names, table) = if hot {
             let mut slots = BTreeMap::new();
             let mut slot_names = Vec::with_capacity(lir.functions.len() + spare);
@@ -1900,20 +2002,25 @@ impl Jit {
         let table_base = table.as_ref().map(|t| t.as_ptr() as usize).unwrap_or(0);
         let hot_ctx = HotCtx { sigs: &sigs, slots: &slots, table_base };
         let mut fast_owned: Option<Option<cranelift_codegen::isa::OwnedTargetIsa>> = None;
-        for (chunk_index, chunk) in lir.functions.chunks(64).enumerate() {
+        let locals: Vec<&LirFunction> = lir
+            .functions
+            .iter()
+            .filter(|f| !prebuilt_imports.contains(&*f.name))
+            .collect();
+        for (chunk_index, chunk) in locals.chunks(64).enumerate() {
             let chunk_start = chunk_index * 64;
             let mut prepared: Vec<(usize, &str, FuncId, Context, bool)> = Vec::with_capacity(chunk.len());
             for (offset, f) in chunk.iter().enumerate() {
                 let index = chunk_start + offset;
-                let id = ids[&f.name];
+                let id = ids[&*f.name];
                 let mut codegen_ctx = module.make_context();
                 codegen_ctx.func =
                     ClFunction::with_name_signature(UserFuncName::user(0, id.as_u32()), sigs[&id].clone());
                 let inner = Instant::now();
-                lower_fn(lir, f, ids, foreign_ids, rt, hot.then_some(hot_ctx), bytes_fns, statics, module, &mut codegen_ctx.func, ctx)?;
+                lower_fn(lir, f, ids, foreign_ids, rt, hot.then_some(hot_ctx), bytes_fns, statics, cells, module, &mut codegen_ctx.func, ctx)?;
                 timings.clif_lower += inner.elapsed();
                 let instrs: usize = f.blocks.iter().map(|b| b.instrs.len()).sum();
-                prepared.push((index, f.name.as_str(), id, codegen_ctx, instrs > LARGE_FUNCTION_INSTRS));
+                prepared.push((index, &*f.name, id, codegen_ctx, instrs > LARGE_FUNCTION_INSTRS));
             }
             if precompiled {
                 let isa = module.isa();
@@ -1999,24 +2106,29 @@ impl Jit {
                         .compiled_code()
                         .map(|c| c.code_info().total_size as usize)
                         .unwrap_or(0);
-                    sizes.insert(name.to_string(), size);
+                    sizes.insert(Arc::from(name), size);
                 }
             }
         }
         Ok((slots, slot_names, table, sizes))
     }
 
-    fn finalize_module(module: &mut JITModule, lir: &LirModule, ids: &BTreeMap<String, FuncId>, table: &Option<Box<[AtomicU64]>>) -> Result<BTreeSet<String>, Diagnostic> {
+    fn finalize_module(module: &mut JITModule, lir: &LirModule, ids: &BTreeMap<Arc<str>, FuncId>, table: &Option<Box<[AtomicU64]>>, imports: &BTreeMap<Arc<str>, usize>) -> Result<BTreeSet<Arc<str>>, Diagnostic> {
         module.finalize_definitions().map_err(|e| {
             Diagnostic::new(Code::E108, format!("finalize: {e}"))
         })?;
             let mut lo = usize::MAX;
         let mut hi = 0usize;
         for (i, f) in lir.functions.iter().enumerate() {
-            if let Some(id) = ids.get(&f.name) {
-                let addr = module.get_finalized_function(*id) as usize;
-                lo = lo.min(addr);
-                hi = hi.max(addr);
+            if let Some(id) = ids.get(&*f.name) {
+                let addr = imports
+                    .get(&*f.name)
+                    .copied()
+                    .unwrap_or_else(|| module.get_finalized_function(*id) as usize);
+                if !imports.contains_key(&*f.name) {
+                    lo = lo.min(addr);
+                    hi = hi.max(addr);
+                }
                 if f.is_closure {
                     runtime::native::rnx_closure_register(runtime::native::rnx_closure_tag(i as u64), addr);
                 }
@@ -2027,7 +2139,11 @@ impl Jit {
         }
         if let Some(t) = table.as_ref() {
             for (i, f) in lir.functions.iter().enumerate() {
-                let addr = module.get_finalized_function(ids[&f.name]) as u64;
+                let addr = imports
+                    .get(&*f.name)
+                    .copied()
+                    .map(|a| a as u64)
+                    .unwrap_or_else(|| module.get_finalized_function(ids[&*f.name]) as u64);
                 t[i].store(addr, Ordering::Release);
             }
         }
@@ -2194,11 +2310,13 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
                 Instr::AddrOf { .. } => {
                     return Err(bad("address of a stack local is not supported in native codegen; use `Pointer.fromAddress` with a real address"));
                 }
-                Instr::Call { target, span, .. } => {
+                Instr::Call(call) => {
+                    let target = &call.target;
+                    let span = &call.span;
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if n == "streq" || n == "strcmp" || n == "assert" || n == "__testCheck" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(
@@ -2209,6 +2327,11 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
                             .with_hint("annotate the receiver type, e.g. `let hs: Array<Thread> = []`, so the call resolves statically"),
                             _ => bad("indirect call"),
                         });
+                    }
+                }
+                Instr::StaticLoad { slot, .. } | Instr::StaticStore { slot, .. } => {
+                    if *slot >= lir.statics.len() {
+                        return Err(bad("static slot out of range"));
                     }
                 }
                 _ => return Err(bad("unsupported instr")),
@@ -2253,7 +2376,7 @@ fn collect_static_texts(lir: &LirModule) -> BTreeSet<String> {
         for b in &f.blocks {
             lir::instr::walk_instrs(&b.instrs, &mut |ins| {
                 if let Instr::Const { lit: Lit::Str(s), .. } = ins {
-                    texts.insert(s.clone());
+                    texts.insert(s.to_string());
                 }
             });
         }
@@ -2304,6 +2427,14 @@ impl Jit {
         }
         Ok(())
     }
+
+    pub(super) fn intern_cells(&mut self, lir: &LirModule) -> Result<(), Diagnostic> {
+        while self.cells.len() < lir.statics.len() {
+            let id = define_cell(&mut self.module, &mut self.cell_seq)?;
+            self.cells.push(id);
+        }
+        Ok(())
+    }
 }
 
 fn declare_statics<M: Module>(module: &mut M, lir: &LirModule) -> Result<BTreeMap<String, DataId>, Diagnostic> {
@@ -2316,12 +2447,49 @@ fn declare_statics<M: Module>(module: &mut M, lir: &LirModule) -> Result<BTreeMa
     Ok(out)
 }
 
-fn stack_locals(f: &LirFunction) -> BTreeSet<Local> {
-    let mut set: BTreeSet<Local> = BTreeSet::new();
+fn define_cell<M: Module>(module: &mut M, seq: &mut usize) -> Result<DataId, Diagnostic> {
+    let id: DataId = module
+        .declare_data(&format!("rnx_cell_{}", *seq), Linkage::Local, true, false)
+        .map_err(|e| Diagnostic::new(Code::E108, format!("declare static cell: {e}")))?;
+    *seq += 1;
+    let mut desc = DataDescription::new();
+    desc.init = cranelift_module::Init::Zeros { size: 8 };
+    desc.align = Some(8);
+    module
+        .define_data(id, &desc)
+        .map_err(|e| Diagnostic::new(Code::E108, format!("define static cell: {e}")))?;
+    Ok(id)
+}
+
+fn declare_cells<M: Module>(module: &mut M, lir: &LirModule) -> Result<Vec<DataId>, Diagnostic> {
+    let mut out = Vec::with_capacity(lir.statics.len());
+    let mut seq = 0;
+    for _ in &*lir.statics {
+        out.push(define_cell(module, &mut seq)?);
+    }
+    Ok(out)
+}
+
+fn stack_locals(f: &LirFunction) -> Vec<bool> {
+    fn ensure(set: &mut Vec<bool>, l: Local) {
+        if (l as usize) >= set.len() {
+            set.resize(l as usize + 1, false);
+        }
+    }
+    fn contains(set: &[bool], l: Local) -> bool {
+        set.get(l as usize).copied().unwrap_or(false)
+    }
+    fn insert(set: &mut Vec<bool>, l: Local) -> bool {
+        ensure(set, l);
+        let was = set[l as usize];
+        set[l as usize] = true;
+        !was
+    }
+    let mut set: Vec<bool> = vec![false; f.locals.len()];
     for block in &f.blocks {
         for ins in &block.instrs {
             if let Instr::StackAlloc { dst, .. } = ins {
-                set.insert(*dst);
+                insert(&mut set, *dst);
             }
         }
     }
@@ -2331,10 +2499,10 @@ fn stack_locals(f: &LirFunction) -> BTreeSet<Local> {
         for block in &f.blocks {
             for ins in &block.instrs {
                 if let Instr::Copy { dst, src , ..} | Instr::Cast { dst, src , ..} = ins {
-                    if set.contains(src) && set.insert(*dst) {
+                    if contains(&set, *src) && insert(&mut set, *dst) {
                         changed = true;
                     }
-                    if set.contains(dst) && set.insert(*src) {
+                    if contains(&set, *dst) && insert(&mut set, *src) {
                         changed = true;
                     }
                 }
@@ -2347,12 +2515,13 @@ fn stack_locals(f: &LirFunction) -> BTreeSet<Local> {
 pub(super) fn lower_fn<M: Module>(
     lir: &LirModule,
     f_raw: &LirFunction,
-    ids: &BTreeMap<String, FuncId>,
-    foreign: &BTreeMap<(String, String), FuncId>,
+    ids: &BTreeMap<Arc<str>, FuncId>,
+    foreign: &BTreeMap<(Arc<str>, Arc<str>), FuncId>,
     rt: &RtIds,
     hot: Option<HotCtx<'_>>,
     bytes_fns: &BTreeMap<String, FuncId>,
     statics: &BTreeMap<String, DataId>,
+    cells: &[DataId],
     module: &mut M,
     func: &mut ClFunction,
     ctx: &mut FunctionBuilderContext,
@@ -2373,6 +2542,8 @@ pub(super) fn lower_fn<M: Module>(
         blocks.push(b.create_block());
     }
     let mut vars = Vec::with_capacity(f.locals.len());
+    let mut param_shadows: Vec<Option<cranelift_frontend::Variable>> =
+        Vec::with_capacity(f.locals.len());
     for (n, t) in f.locals.iter().enumerate() {
         let ty = if n >= f.params.len() {
             match t {
@@ -2388,9 +2559,32 @@ pub(super) fn lower_fn<M: Module>(
             }
         };
         vars.push(b.declare_var(ty));
+        let heap_param = n < f.params.len()
+            && matches!(
+                t,
+                LirType::Obj(_)
+                    | LirType::Str
+                    | LirType::Array(_)
+                    | LirType::Enum(_)
+                    | LirType::Error
+                    | LirType::Any
+                    | LirType::Closure
+            );
+        param_shadows.push(if heap_param {
+            Some(b.declare_var(types::I64))
+        } else {
+            None
+        });
     }
     let defer_base = b.declare_var(types::I64);
     b.append_block_params_for_function_params(blocks[0]);
+    let exit_slot_from = if f.locals.len() > f_raw.locals.len() {
+        f_raw.locals.len()
+    } else {
+        usize::MAX
+    };
+    let (release_sites, retain_sites, fresh_map, any_str, ret_safe, ever_union) =
+        lir::temp_sweep::release_old_sites(lir, f, &stack_locals(f), exit_slot_from);
     let mut lower = FnLower {
         lir,
         ids,
@@ -2408,8 +2602,6 @@ pub(super) fn lower_fn<M: Module>(
         concat: rt.concat,
         streq: rt.streq,
         strcmp: rt.strcmp,
-        print_val: rt.print_val,
-        print_str: rt.print_str,
         int_to_str: rt.int_to_str,
         uint_to_str: rt.uint_to_str,
         float_to_str: rt.float_to_str,
@@ -2468,6 +2660,7 @@ pub(super) fn lower_fn<M: Module>(
         net_error_text: rt.net_error_text,
         net_close: rt.net_close,
         net_listener_bind: rt.net_listener_bind,
+        net_listener_bind_reuseport: rt.net_listener_bind_reuseport,
         net_listener_port: rt.net_listener_port,
         net_listener_accept_start: rt.net_listener_accept_start,
         net_listener_accept_wait: rt.net_listener_accept_wait,
@@ -2578,7 +2771,6 @@ pub(super) fn lower_fn<M: Module>(
         closure_new: rt.closure_new,
         closure_set: rt.closure_set,
         closure_release: rt.closure_release,
-        panic_str: rt.panic_str,
         fatal_span: rt.fatal_span,
         spawn_closure: rt.spawn_closure,
         join_val: rt.join_val,
@@ -2610,11 +2802,16 @@ pub(super) fn lower_fn<M: Module>(
         array_slice: rt.array_slice,
         bytes_fns,
         statics,
+        cells,
         module,
         vars,
         ftypes: f.locals.clone(),
         ret_slots: lir::instr::flat_sig(&f.ret).len().max(1),
-        stack: stack_locals(f),
+        stack: stack_locals(f)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(local, is_stack)| is_stack.then_some(local as Local))
+            .collect(),
         owned: BTreeSet::new(),
         ever_owned: BTreeSet::new(),
         nborrowed: f.params.len(),
@@ -2623,7 +2820,15 @@ pub(super) fn lower_fn<M: Module>(
         defer_base,
         dom: lir::licm::compute_dominators(f),
         cur_block: 0,
+        cur_instr: 0,
         writes: BTreeMap::new(),
+        release_old_ok: release_sites,
+        copy_retain_ok: retain_sites,
+        fn_fresh: fresh_map,
+        any_str,
+        ret_safe,
+        ever_union,
+        param_shadows,
     };
     for b in &f.blocks {
         lir::instr::walk_instrs(&b.instrs, &mut |ins| {
@@ -2641,6 +2846,9 @@ pub(super) fn lower_fn<M: Module>(
         if i == 0 {
             for (p, param) in b.block_params(blocks[0]).to_vec().iter().enumerate() {
                 b.def_var(lower.vars[p], *param);
+                if let Some(Some(sh)) = lower.param_shadows.get(p) {
+                    b.def_var(*sh, *param);
+                }
             }
             for (n, t) in f.locals.iter().enumerate() {
                 if matches!(t, LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Error | LirType::Any | LirType::Closure)
@@ -2657,7 +2865,8 @@ pub(super) fn lower_fn<M: Module>(
                 b.def_var(lower.defer_base, base);
             }
         }
-        for ins in &block.instrs {
+        for (ii, ins) in block.instrs.iter().enumerate() {
+            lower.cur_instr = ii;
             lower.instr(&mut b, ins).map_err(|e| {
                 Diagnostic::new(Code::E108, format!("{}: {e}", f.name)).with_span(ins.span())
             })?;
@@ -2685,7 +2894,12 @@ impl<M: Module> FnLower<'_, M> {
                 // Releases must not drain tracking: later returns need the full set.
                 let saved_owned = self.owned.clone();
                 let saved_ever = self.ever_owned.clone();
-                let live: Vec<Local> = self.ever_owned.iter().copied().collect();
+                let mut live_set: BTreeSet<Local> = self.ever_owned.clone();
+                live_set.extend(self.ever_union.iter().copied());
+                if let Some(extra) = self.ret_safe.get(&self.cur_block) {
+                    live_set.extend(extra.iter().copied());
+                }
+                let live: Vec<Local> = live_set.iter().copied().collect();
                 for l in live {
                     if ret_locals.contains(&l) {
                         continue;
@@ -2693,6 +2907,33 @@ impl<M: Module> FnLower<'_, M> {
                     self.release_any(b, l, None).map_err(|e| {
                         Diagnostic::new(Code::E108, format!("release: {e}"))
                     })?;
+                }
+                for i in 0..self.nborrowed {
+                    let l = i as Local;
+                    if ret_locals.contains(&l) || live_set.contains(&l) || self.stack.contains(&l) {
+                        continue;
+                    }
+                    let Some(shadow) = self.param_shadows.get(i).copied().flatten() else {
+                        continue;
+                    };
+                    let cur = self.val(b, l);
+                    let shv = b.use_var(shadow);
+                    let ne = b.ins().icmp(
+                        cranelift_codegen::ir::condcodes::IntCC::NotEqual,
+                        cur,
+                        shv,
+                    );
+                    let then_bb = b.create_block();
+                    let merge_bb = b.create_block();
+                    b.ins().brif(ne, then_bb, &[], merge_bb, &[]);
+                    b.switch_to_block(then_bb);
+                    self.release_any(b, l, None).map_err(|e| {
+                        Diagnostic::new(Code::E108, format!("release: {e}"))
+                    })?;
+                    b.ins().jump(merge_bb, &[]);
+                    b.seal_block(then_bb);
+                    b.switch_to_block(merge_bb);
+                    b.seal_block(merge_bb);
                 }
                 self.owned = saved_owned;
                 self.ever_owned = saved_ever;
@@ -2748,7 +2989,7 @@ impl<M: Module> FnLower<'_, M> {
                     }
                 };
                 if let Some((bb, bind, _depth)) = catch {
-                    self.set(b, *bind, payload);
+                    self.set(b, *bind, payload).map_err(|e| Diagnostic::new(Code::E108, e))?;
                     if !self.stack.contains(bind) {
                         self.own(*bind);
                     }
@@ -2770,7 +3011,7 @@ impl<M: Module> FnLower<'_, M> {
                 let callee = self.module.declare_func_in_func(self.error_take, &mut b.func);
                 let inst = b.ins().call(callee, &[]);
                 let w = b.inst_results(inst)[0];
-                self.set(b, *catch_bind, w);
+                self.set(b, *catch_bind, w).map_err(|e| Diagnostic::new(Code::E108, e))?;
                 if !self.stack.contains(catch_bind) {
                     self.own(*catch_bind);
                 }
@@ -2927,6 +3168,17 @@ impl<M: Module> FnLower<'_, M> {
                                             )
                                         }
                                     }
+                                }
+                                IsDecision::EnumVar { variant, .. } => {
+                                    let sv = self.val(b, *source);
+                                    let disc = b
+                                        .ins()
+                                        .load(types::I64, MemFlagsData::trusted(), sv, 16);
+                                    b.ins().icmp_imm_s(
+                                        cranelift_codegen::ir::condcodes::IntCC::Equal,
+                                        disc,
+                                        *variant as i64,
+                                    )
                                 }
                             }
                         }

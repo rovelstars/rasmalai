@@ -432,7 +432,6 @@ fn match_generic_brackets(toks: &[Ft]) -> Vec<bool> {
                 Fk::Op if toks[j].text == ">" || toks[j].text == ">>" || toks[j].text == ">>>" => {
                     let closes = toks[j].text.len();
                     if closes >= depth {
-                        depth = 0;
                         close = Some(j);
                         break;
                     }
@@ -617,7 +616,7 @@ impl<'a> Emitter<'a> {
         }
         let prev_from = match self.prev_sig(i).map(|j| self.toks[j].text.as_str()) {
             Some("from") => true,
-            Some("native") | Some("runtime") => {
+            Some("native") | Some("runtime") | Some("rust") => {
                 matches!(self.prev_sig(i).and_then(|j| self.prev_sig(j)).map(|k| self.toks[k].text.as_str()), Some("from"))
             }
             _ => false,

@@ -3,10 +3,14 @@
 mod scratch;
 
 pub mod ast;
-pub mod advisory;
 pub mod async_expand;
 pub mod bindgen;
+pub mod atomic_write;
+pub mod bridge_epoch;
 pub mod cache;
+pub mod cache_gc;
+pub mod lease;
+pub mod lock_file;
 pub mod capabilities;
 pub mod checksum;
 pub mod check;
@@ -19,6 +23,7 @@ pub mod harness;
 pub mod bench;
 pub mod header;
 pub mod highlight;
+pub mod data_import;
 pub mod desugar;
 pub mod doc;
 pub mod lexer;

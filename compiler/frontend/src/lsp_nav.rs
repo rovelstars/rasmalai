@@ -1,10 +1,12 @@
 use crate::ast as A;
 use diagnostics::Span;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 pub struct SymbolTarget {
     pub span: Span,
     pub signature: String,
-    pub docs: String,
+    pub docs: Arc<str>,
 }
 
 pub fn position_to_offset(source: &str, line: usize, character: usize) -> Option<usize> {
@@ -72,35 +74,62 @@ pub(crate) fn decl_name_span(src: &str, decl_start: usize, name: &str) -> Option
     find_ident(src, decl_start, name, &["pub", "public", "export", "private", "static", "fn", "async", "unsafe", "class", "struct", "trait", "interface", "enum", "record", "const", "let", "test", "bench"])
 }
 
-pub(crate) fn render_type(ty: &A::Type) -> String {
-    let mut out = ty.path.join(".");
+fn push_type(out: &mut String, ty: &A::Type) {
+    for (i, seg) in ty.path.iter().enumerate() {
+        if i > 0 {
+            out.push('.');
+        }
+        out.push_str(seg);
+    }
     if !ty.args.is_empty() {
-        let args: Vec<String> = ty.args.iter().map(render_type).collect();
         out.push('<');
-        out.push_str(&args.join(", "));
+        for (i, arg) in ty.args.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            push_type(out, arg);
+        }
         out.push('>');
     }
     if ty.nullable {
         out.push('?');
     }
+}
+
+pub(crate) fn render_type(ty: &A::Type) -> String {
+    let mut out = String::new();
+    push_type(&mut out, ty);
     out
 }
 
+fn push_params(out: &mut String, params: &[A::Param]) {
+    for (i, p) in params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&p.name);
+        if let Some(ty) = &p.ty {
+            out.push_str(": ");
+            push_type(out, ty);
+        }
+    }
+}
+
 pub(crate) fn render_params(params: &[A::Param]) -> String {
-    let parts: Vec<String> = params
-        .iter()
-        .map(|p| match &p.ty {
-            Some(ty) => format!("{}: {}", p.name, render_type(ty)),
-            None => p.name.clone(),
-        })
-        .collect();
-    parts.join(", ")
+    let mut out = String::new();
+    push_params(&mut out, params);
+    out
 }
 
 pub(crate) fn fn_signature(func: &A::FnDecl) -> String {
-    let mut out = format!("fn {}({})", func.name, render_params(&func.params));
+    let mut out = String::from("fn ");
+    out.push_str(&func.name);
+    out.push('(');
+    push_params(&mut out, &func.params);
+    out.push(')');
     if let Some(ret) = &func.ret {
-        out.push_str(&format!(": {}", render_type(ret)));
+        out.push_str(": ");
+        push_type(&mut out, ret);
     }
     out
 }
@@ -108,6 +137,7 @@ pub(crate) fn fn_signature(func: &A::FnDecl) -> String {
 fn infer_literal(expr: &A::Expr) -> Option<&'static str> {
     match expr {
         A::Expr::Int(_) => Some("Int"),
+        A::Expr::UInt(_) => Some("UInt"),
         A::Expr::Float(_) => Some("Float"),
         A::Expr::Bool(_) => Some("Bool"),
         A::Expr::Null => Some("null"),
@@ -118,10 +148,10 @@ fn infer_literal(expr: &A::Expr) -> Option<&'static str> {
 }
 
 struct Def {
-    name: String,
+    name: Arc<str>,
     span: Span,
     signature: String,
-    docs: String,
+    docs: Arc<str>,
     scope: usize,
     kind: DefKind,
     class_idx: Option<usize>,
@@ -139,13 +169,13 @@ enum DefKind {
 }
 
 struct Use {
-    name: String,
+    name: Arc<str>,
     span: Span,
     scope: usize,
 }
 
 struct MemberUse {
-    field: String,
+    field: Arc<str>,
     span: Span,
     class_ctx: Option<usize>,
 }
@@ -156,13 +186,15 @@ struct ThisUse {
 }
 
 struct ClassInfo {
-    name: String,
-    docs: String,
+    name: Arc<str>,
+    docs: Arc<str>,
 }
 
 struct Collector<'a> {
     src: &'a str,
     defs: Vec<Def>,
+    def_spans: HashSet<(u32, u32)>,
+    def_containers: Vec<Span>,
     uses: Vec<Use>,
     member_uses: Vec<MemberUse>,
     this_uses: Vec<ThisUse>,
@@ -190,42 +222,56 @@ impl<'a> Collector<'a> {
         self.stack.last().copied().unwrap_or(0)
     }
 
-    fn add_def(&mut self, name: &str, span: Span, signature: String, docs: &str) {
+    fn push_def(&mut self, def: Def) {
+        if def.span.end.saturating_sub(def.span.start) as usize == def.name.len() {
+            self.def_spans.insert((def.span.start, def.span.end));
+        } else {
+            self.def_containers.push(def.span);
+        }
+        self.defs.push(def);
+    }
+
+    fn inside_def(&self, span: Span) -> bool {
+        self.def_spans.contains(&(span.start, span.end))
+            || self
+                .def_containers
+                .iter()
+                .any(|d| d.start <= span.start && span.end <= d.end)
+    }
+
+    fn add_def(&mut self, name: Arc<str>, span: Span, signature: String, docs: Arc<str>) {
         self.add_def_full(name, span, signature, docs, DefKind::Var, None);
     }
 
     fn add_def_full(
         &mut self,
-        name: &str,
+        name: Arc<str>,
         span: Span,
         signature: String,
-        docs: &str,
+        docs: Arc<str>,
         kind: DefKind,
         class_idx: Option<usize>,
     ) {
-        self.defs.push(Def {
-            name: name.to_string(),
+        self.push_def(Def {
+            name,
             span,
             signature,
-            docs: docs.to_string(),
+            docs,
             scope: self.current(),
             kind,
             class_idx,
         });
     }
 
-    fn add_use(&mut self, name: &str) {
+    fn add_use(&mut self, name: &Arc<str>) {
         let mut from = self.cursor;
         let mut found = None;
         while let Some((word, span)) = next_ident_ref(self.src, from) {
             from = span.end as usize;
-            if word != name {
+            if word != &**name {
                 continue;
             }
-            let inside_def = self
-                .defs
-                .iter()
-                .any(|d| d.span.start <= span.start && span.end <= d.span.end);
+            let inside_def = self.inside_def(span);
             let preceded_by_dot = match span.start as usize {
                 0 => false,
                 s => {
@@ -248,7 +294,7 @@ impl<'a> Collector<'a> {
             self.cursor = span.end as usize;
         }
         self.uses.push(Use {
-            name: name.to_string(),
+            name: name.clone(),
             span,
             scope: self.current(),
         });
@@ -295,11 +341,7 @@ impl<'a> Collector<'a> {
             if word != "this" {
                 continue;
             }
-            let inside_def = self
-                .defs
-                .iter()
-                .any(|d| d.span.start <= span.start && span.end <= d.span.end);
-            if inside_def {
+            if self.inside_def(span) {
                 continue;
             }
             found = span;
@@ -311,17 +353,17 @@ impl<'a> Collector<'a> {
         found
     }
 
-    fn scan_names_in_order(&self, names: &[String], region_start: usize, region_end: usize) -> Vec<Span> {
+    fn scan_names_in_order(&self, names: &[&str], region_start: usize, region_end: usize) -> Vec<Span> {
         let mut spans = Vec::new();
-        let mut pending: Vec<&String> = names.iter().collect();
+        let mut next = 0usize;
         let mut from = region_start.min(self.src.len());
         let end = region_end.min(self.src.len());
-        while !pending.is_empty() {
+        while next < names.len() {
             match next_ident_ref(self.src, from) {
                 Some((word, span)) if (span.end as usize) <= end => {
                     from = span.end as usize;
-                    if pending.first().is_some_and(|n| n.as_str() == word) {
-                        pending.remove(0);
+                    if names[next] == word {
+                        next += 1;
                         spans.push(span);
                     }
                 }
@@ -348,14 +390,13 @@ impl<'a> Collector<'a> {
                 }
             }
             A::Expr::Record(fields) => {
-                let names: Vec<Option<String>> = fields
+                let present: Vec<&str> = fields
                     .iter()
-                    .map(|e| match e {
-                        A::RecordEntry::Field(name, _) => Some(name.clone()),
+                    .filter_map(|e| match e {
+                        A::RecordEntry::Field(name, _) => Some(&**name),
                         A::RecordEntry::Spread(_) => None,
                     })
                     .collect();
-                let present: Vec<String> = names.iter().filter_map(|n| n.clone()).collect();
                 let spans = self.scan_names_in_order(
                     &present,
                     expr.span.start as usize,
@@ -373,13 +414,13 @@ impl<'a> Collector<'a> {
                     if let Some(span) = spans.get(si) {
                         let signature = match infer_literal(&fields[i].value().node) {
                             Some(inferred) => format!("{field}: {inferred}"),
-                            None => field.clone(),
+                            None => field.to_string(),
                         };
-                        self.defs.push(Def {
+                        self.push_def(Def {
                             name: field.clone(),
                             span: *span,
                             signature,
-                            docs: String::new(),
+                            docs: A::empty_docs(),
                             scope: self.current(),
                             kind: DefKind::Field,
                             class_idx: None,
@@ -496,15 +537,16 @@ impl<'a> Collector<'a> {
         let param_spans = split_params(self.src, fn_span);
         for (i, param) in params.iter().enumerate() {
             let span = param_spans.get(i).copied().unwrap_or(fn_span);
-            let signature = match &param.ty {
-                Some(ty) => format!("{}: {}", param.name, render_type(ty)),
-                None => param.name.clone(),
-            };
-            self.defs.push(Def {
+            let mut signature = String::from(&*param.name);
+            if let Some(ty) = &param.ty {
+                signature.push_str(": ");
+                push_type(&mut signature, ty);
+            }
+            self.push_def(Def {
                 name: param.name.clone(),
                 span,
                 signature,
-                docs: String::new(),
+                docs: A::empty_docs(),
                 scope,
                 kind: DefKind::Param,
                 class_idx: None,
@@ -526,21 +568,22 @@ impl<'a> Collector<'a> {
             A::Stmt::Var { name, value, ty, .. } => {
                 self.collect_expr(value);
                 if let Some(span) = decl_name_span(self.src, stmt.span.start as usize, name) {
-                    let signature = match ty {
-                        Some(ty) => format!("let {name}: {}", render_type(ty)),
-                        None => match infer_literal(&value.node) {
-                            Some(inferred) => format!("let {name}: {inferred}"),
-                            None => format!("let {name}"),
-                        },
-                    };
-                    self.add_def(name, span, signature, "");
+                    let mut signature = format!("let {name}");
+                    if let Some(ty) = ty {
+                        signature.push_str(": ");
+                        push_type(&mut signature, ty);
+                    } else if let Some(inferred) = infer_literal(&value.node) {
+                        signature.push_str(": ");
+                        signature.push_str(inferred);
+                    }
+                    self.add_def(name.clone(), span, signature, A::empty_docs());
                 }
             }
             A::Stmt::DestructureTuple { names, value, .. } => {
                 self.collect_expr(value);
                 for n in names {
                     if let Some(span) = decl_name_span(self.src, stmt.span.start as usize, n) {
-                        self.add_def(n, span, format!("let {n}"), "");
+                        self.add_def(n.clone(), span, format!("let {n}"), A::empty_docs());
                     }
                 }
             }
@@ -548,7 +591,7 @@ impl<'a> Collector<'a> {
                 self.collect_expr(value);
                 for local in fields.iter().map(|(_, l)| l).chain(rest.iter()) {
                     if let Some(span) = decl_name_span(self.src, stmt.span.start as usize, local) {
-                        self.add_def(local, span, format!("let {local}"), "");
+                        self.add_def(local.clone(), span, format!("let {local}"), A::empty_docs());
                     }
                 }
             }
@@ -556,7 +599,7 @@ impl<'a> Collector<'a> {
                 self.collect_expr(value);
                 for n in names.iter().chain(rest.iter()) {
                     if let Some(span) = decl_name_span(self.src, stmt.span.start as usize, n) {
-                        self.add_def(n, span, format!("let {n}"), "");
+                        self.add_def(n.clone(), span, format!("let {n}"), A::empty_docs());
                     }
                 }
             }
@@ -640,7 +683,7 @@ impl<'a> Collector<'a> {
 
     fn collect_fn_in(&mut self, func: &A::FnDecl, span: Span, class_idx: Option<usize>) {
         if let Some(name_span) = decl_name_span(self.src, span.start as usize, &func.name) {
-            self.defs.push(Def {
+            self.push_def(Def {
                 name: func.name.clone(),
                 span: name_span,
                 signature: fn_signature(func),
@@ -670,11 +713,14 @@ impl<'a> Collector<'a> {
             }
             A::ClassMember::Init { params, body } => {
                 if let Some(name_span) = decl_name_span(self.src, member.span.start as usize, "init") {
-                    self.defs.push(Def {
-                        name: "init".to_string(),
+                    let mut signature = String::from("init(");
+                    push_params(&mut signature, params);
+                    signature.push(')');
+                    self.push_def(Def {
+                        name: Arc::from("init"),
                         span: name_span,
-                        signature: format!("init({})", render_params(params)),
-                        docs: String::new(),
+                        signature,
+                        docs: A::empty_docs(),
                         scope: self.current(),
                         kind: DefKind::Method,
                         class_idx,
@@ -687,11 +733,14 @@ impl<'a> Collector<'a> {
             }
             A::ClassMember::OnReload { params, body } => {
                 if let Some(name_span) = decl_name_span(self.src, member.span.start as usize, "onReload") {
-                    self.defs.push(Def {
-                        name: "onReload".to_string(),
+                    let mut signature = String::from("onReload(");
+                    push_params(&mut signature, params);
+                    signature.push(')');
+                    self.push_def(Def {
+                        name: Arc::from("onReload"),
                         span: name_span,
-                        signature: format!("onReload({})", render_params(params)),
-                        docs: String::new(),
+                        signature,
+                        docs: A::empty_docs(),
                         scope: self.current(),
                         kind: DefKind::Method,
                         class_idx,
@@ -704,11 +753,11 @@ impl<'a> Collector<'a> {
             }
             A::ClassMember::Deinit(body) => {
                 if let Some(name_span) = decl_name_span(self.src, member.span.start as usize, "deinit") {
-                    self.defs.push(Def {
-                        name: "deinit".to_string(),
+                    self.push_def(Def {
+                        name: Arc::from("deinit"),
                         span: name_span,
                         signature: "deinit".to_string(),
-                        docs: String::new(),
+                        docs: A::empty_docs(),
                         scope: self.current(),
                         kind: DefKind::Method,
                         class_idx,
@@ -718,11 +767,12 @@ impl<'a> Collector<'a> {
             }
             A::ClassMember::Field(field) => {
                 if let Some(name_span) = decl_name_span(self.src, member.span.start as usize, &field.name) {
-                    let signature = match &field.ty {
-                        Some(ty) => format!("let {}: {}", field.name, render_type(ty)),
-                        None => format!("let {}", field.name),
-                    };
-                    self.defs.push(Def {
+                    let mut signature = format!("let {}", field.name);
+                    if let Some(ty) = &field.ty {
+                        signature.push_str(": ");
+                        push_type(&mut signature, ty);
+                    }
+                    self.push_def(Def {
                         name: field.name.clone(),
                         span: name_span,
                         signature,
@@ -740,7 +790,7 @@ impl<'a> Collector<'a> {
     }
 
     fn collect_module(&mut self, module: &A::Module) {
-        for decl in &module.decls {
+        for decl in module.decls.iter() {
             match &decl.node {
                 A::Decl::Fn(func) => self.collect_fn(func, decl.span),
                 A::Decl::Class { name, members, docs, .. } => {
@@ -788,22 +838,26 @@ impl<'a> Collector<'a> {
                 }
                 A::Decl::Enum { name, docs, members, .. } => {
                     self.add_type_def(name, "enum", docs, decl.span);
-                    let variant_names: Vec<String> =
-                        members.iter().map(|m| m.name.clone()).collect();
+                    let variant_names: Vec<&str> =
+                        members.iter().map(|m| &*m.name).collect();
                     let spans = self.scan_names_in_order(
                         &variant_names,
                         decl.span.start as usize,
                         decl.span.end as usize,
                     );
                     for (member, span) in members.iter().zip(spans.iter()) {
-                        let signature = if member.payload.is_empty() {
-                            member.name.clone()
-                        } else {
-                            let args: Vec<String> =
-                                member.payload.iter().map(render_type).collect();
-                            format!("{}({})", member.name, args.join(", "))
-                        };
-                        self.defs.push(Def {
+                        let mut signature = String::from(&*member.name);
+                        if !member.payload.is_empty() {
+                            signature.push('(');
+                            for (i, ty) in member.payload.iter().enumerate() {
+                                if i > 0 {
+                                    signature.push_str(", ");
+                                }
+                                push_type(&mut signature, ty);
+                            }
+                            signature.push(')');
+                        }
+                        self.push_def(Def {
                             name: member.name.clone(),
                             span: *span,
                             signature,
@@ -817,11 +871,12 @@ impl<'a> Collector<'a> {
                 A::Decl::Const { name, ty, value, docs, .. } => {
                     self.collect_expr(value);
                     if let Some(span) = decl_name_span(self.src, decl.span.start as usize, name) {
-                        let signature = match ty {
-                            Some(ty) => format!("const {name}: {}", render_type(ty)),
-                            None => format!("const {name}"),
-                        };
-                        self.defs.push(Def {
+                        let mut signature = format!("const {name}");
+                        if let Some(ty) = ty {
+                            signature.push_str(": ");
+                            push_type(&mut signature, ty);
+                        }
+                        self.push_def(Def {
                             name: name.clone(),
                             span,
                             signature,
@@ -844,13 +899,13 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn add_type_def(&mut self, name: &str, kind: &str, docs: &str, span: Span) {
+    fn add_type_def(&mut self, name: &Arc<str>, kind: &str, docs: &Arc<str>, span: Span) {
         if let Some(name_span) = decl_name_span(self.src, span.start as usize, name) {
-            self.defs.push(Def {
-                name: name.to_string(),
+            self.push_def(Def {
+                name: name.clone(),
                 span: name_span,
                 signature: format!("{kind} {name}"),
-                docs: docs.to_string(),
+                docs: docs.clone(),
                 scope: 0,
                 kind: DefKind::Type,
                 class_idx: None,
@@ -982,7 +1037,8 @@ pub(crate) fn next_ident(src: &str, from: usize) -> Option<(String, Span)> {
     next_ident_ref(src, from).map(|(word, span)| (word.to_string(), span))
 }
 
-fn word_at(src: &str, offset: usize) -> Option<(String, Span)> {    let bytes = src.as_bytes();
+fn word_at<'s>(src: &'s str, offset: usize) -> Option<(&'s str, Span)> {
+    let bytes = src.as_bytes();
     if offset >= bytes.len() || !is_word_char(bytes[offset]) {
         return None;
     }
@@ -994,11 +1050,11 @@ fn word_at(src: &str, offset: usize) -> Option<(String, Span)> {    let bytes = 
     while e < bytes.len() && is_word_char(bytes[e]) {
         e += 1;
     }
-    Span::new(s as u32, e as u32).map(|span| (src[s..e].to_string(), span))
+    Span::new(s as u32, e as u32).map(|span| (&src[s..e], span))
 }
 
 pub struct NavIndex {
-    src: String,
+    src: Arc<str>,
     defs: Vec<Def>,
     uses: Vec<Use>,
     member_uses: Vec<MemberUse>,
@@ -1008,13 +1064,54 @@ pub struct NavIndex {
     def_order: Vec<usize>,
     seg_max_end: Vec<u32>,
     seg_base: usize,
+    vis_order: Vec<usize>,
+    member_order: Vec<usize>,
+    uses_sorted: bool,
+    member_uses_sorted: bool,
+    this_uses_sorted: bool,
+}
+
+fn spans_sorted_disjoint(spans: impl Iterator<Item = Span>) -> bool {
+    let mut prev: Option<Span> = None;
+    for span in spans {
+        if let Some(p) = prev
+            && p.end > span.start
+        {
+            return false;
+        }
+        prev = Some(span);
+    }
+    true
+}
+
+fn containing_idx<T>(items: &[T], sorted: bool, offset: u32, span_of: impl Fn(&T) -> Span) -> Option<usize> {
+    if sorted {
+        let idx = items.partition_point(|it| span_of(it).start <= offset);
+        if idx == 0 {
+            return None;
+        }
+        let ix = idx - 1;
+        let span = span_of(&items[ix]);
+        (span.start <= offset && offset < span.end).then_some(ix)
+    } else {
+        items.iter().position(|it| {
+            let span = span_of(it);
+            span.start <= offset && offset < span.end
+        })
+    }
 }
 
 impl NavIndex {
     pub fn new(module: &A::Module, src: &str) -> NavIndex {
+        Self::new_with_src_arc(module, Arc::from(src))
+    }
+
+    pub fn new_with_src_arc(module: &A::Module, src: Arc<str>) -> NavIndex {
         let mut collector = Collector {
-            src,
+            src: &src,
             defs: Vec::new(),
+            def_spans: HashSet::new(),
+            def_containers: Vec::new(),
             uses: Vec::new(),
             member_uses: Vec::new(),
             this_uses: Vec::new(),
@@ -1038,17 +1135,61 @@ impl NavIndex {
         for node in (1..seg_base).rev() {
             seg_max_end[node] = seg_max_end[node * 2].max(seg_max_end[node * 2 + 1]);
         }
+        let uses_sorted = spans_sorted_disjoint(collector.uses.iter().map(|u| u.span));
+        let member_uses_sorted = spans_sorted_disjoint(collector.member_uses.iter().map(|u| u.span));
+        let this_uses_sorted = spans_sorted_disjoint(collector.this_uses.iter().map(|u| u.span));
+        let mut vis_order: Vec<usize> = collector
+            .defs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !matches!(d.kind, DefKind::Field | DefKind::Method))
+            .map(|(ix, _)| ix)
+            .collect();
+        vis_order.sort_by(|&a, &b| {
+            let da = &collector.defs[a];
+            let db = &collector.defs[b];
+            (da.scope, &*da.name, a).cmp(&(db.scope, &*db.name, b))
+        });
+        let mut member_order: Vec<usize> = collector
+            .defs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                matches!(d.kind, DefKind::Field | DefKind::Method) && d.class_idx.is_some()
+            })
+            .map(|(ix, _)| ix)
+            .collect();
+        member_order.sort_by(|&a, &b| {
+            let da = &collector.defs[a];
+            let db = &collector.defs[b];
+            (&*da.name, da.class_idx.unwrap_or(usize::MAX), a)
+                .cmp(&(&*db.name, db.class_idx.unwrap_or(usize::MAX), b))
+        });
+        let Collector {
+            defs,
+            uses,
+            member_uses,
+            this_uses,
+            classes,
+            parents,
+            ..
+        } = collector;
         NavIndex {
-            src: src.to_string(),
-            defs: collector.defs,
-            uses: collector.uses,
-            member_uses: collector.member_uses,
-            this_uses: collector.this_uses,
-            classes: collector.classes,
-            parents: collector.parents,
+            src,
+            defs,
+            uses,
+            member_uses,
+            this_uses,
+            classes,
+            parents,
             def_order,
             seg_max_end,
             seg_base,
+            vis_order,
+            member_order,
+            uses_sorted,
+            member_uses_sorted,
+            this_uses_sorted,
         }
     }
 
@@ -1102,15 +1243,46 @@ impl NavIndex {
         best.map(|ix| &self.defs[ix])
     }
 
+    fn vis_range(&self, scope: usize, name: &str) -> (usize, usize) {
+        let lo = self.vis_order.partition_point(|&ix| {
+            let d = &self.defs[ix];
+            d.scope < scope || (d.scope == scope && &*d.name < name)
+        });
+        let hi = self.vis_order.partition_point(|&ix| {
+            let d = &self.defs[ix];
+            d.scope < scope || (d.scope == scope && &*d.name <= name)
+        });
+        (lo, hi)
+    }
+
+    fn member_name_range(&self, name: &str) -> (usize, usize) {
+        let lo = self
+            .member_order
+            .partition_point(|&ix| &*self.defs[ix].name < name);
+        let hi = self
+            .member_order
+            .partition_point(|&ix| &*self.defs[ix].name <= name);
+        (lo, hi)
+    }
+
+    fn member_class_range(&self, name: &str, class: usize) -> (usize, usize) {
+        let lo = self.member_order.partition_point(|&ix| {
+            let d = &self.defs[ix];
+            &*d.name < name || (&*d.name == name && d.class_idx.unwrap_or(usize::MAX) < class)
+        });
+        let hi = self.member_order.partition_point(|&ix| {
+            let d = &self.defs[ix];
+            &*d.name < name || (&*d.name == name && d.class_idx.unwrap_or(usize::MAX) <= class)
+        });
+        (lo, hi)
+    }
+
     fn visible(&self, name: &str, scope: usize) -> Option<&Def> {
         let mut scope = Some(scope);
         while let Some(id) = scope {
-            if let Some(def) = self.defs.iter().rev().find(|d| {
-                d.name == name
-                    && d.scope == id
-                    && !matches!(d.kind, DefKind::Field | DefKind::Method)
-            }) {
-                return Some(def);
+            let (lo, hi) = self.vis_range(id, name);
+            if lo < hi {
+                return Some(&self.defs[self.vis_order[hi - 1]]);
             }
             scope = self.parents.get(id).copied().flatten();
         }
@@ -1119,25 +1291,13 @@ impl NavIndex {
 
     fn find_member(&self, field: &str, class_ctx: Option<usize>) -> Option<&Def> {
         match class_ctx {
-            Some(class) => self.defs.iter().rev().find(|d| {
-                d.name == field
-                    && d.class_idx == Some(class)
-                    && matches!(d.kind, DefKind::Field | DefKind::Method)
-            }),
+            Some(class) => {
+                let (lo, hi) = self.member_class_range(field, class);
+                (lo < hi).then(|| &self.defs[self.member_order[hi - 1]])
+            }
             None => {
-                let mut found = None;
-                for def in self.defs.iter().rev() {
-                    if def.name == field
-                        && matches!(def.kind, DefKind::Field | DefKind::Method)
-                        && def.class_idx.is_some()
-                    {
-                        match found {
-                            Some(_) => return None,
-                            None => found = Some(def),
-                        }
-                    }
-                }
-                found
+                let (lo, hi) = self.member_name_range(field);
+                (hi - lo == 1).then(|| &self.defs[self.member_order[lo]])
             }
         }
     }
@@ -1151,27 +1311,9 @@ impl NavIndex {
                 docs: def.docs.clone(),
             });
         }
-        let mut best_use: Option<&Use> = None;
-        for use_node in &self.uses {
-            if use_node.span.start <= offset && offset < use_node.span.end {
-                best_use = Some(use_node);
-                break;
-            }
-        }
-        if let Some(use_node) = best_use
-            && let Some(def) = self.visible(&use_node.name, use_node.scope)
-        {
-            return Some(SymbolTarget {
-                span: def.span,
-                signature: def.signature.clone(),
-                docs: def.docs.clone(),
-            });
-        }
-        for mu in &self.member_uses {
-            if mu.span.start <= offset
-                && offset < mu.span.end
-                && let Some(def) = self.find_member(&mu.field, mu.class_ctx)
-            {
+        if let Some(ix) = containing_idx(&self.uses, self.uses_sorted, offset, |u| u.span) {
+            let use_node = &self.uses[ix];
+            if let Some(def) = self.visible(&*use_node.name, use_node.scope) {
                 return Some(SymbolTarget {
                     span: def.span,
                     signature: def.signature.clone(),
@@ -1179,15 +1321,28 @@ impl NavIndex {
                 });
             }
         }
-        for tu in &self.this_uses {
-            if tu.span.start <= offset
-                && offset < tu.span.end
-                && let Some(ci) = tu.class_ctx
+        if let Some(ix) = containing_idx(&self.member_uses, self.member_uses_sorted, offset, |u| u.span)
+            && let Some(def) = self.find_member(&*self.member_uses[ix].field, self.member_uses[ix].class_ctx)
+        {
+            return Some(SymbolTarget {
+                span: def.span,
+                signature: def.signature.clone(),
+                docs: def.docs.clone(),
+            });
+        }
+        if let Some(ix) = containing_idx(&self.this_uses, self.this_uses_sorted, offset, |u| u.span) {
+            let tu = &self.this_uses[ix];
+            if let Some(ci) = tu.class_ctx
                 && let Some(info) = self.classes.get(ci)
             {
-                let target = self.defs.iter().rev().find(|d| {
-                    d.name == info.name && matches!(d.kind, DefKind::Type) && d.scope == 0
-                });
+                let (lo, hi) = self.vis_range(0, &info.name);
+                let target = self.vis_order[lo..hi]
+                    .iter()
+                    .rev()
+                    .find_map(|&dx| {
+                        let d = &self.defs[dx];
+                        (d.kind == DefKind::Type).then_some(d)
+                    });
                 let (span, signature, docs) = match target {
                     Some(def) => (def.span, def.signature.clone(), def.docs.clone()),
                     None => (
@@ -1204,10 +1359,7 @@ impl NavIndex {
             }
         }
         let (word, _) = word_at(&self.src, offset as usize)?;
-        self.defs
-            .iter()
-            .rev()
-            .find(|d| d.name == word && d.scope == 0 && !matches!(d.kind, DefKind::Field | DefKind::Method))
+        self.visible(word, 0)
             .map(|def| SymbolTarget {
                 span: def.span,
                 signature: def.signature.clone(),
@@ -1218,4 +1370,64 @@ impl NavIndex {
 
 pub fn find_symbol_at(module: &A::Module, src: &str, offset: usize) -> Option<SymbolTarget> {
     NavIndex::new(module, src).find_symbol_at(offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_def_in_same_scope_wins_for_use() {
+        let src = "fn demo(): String {\n    let x: Int = 1;\n    let x: String = \"a\";\n    return x;\n}\n";
+        let off = src.rfind("return x").unwrap() + "return ".len();
+        let module = crate::parser::Parser::parse_module(src).unwrap();
+        let index = NavIndex::new(&module, src);
+        let hit = index.find_symbol_at(off).expect("use resolves");
+        assert_eq!(hit.signature, "let x: String");
+    }
+
+    fn target_at_offset(src: &str, offset: usize) -> Option<SymbolTarget> {
+        let module = crate::parser::Parser::parse_module(src).unwrap();
+        let index = NavIndex::new(&module, src);
+        index.find_symbol_at(offset)
+    }
+
+    #[test]
+    fn member_use_resolves_only_when_unique_outside_class() {
+        let unique = "class Only {\n    let v: Int;\n}\nfn demo(o: Only): Int { return o.v; }\n";
+        let off = unique.rfind("o.v").unwrap() + 2;
+        let hit = target_at_offset(unique, off).expect("unique member resolves");
+        assert_eq!(hit.signature, "let v: Int");
+        let ambiguous = "class A {\n    let v: Int;\n}\nclass B {\n    let v: String;\n}\nfn demo(a: A): Int { return a.v; }\n";
+        let off = ambiguous.rfind("a.v").unwrap() + 2;
+        assert!(target_at_offset(ambiguous, off).is_none());
+    }
+
+    #[test]
+    fn this_member_resolves_within_own_class() {
+        let src = "class A {\n    let v: Int;\n    fn get(): Int { return this.v; }\n}\nclass B {\n    let v: String;\n}\n";
+        let off = src.rfind("this.v").unwrap() + 5;
+        let hit = target_at_offset(src, off).expect("this member resolves");
+        assert_eq!(hit.signature, "let v: Int");
+    }
+
+    #[test]
+    fn type_name_in_param_annotation_resolves_via_word() {
+        let src = "class Widget {\n    let size: Int;\n}\nfn demo(w: Widget): Int { return w.size; }\n";
+        let off = src.rfind("Widget").unwrap();
+        let module = crate::parser::Parser::parse_module(src).unwrap();
+        let index = NavIndex::new(&module, src);
+        let hit = index.find_symbol_at(off).expect("type name resolves");
+        assert_eq!(hit.signature, "class Widget");
+    }
+
+    #[test]
+    fn fn_name_use_inside_body_still_resolves() {
+        let src = "fn fact(n: Int): Int { return fact(n); }\n";
+        let module = crate::parser::Parser::parse_module(src).unwrap();
+        let index = NavIndex::new(&module, src);
+        let off = src.rfind("fact(n)").unwrap();
+        let hit = index.find_symbol_at(off).expect("recursive call resolves");
+        assert!(hit.signature.starts_with("fn fact("), "{}", hit.signature);
+    }
 }

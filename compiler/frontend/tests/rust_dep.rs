@@ -11,7 +11,7 @@ use frontend::rustdep::graph::{
 fn load(src: &str) -> ProjectConfig {
     let dir = scratch::dir("rust-dep");
     std::fs::write(dir.join("Project.config"), src).unwrap();
-    project::ProjectConfig::load_from_dir(&dir).unwrap().unwrap()
+    project::ProjectConfig::load_from_dir(&dir).unwrap().map(|c| (*c).clone()).unwrap()
 }
 
 const BASE: &str = r#"export default {
@@ -121,7 +121,7 @@ fn rust_opaque_paths_parse_and_round_trip() {
     .into_iter()
     .collect();
     assert_eq!(opaque_paths, &expected);
-    let manifest = Manifest { project: Some(config), workspace: None };
+    let manifest = Manifest { project: Some(std::sync::Arc::new(config)), workspace: None };
     let text = project::manifest_to_rnx(&manifest);
     assert!(
         text.contains("opaquePaths: { BlendMode: \"crate::vello_cpu::BlendMode\", Rect: \"crate::vello_cpu::Rect\" }"),
@@ -158,6 +158,70 @@ fn opaque_paths_change_the_request_descriptor() {
 }
 
 #[test]
+fn shims_key_parses_round_trips_and_rejects_non_string() {
+    let src = r#"export default {
+    project: { name: "app", version: "0.1.0" },
+    shims: "src/shims.rnx",
+    dependencies: { vello_cpu: { rust: "0.4" } }
+}
+"#;
+    let config = load(src);
+    assert_eq!(config.shims.as_deref(), Some("src/shims.rnx"));
+    let manifest = Manifest { project: Some(std::sync::Arc::new(config)), workspace: None };
+    let text = project::manifest_to_rnx(&manifest);
+    assert!(text.contains("shims: \"src/shims.rnx\""), "{text}");
+    let dir = scratch::dir("rust-dep-shims-roundtrip");
+    std::fs::write(dir.join("Project.config"), &text).unwrap();
+    let again = project::ProjectConfig::load_from_dir(&dir).unwrap().unwrap();
+    assert_eq!(again.shims.as_deref(), Some("src/shims.rnx"));
+
+    let bad = r#"export default {
+    project: { name: "app", version: "0.1.0" },
+    shims: 3
+}
+"#;
+    let dir = scratch::dir("rust-dep-shims-bad");
+    std::fs::write(dir.join("Project.config"), bad).unwrap();
+    let err = project::ProjectConfig::load_from_dir(&dir).unwrap_err();
+    assert!(err.message.contains("`shims` must be a string"), "{err:?}");
+}
+
+#[test]
+fn shim_imports_merge_into_rust_requests() {
+    let dir = scratch::dir("rust-dep-shim-merge");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Project.config"),
+        "export default {\n    project: { name: \"app\", version: \"0.1.0\" },\n    shims: \"src/shims.rnx\",\n    dependencies: { vello_cpu: { rust: \"0.4\" } }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/shims.rnx"),
+        "import { Rect } from rust \"vello_cpu::kurbo\"\nimport { Color } from rust \"vello_cpu::peniko\"\nimport { fn fromRgba8(r: U8, g: U8, b: U8, a: U8): Color as Color.fromRgba8 } from rust \"vello_cpu::peniko\"\nexport * from rust \"vello_cpu::kurbo\"\n",
+    )
+    .unwrap();
+    let config = project::ProjectConfig::load_from_dir(&dir).unwrap().unwrap();
+    let requests = graph::requests_from_config(&config, &dir);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].opaque_paths.get("Rect").map(String::as_str),
+        Some("crate::vello_cpu::kurbo::Rect")
+    );
+    assert_eq!(
+        requests[0].opaque_paths.get("Color").map(String::as_str),
+        Some("crate::vello_cpu::peniko::Color")
+    );
+    let constructors = requests[0].opaque_constructors();
+    assert_eq!(
+        constructors.get("Color").and_then(|m| m.get("fromRgba8")).map(String::as_str),
+        Some("fn(r: u8, g: u8, b: u8, a: u8) -> Self")
+    );
+    let descriptor = requests[0].descriptor();
+    assert!(descriptor.contains(":opaque[Rect]=crate::vello_cpu::kurbo::Rect"), "{descriptor}");
+    assert!(descriptor.contains(":ctor[Color.fromRgba8]=fn(r: u8, g: u8, b: u8, a: u8) -> Self"), "{descriptor}");
+}
+
+#[test]
 fn opaque_constructors_parse_round_trip_and_reach_bridge_inputs() {
     let src = r#"export default {
     project: { name: "app", version: "0.1.0" },
@@ -173,7 +237,7 @@ fn opaque_constructors_parse_round_trip_and_reach_bridge_inputs() {
         opaque_constructors.get("Rect").and_then(|methods| methods.get("new")).map(String::as_str),
         Some(signature)
     );
-    let manifest = Manifest { project: Some(config.clone()), workspace: None };
+    let manifest = Manifest { project: Some(std::sync::Arc::new(config.clone())), workspace: None };
     let text = project::manifest_to_rnx(&manifest);
     assert!(text.contains("opaqueConstructors: { Rect: { new:"), "{text}");
     let dir = scratch::dir("rust-dep-opaque-constructors-roundtrip");
@@ -218,7 +282,7 @@ fn opaque_constructor_buffer_signature_round_trips_and_changes_descriptor() {
         opaque_constructors.get("PixmapMut").and_then(|methods| methods.get("new")).map(String::as_str),
         Some(signature)
     );
-    let manifest = Manifest { project: Some(config.clone()), workspace: None };
+    let manifest = Manifest { project: Some(std::sync::Arc::new(config.clone())), workspace: None };
     let text = project::manifest_to_rnx(&manifest);
     let dir = scratch::dir("rust-dep-pixmap-constructor-roundtrip");
     std::fs::write(dir.join("Project.config"), &text).unwrap();
@@ -299,7 +363,6 @@ fn rejects_invalid_rust_declarations() {
         ("{ rust: \"1\", opaqueConstructors: { Rect: { new: 1 } } }", "opaqueConstructors.Rect.new"),
         ("{ rust: \"1\", opaqueConstructors: { Rect: { new: \"fn(x: i32) -> Self\" } } }", "unsupported parameter type `i32`"),
         ("{ rust: \"1\", opaqueConstructors: { Rect: { new: \"fn(x: f64) -> Rect\" } } }", "must return `Self`"),
-        ("{ rust: \"1\", opaqueConstructors: { PixmapMut: { new: \"fn(buf: &[u8]) -> Self\" } } }", "immutable byte slices"),
         ("{ rust: \"1\", opaqueConstructors: { Rect: { new: \"fn(w: u16) -> Option<Rect>\" } } }", "must return `Self`"),
         ("{ rust: \"1\", opaqueConstructors: { Rect: { new: \"fn(buf: Vec<u8>) -> Self\" } } }", "unsupported parameter type `Vec<u8>`"),
     ];
@@ -321,7 +384,7 @@ fn rejects_invalid_rust_declarations() {
 #[test]
 fn manifest_round_trips_rust_dependencies() {
     let config = load(BASE);
-    let manifest = Manifest { project: Some(config), workspace: None };
+    let manifest = Manifest { project: Some(std::sync::Arc::new(config)), workspace: None };
     let text = project::manifest_to_rnx(&manifest);
     assert!(text.contains("rust: \"1\""));
     assert!(text.contains("features: [\"trace\", \"wgsl-in\"]"));
@@ -370,6 +433,8 @@ fn graph() -> RustGraph {
 fn deplock_embeds_and_parses_rust_graph() {
     let lock = ProjectDepLock {
         version: frontend::deplock::LOCK_VERSION,
+        grants: vec![],
+        grants_hash: Some(frontend::deplock::grants_hash_of(&std::collections::BTreeSet::new())),
         packages: vec![LockedPackage {
             name: "app".to_string(),
             alias: None,
@@ -381,7 +446,9 @@ fn deplock_embeds_and_parses_rust_graph() {
             link: None,
             dependencies: Vec::new(),
             tier: "pure".to_string(),
-            capabilities: Vec::new(),
+            requires: Vec::new(),
+            effective_requires: Vec::new(),
+            dynamic_requires: Vec::new(),
         }],
         sysroots: Default::default(),
         rust: Some(graph()),
@@ -489,7 +556,7 @@ fn opaque_methods_parse_round_trip_and_reach_bridge_inputs() {
         panic!("expected rust dependency");
     };
     assert_eq!(opaque_methods["BezPath"]["closePath"].as_str(), "fn(&mut self)");
-    let manifest = Manifest { project: Some(config.clone()), workspace: None };
+    let manifest = Manifest { project: Some(std::sync::Arc::new(config.clone())), workspace: None };
     let text = project::manifest_to_rnx(&manifest);
     assert!(text.contains("opaqueMethods: { BezPath: { closePath:"), "{text}");
     let dir = scratch::dir("rust-dep-opaque-methods-roundtrip");

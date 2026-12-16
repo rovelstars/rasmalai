@@ -8,6 +8,7 @@ pub(super) use cranelift_module::{default_libcall_names, DataDescription, DataId
 pub(super) use diagnostics::{Code, Diagnostic};
 pub(super) use lir::instr::{Module as LirModule, Function as LirFunction, *};
 pub(super) use std::collections::{BTreeMap, BTreeSet};
+pub(super) use std::sync::Arc;
 pub(super) use std::sync::atomic::{AtomicU64, Ordering};
 
 mod compile;
@@ -47,7 +48,7 @@ pub struct CodegenTimings {
 #[derive(Clone, Copy)]
 pub struct HotCtx<'a> {
     pub sigs: &'a BTreeMap<FuncId, Signature>,
-    pub slots: &'a BTreeMap<String, FunctionSlotId>,
+    pub slots: &'a BTreeMap<Arc<str>, FunctionSlotId>,
     pub table_base: usize,
 }
 
@@ -62,8 +63,6 @@ struct RtIds {
     concat: FuncId,
     streq: FuncId,
     strcmp: FuncId,
-    print_val: FuncId,
-    print_str: FuncId,
     int_to_str: FuncId,
     uint_to_str: FuncId,
     float_to_str: FuncId,
@@ -122,6 +121,7 @@ struct RtIds {
     net_error_text: FuncId,
     net_close: FuncId,
     net_listener_bind: FuncId,
+    net_listener_bind_reuseport: FuncId,
     net_listener_port: FuncId,
     net_listener_accept_start: FuncId,
     net_listener_accept_wait: FuncId,
@@ -232,7 +232,6 @@ struct RtIds {
     closure_new: FuncId,
     closure_set: FuncId,
     closure_release: FuncId,
-    panic_str: FuncId,
     fatal_span: FuncId,
     spawn_closure: FuncId,
     join_val: FuncId,
@@ -266,20 +265,23 @@ struct RtIds {
 
 pub struct Jit {
     module: JITModule,
-    funcs: BTreeMap<String, FuncId>,
-    sizes: BTreeMap<String, usize>,
-    vec_rets: BTreeSet<String>,
+    funcs: BTreeMap<Arc<str>, FuncId>,
+    sizes: BTreeMap<Arc<str>, usize>,
+    vec_rets: BTreeSet<Arc<str>>,
     hot: bool,
-    slots: BTreeMap<String, FunctionSlotId>,
-    slot_names: Vec<String>,
+    slots: BTreeMap<Arc<str>, FunctionSlotId>,
+    slot_names: Vec<Arc<str>>,
     table: Option<Box<[AtomicU64]>>,
-    versions: BTreeMap<String, u64>,
+    versions: BTreeMap<Arc<str>, u64>,
     sigs: BTreeMap<FuncId, Signature>,
     rt: RtIds,
     bytes_fns: BTreeMap<String, FuncId>,
     statics: BTreeMap<String, DataId>,
     static_seq: usize,
-    foreign_ids: BTreeMap<(String, String), FuncId>,
+    cells: Vec<DataId>,
+    cell_seq: usize,
+    foreign_ids: BTreeMap<(Arc<str>, Arc<str>), FuncId>,
+    imports: BTreeMap<Arc<str>, usize>,
     epoch: u64,
 }
 
@@ -294,14 +296,14 @@ impl Drop for Jit {
 
 fn fn_sig(f: &LirFunction) -> Signature {
     let mut sig = Signature::new(host_call_conv());
-    for t in &f.params {
+    for t in &*f.params {
         sig.params.push(AbiParam::new(match t {
             LirType::Vec4f => types::F32X4,
             LirType::Vec4i => types::I32X4,
             _ => types::I64,
         }));
     }
-    for t in lir::instr::flat_sig(&f.ret) {
+    for t in lir::instr::flat_sig(&f.ret).iter().cloned() {
         sig.returns.push(AbiParam::new(match t {
             LirType::Vec4f => types::F32X4,
             LirType::Vec4i => types::I32X4,
@@ -313,7 +315,7 @@ fn fn_sig(f: &LirFunction) -> Signature {
 
 fn foreign_sig(f: &ForeignFn) -> Signature {
     let mut sig = Signature::new(host_call_conv());
-    for t in &f.params {
+    for t in &*f.params {
         sig.params.push(AbiParam::new(match t {
             LirType::I8 | LirType::Bool => types::I8,
             LirType::F64(_) => types::F64,
@@ -366,7 +368,8 @@ impl Jit {
     }
 
     pub fn intern_statics_for_reload(&mut self, lir: &LirModule) -> Result<(), JitError> {
-        self.intern_statics(lir)
+        self.intern_statics(lir)?;
+        self.intern_cells(lir)
     }
 
     pub fn hot_swap_function(&mut self, slot: FunctionSlotId, new_module: &LirModule) -> Result<(), JitError> {
@@ -395,12 +398,13 @@ impl Jit {
         })?;
         if !statics_preinterned {
             self.intern_statics(new_module)?;
+            self.intern_cells(new_module)?;
         }
-        let f_new = new_module.functions.iter().find(|f| f.name == name).ok_or_else(|| {
+        let f_new = new_module.functions.iter().find(|f| &*f.name == &*name).ok_or_else(|| {
             Diagnostic::new(Code::E108, format!("hot swap: `{name}` missing from new module"))
         })?;
         check_supported(new_module, f_new)?;
-        let orig_id = self.funcs.get(&name).copied().ok_or_else(|| {
+        let orig_id = self.funcs.get(&*name).copied().ok_or_else(|| {
             Diagnostic::new(Code::E108, format!("hot swap: unknown function `{name}`"))
         })?;
         let new_sig = fn_sig(f_new);
@@ -413,7 +417,7 @@ impl Jit {
                 format!("hot swap: signature change for `{name}` needs caller recompile"),
             ));
         }
-        let ver = self.versions.get(&name).copied().unwrap_or(0) + 1;
+        let ver = self.versions.get(&*name).copied().unwrap_or(0) + 1;
         let sym = format!("{name}#v{ver}");
         let new_id = self
             .module
@@ -434,6 +438,7 @@ impl Jit {
             Some(hot_ctx),
             &self.bytes_fns,
             &self.statics,
+            &self.cells,
             &mut self.module,
             &mut codegen_ctx.func,
             &mut ctx,
@@ -466,7 +471,8 @@ impl Jit {
             return Err(Diagnostic::new(Code::E108, format!("`{name}` already defined; use hot_swap_function")));
         }
         self.intern_statics(module)?;
-        let f_new = module.functions.iter().find(|f| f.name == name).ok_or_else(|| {
+        self.intern_cells(module)?;
+        let f_new = module.functions.iter().find(|f| &*f.name == name).ok_or_else(|| {
             Diagnostic::new(Code::E108, format!("define: `{name}` missing from module"))
         })?;
         check_supported(module, f_new)?;
@@ -484,7 +490,7 @@ impl Jit {
             ClFunction::with_name_signature(UserFuncName::user(0, new_id.as_u32()), new_sig.clone());
         let table_base = self.table.as_ref().map(|t| t.as_ptr() as usize).unwrap_or(0);
         let mut ctx = FunctionBuilderContext::new();
-        self.funcs.insert(name.to_string(), new_id);
+        self.funcs.insert(f_new.name.clone(), new_id);
         self.sigs.insert(new_id, new_sig.clone());
         let hot_ctx = HotCtx { sigs: &self.sigs, slots: &self.slots, table_base };
         lower_fn(
@@ -496,6 +502,7 @@ impl Jit {
             Some(hot_ctx),
             &self.bytes_fns,
             &self.statics,
+            &self.cells,
             &mut self.module,
             &mut codegen_ctx.func,
             &mut ctx,
@@ -511,30 +518,30 @@ impl Jit {
         if let Some(t) = self.table.as_ref() {
             t[slot].store(addr, Ordering::Release);
         }
-        self.slots.insert(name.to_string(), slot as FunctionSlotId);
-        self.slot_names.push(name.to_string());
+        self.slots.insert(f_new.name.clone(), slot as FunctionSlotId);
+        self.slot_names.push(f_new.name.clone());
         let size = codegen_ctx
             .compiled_code()
             .map(|c| c.code_info().total_size as usize)
             .unwrap_or(0);
-        self.sizes.insert(name.to_string(), size);
+        self.sizes.insert(f_new.name.clone(), size);
         Ok(slot as FunctionSlotId)
     }
 
-    pub fn perf_entries(&self) -> Vec<(String, usize, usize)> {
+    pub fn perf_entries(&self) -> Vec<(Arc<str>, usize, usize)> {
         // `funcs` includes declared runtime imports with no compiled address.
         let mut out = Vec::with_capacity(self.sizes.len());
         for (name, size) in &self.sizes {
             let addr = if self.hot {
                 self.slots
-                    .get(name)
+                    .get(&**name)
                     .and_then(|s| self.table.as_ref().map(|t| t[*s as usize].load(Ordering::Acquire) as usize))
                     .unwrap_or(0)
             } else {
-                let id = self.funcs[name];
+                let id = self.funcs[&**name];
                 self.module.get_finalized_function(id) as usize
             };
-            out.push((name.clone(), addr, *size));
+            out.push((Arc::clone(name), addr, *size));
         }
         out
     }
@@ -577,6 +584,8 @@ impl Jit {
             ]
                 .load(Ordering::Acquire);
             addr as *const u8
+        } else if let Some(addr) = self.imports.get(name) {
+            *addr as *const u8
         } else {
             self.module.get_finalized_function(id)
         };
@@ -641,6 +650,8 @@ impl Jit {
             ]
                 .load(Ordering::Acquire);
             addr as *const u8
+        } else if let Some(addr) = self.imports.get(name) {
+            *addr as *const u8
         } else {
             self.module.get_finalized_function(id)
         };
@@ -687,7 +698,7 @@ impl Jit {
 fn obj_local(lir: &LirModule, f: &LirFunction, l: Local) -> Option<(usize, usize)> {
     match f.locals.get(l as usize) {
         Some(LirType::Obj(name)) => {
-            let ci = *lir.class_index.get(name)?;
+            let ci = *lir.class_index.get(&**name)?;
             Some((ci, l as usize))
         }
         _ => None,
@@ -763,6 +774,74 @@ pub fn prebuilt_stdlib_status_in(
     }
 }
 
+pub(super) fn register_loaded_prebuilt_stdlib(
+    builder: &mut JITBuilder,
+    lir: &LirModule,
+    loaded: &runtime::stdlib_cache::LoadedStdlib,
+) -> usize {
+    let mut symbols = 0;
+    for f in &lir.functions {
+        if let Some(addr) = loaded.symbol(&f.name) {
+            builder.symbol(&*f.name, addr);
+            symbols += 1;
+        }
+    }
+    symbols
+}
+
+fn prebuilt_import_eligible(f: &LirFunction) -> bool {
+    if &*f.name == "Main" || &*f.name == "main" {
+        return false;
+    }
+    if f.params
+        .iter()
+        .any(|t| matches!(t, LirType::Vec4f | LirType::Vec4i))
+    {
+        return false;
+    }
+    let rets = lir::instr::flat_sig(&f.ret);
+    if rets.len() != 1 || matches!(rets[0], LirType::Vec4f | LirType::Vec4i) {
+        return false;
+    }
+    let mut blocked = false;
+    for block in &f.blocks {
+        lir::instr::walk_instrs(&block.instrs, &mut |ins| {
+            if matches!(
+                ins,
+                Instr::ObjNew { .. }
+                    | Instr::StackAlloc { .. }
+                    | Instr::EnumNew { .. }
+                    | Instr::ReleaseAs { .. }
+                    | Instr::ClosureNew { .. }
+                    | Instr::StaticLoad { .. }
+                    | Instr::StaticStore { .. }
+            ) {
+                blocked = true;
+            }
+        });
+    }
+    !blocked
+}
+
+pub(super) fn prebuilt_import_names(
+    lir: &LirModule,
+    loaded: Option<&runtime::stdlib_cache::LoadedStdlib>,
+) -> BTreeSet<Arc<str>> {
+    let Some(loaded) = loaded else {
+        return BTreeSet::new();
+    };
+    let mut names = BTreeSet::new();
+    for f in &lir.functions {
+        if prebuilt_import_eligible(f) && loaded.symbol(&f.name).is_some() {
+            names.insert(f.name.clone());
+        }
+    }
+    if names.iter().any(|name| loaded.symbol(name).is_none()) {
+        return BTreeSet::new();
+    }
+    names
+}
+
 pub fn try_register_prebuilt_stdlib_in(
     builder: &mut JITBuilder,
     lir: &LirModule,
@@ -770,16 +849,9 @@ pub fn try_register_prebuilt_stdlib_in(
 ) -> PrebuiltStatus {
     match runtime::stdlib_cache::open_cached_stdlib_in(cache_root) {
         None => PrebuiltStatus::Fallback(PREBUILT_FALLBACK),
-        Some(loaded) => {
-            let mut symbols = 0;
-            for f in &lir.functions {
-                if let Some(addr) = loaded.symbol(&f.name) {
-                    builder.symbol(&f.name, addr);
-                    symbols += 1;
-                }
-            }
-            PrebuiltStatus::Used { symbols }
-        }
+        Some(loaded) => PrebuiltStatus::Used {
+            symbols: register_loaded_prebuilt_stdlib(builder, lir, &loaded),
+        },
     }
 }
 
@@ -853,7 +925,7 @@ mod prebuilt_tests {
             return;
         };
         let lir = lowered("fn probe_fn(): Int { return 1; }");
-        assert!(lir.functions.iter().any(|f| f.name == "probe_fn"));
+        assert!(lir.functions.iter().any(|f| &*f.name == "probe_fn"));
         let root = scratch("fresh");
         let dir = runtime::stdlib_cache::artifact_dir_in(&root);
         std::fs::create_dir_all(&dir).unwrap();
@@ -881,6 +953,101 @@ mod prebuilt_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn build_probe_artifact(root: &std::path::Path, fresh: bool) {
+        let dir = runtime::stdlib_cache::artifact_dir_in(root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("probe.c");
+        std::fs::write(
+            &src,
+            "int probe_fn(void) { return 7; }\nint Main(void) { return 1000; }\n",
+        )
+        .unwrap();
+        let out = dir.join(runtime::stdlib_cache::LIB_FILENAME);
+        let driver = cc_driver().unwrap();
+        let status = std::process::Command::new(&driver)
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&out)
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        if fresh {
+            runtime::stdlib_cache::mark_cached_in(root).unwrap();
+        } else {
+            std::fs::write(dir.join(runtime::stdlib_cache::FINGERPRINT_FILENAME), "deadbeef\n")
+                .unwrap();
+        }
+    }
+
+    fn probe_lir() -> LirModule {
+        lowered("fn probe_fn(): Int { return 99; } fn helper_fn(): Int { return 10; } fn Main(): Int { return probe_fn() + helper_fn(); }")
+    }
+
+    #[test]
+    fn fresh_artifact_links_stdlib_functions_as_imports() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        if cc_driver().is_none() {
+            return;
+        }
+        let lir = probe_lir();
+        let root = scratch("impfresh");
+        build_probe_artifact(&root, true);
+        let (mut jit, _timings) =
+            Jit::compile_inner_timed_jobs_in(&lir, false, 0, 1, &root).unwrap();
+        assert_eq!(jit.call("Main", &[]).unwrap(), 17);
+        assert_eq!(jit.call("probe_fn", &[]).unwrap(), 7);
+        let entries = jit.perf_entries();
+        assert!(entries.iter().any(|(name, _, _)| &**name == "Main"), "{entries:?}");
+        assert!(
+            entries.iter().any(|(name, _, _)| &**name == "helper_fn"),
+            "{entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|(name, _, _)| &**name == "probe_fn"),
+            "{entries:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_artifact_keeps_stdlib_functions_local() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        if cc_driver().is_none() {
+            return;
+        }
+        let lir = probe_lir();
+        let root = scratch("impstale");
+        build_probe_artifact(&root, false);
+        let (mut jit, _timings) =
+            Jit::compile_inner_timed_jobs_in(&lir, false, 0, 1, &root).unwrap();
+        assert_eq!(jit.call("Main", &[]).unwrap(), 109);
+        let entries = jit.perf_entries();
+        assert!(
+            entries.iter().any(|(name, _, _)| &**name == "probe_fn"),
+            "{entries:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_artifact_keeps_stdlib_functions_local() {
+        let lir = probe_lir();
+        let root = scratch("impmissing");
+        let (mut jit, _timings) =
+            Jit::compile_inner_timed_jobs_in(&lir, false, 0, 1, &root).unwrap();
+        assert_eq!(jit.call("Main", &[]).unwrap(), 109);
+        let entries = jit.perf_entries();
+        assert!(
+            entries.iter().any(|(name, _, _)| &**name == "probe_fn"),
+            "{entries:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn dev_pipeline_is_strict_subset_of_release() {
         assert!(runtime::lir_pipeline::dev_is_strict_subset_of_release());
@@ -901,10 +1068,10 @@ mod perf_map_tests {
         let mut module = frontend::modules::ModuleGraph::from_source(src).unwrap();
         assert!(frontend::desugar::desugar(&mut module).is_empty());
         let lir = lir::lower::lower(&module).unwrap();
-        let names: BTreeSet<String> = lir.functions.iter().map(|f| f.name.clone()).collect();
+        let names: BTreeSet<String> = lir.functions.iter().map(|f| f.name.to_string()).collect();
         let jit = Jit::compile(&lir).unwrap();
         let entries = jit.perf_entries();
-        assert!(entries.iter().any(|(name, _, _)| name == "Main"));
-        assert!(entries.iter().all(|(name, addr, _)| names.contains(name) && *addr != 0), "{entries:?}");
+        assert!(entries.iter().any(|(name, _, _)| &**name == "Main"));
+        assert!(entries.iter().all(|(name, addr, _)| names.contains(&**name) && *addr != 0), "{entries:?}");
     }
 }

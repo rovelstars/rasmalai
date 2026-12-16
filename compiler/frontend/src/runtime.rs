@@ -11,6 +11,7 @@ pub struct RuntimeDecl {
 }
 
 pub const RUNTIME_MODULES: &[&str] = &[
+    "alloc",
     "bytes",
     "core",
     "dev",
@@ -23,6 +24,7 @@ pub const RUNTIME_MODULES: &[&str] = &[
     "os",
     "process",
     "random",
+    "regex",
     "sync",
     "testing",
     "time",
@@ -58,12 +60,12 @@ fn manifest_ty(name: &str) -> Type {
         .and_then(|s| s.strip_prefix("Array<"))
     {
         Type {
-            path: vec!["Array".to_string()],
+            path: vec!["Array".into()],
             args: vec![manifest_ty(inner)],
             nullable: false,
             fn_sig: None,
             tuple: Vec::new(),
-        }
+            union: Vec::new(),        }
     } else {
         Type::named(name)
     }
@@ -76,23 +78,27 @@ pub fn import_decl(symbol: &str) -> Option<crate::ast::Spanned<crate::ast::Decl>
         .iter()
         .enumerate()
         .map(|(i, t)| Param {
-            name: format!("p{i}"),
+            name: format!("p{i}").into(),
             span: Span { start: 0, end: 0 },
             ty: Some(manifest_ty(t)),
             default: None,
             promote: false,
+            by_ref: false,
+            by_mut: false,
         })
         .collect();
     let sig = NativeFnSig {
-        name: symbol.to_string(),
+        name: symbol.into(),
         params,
         ret: Some(manifest_ty(decl.ret)),
         alias: None,
+        receiver: None,
+        template: None,
     };
     Some(crate::ast::Spanned {
         node: crate::ast::Decl::Import(ImportDecl {
             clause: ImportClause::Named(vec![ImportSpecifier {
-                name: symbol.to_string(),
+                name: symbol.into(),
                 alias: None,
                 is_export: false,
                 native_fn: Some(sig),
@@ -105,13 +111,13 @@ pub fn import_decl(symbol: &str) -> Option<crate::ast::Spanned<crate::ast::Decl>
 }
 
 pub fn ensure_import(module: &mut crate::ast::Module, symbol: &str) {
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         if let crate::ast::Decl::Import(d) = &decl.node
             && let ImportSource::Runtime(_) = &d.source
             && let ImportClause::Named(specs) = &d.clause
             && specs.iter().any(|s| {
                 s.native_fn.as_ref().is_some_and(|sig| {
-                    sig.name == symbol || sig.alias.as_deref() == Some(symbol)
+                    &*sig.name == symbol || sig.alias.as_deref() == Some(symbol)
                 })
             })
         {
@@ -119,7 +125,9 @@ pub fn ensure_import(module: &mut crate::ast::Module, symbol: &str) {
         }
     }
     if let Some(import) = import_decl(symbol) {
-        module.decls.push(import);
+        let mut decls = module.decls.to_vec();
+        decls.push(std::sync::Arc::new(import));
+        module.decls = std::sync::Arc::from(decls);
     }
 }
 
@@ -146,6 +154,12 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_black_box", "core", &["Any"], "Any", &[]),
     d("__rnx_bool_to_str", "core", &["Bool"], "String", &[]),
     d("__rnx_dev_tick", "dev", &[], "Int", &[]),
+    d("__rnx_arena_alloc", "alloc", &["Int", "Int", "Int"], "Int", &[]),
+    d("__rnx_arena_destroy", "alloc", &["Int"], "Void", &[]),
+    d("__rnx_arena_global_reset", "alloc", &[], "Void", &[]),
+    d("__rnx_arena_install_global", "alloc", &[], "Void", &[]),
+    d("__rnx_arena_new", "alloc", &["Int"], "Int", &[]),
+    d("__rnx_arena_reset", "alloc", &["Int"], "Void", &[]),
     d("__rnx_bytes_alloc", "bytes", &["Int"], "Int", &[]),
     d("__rnx_bytes_cap", "bytes", &["Int"], "Int", &[]),
     d("__rnx_bytes_copy_within", "bytes", &["Int", "Int", "Int", "Int"], "Void", &[]),
@@ -183,25 +197,28 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_bytes_write_u64be", "bytes", &["Int", "Int", "Int"], "Void", &[]),
     d("__rnx_bytes_write_u64le", "bytes", &["Int", "Int", "Int"], "Void", &[]),
     d("__rnx_bytes_write_u8", "bytes", &["Int", "Int", "Int"], "Void", &[]),
-    d("__rnx_clock_mono", "time", &[], "Int", &[]),
+    d("__rnx_clock_mono", "time", &[], "Int", &[Sink::Clock]),
     d("__rnx_condvar_notify_all", "sync", &["Int"], "Void", &[]),
     d("__rnx_condvar_notify_one", "sync", &["Int"], "Void", &[]),
     d("__rnx_condvar_wait", "sync", &["Int", "Int"], "Void", &[]),
     d("__rnx_condvar_wait_timeout", "sync", &["Int", "Int", "Int"], "Bool", &[]),
-    d("__rnx_crypto_random_u64", "random", &[], "Int", &[]),
+    d("__rnx_crypto_random_u64", "random", &[], "Int", &[Sink::Random]),
     d("__rnx_debug_live_count", "testing", &[], "Int", &[]),
     d("__rnx_dns_lookup_error", "net", &["Int"], "String", &[]),
     d("__rnx_dns_lookup_get", "net", &["Int"], "String", &[]),
-    d("__rnx_dns_lookup_start", "net", &["String"], "Int", &[]),
+    d("__rnx_dns_lookup_start", "net", &["String"], "Int", &[Sink::NetResolveArg(0)]),
     d("__rnx_dns_lookup_wait", "net", &["Int"], "Int", &[]),
     d("__rnx_reactor_bind_accept", "net", &["Int", "Int"], "Int", &[]),
     d("__rnx_reactor_bind_connect", "net", &["Int", "Int"], "Int", &[]),
     d("__rnx_reactor_bind_dns", "net", &["Int", "Int"], "Int", &[]),
     d("__rnx_reactor_bind_handshake", "net", &["Int", "Int"], "Int", &[]),
     d("__rnx_reactor_bind_recv", "net", &["Int", "Int", "Int"], "Int", &[]),
+    d("__rnx_reactor_bind_recv_buf", "net", &["Int", "Int", "Int", "Int", "Int", "Int"], "Int", &[]),
     d("__rnx_reactor_bind_send", "net", &["Int", "Int", "Int"], "Int", &[]),
+    d("__rnx_reactor_bind_send_buf", "net", &["Int", "Int", "Int", "Int", "Int", "Int"], "Int", &[]),
     d("__rnx_reactor_bind_tls_recv", "net", &["Int", "Int", "Int"], "Int", &[]),
     d("__rnx_reactor_bind_tls_send", "net", &["Int", "Int", "Int"], "Int", &[]),
+    d("__rnx_reactor_cancel_task", "net", &["Int"], "Int", &[]),
     d("__rnx_env_args_count", "env", &[], "Int", &[]),
     d("__rnx_env_args_get", "env", &["Int"], "String", &[]),
     d("__rnx_env_cwd", "env", &[], "String", &[]),
@@ -255,8 +272,8 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     ),
     d("__rnx_fs_exists", "fs", &["String"], "Bool", &[Sink::FsReadArg(0)]),
     d("__rnx_fs_fsync_err", "fs", &["String"], "String", &[Sink::FsWriteArg(0)]),
-    d("__rnx_fs_glob", "fs", &["String"], "Array<String>", &[Sink::FsReadArg(0)]),
-    d("__rnx_fs_glob_err", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
+    d("__rnx_fs_glob", "fs", &["String"], "Array<String>", &[Sink::FsReadDirArg(0)]),
+    d("__rnx_fs_glob_err", "fs", &["String"], "String", &[Sink::FsReadDirArg(0)]),
     d("__rnx_fs_is_dir", "fs", &["String"], "Bool", &[Sink::FsReadArg(0)]),
     d("__rnx_fs_is_file", "fs", &["String"], "Bool", &[Sink::FsReadArg(0)]),
     d("__rnx_fs_mkdir_err", "fs", &["String", "Int"], "String", &[Sink::FsWriteArg(0)]),
@@ -278,8 +295,8 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_fs_pool_depth", "fs", &["Int"], "Int", &[]),
     d("__rnx_fs_read_bytes", "fs", &["String"], "Int", &[Sink::FsReadArg(0)]),
     d("__rnx_fs_read_bytes_err", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
-    d("__rnx_fs_read_dir", "fs", &["String"], "Array<String>", &[Sink::FsReadArg(0)]),
-    d("__rnx_fs_read_dir_err", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
+    d("__rnx_fs_read_dir", "fs", &["String"], "Array<String>", &[Sink::FsReadDirArg(0)]),
+    d("__rnx_fs_read_dir_err", "fs", &["String"], "String", &[Sink::FsReadDirArg(0)]),
     d("__rnx_fs_read_link", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
     d("__rnx_fs_read_link_err", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
     d("__rnx_fs_read_text", "fs", &["String"], "String", &[Sink::FsReadArg(0)]),
@@ -332,9 +349,11 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_gmap_free", "core", &["Int"], "Void", &[]),
     d("__rnx_gmap_get", "core", &["Int", "Any"], "Any", &[]),
     d("__rnx_gmap_has", "core", &["Int", "Any"], "Bool", &[]),
+    d("__rnx_gmap_key_at", "core", &["Int", "Int"], "Any", &[]),
     d("__rnx_gmap_keys", "core", &["Int"], "Array<Any>", &[]),
     d("__rnx_gmap_len", "core", &["Int"], "Int", &[]),
     d("__rnx_gmap_new", "core", &[], "Int", &[]),
+    d("__rnx_gmap_next_key", "core", &["Int", "Int"], "Int", &[]),
     d("__rnx_gmap_set", "core", &["Int", "Any", "Any"], "Void", &[]),
     d("__rnx_gmap_values", "core", &["Int"], "Array<Any>", &[]),
     d("__rnx_host_version", "core", &[], "String", &[]),
@@ -357,6 +376,19 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_json_stringify", "json", &["Any"], "String", &[]),
     d("__rnx_json_stringify_into", "json", &["Any", "Int", "Int"], "Int", &[]),
     d("__rnx_json_unwrap", "json", &["Int"], "Int", &[]),
+    d("__rnx_regex_compile", "regex", &["String", "Int", "Int", "Int", "Int"], "Int", &[]),
+    d("__rnx_regex_error", "regex", &[], "String", &[]),
+    d("__rnx_regex_fail", "regex", &["String"], "Void", &[]),
+    d("__rnx_regex_free", "regex", &["Int"], "Void", &[]),
+    d("__rnx_regex_escape", "regex", &["String"], "String", &[]),
+    d("__rnx_regex_is_match", "regex", &["Int", "String"], "Bool", &[]),
+    d("__rnx_regex_capture_count", "regex", &["Int"], "Int", &[]),
+    d("__rnx_regex_group_names", "regex", &["Int"], "Array<String>", &[]),
+    d("__rnx_regex_group_index", "regex", &["Int", "String"], "Int", &[]),
+    d("__rnx_regex_captures_spans", "regex", &["Int", "String", "Int"], "Array<Int>", &[]),
+    d("__rnx_regex_capture_texts", "regex", &["Int", "String", "Int"], "Array<String>", &[]),
+    d("__rnx_regex_replace", "regex", &["Int", "String", "String", "Int"], "String", &[]),
+    d("__rnx_regex_split", "regex", &["Int", "String", "Int"], "Array<String>", &[]),
     d("__rnx_uefi_println", "uefi", &["Array"], "Void", &[Sink::TermWrite]),
     d("__rnx_uefi_write", "uefi", &["String"], "Void", &[Sink::TermWrite]),
     d("__rnx_wasi_println", "wasi", &["Array"], "Void", &[Sink::TermWrite]),
@@ -383,15 +415,17 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_math_sqrt", "math", &["Float"], "Float", &[]),
     d("__rnx_math_tan", "math", &["Float"], "Float", &[]),
     d("__rnx_mutex_lock", "sync", &["Int"], "Void", &[]),
+    d("__rnx_sync_evict", "sync", &["Int"], "Void", &[]),
     d("__rnx_mutex_try_lock", "sync", &["Int"], "Bool", &[]),
     d("__rnx_mutex_unlock", "sync", &["Int"], "Void", &[]),
     d("__rnx_net_close", "net", &["Int"], "Int", &[]),
-    d("__rnx_net_connect_start", "net", &["String", "Int"], "Int", &[]),
+    d("__rnx_net_connect_start", "net", &["String", "Int"], "Int", &[Sink::NetConnectArg(0, 1)]),
     d("__rnx_net_connect_wait", "net", &["Int"], "Int", &[]),
     d("__rnx_net_error_text", "net", &["Int"], "String", &[]),
     d("__rnx_net_listener_accept_start", "net", &["Int"], "Int", &[]),
     d("__rnx_net_listener_accept_wait", "net", &["Int"], "Int", &[]),
-    d("__rnx_net_listener_bind", "net", &["String", "Int"], "Int", &[]),
+    d("__rnx_net_listener_bind", "net", &["String", "Int"], "Int", &[Sink::NetListenArg(0, 1)]),
+    d("__rnx_net_listener_bind_reuseport", "net", &["String", "Int"], "Int", &[Sink::NetListenArg(0, 1)]),
     d("__rnx_net_listener_close", "net", &["Int"], "Int", &[]),
     d("__rnx_net_listener_port", "net", &["Int"], "Int", &[]),
     d("__rnx_net_recv_array", "net", &["Int", "Int"], "Array<Int>", &[]),
@@ -481,6 +515,8 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_sched_after", "sync", &["Int", "Int", "Any", "Int"], "Int", &[]),
     d("__rnx_sched_cancel", "sync", &["Int"], "Int", &[]),
     d("__rnx_sched_drain", "sync", &["Int"], "Int", &[]),
+    d("__rnx_sched_poke", "sync", &[], "Int", &[]),
+    d("__rnx_sched_wait_activity", "sync", &["Int"], "Int", &[]),
     d("__rnx_sched_register", "sync", &["Any"], "Int", &[]),
     d("__rnx_sched_register3", "sync", &["Any"], "Int", &[]),
     d("__rnx_sched_signal", "sync", &["Int", "Any", "Int"], "Int", &[]),
@@ -558,3 +594,236 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_type_name", "core", &["Int"], "String", &[]),
     d("__rnx_typeof_any", "core", &["Any"], "String", &[]),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn analyze_caps(src: &str) -> Result<Vec<String>, crate::capabilities::SecurityDiagnostic> {
+        let module =
+            crate::parser::Parser::parse_module(src).unwrap_or_else(|e| panic!("parse: {e}"));
+        let report = crate::capabilities::analyze(&module, src, "pkg.rnx")?;
+        let mut out: Vec<String> = report.capabilities.iter().map(|c| c.to_string()).collect();
+        out.sort();
+        Ok(out)
+    }
+
+    fn caps(src: &str) -> Vec<String> {
+        analyze_caps(src).unwrap_or_else(|e| panic!("analyze: {e}"))
+    }
+
+    #[test]
+    fn fs_read_dir_and_glob_runtime_decls_use_dir_sink() {
+        for name in [
+            "__rnx_fs_read_dir",
+            "__rnx_fs_read_dir_err",
+            "__rnx_fs_glob",
+            "__rnx_fs_glob_err",
+        ] {
+            let decl = lookup(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(decl.sinks.len(), 1, "{name}");
+            assert_eq!(decl.sinks[0], Sink::FsReadDirArg(0), "{name}");
+        }
+    }
+
+    #[test]
+    fn fs_read_dir_runtime_literal_records_directory_scope() {
+        let src = "import { fn __rnx_fs_read_dir_err(path: String): String, fn __rnx_fs_read_dir(path: String): Array<String> } from runtime \"fs\"\nfn Main(): Int {\n    let e = __rnx_fs_read_dir_err(\"/var/data\");\n    if e.len() != 0 { return 1; }\n    __rnx_fs_read_dir(\"/var/data\");\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["fs:read:/var/data/**".to_string()]);
+    }
+
+    #[test]
+    fn fs_glob_runtime_literal_records_base_directory_scope() {
+        let src = "import { fn __rnx_fs_glob(pattern: String): Array<String> } from runtime \"fs\"\nfn Main(): Int {\n    __rnx_fs_glob(\"/var/data/*.txt\");\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["fs:read:/var/data/**".to_string()]);
+    }
+
+    #[test]
+    fn fs_read_dir_runtime_param_records_delegated() {
+        let src = "import { fn __rnx_fs_read_dir(path: String): Array<String> } from runtime \"fs\"\nfn Main(p: String): Int {\n    __rnx_fs_read_dir(p);\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["fs:delegated".to_string()]);
+    }
+
+    #[test]
+    fn fs_read_dir_runtime_mutated_param_is_s201() {
+        let src = "import { fn __rnx_fs_read_dir(path: String): Array<String> } from runtime \"fs\"\nfn Main(p: String): Int {\n    __rnx_fs_read_dir(p + \"/sub\");\n    return 0;\n}\n";
+        let err = analyze_caps(src).unwrap_err();
+        assert!(err.to_string().contains("S201"), "{err}");
+    }
+
+    #[test]
+    fn fs_read_dir_runtime_dynamic_records_wildcard() {
+        let src = "import { fn __rnx_env_cwd(): String } from runtime \"env\"\nimport { fn __rnx_fs_read_dir(path: String): Array<String> } from runtime \"fs\"\nfn Main(): Int {\n    let p = __rnx_env_cwd();\n    __rnx_fs_read_dir(p);\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["fs:read:*".to_string()]);
+    }
+
+    const CONNECT_SRC: &str = "import { fn __rnx_net_connect_start(host: String, port: Int): Int } from runtime \"net\"\n";
+
+    #[test]
+    fn net_clock_random_runtime_rows_carry_sinks() {
+        let cases: &[(&str, &[Sink])] = &[
+            ("__rnx_net_connect_start", &[Sink::NetConnectArg(0, 1)]),
+            ("__rnx_net_listener_bind", &[Sink::NetListenArg(0, 1)]),
+            ("__rnx_dns_lookup_start", &[Sink::NetResolveArg(0)]),
+            ("__rnx_clock_mono", &[Sink::Clock]),
+            ("__rnx_crypto_random_u64", &[Sink::Random]),
+            ("__rnx_prng_next", &[]),
+            ("__rnx_prng_seed", &[]),
+            ("__rnx_tls_connect_start", &[]),
+        ];
+        for (name, want) in cases {
+            let decl = lookup(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(decl.sinks, *want, "{name}");
+        }
+    }
+
+    #[test]
+    fn net_connect_literal_host_and_port_record_endpoint() {
+        let src = format!("{CONNECT_SRC}fn Main(): Int {{\n    __rnx_net_connect_start(\"api.example.com\", 443);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:connect:api.example.com:443".to_string()]);
+    }
+
+    #[test]
+    fn net_connect_let_bound_port_records_endpoint() {
+        let src = format!("{CONNECT_SRC}fn Main(): Int {{\n    let p = 443;\n    __rnx_net_connect_start(\"api.example.com\", p);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:connect:api.example.com:443".to_string()]);
+    }
+
+    #[test]
+    fn net_connect_concat_host_literal_records_endpoint() {
+        let src = format!("{CONNECT_SRC}fn Main(): Int {{\n    __rnx_net_connect_start(\"api.\" + \"example.com\", 443);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:connect:api.example.com:443".to_string()]);
+    }
+
+    #[test]
+    fn net_connect_dynamic_port_records_host_only() {
+        let src = format!("{CONNECT_SRC}fn Main(port: Int): Int {{\n    __rnx_net_connect_start(\"api.example.com\", port);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:connect:api.example.com".to_string()]);
+    }
+
+    #[test]
+    fn net_connect_zero_and_out_of_range_port_record_host_only() {
+        for port in [0, 65536, 99999] {
+            let src = format!("{CONNECT_SRC}fn Main(): Int {{\n    __rnx_net_connect_start(\"api.example.com\", {port});\n    return 0;\n}}\n");
+            assert_eq!(caps(&src), vec!["net:connect:api.example.com".to_string()], "port {port}");
+        }
+    }
+
+    #[test]
+    fn net_connect_binary_port_records_host_only() {
+        let src = format!("{CONNECT_SRC}fn Main(): Int {{\n    __rnx_net_connect_start(\"api.example.com\", 40 + 3);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:connect:api.example.com".to_string()]);
+    }
+
+    #[test]
+    fn net_connect_param_host_records_delegated() {
+        let src = format!("{CONNECT_SRC}fn Main(host: String): Int {{\n    __rnx_net_connect_start(host, 443);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:delegated".to_string()]);
+    }
+
+    #[test]
+    fn net_connect_mutated_host_is_s201() {
+        let src = format!("{CONNECT_SRC}fn Main(host: String): Int {{\n    __rnx_net_connect_start(host + \":443\", 443);\n    return 0;\n}}\n");
+        let err = analyze_caps(&src).unwrap_err();
+        assert!(err.to_string().contains("S201"), "{err}");
+    }
+
+    #[test]
+    fn net_connect_dynamic_host_records_wildcard() {
+        let src = format!("import {{ fn __rnx_env_cwd(): String }} from runtime \"env\"\n{CONNECT_SRC}fn Main(): Int {{\n    let h = __rnx_env_cwd();\n    __rnx_net_connect_start(h, 443);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:connect:*".to_string()]);
+    }
+
+    #[test]
+    fn net_connect_unbracketed_ipv6_and_slash_host_fall_back_to_wildcard() {
+        for host in ["::1", "a/b", ""] {
+            let src = format!("{CONNECT_SRC}fn Main(): Int {{\n    __rnx_net_connect_start(\"{host}\", 443);\n    return 0;\n}}\n");
+            assert_eq!(caps(&src), vec!["net:connect:*".to_string()], "host {host}");
+        }
+    }
+
+    #[test]
+    fn net_connect_bracketed_ipv6_records_endpoint() {
+        let src = format!("{CONNECT_SRC}fn Main(): Int {{\n    __rnx_net_connect_start(\"[::1]\", 443);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:connect:[::1]:443".to_string()]);
+    }
+
+    const LISTEN_SRC: &str = "import { fn __rnx_net_listener_bind(host: String, port: Int): Int } from runtime \"net\"\n";
+
+    #[test]
+    fn net_listen_literal_host_and_port_record_endpoint() {
+        let src = format!("{LISTEN_SRC}fn Main(): Int {{\n    __rnx_net_listener_bind(\"127.0.0.1\", 8080);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:listen:127.0.0.1:8080".to_string()]);
+    }
+
+    #[test]
+    fn net_listen_zero_or_out_of_range_port_records_host_wildcard_port() {
+        for port in [0, 65536] {
+            let src = format!("{LISTEN_SRC}fn Main(): Int {{\n    __rnx_net_listener_bind(\"127.0.0.1\", {port});\n    return 0;\n}}\n");
+            assert_eq!(caps(&src), vec!["net:listen:127.0.0.1:*".to_string()], "port {port}");
+        }
+    }
+
+    #[test]
+    fn net_listen_dynamic_port_records_host_wildcard_port() {
+        let src = format!("{LISTEN_SRC}fn Main(port: Int): Int {{\n    __rnx_net_listener_bind(\"127.0.0.1\", port);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:listen:127.0.0.1:*".to_string()]);
+    }
+
+    #[test]
+    fn net_listen_dynamic_host_records_wildcard_host_literal_port() {
+        let src = format!("import {{ fn __rnx_env_cwd(): String }} from runtime \"env\"\n{LISTEN_SRC}fn Main(): Int {{\n    let h = __rnx_env_cwd();\n    __rnx_net_listener_bind(h, 8080);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:listen:*:8080".to_string()]);
+    }
+
+    #[test]
+    fn net_listen_both_dynamic_records_wildcard_endpoint() {
+        let src = format!("import {{ fn __rnx_env_cwd(): String }} from runtime \"env\"\n{LISTEN_SRC}fn Main(port: Int): Int {{\n    let h = __rnx_env_cwd();\n    __rnx_net_listener_bind(h, port);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:listen:*:*".to_string()]);
+    }
+
+    #[test]
+    fn net_listen_invalid_host_falls_back_to_wildcard_endpoint() {
+        let src = format!("{LISTEN_SRC}fn Main(): Int {{\n    __rnx_net_listener_bind(\"a/b\", 8080);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:listen:*:*".to_string()]);
+    }
+
+    #[test]
+    fn net_listen_param_host_records_delegated() {
+        let src = format!("{LISTEN_SRC}fn Main(host: String): Int {{\n    __rnx_net_listener_bind(host, 8080);\n    return 0;\n}}\n");
+        assert_eq!(caps(&src), vec!["net:delegated".to_string()]);
+    }
+
+    #[test]
+    fn net_listen_mutated_host_is_s201() {
+        let src = format!("{LISTEN_SRC}fn Main(host: String): Int {{\n    __rnx_net_listener_bind(host + \"x\", 8080);\n    return 0;\n}}\n");
+        let err = analyze_caps(&src).unwrap_err();
+        assert!(err.to_string().contains("S201"), "{err}");
+    }
+
+    #[test]
+    fn net_resolve_literal_and_param_host_record_resolve() {
+        let lit_src = "import { fn __rnx_dns_lookup_start(host: String): Int } from runtime \"net\"\nfn Main(): Int {\n    __rnx_dns_lookup_start(\"example.com\");\n    return 0;\n}\n";
+        assert_eq!(caps(lit_src), vec!["net:resolve".to_string()]);
+        let param_src = "import { fn __rnx_dns_lookup_start(host: String): Int } from runtime \"net\"\nfn Main(host: String): Int {\n    __rnx_dns_lookup_start(host);\n    return 0;\n}\n";
+        assert_eq!(caps(param_src), vec!["net:resolve".to_string()]);
+    }
+
+    #[test]
+    fn clock_and_crypto_random_record_unconditional_capabilities() {
+        let src = "import { fn __rnx_clock_mono(): Int } from runtime \"time\"\nimport { fn __rnx_crypto_random_u64(): Int } from runtime \"random\"\nfn Main(): Int {\n    __rnx_clock_mono();\n    __rnx_crypto_random_u64();\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["clock".to_string(), "random".to_string()]);
+    }
+
+    #[test]
+    fn prng_and_tls_runtime_calls_record_nothing() {
+        let src = "import { fn __rnx_prng_next(state: Array<Int>): Int, fn __rnx_prng_seed(state: Array<Int>, seed: Int): Void } from runtime \"random\"\nimport { fn __rnx_tls_connect_start(tcp: Int, domain: String): Int } from runtime \"net\"\nfn Main(): Int {\n    __rnx_prng_next([1]);\n    __rnx_prng_seed([1], 3);\n    __rnx_tls_connect_start(1, \"example.com\");\n    return 0;\n}\n";
+        assert_eq!(caps(src), Vec::<String>::new());
+    }
+
+    #[test]
+    fn int_literal_path_arg_records_exact_scope() {
+        let src = "import { fn __rnx_fs_read_text(path: String): String } from runtime \"fs\"\nfn Main(): Int {\n    __rnx_fs_read_text(3);\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["fs:read:3".to_string()]);
+    }
+}

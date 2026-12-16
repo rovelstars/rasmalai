@@ -26,7 +26,7 @@ pub fn parse_artifact_digest(raw: &str) -> Result<String, Diagnostic> {
 }
 
 pub fn artifact_repo_parts(bare: &str) -> Result<(String, String), Diagnostic> {
-    frontend::project::validate_artifact_ref(bare).map_err(|e| Diagnostic::new(Code::E108, e))?;
+    frontend::project::check_artifact_ref(bare).map_err(|e| Diagnostic::new(Code::E108, e))?;
     let slash = bare.find('/').unwrap_or(bare.len());
     Ok((bare[..slash].to_string(), bare[slash + 1..].to_string()))
 }
@@ -89,7 +89,6 @@ pub fn index_blob_hexes(bare: &str, index_bytes: &[u8]) -> BTreeSet<String> {
         Ok(p) => p,
         Err(_) => return hexes,
     };
-    let agent = oci_agent();
     for manifest in &manifests {
         let digest = manifest.get("digest").and_then(|d| d.as_str()).unwrap_or_default();
         if let Some(hex) = digest.strip_prefix("sha256:") {
@@ -670,7 +669,11 @@ pub fn collect_publish_files(
     let strip_aux = manifest.project.as_ref().is_some_and(|c| !c.tasks.is_empty() || c.bindgen.is_some());
     for f in frontend::pack::package_file_list(package_dir, manifest)? {
         if strip_aux && f.path == frontend::project::MANIFEST_FILE {
-            out.push(PublishFile { path: f.path, content: frontend::project::manifest_to_rnx_for_publish(manifest) });
+            let source = std::fs::read_to_string(package_dir.join(&f.path)).map_err(|e| {
+                Diagnostic::new(Code::E108, format!("cannot read {}: {e}", f.path))
+            })?;
+            let content = frontend::project::manifest_source_for_publish(&source, manifest)?;
+            out.push(PublishFile { path: f.path, content });
             continue;
         }
         let bytes = std::fs::read(package_dir.join(&f.path)).map_err(|e| {
@@ -1019,7 +1022,7 @@ mod tests {
     }
 
     fn fixture_cfg(dir: &std::path::Path) -> frontend::project::ProjectConfig {
-        frontend::project::ProjectConfig::load_from_dir(dir).unwrap().expect("manifest")
+        frontend::project::ProjectConfig::load_from_dir(dir).unwrap().map(|c| (*c).clone()).expect("manifest")
     }
 
     #[test]
@@ -1036,7 +1039,7 @@ mod tests {
         std::fs::write(dir.join("src").join("gen").join("foo.rnx"), "generated\n").unwrap();
         let cfg = fixture_cfg(&dir);
         let manifest =
-            frontend::project::Manifest { project: Some(cfg.clone()), workspace: None };
+            frontend::project::Manifest { project: Some(std::sync::Arc::new(cfg.clone())), workspace: None };
         let files = collect_publish_files(&dir, &manifest).unwrap();
         assert!(files.iter().any(|f| f.path == "src/main.rnx"));
         assert!(!files.iter().any(|f| f.path.starts_with("src/gen")));
@@ -1051,7 +1054,7 @@ mod tests {
         let dir = fixture_project("full", Some("# probe\n\nUsage notes.\n"));
         let cfg = fixture_cfg(&dir);
         let manifest =
-            frontend::project::Manifest { project: Some(cfg.clone()), workspace: None };
+            frontend::project::Manifest { project: Some(std::sync::Arc::new(cfg.clone())), workspace: None };
         let docs = package_docs(&dir, &manifest).unwrap();
         let files = collect_publish_files(&dir, &manifest).unwrap();
         let readme = frontend::pack::package_readme_text(&dir, &cfg.name);
@@ -1237,7 +1240,7 @@ mod tests {
         std::fs::write(dir.join("src").join("blob.rnx"), [0xff, 0xfe, 0x00]).unwrap();
         let cfg = fixture_cfg(&dir);
         let manifest =
-            frontend::project::Manifest { project: Some(cfg), workspace: None };
+            frontend::project::Manifest { project: Some(std::sync::Arc::new(cfg)), workspace: None };
         let err = collect_publish_files(&dir, &manifest).unwrap_err();
         assert_eq!(err.code, diagnostics::Code::E108);
         assert!(err.message.contains("not valid UTF-8"), "{}", err.message);
@@ -1252,7 +1255,7 @@ mod tests {
 
     fn gate_manifest(dir: &std::path::Path) -> frontend::project::Manifest {
         let cfg = fixture_cfg(dir);
-        frontend::project::Manifest { project: Some(cfg), workspace: None }
+        frontend::project::Manifest { project: Some(std::sync::Arc::new(cfg)), workspace: None }
     }
 
     #[test]
@@ -1530,7 +1533,7 @@ mod tests {
         let cfg = fixture_cfg(&dir);
         assert!(!cfg.tasks.is_empty());
         assert!(cfg.bindgen.is_some());
-        let manifest = frontend::project::Manifest { project: Some(cfg), workspace: None };
+        let manifest = frontend::project::Manifest { project: Some(std::sync::Arc::new(cfg)), workspace: None };
         let files = collect_publish_files(&dir, &manifest).unwrap();
         let config = files.iter().find(|f| f.path == "Project.config").unwrap();
         assert!(!config.content.contains("tasks:"), "{}", config.content);
@@ -1550,7 +1553,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("src").join("main.rnx"), "fn Main(): Int {\n    return 0;\n}\n").unwrap();
         let cfg = fixture_cfg(&dir);
-        let manifest = frontend::project::Manifest { project: Some(cfg), workspace: None };
+        let manifest = frontend::project::Manifest { project: Some(std::sync::Arc::new(cfg)), workspace: None };
         let files = collect_publish_files(&dir, &manifest).unwrap();
         let config = files.iter().find(|f| f.path == "Project.config").unwrap();
         assert!(config.content.contains("pub-icons"), "{}", config.content);

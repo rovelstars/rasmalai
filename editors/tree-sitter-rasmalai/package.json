@@ -9,6 +9,7 @@
             "scope": "source.rnx",
             "file-types": ["rnx", "Project.config", "Project.deplock"],
             "highlights": "queries/highlights.scm",
+            "injections": "queries/injections.scm",
             "locals": "queries/locals.scm",
             "folds": "queries/folds.scm"
         }

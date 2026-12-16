@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
+use std::sync::Condvar;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
 #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
@@ -19,6 +20,8 @@ struct Ready {
     err: i64,
     error: i64,
     with_error: bool,
+    seq: u64,
+    owner: u64,
 }
 
 struct Timer {
@@ -28,26 +31,342 @@ struct Timer {
     err: i64,
 }
 
+#[derive(Default)]
+struct ReadyQueue {
+    by_owner: BTreeMap<u64, VecDeque<Ready>>,
+    heads: BinaryHeap<Reverse<(u64, u64)>>,
+    by_id: BTreeMap<i64, u64>,
+}
+
+impl ReadyQueue {
+    const fn new() -> ReadyQueue {
+        ReadyQueue {
+            by_owner: BTreeMap::new(),
+            heads: BinaryHeap::new(),
+            by_id: BTreeMap::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_owner.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.by_owner.clear();
+        self.heads.clear();
+        self.by_id.clear();
+    }
+
+    fn push(&mut self, owner: u64, mut call: Ready) {
+        call.seq = next_seq();
+        call.owner = owner;
+        self.by_id.insert(call.id, owner);
+        let queue = self.by_owner.entry(owner).or_default();
+        if queue.is_empty() {
+            self.heads.push(Reverse((call.seq, owner)));
+        }
+        queue.push_back(call);
+    }
+
+    fn pop_front_any(&mut self) -> Option<Ready> {
+        loop {
+            let Reverse((seq, owner)) = self.heads.pop()?;
+            let (call, empty, head_seq) = {
+                let Some(queue) = self.by_owner.get_mut(&owner) else {
+                    continue;
+                };
+                if queue.front().map(|r| r.seq) != Some(seq) {
+                    continue;
+                }
+                let call = queue.pop_front().unwrap();
+                (call, queue.is_empty(), queue.front().map(|r| r.seq))
+            };
+            self.by_id.remove(&call.id);
+            if empty {
+                self.by_owner.remove(&owner);
+            } else if let Some(head_seq) = head_seq {
+                self.heads.push(Reverse((head_seq, owner)));
+            }
+            return Some(call);
+        }
+    }
+
+    fn valid_head_seq(&mut self) -> Option<u64> {
+        loop {
+            let Reverse((seq, owner)) = *self.heads.peek()?;
+            let valid = self
+                .by_owner
+                .get(&owner)
+                .and_then(|queue| queue.front())
+                .is_some_and(|call| call.seq == seq);
+            if valid {
+                return Some(seq);
+            }
+            self.heads.pop();
+        }
+    }
+
+    fn take_for(&mut self, owner: u64, max: i64) -> Vec<Ready> {
+        let mut out = Vec::new();
+        while (out.len() as i64) < max {
+            let (call, empty, head_seq) = {
+                let Some(queue) = self.by_owner.get_mut(&owner) else {
+                    break;
+                };
+                let Some(call) = queue.pop_front() else {
+                    break;
+                };
+                (call, queue.is_empty(), queue.front().map(|r| r.seq))
+            };
+            self.by_id.remove(&call.id);
+            out.push(call);
+            if empty {
+                self.by_owner.remove(&owner);
+                break;
+            }
+            if let Some(head_seq) = head_seq {
+                self.heads.push(Reverse((head_seq, owner)));
+            }
+        }
+        out
+    }
+
+    fn remove_from(&mut self, owner: u64, id: i64) -> Option<Ready> {
+        let (call, empty, head_seq) = {
+            let queue = self.by_owner.get_mut(&owner)?;
+            let pos = queue.iter().position(|r| r.id == id)?;
+            let was_head = pos == 0;
+            let call = queue.remove(pos)?;
+            let head_seq = if was_head {
+                queue.front().map(|r| r.seq)
+            } else {
+                None
+            };
+            (call, queue.is_empty(), head_seq)
+        };
+        self.by_id.remove(&id);
+        if empty {
+            self.by_owner.remove(&owner);
+        } else if let Some(head_seq) = head_seq {
+            self.heads.push(Reverse((head_seq, owner)));
+        }
+        Some(call)
+    }
+
+    fn remove_id(&mut self, id: i64) -> Option<Ready> {
+        let owner = self.by_id.get(&id).copied()?;
+        self.remove_from(owner, id)
+    }
+
+    fn move_owner(&mut self, id: i64, to: u64) {
+        let Some(from) = self.by_id.get(&id).copied() else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        let Some(mut call) = self.remove_from(from, id) else {
+            return;
+        };
+        call.owner = to;
+        self.by_id.insert(id, to);
+        let seq = call.seq;
+        let queue = self.by_owner.entry(to).or_default();
+        let pos = queue.iter().position(|r| r.seq > seq).unwrap_or(queue.len());
+        queue.insert(pos, call);
+        self.heads.push(Reverse((seq, to)));
+    }
+}
+
 struct State {
     tasks: BTreeMap<i64, Pending>,
     timers: BTreeMap<i64, Timer>,
     heap: BinaryHeap<Reverse<(Instant, u64, i64)>>,
-    ready: VecDeque<Ready>,
+    ready: ReadyQueue,
+    owners: BTreeMap<i64, u64>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State {
-    tasks: BTreeMap::new(),
-    timers: BTreeMap::new(),
-    heap: BinaryHeap::new(),
-    ready: VecDeque::new(),
-});
+impl State {
+    const fn new() -> State {
+        State {
+            tasks: BTreeMap::new(),
+            timers: BTreeMap::new(),
+            heap: BinaryHeap::new(),
+            ready: ReadyQueue::new(),
+            owners: BTreeMap::new(),
+        }
+    }
+}
+
+const SHARD_COUNT: usize = 16;
+
+// Single-task operations lock only shard(task). Global-order operations
+// (pop_front_any merge, timer promotion, take batches) lock every shard in
+// index order; no path acquires a shard while holding a later-indexed one.
+static SHARDS: [Mutex<State>; SHARD_COUNT] = [const { Mutex::new(State::new()) }; SHARD_COUNT];
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
-static TASK_OWNERS: LazyLock<Mutex<BTreeMap<i64, u64>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+static ACTIVITY_GEN: Mutex<u64> = Mutex::new(0);
+static ACTIVITY_CV: Condvar = Condvar::new();
+
+// A task runs only on the thread that registered it: drain takes just
+// the calling thread's owner id, so two threads never execute two
+// continuations of one task family (for example one server's accept
+// loop and its connection tasks) at the same time.
+#[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+thread_local! {
+    static SCHED_OWNER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+static NEXT_SCHED_OWNER: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+fn sched_owner() -> u64 {
+    SCHED_OWNER.with(|owner| {
+        let current = owner.get();
+        if current != 0 {
+            return current;
+        }
+        loop {
+            let next = NEXT_SCHED_OWNER.fetch_add(1, Ordering::Relaxed);
+            if next != 0 {
+                owner.set(next);
+                return next;
+            }
+        }
+    })
+}
+
+pub(crate) fn poke_activity() {
+    let mut generation = ACTIVITY_GEN.lock().unwrap_or_else(|e| e.into_inner());
+    *generation = generation.wrapping_add(1);
+    ACTIVITY_CV.notify_all();
+}
+
+
+#[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_poke() -> i64 {
+    poke_activity();
+    1
+}
+
+fn ready_work_pending() -> bool {
+    let guards = all_shards();
+    guards.iter().any(|st| !st.ready.is_empty())
+}
+
+#[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+fn next_timer_delay() -> Option<Duration> {
+    let guards = all_shards();
+    let now = Instant::now();
+    let mut best: Option<Instant> = None;
+    for st in guards.iter() {
+        if let Some(Reverse((deadline, _, _))) = st.heap.peek() {
+            if best.is_none_or(|b| *deadline < b) {
+                best = Some(*deadline);
+            }
+        }
+    }
+    best.map(|d| d.saturating_duration_since(now))
+}
+
+#[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_wait_activity(timeout_ms: i64) -> i64 {
+    let bound: Option<Instant> = if timeout_ms < 0 {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+    };
+    let mut generation = ACTIVITY_GEN.lock().unwrap_or_else(|e| e.into_inner());
+    let start = *generation;
+    loop {
+        if ready_work_pending() {
+            return 1;
+        }
+        if *generation != start {
+            return 1;
+        }
+        let now = Instant::now();
+        let wake_at = match (bound, next_timer_delay()) {
+            (Some(b), Some(d)) => Some(b.min(now + d)),
+            (Some(b), None) => Some(b),
+            (None, Some(d)) => Some(now + d),
+            (None, None) => None,
+        };
+        match wake_at {
+            None => {
+                generation = ACTIVITY_CV.wait(generation).unwrap_or_else(|e| e.into_inner());
+            }
+            Some(at) => {
+                if at <= now {
+                    return if ready_work_pending() { 1 } else { 0 };
+                }
+                let (guard, outcome) = ACTIVITY_CV
+                    .wait_timeout(generation, at - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                generation = guard;
+                if outcome.timed_out() && *generation == start {
+                    return if ready_work_pending() { 1 } else { 0 };
+                }
+            }
+        }
+        if ready_work_pending() {
+            return 1;
+        }
+    }
+}
+
+fn shard_index(task: i64) -> usize {
+    ((task as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize
+}
+
+fn shard_for(task: i64) -> &'static Mutex<State> {
+    &SHARDS[shard_index(task)]
+}
+
+fn shard(task: i64) -> std::sync::MutexGuard<'static, State> {
+    shard_for(task).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn all_shards() -> [std::sync::MutexGuard<'static, State>; SHARD_COUNT] {
+    std::array::from_fn(|index| SHARDS[index].lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+// Partial root set from scheduler registries only: tasks[].box_ptr, ready[].box_ptr
+// with ready[].value when raw_int is false, and timers[].value, copied verbatim
+// under all shard locks in index order. Ready raw_int values are plain i64
+// results, not heap words, and a task's box_ptr sits in tasks XOR ready at any
+// instant. This set alone is never sufficient to free from.
+pub(crate) fn heap_root_words_scheduler() -> Vec<usize> {
+    let guards = all_shards();
+    let mut out: Vec<usize> = Vec::new();
+    for st in guards.iter() {
+        for pending in st.tasks.values() {
+            out.push(pending.box_ptr as usize);
+        }
+        for call in st.ready.by_owner.values().flat_map(|queue| queue.iter()) {
+            out.push(call.box_ptr as usize);
+            if !call.raw_int {
+                out.push(call.value as usize);
+            }
+        }
+        for timer in st.timers.values() {
+            out.push(timer.value as usize);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
 
 pub fn set_task_owner(task: i64, owner: u64) {
-    TASK_OWNERS.lock().unwrap_or_else(|e| e.into_inner()).insert(task, owner);
+    let mut st = shard(task);
+    st.owners.insert(task, owner);
+    st.ready.move_owner(task, owner);
 }
 
 #[derive(Clone, Copy)]
@@ -71,10 +390,6 @@ fn retain_value(value: u64) {
     }
 }
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn next_id() -> i64 {
     loop {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -93,27 +408,42 @@ fn next_seq() -> u64 {
     }
 }
 
-fn promote_due(st: &mut State) {
-    if st.heap.is_empty() {
+fn promote_due(states: &mut [std::sync::MutexGuard<'static, State>], stale: &mut Vec<u64>) {
+    let now = Instant::now();
+    let any_due = states.iter().any(|st| {
+        st.heap
+            .peek()
+            .is_some_and(|Reverse((deadline, _, _))| *deadline <= now)
+    });
+    if !any_due {
         return;
     }
-    let now = Instant::now();
-    while st.heap.peek().is_some_and(|Reverse((deadline, _, _))| *deadline <= now) {
-        let Some(Reverse((_, seq, id))) = st.heap.pop() else {
-            break;
-        };
+    let mut due: Vec<(Instant, u64, i64, usize)> = Vec::new();
+    for (index, guard) in states.iter_mut().enumerate() {
+        let st = &mut **guard;
+        while st.heap.peek().is_some_and(|Reverse((deadline, _, _))| *deadline <= now) {
+            let Some(Reverse((deadline, seq, id))) = st.heap.pop() else {
+                break;
+            };
+            due.push((deadline, seq, id, index));
+        }
+    }
+    due.sort();
+    for (_, seq, id, index) in due {
+        let st = &mut *states[index];
         let Some(timer) = st.timers.remove(&id) else {
             continue;
         };
         if timer.seq != seq {
-            unsafe { super::rnx_any_release(timer.value) };
+            stale.push(timer.value);
             continue;
         }
         let Some(pending) = st.tasks.remove(&timer.task_id) else {
-            unsafe { super::rnx_any_release(timer.value) };
+            stale.push(timer.value);
             continue;
         };
-        st.ready.push_back(Ready {
+        let owner = st.owners.get(&timer.task_id).copied().unwrap_or(0);
+        st.ready.push(owner, Ready {
             id: timer.task_id,
             box_ptr: pending.box_ptr,
             value: timer.value,
@@ -121,6 +451,8 @@ fn promote_due(st: &mut State) {
             err: timer.err,
             error: 0,
             with_error: false,
+            seq: 0,
+            owner: 0,
         });
     }
 }
@@ -129,15 +461,30 @@ pub fn take_native_calls(max: i64) -> Vec<ReadyCall> {
     if max <= 0 {
         return Vec::new();
     }
-    let mut st = state();
-    promote_due(&mut st);
-    let mut owners = TASK_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = Vec::new();
+    let (out, stale) = {
+        let mut guards = all_shards();
+        let mut stale = Vec::new();
+        promote_due(&mut guards, &mut stale);
+        let mut out = Vec::new();
     while (out.len() as i64) < max {
-        let Some(call) = st.ready.pop_front() else {
+        let mut best: Option<(u64, usize)> = None;
+        for (index, st) in guards.iter_mut().enumerate() {
+            if let Some(seq) = st.ready.valid_head_seq() {
+                if best.is_none_or(|(best_seq, _)| seq < best_seq) {
+                    best = Some((seq, index));
+                }
+            }
+        }
+        let Some((_, index)) = best else {
             break;
         };
-        owners.remove(&call.id);
+        let Some(call) = guards[index].ready.pop_front_any() else {
+            break;
+        };
+        guards[index].owners.remove(&call.id);
+        if out.is_empty() {
+            out.reserve((max.min(128) - 1) as usize);
+        }
         out.push(ReadyCall {
             box_ptr: call.box_ptr,
             value: call.value,
@@ -146,6 +493,11 @@ pub fn take_native_calls(max: i64) -> Vec<ReadyCall> {
             error: call.error,
             with_error: call.with_error,
         });
+        }
+        (out, stale)
+    };
+    for value in stale {
+        unsafe { super::rnx_any_release(value) };
     }
     out
 }
@@ -154,27 +506,51 @@ pub fn take_native_calls_for(max: i64, owner: u64) -> Vec<ReadyCall> {
     if max <= 0 {
         return Vec::new();
     }
-    let mut st = state();
-    promote_due(&mut st);
-    let mut owners = TASK_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out = Vec::new();
-    let mut rest = VecDeque::new();
-    for call in std::mem::take(&mut st.ready) {
-        if (out.len() as i64) < max && owners.get(&call.id).copied().unwrap_or(0) == owner {
-            owners.remove(&call.id);
-            out.push(ReadyCall {
-                box_ptr: call.box_ptr,
-                value: call.value,
-                raw_int: call.raw_int,
-                err: call.err,
-                error: call.error,
-                with_error: call.with_error,
-            });
-        } else {
-            rest.push_back(call);
+    let (out, stale) = {
+        let mut guards = all_shards();
+        let mut stale = Vec::new();
+        promote_due(&mut guards, &mut stale);
+        let mut out = Vec::new();
+    while (out.len() as i64) < max {
+        let mut best: Option<(u64, usize)> = None;
+        for (index, st) in guards.iter_mut().enumerate() {
+            let head = st
+                .ready
+                .by_owner
+                .get(&owner)
+                .and_then(|queue| queue.front())
+                .map(|call| call.seq);
+            if let Some(seq) = head {
+                if best.is_none_or(|(best_seq, _)| seq < best_seq) {
+                    best = Some((seq, index));
+                }
+            }
         }
+        let Some((_, index)) = best else {
+            break;
+        };
+        let mut taken = guards[index].ready.take_for(owner, 1);
+        let Some(call) = taken.pop() else {
+            break;
+        };
+        guards[index].owners.remove(&call.id);
+        if out.is_empty() {
+            out.reserve((max.min(128) - 1) as usize);
+        }
+        out.push(ReadyCall {
+            box_ptr: call.box_ptr,
+            value: call.value,
+            raw_int: call.raw_int,
+            err: call.err,
+            error: call.error,
+            with_error: call.with_error,
+        });
+        }
+        (out, stale)
+    };
+    for value in stale {
+        unsafe { super::rnx_any_release(value) };
     }
-    st.ready = rest;
     out
 }
 
@@ -185,7 +561,10 @@ unsafe fn register_task(closure: u64, arity3: bool) -> i64 {
     }
     unsafe { super::rnx_retain(closure as *mut u8) };
     let id = next_id();
-    state().tasks.insert(id, Pending { box_ptr: closure, arity3 });
+    let owner = sched_owner();
+    let mut st = shard(id);
+    st.tasks.insert(id, Pending { box_ptr: closure, arity3 });
+    st.owners.insert(id, owner);
     id
 }
 
@@ -204,12 +583,13 @@ pub unsafe extern "C" fn __rnx_sched_register3(closure: u64) -> i64 {
 #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_sched_signal(task: i64, value: u64, err: i64) -> i64 {
-    let mut st = state();
+    let mut st = shard(task);
     let Some(pending) = st.tasks.remove(&task) else {
         return -1;
     };
     retain_value(value);
-    st.ready.push_back(Ready {
+    let owner = st.owners.get(&task).copied().unwrap_or(0);
+    st.ready.push(owner, Ready {
         id: task,
         box_ptr: pending.box_ptr,
         value,
@@ -217,17 +597,22 @@ pub unsafe extern "C" fn __rnx_sched_signal(task: i64, value: u64, err: i64) -> 
         err,
         error: 0,
         with_error: pending.arity3,
+        seq: 0,
+        owner: 0,
     });
+    drop(st);
+    poke_activity();
     0
 }
 
 #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
 pub(crate) fn signal_int(task: i64, result: i64, err: i64) -> i64 {
-    let mut st = state();
+    let mut st = shard(task);
     let Some(pending) = st.tasks.remove(&task) else {
         return -1;
     };
-    st.ready.push_back(Ready {
+    let owner = st.owners.get(&task).copied().unwrap_or(0);
+    st.ready.push(owner, Ready {
         id: task,
         box_ptr: pending.box_ptr,
         value: result as u64,
@@ -235,7 +620,11 @@ pub(crate) fn signal_int(task: i64, result: i64, err: i64) -> i64 {
         err,
         error: 0,
         with_error: pending.arity3,
+        seq: 0,
+        owner: 0,
     });
+    drop(st);
+    poke_activity();
     0
 }
 
@@ -247,11 +636,13 @@ pub unsafe extern "C" fn __rnx_sched_signal_error(
     err: i64,
     error: i64,
 ) -> i64 {
-    let Some(pending) = state().tasks.remove(&task) else {
+    let mut st = shard(task);
+    let Some(pending) = st.tasks.remove(&task) else {
         return -1;
     };
     retain_value(value);
-    state().ready.push_back(Ready {
+    let owner = st.owners.get(&task).copied().unwrap_or(0);
+    st.ready.push(owner, Ready {
         id: task,
         box_ptr: pending.box_ptr,
         value,
@@ -259,14 +650,18 @@ pub unsafe extern "C" fn __rnx_sched_signal_error(
         err,
         error,
         with_error: pending.arity3,
+        seq: 0,
+        owner: 0,
     });
+    drop(st);
+    poke_activity();
     0
 }
 
 #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_sched_after(task: i64, ms: i64, value: u64, err: i64) -> i64 {
-    let mut st = state();
+    let mut st = shard(task);
     if !st.tasks.contains_key(&task) {
         return -1;
     }
@@ -290,9 +685,10 @@ pub unsafe extern "C" fn __rnx_sched_after(task: i64, ms: i64, value: u64, err: 
 #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_sched_drain(max: i64) -> i64 {
+    let owner = sched_owner();
     let mut count = 0i64;
     while count < max {
-        let batch = take_native_calls(max - count);
+        let batch = take_native_calls_for(max - count, owner);
         if batch.is_empty() {
             break;
         }
@@ -322,25 +718,47 @@ pub unsafe extern "C" fn __rnx_sched_drain(max: i64) -> i64 {
 #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_sched_cancel(id: i64) -> i64 {
-    let mut st = state();
-    TASK_OWNERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     let mut found = false;
-    if let Some(timer) = st.timers.remove(&id) {
-        found = true;
-        unsafe { super::rnx_any_release(timer.value) };
-    }
-    if let Some(pending) = st.tasks.remove(&id) {
-        found = true;
-        unsafe { super::rnx_closure_release(pending.box_ptr as *mut u8) };
-    }
-    if let Some(pos) = st.ready.iter().position(|r| r.id == id) {
-        if let Some(call) = st.ready.remove(pos) {
+    let mut timer_values: Vec<u64> = Vec::new();
+    let mut pending_box: Option<u64> = None;
+    let mut ready_box: Option<u64> = None;
+    let mut ready_value: Option<u64> = None;
+    {
+        {
+            let mut st = shard(id);
+            st.owners.remove(&id);
+        }
+        for index in 0..SHARD_COUNT {
+            let mut st = SHARDS[index].lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(timer) = st.timers.remove(&id) {
+                found = true;
+                timer_values.push(timer.value);
+            }
+        }
+        let mut st = shard(id);
+        if let Some(pending) = st.tasks.remove(&id) {
             found = true;
-            unsafe {
-                super::rnx_closure_release(call.box_ptr as *mut u8);
-                if !call.raw_int {
-                    super::rnx_any_release(call.value);
-                }
+            pending_box = Some(pending.box_ptr);
+        }
+        if let Some(call) = st.ready.remove_id(id) {
+            found = true;
+            ready_box = Some(call.box_ptr);
+            if !call.raw_int {
+                ready_value = Some(call.value);
+            }
+        }
+    }
+    for value in timer_values {
+        unsafe { super::rnx_any_release(value) };
+    }
+    if let Some(box_ptr) = pending_box {
+        unsafe { super::rnx_closure_release(box_ptr as *mut u8) };
+    }
+    if let Some(box_ptr) = ready_box {
+        unsafe {
+            super::rnx_closure_release(box_ptr as *mut u8);
+            if let Some(value) = ready_value {
+                super::rnx_any_release(value);
             }
         }
     }
@@ -379,6 +797,63 @@ mod tests {
         0
     }
 
+    static REENTER_TARGET: AtomicI64 = AtomicI64::new(0);
+    static REENTER_CALLS: AtomicU64 = AtomicU64::new(0);
+    static REENTER_RESULT: AtomicI64 = AtomicI64::new(-99);
+
+    unsafe extern "C" fn reentrant_obj_dtor(_ptr: *mut u8) {
+        REENTER_CALLS.fetch_add(1, Ordering::SeqCst);
+        let target = REENTER_TARGET.load(Ordering::SeqCst);
+        let result = if target > 0 {
+            unsafe { __rnx_sched_cancel(target) }
+        } else {
+            -2
+        };
+        REENTER_RESULT.store(result, Ordering::SeqCst);
+    }
+
+    fn reset_reenter() {
+        REENTER_TARGET.store(0, Ordering::SeqCst);
+        REENTER_CALLS.store(0, Ordering::SeqCst);
+        REENTER_RESULT.store(-99, Ordering::SeqCst);
+    }
+
+    fn reentrant_obj() -> *mut u8 {
+        unsafe {
+            let size = 24usize;
+            let p = crate::native::rnx_alloc(size, 8);
+            assert!(!p.is_null());
+            (p as *mut u32).write_unaligned(1);
+            ((p as *mut u8).add(4) as *mut u32).write_unaligned(0);
+            crate::native::rnx_heap_track(
+                p,
+                crate::native::HEAP_OBJ,
+                reentrant_obj_dtor as *const () as usize as u64,
+                size as u64,
+            );
+            p
+        }
+    }
+
+    fn add_box_with_reentrant_capture(fid: u64, obj: *mut u8) -> u64 {
+        crate::native::rnx_closure_register(fid, log_cb as *const () as usize);
+        let box_ptr = unsafe { crate::native::rnx_closure_new(fid, 1) };
+        assert!(!box_ptr.is_null());
+        unsafe {
+            crate::native::rnx_closure_set(
+                box_ptr,
+                0,
+                crate::native::TAG_OBJ as u64,
+                obj as u64,
+                24,
+                reentrant_obj_dtor as *const () as usize,
+                0,
+                0,
+            );
+        }
+        box_ptr as u64
+    }
+
     fn add_box(fid: u64, addr: usize) -> u64 {
         crate::native::rnx_closure_register(fid, addr);
         let box_ptr = unsafe { crate::native::rnx_closure_new(fid, 0) };
@@ -387,12 +862,13 @@ mod tests {
     }
 
     fn reset() {
-        let mut st = state();
-        st.tasks.clear();
-        st.timers.clear();
-        st.heap.clear();
-        st.ready.clear();
-        TASK_OWNERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for mut guard in all_shards() {
+            guard.tasks.clear();
+            guard.timers.clear();
+            guard.heap.clear();
+            guard.ready.clear();
+            guard.owners.clear();
+        }
         LOG.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
@@ -506,6 +982,198 @@ mod tests {
     }
 
     #[test]
+    fn wait_activity_times_out_without_poke_and_wakes_on_poke() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let started = Instant::now();
+        assert_eq!(unsafe { __rnx_sched_wait_activity(5) }, 0);
+        assert!(started.elapsed() >= Duration::from_millis(4));
+        let waiter = std::thread::spawn(move || unsafe { __rnx_sched_wait_activity(5000) });
+        std::thread::sleep(Duration::from_millis(20));
+        poke_activity();
+        assert_eq!(waiter.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn wait_activity_sees_work_signalled_while_waiting_without_timeout() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..8 {
+            reset();
+            let a = add_box(6020, log_cb as *const () as usize);
+            let t = unsafe { __rnx_sched_register(a) };
+            assert!(t > 0);
+            let waiter = std::thread::spawn(move || {
+                let started = Instant::now();
+                let r = unsafe { __rnx_sched_wait_activity(3000) };
+                (r, started.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(2));
+            let signaller = std::thread::spawn(move || unsafe { __rnx_sched_signal(t, 77, 0) });
+            assert_eq!(signaller.join().unwrap(), 0);
+            let (r, elapsed) = waiter.join().unwrap();
+            assert_eq!(r, 1);
+            assert!(elapsed < Duration::from_millis(1000), "waiter took {elapsed:?}");
+            assert_eq!(unsafe { __rnx_sched_drain(10) }, 1);
+            assert_eq!(logged(), vec![(77, 0)]);
+        }
+    }
+
+    #[test]
+    fn cancel_releasing_capture_destructor_that_reenters_scheduler_completes() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        reset_reenter();
+        let dummy_box = add_box(6001, log_cb as *const () as usize);
+        let dummy_task = unsafe { __rnx_sched_register(dummy_box) };
+        assert!(dummy_task > 0);
+        let obj = reentrant_obj();
+        let outer_box = add_box_with_reentrant_capture(6002, obj);
+        let outer_task = unsafe { __rnx_sched_register(outer_box) };
+        assert!(outer_task > 0);
+        unsafe { crate::native::rnx_closure_release(outer_box as *mut u8) };
+        REENTER_TARGET.store(dummy_task, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = unsafe { __rnx_sched_cancel(outer_task) };
+            let _ = tx.send(r);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("cancel of task capturing a reentrant destructor deadlocked"));
+        assert_eq!(result, 0);
+        assert_eq!(REENTER_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(REENTER_RESULT.load(Ordering::SeqCst), 0);
+        assert_eq!(unsafe { __rnx_sched_signal(dummy_task, 1, 0) }, -1);
+    }
+
+    #[test]
+    fn stale_timer_release_destructor_that_reenters_scheduler_completes() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        reset_reenter();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dummy_box = add_box(6011, log_cb as *const () as usize);
+            let dummy_task = unsafe { __rnx_sched_register(dummy_box) };
+            assert!(dummy_task > 0);
+            let a = add_box(6010, log_cb as *const () as usize);
+            let t = unsafe { __rnx_sched_register(a) };
+            assert!(t > 0);
+            let obj = reentrant_obj();
+            let timer_id = unsafe { __rnx_sched_after(t, 0, obj as u64, 0) };
+            assert!(timer_id > 0);
+            unsafe { crate::native::rnx_any_release(obj as u64) };
+            assert_eq!(unsafe { __rnx_sched_signal(t, 33, 0) }, 0);
+            REENTER_TARGET.store(dummy_task, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            let r = unsafe { __rnx_sched_drain(10) };
+            let _ = tx.send(r);
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("stale timer release with a reentrant destructor deadlocked"));
+        assert_eq!(result, 1);
+        assert_eq!(REENTER_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(REENTER_RESULT.load(Ordering::SeqCst), 0);
+        assert_eq!(logged(), vec![(33, 0)]);
+    }
+
+    fn queued(id: i64, value: u64) -> Ready {
+        Ready {
+            id,
+            box_ptr: 0,
+            value,
+            raw_int: false,
+            err: 0,
+            error: 0,
+            with_error: false,
+            seq: 0,
+            owner: 0,
+        }
+    }
+
+    fn values(calls: &[Ready]) -> Vec<u64> {
+        calls.iter().map(|c| c.value).collect()
+    }
+
+    #[test]
+    fn per_owner_take_preserves_push_order_and_leaves_other_owners() {
+        let mut q = ReadyQueue::new();
+        q.push(7, queued(1, 10));
+        q.push(9, queued(2, 20));
+        q.push(7, queued(3, 30));
+        q.push(9, queued(4, 40));
+        q.push(7, queued(5, 50));
+        assert_eq!(values(&q.take_for(7, 2)), vec![10, 30]);
+        assert_eq!(q.pop_front_any().map(|c| c.value), Some(20));
+        assert_eq!(values(&q.take_for(7, 10)), vec![50]);
+        assert_eq!(q.pop_front_any().map(|c| c.value), Some(40));
+        assert!(q.is_empty());
+        assert!(q.take_for(9, 10).is_empty());
+    }
+
+    #[test]
+    fn global_pop_is_push_order_across_owners() {
+        let mut q = ReadyQueue::new();
+        q.push(3, queued(1, 11));
+        q.push(1, queued(2, 22));
+        q.push(3, queued(3, 33));
+        q.push(2, queued(4, 44));
+        let mut got = Vec::new();
+        while let Some(call) = q.pop_front_any() {
+            got.push(call.value);
+        }
+        assert_eq!(got, vec![11, 22, 33, 44]);
+    }
+
+    #[test]
+    fn move_owner_keeps_global_order_inside_destination() {
+        let mut q = ReadyQueue::new();
+        q.push(7, queued(1, 10));
+        q.push(9, queued(2, 20));
+        q.push(9, queued(3, 30));
+        q.move_owner(1, 9);
+        assert_eq!(values(&q.take_for(9, 10)), vec![10, 20, 30]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn remove_id_leaves_other_owners_queued() {
+        let mut q = ReadyQueue::new();
+        q.push(7, queued(1, 10));
+        q.push(9, queued(2, 20));
+        q.push(7, queued(3, 30));
+        assert_eq!(q.remove_id(2).map(|c| c.value), Some(20));
+        assert_eq!(values(&q.take_for(7, 10)), vec![10, 30]);
+        assert!(q.pop_front_any().is_none());
+    }
+
+    #[test]
+    fn owner_filtered_take_only_delivers_that_owner() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let a = add_box(5070, log_cb as *const () as usize);
+        let b = add_box(5071, log_cb as *const () as usize);
+        let ta = unsafe { __rnx_sched_register(a) };
+        let tb = unsafe { __rnx_sched_register(b) };
+        set_task_owner(ta, 77);
+        set_task_owner(tb, 88);
+        unsafe {
+            assert_eq!(__rnx_sched_signal(tb, 20, 0), 0);
+            assert_eq!(__rnx_sched_signal(ta, 10, 3), 0);
+        }
+        let mine = take_native_calls_for(10, 77);
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].value, 10);
+        assert_eq!(mine[0].err, 3);
+        assert_eq!(mine[0].box_ptr, a);
+        let rest = take_native_calls_for(10, 88);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].value, 20);
+        assert_eq!(rest[0].box_ptr, b);
+        assert!(take_native_calls_for(10, 77).is_empty());
+    }
+
+    #[test]
     fn cancel_removes_queued_call() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
@@ -518,4 +1186,199 @@ mod tests {
         }
         assert!(logged().is_empty());
     }
+
+    #[test]
+    fn global_take_is_signal_order_across_shards_and_owners() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let box_ptr = add_box(5080 + i, log_cb as *const () as usize);
+            let task = unsafe { __rnx_sched_register(box_ptr) };
+            set_task_owner(task, if i % 2 == 0 { 77 } else { 88 });
+            tasks.push(task);
+        }
+        let signal_order = [3usize, 0, 7, 1, 5, 2, 6, 4];
+        for &i in &signal_order {
+            assert_eq!(unsafe { __rnx_sched_signal(tasks[i], 100 + i as u64, 0) }, 0);
+        }
+        let got: Vec<u64> = take_native_calls(10).iter().map(|c| c.value).collect();
+        let expected: Vec<u64> = signal_order.iter().map(|&i| 100 + i as u64).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn timer_promotion_keeps_deadline_then_insertion_order_across_shards() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let box_ptr = add_box(5090 + i, log_cb as *const () as usize);
+            tasks.push(unsafe { __rnx_sched_register(box_ptr) });
+        }
+        for (i, &task) in tasks.iter().enumerate() {
+            assert!(unsafe { __rnx_sched_after(task, 0, 200 + i as u64, 0) } > 0);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(unsafe { __rnx_sched_drain(10) }, 8);
+        let expected: Vec<(u64, i64)> = (0..8).map(|i| (200 + i, 0)).collect();
+        assert_eq!(logged(), expected);
+    }
+
+    #[test]
+    fn owner_move_after_signal_moves_queued_call() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let a = add_box(5100, log_cb as *const () as usize);
+        let t = unsafe { __rnx_sched_register(a) };
+        set_task_owner(t, 77);
+        assert_eq!(unsafe { __rnx_sched_signal(t, 42, 0) }, 0);
+        set_task_owner(t, 88);
+        assert!(take_native_calls_for(10, 77).is_empty());
+        let mine = take_native_calls_for(10, 88);
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].value, 42);
+    }
+
+    #[test]
+    fn drain_only_runs_registering_thread_tasks() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let other = std::thread::spawn(|| {
+            let b = add_box(5401, log_cb as *const () as usize);
+            let tb = unsafe { __rnx_sched_register(b) };
+            assert_eq!(unsafe { __rnx_sched_signal(tb, 22, 0) }, 0);
+            tb
+        });
+        let _tb = other.join().unwrap();
+        let a = add_box(5400, log_cb as *const () as usize);
+        let ta = unsafe { __rnx_sched_register(a) };
+        assert_eq!(unsafe { __rnx_sched_drain(10) }, 0);
+        assert!(logged().is_empty());
+        assert_eq!(unsafe { __rnx_sched_signal(ta, 11, 0) }, 0);
+        assert_eq!(unsafe { __rnx_sched_drain(10) }, 1);
+        assert_eq!(logged(), vec![(11, 0)]);
+        reset();
+    }
+
+    #[test]
+    fn cancel_by_timer_id_blocks_promotion() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let a = add_box(5101, log_cb as *const () as usize);
+        let t = unsafe { __rnx_sched_register(a) };
+        unsafe {
+            let timer_id = __rnx_sched_after(t, 0, 11, 0);
+            assert!(timer_id > 0);
+            assert_eq!(__rnx_sched_cancel(timer_id), 0);
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(__rnx_sched_drain(10), 0);
+            assert_eq!(__rnx_sched_cancel(timer_id), -1);
+        }
+        assert!(logged().is_empty());
+    }
+
+    #[test]
+    fn cancel_after_signal_suppresses_only_cancelled_call() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let mut tasks = Vec::new();
+        for i in 0..4 {
+            let box_ptr = add_box(5110 + i, log_cb as *const () as usize);
+            tasks.push(unsafe { __rnx_sched_register(box_ptr) });
+        }
+        unsafe {
+            assert_eq!(__rnx_sched_signal(tasks[2], 22, 0), 0);
+            assert_eq!(__rnx_sched_signal(tasks[0], 20, 0), 0);
+            assert_eq!(__rnx_sched_cancel(tasks[2]), 0);
+            assert_eq!(__rnx_sched_signal(tasks[3], 23, 0), 0);
+            assert_eq!(__rnx_sched_drain(10), 2);
+        }
+        assert_eq!(logged(), vec![(20, 0), (23, 0)]);
+    }
+
+    #[test]
+    fn root_words_snapshot_tracks_task_ready_and_timer_words() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let a = add_box(5200, log_cb as *const () as usize);
+        let b = add_box(5201, log_cb as *const () as usize);
+        let c = add_box(5202, log_cb as *const () as usize);
+        let ta = unsafe { __rnx_sched_register(a) };
+        let tb = unsafe { __rnx_sched_register(b) };
+        let tc = unsafe { __rnx_sched_register(c) };
+        let roots = heap_root_words_scheduler();
+        assert!(roots.contains(&(a as usize)), "task a box missing: {roots:x?}");
+        assert!(roots.contains(&(b as usize)), "task b box missing: {roots:x?}");
+        assert!(roots.windows(2).all(|w| w[0] < w[1]), "roots not sorted deduped: {roots:x?}");
+        assert_eq!(unsafe { __rnx_sched_signal(ta, 33, 0) }, 0);
+        let timer = unsafe { __rnx_sched_after(tb, 60_000, 44, 0) };
+        assert!(timer > 0);
+        assert_eq!(signal_int(tc, 55, 0), 0);
+        let roots = heap_root_words_scheduler();
+        assert!(roots.contains(&(a as usize)), "ready a box missing: {roots:x?}");
+        assert!(roots.contains(&33usize), "ready value missing: {roots:x?}");
+        assert!(roots.contains(&(b as usize)), "task b box missing after timer: {roots:x?}");
+        assert!(roots.contains(&44usize), "timer value missing: {roots:x?}");
+        assert!(roots.contains(&(c as usize)), "ready c box missing: {roots:x?}");
+        assert!(!roots.contains(&55usize), "raw_int value kept: {roots:x?}");
+        assert_eq!(unsafe { __rnx_sched_cancel(ta) }, 0);
+        assert_eq!(unsafe { __rnx_sched_cancel(tb) }, 0);
+        let roots = heap_root_words_scheduler();
+        assert!(!roots.contains(&(a as usize)), "cancelled a box kept: {roots:x?}");
+        assert!(!roots.contains(&33usize), "cancelled value kept: {roots:x?}");
+        assert!(!roots.contains(&(b as usize)), "cancelled b box kept: {roots:x?}");
+        assert!(roots.contains(&44usize), "orphan timer value lost: {roots:x?}");
+        assert_eq!(unsafe { __rnx_sched_cancel(timer) }, 0);
+        assert_eq!(unsafe { __rnx_sched_cancel(tc) }, 0);
+        let roots = heap_root_words_scheduler();
+        assert!(!roots.contains(&44usize), "cancelled timer value kept: {roots:x?}");
+        assert!(!roots.contains(&(c as usize)), "cancelled c box kept: {roots:x?}");
+    }
+
+    #[test]
+    fn root_words_snapshot_during_concurrent_insert_remove() {
+        const BASE: usize = 0x7100_0000_0000;
+        let inserted: std::sync::Arc<Mutex<std::collections::HashSet<usize>>> =
+            std::sync::Arc::new(Mutex::new(std::collections::HashSet::new()));
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let inserted = std::sync::Arc::clone(&inserted);
+                s.spawn(move || {
+                    for i in 0..200usize {
+                        let word = BASE + t * 0x10_0000 + i * 16;
+                        let task = -800_000_000i64 - (t as i64) * 1_000_000 - i as i64;
+                        inserted.lock().unwrap_or_else(|e| e.into_inner()).insert(word);
+                        shard(task).tasks.insert(task, Pending { box_ptr: word as u64, arity3: false });
+                        shard(task).tasks.remove(&task);
+                    }
+                });
+            }
+            for _ in 0..300 {
+                let roots = heap_root_words_scheduler();
+                let set = inserted.lock().unwrap_or_else(|e| e.into_inner());
+                for &w in roots.iter().filter(|&&w| (BASE..BASE + 0x1000_0000).contains(&w)) {
+                    assert!(set.contains(&w), "snapshot word {w:#x} was never inserted");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn empty_takes_stay_empty_and_huge_max_is_bounded() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        assert!(take_native_calls(10).is_empty());
+        assert!(take_native_calls(i64::MAX).is_empty());
+        assert!(take_native_calls_for(10, 77).is_empty());
+        let a = add_box(5300, log_cb as *const () as usize);
+        let t = unsafe { __rnx_sched_register(a) };
+        assert_eq!(unsafe { __rnx_sched_signal(t, 5, 0) }, 0);
+        let got = take_native_calls(i64::MAX);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].value, 5);
+        assert!(take_native_calls(i64::MAX).is_empty());
+        reset();
+    }
+
 }

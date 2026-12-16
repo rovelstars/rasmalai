@@ -52,6 +52,13 @@ impl SyncAtomicTable {
         SyncAtomicTable { by_id: std::collections::BTreeMap::new(), slabs: Vec::new(), next: 0 }
     }
 
+    fn evict(&mut self, id: i64) {
+        // The slab slot stays allocated and is never recycled: per-thread
+        // caches may still hold its address, and ids are never reused, so
+        // a stale cache hit reads the dead cell instead of a live one.
+        self.by_id.remove(&id);
+    }
+
     fn cell(&mut self, id: i64) -> &'static std::sync::atomic::AtomicI64 {
         if let Some(idx) = self.by_id.get(&id).copied() {
             let slab = idx / SYNC_ATOMIC_SLAB;
@@ -135,7 +142,15 @@ std::thread_local! {
     > = std::cell::RefCell::new(std::collections::BTreeMap::new());
 }
 
+std::thread_local! {
+    static ATOMIC_LAST: std::cell::Cell<(i64, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 pub(crate) fn atomic_cell(id: i64) -> &'static std::sync::atomic::AtomicI64 {
+    let last = ATOMIC_LAST.with(|c| c.get());
+    if last.0 == id && last.1 != 0 {
+        return unsafe { &*(last.1 as *const std::sync::atomic::AtomicI64) };
+    }
     let hit = ATOMIC_CACHE.with(|c| c.borrow().get(&id).copied());
     if let Some(ptr) = hit {
         return unsafe { &*ptr };
@@ -151,6 +166,7 @@ pub(crate) fn atomic_cell(id: i64) -> &'static std::sync::atomic::AtomicI64 {
         }
         cache.insert(id, cell as *const std::sync::atomic::AtomicI64);
     });
+    ATOMIC_LAST.with(|c| c.set((id, cell as *const std::sync::atomic::AtomicI64 as usize)));
     cell
 }
 
@@ -348,6 +364,22 @@ pub(crate) static SYNC_RWLOCKS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Arc<RwLockEntry>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sync_evict(id: i64) {
+    if let Ok(mut table) = SYNC_ATOMICS.lock() {
+        table.evict(id);
+    }
+    if let Ok(mut table) = SYNC_MUTEXES.lock() {
+        table.remove(&id);
+    }
+    // Best effort: promise ids never enter the condvar table, so a missed
+    // removal under contention leaks one dead entry rather than blocking
+    // the dying object's destructor on a contended global lock.
+    if let Ok(mut table) = SYNC_CONDVARS.try_lock() {
+        table.remove(&id);
+    }
+}
+
 fn rw_state(e: &std::sync::Arc<RwLockEntry>) -> std::sync::MutexGuard<'_, RwState> {
     e.state.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -491,9 +523,25 @@ std::thread_local! {
     > = std::cell::RefCell::new(std::collections::BTreeMap::new());
 }
 
+std::thread_local! {
+    static CONDVAR_LAST: std::cell::RefCell<Option<(i64, std::sync::Arc<CondvarEntry>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn sync_condvar(id: i64) -> std::sync::Arc<CondvarEntry> {
+    let last_hit = CONDVAR_LAST.with(|c| {
+        let slot = c.borrow();
+        match &*slot {
+            Some((lid, entry)) if *lid == id => Some(entry.clone()),
+            _ => None,
+        }
+    });
+    if let Some(entry) = last_hit {
+        return entry;
+    }
     let hit = CONDVAR_CACHE.with(|c| c.borrow().get(&id).cloned());
     if let Some(entry) = hit {
+        CONDVAR_LAST.with(|c| *c.borrow_mut() = Some((id, entry.clone())));
         return entry;
     }
     let entry = {
@@ -514,6 +562,7 @@ pub(crate) fn sync_condvar(id: i64) -> std::sync::Arc<CondvarEntry> {
         }
         cache.insert(id, entry.clone());
     });
+    CONDVAR_LAST.with(|c| *c.borrow_mut() = Some((id, entry.clone())));
     entry
 }
 
@@ -641,6 +690,7 @@ pub(crate) enum PoolTarget {
     Interp { module: usize, func: usize, heaps: PoolHeaps },
     Closure { bbox: usize },
     ClosureInterp { module: usize, heaps: PoolHeaps, bbox: usize },
+    Job(Box<dyn FnOnce() + Send>),
 }
 
 pub(crate) enum PoolCall {
@@ -664,7 +714,9 @@ fn pool_task(target: PoolTarget, call: PoolCall, result: Option<std::sync::Arc<T
     let _residency = match &target {
         PoolTarget::Native(entry) => JitResidency::enter_addr(*entry),
         PoolTarget::Closure { bbox } => jit_residency_for_box(*bbox as *mut u8),
-        PoolTarget::Interp { .. } | PoolTarget::ClosureInterp { .. } => JitResidency::enter(0),
+        PoolTarget::Interp { .. } | PoolTarget::ClosureInterp { .. } | PoolTarget::Job(_) => {
+            JitResidency::enter(0)
+        }
     };
     PoolTask { target, call, result, ret_tag, _residency }
 }
@@ -713,14 +765,9 @@ fn finish_task(task: &PoolTask, tag: u32, payload: u64) {
     }
 }
 
-fn fail_task(task: &PoolTask, msg: &str) {
-    if let Some(slot) = task.result.as_ref() {
-        task_complete(slot, task.ret_tag, 0, Some(msg.to_string()));
-    }
-}
-
 fn exec_pool_task(task: PoolTask) {
     match task.target {
+        PoolTarget::Job(job) => job(),
         PoolTarget::Native(entry) => match task.call {
             PoolCall::Once { arg, has_arg } => {
                 let out = exec_native(entry, has_arg.then_some(arg));
@@ -806,17 +853,32 @@ pub(crate) struct ThreadPoolEntry {
     pub(crate) work_cv: std::sync::Condvar,
     pub(crate) done_cv: std::sync::Condvar,
     pub(crate) active: std::sync::atomic::AtomicUsize,
+    pub(crate) live: std::sync::atomic::AtomicUsize,
     pub(crate) shutdown: std::sync::atomic::AtomicBool,
     pub(crate) workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
     pub(crate) size: usize,
 }
 
+const REG_SHARDS: usize = 16;
+
+fn reg_shard(key: u64) -> usize {
+    ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 60) as usize
+}
+
 pub(crate) static SYNC_THREAD_POOLS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Arc<ThreadPoolEntry>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    Vec<std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Arc<ThreadPoolEntry>>>>,
+> = std::sync::LazyLock::new(|| {
+    (0..REG_SHARDS)
+        .map(|_| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+        .collect()
+});
+
+fn sync_pool_shard(id: i64) -> &'static std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Arc<ThreadPoolEntry>>> {
+    &SYNC_THREAD_POOLS[reg_shard(id as u64)]
+}
 
 pub(crate) fn pool_entry(id: i64) -> std::sync::Arc<ThreadPoolEntry> {
-    SYNC_THREAD_POOLS
+    sync_pool_shard(id)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
@@ -840,6 +902,46 @@ pub(crate) fn pool_wait_idle(e: &std::sync::Arc<ThreadPoolEntry>) {
     }
 }
 
+fn pool_run_task(e: &std::sync::Arc<ThreadPoolEntry>, task: PoolTask) {
+    // A fresh thread started with an empty defer stack. A reused worker
+    // must not leak a previous task's entries (e.g. after a panic past
+    // the pops) into the next task.
+    let _ = DEFER_STACK.try_with(|s| {
+        if let Ok(mut v) = s.try_borrow_mut() {
+            v.clear();
+        }
+    });
+    let result = task.result.clone();
+    let ret_tag = task.ret_tag;
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| exec_pool_task(task)));
+    if outcome.is_err()
+        && let Some(slot) = result.as_ref()
+    {
+        task_complete(slot, ret_tag, 0, Some("pool task panicked".to_string()));
+    }
+    {
+        let _guard = e.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if e.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            e.done_cv.notify_all();
+        }
+    }
+}
+
+pub(crate) fn pool_try_run_one(e: &std::sync::Arc<ThreadPoolEntry>) -> bool {
+    let task = {
+        let mut q = e.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.pop_front()
+    };
+    match task {
+        Some(t) => {
+            pool_run_task(e, t);
+            true
+        }
+        None => false,
+    }
+}
+
 pub(crate) fn pool_worker(e: std::sync::Arc<ThreadPoolEntry>) {
     loop {
         let task = {
@@ -852,21 +954,158 @@ pub(crate) fn pool_worker(e: std::sync::Arc<ThreadPoolEntry>) {
                 None => return,
             }
         };
-        let result = task.result.clone();
-        let ret_tag = task.ret_tag;
-        let outcome =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| exec_pool_task(task)));
-        if outcome.is_err()
-            && let Some(slot) = result.as_ref()
-        {
-            task_complete(slot, ret_tag, 0, Some("pool task panicked".to_string()));
+        pool_run_task(&e, task);
+    }
+}
+
+thread_local! {
+    static SHARED_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static SHARED_POOL: std::sync::LazyLock<
+    std::sync::Mutex<Option<std::sync::Arc<ThreadPoolEntry>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+// SHARED_POOL is set once under its lock and never replaced or cleared,
+// so a per-thread cached Arc can never go stale.
+thread_local! {
+    static SHARED_POOL_CACHE: std::cell::RefCell<Option<std::sync::Arc<ThreadPoolEntry>>> =
+        std::cell::RefCell::new(None);
+}
+
+fn shared_pool_cached() -> Option<std::sync::Arc<ThreadPoolEntry>> {
+    SHARED_POOL_CACHE.try_with(|c| c.borrow().clone()).ok().flatten()
+}
+
+fn shared_pool_store(entry: &std::sync::Arc<ThreadPoolEntry>) {
+    let _ = SHARED_POOL_CACHE.try_with(|c| *c.borrow_mut() = Some(entry.clone()));
+}
+
+fn shared_pool_entry() -> Option<std::sync::Arc<ThreadPoolEntry>> {
+    if let Some(entry) = shared_pool_cached() {
+        return Some(entry);
+    }
+    let mut slot = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = slot.as_ref().cloned() {
+        shared_pool_store(&entry);
+        return Some(entry);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| (n.get() * 2).clamp(8, 64))
+        .unwrap_or(8);
+    let entry = std::sync::Arc::new(ThreadPoolEntry {
+        queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        work_cv: std::sync::Condvar::new(),
+        done_cv: std::sync::Condvar::new(),
+        active: std::sync::atomic::AtomicUsize::new(0),
+        live: std::sync::atomic::AtomicUsize::new(0),
+        shutdown: std::sync::atomic::AtomicBool::new(false),
+        workers: std::sync::Mutex::new(Vec::new()),
+        size: workers,
+    });
+    *slot = Some(entry.clone());
+    shared_pool_store(&entry);
+    Some(entry)
+}
+
+fn shared_pool_ensure(entry: &std::sync::Arc<ThreadPoolEntry>) -> bool {
+    // Demand is the in-flight count plus the job about to be queued,
+    // capped at the pool size. Nested spawns past the cap still complete
+    // through shared_pool_help_once, so the cap cannot deadlock joins.
+    let want = (entry.active.load(std::sync::atomic::Ordering::SeqCst) + 1)
+        .min(entry.size)
+        .max(1);
+    loop {
+        let live = entry.live.load(std::sync::atomic::Ordering::SeqCst);
+        if live >= want {
+            return true;
         }
+        if entry
+            .live
+            .compare_exchange(
+                live,
+                live + 1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
         {
-            let _guard = e.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if e.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-                e.done_cv.notify_all();
+            continue;
+        }
+        let ec = entry.clone();
+        match std::thread::Builder::new()
+            .name("rnx-shared-pool".to_string())
+            .spawn(move || {
+                SHARED_POOL_WORKER.with(|w| w.set(true));
+                guard::guard_thread_init();
+                pool_worker(ec)
+            }) {
+            Ok(h) => {
+                entry
+                    .workers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(h);
+            }
+            Err(_) => {
+                entry.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return entry.live.load(std::sync::atomic::Ordering::SeqCst) > 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn shared_pool_worker_count() -> usize {
+    let slot = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_ref() {
+        Some(entry) => entry.live.load(std::sync::atomic::Ordering::SeqCst),
+        None => 0,
+    }
+}
+
+pub(crate) fn submit_shared_job(
+    job: Box<dyn FnOnce() + Send>,
+) -> Result<(), Box<dyn FnOnce() + Send>> {
+    let Some(entry) = shared_pool_entry() else {
+        return Err(job);
+    };
+    if entry.shutdown.load(std::sync::atomic::Ordering::SeqCst) || !shared_pool_ensure(&entry) {
+        return Err(job);
+    }
+    pool_push_task(
+        &entry,
+        pool_task(
+            PoolTarget::Job(job),
+            PoolCall::Once { arg: 0, has_arg: false },
+            None,
+            0,
+        ),
+    );
+    Ok(())
+}
+
+pub(crate) fn in_shared_pool_worker() -> bool {
+    SHARED_POOL_WORKER
+        .try_with(|w| w.get())
+        .unwrap_or(false)
+}
+
+pub(crate) fn shared_pool_help_once() -> bool {
+    if !in_shared_pool_worker() {
+        return false;
+    }
+    let entry = shared_pool_cached().or_else(|| {
+        let slot = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = slot.clone();
+        if let Some(entry) = &entry {
+            shared_pool_store(entry);
+        }
+        entry
+    });
+    match entry {
+        Some(entry) => pool_try_run_one(&entry),
+        None => false,
     }
 }
 
@@ -893,7 +1132,7 @@ pub(crate) fn pool_check(id: i64) -> Result<(), String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if SYNC_THREAD_POOLS
+        if sync_pool_shard(id)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&id)
@@ -930,7 +1169,7 @@ pub unsafe extern "C" fn rnx_thread_pool_init(id: i64, num_workers: i64) {
     // The lookup and the swap share one lock hold so racing inits cannot
     // orphan entries; the old pool stops outside the lock.
     let e = {
-        let mut table = SYNC_THREAD_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = sync_pool_shard(id).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = table.get(&id) {
             if cur.size == workers && !cur.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
@@ -941,6 +1180,7 @@ pub unsafe extern "C" fn rnx_thread_pool_init(id: i64, num_workers: i64) {
             work_cv: std::sync::Condvar::new(),
             done_cv: std::sync::Condvar::new(),
             active: std::sync::atomic::AtomicUsize::new(0),
+            live: std::sync::atomic::AtomicUsize::new(0),
             shutdown: std::sync::atomic::AtomicBool::new(false),
             workers: std::sync::Mutex::new(Vec::new()),
             size: workers,
@@ -1099,7 +1339,7 @@ pub unsafe extern "C" fn rnx_thread_pool_join(id: i64) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_thread_pool_shutdown(id: i64) {
-    let old = SYNC_THREAD_POOLS
+    let old = sync_pool_shard(id)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id);
@@ -1128,26 +1368,42 @@ pub unsafe extern "C" fn rnx_thread_spawn(
     let pack_addr = pack.0;
     let residency = JitResidency::enter_addr(entry_fn as usize);
     let (id, slot) = thread_alloc();
-    let handle = std::thread::Builder::new()
-        .spawn(move || {
-            let _residency = residency;
-            guard::guard_thread_init();
-            let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                thread_main(pack_addr)
-            })) {
-                Ok(v) => (v as u64, None),
-                Err(_) => {
-                    let _ = unsafe { Box::from_raw(pack_addr as *mut (RawEntry, usize)) };
-                    (0, None)
-                }
-            };
-            thread_complete(&slot, out.0, out.1);
-        })
-        .ok();
-    match handle {
-        Some(_) => id,
-        None => {
-            let _ = unsafe { Box::from_raw(pack_addr as *mut (RawEntry, usize)) };
+    struct PackReclaim {
+        addr: usize,
+        armed: bool,
+    }
+    impl PackReclaim {
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+    impl Drop for PackReclaim {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = unsafe { Box::from_raw(self.addr as *mut (RawEntry, usize)) };
+            }
+        }
+    }
+    let mut reclaim = PackReclaim { addr: pack_addr, armed: true };
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let _residency = residency;
+        guard::guard_thread_init();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            thread_main(reclaim.addr)
+        }));
+        let out = match &result {
+            Ok(v) => (*v as u64, None),
+            Err(_) => (0, None),
+        };
+        if result.is_ok() {
+            reclaim.disarm();
+        }
+        thread_complete(&slot, out.0, out.1);
+    });
+    match submit_shared_job(job) {
+        Ok(()) => id,
+        Err(_job) => {
+            drop(_job);
             thread_drop(id);
             -id
         }
@@ -1167,24 +1423,42 @@ pub unsafe extern "C" fn rnx_thread_join(handle: i64) -> u64 {
 }
 
 pub(crate) static THREAD_OUTCOMES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::BTreeMap<usize, Option<String>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    Vec<std::sync::Mutex<std::collections::BTreeMap<usize, Option<String>>>>,
+> = std::sync::LazyLock::new(|| {
+    (0..REG_SHARDS)
+        .map(|_| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+        .collect()
+});
+
+fn thread_outcome_shard(key: usize) -> &'static std::sync::Mutex<std::collections::BTreeMap<usize, Option<String>>> {
+    &THREAD_OUTCOMES[reg_shard(key as u64)]
+}
 
 pub(crate) static THREAD_NEXT_ID: AtomicI64 = AtomicI64::new(1);
 pub(crate) const THREAD_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct NativeThreadSlot {
+    pub(crate) id: i64,
     pub(crate) state: Mutex<Option<(u64, Option<String>)>>,
     pub(crate) cond: Condvar,
 }
 
-pub(crate) static THREAD_SLOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<i64, Arc<NativeThreadSlot>>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+pub(crate) static THREAD_SLOTS: std::sync::LazyLock<
+    Vec<std::sync::Mutex<std::collections::BTreeMap<i64, Arc<NativeThreadSlot>>>>,
+> = std::sync::LazyLock::new(|| {
+    (0..REG_SHARDS)
+        .map(|_| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+        .collect()
+});
+
+fn thread_slot_shard(id: i64) -> &'static std::sync::Mutex<std::collections::BTreeMap<i64, Arc<NativeThreadSlot>>> {
+    &THREAD_SLOTS[reg_shard(id as u64)]
+}
 
 pub(crate) fn thread_alloc() -> (i64, Arc<NativeThreadSlot>) {
     let id = THREAD_NEXT_ID.fetch_add(1, Ordering::SeqCst);
-    let slot = Arc::new(NativeThreadSlot { state: Mutex::new(None), cond: Condvar::new() });
-    THREAD_SLOTS
+    let slot = Arc::new(NativeThreadSlot { id, state: Mutex::new(None), cond: Condvar::new() });
+    thread_slot_shard(id)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, slot.clone());
@@ -1192,20 +1466,57 @@ pub(crate) fn thread_alloc() -> (i64, Arc<NativeThreadSlot>) {
 }
 
 pub(crate) fn thread_drop(id: i64) {
-    THREAD_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    thread_slot_shard(id).lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
+pub(crate) static THREAD_VALUES: std::sync::LazyLock<
+    Vec<std::sync::Mutex<std::collections::BTreeMap<i64, (u64, Option<String>)>>>,
+> = std::sync::LazyLock::new(|| {
+    (0..REG_SHARDS)
+        .map(|_| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+        .collect()
+});
+
+fn thread_value_shard(id: i64) -> &'static std::sync::Mutex<std::collections::BTreeMap<i64, (u64, Option<String>)>> {
+    &THREAD_VALUES[reg_shard(id as u64)]
+}
+
+const THREAD_VALUE_CAP_PER_SHARD: usize = 512;
+
 pub(crate) fn thread_complete(slot: &NativeThreadSlot, value: u64, err: Option<String>) {
+    let cache_err = err.clone();
     if let Ok(mut s) = slot.state.lock() {
         if s.is_none() {
             *s = Some((value, err));
         }
     }
     slot.cond.notify_all();
+    {
+        let mut map = thread_value_shard(slot.id).lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(slot.id, (value, cache_err));
+        while map.len() > THREAD_VALUE_CAP_PER_SHARD {
+            let first = *map.keys().next().unwrap();
+            map.remove(&first);
+        }
+    }
+    thread_slot_shard(slot.id).lock().unwrap_or_else(|e| e.into_inner()).remove(&slot.id);
 }
 
 pub(crate) fn thread_take(id: i64) -> Option<Arc<NativeThreadSlot>> {
-    THREAD_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id)
+    if let Some(slot) = thread_slot_shard(id).lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+        return Some(slot);
+    }
+    let cached = {
+        let mut map = thread_value_shard(id).lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&id)
+    };
+    cached.map(|(value, err)| {
+        Arc::new(NativeThreadSlot {
+            id,
+            state: Mutex::new(Some((value, err))),
+            cond: Condvar::new(),
+        })
+    })
 }
 
 pub(crate) fn thread_await(slot: &NativeThreadSlot) -> Option<(u64, Option<String>)> {
@@ -1215,6 +1526,27 @@ pub(crate) fn thread_await(slot: &NativeThreadSlot) -> Option<(u64, Option<Strin
         let now = std::time::Instant::now();
         if now >= deadline {
             return None;
+        }
+        if in_shared_pool_worker() {
+            drop(s);
+            let helped = shared_pool_help_once();
+            s = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.is_some() {
+                break;
+            }
+            if helped {
+                continue;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let slice = (deadline - now).min(Duration::from_millis(2));
+            s = match slot.cond.wait_timeout(s, slice) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+            continue;
         }
         s = match slot.cond.wait_timeout(s, deadline - now) {
             Ok((g, _)) => g,
@@ -1249,33 +1581,44 @@ pub unsafe extern "C" fn rnx_thread_spawn_closure(box_ptr: *mut u8, ret_tag: u32
     }
     let residency = jit_residency_for_box(box_ptr);
     let (id, slot) = thread_alloc();
-    let handle = std::thread::Builder::new()
-        .spawn({
-            struct SendPtr(usize);
-            unsafe impl Send for SendPtr {}
-            struct SendTag(u32);
-            unsafe impl Send for SendTag {}
-            let arg = SendPtr(box_ptr as usize);
-            let tag = SendTag(ret_tag);
-            move || {
-                let _residency = residency;
-                guard::guard_thread_init();
-                let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    closure_thread_main(arg.0 as *mut u8, tag.0)
-                })) {
-                    Ok(v) => (v, None),
-                    Err(_) => (0, Some("thread panicked".to_string())),
-                };
-                thread_complete(&slot, out.0, out.1);
+    struct ClosureReclaim {
+        ptr: usize,
+        armed: bool,
+    }
+    impl ClosureReclaim {
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+    impl Drop for ClosureReclaim {
+        fn drop(&mut self) {
+            if self.armed {
+                unsafe {
+                    rnx_closure_release(self.ptr as *mut u8);
+                }
             }
-        })
-        .ok();
-    match handle {
-        Some(_) => id,
-        None => {
-            unsafe {
-                rnx_closure_release(box_ptr);
-            }
+        }
+    }
+    let mut reclaim = ClosureReclaim { ptr: box_ptr as usize, armed: true };
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let _residency = residency;
+        guard::guard_thread_init();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            closure_thread_main(reclaim.ptr as *mut u8, ret_tag)
+        }));
+        let out = match &result {
+            Ok(v) => (*v, None),
+            Err(_) => (0, Some("thread panicked".to_string())),
+        };
+        if result.is_ok() {
+            reclaim.disarm();
+        }
+        thread_complete(&slot, out.0, out.1);
+    });
+    match submit_shared_job(job) {
+        Ok(()) => id,
+        Err(_job) => {
+            drop(_job);
             thread_drop(id);
             -id
         }
@@ -1297,7 +1640,7 @@ fn jit_residency_for_box(box_ptr: *mut u8) -> JitResidency {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_thread_join_val(handle: i64) -> u64 {
     if handle < 0 {
-        THREAD_OUTCOMES
+        thread_outcome_shard(handle as usize)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(handle as usize, Some(spawn_failed_msg()));
@@ -1309,14 +1652,14 @@ pub unsafe extern "C" fn rnx_thread_join_val(handle: i64) -> u64 {
     };
     match thread_await(&slot) {
         Some((v, err)) => {
-            THREAD_OUTCOMES
+            thread_outcome_shard(handle as usize)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(handle as usize, err);
             v
         }
         None => {
-            THREAD_OUTCOMES
+            thread_outcome_shard(handle as usize)
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(handle as usize, Some(format!("thread {handle} join timed out after 30s")));
@@ -1327,7 +1670,7 @@ pub unsafe extern "C" fn rnx_thread_join_val(handle: i64) -> u64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_thread_join_err(handle: i64) -> *mut u8 {
-    let err = THREAD_OUTCOMES
+    let err = thread_outcome_shard(handle as usize)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&(handle as usize))
@@ -1345,7 +1688,7 @@ pub(crate) struct TaskSlot {
     pub(crate) err: Option<String>,
 }
 
-pub(crate) struct TaskBox {
+pub struct TaskBox {
     pub(crate) slot: std::sync::Mutex<TaskSlot>,
     pub(crate) cv: std::sync::Condvar,
 }
@@ -1359,7 +1702,7 @@ pub(crate) fn task_box_new(tag: u32) -> std::sync::Arc<TaskBox> {
 
 pub(crate) fn task_box_handle(tb: &std::sync::Arc<TaskBox>) -> *mut u8 {
     let ptr = std::sync::Arc::into_raw(tb.clone()) as *mut u8;
-    LIVE_TASKS.lock().unwrap_or_else(|e| e.into_inner()).insert(ptr as usize);
+    live_task_insert(ptr as usize);
     ptr
 }
 
@@ -1383,8 +1726,124 @@ fn task_stall_timeout() -> std::time::Duration {
     }
 }
 
-pub(crate) static LIVE_TASKS: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<usize>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+pub(crate) static LIVE_TASKS: std::sync::LazyLock<
+    Vec<std::sync::Mutex<std::collections::BTreeSet<usize>>>,
+> = std::sync::LazyLock::new(|| {
+    (0..REG_SHARDS)
+        .map(|_| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+        .collect()
+});
+
+fn live_task_shard(addr: usize) -> &'static std::sync::Mutex<std::collections::BTreeSet<usize>> {
+    &LIVE_TASKS[reg_shard(addr as u64)]
+}
+
+pub(crate) fn live_task_insert(addr: usize) {
+    live_task_shard(addr).lock().unwrap_or_else(|e| e.into_inner()).insert(addr);
+}
+
+pub(crate) fn live_task_contains(addr: usize) -> bool {
+    live_task_shard(addr).lock().unwrap_or_else(|e| e.into_inner()).contains(&addr)
+}
+
+pub(crate) fn live_task_remove(addr: usize) -> bool {
+    live_task_shard(addr).lock().unwrap_or_else(|e| e.into_inner()).remove(&addr)
+}
+
+// Partial root set from sync registries only: SYNC_CHANNELS item words (Raw
+// Any words and Heap addrs), THREAD_SLOTS outcome words, queued PoolTask
+// closure bbox words with has_arg Once args and result TaskBox payloads, and
+// LIVE_TASKS TaskBox payloads copied while holding that addr's shard lock.
+// THREAD_OUTCOMES holds Rust Strings, PoolTarget::Job closures and interp
+// heaps hold no enumerable words, Range args are loop indices, and
+// LIVE_TASKS addrs are Rust TaskBox pointers, not heap words. This set alone
+// is never sufficient to free from.
+pub(crate) fn heap_root_words_sync() -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let channels: Vec<std::sync::Arc<ChannelQueue>> = SYNC_CHANNELS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for ch in channels {
+        let q = ch.queue.lock().unwrap_or_else(|e| e.into_inner());
+        for item in q.iter() {
+            match item {
+                ChanItem::Raw(v) => out.push(*v as usize),
+                ChanItem::Heap(h) => out.push(h.addr),
+            }
+        }
+    }
+    let slots: Vec<std::sync::Arc<NativeThreadSlot>> = {
+        let guards: Vec<_> = THREAD_SLOTS
+            .iter()
+            .map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        guards.iter().flat_map(|g| g.values().cloned()).collect()
+    };
+    for slot in slots {
+        let s = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((v, _)) = &*s {
+            out.push(*v as usize);
+        }
+    }
+    for shard in THREAD_VALUES.iter() {
+        let map = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for (v, _) in map.values() {
+            out.push(*v as usize);
+        }
+    }
+    let mut pools: Vec<std::sync::Arc<ThreadPoolEntry>> = {
+        let guards: Vec<_> = SYNC_THREAD_POOLS
+            .iter()
+            .map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        guards.iter().flat_map(|g| g.values().cloned()).collect()
+    };
+    if let Some(entry) = SHARED_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        pools.push(entry);
+    }
+    let mut boxes: Vec<std::sync::Arc<TaskBox>> = Vec::new();
+    for e in pools {
+        let q = e.queue.lock().unwrap_or_else(|e| e.into_inner());
+        for t in q.iter() {
+            match &t.target {
+                PoolTarget::Closure { bbox } | PoolTarget::ClosureInterp { bbox, .. } => {
+                    out.push(*bbox)
+                }
+                _ => {}
+            }
+            if let PoolCall::Once { arg, has_arg: true } = t.call {
+                out.push(arg as usize);
+            }
+            if let Some(b) = &t.result {
+                boxes.push(std::sync::Arc::clone(b));
+            }
+        }
+    }
+    for b in boxes {
+        let s = b.slot.lock().unwrap_or_else(|e| e.into_inner());
+        out.push(s.payload as usize);
+    }
+    for shard in LIVE_TASKS.iter() {
+        let set = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for &addr in set.iter() {
+            let Some(tb) = task_box_of(addr as *mut u8) else {
+                continue;
+            };
+            let s = tb.slot.lock().unwrap_or_else(|e| e.into_inner());
+            out.push(s.payload as usize);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
 
 pub(crate) fn task_complete_pub(tb: &TaskBox, tag: u32, payload: u64, err: Option<String>) {
     task_complete(tb, tag, payload, err)
@@ -1442,7 +1901,7 @@ pub unsafe extern "C" fn rnx_task_await_err(handle: *mut u8) -> *mut u8 {
         }
         None => (Some("dead task".to_string()), 0),
     };
-    if LIVE_TASKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(handle as usize)) {
+    if live_task_remove(handle as usize) {
         unsafe {
             drop(std::sync::Arc::from_raw(handle as *const TaskBox));
             rnx_any_release(payload);
@@ -1512,6 +1971,7 @@ pub(crate) fn query_stack_floor() -> (usize, usize) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_stack_check() -> i64 {
+    guard::guard_thread_init();
     let sp = current_sp();
     let mut floor = STACK_FLOOR.with(|c| c.get());
     if floor == 0 || sp < floor {
@@ -1541,11 +2001,190 @@ mod thread_tests {
             assert_eq!(rnx_thread_join(-1), 0);
         }
     }
+
+    #[test]
+    fn shared_pool_reuses_workers_for_many_jobs() {
+        let ids: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let done: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+            std::sync::Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let total = 128usize;
+        for _ in 0..total {
+            let ids = ids.clone();
+            let done = done.clone();
+            let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                ids.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(format!("{:?}", std::thread::current().id()));
+                let mut n = done.0.lock().unwrap_or_else(|e| e.into_inner());
+                *n += 1;
+                done.1.notify_all();
+            });
+            assert!(submit_shared_job(job).is_ok(), "shared pool unavailable");
+        }
+        {
+            let mut n = done.0.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while *n < total {
+                let now = std::time::Instant::now();
+                assert!(now < deadline, "shared pool jobs did not finish");
+                n = done
+                    .1
+                    .wait_timeout(n, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        let workers = shared_pool_worker_count();
+        assert!(workers >= 1, "shared pool has no workers");
+        let distinct = ids.lock().unwrap_or_else(|e| e.into_inner()).len();
+        assert!(
+            distinct >= 1 && distinct <= workers,
+            "distinct worker threads {distinct} exceeds pool size {workers}"
+        );
+        assert!(distinct < total, "every job ran on its own thread");
+    }
+
+    #[test]
+    fn shared_pool_starts_with_no_workers() {
+        let entry = shared_pool_entry().expect("shared pool missing");
+        assert_eq!(
+            entry.live.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "shared pool spawned workers before any job arrived"
+        );
+        assert!(entry.size >= 1, "shared pool capacity vanished");
+    }
+
+    #[test]
+    fn shared_pool_worker_nested_spawn_join_completes() {
+        let workers = 3usize;
+        let gate: std::sync::Arc<(std::sync::Mutex<GateState>, std::sync::Condvar)> =
+            std::sync::Arc::new((std::sync::Mutex::new(GateState::default()), std::sync::Condvar::new()));
+        #[derive(Default)]
+        struct GateState {
+            blockers_started: usize,
+            release: bool,
+            outer_done: bool,
+            outer_ok: bool,
+        }
+        for _ in 0..(workers - 1) {
+            let gate = gate.clone();
+            let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let mut s = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                s.blockers_started += 1;
+                gate.1.notify_all();
+                while !s.release {
+                    s = gate.1.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+            });
+            assert!(submit_shared_job(job).is_ok(), "shared pool unavailable");
+        }
+        {
+            let mut s = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while s.blockers_started < workers - 1 {
+                let now = std::time::Instant::now();
+                assert!(now < deadline, "blockers did not start");
+                s = gate
+                    .1
+                    .wait_timeout(s, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        let outer_gate = gate.clone();
+        let outer: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let ok = unsafe {
+                let h = rnx_thread_spawn(worker, std::ptr::null_mut());
+                h > 0 && rnx_thread_join(h) == 42
+            };
+            let mut s = outer_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            s.outer_done = true;
+            s.outer_ok = ok;
+            outer_gate.1.notify_all();
+        });
+        assert!(submit_shared_job(outer).is_ok(), "shared pool unavailable");
+        {
+            let mut s = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !s.outer_done {
+                let now = std::time::Instant::now();
+                assert!(now < deadline, "nested spawn/join from pool worker deadlocked");
+                s = gate
+                    .1
+                    .wait_timeout(s, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            assert!(s.outer_ok, "nested spawn/join returned wrong value");
+            s.release = true;
+            gate.1.notify_all();
+        }
+    }
 }
 
 #[cfg(test)]
 mod sync_tests {
     use super::*;
+
+    #[test]
+    fn sharded_registries_parallel_balance() {
+        const THREADS: usize = 8;
+        const ITERS: usize = 400;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                s.spawn(move || unsafe {
+                    for i in 0..ITERS {
+                        let addr = 0x7200_0000_0000usize + t * 0x10_0000 + i * 8;
+                        live_task_insert(addr);
+                        assert!(live_task_contains(addr));
+                        assert!(live_task_remove(addr));
+                        assert!(!live_task_contains(addr));
+                        assert!(!live_task_remove(addr));
+
+                        let (id, slot) = thread_alloc();
+                        assert!(std::sync::Arc::ptr_eq(&thread_take(id).expect("slot missing"), &slot));
+                        assert!(thread_take(id).is_none());
+
+                        let handle = -800_000_000i64 - (t as i64) * 1_000_000 - i as i64;
+                        assert_eq!(rnx_thread_join_val(handle), 0);
+                        let err = rnx_thread_join_err(handle);
+                        assert!(!err.is_null());
+                        assert!(!native_str(err).is_empty());
+                        rnx_release_str(err);
+                        let err2 = rnx_thread_join_err(handle);
+                        assert!(native_str(err2).is_empty());
+                        rnx_release_str(err2);
+
+                        let pool_id = -900_000_000i64 - (t as i64) * 1_000_000 - i as i64;
+                        let entry = std::sync::Arc::new(ThreadPoolEntry {
+                            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                            work_cv: std::sync::Condvar::new(),
+                            done_cv: std::sync::Condvar::new(),
+                            active: std::sync::atomic::AtomicUsize::new(0),
+                            live: std::sync::atomic::AtomicUsize::new(0),
+                            shutdown: std::sync::atomic::AtomicBool::new(false),
+                            workers: std::sync::Mutex::new(Vec::new()),
+                            size: 1,
+                        });
+                        sync_pool_shard(pool_id)
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(pool_id, entry.clone());
+                        assert!(pool_check(pool_id).is_ok());
+                        assert!(std::sync::Arc::ptr_eq(&pool_entry(pool_id), &entry));
+                        let removed = sync_pool_shard(pool_id)
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&pool_id);
+                        assert!(std::sync::Arc::ptr_eq(&removed.expect("pool missing"), &entry));
+                        assert!(pool_check(pool_id).is_err());
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn atomic_ops() {
@@ -2020,5 +2659,203 @@ mod sync_tests {
             rnx_release_array(a, 8, None);
             rnx_release_array(back as *mut u8, 8, None);
         }
+    }
+
+    #[test]
+    fn root_words_snapshot_sync_registries() {
+        unsafe {
+            rnx_sync_channel_send(9400, 777);
+            let roots = heap_root_words_sync();
+            assert!(roots.contains(&777usize), "raw channel word missing: {roots:x?}");
+            assert_eq!(rnx_sync_channel_try_recv(9400), 777);
+            assert!(!heap_root_words_sync().contains(&777usize), "received word kept");
+            let s = alloc_str("hi");
+            rnx_sync_channel_send_str(9400, s);
+            assert!(
+                heap_root_words_sync().contains(&(s as usize)),
+                "heap channel word missing"
+            );
+            let got = rnx_sync_channel_recv(9400);
+            rnx_any_release(got as u64);
+            rnx_release_str(s);
+            assert!(!heap_root_words_sync().contains(&(s as usize)), "received heap word kept");
+            assert_eq!(rnx_thread_join_val(-940_000), 0);
+            assert!(
+                !heap_root_words_sync().contains(&((-940_000i64) as usize)),
+                "thread outcome handle kept as root"
+            );
+            let err = rnx_thread_join_err(-940_000);
+            rnx_release_str(err);
+        }
+        let (id, slot) = thread_alloc();
+        thread_complete(&slot, 0x7500_0001, None);
+        assert!(
+            heap_root_words_sync().contains(&0x7500_0001usize),
+            "thread slot word missing"
+        );
+        assert!(thread_take(id).is_some());
+        assert!(
+            !heap_root_words_sync().contains(&0x7500_0001usize),
+            "taken thread slot word kept"
+        );
+        let pool_id = -940_000_001i64;
+        let entry = std::sync::Arc::new(ThreadPoolEntry {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            work_cv: std::sync::Condvar::new(),
+            done_cv: std::sync::Condvar::new(),
+            active: std::sync::atomic::AtomicUsize::new(0),
+            live: std::sync::atomic::AtomicUsize::new(0),
+            shutdown: std::sync::atomic::AtomicBool::new(false),
+            workers: std::sync::Mutex::new(Vec::new()),
+            size: 1,
+        });
+        sync_pool_shard(pool_id)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pool_id, entry.clone());
+        let tb = task_box_new(2);
+        task_complete_pub(&tb, 2, 0x7600_0002, None);
+        pool_push_task(
+            &entry,
+            PoolTask {
+                target: PoolTarget::Closure { bbox: 0x7300_0003 },
+                call: PoolCall::Once { arg: 0x7400_0004, has_arg: true },
+                result: Some(tb.clone()),
+                ret_tag: 2,
+                _residency: JitResidency::enter(0),
+            },
+        );
+        pool_push_task(
+            &entry,
+            PoolTask {
+                target: PoolTarget::Native(0x7700_0006),
+                call: PoolCall::Range { start: 0x7700_0005, end: 0x7700_0007 },
+                result: None,
+                ret_tag: 0,
+                _residency: JitResidency::enter(0),
+            },
+        );
+        let roots = heap_root_words_sync();
+        assert!(roots.contains(&0x7300_0003usize), "pool bbox missing: {roots:x?}");
+        assert!(roots.contains(&0x7400_0004usize), "pool arg missing: {roots:x?}");
+        assert!(roots.contains(&0x7600_0002usize), "pool taskbox payload missing: {roots:x?}");
+        assert!(!roots.contains(&0x7700_0005usize), "range start kept: {roots:x?}");
+        assert!(!roots.contains(&0x7700_0006usize), "native entry kept: {roots:x?}");
+        assert!(!roots.contains(&0x7700_0007usize), "range end kept: {roots:x?}");
+        {
+            let mut q = entry.queue.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(q.pop_front().is_some());
+            assert!(q.pop_front().is_some());
+        }
+        sync_pool_shard(pool_id)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pool_id);
+        drop(tb);
+        let roots = heap_root_words_sync();
+        assert!(!roots.contains(&0x7300_0003usize), "popped bbox kept: {roots:x?}");
+        assert!(!roots.contains(&0x7400_0004usize), "popped arg kept: {roots:x?}");
+        assert!(!roots.contains(&0x7600_0002usize), "popped payload kept: {roots:x?}");
+        let tb2 = task_box_new(3);
+        let handle = task_box_handle(&tb2);
+        let haddr = handle as usize;
+        task_complete_pub(&tb2, 3, 0x7600_0010, None);
+        let roots = heap_root_words_sync();
+        assert!(roots.contains(&0x7600_0010usize), "live payload missing: {roots:x?}");
+        assert!(!roots.contains(&haddr), "live task addr kept as root: {roots:x?}");
+        assert!(live_task_remove(haddr));
+        drop(unsafe { std::sync::Arc::from_raw(handle as *const TaskBox) });
+        drop(tb2);
+        assert!(
+            !heap_root_words_sync().contains(&0x7600_0010usize),
+            "removed live payload kept"
+        );
+    }
+
+    #[test]
+    fn root_words_snapshot_during_concurrent_insert_remove() {
+        const BASE: usize = 0x7300_0000_0000;
+        let inserted: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<usize>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let inserted = std::sync::Arc::clone(&inserted);
+                s.spawn(move || unsafe {
+                    let cid = 9600 + t as i64;
+                    let pool_id = -950_000_000i64 - (t as i64) * 1_000_000;
+                    let entry = std::sync::Arc::new(ThreadPoolEntry {
+                        queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                        work_cv: std::sync::Condvar::new(),
+                        done_cv: std::sync::Condvar::new(),
+                        active: std::sync::atomic::AtomicUsize::new(0),
+                        live: std::sync::atomic::AtomicUsize::new(0),
+                        shutdown: std::sync::atomic::AtomicBool::new(false),
+                        workers: std::sync::Mutex::new(Vec::new()),
+                        size: 1,
+                    });
+                    sync_pool_shard(pool_id)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(pool_id, entry.clone());
+                    for i in 0..200usize {
+                        let off = t * 0x10_0000 + i * 16;
+                        let raw = 512 + t * 400 + i;
+                        inserted.lock().unwrap_or_else(|e| e.into_inner()).insert(raw);
+                        rnx_sync_channel_send(cid, raw as i64);
+                        let _ = rnx_sync_channel_try_recv(cid);
+                        let bbox = BASE + off;
+                        let arg = 0x7400_0000_0000 + off;
+                        let payload = 0x7600_0000_0000 + off;
+                        let live_payload = 0x7600_0000_0000 + 0x8000_0000 + off;
+                        let slotval = 0x7500_0000_0000 + off;
+                        {
+                            let mut set = inserted.lock().unwrap_or_else(|e| e.into_inner());
+                            set.insert(bbox);
+                            set.insert(arg);
+                            set.insert(payload);
+                            set.insert(live_payload);
+                            set.insert(slotval);
+                        }
+                        let tb = task_box_new(2);
+                        task_complete_pub(&tb, 2, payload as u64, None);
+                        pool_push_task(
+                            &entry,
+                            PoolTask {
+                                target: PoolTarget::Closure { bbox },
+                                call: PoolCall::Once { arg: arg as i64, has_arg: true },
+                                result: Some(tb.clone()),
+                                ret_tag: 2,
+                                _residency: JitResidency::enter(0),
+                            },
+                        );
+                        let popped = entry.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                        drop(popped);
+                        drop(tb);
+                        let (tid, slot) = thread_alloc();
+                        thread_complete(&slot, slotval as u64, None);
+                        assert!(thread_take(tid).is_some());
+                        let tb2 = task_box_new(3);
+                        let handle = task_box_handle(&tb2);
+                        task_complete_pub(&tb2, 3, live_payload as u64, None);
+                        assert!(live_task_remove(handle as usize));
+                        drop(std::sync::Arc::from_raw(handle as *const TaskBox));
+                        drop(tb2);
+                    }
+                    sync_pool_shard(pool_id)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&pool_id);
+                });
+            }
+            for _ in 0..300 {
+                let roots = heap_root_words_sync();
+                let set = inserted.lock().unwrap_or_else(|e| e.into_inner());
+                for &w in roots.iter().filter(|&&w| {
+                    (BASE..0x7700_0000_0000).contains(&w) || (512..4096).contains(&w)
+                }) {
+                    assert!(set.contains(&w), "snapshot word {w:#x} was never inserted");
+                }
+            }
+        });
     }
 }

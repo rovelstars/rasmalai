@@ -2,6 +2,7 @@ use diagnostics::{Code, Diagnostic, Span};
 use frontend::macros::{ComptimeRunner, ComptimeValue, CALL_DEPTH_MAX, FUEL_STEPS};
 use lir::instr::{CallTarget, Instr, Module};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::machine::{ExecError, Machine};
 use crate::value::Value;
@@ -44,23 +45,23 @@ fn denied_name(name: &str) -> bool {
 
 pub struct InterpComptime {
     lir: Module,
-    comptime_lir_names: BTreeSet<String>,
-    suffix_index: BTreeMap<String, Option<String>>,
+    comptime_lir_names: BTreeSet<Arc<str>>,
+    suffix_index: BTreeMap<Arc<str>, Option<Arc<str>>>,
     sandbox_errors: BTreeMap<usize, Diagnostic>,
 }
 
-fn build_suffix_index(module: &Module) -> BTreeMap<String, Option<String>> {
-    let mut index: BTreeMap<String, Option<String>> = BTreeMap::new();
+fn build_suffix_index(module: &Module) -> BTreeMap<Arc<str>, Option<Arc<str>>> {
+    let mut index: BTreeMap<Arc<str>, Option<Arc<str>>> = BTreeMap::new();
     for key in module.fn_index.keys() {
-        let mut rest = key.as_str();
+        let mut rest = &**key;
         while let Some(pos) = rest.find('.') {
             let suffix = &rest[pos + 1..];
             match index.get(suffix) {
                 None => {
-                    index.insert(suffix.to_string(), Some(key.clone()));
+                    index.insert(Arc::from(suffix), Some(key.clone()));
                 }
-                Some(Some(existing)) if existing != key => {
-                    index.insert(suffix.to_string(), None);
+                Some(Some(existing)) if &**existing != &**key => {
+                    index.insert(Arc::from(suffix), None);
                 }
                 _ => {}
             }
@@ -70,19 +71,19 @@ fn build_suffix_index(module: &Module) -> BTreeMap<String, Option<String>> {
     index
 }
 
-fn lir_name_for(module: &Module, suffix_index: &BTreeMap<String, Option<String>>, name: &str) -> Option<String> {
-    if module.fn_index.contains_key(name) {
-        return Some(name.to_string());
+fn lir_name_for(module: &Module, suffix_index: &BTreeMap<Arc<str>, Option<Arc<str>>>, name: &str) -> Option<Arc<str>> {
+    if let Some((key, _)) = module.fn_index.get_key_value(name) {
+        return Some(key.clone());
     }
     suffix_index.get(name).cloned().flatten()
 }
 
 impl InterpComptime {
     pub fn build(module: &frontend::ast::Module) -> Result<Option<InterpComptime>, Diagnostic> {
-        let mut names: Vec<String> = Vec::new();
-        for decl in &module.decls {
+        let mut names: Vec<Arc<str>> = Vec::new();
+        for decl in module.decls.iter() {
             if let frontend::ast::Decl::Fn(f) = &decl.node {
-                if f.attrs.iter().any(|a| a.name == "CompTime") {
+                if f.attrs.iter().any(|a| &*a.name == "CompTime") {
                     names.push(f.name.clone());
                 }
             }
@@ -91,18 +92,18 @@ impl InterpComptime {
             return Ok(None);
         }
         let snapshot = frontend::ast::Module {
-            inner_attrs: Vec::new(),
-            decls: module
+            inner_attrs: std::sync::Arc::from(Vec::new()),
+            decls: std::sync::Arc::from(module
                 .decls
                 .iter()
                 .filter(|d| match &d.node {
-                    frontend::ast::Decl::Fn(f) => f.attrs.iter().any(|a| a.name == "CompTime"),
+                    frontend::ast::Decl::Fn(f) => f.attrs.iter().any(|a| &*a.name == "CompTime"),
                     _ => false,
                 })
                 .cloned()
-                .collect(),
-            docs: String::new(),
-            warnings: Vec::new(),
+                .collect::<Vec<_>>()),
+            docs: std::sync::Arc::from(""),
+            warnings: std::sync::Arc::from(Vec::new()),
             explicit_std_collections: false,
         };
         let lir = lir::lower::lower(&snapshot).map_err(|e| {
@@ -127,7 +128,7 @@ impl InterpComptime {
         };
         let zero = Span { start: 0, end: 0 };
         for lir_name in &comptime_lir_names {
-            if let Some(&fi) = interp.lir.fn_index.get(lir_name)
+            if let Some(&fi) = interp.lir.fn_index.get(&**lir_name)
                 && let Err(e) = interp.sandbox_check(lir_name, zero)
             {
                 interp.sandbox_errors.insert(fi, e);
@@ -167,7 +168,7 @@ impl InterpComptime {
         use_span: Span,
     ) -> Result<(), Diagnostic> {
         let target = match ins {
-            Instr::Call { target, .. } => target,
+            Instr::Call(call) => &call.target,
             _ => return Ok(()),
         };
         match target {
@@ -200,7 +201,7 @@ impl InterpComptime {
             }
             CallTarget::Fn(i) => {
                 let name = self.lir.functions[*i].name.clone();
-                if !self.comptime_lir_names.contains(&name) {
+                if !self.comptime_lir_names.contains(&*name) {
                     return Err(Diagnostic::new(
                         Code::E122,
                         format!("comptime fn calls non-comptime `{name}`"),
@@ -247,7 +248,7 @@ impl InterpComptime {
             ComptimeValue::Int(i) => Value::Int(*i),
             ComptimeValue::Float(f) => Value::Float(*f, lir::instr::FloatKind::Strict),
             ComptimeValue::Bool(b) => Value::Bool(*b),
-            ComptimeValue::Str(s) => Value::Str(s.clone()),
+            ComptimeValue::Str(s) => Value::Str(Arc::from(s.as_str())),
             ComptimeValue::Array(items) => {
                 let elems: Vec<Value> =
                     items.iter().map(|i| self.encode(machine, i)).collect();
@@ -261,7 +262,7 @@ impl InterpComptime {
             Value::Int(i) => Ok(ComptimeValue::Int(*i)),
             Value::Float(f, _) => Ok(ComptimeValue::Float(*f)),
             Value::Bool(b) => Ok(ComptimeValue::Bool(*b)),
-            Value::Str(s) => Ok(ComptimeValue::Str(s.clone())),
+            Value::Str(s) => Ok(ComptimeValue::Str(s.to_string())),
             Value::Null => Err("null is not a comptime value".to_string()),
             Value::Array { id } => {
                 let elems: Option<Vec<Value>> =
@@ -298,7 +299,7 @@ impl ComptimeRunner for InterpComptime {
             )
             .with_span(use_span));
         };
-        if let Some(&fi) = self.lir.fn_index.get(&lir_name)
+        if let Some(&fi) = self.lir.fn_index.get(&*lir_name)
             && let Some(stored) = self.sandbox_errors.get(&fi)
         {
             return Err(stored.clone().with_span(use_span));

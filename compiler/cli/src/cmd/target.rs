@@ -7,7 +7,7 @@ struct TargetRow {
     triple: String,
     tier: String,
     object: String,
-    capabilities: Vec<String>,
+    facilities: Vec<String>,
     pack: String,
 }
 
@@ -17,8 +17,8 @@ pub(super) fn run_target(action: cli::args::TargetAction) {
     }
 }
 
-fn pack_column(installed: &BTreeMap<String, String>, triple: &str) -> String {
-    match installed.get(triple) {
+fn pack_column(installed: &BTreeMap<String, String>, target: &Target) -> String {
+    match installed.get(&target.triple) {
         Some(digest) => {
             let prefix: String = digest.chars().take(15).collect();
             format!("installed {prefix}")
@@ -42,12 +42,12 @@ fn run_list(json: bool, tier: Option<u8>) {
             triple: target.triple.clone(),
             tier: target.tier.as_str().to_string(),
             object: target.object.as_str().to_string(),
-            capabilities: target
-                .capabilities
+            facilities: target
+                .facilities
                 .iter()
-                .map(|capability| capability.as_str().to_string())
+                .map(|facility| facility.as_str().to_string())
                 .collect(),
-            pack: pack_column(&installed, &target.triple),
+            pack: pack_column(&installed, target),
         })
         .collect();
     if json {
@@ -73,7 +73,7 @@ fn run_list(json: bool, tier: Option<u8>) {
         .unwrap_or(0)
         .max("OBJECT".len());
     println!(
-        "{:<triple_width$}  {:<4}  {:<object_width$}  CAPABILITIES  PACK",
+        "{:<triple_width$}  {:<4}  {:<object_width$}  FACILITIES  PACK",
         "TRIPLE", "TIER", "OBJECT"
     );
     for row in &rows {
@@ -82,7 +82,7 @@ fn run_list(json: bool, tier: Option<u8>) {
             row.triple,
             row.tier,
             row.object,
-            row.capabilities.join(","),
+            row.facilities.join(","),
             row.pack
         );
     }

@@ -141,7 +141,7 @@ fn app_ui_frame_body_edit_hot_swaps_under_dev() {
     std::fs::create_dir_all(app.join("src")).unwrap();
     std::fs::write(
         app.join("Project.config"),
-        "export default {\n    project: { name: \"app-dev-hmr-ui\", version: \"0.1.0\" },\n    entries: { main: \"src/main.rnx\" },\n    permissions: [\"term:write\", \"unsafe:ffi\", \"unsafe:raw_memory\"]\n}\n",
+        "export default {\n    project: { name: \"app-dev-hmr-ui\", version: \"0.1.0\" },\n    entries: { main: \"src/main.rnx\" },\n    permissions: [\"term:write\", \"c-ffi:rnx_rust_bridge\", \"raw-pointers\"]\n}\n",
     )
     .unwrap();
     let main = app.join("src/main.rnx");

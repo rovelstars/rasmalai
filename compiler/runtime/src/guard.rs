@@ -10,11 +10,8 @@ const ALT_STACK_SIZE: usize = 8 * 1024;
 const GUARD_ZONE_BYTES: usize = 64 * 1024;
 
 #[cfg(unix)]
-const ALT_ZERO: Cell<u8> = Cell::new(0);
-
-#[cfg(unix)]
 thread_local! {
-    static ALT_STACK: [Cell<u8>; ALT_STACK_SIZE] = [ALT_ZERO; ALT_STACK_SIZE];
+    static ALT_STACK: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
     static BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static THREAD_READY: Cell<bool> = const { Cell::new(false) };
 }
@@ -42,18 +39,38 @@ pub fn guard_thread_init() {
 
 #[cfg(unix)]
 fn install_altstack() {
-    // The handler only reads TLS bounds, writes a fixed message, and exits,
-    // so its frame is far under this size. Platforms whose SIGSTKSZ minimum
-    // exceeds the buffer skip the alt stack instead of under-provisioning it.
+    // The buffer lives on the heap, not in TLS: an 8 KiB thread_local array
+    // inflates the PT_TLS template every thread copies, while the heap pages
+    // stay untouched until a fault actually lands here. The kernel signal
+    // frame alone (measured ~3 KiB on AVX-512 hosts, delivery floor ~6 KiB)
+    // dwarfs the handler's own frames (~24 B each for guard_handler and
+    // write_all), so the starting size keeps the old 8 KiB and grows on
+    // ENOMEM for hosts whose extended CPU state needs a larger frame.
     if (libc::SIGSTKSZ as usize) > ALT_STACK_SIZE {
         return;
     }
     ALT_STACK.with(|stack| {
-        let mut ss: libc::stack_t = unsafe { std::mem::zeroed() };
-        ss.ss_sp = stack.as_ptr() as *mut libc::c_void;
-        ss.ss_size = ALT_STACK_SIZE;
-        unsafe {
-            libc::sigaltstack(&ss, std::ptr::null_mut());
+        let mut slot = stack.borrow_mut();
+        let mut size = ALT_STACK_SIZE;
+        loop {
+            let mut buf = Vec::new();
+            if buf.try_reserve_exact(size).is_err() {
+                return;
+            }
+            buf.resize(size, 0);
+            let mut ss: libc::stack_t = unsafe { std::mem::zeroed() };
+            ss.ss_sp = buf.as_mut_ptr() as *mut libc::c_void;
+            ss.ss_size = buf.len();
+            let rc = unsafe { libc::sigaltstack(&ss, std::ptr::null_mut()) };
+            if rc == 0 {
+                *slot = Some(buf);
+                return;
+            }
+            let too_small = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM);
+            if !too_small || size >= 64 * 1024 {
+                return;
+            }
+            size *= 2;
         }
     });
 }

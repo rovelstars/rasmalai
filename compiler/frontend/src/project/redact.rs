@@ -1,4 +1,5 @@
 use diagnostics::{Code, Diagnostic};
+use std::borrow::Cow;
 
 pub const REDACTED_VERSION: &str = "0.0.0-published";
 
@@ -48,33 +49,57 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn peek_key(&mut self) -> Option<(String, usize, usize)> {
+    fn peek_key(&mut self) -> Option<(Cow<'a, str>, usize, usize)> {
         self.skip_ws_comments();
         let start = self.pos;
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'"' {
-            self.pos += 1;
-            let mut key = String::new();
-            while self.pos < self.bytes.len() {
-                let b = self.bytes[self.pos];
-                if b == b'\\' {
-                    if self.pos + 1 < self.bytes.len() {
-                        key.push(self.bytes[self.pos + 1] as char);
-                        self.pos += 2;
-                        continue;
-                    }
+            let content_start = start + 1;
+            let mut i = content_start;
+            let mut simple = true;
+            loop {
+                if i >= self.bytes.len() {
                     return None;
                 }
+                let b = self.bytes[i];
+                if b == b'\\' {
+                    if i + 1 >= self.bytes.len() {
+                        return None;
+                    }
+                    simple = false;
+                    i += 2;
+                    continue;
+                }
                 if b == b'"' {
-                    self.pos += 1;
-                    return Some((key, start, self.pos));
+                    break;
                 }
                 if b < 0x20 {
                     return None;
                 }
-                key.push(b as char);
-                self.pos += 1;
+                if b >= 0x80 {
+                    simple = false;
+                }
+                i += 1;
             }
-            return None;
+            let end = i + 1;
+            if simple {
+                let key = std::str::from_utf8(&self.bytes[content_start..i]).ok()?;
+                self.pos = end;
+                return Some((Cow::Borrowed(key), start, end));
+            }
+            let mut key = String::new();
+            let mut j = content_start;
+            while j < i {
+                let b = self.bytes[j];
+                if b == b'\\' {
+                    key.push(self.bytes[j + 1] as char);
+                    j += 2;
+                    continue;
+                }
+                key.push(b as char);
+                j += 1;
+            }
+            self.pos = end;
+            return Some((Cow::Owned(key), start, end));
         }
         let mut end = self.pos;
         while end < self.bytes.len() && is_key_byte(self.bytes[end]) {
@@ -83,9 +108,9 @@ impl<'a> Scan<'a> {
         if end == start {
             return None;
         }
-        let key = std::str::from_utf8(&self.bytes[start..end]).ok()?.to_string();
+        let key = std::str::from_utf8(&self.bytes[start..end]).ok()?;
         self.pos = end;
-        Some((key, start, end))
+        Some((Cow::Borrowed(key), start, end))
     }
 
     fn eat(&mut self, b: u8) -> bool {
@@ -201,8 +226,9 @@ fn version_spans_in_project_table(text: &str) -> Result<Vec<(usize, usize)>, Dia
     let mut scan = Scan { bytes, pos: 0 };
     scan.skip_ws_comments();
     if let Some((k, _, _)) = scan.peek_key() {
-        if k == "export" {
-            if scan.peek_key().map(|(k, _, _)| k).unwrap_or_default() == "default" {
+        if &*k == "export" {
+            let second = scan.peek_key().map(|(k, _, _)| k).unwrap_or_default();
+            if &*second == "default" {
                 if !scan.eat(b'{') {
                     return Err(Diagnostic::new(
                         Code::E108,
@@ -242,7 +268,7 @@ fn version_spans_in_project_table(text: &str) -> Result<Vec<(usize, usize)>, Dia
                 "cannot redact Project.config: expected `:` after top-level key",
             ));
         }
-        if key == "project" {
+        if &*key == "project" {
             scan.skip_ws_comments();
             if scan.pos >= bytes.len() || bytes[scan.pos] != b'{' {
                 return Err(Diagnostic::new(
@@ -288,7 +314,7 @@ fn version_spans_in_project_table(text: &str) -> Result<Vec<(usize, usize)>, Dia
                 "cannot redact Project.config: expected `:` after `project` key",
             ));
         }
-        if key == "version" {
+        if &*key == "version" {
             let (s, e) = inner.string_span().ok_or_else(|| {
                 Diagnostic::new(Code::E108, "cannot redact Project.config: `version` must be a string")
             })?;
@@ -315,7 +341,12 @@ fn version_spans_in_project_table(text: &str) -> Result<Vec<(usize, usize)>, Dia
 
 fn replace_spans(text: &str, mut spans: Vec<(usize, usize)>, replacement: &str) -> String {
     spans.sort();
-    let mut out = String::with_capacity(text.len());
+    let replaced: usize = spans.iter().map(|(s, e)| e - s).sum();
+    let capacity = text
+        .len()
+        .saturating_sub(replaced)
+        .saturating_add(spans.len().saturating_mul(replacement.len() + 2));
+    let mut out = String::with_capacity(capacity);
     let mut cursor = 0usize;
     for (s, e) in spans {
         out.push_str(&text[cursor..s]);
@@ -336,7 +367,11 @@ pub fn redact_project_version(text: &str) -> Result<String, Diagnostic> {
 pub fn rehydrate_project_version(text: &str, version: &str) -> Result<String, Diagnostic> {
     let spans = version_spans_in_project_table(text)?;
     for (s, e) in &spans {
-        if &text[*s..*e] != format!("\"{REDACTED_VERSION}\"") {
+        if text[*s..*e]
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            != Some(REDACTED_VERSION)
+        {
             return Err(Diagnostic::new(
                 Code::E108,
                 "cannot rehydrate Project.config: version is not the published placeholder",
@@ -363,25 +398,6 @@ pub fn publish_facts(text: &str) -> Result<PublishFacts, Diagnostic> {
     let cfg = project.ok_or_else(|| {
         Diagnostic::new(Code::E108, "Project.config has no `project` table")
     })?;
-    let version = cfg.version.clone();
-    let name = cfg.name.clone();
-    let artifacts = cfg.artifacts.clone();
-    let mut registry_deps = Vec::new();
-    for (dep, spec) in &cfg.dependencies {
-        match spec {
-            super::DependencySpec::Semver { version, .. } => {
-                registry_deps.push((dep.clone(), version.clone()));
-            }
-            super::DependencySpec::Url { url, .. } => {
-                registry_deps.push((dep.clone(), url.clone()));
-            }
-            super::DependencySpec::Path { .. }
-            | super::DependencySpec::Git { .. }
-            | super::DependencySpec::Native { .. }
-            | super::DependencySpec::Rust { .. }
-            | super::DependencySpec::Alias { .. } => {}
-        }
-    }
     let redacted = redact_project_version(text)?;
     let (re_project, _) =
         super::parse_manifest(&redacted).map_err(|e| Diagnostic::new(Code::E108, e))?;
@@ -394,7 +410,7 @@ pub fn publish_facts(text: &str) -> Result<PublishFacts, Diagnostic> {
             "Project.config redaction missed the published version",
         ));
     }
-    if re_cfg.name != name {
+    if re_cfg.name != cfg.name {
         return Err(Diagnostic::new(
             Code::E108,
             "Project.config redaction changed the package name",
@@ -411,5 +427,27 @@ pub fn publish_facts(text: &str) -> Result<PublishFacts, Diagnostic> {
             "Project.config redaction changed the entries manifest",
         ));
     }
-    Ok(PublishFacts { name, version, redacted, registry_deps, artifacts })
+    let mut registry_deps = Vec::new();
+    for (dep, spec) in cfg.dependencies {
+        match spec {
+            super::DependencySpec::Semver { version, .. } => {
+                registry_deps.push((dep, version));
+            }
+            super::DependencySpec::Url { url, .. } => {
+                registry_deps.push((dep, url));
+            }
+            super::DependencySpec::Path { .. }
+            | super::DependencySpec::Git { .. }
+            | super::DependencySpec::Native { .. }
+            | super::DependencySpec::Rust { .. }
+            | super::DependencySpec::Alias { .. } => {}
+        }
+    }
+    Ok(PublishFacts {
+        name: cfg.name,
+        version: cfg.version,
+        redacted,
+        registry_deps,
+        artifacts: cfg.artifacts,
+    })
 }

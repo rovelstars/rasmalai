@@ -63,34 +63,57 @@ fn hex_byte(hi: u8, lo: u8) -> Result<u8, Diagnostic> {
     Ok((digit(hi)? << 4) | digit(lo)?)
 }
 
+fn for_each_digest_entry<'a>(
+    entries: impl IntoIterator<Item = (&'a str, u64, bool, &'a [String])>,
+    emit: &mut dyn FnMut(&[u8]),
+) -> Result<(), Diagnostic> {
+    for (name, size, dir, chunks) in entries {
+        let name = name.as_bytes();
+        emit(&(name.len() as u32).to_le_bytes());
+        emit(name);
+        emit(&size.to_le_bytes());
+        emit(&[if dir { 1 } else { 0 }]);
+        emit(&(chunks.len() as u32).to_le_bytes());
+        for h in chunks {
+            let raw = h.as_bytes();
+            if raw.len() != 64 {
+                return Err(Diagnostic::new(Code::E108, "manifest digest holds a malformed chunk hash"));
+            }
+            let mut decoded = [0u8; 32];
+            for i in 0..32 {
+                decoded[i] = hex_byte(raw[2 * i], raw[2 * i + 1])?;
+            }
+            emit(&decoded);
+        }
+    }
+    Ok(())
+}
+
 // The version identity: sha256 over the canonical entry bytes, one entry
 // after the other in stored order. Byte-identical with the registry
 // server's `manifestDigestBytes` (`website/src/lib/server/chunks.ts`);
 // the golden vectors in both test suites pin the encoding.
 pub fn manifest_digest_bytes(entries: &[DigestEntry]) -> Result<Vec<u8>, Diagnostic> {
     let mut out = Vec::new();
-    for e in entries {
-        let name = e.name.as_bytes();
-        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        out.extend_from_slice(name);
-        out.extend_from_slice(&e.size.to_le_bytes());
-        out.push(if e.dir { 1 } else { 0 });
-        out.extend_from_slice(&(e.chunks.len() as u32).to_le_bytes());
-        for h in &e.chunks {
-            let raw = h.as_bytes();
-            if raw.len() != 64 {
-                return Err(Diagnostic::new(Code::E108, "manifest digest holds a malformed chunk hash"));
-            }
-            for i in 0..32 {
-                out.push(hex_byte(raw[2 * i], raw[2 * i + 1])?);
-            }
-        }
-    }
+    let mut emit = |bytes: &[u8]| out.extend_from_slice(bytes);
+    for_each_digest_entry(
+        entries.iter().map(|e| (e.name.as_str(), e.size, e.dir, e.chunks.as_slice())),
+        &mut emit,
+    )?;
     Ok(out)
 }
 
 pub fn manifest_digest_hex(entries: &[DigestEntry]) -> Result<String, Diagnostic> {
     Ok(Sha256::hexdigest(&manifest_digest_bytes(entries)?))
+}
+
+pub fn manifest_digest_hex_borrowed(
+    entries: &[(&str, u64, bool, &[String])],
+) -> Result<String, Diagnostic> {
+    let mut h = Sha256::new();
+    let mut emit = |bytes: &[u8]| h.update(bytes);
+    for_each_digest_entry(entries.iter().copied(), &mut emit)?;
+    Ok(hex_of(&h.finish()))
 }
 
 fn rel_unix(root: &Path, path: &Path) -> Option<String> {
@@ -229,12 +252,58 @@ mod tests {
         let bad = DigestEntry { name: "a.txt".to_string(), size: 5, dir: false, chunks: vec!["zz".repeat(32)] };
         assert!(manifest_digest_hex(&[bad]).is_err());
     }
+
+    #[test]
+    fn manifest_digest_borrowed_matches_owned() {
+        let owned = vec![
+            DigestEntry { name: "Project.config".to_string(), size: 7, dir: false, chunks: vec!["ab".repeat(32)] },
+            DigestEntry {
+                name: "src/main.rnx".to_string(),
+                size: 3,
+                dir: false,
+                chunks: vec!["CD".repeat(32), "ef".repeat(32)],
+            },
+            DigestEntry { name: "b/".to_string(), size: 0, dir: true, chunks: vec![] },
+            DigestEntry {
+                name: "src/\u{fc}\u{ef}e.rnx".to_string(),
+                size: 5,
+                dir: false,
+                chunks: vec!["00".repeat(32)],
+            },
+        ];
+        let borrowed: Vec<(&str, u64, bool, &[String])> =
+            owned.iter().map(|e| (e.name.as_str(), e.size, e.dir, e.chunks.as_slice())).collect();
+        assert_eq!(manifest_digest_hex_borrowed(&borrowed).unwrap(), manifest_digest_hex(&owned).unwrap());
+        assert_eq!(manifest_digest_hex_borrowed(&[]).unwrap(), manifest_digest_hex(&[]).unwrap());
+        let bad_owned = vec![DigestEntry {
+            name: "a.txt".to_string(),
+            size: 5,
+            dir: false,
+            chunks: vec!["zz".repeat(32)],
+        }];
+        let bad_borrowed: Vec<(&str, u64, bool, &[String])> =
+            bad_owned.iter().map(|e| (e.name.as_str(), e.size, e.dir, e.chunks.as_slice())).collect();
+        assert!(manifest_digest_hex(&bad_owned).is_err());
+        assert!(manifest_digest_hex_borrowed(&bad_borrowed).is_err());
+        let short_owned = vec![DigestEntry {
+            name: "a.txt".to_string(),
+            size: 5,
+            dir: false,
+            chunks: vec!["ab".repeat(31)],
+        }];
+        let short_borrowed: Vec<(&str, u64, bool, &[String])> =
+            short_owned.iter().map(|e| (e.name.as_str(), e.size, e.dir, e.chunks.as_slice())).collect();
+        assert!(manifest_digest_hex(&short_owned).is_err());
+        assert!(manifest_digest_hex_borrowed(&short_borrowed).is_err());
+    }
 }
 
+#[cfg(test)]
 fn one_data() -> DigestEntry {
     DigestEntry { name: "a.txt".to_string(), size: 5, dir: false, chunks: vec!["00".repeat(32)] }
 }
 
+#[cfg(test)]
 fn two_data() -> DigestEntry {
     DigestEntry { name: "b/".to_string(), size: 0, dir: true, chunks: vec![] }
 }

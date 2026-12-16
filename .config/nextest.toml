@@ -1,8 +1,14 @@
 # Nextest configuration for the Rasmalai workspace.
 #
-# CI runs `cargo nextest run --profile ci --cargo-profile release`, split
-# into four hash partitions on main and one on pull requests. Local runs
-# should use the same profile: `cargo nextest run --profile ci --workspace`.
+# CI runs `cargo nextest run --profile ci --cargo-profile ci-test`, split
+# by package group on main (frontend/core/backends/cli1-4, hash:1/1 within
+# each group) and one affected-tests job on pull requests. (`ci` here is
+# the nextest profile; `ci-test` is the Cargo profile. They are separate
+# knobs that happen to share a prefix.) ci-test inherits release but sets
+# lto = false and debug = 0 in the root Cargo.toml, so test binaries skip
+# the ThinLTO link cost the shipped release binaries pay. Local runs
+# should use the same profile: `cargo nextest run --profile ci --workspace
+# --cargo-profile ci-test`.
 #
 # Design rules for this file:
 # - `fail-fast = false` preserves the old `--no-fail-fast` semantics: every
@@ -31,7 +37,7 @@ setup = "test-env"
 # set but miss their deadlines when the whole workspace runs in one process,
 # because every `rust:` test queues on the shared bridge Cargo lock. Run them
 # separately with:
-#   cargo nextest run --profile hmr --cargo-profile release -p cli \
+#   cargo nextest run --profile hmr --cargo-profile ci-test -p cli \
 #     --test rust_dev_hmr --test app_dev_hmr_ui
 # An explicit filter on the command line overrides this default.
 default-filter = "not (binary(rust_dev_hmr) | binary(app_dev_hmr_ui))"
@@ -42,9 +48,10 @@ default-filter = "not (binary(rust_dev_hmr) | binary(app_dev_hmr_ui))"
 # this cap versus 513s uncapped. Nextest itself still runs at num-cpus.
 # RNX_TEST_CARGO_JOBS overrides the computed value.
 # Bridge LTO in validation stays thin; an explicit RNX_RUST_LTO_MODE wins.
-# Cargo LTO for test binaries is separate and is set by the caller because
-# NEXTEST_ENV only reaches test processes, not the Cargo build. CI sets
-# CARGO_PROFILE_RELEASE_LTO=off: a clean build measured 48s versus 732s with
+# Cargo LTO for test binaries is separate and is set by the Cargo profile,
+# not the caller: --cargo-profile ci-test (lto = false, debug = 0) replaces
+# the old CARGO_PROFILE_RELEASE_LTO=off env override CI used to carry. The
+# measurement behind it stands: a clean build took 48s versus 732s with
 # ThinLTO. Consumer `rnx build` defaults to fat LTO for the final release
 # artifact, and dev builds have no LTO.
 fail-fast = false
@@ -55,20 +62,19 @@ fail-fast = false
 slow-timeout = { period = "15m", terminate-after = 1 }
 retries = 0
 
-# Rust-bridge tests each start their own Cargo build and share one bridge
-# target cache. Parallel runs prune each other's artifacts, causing missing
-# staticlib assertions, SIGABRT on dlopen, and a 900s timeout in CI. Serialize
-# every app_* and rust_* binary, not just the ones that failed first.
-[[profile.ci.overrides]]
-filter = 'binary(/^(app_|rust_|cpu_rust_backend|dev_bridge_autobuild)/)'
-test-group = "serial"
+# Rust-bridge tests share the global bridge caches. Bridge builds hold a
+# process lease for their full key, package key, and wrapper, surface, and
+# build digests, prune only under the shared target lock, and delete cache
+# trees by trash rename, so parallel test processes cannot evict an active
+# build. This was verified with repeated parallel runs of the bridge suite
+# (binary rust_cli_serial) before the old serial test-group was removed.
 
 # Local fast loop (tools/test-local.sh only, never CI): same semantics
-# as `ci` above (no fail-fast, no retries, same serial bridge group,
-# same hmr exclusion) but the default cargo profile is dev (opt-level
-# 2, line-table debuginfo, lld via .cargo/config.toml), so a warm
-# incremental run does not pay release link costs. The release `ci`
-# profile remains the gate; do not merge the two.
+# as `ci` above (no fail-fast, no retries, same hmr exclusion) but the
+# default cargo profile is dev (opt-level 2, line-table debuginfo, lld
+# via .cargo/config.toml), so a warm incremental run does not pay release
+# link costs. The release `ci` profile remains the gate; do not merge
+# the two.
 [profile.local]
 default-filter = "not (binary(rust_dev_hmr) | binary(app_dev_hmr_ui))"
 fail-fast = false
@@ -78,10 +84,6 @@ retries = 0
 [[profile.local.scripts]]
 filter = "all()"
 setup = "test-env"
-
-[[profile.local.overrides]]
-filter = 'binary(/^(app_|rust_|cpu_rust_backend|dev_bridge_autobuild)/)'
-test-group = "serial"
 
 [profile.hmr]
 fail-fast = false

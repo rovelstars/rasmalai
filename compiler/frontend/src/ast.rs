@@ -1,4 +1,5 @@
 use diagnostics::{Diagnostic, Span};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug)]
 pub struct Spanned<T> {
@@ -10,22 +11,34 @@ pub fn sp<T>(node: T, span: Span) -> Spanned<T> {
     Spanned { node, span }
 }
 
+// Shared empty docs: undocumented decls bump instead of allocating.
+pub fn empty_docs() -> Arc<str> {
+    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::from("")).clone()
+}
+
 #[derive(Clone, Debug)]
 pub struct Module {
-    pub inner_attrs: Vec<Attr>,
-    pub decls: Vec<Spanned<Decl>>,
-    pub docs: String,
-    pub warnings: Vec<Diagnostic>,
+    pub inner_attrs: Arc<[Attr]>,
+    pub decls: Arc<[Arc<Spanned<Decl>>]>,
+    pub docs: Arc<str>,
+    pub warnings: Arc<[Diagnostic]>,
     // The prelude re-exports @std/io, so std.collections can be in the
     // merged module without an explicit import. Map literals keep their
     // explicit-import contract through this flag.
     pub explicit_std_collections: bool,
 }
 
+impl Module {
+    pub fn decl_at_mut(&mut self, idx: usize) -> &mut Spanned<Decl> {
+        Arc::make_mut(&mut Arc::make_mut(&mut self.decls)[idx])
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Attr {
     pub inner: bool,
-    pub name: String,
+    pub name: Arc<str>,
     pub args: Vec<Spanned<Expr>>,
     pub span: Span,
 }
@@ -43,64 +56,64 @@ pub type Access = Visibility;
 pub enum Decl {
     Class {
         access: Access,
-        name: String,
-        type_params: Vec<String>,
+        name: Arc<str>,
+        type_params: Vec<Arc<str>>,
         extends: Option<Type>,
         with: Vec<Type>,
         members: Vec<Spanned<ClassMember>>,
         attrs: Vec<Attr>,
-        docs: String,
+        docs: Arc<str>,
     },
     Struct {
         access: Access,
-        name: String,
-        type_params: Vec<String>,
+        name: Arc<str>,
+        type_params: Vec<Arc<str>>,
         members: Vec<Spanned<ClassMember>>,
         attrs: Vec<Attr>,
-        docs: String,
+        docs: Arc<str>,
     },
     Trait {
         access: Access,
-        name: String,
+        name: Arc<str>,
         members: Vec<Spanned<ClassMember>>,
-        docs: String,
+        docs: Arc<str>,
     },
     Interface {
         access: Access,
-        name: String,
-        type_params: Vec<String>,
+        name: Arc<str>,
+        type_params: Vec<Arc<str>>,
         members: Vec<Spanned<ClassMember>>,
-        docs: String,
+        docs: Arc<str>,
     },
     Extension {
         access: Access,
         target: Type,
         members: Vec<Spanned<ClassMember>>,
-        docs: String,
+        docs: Arc<str>,
     },
     Enum {
         access: Access,
-        name: String,
-        type_params: Vec<String>,
+        name: Arc<str>,
+        type_params: Vec<Arc<str>>,
         members: Vec<EnumMember>,
         attrs: Vec<Attr>,
-        docs: String,
+        docs: Arc<str>,
     },
     Record {
         access: Access,
-        name: String,
-        type_params: Vec<String>,
+        name: Arc<str>,
+        type_params: Vec<Arc<str>>,
         fields: Vec<RecordField>,
         attrs: Vec<Attr>,
-        docs: String,
+        docs: Arc<str>,
     },
     Fn(FnDecl),
     Const {
         access: Access,
-        name: String,
+        name: Arc<str>,
         ty: Option<Type>,
         value: Spanned<Expr>,
-        docs: String,
+        docs: Arc<str>,
     },
     Import(ImportDecl),
     ExportFrom(ExportFromDecl),
@@ -114,20 +127,25 @@ pub enum ImportSource {
     Module(String),
     Native(String),
     Runtime(String),
+    Json(String),
+    Toml(String),
+    Rust(String),
 }
 
 #[derive(Clone, Debug)]
 pub struct NativeFnSig {
-    pub name: String,
+    pub name: Arc<str>,
     pub params: Vec<Param>,
     pub ret: Option<Type>,
-    pub alias: Option<String>,
+    pub alias: Option<Arc<str>>,
+    pub receiver: Option<Arc<str>>,
+    pub template: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ImportSpecifier {
-    pub name: String,
-    pub alias: Option<String>,
+    pub name: Arc<str>,
+    pub alias: Option<Arc<str>>,
     pub is_export: bool,
     pub native_fn: Option<NativeFnSig>,
 }
@@ -135,9 +153,9 @@ pub struct ImportSpecifier {
 #[derive(Clone, Debug)]
 pub enum ImportClause {
     Named(Vec<ImportSpecifier>),
-    Default(String),
-    DefaultAndNamed(String, Vec<ImportSpecifier>),
-    Namespace(String),
+    Default(Arc<str>),
+    DefaultAndNamed(Arc<str>, Vec<ImportSpecifier>),
+    Namespace(Arc<str>),
     Star,
     SideEffect,
 }
@@ -151,14 +169,14 @@ pub struct ImportDecl {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportSpecifier {
-    pub name: String,
-    pub alias: Option<String>,
+    pub name: Arc<str>,
+    pub alias: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug)]
 pub enum ExportClause {
     Named(Vec<ExportSpecifier>),
-    All { alias: Option<String> },
+    All { alias: Option<Arc<str>> },
     Native(Vec<NativeFnSig>),
 }
 
@@ -177,15 +195,15 @@ pub struct ExportDefaultDecl {
 
 #[derive(Clone, Debug)]
 pub struct RecordField {
-    pub name: String,
+    pub name: Arc<str>,
     pub ty: Type,
 }
 
 #[derive(Clone, Debug)]
 pub struct EnumMember {
-    pub name: String,
+    pub name: Arc<str>,
     pub payload: Vec<Type>,
-    pub docs: String,
+    pub docs: Arc<str>,
 }
 
 #[derive(Clone, Debug)]
@@ -207,18 +225,18 @@ pub enum ClassMember {
 pub struct FieldDecl {
     pub access: Access,
     pub mutable: bool,
-    pub name: String,
+    pub name: Arc<str>,
     pub ty: Option<Type>,
     pub value: Option<Spanned<Expr>>,
     pub attrs: Vec<Attr>,
-    pub docs: String,
+    pub docs: Arc<str>,
 }
 
 #[derive(Clone, Debug)]
 pub struct FnDecl {
     pub access: Access,
-    pub name: String,
-    pub type_params: Vec<String>,
+    pub name: Arc<str>,
+    pub type_params: Vec<Arc<str>>,
     pub params: Vec<Param>,
     pub ret: Option<Type>,
     pub throws: bool,
@@ -230,7 +248,7 @@ pub struct FnDecl {
     pub is_macro: bool,
     pub body: FnBody,
     pub attrs: Vec<Attr>,
-    pub docs: String,
+    pub docs: Arc<str>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,11 +259,13 @@ pub enum FnBody {
 
 #[derive(Clone, Debug)]
 pub struct Param {
-    pub name: String,
+    pub name: Arc<str>,
     pub span: Span,
     pub ty: Option<Type>,
     pub default: Option<Spanned<Expr>>,
     pub promote: bool,
+    pub by_ref: bool,
+    pub by_mut: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -258,23 +278,23 @@ pub enum Stmt {
     Var {
         mutable: bool,
         is_static: bool,
-        name: String,
+        name: Arc<str>,
         ty: Option<Type>,
         value: Spanned<Expr>,
     },
     DestructureTuple {
-        names: Vec<String>,
+        names: Vec<Arc<str>>,
         ty: Option<Type>,
         value: Spanned<Expr>,
     },
     DestructureRecord {
-        fields: Vec<(String, String)>,
-        rest: Option<String>,
+        fields: Vec<(Arc<str>, Arc<str>)>,
+        rest: Option<Arc<str>>,
         value: Spanned<Expr>,
     },
     DestructureArray {
-        names: Vec<String>,
-        rest: Option<String>,
+        names: Vec<Arc<str>>,
+        rest: Option<Arc<str>>,
         value: Spanned<Expr>,
     },
     Assign {
@@ -315,19 +335,19 @@ pub enum Stmt {
     Assert(Spanned<Expr>),
     Defer(Block),
     Guard {
-        name: String,
+        name: Arc<str>,
         value: Spanned<Expr>,
         otherwise: Block,
     },
     Try {
         body: Block,
-        catch: Option<(String, Block)>,
+        catch: Option<(Arc<str>, Block)>,
         finally: Option<Block>,
     },
     Throw(Option<Spanned<Expr>>),
     UnsafeBlock(Block),
     Slot {
-        name: String,
+        name: Arc<str>,
         body: Block,
     },
     Spread {
@@ -338,7 +358,7 @@ pub enum Stmt {
 #[derive(Clone, Debug)]
 pub enum IfCond {
     Expr(Spanned<Expr>),
-    Let { name: String, value: Spanned<Expr> },
+    Let { name: Arc<str>, value: Spanned<Expr> },
 }
 
 #[derive(Clone, Debug)]
@@ -349,8 +369,8 @@ pub enum Else {
 
 #[derive(Clone, Debug)]
 pub enum ForBinding {
-    One(String),
-    Many(Vec<String>),
+    One(Arc<str>),
+    Many(Vec<Arc<str>>),
 }
 
 #[derive(Clone, Debug)]
@@ -383,7 +403,7 @@ pub enum Pattern {
     },
     Is(Type),
     Enum {
-        path: Vec<String>,
+        path: Vec<Arc<str>>,
         args: Vec<Pattern>,
     },
     Wildcard,
@@ -410,13 +430,13 @@ pub struct ArrayElem {
 
 #[derive(Clone, Debug)]
 pub enum RecordEntry {
-    Field(String, Spanned<Expr>),
+    Field(Arc<str>, Spanned<Expr>),
     Spread(Spanned<Expr>),
 }
 
 #[derive(Clone, Debug)]
 pub enum MapEntry {
-    Field(String, Spanned<Expr>),
+    Field(Arc<str>, Spanned<Expr>),
     Spread(Spanned<Expr>),
 }
 
@@ -464,12 +484,13 @@ impl MapEntry {
 
 #[derive(Clone, Debug)]
 pub enum Expr {
-    Ident(String),
+    Ident(Arc<str>),
     This,
     Super,
     Bool(bool),
     Null,
-    Int(i128),
+    Int(i64),
+    UInt(u64),
     Bytes(Vec<u8>),
     Float(f64),
     Interp(Vec<InterpPart>),
@@ -500,11 +521,11 @@ pub enum Expr {
     },
     OptChain {
         base: Box<Spanned<Expr>>,
-        field: String,
+        field: Arc<str>,
     },
     OptCall {
         base: Box<Spanned<Expr>>,
-        field: String,
+        field: Arc<str>,
         args: Vec<CallArg>,
     },
     Range {
@@ -519,7 +540,7 @@ pub enum Expr {
         trailing: Option<Block>,
     },
     New {
-        target: String,
+        target: Arc<str>,
         type_args: Vec<Type>,
         args: Vec<CallArg>,
     },
@@ -529,7 +550,7 @@ pub enum Expr {
     },
     Member {
         base: Box<Spanned<Expr>>,
-        field: String,
+        field: Arc<str>,
     },
     Cast {
         expr: Box<Spanned<Expr>>,
@@ -539,9 +560,9 @@ pub enum Expr {
         base: Box<Spanned<Expr>>,
         target: Box<Type>,
     },
-    ImplicitMember(Vec<String>),
+    ImplicitMember(Vec<Arc<str>>),
     Macro {
-        name: String,
+        name: Arc<str>,
         args: Vec<Spanned<Expr>>,
         bracket: bool,
     },
@@ -578,7 +599,7 @@ pub enum InterpPart {
 
 #[derive(Clone, Debug)]
 pub struct CallArg {
-    pub name: Option<String>,
+    pub name: Option<Arc<str>>,
     pub value: Spanned<Expr>,
 }
 
@@ -624,11 +645,12 @@ pub enum PostfixOp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Type {
-    pub path: Vec<String>,
+    pub path: Vec<Arc<str>>,
     pub args: Vec<Type>,
     pub nullable: bool,
     pub fn_sig: Option<FnType>,
     pub tuple: Vec<Type>,
+    pub union: Vec<Type>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -640,11 +662,41 @@ pub struct FnType {
 impl Type {
     pub fn named(name: &str) -> Type {
         Type {
-            path: vec![name.to_string()],
+            path: vec![Arc::from(name)],
             args: Vec::new(),
             nullable: false,
             fn_sig: None,
             tuple: Vec::new(),
+            union: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloned_module_shares_decl_arcs() {
+        let span = Span { start: 0, end: 1 };
+        let module = Module {
+            inner_attrs: Arc::from(Vec::new()),
+            decls: Arc::from(vec![Arc::new(sp(
+                Decl::Const {
+                    access: Access::Internal,
+                    name: "x".into(),
+                    ty: None,
+                    value: sp(Expr::Int(0), span),
+                    docs: empty_docs(),
+                },
+                span,
+            ))]),
+            docs: Arc::from(""),
+            warnings: Arc::from(Vec::new()),
+            explicit_std_collections: false,
+        };
+        let cloned = module.clone();
+        assert!(Arc::ptr_eq(&module.decls, &cloned.decls));
+        assert!(Arc::ptr_eq(&module.decls[0], &cloned.decls[0]));
     }
 }

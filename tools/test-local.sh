@@ -9,6 +9,14 @@
 #                                    HEAD plus untracked files)
 #   tools/test-local.sh unit         full workspace minus the serial
 #                                    bridge e2e group (app_*/rust_*)
+#   RNX_TEST_LOCAL_CARGO_PROFILE=ci-test tools/test-local.sh ...
+#                                    opt into a Cargo profile (the
+#                                    release-speed ci-test profile)
+#                                    instead of the default dev profile
+#   RNX_TEST_LOCAL_FOOTPRINT=1 tools/test-local.sh ...
+#                                    after the suite, print the Cargo
+#                                    target footprint report (read-only;
+#                                    tools/cargo-footprint.sh)
 #
 # The serial bridge group runs only in `full` mode locally and in the
 # CI gate. `affected` excludes it unless the change touches an
@@ -17,11 +25,13 @@
 #                                    e.g. -E 'package(frontend) and kind(lib)'
 #
 # The canonical release suite (the CI gate) stays:
-#   cargo nextest run --workspace --profile ci --cargo-profile release \
+#   cargo nextest run --workspace --profile ci --cargo-profile ci-test \
 #     --no-fail-fast --partition hash:1/1
-# with CARGO_PROFILE_RELEASE_LTO=off in CI. This script never replaces
-# it; it exists so the everyday local loop does not pay release+LTO
-# build or run costs. Nextest still runs at full parallelism with
+# ci-test inherits release with lto = false and debug = 0 (root
+# Cargo.toml), so it does not pay the shipped release profile's ThinLTO
+# link cost. This script never replaces it; it exists so the everyday
+# local loop does not pay even ci-test build or run costs by default.
+# Nextest still runs at full parallelism with
 # retries off, and the serial app_*/rust_* bridge group is unchanged
 # (see the `local` profile in .config/nextest.toml).
 #
@@ -72,6 +82,19 @@ if [ "$mode" = affected ]; then
     want_serial=0
     for p in $changed; do
         case "$p" in
+            compiler/cli/tests/suites_serial/*.rs)
+                bins="$bins binary(rust_cli_serial)"
+                want_serial=1
+                ;;
+            compiler/cli/tests/suites_parallel_a/*.rs)
+                bins="$bins binary(cli_parallel_a)"
+                ;;
+            compiler/cli/tests/suites_parallel_b/*.rs)
+                bins="$bins binary(cli_parallel_b)"
+                ;;
+            compiler/cli/tests/suites_parallel_c/*.rs)
+                bins="$bins binary(cli_parallel_c)"
+                ;;
             compiler/cli/tests/*.rs)
                 b=$(basename "$p" .rs)
                 bins="$bins binary($b)"
@@ -135,10 +158,12 @@ fi
 start=$(date +%s)
 
 run_nextest() {
+    # Default stays dev; RNX_TEST_LOCAL_CARGO_PROFILE opts into another
+    # Cargo profile (for example ci-test) without editing this script.
     if [ -n "$filterset" ]; then
-        cargo nextest run --profile local --workspace -E "$filterset" "$@"
+        cargo nextest run --profile local --cargo-profile "${RNX_TEST_LOCAL_CARGO_PROFILE:-dev}" --workspace -E "$filterset" "$@"
     else
-        cargo nextest run --profile local --workspace "$@"
+        cargo nextest run --profile local --cargo-profile "${RNX_TEST_LOCAL_CARGO_PROFILE:-dev}" --workspace "$@"
     fi
 }
 
@@ -147,4 +172,11 @@ run_nextest "$@" || rc=$?
 
 end=$(date +%s)
 echo "test-local: ${mode} suite finished rc=$rc in $((end - start))s (wall)" >&2
+
+if [ "${RNX_TEST_LOCAL_FOOTPRINT:-}" = 1 ]; then
+    # Report only. Deleting Cargo units is `rnx cache prune --cargo`,
+    # which takes the target lock itself; never delete units from here.
+    sh tools/cargo-footprint.sh || true
+fi
+
 exit $rc

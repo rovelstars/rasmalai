@@ -1,6 +1,7 @@
 use super::*;
+use std::borrow::Cow;
 
-impl Lower {
+impl<'x> Lower<'x> {
     pub(super) fn trait_iface_desc(
         &mut self,
         name: &str,
@@ -15,7 +16,7 @@ impl Lower {
             ));
         }
         let mut desc = InterfaceDesc {
-            name: name.to_string(),
+            name: Arc::from(name),
             type_params: Vec::new(),
             methods: Vec::new(),
             method_index: BTreeMap::new(),
@@ -32,9 +33,9 @@ impl Lower {
                 match &r {
                     LirType::Obj(n) => {
                         let short = n.rsplit('.').next().unwrap_or(n);
-                        let known = self.out.class_index.contains_key(n)
-                            || self.out.enum_index.contains_key(n)
-                            || self.out.interface_index.contains_key(n)
+                        let known = self.out.class_index.contains_key(&**n)
+                            || self.out.enum_index.contains_key(&**n)
+                            || self.out.interface_index.contains_key(&**n)
                             || self
                                 .out
                                 .classes
@@ -55,26 +56,26 @@ impl Lower {
             desc.method_index.insert(f.name.clone(), desc.methods.len());
             desc.methods.push(IfaceMethod {
                 name: f.name.clone(),
-                params,
+                params: Arc::from(params),
                 ret,
                 throws: f.throws,
             });
         }
         self.out
             .interface_index
-            .insert(name.to_string(), self.out.interfaces.len());
+            .insert(Arc::from(name), self.out.interfaces.len());
         self.out.interfaces.push(desc);
         Ok(())
     }
 
-    pub(super) fn expand_traits(&mut self, m: &A::Module) -> A::Module {
-        let mut traits: BTreeMap<String, (String, Vec<A::Spanned<A::ClassMember>>)> =
+    pub(super) fn expand_traits<'a>(&mut self, m: &'a A::Module) -> Cow<'a, A::Module> {
+        let mut traits: BTreeMap<String, (String, &'a [A::Spanned<A::ClassMember>])> =
             BTreeMap::new();
-        for decl in &m.decls {
+        for decl in m.decls.iter() {
             if let A::Decl::Trait { name, members, .. } = &decl.node {
                 let short = short_name(name).to_string();
                 if let Some((prev, _)) = traits.get(&short) {
-                    if prev != name {
+                    if *prev != **name {
                         self.diags.push(Lower::derr(
                             Code::E108,
                             format!("ambiguous trait `{short}`"),
@@ -85,11 +86,11 @@ impl Lower {
                 }
                 traits
                     .entry(short)
-                    .or_insert_with(|| (name.clone(), members.clone()));
+                    .or_insert_with(|| (name.to_string(), members.as_slice()));
             }
         }
         if traits.is_empty() {
-            return m.clone();
+            return Cow::Borrowed(m);
         }
         let iface_names: BTreeSet<String> = m
             .decls
@@ -100,7 +101,11 @@ impl Lower {
             })
             .collect();
         let mut out = m.clone();
-        for decl in out.decls.iter_mut() {
+        for decl in std::sync::Arc::make_mut(&mut out.decls).iter_mut() {
+            if !matches!(&decl.node, A::Decl::Class { .. }) {
+                continue;
+            }
+            let decl = std::sync::Arc::make_mut(decl);
             let A::Decl::Class {
                 name: cname,
                 with,
@@ -124,8 +129,7 @@ impl Lower {
                 let Some((_, tmembers)) = traits.get(&tshort) else {
                     continue;
                 };
-                let tmembers = tmembers.clone();
-                for tm in tmembers {
+                for tm in *tmembers {
                     match &tm.node {
                         A::ClassMember::Field(f) => {
                             let clash = members.iter().any(|x| match &x.node {
@@ -174,32 +178,27 @@ impl Lower {
                 }
             }
         }
-        out
+        Cow::Owned(out)
     }
 
-    pub(super) fn expand_inheritance(&mut self, m: &A::Module) -> A::Module {
-        let mut members_of: BTreeMap<String, Vec<A::Spanned<A::ClassMember>>> = BTreeMap::new();
+    pub(super) fn expand_inheritance<'a>(&mut self, m: &'a A::Module) -> Cow<'a, A::Module> {
         let mut extends_of: BTreeMap<String, String> = BTreeMap::new();
         let mut owner: BTreeMap<String, String> = BTreeMap::new();
         let mut ambiguous: BTreeSet<String> = BTreeSet::new();
-        for decl in &m.decls {
+        for decl in m.decls.iter() {
             if let A::Decl::Class {
-                name,
-                extends,
-                members,
-                ..
+                name, extends, ..
             } = &decl.node
             {
                 let short = short_name(name).to_string();
                 match owner.get(&short) {
-                    Some(prev) if prev != name => {
+                    Some(prev) if *prev != **name => {
                         ambiguous.insert(short.clone());
                     }
                     _ => {
-                        owner.insert(short.clone(), name.clone());
+                        owner.insert(short.clone(), name.to_string());
                     }
                 }
-                members_of.insert(short.clone(), members.clone());
                 if let Some(t) = extends {
                     let base = t
                         .path
@@ -211,7 +210,16 @@ impl Lower {
             }
         }
         if extends_of.is_empty() {
-            return m.clone();
+            return Cow::Borrowed(m);
+        }
+        let mut members_of: BTreeMap<String, Vec<A::Spanned<A::ClassMember>>> = BTreeMap::new();
+        for decl in m.decls.iter() {
+            if let A::Decl::Class {
+                name, members, ..
+            } = &decl.node
+            {
+                members_of.insert(short_name(name).to_string(), members.clone());
+            }
         }
         let mut order: Vec<String> = Vec::new();
         let mut done: BTreeSet<String> = BTreeSet::new();
@@ -219,7 +227,7 @@ impl Lower {
         for name in members_of.keys().cloned().collect::<Vec<_>>() {
             self.inherit_order(&name, &extends_of, &mut order, &mut done, &mut active);
         }
-        let mut grown = members_of.clone();
+        let mut grown = members_of;
         for name in &order {
             if ambiguous.contains(name) {
                 continue;
@@ -230,11 +238,14 @@ impl Lower {
             if ambiguous.contains(&base) {
                 continue;
             }
-            let Some(pmembers) = grown.get(&base).cloned() else {
+            if name == &base {
+                continue;
+            }
+            let Some(pmembers) = grown.remove(&base) else {
                 continue;
             };
             let entry = grown.get_mut(name).expect("class members");
-            for pm in pmembers {
+            for pm in &pmembers {
                 let A::ClassMember::Method(f) = &pm.node else {
                     continue;
                 };
@@ -249,20 +260,37 @@ impl Lower {
                     entry.push(pm.clone());
                 }
             }
+            grown.insert(base, pmembers);
         }
         let mut out = m.clone();
-        for decl in out.decls.iter_mut() {
-            if let A::Decl::Class { name, members, .. } = &mut decl.node {
-                let short = short_name(name);
-                if ambiguous.contains(short) {
-                    continue;
-                }
-                if let Some(expanded) = grown.get(short) {
-                    *members = expanded.clone();
-                }
+        let mut last_pos: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, decl) in out.decls.iter().enumerate() {
+            if let A::Decl::Class { name, .. } = &decl.node {
+                last_pos.insert(short_name(name).to_string(), i);
             }
         }
-        out
+        for (i, decl) in std::sync::Arc::make_mut(&mut out.decls).iter_mut().enumerate() {
+            let Some(short) = (match &decl.node {
+                A::Decl::Class { name, .. } => Some(short_name(name)),
+                _ => None,
+            }) else {
+                continue;
+            };
+            if ambiguous.contains(short) {
+                continue;
+            }
+            let expanded = if last_pos.get(short).copied() == Some(i) {
+                grown.remove(short)
+            } else {
+                grown.get(short).cloned()
+            };
+            if let Some(expanded) = expanded
+                && let A::Decl::Class { members, .. } = &mut std::sync::Arc::make_mut(decl).node
+            {
+                *members = expanded;
+            }
+        }
+        Cow::Owned(out)
     }
 
     pub(super) fn inherit_order(
@@ -287,18 +315,18 @@ impl Lower {
     pub(super) fn propagate_init_throws(&mut self, m: &A::Module) {
         loop {
             let mut changed = false;
-            for decl in &m.decls {
+            for decl in m.decls.iter() {
                 let A::Decl::Class { name, members, .. } = &decl.node else {
                     continue;
                 };
-                let Some(ci) = self.out.class_index.get(name).copied() else {
+                let Some(ci) = self.out.class_index.get(&**name).copied() else {
                     continue;
                 };
                 let Some(pi) = self.out.classes[ci].parent else {
                     continue;
                 };
                 let pname = self.out.classes[pi].name.clone();
-                let Some(pid) = self.out.fn_index.get(&format!("{pname}.init")).copied() else {
+                let Some(pid) = self.out.fn_index.get(format!("{pname}.init").as_str()).copied() else {
                     continue;
                 };
                 if !self.out.functions[pid].throws {
@@ -309,7 +337,7 @@ impl Lower {
                         continue;
                     };
                     let q = format!("{name}.init");
-                    let Some(id) = self.out.fn_index.get(&q).copied() else {
+                    let Some(id) = self.out.fn_index.get(q.as_str()).copied() else {
                         continue;
                     };
                     if self.out.functions[id].throws {
@@ -318,7 +346,7 @@ impl Lower {
                     let explicit = block_uses_super(body);
                     let pshort = short_name(&pname).to_string();
                     let mut aparams: Option<usize> = None;
-                    for d in &m.decls {
+                    for d in m.decls.iter() {
                         if let A::Decl::Class {
                             name: n,
                             members: ms,
@@ -369,12 +397,12 @@ impl Lower {
             return;
         }
         let pname = self.out.classes[pi].name.clone();
-        let Some(pid) = self.out.fn_index.get(&format!("{pname}.init")).copied() else {
+        let Some(pid) = self.out.fn_index.get(format!("{pname}.init").as_str()).copied() else {
             return;
         };
         let pshort = short_name(&pname).to_string();
         let mut aparams: Option<usize> = None;
-        for decl in &m.decls {
+        for decl in m.decls.iter() {
             if let A::Decl::Class {
                 name: n, members, ..
             } = &decl.node

@@ -28,8 +28,8 @@ pub(super) fn build_module<'ctx>(
     release: bool,
     debug: Option<&DebugInfo>,
     version: Option<&str>,
-    used_foreign_shared: Option<&BTreeSet<(String, String)>>,
-) -> Result<(LlModule<'ctx>, BTreeMap<String, FunctionValue<'ctx>>), Diagnostic> {
+    used_foreign_shared: Option<&BTreeSet<(Arc<str>, Arc<str>)>>,
+) -> Result<(LlModule<'ctx>, BTreeMap<Arc<str>, FunctionValue<'ctx>>), Diagnostic> {
     build_module_subset(context, lir, name, release, debug, None, version, used_foreign_shared)
 }
 
@@ -63,12 +63,12 @@ pub(super) fn build_module_subset<'ctx>(
     debug: Option<&DebugInfo>,
     define: Option<&BTreeSet<usize>>,
     version: Option<&str>,
-    used_foreign_shared: Option<&BTreeSet<(String, String)>>,
-) -> Result<(LlModule<'ctx>, BTreeMap<String, FunctionValue<'ctx>>), Diagnostic> {
+    used_foreign_shared: Option<&BTreeSet<(Arc<str>, Arc<str>)>>,
+) -> Result<(LlModule<'ctx>, BTreeMap<Arc<str>, FunctionValue<'ctx>>), Diagnostic> {
     let module = context.create_module(name);
     let builder = context.create_builder();
-    let mut funcs: BTreeMap<String, FunctionValue<'ctx>> = BTreeMap::new();
-    let mut versioned: BTreeMap<String, FunctionValue<'ctx>> = BTreeMap::new();
+    let mut funcs: BTreeMap<Arc<str>, FunctionValue<'ctx>> = BTreeMap::new();
+    let mut versioned: BTreeMap<Arc<str>, FunctionValue<'ctx>> = BTreeMap::new();
     let tiered = version.is_some_and(version::triple_versions);
     let mut fn_facts: Vec<Option<FnFacts>> =
         (0..lir.functions.len()).map(|_| None).collect();
@@ -114,10 +114,12 @@ pub(super) fn build_module_subset<'ctx>(
         // benches/README.md for the mandelbrot instance.
         let contract = context.create_string_attribute("fp-contract", "off");
         fv.add_attribute(inkwell::attributes::AttributeLoc::Function, contract);
+        let no_tco = context.create_string_attribute("disable-tail-calls", "true");
+        fv.add_attribute(inkwell::attributes::AttributeLoc::Function, no_tco);
         if release {
             fv.set_section(Some(&text_section(&f.name)));
         }
-        funcs.insert(f.name.clone(), fv);
+        funcs.insert(Arc::clone(&f.name), fv);
         if tiered && fn_facts_for(&mut fn_facts, fi, f).tier_candidate {
             let noinline_stub = context.create_enum_attribute(
                 inkwell::attributes::Attribute::get_named_enum_kind_id("noinline"),
@@ -129,6 +131,8 @@ pub(super) fn build_module_subset<'ctx>(
                 let vfv = module.add_function(&vname, fty, None);
                 let keep = context.create_string_attribute("fp-contract", "off");
                 vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, keep);
+                let no_tco = context.create_string_attribute("disable-tail-calls", "true");
+                vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, no_tco);
                 if let Some(cpu_name) = cpu {
                     let tier = context.create_string_attribute("target-cpu", cpu_name);
                     vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, tier);
@@ -141,7 +145,7 @@ pub(super) fn build_module_subset<'ctx>(
                 if release {
                     vfv.set_section(Some(&text_section(&f.name)));
                 }
-                versioned.insert(vname, vfv);
+                versioned.insert(vname.into(), vfv);
             }
         }
     }
@@ -154,7 +158,7 @@ pub(super) fn build_module_subset<'ctx>(
         }
     };
     for f in &lir.foreign {
-        if funcs.contains_key(&f.symbol)
+        if funcs.contains_key(&*f.symbol)
             || !used_foreign.contains(&(f.lib.clone(), f.symbol.clone()))
         {
             continue;
@@ -165,7 +169,7 @@ pub(super) fn build_module_subset<'ctx>(
         let ptr_t = context.ptr_type(inkwell::AddressSpace::default());
         let void_t = context.void_type();
         let mut cparams: Vec<BasicMetadataTypeEnum> = Vec::with_capacity(f.params.len());
-        for p in &f.params {
+        for p in &*f.params {
             cparams.push(match p {
                 LirType::I64 | LirType::U64 | LirType::Any => i64t.into(),
                 LirType::I8 | LirType::Bool => i8t.into(),
@@ -195,7 +199,7 @@ pub(super) fn build_module_subset<'ctx>(
         // External C declaration: default LLVM calling convention is C,
         // linkage external, so the host linker resolves the symbol from -l libs.
         let fv = module.add_function(&f.symbol, cty, None);
-        funcs.insert(f.symbol.clone(), fv);
+        funcs.insert(Arc::clone(&f.symbol), fv);
     }
     let ptr_t = context.ptr_type(inkwell::AddressSpace::default());
     let i64t = context.i64_type();
@@ -230,6 +234,66 @@ pub(super) fn build_module_subset<'ctx>(
     module.add_function(
         "rnx_string_split",
         ptr_t.fn_type(&[ptr_t.into(), ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_regex_compile",
+        i64t.fn_type(
+            &[ptr_t.into(), i64t.into(), i64t.into(), i64t.into(), i64t.into()],
+            false,
+        ),
+        None,
+    );
+    module.add_function("rnx_regex_error", ptr_t.fn_type(&[], false), None);
+    module.add_function("rnx_regex_free", void_t.fn_type(&[i64t.into()], false), None);
+    module.add_function(
+        "rnx_regex_fail",
+        void_t.fn_type(&[ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_regex_escape",
+        ptr_t.fn_type(&[ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_regex_is_match",
+        context.i8_type().fn_type(&[i64t.into(), ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_regex_capture_count",
+        i64t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_regex_group_names",
+        ptr_t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_regex_group_index",
+        i64t.fn_type(&[i64t.into(), ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_regex_captures_spans",
+        ptr_t.fn_type(&[i64t.into(), ptr_t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_regex_capture_texts",
+        ptr_t.fn_type(&[i64t.into(), ptr_t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_regex_replace",
+        ptr_t.fn_type(&[i64t.into(), ptr_t.into(), ptr_t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_regex_split",
+        ptr_t.fn_type(&[i64t.into(), ptr_t.into(), i64t.into()], false),
         None,
     );
     module.add_function(
@@ -612,6 +676,42 @@ pub(super) fn build_module_subset<'ctx>(
         module.add_function(name, bytes_3i, None);
     }
     module.add_function(
+        "rnx_arena_new",
+        ptr_t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_arena_alloc",
+        ptr_t.fn_type(&[ptr_t.into(), i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_arena_reset",
+        void_t.fn_type(&[ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_arena_destroy",
+        void_t.fn_type(&[ptr_t.into()], false),
+        None,
+    );
+    module.add_function("rnx_arena_global_reset", void_t.fn_type(&[], false), None);
+    module.add_function(
+        "rnx_set_allocator",
+        void_t.fn_type(&[ptr_t.into(), ptr_t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_arena_alloc_fn",
+        ptr_t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_arena_free_fn",
+        void_t.fn_type(&[ptr_t.into(), i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
         "rnx_bytes_alloc",
         ptr_t.fn_type(&[i64t.into()], false),
         None,
@@ -951,6 +1051,11 @@ pub(super) fn build_module_subset<'ctx>(
         None,
     );
     module.add_function(
+        "rnx_net_listener_bind_reuseport",
+        i64t.fn_type(&[ptr_t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
         "rnx_net_listener_port",
         i64t.fn_type(&[i64t.into()], false),
         None,
@@ -1204,6 +1309,16 @@ pub(super) fn build_module_subset<'ctx>(
     module.add_function(
         "rnx_gmap_values",
         ptr_t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_gmap_next_key",
+        i64t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_gmap_key_at",
+        i64t.fn_type(&[i64t.into(), i64t.into()], false),
         None,
     );
     module.add_function("rnx_json_parse", i64t.fn_type(&[i64t.into()], false), None);
@@ -1501,6 +1616,17 @@ pub(super) fn build_module_subset<'ctx>(
         i64t.fn_type(&[i64t.into()], false),
         None,
     );
+    module.add_function("__rnx_sched_poke", i64t.fn_type(&[], false), None);
+    module.add_function(
+        "__rnx_sched_wait_activity",
+        i64t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "__rnx_sync_evict",
+        void_t.fn_type(&[i64t.into()], false),
+        None,
+    );
     module.add_function(
         "__rnx_sched_cancel",
         i64t.fn_type(&[i64t.into()], false),
@@ -1525,6 +1651,9 @@ pub(super) fn build_module_subset<'ctx>(
         ("__rnx_reactor_bind_connect", 2usize),
         ("__rnx_reactor_bind_recv", 3),
         ("__rnx_reactor_bind_send", 3),
+        ("__rnx_reactor_bind_recv_buf", 6),
+        ("__rnx_reactor_bind_send_buf", 6),
+        ("__rnx_reactor_cancel_task", 1),
         ("__rnx_reactor_bind_accept", 2),
         ("__rnx_reactor_bind_dns", 2),
         ("__rnx_reactor_bind_handshake", 2),
@@ -1659,15 +1788,15 @@ pub(super) fn build_module_subset<'ctx>(
         void_t.fn_type(&[ptr_t.into(), i64t.into(), ptr_t.into()], false),
         None,
     );
-    mark_pure_runtime_fns(context, &module);
     let debug = if release { None } else { debug };
     let mut active: Option<ActiveDebug<'ctx>> = None;
     if let Some(info) = debug {
         active = Some(start_debug(context, &module, lir, info, &funcs, define)?);
     }
     let strings = Arc::new(declare_strings(context, &module, lir, release)?);
+    let cells = Arc::new(declare_cells(context, &module, lir));
     let bytes_fns = Arc::new(bytes_fns_map(&module));
-    let mut funcs_overlay: BTreeMap<String, FunctionValue<'ctx>> = BTreeMap::new();
+    let mut funcs_overlay: BTreeMap<Arc<str>, FunctionValue<'ctx>> = BTreeMap::new();
     for (key, sym) in [
         ("__rnx_sched_register", "__rnx_sched_register"),
         ("__rnx_sched_register3", "__rnx_sched_register3"),
@@ -1684,6 +1813,9 @@ pub(super) fn build_module_subset<'ctx>(
         ("__rnx_error_take_last", "rnx_error_take_last"),
         ("__rnx_sched_after", "__rnx_sched_after"),
         ("__rnx_sched_drain", "__rnx_sched_drain"),
+        ("__rnx_sched_poke", "__rnx_sched_poke"),
+        ("__rnx_sched_wait_activity", "__rnx_sched_wait_activity"),
+        ("__rnx_sync_evict", "__rnx_sync_evict"),
         ("__rnx_sched_cancel", "__rnx_sched_cancel"),
         ("__rnx_future_start", "__rnx_future_start"),
         ("__rnx_future_poll", "__rnx_future_poll"),
@@ -1691,6 +1823,9 @@ pub(super) fn build_module_subset<'ctx>(
         ("__rnx_reactor_bind_connect", "__rnx_reactor_bind_connect"),
         ("__rnx_reactor_bind_recv", "__rnx_reactor_bind_recv"),
         ("__rnx_reactor_bind_send", "__rnx_reactor_bind_send"),
+        ("__rnx_reactor_bind_recv_buf", "__rnx_reactor_bind_recv_buf"),
+        ("__rnx_reactor_bind_send_buf", "__rnx_reactor_bind_send_buf"),
+        ("__rnx_reactor_cancel_task", "__rnx_reactor_cancel_task"),
         ("__rnx_reactor_bind_accept", "__rnx_reactor_bind_accept"),
         ("__rnx_reactor_bind_dns", "__rnx_reactor_bind_dns"),
         ("__rnx_reactor_bind_handshake", "__rnx_reactor_bind_handshake"),
@@ -1700,7 +1835,7 @@ pub(super) fn build_module_subset<'ctx>(
         let fv = module.get_function(sym).ok_or_else(|| {
             Diagnostic::new(Code::E108, format!("llvm jit: missing runtime symbol `{sym}`"))
         })?;
-        funcs_overlay.insert(key.to_string(), fv);
+        funcs_overlay.insert(Arc::from(key), fv);
     }
     let funcs_overlay = Arc::new(funcs_overlay);
     let funcs = Arc::new(funcs);
@@ -1711,11 +1846,11 @@ pub(super) fn build_module_subset<'ctx>(
             continue;
         }
         let loc = if let Some(dbg) = active.as_ref() {
-            match dbg.subs.get(&f.name) {
+            match dbg.subs.get(&*f.name) {
                 Some(sp) => {
                     use inkwell::debug_info::AsDIScope;
                     let (line, col) = debug
-                        .and_then(|d| d.lines.get(&f.name).copied())
+                        .and_then(|d| d.lines.get(&*f.name).copied())
                         .unwrap_or((1, 1));
                     Some(dbg.builder.create_debug_location(
                         context,
@@ -1744,32 +1879,34 @@ pub(super) fn build_module_subset<'ctx>(
                     decl
                 }
             };
-            let stub = funcs[&f.name];
+            let stub = funcs[&*f.name];
             let mut vmap = (*funcs).clone();
             let mut targets = Vec::with_capacity(version::VERSIONS.len());
             for (suffix, _, _) in version::VERSIONS {
                 let vname = version::version_name(&f.name, suffix);
-                let vfv = versioned.get(&vname).copied().ok_or_else(|| {
+                let vfv = versioned.get(vname.as_str()).copied().ok_or_else(|| {
                     Diagnostic::new(Code::E108, format!("tier codegen missing `{vname}`"))
                 })?;
-                vmap.insert(vname.clone(), vfv);
+                vmap.insert(vname.clone().into(), vfv);
                 let mut shadow = f.clone();
-                shadow.name = vname;
+                shadow.name = vname.into();
                 let vfuncs = Arc::new(vmap.clone());
                 lower_fn(
                     context, &builder, &module, lir, &vfuncs, &shadow, release, loc, &strings,
-                    &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops, &facts.exact,
+                    &cells, &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops,
+                    &facts.exact,
                 )?;
                 targets.push(vfv);
             }
             version::synthesize_stub(context, stub, &targets, tier_fn)?;
             continue;
         }
-        lower_fn(context, &builder, &module, lir, &funcs, f, release, loc, &strings, &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops, &facts.exact)?;
+        lower_fn(context, &builder, &module, lir, &funcs, f, release, loc, &strings, &cells, &bytes_fns, &symbols, &funcs_overlay, &facts.dom, &facts.loops, &facts.exact)?;
     }
     if let Some(dbg) = active {
         dbg.builder.finalize();
     }
+    mark_pure_runtime_fns(context, &module);
     Ok((module, (*funcs).clone()))
 }
 
@@ -2018,11 +2155,13 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                         return Err(bad("tag of non-enum"));
                     }
                 }
-                Instr::Call { target, span, .. } => {
+                Instr::Call(call) => {
+                    let target = &call.target;
+                    let span = &call.span;
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if n == "streq" || n == "strcmp" || n == "assert" || n == "__testCheck" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(
@@ -2036,6 +2175,11 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                     }
                 }
                 Instr::Defer { .. } | Instr::RunDefers { .. } => {}
+                Instr::StaticLoad { slot, .. } | Instr::StaticStore { slot, .. } => {
+                    if *slot >= lir.statics.len() {
+                        return Err(bad("static slot out of range"));
+                    }
+                }
                 Instr::AddrOf { .. } => {
                     return Err(bad(
                         "address of a stack local is not supported in native codegen; use `Pointer.fromAddress` with a real address",
@@ -2075,6 +2219,22 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
     Ok(())
 }
 
+fn declare_cells<'a>(
+    context: &'a Context,
+    module: &LlModule<'a>,
+    lir: &Module,
+) -> Vec<inkwell::values::GlobalValue<'a>> {
+    let i64t = context.i64_type();
+    let mut out = Vec::with_capacity(lir.statics.len());
+    for (i, _) in lir.statics.iter().enumerate() {
+        let gv = module.add_global(i64t, None, &format!("rnx_cell_{i}"));
+        gv.set_initializer(&i64t.const_zero());
+        gv.set_linkage(inkwell::module::Linkage::Private);
+        out.push(gv);
+    }
+    out
+}
+
 fn declare_strings<'a>(
     context: &'a Context,
     module: &LlModule<'a>,
@@ -2098,7 +2258,7 @@ fn declare_strings<'a>(
                     lit: Lit::Str(s), ..
                 } = ins
                 {
-                    texts.insert(s.clone());
+                    texts.insert(s.to_string());
                 }
             });
         }
@@ -2160,12 +2320,26 @@ fn declare_strings<'a>(
     Ok(out)
 }
 
-fn stack_locals(f: &Function) -> BTreeSet<Local> {
-    let mut set: BTreeSet<Local> = BTreeSet::new();
+fn stack_locals(f: &Function) -> Vec<bool> {
+    fn ensure(set: &mut Vec<bool>, l: Local) {
+        if (l as usize) >= set.len() {
+            set.resize(l as usize + 1, false);
+        }
+    }
+    fn contains(set: &[bool], l: Local) -> bool {
+        set.get(l as usize).copied().unwrap_or(false)
+    }
+    fn insert(set: &mut Vec<bool>, l: Local) -> bool {
+        ensure(set, l);
+        let was = set[l as usize];
+        set[l as usize] = true;
+        !was
+    }
+    let mut set: Vec<bool> = vec![false; f.locals.len()];
     for block in &f.blocks {
         for ins in &block.instrs {
             if let Instr::StackAlloc { dst, .. } = ins {
-                set.insert(*dst);
+                insert(&mut set, *dst);
             }
         }
     }
@@ -2175,10 +2349,10 @@ fn stack_locals(f: &Function) -> BTreeSet<Local> {
         for block in &f.blocks {
             for ins in &block.instrs {
                 if let Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } = ins {
-                    if set.contains(src) && set.insert(*dst) {
+                    if contains(&set, *src) && insert(&mut set, *dst) {
                         changed = true;
                     }
-                    if set.contains(dst) && set.insert(*src) {
+                    if contains(&set, *dst) && insert(&mut set, *src) {
                         changed = true;
                     }
                 }
@@ -2237,6 +2411,17 @@ const BYTES_SINGLE: [&str; 12] = [
     "rnx_file_write_bytes",
 ];
 
+const ARENA_FNS: [&str; 8] = [
+    "rnx_arena_new",
+    "rnx_arena_alloc",
+    "rnx_arena_reset",
+    "rnx_arena_destroy",
+    "rnx_arena_global_reset",
+    "rnx_set_allocator",
+    "rnx_arena_alloc_fn",
+    "rnx_arena_free_fn",
+];
+
 const FLOAT_FNS: [&str; 4] = [
     "rnx_float_nan",
     "rnx_float_to_bits",
@@ -2244,16 +2429,34 @@ const FLOAT_FNS: [&str; 4] = [
     "rnx_float_fma",
 ];
 
-fn bytes_fns_map<'ctx>(module: &LlModule<'ctx>) -> BTreeMap<String, FunctionValue<'ctx>> {
+const REGEX_FNS: [&str; 13] = [
+    "rnx_regex_compile",
+    "rnx_regex_error",
+    "rnx_regex_free",
+    "rnx_regex_escape",
+    "rnx_regex_fail",
+    "rnx_regex_is_match",
+    "rnx_regex_capture_count",
+    "rnx_regex_group_names",
+    "rnx_regex_group_index",
+    "rnx_regex_captures_spans",
+    "rnx_regex_capture_texts",
+    "rnx_regex_replace",
+    "rnx_regex_split",
+];
+
+fn bytes_fns_map<'ctx>(module: &LlModule<'ctx>) -> BTreeMap<Arc<str>, FunctionValue<'ctx>> {
     let mut out = BTreeMap::new();
     for name in BYTES_READS
         .into_iter()
         .chain(BYTES_WRITES)
         .chain(BYTES_SINGLE)
         .chain(FLOAT_FNS)
+        .chain(REGEX_FNS)
+        .chain(ARENA_FNS)
     {
         if let Some(fv) = module.get_function(name) {
-            out.insert(name.to_string(), fv);
+            out.insert(Arc::from(name), fv);
         }
     }
     out
@@ -2271,8 +2474,6 @@ struct RuntimeSymbols<'a> {
     string_split: FunctionValue<'a>,
     streq: FunctionValue<'a>,
     strcmp: FunctionValue<'a>,
-    print_val: FunctionValue<'a>,
-    print_str: FunctionValue<'a>,
     int_to_str: FunctionValue<'a>,
     uint_to_str: FunctionValue<'a>,
     float_to_str: FunctionValue<'a>,
@@ -2316,7 +2517,6 @@ struct RuntimeSymbols<'a> {
     submit_handle: FunctionValue<'a>,
     submit_closure: FunctionValue<'a>,
     parallel_closure: FunctionValue<'a>,
-    panic_str: FunctionValue<'a>,
     fatal_span: FunctionValue<'a>,
     release_array: FunctionValue<'a>,
     thread_spawn: FunctionValue<'a>,
@@ -2408,6 +2608,7 @@ struct RuntimeSymbols<'a> {
     net_error_text: FunctionValue<'a>,
     net_close: FunctionValue<'a>,
     net_listener_bind: FunctionValue<'a>,
+    net_listener_bind_reuseport: FunctionValue<'a>,
     net_listener_port: FunctionValue<'a>,
     net_listener_accept_start: FunctionValue<'a>,
     net_listener_accept_wait: FunctionValue<'a>,
@@ -2465,6 +2666,8 @@ struct RuntimeSymbols<'a> {
     gmap_clear: FunctionValue<'a>,
     gmap_keys: FunctionValue<'a>,
     gmap_values: FunctionValue<'a>,
+    gmap_next_key: FunctionValue<'a>,
+    gmap_key_at: FunctionValue<'a>,
     json_parse: FunctionValue<'a>,
     json_parse_typed: FunctionValue<'a>,
     json_stringify_into: FunctionValue<'a>,
@@ -2495,9 +2698,7 @@ struct RuntimeSymbols<'a> {
     any_tag: FunctionValue<'a>,
     obj_class: FunctionValue<'a>,
     error_set: FunctionValue<'a>,
-    async_reject: FunctionValue<'a>,
     error_take: FunctionValue<'a>,
-    error_take_last: FunctionValue<'a>,
     error_class: FunctionValue<'a>,
     error_unbox: FunctionValue<'a>,
     error_str: FunctionValue<'a>,
@@ -2525,23 +2726,6 @@ struct RuntimeSymbols<'a> {
     condvar_notify_one: FunctionValue<'a>,
     condvar_notify_all: FunctionValue<'a>,
     barrier_wait: FunctionValue<'a>,
-    sched_register: FunctionValue<'a>,
-    sched_register3: FunctionValue<'a>,
-    sched_signal: FunctionValue<'a>,
-    sched_signal_error: FunctionValue<'a>,
-    error_message: FunctionValue<'a>,
-    error_location: FunctionValue<'a>,
-    error_backtrace: FunctionValue<'a>,
-    error_kind: FunctionValue<'a>,
-    error_origin: FunctionValue<'a>,
-    error_frame_count: FunctionValue<'a>,
-    error_record_release: FunctionValue<'a>,
-    sched_after: FunctionValue<'a>,
-    sched_drain: FunctionValue<'a>,
-    sched_cancel: FunctionValue<'a>,
-    future_start: FunctionValue<'a>,
-    future_poll: FunctionValue<'a>,
-    future_cancel: FunctionValue<'a>,
     vec_minnum: FunctionValue<'a>,
     vec_maxnum: FunctionValue<'a>,
     vec_sqrt: FunctionValue<'a>,
@@ -2583,8 +2767,6 @@ fn resolve_runtime_symbols<'a>(
     let string_split = runtime_fn("rnx_string_split")?;
     let streq = runtime_fn("rnx_string_eq")?;
     let strcmp = runtime_fn("rnx_string_cmp")?;
-    let print_val = runtime_fn("rnx_print_val")?;
-    let print_str = runtime_fn("rnx_print_str")?;
     let int_to_str = runtime_fn("rnx_int_to_str")?;
     let uint_to_str = runtime_fn("rnx_uint_to_str")?;
     let float_to_str = runtime_fn("rnx_float_to_str")?;
@@ -2628,7 +2810,6 @@ fn resolve_runtime_symbols<'a>(
     let submit_handle = runtime_fn("rnx_thread_pool_submit_handle")?;
     let submit_closure = runtime_fn("rnx_thread_pool_submit_closure")?;
     let parallel_closure = runtime_fn("rnx_thread_pool_parallel_closure")?;
-    let panic_str = runtime_fn("rnx_panic_str")?;
     let fatal_span = runtime_fn("rnx_fatal_span")?;
     let release_array = runtime_fn("rnx_release_array")?;
     let thread_spawn = runtime_fn("rnx_thread_spawn")?;
@@ -2720,6 +2901,7 @@ fn resolve_runtime_symbols<'a>(
     let net_error_text = runtime_fn("rnx_net_error_text")?;
     let net_close = runtime_fn("rnx_net_close")?;
     let net_listener_bind = runtime_fn("rnx_net_listener_bind")?;
+    let net_listener_bind_reuseport = runtime_fn("rnx_net_listener_bind_reuseport")?;
     let net_listener_port = runtime_fn("rnx_net_listener_port")?;
     let net_listener_accept_start = runtime_fn("rnx_net_listener_accept_start")?;
     let net_listener_accept_wait = runtime_fn("rnx_net_listener_accept_wait")?;
@@ -2777,6 +2959,8 @@ fn resolve_runtime_symbols<'a>(
     let gmap_clear = runtime_fn("rnx_gmap_clear")?;
     let gmap_keys = runtime_fn("rnx_gmap_keys")?;
     let gmap_values = runtime_fn("rnx_gmap_values")?;
+    let gmap_next_key = runtime_fn("rnx_gmap_next_key")?;
+    let gmap_key_at = runtime_fn("rnx_gmap_key_at")?;
     let json_parse = runtime_fn("rnx_json_parse")?;
     let json_parse_typed = runtime_fn("rnx_json_parse_typed")?;
     let json_stringify_into = runtime_fn("rnx_json_stringify_into")?;
@@ -2807,9 +2991,7 @@ fn resolve_runtime_symbols<'a>(
     let any_tag = runtime_fn("rnx_any_tag")?;
     let obj_class = runtime_fn("rnx_obj_class")?;
     let error_set = runtime_fn("rnx_error_set")?;
-    let async_reject = runtime_fn("rnx_async_reject")?;
     let error_take = runtime_fn("rnx_error_take")?;
-    let error_take_last = runtime_fn("rnx_error_take_last")?;
     let error_class = runtime_fn("rnx_error_class")?;
     let error_unbox = runtime_fn("rnx_error_unbox")?;
     let error_str = runtime_fn("rnx_error_str")?;
@@ -2837,23 +3019,6 @@ fn resolve_runtime_symbols<'a>(
     let condvar_notify_one = runtime_fn("rnx_condvar_notify_one")?;
     let condvar_notify_all = runtime_fn("rnx_condvar_notify_all")?;
     let barrier_wait = runtime_fn("rnx_barrier_wait")?;
-    let sched_register = runtime_fn("__rnx_sched_register")?;
-    let sched_register3 = runtime_fn("__rnx_sched_register3")?;
-    let sched_signal = runtime_fn("__rnx_sched_signal")?;
-    let sched_signal_error = runtime_fn("__rnx_sched_signal_error")?;
-    let error_message = runtime_fn("rnx_error_message")?;
-    let error_location = runtime_fn("rnx_error_location")?;
-    let error_backtrace = runtime_fn("rnx_error_backtrace")?;
-    let error_kind = runtime_fn("rnx_error_kind")?;
-    let error_origin = runtime_fn("rnx_error_origin")?;
-    let error_frame_count = runtime_fn("rnx_error_frame_count")?;
-    let error_record_release = runtime_fn("rnx_error_record_release")?;
-    let sched_after = runtime_fn("__rnx_sched_after")?;
-    let sched_drain = runtime_fn("__rnx_sched_drain")?;
-    let sched_cancel = runtime_fn("__rnx_sched_cancel")?;
-    let future_start = runtime_fn("__rnx_future_start")?;
-    let future_poll = runtime_fn("__rnx_future_poll")?;
-    let future_cancel = runtime_fn("__rnx_future_cancel")?;
     let vec_minnum = runtime_fn("llvm.minnum.v4f32")?;
     let vec_maxnum = runtime_fn("llvm.maxnum.v4f32")?;
     let vec_sqrt = runtime_fn("llvm.sqrt.v4f32")?;
@@ -2884,8 +3049,6 @@ fn resolve_runtime_symbols<'a>(
         string_split,
         streq,
         strcmp,
-        print_val,
-        print_str,
         int_to_str,
         uint_to_str,
         float_to_str,
@@ -2929,7 +3092,6 @@ fn resolve_runtime_symbols<'a>(
         submit_handle,
         submit_closure,
         parallel_closure,
-        panic_str,
         fatal_span,
         release_array,
         thread_spawn,
@@ -3021,6 +3183,7 @@ fn resolve_runtime_symbols<'a>(
         net_error_text,
         net_close,
         net_listener_bind,
+        net_listener_bind_reuseport,
         net_listener_port,
         net_listener_accept_start,
         net_listener_accept_wait,
@@ -3078,6 +3241,8 @@ fn resolve_runtime_symbols<'a>(
         gmap_clear,
         gmap_keys,
         gmap_values,
+        gmap_next_key,
+        gmap_key_at,
         json_parse,
         json_parse_typed,
         json_stringify_into,
@@ -3108,9 +3273,7 @@ fn resolve_runtime_symbols<'a>(
         any_tag,
         obj_class,
         error_set,
-        async_reject,
         error_take,
-        error_take_last,
         error_class,
         error_unbox,
         error_str,
@@ -3138,23 +3301,6 @@ fn resolve_runtime_symbols<'a>(
         condvar_notify_one,
         condvar_notify_all,
         barrier_wait,
-        sched_register,
-        sched_register3,
-        sched_signal,
-        sched_signal_error,
-        error_message,
-        error_location,
-        error_backtrace,
-        error_kind,
-        error_origin,
-        error_frame_count,
-        error_record_release,
-        sched_after,
-        sched_drain,
-        sched_cancel,
-        future_start,
-        future_poll,
-        future_cancel,
         vec_minnum,
         vec_maxnum,
         vec_sqrt,
@@ -3180,14 +3326,15 @@ fn lower_fn<'a>(
     _builder: &Builder,
     module: &LlModule<'a>,
     lir: &Module,
-    funcs: &Arc<BTreeMap<String, FunctionValue<'a>>>,
+    funcs: &Arc<BTreeMap<Arc<str>, FunctionValue<'a>>>,
     f_raw: &Function,
-    is_release: bool,
+    _is_release: bool,
     debug_loc: Option<inkwell::debug_info::DILocation<'a>>,
     strings: &Arc<BTreeMap<String, inkwell::values::GlobalValue<'a>>>,
-    bytes_fns: &Arc<BTreeMap<String, FunctionValue<'a>>>,
+    cells: &Arc<Vec<inkwell::values::GlobalValue<'a>>>,
+    bytes_fns: &Arc<BTreeMap<Arc<str>, FunctionValue<'a>>>,
     symbols: &RuntimeSymbols<'a>,
-    funcs_overlay: &Arc<BTreeMap<String, FunctionValue<'a>>>,
+    funcs_overlay: &Arc<BTreeMap<Arc<str>, FunctionValue<'a>>>,
     dom: &lir::licm::DominatorTree,
     loops: &[lir::licm::NaturalLoop],
     exact_loops: &[lir::bce::ExactCountLoop],
@@ -3206,17 +3353,17 @@ fn lower_fn<'a>(
             f_raw
         }
     };
-    let fv = funcs[&f.name];
+    let fv = funcs[&*f.name];
     let i64t = context.i64_type();
     let entry = context.append_basic_block(fv, "entry");
     let RuntimeSymbols {
         alloc, release, genref_create, genref_get, genref_get_borrowed, genref_invalidate, retain, concat, string_split,
-        streq, strcmp, print_val, print_str, int_to_str, uint_to_str, float_to_str, bool_to_str,
+        streq, strcmp, int_to_str, uint_to_str, float_to_str, bool_to_str,
         any_to_str, eq_any_str, eq_any, release_str, array_new, array_push, array_get, array_set,
         array_get_unchecked, array_set_unchecked, array_len, string_len, string_slice, string_index_of, string_index_of_from, string_trim,
         string_char_code_at, string_from_char_code, array_pop_fn, any_box, any_unbox, any_unbox_heap, any_retain, any_release_box,
         any_release, any_release_ptr, heap_track, closure_new, closure_set, closure_release, spawn_closure, join_val,
-        join_err, task_val, task_err, pool_new, submit_handle, submit_closure, parallel_closure, panic_str,
+        join_err, task_val, task_err, pool_new, submit_handle, submit_closure, parallel_closure,
         fatal_span, release_array, thread_spawn, thread_join, clock_mono, dev_tick, crypto_random, prng_seed,
         prng_next, file_open, file_close, file_read, file_read_err, file_write, file_flush, file_seek,
         file_tell, file_from_handle, io_is_tty, io_winsize, io_read_line, io_set_raw, io_warn_missing_arg, uefi_println,
@@ -3228,35 +3375,33 @@ fn lower_fn<'a>(
         fs_mmap_anon, fs_mmap_anon_err, fs_mmap_addr, fs_mmap_len, fs_mmap_flush, fs_mmap_close, test_assert, test_check,
         env_count, env_args_get, env_get, env_has, env_set, env_cwd, host_version, env_exit, net_connect,
         net_take_error, net_connect_wait, net_recv_wait, net_send_wait, net_recv_get, net_send_buf, net_recv_array, net_error_text,
-        net_close, net_listener_bind, net_listener_port, net_listener_accept_start, net_listener_accept_wait, net_listener_close, tls_connect_start, tls_handshake_start,
+        net_close, net_listener_bind, net_listener_bind_reuseport, net_listener_port, net_listener_accept_start, net_listener_accept_wait, net_listener_close, tls_connect_start, tls_handshake_start,
         tls_handshake_wait, tls_recv_wait, tls_send_wait, tls_recv_get, tls_error_text, tls_close, proc_pid, proc_remove_env,
         proc_all_env_count, proc_all_env_get, proc_chdir, proc_spawn, proc_run, proc_pid_of, proc_write_stdin, proc_read_stdout,
         proc_read_stderr, proc_close_stdin, proc_wait, proc_try_wait, proc_kill, proc_take_stdout, proc_take_stderr, proc_exit_code,
         proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime,
         map_new, map_set, map_get, map_has, map_delete, map_len, map_clear, map_keys,
         map_values, gmap_new, gmap_free, gmap_set, gmap_get, gmap_has, gmap_delete, gmap_len,
-        gmap_clear, gmap_keys, gmap_values, json_parse, json_parse_typed, json_stringify_into, json_stringify, json_unwrap,
+        gmap_clear, gmap_keys, gmap_values, gmap_next_key, gmap_key_at, json_parse, json_parse_typed, json_stringify_into, json_stringify, json_unwrap,
         dns_lookup_start, dns_lookup_wait, dns_lookup_get, dns_lookup_error, sync_atomic_get, black_box, sync_atomic_set, sync_atomic_fetch_add,
         sync_atomic_cas, sync_channel_send, sync_channel_send_str, sync_channel_send_obj, sync_channel_send_array, sync_channel_recv, sync_channel_try_recv, sync_channel_len,
         fs_pool_depth, sync_channel_drop, debug_live, defer_push, defer_pop, defer_len, any_tag, obj_class,
-        error_set, async_reject, error_take, error_take_last, error_class, error_unbox, error_str, error_release,
+        error_set, error_take, error_class, error_unbox, error_str, error_release,
         note_type, type_name, typeof_any, io_pretty, note_array_kind, note_fields, note_enum, note_namespace,
         array_slice, mutex_lock, mutex_unlock, mutex_try_lock, rwlock_read_lock, rwlock_read_unlock, rwlock_write_lock, rwlock_write_unlock,
-        rwlock_try_read_lock, rwlock_try_write_lock, condvar_wait, condvar_wait_timeout, condvar_notify_one, condvar_notify_all, barrier_wait, sched_register,
-        sched_register3, sched_signal, sched_signal_error, error_message, error_location, error_backtrace, error_kind, error_origin,
-        error_frame_count, error_record_release, sched_after, sched_drain, sched_cancel, future_start, future_poll, future_cancel,
+        rwlock_try_read_lock, rwlock_try_write_lock, condvar_wait, condvar_wait_timeout, condvar_notify_one, condvar_notify_all, barrier_wait,
         vec_minnum, vec_maxnum, vec_sqrt, pool_init, pool_parallel_for, pool_join, pool_shutdown, math_sqrt,
         math_sin, math_cos, math_tan, math_atan2, math_pow, math_floor, math_ceil, math_round,
         math_log,
     } = *symbols;
     let fresh_roots = lir::escape::fresh_array_roots(f);
-    let access_group = if fresh_roots.is_empty() {
+    let access_group = if fresh_roots.iter().all(|r| r.is_none()) {
         None
     } else {
         Some(context.metadata_node(&[]))
     };
     let mut induction_adds: BTreeSet<(usize, usize, Local, Local, Local)> = BTreeSet::new();
-    let mut induction_ranges: BTreeMap<Local, inkwell::values::MetadataValue> = BTreeMap::new();
+    let mut induction_ranges: Vec<Option<inkwell::values::MetadataValue>> = vec![None; f.locals.len()];
     let mut exact_trips: Vec<(usize, usize, u32)> = Vec::new();
     for t in exact_loops {
         induction_adds.insert((t.add_block, t.add_idx, t.add_dst, t.add_lhs, t.add_rhs));
@@ -3268,7 +3413,10 @@ fn lower_fn<'a>(
         if hi < i64::MAX {
             let lot = context.i64_type().const_int(lo as u64, false);
             let hit = context.i64_type().const_int(hi as u64 + 1, false);
-            induction_ranges.insert(t.iv, context.metadata_node(&[lot.into(), hit.into()]));
+            if (t.iv as usize) >= induction_ranges.len() {
+                induction_ranges.resize(t.iv as usize + 1, None);
+            }
+            induction_ranges[t.iv as usize] = Some(context.metadata_node(&[lot.into(), hit.into()]));
         }
         let trip: u64 = if t.init >= t.bound {
             0
@@ -3280,7 +3428,6 @@ fn lower_fn<'a>(
         }
     }
     exact_trips.sort();
-    let nonzero_divisors = lir::licm::proven_nonzero_locals(f);
     let mut cx = FnCx {
         context,
         sqrt_fn: {
@@ -3311,10 +3458,22 @@ fn lower_fn<'a>(
         range_kind: context.get_kind_id("range"),
         acc_kind: context.get_kind_id("llvm.access.group"),
         access_group,
-        fresh_array_root: fresh_roots,
+        fresh_array_root: fresh_roots
+            .into_iter()
+            .enumerate()
+            .filter_map(|(local, root)| root.map(|r| (local as Local, r)))
+            .collect(),
         induction_adds,
-        induction_ranges,
-        nonzero_divisors,
+        induction_ranges: induction_ranges
+            .into_iter()
+            .enumerate()
+            .filter_map(|(local, range)| range.map(|r| (local as Local, r)))
+            .collect(),
+        nonzero_divisors: lir::licm::proven_nonzero_locals(f)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(local, nonzero)| nonzero.then_some(local as Local))
+            .collect(),
         exact_trips,
         builder: context.create_builder(),
         funcs: Arc::clone(funcs),
@@ -3330,8 +3489,6 @@ fn lower_fn<'a>(
         string_split,
         streq,
         strcmp,
-        print_val,
-        print_str,
         int_to_str,
         uint_to_str,
         float_to_str,
@@ -3375,7 +3532,6 @@ fn lower_fn<'a>(
         submit_handle,
         submit_closure,
         parallel_closure,
-        panic_str,
         fatal_span,
         release_array,
         thread_spawn,
@@ -3467,6 +3623,7 @@ fn lower_fn<'a>(
         net_error_text,
         net_close,
         net_listener_bind,
+        net_listener_bind_reuseport,
         net_listener_port,
         net_listener_accept_start,
         net_listener_accept_wait,
@@ -3534,6 +3691,8 @@ fn lower_fn<'a>(
         gmap_clear,
         gmap_keys,
         gmap_values,
+        gmap_next_key,
+        gmap_key_at,
         json_parse,
         json_parse_typed,
         json_stringify_into,
@@ -3600,14 +3759,23 @@ fn lower_fn<'a>(
         pool_join,
         pool_shutdown,
         strings: Arc::clone(strings),
+        cells: Arc::clone(cells),
         bytes_fns: Arc::clone(bytes_fns),
         locals: Vec::with_capacity(f.locals.len()),
         blocks: Vec::with_capacity(f.blocks.len()),
         stack_slots: Vec::new(),
         stack_next: 0,
-        stack: stack_locals(f),
+        stack: stack_locals(f)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(local, is_stack)| is_stack.then_some(local as Local))
+            .collect(),
         ftypes: f.locals.clone(),
-        nonnull: lir::bce::nonnull_locals(f),
+        nonnull: lir::bce::nonnull_locals(f)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(local, is_nonnull)| is_nonnull.then_some(local as Local))
+            .collect(),
         ret_slots: lir::instr::flat_sig(&f.ret).len().max(1),
         owned: BTreeSet::new(),
         ever_owned: BTreeSet::new(),
@@ -3619,6 +3787,14 @@ fn lower_fn<'a>(
         in_enum_dtor: f_raw.name.starts_with("__enum_dtor_"),
         defers: Vec::new(),
         defer_base: None,
+        release_old_ok: BTreeMap::new(),
+        copy_retain_ok: BTreeMap::new(),
+        fn_fresh: BTreeMap::new(),
+        any_str: BTreeSet::new(),
+        ret_safe: BTreeMap::new(),
+        param_shadows: vec![None; f.locals.len()],
+        ever_union: BTreeSet::new(),
+        lir_ptr: lir as *const Module,
     };
     for b in &f.blocks {
         lir::instr::walk_instrs(&b.instrs, &mut |ins| {
@@ -3628,6 +3804,24 @@ fn lower_fn<'a>(
                 }
             }
         });
+    }
+    {
+        let stack_vec: Vec<bool> = (0..f.locals.len())
+            .map(|i| cx.stack.contains(&(i as lir::instr::Local)))
+            .collect();
+        let exit_slot_from = if f.locals.len() > f_raw.locals.len() {
+            f_raw.locals.len()
+        } else {
+            usize::MAX
+        };
+        let (sites, retains, fresh, any_str, ret_safe, ever_union) =
+            lir::temp_sweep::release_old_sites(lir, f, &stack_vec, exit_slot_from);
+        cx.release_old_ok = sites;
+        cx.copy_retain_ok = retains;
+        cx.fn_fresh = fresh;
+        cx.any_str = any_str;
+        cx.ret_safe = ret_safe;
+        cx.ever_union = ever_union;
     }
     for _ in &f.blocks {
         cx.blocks.push(context.append_basic_block(fv, "bb"));
@@ -3660,6 +3854,25 @@ fn lower_fn<'a>(
     }
     for (i, param) in fv.get_param_iter().enumerate() {
         cx.builder.build_store(cx.locals[i], param).map_err(err)?;
+        let heap_param = matches!(
+            f.locals.get(i),
+            Some(
+                LirType::Obj(_)
+                    | LirType::Str
+                    | LirType::Array(_)
+                    | LirType::Enum(_)
+                    | LirType::Error
+                    | LirType::Any
+                    | LirType::Closure
+            )
+        );
+        if heap_param && !cx.stack.contains(&(i as lir::instr::Local)) {
+            let sh = cx.builder.build_alloca(i64t, "psh").map_err(err)?;
+            cx.builder.build_store(sh, param).map_err(err)?;
+            if i < cx.param_shadows.len() {
+                cx.param_shadows[i] = Some(sh);
+            }
+        }
     }
     for (n, t) in f.locals.iter().enumerate() {
         if matches!(
@@ -3733,12 +3946,51 @@ fn lower_term(cx: &mut FnCx, lir: &Module, term: &Terminator) -> Result<(), Diag
             // Releases must not drain tracking: later returns need the full set.
             let saved_owned = cx.owned.clone();
             let saved_ever = cx.ever_owned.clone();
-            let live: Vec<Local> = cx.ever_owned.iter().copied().collect();
+            let mut live_set: BTreeSet<Local> = cx.ever_owned.clone();
+            live_set.extend(cx.ever_union.iter().copied());
+            if let Some(extra) = cx.ret_safe.get(&cx.cur_block) {
+                live_set.extend(extra.iter().copied());
+            }
+            let live: Vec<Local> = live_set.iter().copied().collect();
             for l in live {
                 if ret_locals.contains(&l) {
                     continue;
                 }
-                release_any(cx, lir, l, None)?;
+                release_any(cx, lir, l, None, false)?;
+            }
+            if let Some(parent) = cx
+                .builder
+                .get_insert_block()
+                .and_then(|b| b.get_parent())
+            {
+                for i in 0..cx.nborrowed {
+                    let l = i as Local;
+                    if ret_locals.contains(&l) || live_set.contains(&l) {
+                        continue;
+                    }
+                    let Some(shadow) = cx.param_shadows.get(i).copied().flatten() else {
+                        continue;
+                    };
+                    let cur = load(cx, l)?;
+                    let shv = cx
+                        .builder
+                        .build_load(cx.context.i64_type(), shadow, "")
+                        .map_err(err)?
+                        .into_int_value();
+                    let ne = cx
+                        .builder
+                        .build_int_compare(IntPredicate::NE, cur, shv, "preassign")
+                        .map_err(err)?;
+                    let then_bb = cx.context.append_basic_block(parent, "prel");
+                    let merge_bb = cx.context.append_basic_block(parent, "prelm");
+                    cx.builder
+                        .build_conditional_branch(ne, then_bb, merge_bb)
+                        .map_err(err)?;
+                    cx.builder.position_at_end(then_bb);
+                    release_any(cx, lir, l, None, false)?;
+                    cx.builder.build_unconditional_branch(merge_bb).map_err(err)?;
+                    cx.builder.position_at_end(merge_bb);
+                }
             }
             cx.owned = saved_owned;
             cx.ever_owned = saved_ever;
@@ -3784,13 +4036,13 @@ fn lower_term(cx: &mut FnCx, lir: &Module, term: &Terminator) -> Result<(), Diag
                 LirType::Str | LirType::Error => {
                     let v = load(cx, *src)?;
                     let ptr = as_ptr(cx, v)?;
-                    emit_retain(cx, ptr)?;
+                    emit_retain(cx, ptr, false)?;
                     v
                 }
                 LirType::Obj(_) => {
                     let v = load(cx, *src)?;
                     let ptr = as_ptr(cx, v)?;
-                    emit_retain(cx, ptr)?;
+                    emit_retain(cx, ptr, false)?;
                     let one = cx.context.i64_type().const_int(1, false);
                     cx.builder.build_or(v, one, "errtag").map_err(err)?
                 }
@@ -4141,6 +4393,10 @@ fn lower_term(cx: &mut FnCx, lir: &Module, term: &Terminator) -> Result<(), Diag
                                             .map_err(err)?
                                     }
                                 })
+                            }
+                            IsDecision::EnumVar { variant, .. } => {
+                                arms.push(Arm::Int(*variant as i64));
+                                None
                             }
                         };
                         if let Some(c) = cond {

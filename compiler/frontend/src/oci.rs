@@ -53,7 +53,7 @@ pub fn oci_scheme(registry: &str) -> &'static str {
 }
 
 pub fn split_bare(bare: &str) -> Result<(String, String), Diagnostic> {
-    crate::project::validate_artifact_ref(bare).map_err(|e| Diagnostic::new(Code::E108, e))?;
+    crate::project::check_artifact_ref(bare).map_err(|e| Diagnostic::new(Code::E108, e))?;
     let slash = bare.find('/').unwrap_or(bare.len());
     Ok((bare[..slash].to_string(), bare[slash + 1..].to_string()))
 }
@@ -73,227 +73,181 @@ fn blob_url(bare: &str, digest: &str) -> Result<String, Diagnostic> {
     Ok(format!("{scheme}://{registry}/v2/{repo}/blobs/{digest}"))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn http_get(url: &str, accept: &str, cap: usize, what: &str) -> Result<Vec<u8>, Diagnostic> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent("rnx")
-        .build()
-        .map_err(|e| {
-            Diagnostic::new(Code::E108, format!("cannot start the artifact client: {e}"))
-        })?;
-    let response = client
-        .get(url)
-        .header("Accept", accept)
-        .send()
-        .map_err(|e| {
-            Diagnostic::new(
-                Code::E108,
-                format!("artifact origin unreachable ({what}: {e})"),
-            )
-        })?;
-    if response.status().as_u16() != 401 {
-        return read_artifact_response(response, cap, what);
-    }
-    let challenge = response
-        .headers()
-        .get("www-authenticate")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    let credentials = oci_credentials();
-    let bearer = registry_token(&client, &challenge, credentials.as_ref()).map_err(|e| {
-        let mut error = Diagnostic::new(
-            Code::E108,
-            format!("artifact authentication failed: {}", e.message),
-        );
-        if credentials.is_none() {
-            error = error.with_hint(format!(
-                "the package may be private; set {} to a registry token, and {} when the registry needs a username",
-                OCI_TOKEN_ENV, OCI_USERNAME_ENV
-            ));
-        }
-        error
-    })?;
-    let response = client
-        .get(url)
-        .header("Accept", accept)
-        .bearer_auth(bearer)
-        .send()
-        .map_err(|e| {
-            Diagnostic::new(
-                Code::E108,
-                format!("artifact origin unreachable ({what}: {e})"),
-            )
-        })?;
-    read_artifact_response(response, cap, what)
+pub trait ArtifactTransport: Send + Sync {
+    fn get(&self, url: &str, accept: &str, cap: usize, what: &str) -> Result<Vec<u8>, Diagnostic>;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn read_artifact_response(
-    response: reqwest::blocking::Response,
-    cap: usize,
-    what: &str,
-) -> Result<Vec<u8>, Diagnostic> {
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(Diagnostic::new(
-            Code::E108,
-            format!("artifact origin unreachable ({what} answered HTTP {status})"),
-        ));
-    }
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    response
-        .take((cap + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| {
-            Diagnostic::new(
-                Code::E108,
-                format!("artifact origin unreachable ({what} unreadable: {e})"),
-            )
-        })?;
-    if bytes.len() > cap {
-        return Err(Diagnostic::new(
-            Code::E108,
-            format!("artifact {what} exceeds its size cap"),
-        ));
-    }
-    Ok(bytes)
+static ARTIFACT_TRANSPORT: std::sync::Mutex<Option<std::sync::Arc<dyn ArtifactTransport>>> =
+    std::sync::Mutex::new(None);
+
+pub fn set_artifact_transport(transport: std::sync::Arc<dyn ArtifactTransport>) {
+    let mut slot = ARTIFACT_TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(transport);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn oci_credentials() -> Option<(String, String)> {
-    let token = std::env::var(OCI_TOKEN_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())?;
-    let username = std::env::var(OCI_USERNAME_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_default();
-    Some((username, token))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn registry_token(
-    client: &reqwest::blocking::Client,
-    challenge: &str,
-    credentials: Option<&(String, String)>,
-) -> Result<String, Diagnostic> {
-    let (realm, service, scope) = parse_bearer_challenge(challenge);
-    if realm.is_empty() {
-        return Err(Diagnostic::new(
-            Code::E108,
-            "registry returned HTTP 401 without a bearer challenge",
-        ));
-    }
-    let mut url = realm;
-    let mut separator = if url.contains('?') { '&' } else { '?' };
-    if !service.is_empty() {
-        url.push(separator);
-        url.push_str("service=");
-        url.push_str(&encode_query(&service));
-        separator = '&';
-    }
-    if !scope.is_empty() {
-        url.push(separator);
-        url.push_str("scope=");
-        url.push_str(&encode_query(&scope));
-    }
-    let mut request = client.get(&url);
-    if let Some((username, token)) = credentials
-        && !username.is_empty()
+fn artifact_transport() -> std::sync::Arc<dyn ArtifactTransport> {
     {
-        request = request.basic_auth(username, Some(token));
+        let slot = ARTIFACT_TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.clone() {
+            return active;
+        }
     }
-    let response = request.send().map_err(|e| {
-        Diagnostic::new(Code::E108, format!("token endpoint unreachable: {e}"))
-    })?;
-    if !response.status().is_success() {
-        return Err(Diagnostic::new(
-            Code::E108,
-            format!("token endpoint answered HTTP {}", response.status().as_u16()),
-        ));
-    }
-    let bytes = response.bytes().map_err(|e| {
-        Diagnostic::new(Code::E108, format!("cannot read the token response: {e}"))
-    })?;
-    let value: JsonValue = parse_json(&bytes)
-        .map_err(|_| Diagnostic::new(Code::E108, "token response is not JSON"))?;
-    value
-        .get("token")
-        .or_else(|| value.get("access_token"))
-        .and_then(|token| token.as_str())
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| Diagnostic::new(Code::E108, "token response carries no token"))
+    std::sync::Arc::new(StdArtifactTransport)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn parse_bearer_challenge(value: &str) -> (String, String, String) {
-    let rest = value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-        .unwrap_or(value);
-    let mut realm = String::new();
-    let mut service = String::new();
-    let mut scope = String::new();
-    let mut quoted = false;
-    let mut current = String::new();
-    let mut parts = Vec::new();
-    for c in rest.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                current.push(c);
-            }
-            ',' if !quoted => {
-                parts.push(current.trim().to_string());
-                current.clear();
-            }
-            c => current.push(c),
-        }
-    }
-    if !current.trim().is_empty() {
-        parts.push(current.trim().to_string());
-    }
-    for part in parts {
-        let Some((key, value)) = part.split_once('=') else {
-            continue;
-        };
-        let value = value.trim().trim_matches('"').to_string();
-        match key.trim().to_ascii_lowercase().as_str() {
-            "realm" => realm = value,
-            "service" => service = value,
-            "scope" => scope = value,
-            _ => {}
-        }
-    }
-    (realm, service, scope)
+fn http_get(url: &str, accept: &str, cap: usize, what: &str) -> Result<Vec<u8>, Diagnostic> {
+    artifact_transport().get(url, accept, cap, what)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn encode_query(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(byte as char);
-            }
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
-}
+struct StdArtifactTransport;
 
 #[cfg(target_arch = "wasm32")]
-fn http_get(_url: &str, _accept: &str, _cap: usize, what: &str) -> Result<Vec<u8>, Diagnostic> {
-    Err(Diagnostic::new(
-        Code::E108,
-        format!("artifact fetch is not available on this target ({what})"),
-    ))
+impl ArtifactTransport for StdArtifactTransport {
+    fn get(&self, _url: &str, _accept: &str, _cap: usize, what: &str) -> Result<Vec<u8>, Diagnostic> {
+        Err(Diagnostic::new(
+            Code::E108,
+            format!("artifact fetch is not available on this target ({what})"),
+        ))
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl ArtifactTransport for StdArtifactTransport {
+    fn get(&self, url: &str, accept: &str, cap: usize, what: &str) -> Result<Vec<u8>, Diagnostic> {
+        use std::io::{Read, Write};
+        let rest = url.strip_prefix("http://").ok_or_else(|| {
+            Diagnostic::new(
+                Code::E108,
+                format!("artifact origin unreachable ({what}: built-in transport needs http; https is served through the rnx CLI)"),
+            )
+        })?;
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(n) => (h, n),
+                Err(_) => (authority, 80),
+            },
+            None => (authority, 80),
+        };
+        if host.is_empty() {
+            return Err(Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: bad artifact url)")));
+        }
+        use std::net::ToSocketAddrs;
+        let addr = format!("{host}:{port}");
+        let target = addr
+            .to_socket_addrs()
+            .map_err(|e| Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: {e})")))?
+            .next()
+            .ok_or_else(|| Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: cannot resolve {addr})")))?;
+        let mut stream = std::net::TcpStream::connect_timeout(&target, std::time::Duration::from_secs(5))
+            .map_err(|e| Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: {e})")))?;
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: {accept}\r\nUser-Agent: rnx\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: {e})")))?;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => head.push(byte[0]),
+                Err(e) => return Err(Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: {e})"))),
+            }
+            if head.len() > 65536 {
+                return Err(Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: response header too large)")));
+            }
+        }
+        let text = String::from_utf8_lossy(&head).into_owned();
+        let mut lines = text.lines();
+        let status_line = lines.next().unwrap_or_default();
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: bad status line)")))?;
+        if !(200..300).contains(&status) {
+            return Err(Diagnostic::new(
+                Code::E108,
+                format!("artifact origin unreachable ({what} answered HTTP {status})"),
+            ));
+        }
+        let mut content_length = None;
+        let mut chunked = false;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                match name.trim().to_ascii_lowercase().as_str() {
+                    "content-length" => content_length = value.trim().parse::<usize>().ok(),
+                    "transfer-encoding" => chunked = value.to_ascii_lowercase().contains("chunked"),
+                    _ => {}
+                }
+            }
+        }
+        let mut body = Vec::new();
+        if chunked {
+            loop {
+                let mut line = Vec::new();
+                while !line.ends_with(b"\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) => break,
+                        Ok(_) => line.push(byte[0]),
+                        Err(e) => return Err(Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: {e})"))),
+                    }
+                    if line.len() > 32 {
+                        return Err(Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: bad chunk size)")));
+                    }
+                }
+                let size_text = String::from_utf8_lossy(&line).trim().to_string();
+                let size_text = size_text.split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_text, 16)
+                    .map_err(|_| Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: bad chunk size)")))?;
+                if size == 0 {
+                    break;
+                }
+                if body.len() + size > cap + 1 {
+                    return Err(Diagnostic::new(Code::E108, format!("artifact {what} exceeds its size cap")));
+                }
+                let mut chunk = vec![0u8; size];
+                let mut read = 0usize;
+                while read < size {
+                    match stream.read(&mut chunk[read..]) {
+                        Ok(0) => break,
+                        Ok(n) => read += n,
+                        Err(e) => return Err(Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: {e})"))),
+                    }
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+        } else if let Some(n) = content_length {
+            if n > cap {
+                return Err(Diagnostic::new(Code::E108, format!("artifact {what} exceeds its size cap")));
+            }
+            let mut rest = vec![0u8; n];
+            let mut read = 0usize;
+            while read < n {
+                match stream.read(&mut rest[read..]) {
+                    Ok(0) => break,
+                    Ok(m) => read += m,
+                    Err(e) => return Err(Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: {e})"))),
+                }
+            }
+            rest.truncate(read);
+            body = rest;
+        } else {
+            stream
+                .read_to_end(&mut body)
+                .map_err(|e| Diagnostic::new(Code::E108, format!("artifact origin unreachable ({what}: {e})")))?;
+            if body.len() > cap {
+                return Err(Diagnostic::new(Code::E108, format!("artifact {what} exceeds its size cap")));
+            }
+        }
+        Ok(body)
+    }
+}
 /// Fetch the index by an exact reference. Installs pass the pinned digest so a
 /// moved `latest` tag cannot change what an older version resolves to.
 pub fn fetch_index_at(bare: &str, reference: &str) -> Result<(Vec<u8>, String), Diagnostic> {
@@ -699,6 +653,48 @@ fn extract_patch_layer(bytes: &[u8], dest: &Path) -> Result<(), Diagnostic> {
     Ok(())
 }
 
+const STALE_PATCH_TMP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+fn unique_patch_tmp_suffix() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}-{n}", std::process::id())
+}
+
+fn clear_stale_patch_tmps(cache: &Path) {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !name.starts_with(".tmp-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let top = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if now.duration_since(top).is_ok_and(|age| age <= STALE_PATCH_TMP) {
+            continue;
+        }
+        let newest = sysroot::store::tree_newest_mtime(&path).unwrap_or(top);
+        if now.duration_since(newest).is_ok_and(|age| age > STALE_PATCH_TMP) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 pub fn fetch_patch_artifact(
     reference: &str,
     cache: &Path,
@@ -761,31 +757,51 @@ pub fn fetch_patch_artifact(
             format!("patch OCI artifact `{reference}` carries no layers"),
         ));
     }
-    let tmp = cache.join(format!(".tmp-{hex}-{}", std::process::id()));
+    clear_stale_patch_tmps(cache);
+    let tmp = cache.join(format!(".tmp-{hex}-{}", unique_patch_tmp_suffix()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot create `{}`: {e}", tmp.display()))
     })?;
     for layer in layers {
-        let bytes = fetch_blob(&bare, &layer)?;
+        let bytes = match fetch_blob(&bare, &layer) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+        };
         if let Err(e) = extract_patch_layer(&bytes, &tmp) {
             let _ = std::fs::remove_dir_all(&tmp);
             return Err(e);
         }
     }
+    if dest.is_dir() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Ok(dest);
+    }
     if dest.exists() {
-        std::fs::remove_dir_all(&dest).map_err(|e| {
-            Diagnostic::new(Code::E108, format!("cannot replace `{}`: {e}", dest.display()))
-        })?;
+        if let Err(e) = std::fs::remove_dir_all(&dest) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(Diagnostic::new(
+                Code::E108,
+                format!("cannot replace `{}`: {e}", dest.display()),
+            ));
+        }
     }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp);
             Diagnostic::new(Code::E108, format!("cannot create `{}`: {e}", parent.display()))
         })?;
     }
-    std::fs::rename(&tmp, &dest).map_err(|e| {
-        Diagnostic::new(Code::E108, format!("cannot move patch artifact into `{}`: {e}", dest.display()))
-    })?;
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(Diagnostic::new(
+            Code::E108,
+            format!("cannot move patch artifact into `{}`: {e}", dest.display()),
+        ));
+    }
     Ok(dest)
 }
 
@@ -1377,14 +1393,21 @@ pub fn ensure_artifacts_titles(
             jobs.push((descriptor.clone(), digest.clone(), i, layers.len()));
         }
     }
+    let mut unique_digests: Vec<&String> = Vec::new();
+    let mut seen_digests: BTreeSet<&String> = BTreeSet::new();
+    for (_, digest, _, _) in &jobs {
+        if seen_digests.insert(digest) {
+            unique_digests.push(digest);
+        }
+    }
     let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut missing: Vec<usize> = Vec::new();
-    for (i, (_, digest, _, _)) in jobs.iter().enumerate() {
+    let mut missing: Vec<String> = Vec::new();
+    for digest in &unique_digests {
         match cached_blob(pkg_dir, digest) {
             Some(bytes) => {
-                blobs.insert(digest.clone(), bytes);
+                blobs.insert((*digest).clone(), bytes);
             }
-            None => missing.push(i),
+            None => missing.push((*digest).clone()),
         }
     }
     let width = OCI_FETCH_WIDTH.min(missing.len().max(1));
@@ -1396,18 +1419,16 @@ pub fn ensure_artifacts_titles(
         for _ in 0..width {
             s.spawn(|| loop {
                 let k = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let Some(mi) = missing.get(k) else {
+                let Some(digest) = missing.get(k) else {
                     break;
                 };
-                let (_, digest, _, _) = &jobs[*mi];
                 let got = fetch_blob(bare, digest);
                 let mut slot = slots[k].lock().unwrap_or_else(|e| e.into_inner());
                 *slot = Some(got);
             });
         }
     });
-    for (k, mi) in missing.iter().enumerate() {
-        let (_, digest, _, _) = &jobs[*mi];
+    for (k, digest) in missing.iter().enumerate() {
         let mut slot = slots[k].lock().unwrap_or_else(|e| e.into_inner());
         match slot.take() {
             Some(Ok(bytes)) => {
@@ -2120,6 +2141,147 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(out.join("hello.txt")).unwrap(), data);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_fetches_a_shared_blob_once() {
+        let nonce = BLOB_NONCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let bytes = format!("shared blob {}-{nonce}", std::process::id()).into_bytes();
+        let make_input = |title: &str| AssembleInput {
+            role: "runtime".to_string(),
+            title: title.to_string(),
+            kind: "binary".to_string(),
+            target: "x86_64-unknown-linux-gnu".to_string(),
+            platform: Some(("linux".to_string(), "amd64".to_string())),
+            generator: "rnx-bindgen 0.1.0".to_string(),
+            upstream: format!("sqlite@sha256:{}", "cd".repeat(32)),
+            source: None,
+            bytes: bytes.clone(),
+            annotations: BTreeMap::new(),
+            layer_media_type: None,
+        };
+        let assembly =
+            assemble_index(&[make_input("libfoo.so"), make_input("libbar.so")]).unwrap();
+        assert_eq!(assembly.blobs.len(), 2, "config blob plus the shared layer blob");
+        let mut files = BTreeMap::new();
+        for (digest, body) in &assembly.manifests {
+            files.insert(digest.clone(), body.clone());
+        }
+        for (digest, body) in &assembly.blobs {
+            files.insert(digest.clone(), body.clone());
+        }
+        let origin = start_origin(assembly.index_bytes.clone(), files);
+        let dir = crate::scratch::dir("oci-shared-blob");
+        let written = ensure_artifacts(&dir, &origin.bare, &assembly.digest, "linux", "x86_64")
+            .unwrap();
+        assert_eq!(written, 2);
+        let root = dir.join(".rnx-cache").join("artifacts").join("runtime");
+        assert_eq!(std::fs::read(root.join("libfoo.so")).unwrap(), bytes);
+        assert_eq!(std::fs::read(root.join("libbar.so")).unwrap(), bytes);
+        let gets = origin.log.lock().unwrap().clone();
+        let blob_gets = gets
+            .iter()
+            .filter(|p| p.contains("/blobs/sha256:"))
+            .count();
+        assert_eq!(blob_gets, 1, "{gets:?}");
+    }
+
+    fn patch_origin(layer: Vec<u8>, serve_layer: bool) -> testkit::OciOrigin {
+        let layer_hash = Sha256::hexdigest(&layer);
+        let manifest = format!(
+            "{{\"schemaVersion\":2,\"layers\":[{{\"digest\":\"sha256:{layer_hash}\"}}]}}"
+        );
+        let manifest_hash = Sha256::hexdigest(manifest.as_bytes());
+        let index = format!(
+            "{{\"schemaVersion\":2,\"manifests\":[{{\"digest\":\"sha256:{manifest_hash}\",\"platform\":{{\"os\":\"linux\",\"architecture\":\"amd64\"}}}}]}}"
+        );
+        let mut files = BTreeMap::new();
+        files.insert(format!("sha256:{manifest_hash}"), manifest.into_bytes());
+        if serve_layer {
+            files.insert(format!("sha256:{layer_hash}"), layer);
+        }
+        start_origin(index.into_bytes(), files)
+    }
+
+    fn patch_layer_bytes() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(11);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "hello.txt", &b"hello patch"[..])
+            .unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn patch_tmp_names(cache: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(cache) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".tmp-") {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn patch_artifact_removes_tmp_when_blob_fetch_fails() {
+        let origin = patch_origin(patch_layer_bytes(), false);
+        let dir = crate::scratch::dir("oci-patch-blob-fails");
+        let err = fetch_patch_artifact(&format!("{}:latest", origin.bare), &dir, "vendor")
+            .unwrap_err();
+        assert_eq!(err.code, diagnostics::Code::E108);
+        assert!(
+            patch_tmp_names(&dir).is_empty(),
+            "failed patch fetch leaves no tmp dirs: {:?}",
+            patch_tmp_names(&dir)
+        );
+    }
+
+    #[cfg(unix)]
+    fn set_patch_mtime(path: &Path, when: std::time::SystemTime) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_artifact_sweeps_only_stale_tmp_dirs() {
+        let origin = patch_origin(patch_layer_bytes(), true);
+        let dir = crate::scratch::dir("oci-patch-stale-tmp");
+        let now = std::time::SystemTime::now();
+        let old = now - STALE_PATCH_TMP - std::time::Duration::from_secs(60);
+
+        let orphan = dir.join(".tmp-deadbeef-1");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("hello.txt"), b"stale").unwrap();
+        set_patch_mtime(&orphan.join("hello.txt"), old);
+        set_patch_mtime(&orphan, old);
+
+        let live = dir.join(".tmp-livetmp-2");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("hello.txt"), b"live").unwrap();
+        set_patch_mtime(&live, old);
+
+        let young = dir.join(".tmp-youngtmp-3");
+        std::fs::create_dir_all(&young).unwrap();
+        std::fs::write(young.join("hello.txt"), b"young").unwrap();
+
+        let out =
+            fetch_patch_artifact(&format!("{}:latest", origin.bare), &dir, "vendor").unwrap();
+        assert_eq!(std::fs::read(out.join("hello.txt")).unwrap(), b"hello patch");
+        assert!(!orphan.exists(), "stale tmp dir swept");
+        assert!(live.is_dir(), "tmp dir with fresh nested writes kept");
+        assert!(young.is_dir(), "young tmp dir kept");
+        let leftovers = patch_tmp_names(&dir);
+        assert_eq!(leftovers, vec![".tmp-livetmp-2", ".tmp-youngtmp-3"]);
     }
 
     fn tar_bytes(entries: Vec<(&str, tar::EntryType, Option<&str>, &[u8])>) -> Vec<u8> {

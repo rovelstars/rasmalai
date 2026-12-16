@@ -133,6 +133,7 @@ impl Store {
                 format!("cannot create `{}`: {e}", tmp.display()),
             )
         })?;
+        self.clear_stale_tmp();
         let dir = tmp.join(unique_name());
         std::fs::create_dir(&dir).map_err(|e| {
             PackError::new(
@@ -148,6 +149,15 @@ impl Store {
         source: &Path,
         expected: Option<&str>,
     ) -> Result<Installed, PackError> {
+        self.install_from_dir_with_pack(source, expected)
+            .map(|(item, _pack)| item)
+    }
+
+    pub fn install_from_dir_with_pack(
+        &self,
+        source: &Path,
+        expected: Option<&str>,
+    ) -> Result<(Installed, Pack), PackError> {
         let pack = Pack::load(source)?;
         let digest = pack.manifest.integrity.digest.clone();
         if let Some(want) = expected
@@ -160,9 +170,12 @@ impl Store {
         }
         let triple = pack.target.triple.clone();
         let final_dir = self.root.join(&triple).join(digest_dir_name(&digest));
-        if final_dir.is_dir() && verified(&final_dir, &digest) {
-            self.write_current(&triple, &digest)?;
-            return Ok(installed(&triple, &digest, true, final_dir));
+        if final_dir.is_dir() {
+            if let Some(existing) = verified_pack(&final_dir, &digest) {
+                self.write_current(&triple, &digest)?;
+                let item = installed(&triple, &digest, true, final_dir);
+                return Ok((item, existing));
+            }
         }
         if final_dir.is_dir() {
             std::fs::remove_dir_all(&final_dir).map_err(|e| {
@@ -173,15 +186,25 @@ impl Store {
             })?;
         }
         let stage = self.staging_dir()?;
-        let copied = copy_tree(source, &stage);
+        let files = match pack_files(source) {
+            Ok(files) => files,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(e);
+            }
+        };
+        let copied = copy_tree_files(source, &stage, &files);
         if let Err(e) = copied {
             let _ = std::fs::remove_dir_all(&stage);
             return Err(e);
         }
-        if let Err(e) = Pack::load(&stage) {
-            let _ = std::fs::remove_dir_all(&stage);
-            return Err(e);
-        }
+        let staged_pack = match Pack::load(&stage) {
+            Ok(pack) => pack,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(e);
+            }
+        };
         let parent = self.root.join(&triple);
         std::fs::create_dir_all(&parent).map_err(|e| {
             PackError::new(
@@ -190,7 +213,7 @@ impl Store {
             )
         })?;
         let staged = parent.join(format!(".stage-{}", unique_name()));
-        if let Err(e) = link_tree(&stage, &staged) {
+        if let Err(e) = link_tree_files(&stage, &staged, &files) {
             let _ = std::fs::remove_dir_all(&stage);
             let _ = std::fs::remove_dir_all(&staged);
             return Err(e);
@@ -199,9 +222,12 @@ impl Store {
         if let Err(e) = renamed {
             let _ = std::fs::remove_dir_all(&staged);
             let _ = std::fs::remove_dir_all(&stage);
-            if final_dir.is_dir() && verified(&final_dir, &digest) {
-                self.write_current(&triple, &digest)?;
-                return Ok(installed(&triple, &digest, true, final_dir));
+            if final_dir.is_dir() {
+                if let Some(existing) = verified_pack(&final_dir, &digest) {
+                    self.write_current(&triple, &digest)?;
+                    let item = installed(&triple, &digest, true, final_dir);
+                    return Ok((item, existing));
+                }
             }
             return Err(PackError::new(
                 &self.root,
@@ -210,7 +236,13 @@ impl Store {
         }
         let _ = std::fs::remove_dir_all(&stage);
         self.write_current(&triple, &digest)?;
-        Ok(installed(&triple, &digest, true, final_dir))
+        let item = installed(&triple, &digest, true, final_dir.clone());
+        let pack = Pack {
+            root: final_dir,
+            manifest: staged_pack.manifest,
+            target: staged_pack.target,
+        };
+        Ok((item, pack))
     }
 
     pub fn list(&self) -> Vec<Installed> {
@@ -292,6 +324,15 @@ impl Store {
     }
 
     pub fn verify_digest(&self, triple: &str, digest: &str) -> Result<Installed, PackError> {
+        self.verify_digest_with_pack(triple, digest)
+            .map(|(item, _pack)| item)
+    }
+
+    pub fn verify_digest_with_pack(
+        &self,
+        triple: &str,
+        digest: &str,
+    ) -> Result<(Installed, Pack), PackError> {
         if !is_digest(digest) {
             return Err(PackError::new(
                 &self.root,
@@ -315,7 +356,14 @@ impl Store {
             ));
         }
         let is_current = self.current_digest(triple).as_deref() == Some(digest);
-        Ok(installed(triple, digest, is_current, path))
+        let item = Installed {
+            triple: triple.to_string(),
+            digest: digest.to_string(),
+            tier: pack.manifest.tier.to_string(),
+            current: is_current,
+            path,
+        };
+        Ok((item, pack))
     }
 
     pub fn remove(&self, triple: &str) -> Result<usize, PackError> {
@@ -445,20 +493,38 @@ impl Store {
     }
 
     fn clear_stale_tmp(&self) {
-        let tmp = self.tmp_root();
-        let Ok(entries) = std::fs::read_dir(&tmp) else {
+        let now = SystemTime::now();
+        if let Ok(entries) = std::fs::read_dir(self.tmp_root()) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if is_unique_name(&name) {
+                    remove_stale_path(&entry.path(), now);
+                }
+            }
+        }
+        let Ok(triples) = std::fs::read_dir(&self.root) else {
             return;
         };
-        let now = SystemTime::now();
-        for entry in entries.flatten() {
-            let old = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|modified| now.duration_since(modified).ok())
-                .is_some_and(|age| age > STALE_TMP);
-            if old {
-                let _ = std::fs::remove_dir_all(entry.path());
+        for triple in triples.flatten() {
+            let triple_path = triple.path();
+            let Ok(meta) = std::fs::symlink_metadata(&triple_path) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&triple_path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if name.starts_with(".stage-") || name.starts_with(".current-") {
+                    remove_stale_path(&entry.path(), now);
+                }
             }
         }
     }
@@ -477,10 +543,10 @@ fn installed(triple: &str, digest: &str, current: bool, path: PathBuf) -> Instal
     }
 }
 
-fn verified(dir: &Path, digest: &str) -> bool {
+fn verified_pack(dir: &Path, digest: &str) -> Option<Pack> {
     Pack::load(dir)
-        .map(|pack| pack.manifest.integrity.digest == digest)
-        .unwrap_or(false)
+        .ok()
+        .filter(|pack| pack.manifest.integrity.digest == digest)
 }
 
 fn read_current(dir: &Path) -> Option<String> {
@@ -498,8 +564,8 @@ fn safe_triple(triple: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn copy_tree(source: &Path, dest: &Path) -> Result<(), PackError> {
-    for rel in pack_files(source)? {
+fn copy_tree_files(source: &Path, dest: &Path, files: &[String]) -> Result<(), PackError> {
+    for rel in files {
         let from = source.join(&rel);
         let to = dest.join(&rel);
         if let Some(parent) = to.parent() {
@@ -513,8 +579,8 @@ fn copy_tree(source: &Path, dest: &Path) -> Result<(), PackError> {
     Ok(())
 }
 
-fn link_tree(source: &Path, dest: &Path) -> Result<(), PackError> {
-    for rel in pack_files(source)? {
+fn link_tree_files(source: &Path, dest: &Path, files: &[String]) -> Result<(), PackError> {
+    for rel in files {
         let from = source.join(&rel);
         let to = dest.join(&rel);
         if let Some(parent) = to.parent() {
@@ -542,6 +608,68 @@ fn unique_name() -> String {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+pub fn tree_newest_mtime(path: &Path) -> Option<SystemTime> {
+    let mut newest = std::fs::symlink_metadata(path).ok()?.modified().ok()?;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if let Ok(modified) = meta.modified() {
+                newest = newest.max(modified);
+            }
+            if meta.file_type().is_dir() {
+                stack.push(entry_path);
+            }
+        }
+    }
+    Some(newest)
+}
+
+fn is_unique_name(name: &str) -> bool {
+    let mut parts = name.split('-');
+    let digit = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None) if digit(a) && digit(b) && digit(c)
+    )
+}
+
+fn path_is_stale(path: &Path, now: SystemTime) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let top = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    if now.duration_since(top).is_ok_and(|age| age <= STALE_TMP) {
+        return false;
+    }
+    let newest = if meta.file_type().is_dir() {
+        tree_newest_mtime(path).unwrap_or(top)
+    } else {
+        top
+    };
+    now.duration_since(newest).is_ok_and(|age| age > STALE_TMP)
+}
+
+fn remove_stale_path(path: &Path, now: SystemTime) {
+    if !path_is_stale(path, now) {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]
@@ -735,6 +863,97 @@ mod tests {
             let err = store.remove(triple).unwrap_err();
             assert_eq!(err.code(), diagnostics::Code::E124);
         }
+    }
+
+    #[test]
+    fn unique_name_pattern_matches_staging_names_only() {
+        assert!(is_unique_name("1234-0-1720000000000000000"));
+        assert!(!is_unique_name("keepme"));
+        assert!(!is_unique_name("1-2"));
+        assert!(!is_unique_name("1-2-3-4"));
+        assert!(!is_unique_name("a-b-c"));
+        assert!(!is_unique_name("-2-3"));
+        assert!(!is_unique_name(""));
+    }
+
+    #[cfg(unix)]
+    fn set_mtime(path: &Path, when: SystemTime) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_tmp_cleanup_spares_live_and_foreign_entries() {
+        let home = scratch("stale");
+        let store = Store::at(&home.dir);
+        let now = SystemTime::now();
+        let old = now - STALE_TMP - Duration::from_secs(60);
+        let tmp = store.tmp_root();
+        fs::create_dir_all(&tmp).unwrap();
+
+        let orphan = tmp.join("4242-0-111");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(orphan.join("payload"), b"x").unwrap();
+        set_mtime(&orphan.join("payload"), old);
+        set_mtime(&orphan, old);
+
+        let young = tmp.join("4242-1-222");
+        fs::create_dir_all(&young).unwrap();
+        fs::write(young.join("payload"), b"y").unwrap();
+
+        let live = tmp.join("4242-2-333");
+        fs::create_dir_all(&live.join("nested")).unwrap();
+        fs::write(live.join("nested").join("payload"), b"z").unwrap();
+        set_mtime(&live, old);
+
+        let foreign = tmp.join("keepme");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("payload"), b"w").unwrap();
+        set_mtime(&foreign.join("payload"), old);
+        set_mtime(&foreign, old);
+
+        let triple = store.root().join("x86_64-unknown-linux-musl");
+        fs::create_dir_all(&triple).unwrap();
+        let stage = triple.join(".stage-4242-3-444");
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("payload"), b"s").unwrap();
+        set_mtime(&stage.join("payload"), old);
+        set_mtime(&stage, old);
+        let current_tmp = triple.join(".current-4242-4-555");
+        fs::write(&current_tmp, b"sha256:x\n").unwrap();
+        set_mtime(&current_tmp, old);
+
+        let fresh = store.staging_dir().unwrap();
+        assert!(fresh.is_dir());
+        assert!(!orphan.exists(), "orphaned staging dir removed");
+        assert!(young.is_dir(), "young staging dir kept");
+        assert!(live.is_dir(), "dir with fresh nested writes kept");
+        assert!(foreign.is_dir(), "foreign dir kept");
+        assert!(!stage.exists(), "orphaned .stage dir removed");
+        assert!(!current_tmp.exists(), "orphaned .current file removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_newest_mtime_sees_nested_writes() {
+        let home = scratch("newest");
+        let now = SystemTime::now();
+        let old = now - STALE_TMP - Duration::from_secs(60);
+        let dir = home.dir.join("tree");
+        fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        fs::write(dir.join("a").join("b").join("leaf"), b"leaf").unwrap();
+        set_mtime(&dir.join("a").join("b"), old);
+        set_mtime(&dir.join("a"), old);
+        set_mtime(&dir, old);
+        let newest = tree_newest_mtime(&dir).unwrap();
+        assert!(newest > old, "nested leaf is newer than its parents");
+        assert!(
+            now.duration_since(newest)
+                .map_or(true, |age| age < STALE_TMP)
+        );
     }
 
     #[cfg(windows)]

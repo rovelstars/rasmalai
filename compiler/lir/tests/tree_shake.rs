@@ -19,7 +19,7 @@ fn shaken(src: &str) -> lir::instr::Module {
 #[test]
 fn unreachable_fn_dropped_from_output() {
     let m = shaken("fn Main(): Int { return 0 } fn Dead(): Int { return 1 }");
-    let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+    let names: Vec<&str> = m.functions.iter().map(|f| &*f.name).collect();
     assert!(names.contains(&"Main"), "{names:?}");
     assert!(!names.contains(&"Dead"), "{names:?}");
     assert!(m.fn_index.get("Dead").is_none());
@@ -44,7 +44,7 @@ fn reachable_through_interface_kept() {
         return useIt(b);\n\
         }\n",
     );
-    let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+    let names: Vec<&str> = m.functions.iter().map(|f| &*f.name).collect();
     assert!(names.contains(&"Base.get"), "{names:?}");
     assert!(names.contains(&"useIt"), "{names:?}");
     assert!(names.contains(&"Main"), "{names:?}");
@@ -53,7 +53,7 @@ fn reachable_through_interface_kept() {
 #[test]
 fn pub_export_kept_in_app_mode() {
     let m = shaken("pub fn helper(): Int { return 1 } fn Main(): Int { return 0 }");
-    let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+    let names: Vec<&str> = m.functions.iter().map(|f| &*f.name).collect();
     assert!(names.contains(&"helper"), "{names:?}");
     assert!(names.contains(&"Main"), "{names:?}");
 }
@@ -67,7 +67,7 @@ fn value_call_keeps_only_address_taken_callees() {
         return f(41);\n\
         }\n",
     );
-    let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+    let names: Vec<&str> = m.functions.iter().map(|f| &*f.name).collect();
     assert!(names.contains(&"Main"), "{names:?}");
     assert!(!names.contains(&"Dead"), "{names:?}");
     assert!(names.iter().any(|n| n.contains("closure")), "{names:?}");

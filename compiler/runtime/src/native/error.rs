@@ -50,7 +50,6 @@ const _: [(); 80] = [(); std::mem::size_of::<RnxErrorRecord>()];
 struct StoredError {
     kind: u32,
     origin: u32,
-    flags: u32,
     message: String,
     location: String,
     backtrace: String,
@@ -86,7 +85,17 @@ fn copy_str(field: &RnxForeignStr, cap: usize) -> Option<(String, bool)> {
         return None;
     }
     let bytes = unsafe { std::slice::from_raw_parts(field.ptr, field.len) };
-    let text = String::from_utf8_lossy(bytes).into_owned();
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if s.len() <= cap {
+            return Some((s.to_string(), false));
+        }
+        let mut end = cap;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return Some((s[..end].to_string(), true));
+    }
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
     if text.len() <= cap {
         return Some((text, false));
     }
@@ -94,7 +103,8 @@ fn copy_str(field: &RnxForeignStr, cap: usize) -> Option<(String, bool)> {
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    Some((text[..end].to_string(), true))
+    text.truncate(end);
+    Some((text, true))
 }
 
 #[unsafe(no_mangle)]
@@ -106,24 +116,21 @@ pub extern "C" fn rnx_error_ingest(record: *const RnxErrorRecord) -> i64 {
     if record.abi != RNX_ERROR_ABI {
         return 0;
     }
-    let (message, mut truncated) = match copy_str(&record.message, RNX_ERROR_MAX_MESSAGE) {
+    let (message, _) = match copy_str(&record.message, RNX_ERROR_MAX_MESSAGE) {
         Some(value) => value,
         None => return 0,
     };
-    let (location, cut) = match copy_str(&record.location, RNX_ERROR_MAX_LOCATION) {
+    let (location, _) = match copy_str(&record.location, RNX_ERROR_MAX_LOCATION) {
         Some(value) => value,
         None => return 0,
     };
-    truncated |= cut;
-    let (backtrace, cut) = match copy_str(&record.backtrace, RNX_ERROR_MAX_BACKTRACE) {
+    let (backtrace, _) = match copy_str(&record.backtrace, RNX_ERROR_MAX_BACKTRACE) {
         Some(value) => value,
         None => return 0,
     };
-    truncated |= cut;
     let stored = StoredError {
         kind: record.kind,
         origin: record.origin,
-        flags: record.flags | if truncated { RNX_FLAG_TRUNCATED } else { 0 },
         message,
         location,
         backtrace,
@@ -156,31 +163,55 @@ pub fn last_error_handle() -> i64 {
     LAST_HANDLE.load(Ordering::SeqCst)
 }
 
+// TABLE stores Rust String copies only, copied in at ingest; the
+// PENDING_ERROR_HANDLE in collections.rs indexes it by i64 handle, and
+// handles, kinds and frame counts are scalars, not heap words. The pending
+// payload word itself is a same-file root in collections.rs. This set alone
+// is never sufficient to free from.
+pub(crate) fn heap_root_words_error() -> Vec<usize> {
+    let _map = table();
+    Vec::new()
+}
+
 pub fn error_native_trace_text(handle: i64) -> String {
-    let mut out = String::new();
-    let location = error_location_text(handle);
-    if !location.is_empty() {
-        let mut parts = location.rsplitn(3, ':');
-        let col = parts.next().and_then(|text| text.parse::<usize>().ok());
-        let line = parts.next().and_then(|text| text.parse::<usize>().ok());
-        let file = parts.next().unwrap_or(&location);
-        match (line, col) {
-            (Some(line), Some(col)) => {
-                out.push_str(&format!("[native] {file} ({file}:{line}:{col})\n"));
+    with_error(handle, |e| {
+        let mut out = String::new();
+        let location = &e.location;
+        if !location.is_empty() {
+            let mut parts = location.rsplitn(3, ':');
+            let col = parts.next().and_then(|text| text.parse::<usize>().ok());
+            let line = parts.next().and_then(|text| text.parse::<usize>().ok());
+            let file = parts.next().unwrap_or(location);
+            match (line, col) {
+                (Some(line), Some(col)) => {
+                    out.push_str("[native] ");
+                    out.push_str(file);
+                    out.push_str(&format!(" ({file}:{line}:{col})\n"));
+                }
+                _ => {
+                    out.push_str("[native] ");
+                    out.push_str(location);
+                    out.push('\n');
+                }
             }
-            _ => out.push_str(&format!("[native] {location}\n")),
         }
-    }
-    let backtrace = error_backtrace_text(handle);
-    for line in backtrace.lines().take(RNX_ERROR_MAX_FRAMES as usize) {
-        let text = line.trim();
-        if text.is_empty() || text.starts_with("stack backtrace:") {
-            continue;
+        for line in e.backtrace.lines().take(RNX_ERROR_MAX_FRAMES as usize) {
+            let text = line.trim();
+            if text.is_empty() || text.starts_with("stack backtrace:") {
+                continue;
+            }
+            let end = text
+                .char_indices()
+                .nth(120)
+                .map(|(i, _)| i)
+                .unwrap_or(text.len());
+            out.push_str("[native] ");
+            out.push_str(&text[..end]);
+            out.push('\n');
         }
-        let name: String = text.chars().take(120).collect();
-        out.push_str(&format!("[native] {name}\n"));
-    }
-    out
+        out
+    })
+    .unwrap_or_default()
 }
 
 pub fn error_message_text(handle: i64) -> String {
@@ -332,6 +363,37 @@ mod tests {
     }
 
     #[test]
+    fn truncation_backs_off_to_char_boundary() {
+        let mut message = "x".repeat(RNX_ERROR_MAX_MESSAGE - 1);
+        message.push('\u{00e9}');
+        message.push_str("tail");
+        let buffers = RecordBuffers::new(&message, "file.rnx:1:1", "");
+        let handle = rnx_error_ingest(&buffers.record);
+        assert!(handle > 0);
+        let stored = error_message_text(handle);
+        assert_eq!(stored.len(), RNX_ERROR_MAX_MESSAGE - 1);
+        assert!(stored.ends_with('x'));
+        assert_eq!(rnx_error_record_release(handle), 1);
+    }
+
+    #[test]
+    fn trace_text_formats_location_and_frames() {
+        let long = "y".repeat(150);
+        let backtrace = format!("stack backtrace:\n  0: {long}\n\n  1: short\n");
+        let buffers = RecordBuffers::new("boom", "src/lib.rs:3:34", &backtrace);
+        let handle = rnx_error_ingest(&buffers.record);
+        assert!(handle > 0);
+        let trace = error_native_trace_text(handle);
+        let expect_frame = "y".repeat(117);
+        assert_eq!(
+            trace,
+            format!("[native] src/lib.rs (src/lib.rs:3:34)\n[native] 0: {expect_frame}\n[native] 1: short\n")
+        );
+        assert_eq!(rnx_error_record_release(handle), 1);
+        assert_eq!(error_native_trace_text(handle), "");
+    }
+
+    #[test]
     fn table_caps_at_256_and_evicts_oldest() {
         let mut first = 0;
         let mut last = 0;
@@ -368,5 +430,36 @@ mod tests {
         let second = rnx_error_ingest(&buffers.record);
         assert_ne!(first, second);
         assert_eq!(rnx_error_record_release(second), 1);
+    }
+
+    #[test]
+    fn root_words_snapshot_is_empty_with_live_records() {
+        let buffers = RecordBuffers::new("boom", "src/lib.rs:1:2", "trace");
+        let handle = rnx_error_ingest(&buffers.record);
+        assert!(handle > 0);
+        let roots = heap_root_words_error();
+        assert!(roots.is_empty(), "stored strings produced roots: {roots:x?}");
+        assert!(!roots.contains(&(handle as usize)), "handle kept as root");
+        assert_eq!(rnx_error_record_release(handle), 1);
+        assert!(heap_root_words_error().is_empty());
+    }
+
+    #[test]
+    fn root_words_snapshot_during_concurrent_ingest_release() {
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let buffers = RecordBuffers::new("boom", "", "");
+                    for _ in 0..200 {
+                        let handle = rnx_error_ingest(&buffers.record);
+                        assert!(handle > 0);
+                        assert_eq!(rnx_error_record_release(handle), 1);
+                    }
+                });
+            }
+            for _ in 0..200 {
+                assert!(heap_root_words_error().is_empty());
+            }
+        });
     }
 }

@@ -36,19 +36,46 @@ pub struct SimpleTextOutput {
     pub mode: usize,
 }
 
+type AllocatePages =
+    unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize;
 type AllocatePool = unsafe extern "efiapi" fn(u32, usize, *mut *mut u8) -> usize;
 type FreePool = unsafe extern "efiapi" fn(*mut u8) -> usize;
 type OutputString = unsafe extern "efiapi" fn(*mut SimpleTextOutput, *const u16) -> usize;
 type Exit = unsafe extern "efiapi" fn(usize, usize, usize, *const u16) -> usize;
 type GetNextMonotonicCount = unsafe extern "efiapi" fn(*mut u64) -> usize;
 type Stall = unsafe extern "efiapi" fn(usize) -> usize;
+type LocateProtocol =
+    unsafe extern "efiapi" fn(*const Guid, *mut u8, *mut *mut u8) -> usize;
+type RngGetRng =
+    unsafe extern "efiapi" fn(*mut RngProtocol, *mut Guid, usize, *mut u8) -> usize;
+
+#[repr(C)]
+pub struct Guid {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+const RNG_PROTOCOL_GUID: Guid = Guid {
+    data1: 0x3152_bca5,
+    data2: 0xeade,
+    data3: 0x433d,
+    data4: [0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44],
+};
+
+#[repr(C)]
+struct RngProtocol {
+    get_info: usize,
+    get_rng: RngGetRng,
+}
 
 #[repr(C)]
 pub struct BootServices {
     pub hdr: TableHeader,
     pub raise_tpl: usize,
     pub restore_tpl: usize,
-    pub allocate_pages: usize,
+    pub allocate_pages: AllocatePages,
     pub free_pages: usize,
     pub get_memory_map: usize,
     pub allocate_pool: AllocatePool,
@@ -75,6 +102,15 @@ pub struct BootServices {
     pub exit_boot_services: usize,
     pub get_next_monotonic_count: GetNextMonotonicCount,
     pub stall: Stall,
+    pub set_watchdog_timer: usize,
+    pub connect_controller: usize,
+    pub disconnect_controller: usize,
+    pub open_protocol: usize,
+    pub close_protocol: usize,
+    pub open_protocol_information: usize,
+    pub protocols_per_handle: usize,
+    pub locate_handle_buffer: usize,
+    pub locate_protocol: LocateProtocol,
 }
 
 #[repr(C)]
@@ -144,6 +180,13 @@ pub fn stall(microseconds: usize) {
     }
 }
 
+pub fn count_to_nanos(count: u64, per_sec: u64) -> u64 {
+    if per_sec == 0 {
+        return count;
+    }
+    ((count as u128 * 1_000_000_000) / per_sec as u128) as u64
+}
+
 pub fn monotonic_nanos() -> u64 {
     let count = match monotonic_count() {
         Some(c) => c,
@@ -151,7 +194,7 @@ pub fn monotonic_nanos() -> u64 {
     };
     let per_sec = unsafe { MONOTONIC_COUNTS_PER_SEC };
     if per_sec != 0 {
-        return ((count as u128 * 1_000_000_000) / per_sec as u128) as u64;
+        return count_to_nanos(count, per_sec);
     }
     // The firmware does not publish the count frequency, so measure it once:
     // counts gained over a 10 ms stall give counts per second.
@@ -166,7 +209,148 @@ pub fn monotonic_nanos() -> u64 {
     unsafe {
         MONOTONIC_COUNTS_PER_SEC = per_sec;
     }
-    ((count as u128 * 1_000_000_000) / per_sec as u128) as u64
+    count_to_nanos(count, per_sec)
+}
+
+static mut RNG_PROTOCOL: *mut RngProtocol = core::ptr::null_mut();
+
+fn rng_protocol() -> *mut RngProtocol {
+    let cached = unsafe { RNG_PROTOCOL };
+    if !cached.is_null() {
+        return cached;
+    }
+    let services = boot_services();
+    if services.is_null() {
+        return core::ptr::null_mut();
+    }
+    let locate = unsafe { (*services).locate_protocol };
+    if locate as usize == 0 {
+        return core::ptr::null_mut();
+    }
+    let mut protocol: *mut RngProtocol = core::ptr::null_mut();
+    let status = unsafe {
+        locate(
+            &RNG_PROTOCOL_GUID,
+            core::ptr::null_mut(),
+            &mut protocol as *mut *mut RngProtocol as *mut *mut u8,
+        )
+    };
+    if status != EFI_SUCCESS || protocol.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        RNG_PROTOCOL = protocol;
+    }
+    protocol
+}
+
+fn rdrand_supported() -> bool {
+    use core::arch::x86_64::__cpuid_count;
+    let leaf0 = __cpuid_count(0, 0);
+    if leaf0.eax < 1 {
+        return false;
+    }
+    let leaf1 = __cpuid_count(1, 0);
+    if leaf1.ecx & (1 << 30) == 0 {
+        return false;
+    }
+    let is_amd = leaf0.ebx.to_le_bytes() == *b"Auth"
+        && leaf0.edx.to_le_bytes() == *b"enti"
+        && leaf0.ecx.to_le_bytes() == *b"cAMD";
+    if is_amd {
+        let mut family = (leaf1.eax >> 8) & 0xF;
+        if family == 0xF {
+            family += (leaf1.eax >> 20) & 0xFF;
+        }
+        if family < 0x17 {
+            return false;
+        }
+    }
+    true
+}
+
+fn rdrand_word() -> Option<u64> {
+    for _ in 0..10 {
+        let mut value: u64;
+        let mut ok: u8;
+        unsafe {
+            asm!(
+                "rdrand {value}",
+                "setc {ok}",
+                value = lateout(reg) value,
+                ok = lateout(reg_byte) ok,
+                options(nomem, nostack)
+            );
+        }
+        if ok != 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+pub fn fill_random(bytes: &mut [u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let protocol = rng_protocol();
+    if !protocol.is_null() {
+        let get_rng = unsafe { (*protocol).get_rng };
+        let status = unsafe {
+            get_rng(
+                protocol,
+                core::ptr::null_mut(),
+                bytes.len(),
+                bytes.as_mut_ptr(),
+            )
+        };
+        if status == EFI_SUCCESS {
+            return true;
+        }
+    }
+    if rdrand_supported() {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let Some(word) = rdrand_word() else {
+                return false;
+            };
+            let chunk = word.to_ne_bytes();
+            let take = (bytes.len() - offset).min(chunk.len());
+            bytes[offset..offset + take].copy_from_slice(&chunk[..take]);
+            offset += take;
+        }
+        return true;
+    }
+    false
+}
+
+pub const EFI_ALLOCATE_ANY_PAGES: u32 = 0;
+
+pub fn allocate_pages(pages: usize) -> *mut u8 {
+    if pages == 0 {
+        return core::ptr::null_mut();
+    }
+    let services = boot_services();
+    if services.is_null() {
+        return core::ptr::null_mut();
+    }
+    let allocate = unsafe { (*services).allocate_pages };
+    if allocate as usize == 0 {
+        return core::ptr::null_mut();
+    }
+    let mut physical: u64 = 0;
+    let status = unsafe {
+        allocate(
+            EFI_ALLOCATE_ANY_PAGES,
+            EFI_LOADER_DATA,
+            pages,
+            &mut physical,
+        )
+    };
+    if status != EFI_SUCCESS || physical == 0 {
+        return core::ptr::null_mut();
+    }
+    physical as *mut u8
 }
 
 pub fn boot_services() -> *mut BootServices {

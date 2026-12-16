@@ -306,6 +306,7 @@ mod tests {
             keywords: Vec::new(),
             artifacts: None,
             rust_bridge_artifacts: None,
+            shims: None,
             license: None,
             native_pins: BTreeMap::new(),
             patch: None,

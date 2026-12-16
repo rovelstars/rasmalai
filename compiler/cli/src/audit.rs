@@ -1,6 +1,7 @@
 use diagnostics::{Code, Diagnostic};
 use serde::Serialize;
 use std::path::Path;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditTraceNode {
@@ -54,7 +55,8 @@ pub struct CapabilityManifest {
 }
 
 fn is_hazard_cap(cap: &str) -> bool {
-    cap.starts_with("sys:exec:") || cap.starts_with("unsafe:")
+    frontend::capabilities::Capability::from_str(cap)
+        .is_ok_and(|c| c.tier() == frontend::capabilities::CapabilityTier::Hazard)
 }
 
 fn imported_fn_names(clause: &str) -> Vec<String> {
@@ -348,6 +350,34 @@ mod tests {
     }
 
     #[test]
+    fn hazard_caps_follow_new_tiers() {
+        for hazard in [
+            "c-ffi:c",
+            "c-ffi:*",
+            "raw-pointers",
+            "native-host",
+            "process:spawn:*",
+            "fs:read:*",
+            "net:http:*",
+            "net:connect:*",
+            "net:listen:*:8080",
+        ] {
+            assert!(is_hazard_cap(hazard), "{hazard}");
+        }
+        for ambient in [
+            "clock",
+            "random",
+            "net:resolve",
+            "net:connect:api.example.com:443",
+            "process:spawn:sh",
+            "term:write",
+            "fs:delegated",
+        ] {
+            assert!(!is_hazard_cap(ambient), "{ambient}");
+        }
+    }
+
+    #[test]
     fn native_import_names_parse() {
         let found = native_imports(
             "import { fn strlen(s: Pointer<Byte>): Int, fn free(p: Pointer<Byte>): Void as release } from native \"c\"\n",
@@ -463,7 +493,7 @@ pub fn lockfile_drift(dir: &Path) -> Vec<String> {
 pub enum AdvisoryCheck {
     Skipped(String),
     Rejected(String),
-    Done(Vec<frontend::advisory::Finding>),
+    Done(Vec<registry::advisory::Finding>),
 }
 
 #[derive(Debug, Clone)]
@@ -588,18 +618,18 @@ pub fn audit_advisories(dir: &Path, registry: &str) -> AdvisoryCheck {
             return AdvisoryCheck::Skipped(format!("cannot read Project.deplock: {}; skipping advisory check", e.message));
         }
     };
-    match frontend::advisory::fetch_signed_feed(registry) {
-        Ok(feed) => AdvisoryCheck::Done(frontend::advisory::match_lock(&lock, &feed.advisories)),
-        Err(frontend::advisory::FeedError::Unavailable(message)) => {
+    match registry::advisory::fetch_signed_feed(registry) {
+        Ok(feed) => AdvisoryCheck::Done(registry::advisory::match_lock(&lock, &feed.advisories)),
+        Err(registry::advisory::FeedError::Unavailable(message)) => {
             AdvisoryCheck::Skipped(format!("advisory feed unavailable ({message}); skipping advisory check"))
         }
-        Err(frontend::advisory::FeedError::Rejected(message)) => {
+        Err(registry::advisory::FeedError::Rejected(message)) => {
             AdvisoryCheck::Rejected(format!("advisory feed rejected: {message}"))
         }
     }
 }
 
-pub fn render_advisory_text(findings: &[frontend::advisory::Finding]) -> String {
+pub fn render_advisory_text(findings: &[registry::advisory::Finding]) -> String {
     if findings.is_empty() {
         return "advisories: no advisories apply to the locked dependencies.\n".to_string();
     }

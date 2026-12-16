@@ -1,5 +1,6 @@
 use diagnostics::Span;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const UNKNOWN_SPAN: Span = Span { start: 0, end: 0 };
 
@@ -29,11 +30,17 @@ pub fn enum_instance_size(desc: &EnumDesc) -> usize {
     instance_size(1 + enum_max_payloads(desc))
 }
 
-pub fn flat_sig(ty: &LirType) -> Vec<LirType> {
+pub fn flat_sig(ty: &LirType) -> Arc<[LirType]> {
     match ty {
-        LirType::Tuple(items) => items.iter().flat_map(flat_sig).collect(),
-        LirType::Range => vec![LirType::I64, LirType::I64, LirType::Bool, LirType::I64],
-        other => vec![other.clone()],
+        LirType::Tuple(items) => {
+            let mut out = Vec::new();
+            for t in items.iter() {
+                out.extend(flat_sig(t).iter().cloned());
+            }
+            Arc::from(out)
+        }
+        LirType::Range => Arc::from([LirType::I64, LirType::I64, LirType::Bool, LirType::I64]),
+        other => Arc::from([other.clone()]),
     }
 }
 
@@ -52,6 +59,44 @@ pub enum IsDecision {
     Tag(i64),
     Class(usize),
     Iface(usize),
+    EnumVar { enu: usize, variant: usize },
+}
+
+pub fn is_union_enum(module: &Module, enu: usize) -> bool {
+    module
+        .enums
+        .get(enu)
+        .map(|e| {
+            let short = e.name.rsplit('.').next().unwrap_or(&*e.name);
+            short.starts_with("__rnx_union_")
+        })
+        .unwrap_or(false)
+}
+
+pub fn lir_ty_matches(want: &LirType, have: &LirType) -> bool {
+    match (want, have) {
+        (LirType::Obj(w), LirType::Obj(h)) => {
+            w == h
+                || w.rsplit('.').next().unwrap_or(&**w) == h.rsplit('.').next().unwrap_or(&**h)
+        }
+        (LirType::F64(_), LirType::F64(_)) => true,
+        (LirType::Array(w), LirType::Array(h)) => lir_ty_matches(w, h),
+        (LirType::Pointer(w), LirType::Pointer(h)) => lir_ty_matches(w, h),
+        (LirType::Tuple(w), LirType::Tuple(h)) => {
+            w.len() == h.len() && w.iter().zip(h.iter()).all(|(a, b)| lir_ty_matches(a, b))
+        }
+        _ => want == have,
+    }
+}
+
+pub fn union_variant_for(module: &Module, enu: usize, ty: &LirType) -> Option<usize> {
+    if !is_union_enum(module, enu) {
+        return None;
+    }
+    module.enums[enu]
+        .variants
+        .iter()
+        .position(|v| v.payload.len() == 1 && lir_ty_matches(&v.payload[0], ty))
 }
 
 fn prim_tag_of(ty: &LirType) -> Option<i64> {
@@ -71,7 +116,7 @@ pub fn class_idx_by_name(module: &Module, name: &str) -> Result<usize, String> {
     let short = name.rsplit('.').next().unwrap_or(name);
     let mut found = None;
     for (ci, c) in module.classes.iter().enumerate() {
-        if c.name.rsplit('.').next().unwrap_or(&c.name) == short {
+        if c.name.rsplit('.').next().unwrap_or(&*c.name) == short {
             if found.is_some() {
                 return Err(format!("ambiguous type `{name}`"));
             }
@@ -88,7 +133,7 @@ pub fn iface_idx_by_name(module: &Module, name: &str) -> Result<usize, String> {
     let short = name.rsplit('.').next().unwrap_or(name);
     let mut found = None;
     for (ii, it) in module.interfaces.iter().enumerate() {
-        if it.name.rsplit('.').next().unwrap_or(&it.name) == short {
+        if it.name.rsplit('.').next().unwrap_or(&*it.name) == short {
             if found.is_some() {
                 return Err(format!("ambiguous type `{name}`"));
             }
@@ -136,6 +181,17 @@ pub fn resolve_is(
 ) -> Result<IsDecision, String> {
     if *target == LirType::Any {
         return Ok(IsDecision::Const(true));
+    }
+    if let LirType::Enum(enu) = scrut_ty {
+        if let Some(variant) = union_variant_for(module, *enu, target) {
+            return Ok(IsDecision::EnumVar {
+                enu: *enu,
+                variant,
+            });
+        }
+        if is_union_enum(module, *enu) && *target != *scrut_ty {
+            return Ok(IsDecision::Const(false));
+        }
     }
     if let Some(pt) = prim_tag_of(target) {
         return match prim_tag_of(scrut_ty) {
@@ -214,16 +270,16 @@ pub enum LirType {
     Str,
     Null,
     Any,
-    Obj(String),
+    Obj(Arc<str>),
     Enum(usize),
-    Pointer(Box<LirType>),
+    Pointer(Arc<LirType>),
     Pool,
     Vec4f,
     Vec4i,
-    Array(Box<LirType>),
-    Tuple(Vec<LirType>),
+    Array(Arc<LirType>),
+    Tuple(Arc<[LirType]>),
     Closure,
-    GenRef(Option<String>),
+    GenRef(Option<Arc<str>>),
     Range,
     Error,
     Void,
@@ -235,7 +291,7 @@ pub enum Lit {
     UInt(u64),
     Float(f64, FloatKind),
     Bool(bool),
-    Str(String),
+    Str(Arc<str>),
     Null,
 }
 
@@ -452,7 +508,7 @@ pub enum Instr {
         dst: Local,
         base: Local,
         index: usize,
-        field: String,
+        field: Arc<str>,
     },
     AddrOf {
         span: Span,
@@ -496,7 +552,7 @@ pub enum Instr {
         span: Span,
         dst: Local,
         obj: Local,
-        field: String,
+        field: Arc<str>,
     },
     SetField {
         span: Span,
@@ -507,7 +563,7 @@ pub enum Instr {
     SetFieldByName {
         span: Span,
         obj: Local,
-        field: String,
+        field: Arc<str>,
         value: Local,
     },
     ClosureNew {
@@ -518,13 +574,7 @@ pub enum Instr {
         decay: bool,
         decay_this: bool,
     },
-    Call {
-        span: Span,
-        dsts: Vec<Local>,
-        err: Option<Local>,
-        target: CallTarget,
-        args: Vec<Local>,
-    },
+    Call(Box<CallData>),
     GenRefOf {
         span: Span,
         dst: Local,
@@ -639,23 +689,27 @@ pub enum Instr {
         span: Span,
         obj: Local,
         field: usize,
+        local: bool,
     },
     Retain {
         span: Span,
         obj: Local,
+        local: bool,
     },
     Release {
         span: Span,
         obj: Local,
+        local: bool,
     },
     ReleaseAs {
         span: Span,
         obj: Local,
         class: usize,
+        local: bool,
     },
     Defer {
         span: Span,
-        body: Vec<Instr>,
+        body: Arc<[Instr]>,
     },
     RunDefers {
         span: Span,
@@ -670,23 +724,44 @@ pub enum Instr {
         span: Span,
         message: Local,
     },
+    StaticLoad {
+        span: Span,
+        dst: Local,
+        slot: usize,
+    },
+    StaticStore {
+        span: Span,
+        slot: usize,
+        src: Local,
+    },
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallData {
+    pub span: Span,
+    pub dsts: Vec<Local>,
+    pub err: Option<Local>,
+    pub target: CallTarget,
+    pub args: Vec<Local>,
+}
+
+const _: () = assert!(std::mem::size_of::<Instr>() <= 56);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CallTarget {
     Fn(usize),
     Method { class: usize, method: usize },
-    Dyn { obj: Local, method: String },
-    Builtin(String),
+    Dyn { obj: Local, method: Arc<str> },
+    Builtin(Arc<str>),
     Value(Local),
-    Foreign { lib: String, symbol: String },
+    Foreign { lib: Arc<str>, symbol: Arc<str> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SwitchPat {
     Int(i64),
     Is {
-        tag: String,
+        tag: Arc<str>,
         source: Local,
         check: IsDecision,
     },
@@ -749,9 +824,9 @@ pub struct Block {
 
 #[derive(Clone, Debug)]
 pub struct Function {
-    pub name: String,
-    pub params: Vec<LirType>,
-    pub sig_params: Vec<LirType>,
+    pub name: Arc<str>,
+    pub params: Arc<[LirType]>,
+    pub sig_params: Arc<[LirType]>,
     pub ret: LirType,
     pub throws: bool,
     pub is_unsafe: bool,
@@ -764,20 +839,20 @@ pub struct Function {
 
 #[derive(Clone, Debug)]
 pub struct FieldDesc {
-    pub name: String,
+    pub name: Arc<str>,
     pub ty: LirType,
     pub private: bool,
-    pub owner: String,
+    pub owner: Arc<str>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ClassDesc {
-    pub name: String,
+    pub name: Arc<str>,
     pub is_struct: bool,
-    pub type_params: Vec<String>,
+    pub type_params: Vec<Arc<str>>,
     pub fields: Vec<FieldDesc>,
-    pub field_index: BTreeMap<String, usize>,
-    pub methods: BTreeMap<String, MethodRef>,
+    pub field_index: BTreeMap<Arc<str>, usize>,
+    pub methods: BTreeMap<Arc<str>, MethodRef>,
     pub deinit: Option<usize>,
     pub dtor: Option<usize>,
     pub ifaces: Vec<usize>,
@@ -786,44 +861,44 @@ pub struct ClassDesc {
 
 #[derive(Clone, Debug)]
 pub struct IfaceMethod {
-    pub name: String,
-    pub params: Vec<LirType>,
+    pub name: Arc<str>,
+    pub params: Arc<[LirType]>,
     pub ret: LirType,
     pub throws: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct InterfaceDesc {
-    pub name: String,
-    pub type_params: Vec<String>,
+    pub name: Arc<str>,
+    pub type_params: Vec<Arc<str>>,
     pub methods: Vec<IfaceMethod>,
-    pub method_index: BTreeMap<String, usize>,
+    pub method_index: BTreeMap<Arc<str>, usize>,
 }
 
 #[derive(Clone, Debug)]
 pub struct MethodRef {
     pub id: usize,
     pub private: bool,
-    pub owner: String,
+    pub owner: Arc<str>,
 }
 
 #[derive(Clone, Debug)]
 pub struct VariantDesc {
-    pub name: String,
-    pub payload: Vec<LirType>,
+    pub name: Arc<str>,
+    pub payload: Arc<[LirType]>,
 }
 
 #[derive(Clone, Debug)]
 pub struct EnumDesc {
-    pub name: String,
+    pub name: Arc<str>,
     pub variants: Vec<VariantDesc>,
-    pub variant_index: BTreeMap<String, usize>,
+    pub variant_index: BTreeMap<Arc<str>, usize>,
     pub dtor: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
 pub struct NsExport {
-    pub name: String,
+    pub name: Arc<str>,
     pub kind: NsKind,
 }
 
@@ -837,26 +912,27 @@ pub enum NsKind {
 
 #[derive(Clone, Debug)]
 pub struct NamespaceDesc {
-    pub alias: String,
-    pub key: String,
+    pub alias: Arc<str>,
+    pub key: Arc<str>,
     pub exports: Vec<NsExport>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Module {
     pub classes: Vec<ClassDesc>,
-    pub class_index: BTreeMap<String, usize>,
-    pub specializations: BTreeMap<(String, String), String>,
+    pub class_index: BTreeMap<Arc<str>, usize>,
+    pub specializations: BTreeMap<(Arc<str>, Arc<str>), Arc<str>>,
     pub interfaces: Vec<InterfaceDesc>,
-    pub interface_index: BTreeMap<String, usize>,
+    pub interface_index: BTreeMap<Arc<str>, usize>,
     pub enums: Vec<EnumDesc>,
-    pub enum_index: BTreeMap<String, usize>,
+    pub enum_index: BTreeMap<Arc<str>, usize>,
     pub functions: Vec<Function>,
-    pub fn_index: BTreeMap<String, usize>,
-    pub array_dtors: BTreeMap<String, usize>,
+    pub fn_index: BTreeMap<Arc<str>, usize>,
+    pub array_dtors: BTreeMap<Arc<str>, usize>,
     pub foreign: Vec<ForeignFn>,
-    pub foreign_index: BTreeMap<String, usize>,
-    pub namespaces: BTreeMap<String, NamespaceDesc>,
+    pub foreign_index: BTreeMap<Arc<str>, usize>,
+    pub namespaces: BTreeMap<Arc<str>, NamespaceDesc>,
+    pub statics: Arc<[LirType]>,
     pub transform_receipts: Vec<crate::perflint::TransformReceipt>,
     pub missed_reductions: Vec<crate::perflint::MissedReduction>,
     pub perf_lints: Vec<crate::perflint::PerfLint>,
@@ -864,10 +940,10 @@ pub struct Module {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForeignFn {
-    pub local: String,
-    pub lib: String,
-    pub symbol: String,
-    pub params: Vec<LirType>,
+    pub local: Arc<str>,
+    pub lib: Arc<str>,
+    pub symbol: Arc<str>,
+    pub params: Arc<[LirType]>,
     pub ret: LirType,
 }
 
@@ -879,15 +955,13 @@ impl Module {
 
 /// Native (lib, symbol) pairs this module actually calls. JIT compilation
 /// uses this to resolve only foreign declarations that have a real call site.
-pub fn used_native_symbols_pairs(module: &Module) -> std::collections::BTreeSet<(String, String)> {
+pub fn used_native_symbols_pairs(module: &Module) -> std::collections::BTreeSet<(Arc<str>, Arc<str>)> {
     let mut out = std::collections::BTreeSet::new();
     for function in &module.functions {
         for block in &function.blocks {
             for instr in &block.instrs {
-                if let Instr::Call {
-                    target: CallTarget::Foreign { lib, symbol },
-                    ..
-                } = instr
+                if let Instr::Call(call) = instr
+                    && let CallTarget::Foreign { lib, symbol } = &call.target
                 {
                     out.insert((lib.clone(), symbol.clone()));
                 }
@@ -899,16 +973,16 @@ pub fn used_native_symbols_pairs(module: &Module) -> std::collections::BTreeSet<
 
 /// Native symbols this module actually calls, limited to one foreign library.
 /// Used to generate only the C exports the compiled program references.
-pub fn used_native_symbols(module: &Module, lib: &str) -> std::collections::BTreeSet<String> {
+pub fn used_native_symbols(module: &Module, lib: &str) -> std::collections::BTreeSet<Arc<str>> {
     used_native_symbols_pairs(module)
         .into_iter()
-        .filter(|(target_lib, _)| target_lib == lib)
+        .filter(|(target_lib, _)| &**target_lib == lib)
         .map(|(_, symbol)| symbol)
         .collect()
 }
 
 pub fn native_libs(module: &Module) -> Vec<String> {
-    let mut libs: Vec<String> = module.foreign.iter().map(|f| f.lib.clone()).collect();
+    let mut libs: Vec<String> = module.foreign.iter().map(|f| f.lib.to_string()).collect();
     libs.sort();
     libs.dedup();
     libs.retain(|l| l != "c");
@@ -996,7 +1070,7 @@ pub fn pretty_variant_desc(variant: &VariantDesc) -> String {
         .collect::<Vec<_>>()
         .join(",");
     if kinds.is_empty() {
-        variant.name.clone()
+        variant.name.to_string()
     } else {
         format!("{}:{kinds}", variant.name)
     }
@@ -1127,7 +1201,7 @@ pub fn parse_namespace_desc(text: &str) -> Option<(String, Vec<(String, NsKind)>
                 .ok()
                 .map(|b| Lit::Float(f64::from_bits(b), FloatKind::Strict))
                 .map(NsKind::Const)?,
-            k if k.starts_with("str=") => NsKind::Const(Lit::Str(ns_unescape(&k[4..]))),
+            k if k.starts_with("str=") => NsKind::Const(Lit::Str(std::sync::Arc::from(ns_unescape(&k[4..])))),
             _ => continue,
         };
         out.push((name, kind));
@@ -1203,7 +1277,6 @@ impl Instr {
             | Instr::SetField { span, .. }
             | Instr::SetFieldByName { span, .. }
             | Instr::ClosureNew { span, .. }
-            | Instr::Call { span, .. }
             | Instr::GenRefOf { span, .. }
             | Instr::GenRefEmpty { span, .. }
             | Instr::GenRefGet { span, .. }
@@ -1229,7 +1302,10 @@ impl Instr {
             | Instr::Defer { span, .. }
             | Instr::RunDefers { span, .. }
             | Instr::Assert { span, .. }
+            | Instr::StaticLoad { span, .. }
+            | Instr::StaticStore { span, .. }
             | Instr::Panic { span, .. } => *span,
+            Instr::Call(call) => call.span,
         }
     }
 }

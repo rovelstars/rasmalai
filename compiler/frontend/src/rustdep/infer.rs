@@ -1,9 +1,19 @@
-use crate::ast::{ClassMember, Decl, Expr, FnBody, Module, Spanned, Stmt, Type};
+use crate::ast::{ClassMember, Decl, Expr, FnBody, ImportClause, ImportSource, Module, Spanned, Stmt, Type};
 use crate::parser::Parser;
 use crate::rustdep::docs::{RnxTy, RustItem, TraitDef, TypeShape, rnx_function_name, rnx_type_name};
 use diagnostics::{Code, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+fn timing_enabled() -> bool {
+    std::sync::OnceLock::new().get_or_init(|| std::env::var_os("RNX_TIMING").is_some()).clone()
+}
+
+fn timing_point(label: &str, started: std::time::Instant) {
+    if timing_enabled() {
+        eprintln!("[rnx-timing] {label}: {:.3}s", started.elapsed().as_secs_f64());
+    }
+}
 
 fn declared_type_params(item: &RustItem) -> &[String] {
     match &item.shape {
@@ -170,8 +180,33 @@ struct CallSiteContext<'a> {
     named: &'a BTreeSet<String>,
     opaque_paths: &'a BTreeMap<String, String>,
     owner_paths: BTreeMap<(String, String), String>,
+    owner_path_by_name: BTreeMap<String, String>,
     imports: BTreeMap<String, String>,
     items: &'a BTreeMap<String, Vec<RustItem>>,
+    module_name: BTreeMap<(String, String), usize>,
+    module_name_owner: BTreeMap<(String, String, String), usize>,
+    global_name: BTreeMap<String, (String, usize)>,
+    global_name_owner: BTreeMap<(String, String), (String, usize)>,
+}
+
+fn build_call_index(items: &BTreeMap<String, Vec<RustItem>>) -> (BTreeMap<(String, String), usize>, BTreeMap<(String, String, String), usize>, BTreeMap<String, (String, usize)>, BTreeMap<(String, String), (String, usize)>) {
+    let mut module_name: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut module_name_owner: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut global_name: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    let mut global_name_owner: BTreeMap<(String, String), (String, usize)> = BTreeMap::new();
+    for (module, module_items) in items {
+        for (index, item) in module_items.iter().enumerate() {
+            let key = call_key(&rnx_function_name(&item.name));
+            module_name.entry((module.clone(), key.clone())).or_insert(index);
+            global_name.entry(key.clone()).or_insert_with(|| (module.clone(), index));
+            if let Some(owner) = &item.owner {
+                let owner_key = call_key(owner);
+                module_name_owner.entry((module.clone(), key.clone(), owner_key.clone())).or_insert(index);
+                global_name_owner.entry((key, owner_key)).or_insert_with(|| (module.clone(), index));
+            }
+        }
+    }
+    (module_name, module_name_owner, global_name, global_name_owner)
 }
 
 type Bindings = BTreeMap<String, String>;
@@ -181,15 +216,12 @@ fn owner_path(ctx: &CallSiteContext<'_>, module: &str, name: &str) -> Option<Str
 }
 
 fn any_owner_path(ctx: &CallSiteContext<'_>, name: &str) -> Option<String> {
-    ctx.owner_paths
-        .iter()
-        .find(|((_, item_name), _)| item_name == name)
-        .map(|(_, path)| path.clone())
+    ctx.owner_path_by_name.get(name).cloned()
 }
 
 fn rnx_type_arg(ty: &Type, ctx: &CallSiteContext<'_>) -> Option<String> {
     let name = ty.path.last()?;
-    match name.as_str() {
+    match &**name {
         "Int" | "Int32" => Some("i32".to_string()),
         "Int8" => Some("i8".to_string()),
         "Int16" => Some("i16".to_string()),
@@ -213,7 +245,7 @@ fn rnx_type_to_rust(ty: &Type, ctx: &CallSiteContext<'_>) -> Option<String> {
     let name = ty.path.last()?;
     let base = ctx
         .opaque_paths
-        .get(name)
+        .get(&**name)
         .cloned()
         .or_else(|| any_owner_path(ctx, name))?;
     if ty.args.is_empty() {
@@ -245,7 +277,7 @@ fn call_arg_types(
     let mut types: Vec<String> = type_args.iter().filter_map(|ty| rnx_type_arg(ty, ctx)).collect();
     for arg in args.iter().skip(types.len()) {
         let ty = match &arg.value.node {
-            Expr::Ident(name) => bindings.get(name).cloned(),
+            Expr::Ident(name) => bindings.get(&**name).cloned(),
             other => literal_type(other),
         };
         if let Some(ty) = ty {
@@ -262,23 +294,23 @@ fn call_result_type(
 ) -> Option<String> {
     match expr {
         Expr::New { target, type_args, args } => {
-            let base = ctx.opaque_paths.get(target).cloned()
+            let base = ctx.opaque_paths.get(&**target).cloned()
                 .or_else(|| any_owner_path(ctx, target))?;
             let types = call_arg_types(type_args, args, ctx, bindings);
             Some(if types.is_empty() { base } else { format!("{base}<{}>", types.join(", ")) })
         }
         Expr::Call { callee, type_args, args, .. } => {
             if let Expr::Member { base, field } = &callee.node {
-                if matches!(field.as_str(), "unwrap" | "expect") {
+                if matches!(&**field, "unwrap" | "expect") {
                     return call_result_type(&base.node, ctx, bindings);
                 }
             }
             let (target, owner) = match &callee.node {
-                Expr::Ident(name) => (Some(name.as_str()), None),
+                Expr::Ident(name) => (Some(&**name), None),
                 Expr::Member { base, field } => (
-                    Some(field.as_str()),
+                    Some(&**field),
                     match &base.node {
-                        Expr::Ident(name) => Some(name.as_str()),
+                        Expr::Ident(name) => Some(&**name),
                         _ => None,
                     },
                 ),
@@ -296,43 +328,17 @@ fn call_result_type(
                 .or_else(|| ctx.imports.get(target));
             let found = preferred
                 .and_then(|module| {
-                    ctx.items.get(module).and_then(|items| {
-                        items
-                            .iter()
-                            .find(|item| {
-                                call_key(&rnx_function_name(&item.name)) == key
-                                    && owner.is_none_or(|owner| {
-                                        item.owner
-                                            .as_deref()
-                                            .is_some_and(|o| call_key(o) == call_key(owner))
-                                    })
-                            })
-                            .map(|item| (module.as_str(), item))
-                    })
+                    let index = match owner {
+                        Some(owner) => ctx.module_name_owner.get(&(module.clone(), key.clone(), call_key(owner))).copied(),
+                        None => ctx.module_name.get(&(module.clone(), key.clone())).copied(),
+                    }?;
+                    ctx.items.get(module).map(|items| (module.as_str(), &items[index]))
                 })
-                .or_else(|| {
-                    ctx.items.iter().find_map(|(module, module_items)| {
-                        module_items
-                            .iter()
-                            .find(|item| {
-                                call_key(&rnx_function_name(&item.name)) == key
-                                    && owner.is_none_or(|owner| {
-                                        item.owner
-                                            .as_deref()
-                                            .is_some_and(|o| call_key(o) == call_key(owner))
-                                    })
-                            })
-                            .map(|item| (module.as_str(), item))
-                    })
+                .or_else(|| match owner {
+                    Some(owner) => ctx.global_name_owner.get(&(key.clone(), call_key(owner))).and_then(|(module, index)| ctx.items.get(module).map(|items| (module.as_str(), &items[*index]))),
+                    None => ctx.global_name.get(&key).and_then(|(module, index)| ctx.items.get(module).map(|items| (module.as_str(), &items[*index]))),
                 })
-            .or_else(|| {
-                ctx.items.iter().find_map(|(module, module_items)| {
-                    module_items
-                        .iter()
-                        .find(|item| call_key(&rnx_function_name(&item.name)) == key)
-                        .map(|item| (module.as_str(), item))
-                })
-            })?;
+                .or_else(|| ctx.global_name.get(&key).and_then(|(module, index)| ctx.items.get(module).map(|items| (module.as_str(), &items[*index]))))?;
             let (module, found) = found;
             let base = found
                 .owner
@@ -377,7 +383,7 @@ fn collect_expr(
                 out.entry(unsuffixed_name(target).to_string()).or_default().insert(vec![ty]);
             }
             if !types.is_empty() {
-                out.entry(target.clone()).or_default().insert(types);
+                out.entry(target.to_string()).or_default().insert(types);
             }
             for arg in args {
                 collect_expr(&arg.value.node, ctx, annotations, bindings, out);
@@ -385,13 +391,13 @@ fn collect_expr(
         }
         Expr::Call { callee, type_args, args, .. } => {
             let (target, receiver) = match &callee.node {
-                Expr::Ident(name) => (Some(name.clone()), None),
+                Expr::Ident(name) => (Some(name.to_string()), None),
                 Expr::Member { base, field } => {
                     let receiver = match &base.node {
-                        Expr::Ident(name) => Some(name.clone()),
+                        Expr::Ident(name) => Some(name.to_string()),
                         _ => None,
                     };
-                    (Some(field.clone()), receiver)
+                    (Some(field.to_string()), receiver)
                 }
                 _ => (None, None),
             };
@@ -478,14 +484,14 @@ fn collect_stmt(
                 ty.args.iter().filter_map(|arg| rnx_type_arg(arg, ctx)).collect::<Vec<_>>()
             }) {
                 if !args.is_empty() {
-                    annotations.insert(name.clone(), args);
+                    annotations.insert(name.to_string(), args);
                 }
             }
             if let Some(ty) = ty.as_ref().and_then(|ty| rnx_type_to_rust(ty, ctx)) {
-                bindings.insert(name.clone(), ty);
+                bindings.insert(name.to_string(), ty);
             }
             if let Some(ty) = call_result_type(&value.node, ctx, bindings) {
-                bindings.insert(name.clone(), ty);
+                bindings.insert(name.to_string(), ty);
             }
             collect_expr(&value.node, ctx, annotations, bindings, out);
         }
@@ -545,7 +551,7 @@ fn collect_module(
     bindings: &mut Bindings,
     out: &mut Observed,
 ) {
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         match &decl.node {
             Decl::Fn(f) => match &f.body {
                 FnBody::Block(block) => collect_stmts(&block.stmts, ctx, annotations, bindings, out),
@@ -578,9 +584,11 @@ fn collect_module(
 
 fn rnx_files(root: &Path, out: &mut Vec<PathBuf>, visited: &mut BTreeSet<PathBuf>) {
     let Ok(canonical) = std::fs::canonicalize(root) else { return };
-    if !visited.insert(canonical) {
+    if !visited.insert(canonical.clone()) {
         return;
     }
+    let cache_inside_root = std::fs::canonicalize(crate::cache::global_cache_dir()).ok()
+        .filter(|cache| cache.starts_with(&canonical));
     let Ok(entries) = std::fs::read_dir(root) else { return };
     let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
     paths.sort();
@@ -596,11 +604,48 @@ fn rnx_files(root: &Path, out: &mut Vec<PathBuf>, visited: &mut BTreeSet<PathBuf
             meta.is_dir()
         };
         if is_dir {
+            if let Some(cache) = &cache_inside_root
+                && std::fs::canonicalize(&path).is_ok_and(|dir| dir.starts_with(cache))
+            {
+                continue;
+            }
             rnx_files(&path, out, visited);
         } else if path.extension().is_some_and(|ext| ext == "rnx") {
             out.push(path);
         }
     }
+}
+
+fn infer_workers_count() -> usize {
+    let jobs = crate::config::resolve::current().jobs().unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+    jobs.min(4).max(1)
+}
+
+fn parse_rnx_files(files: &[PathBuf], workers: usize) -> Vec<Option<crate::ast::Module>> {
+    let parse_one = |file: &PathBuf| -> Option<crate::ast::Module> {
+        let source = std::fs::read_to_string(file).ok()?;
+        Parser::parse_module_all(&source).ok()
+    };
+    if workers > 1 && files.len() >= 4 {
+        use rayon::prelude::*;
+        files.par_iter().map(parse_one).collect()
+    } else {
+        files.iter().map(parse_one).collect()
+    }
+}
+
+pub struct RnxSourceTree {
+    files: Vec<PathBuf>,
+    modules: Vec<Option<crate::ast::Module>>,
+    visited: BTreeSet<PathBuf>,
+}
+
+pub fn parse_rnx_source_tree(root: &Path) -> RnxSourceTree {
+    let mut files = Vec::new();
+    let mut visited = BTreeSet::new();
+    rnx_files(root, &mut files, &mut visited);
+    let modules = parse_rnx_files(&files, infer_workers_count());
+    RnxSourceTree { files, modules, visited }
 }
 
 type GenericBounds = (Vec<String>, Vec<(String, Vec<String>)>);
@@ -611,17 +656,22 @@ fn check_binding_args(
     span: Span,
     generics: &BTreeMap<String, GenericBounds>,
     named: &BTreeSet<String>,
+    bridge_new: &BTreeSet<String>,
+    is_new: bool,
     file: &Path,
     out: &mut Vec<Diagnostic>,
 ) {
+    if is_new && !bridge_new.contains(&call_key(target)) {
+        return;
+    }
     let Some((params, bounds)) = generics.get(&call_key(target)) else { return };
     for (slot, ty) in type_args.iter().enumerate() {
         let Some(arg) = ty.path.last() else { continue };
         if matches!(
-            arg.as_str(),
+            &**arg,
             "Int" | "Int32" | "Int64" | "UInt" | "UInt32" | "UInt64"
                 | "Float" | "Float32" | "Float64" | "String" | "Bool" | "Void"
-        ) || named.contains(arg)
+        ) || named.contains(&**arg)
         {
             continue;
         }
@@ -647,31 +697,32 @@ fn check_binding_expr(
     expr: &Spanned<Expr>,
     generics: &BTreeMap<String, GenericBounds>,
     named: &BTreeSet<String>,
+    bridge_new: &BTreeSet<String>,
     file: &Path,
     out: &mut Vec<Diagnostic>,
 ) {
     match &expr.node {
         Expr::New { target, type_args, args } => {
-            check_binding_args(target, type_args, expr.span, generics, named, file, out);
+            check_binding_args(target, type_args, expr.span, generics, named, bridge_new, true, file, out);
             for arg in args {
-                check_binding_expr(&arg.value, generics, named, file, out);
+                check_binding_expr(&arg.value, generics, named, bridge_new, file, out);
             }
         }
         Expr::Call { callee, type_args, args, trailing } => {
             let target = match &callee.node {
-                Expr::Ident(name) => Some(name.as_str()),
-                Expr::Member { field, .. } => Some(field.as_str()),
+                Expr::Ident(name) => Some(&**name),
+                Expr::Member { field, .. } => Some(&**field),
                 _ => None,
             };
             if let Some(target) = target {
-                check_binding_args(target, type_args, expr.span, generics, named, file, out);
+                check_binding_args(target, type_args, expr.span, generics, named, bridge_new, false, file, out);
             }
-            check_binding_expr(callee, generics, named, file, out);
+            check_binding_expr(callee, generics, named, bridge_new, file, out);
             for arg in args {
-                check_binding_expr(&arg.value, generics, named, file, out);
+                check_binding_expr(&arg.value, generics, named, bridge_new, file, out);
             }
             if let Some(block) = trailing {
-                check_binding_stmts(&block.stmts, generics, named, file, out);
+                check_binding_stmts(&block.stmts, generics, named, bridge_new, file, out);
             }
         }
         Expr::Cast { expr: inner, .. }
@@ -682,81 +733,81 @@ fn check_binding_expr(
         | Expr::TupleGet { base: inner, .. }
         | Expr::Is { base: inner, .. }
         | Expr::Await(inner)
-        | Expr::Propagate(inner) => check_binding_expr(inner, generics, named, file, out),
+        | Expr::Propagate(inner) => check_binding_expr(inner, generics, named, bridge_new, file, out),
         Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => {
-            check_binding_expr(lhs, generics, named, file, out);
-            check_binding_expr(rhs, generics, named, file, out);
+            check_binding_expr(lhs, generics, named, bridge_new, file, out);
+            check_binding_expr(rhs, generics, named, bridge_new, file, out);
         }
         Expr::Ternary { cond, then, otherwise } => {
-            check_binding_expr(cond, generics, named, file, out);
-            check_binding_expr(then, generics, named, file, out);
-            check_binding_expr(otherwise, generics, named, file, out);
+            check_binding_expr(cond, generics, named, bridge_new, file, out);
+            check_binding_expr(then, generics, named, bridge_new, file, out);
+            check_binding_expr(otherwise, generics, named, bridge_new, file, out);
         }
         Expr::Range { lo, hi, .. } => {
-            check_binding_expr(lo, generics, named, file, out);
-            check_binding_expr(hi, generics, named, file, out);
+            check_binding_expr(lo, generics, named, bridge_new, file, out);
+            check_binding_expr(hi, generics, named, bridge_new, file, out);
         }
         Expr::Index { base, index } => {
-            check_binding_expr(base, generics, named, file, out);
-            check_binding_expr(index, generics, named, file, out);
+            check_binding_expr(base, generics, named, bridge_new, file, out);
+            check_binding_expr(index, generics, named, bridge_new, file, out);
         }
         Expr::Array(items) => {
             for item in items {
-                check_binding_expr(&item.expr, generics, named, file, out);
+                check_binding_expr(&item.expr, generics, named, bridge_new, file, out);
             }
         }
         Expr::Tuple(items) => {
             for item in items {
-                check_binding_expr(item, generics, named, file, out);
+                check_binding_expr(item, generics, named, bridge_new, file, out);
             }
         }
         Expr::Record(items) => {
             for item in items {
-                check_binding_expr(item.value(), generics, named, file, out);
+                check_binding_expr(item.value(), generics, named, bridge_new, file, out);
             }
         }
         Expr::MapLiteral(items) => {
             for item in items {
-                check_binding_expr(item.value(), generics, named, file, out);
+                check_binding_expr(item.value(), generics, named, bridge_new, file, out);
             }
         }
         Expr::OptCall { base, args, .. } => {
-            check_binding_expr(base, generics, named, file, out);
+            check_binding_expr(base, generics, named, bridge_new, file, out);
             for arg in args {
-                check_binding_expr(&arg.value, generics, named, file, out);
+                check_binding_expr(&arg.value, generics, named, bridge_new, file, out);
             }
         }
         Expr::Interp(parts) => {
             for part in parts {
                 if let crate::ast::InterpPart::Expr(inner) = part {
-                    check_binding_expr(inner, generics, named, file, out);
+                    check_binding_expr(inner, generics, named, bridge_new, file, out);
                 }
             }
         }
         Expr::Macro { args, .. } => {
             for arg in args {
-                check_binding_expr(arg, generics, named, file, out);
+                check_binding_expr(arg, generics, named, bridge_new, file, out);
             }
         }
         Expr::Closure { params, body, .. } => {
             for param in params {
                 if let Some(value) = &param.default {
-                    check_binding_expr(value, generics, named, file, out);
+                    check_binding_expr(value, generics, named, bridge_new, file, out);
                 }
             }
-            check_binding_body(body, generics, named, file, out);
+            check_binding_body(body, generics, named, bridge_new, file, out);
         }
-        Expr::UnsafeBlock(block) => check_binding_stmts(&block.stmts, generics, named, file, out),
+        Expr::UnsafeBlock(block) => check_binding_stmts(&block.stmts, generics, named, bridge_new, file, out),
         Expr::Switch { scrutinee, cases, default } => {
-            check_binding_expr(scrutinee, generics, named, file, out);
+            check_binding_expr(scrutinee, generics, named, bridge_new, file, out);
             for case in cases {
                 if let Some(guard) = &case.guard {
-                    check_binding_expr(guard, generics, named, file, out);
+                    check_binding_expr(guard, generics, named, bridge_new, file, out);
                 }
-                check_binding_switch_body(&case.body, generics, named, file, out);
+                check_binding_switch_body(&case.body, generics, named, bridge_new, file, out);
             }
             if let Some(default) = default {
-                check_binding_switch_body(default, generics, named, file, out);
+                check_binding_switch_body(default, generics, named, bridge_new, file, out);
             }
         }
         _ => {}
@@ -767,12 +818,13 @@ fn check_binding_switch_body(
     body: &crate::ast::SwitchExprBody,
     generics: &BTreeMap<String, GenericBounds>,
     named: &BTreeSet<String>,
+    bridge_new: &BTreeSet<String>,
     file: &Path,
     out: &mut Vec<Diagnostic>,
 ) {
     match body {
-        crate::ast::SwitchExprBody::Expr(expr) => check_binding_expr(expr, generics, named, file, out),
-        crate::ast::SwitchExprBody::Block(block) => check_binding_stmts(&block.stmts, generics, named, file, out),
+        crate::ast::SwitchExprBody::Expr(expr) => check_binding_expr(expr, generics, named, bridge_new, file, out),
+        crate::ast::SwitchExprBody::Block(block) => check_binding_stmts(&block.stmts, generics, named, bridge_new, file, out),
     }
 }
 
@@ -780,12 +832,13 @@ fn check_binding_body(
     body: &FnBody,
     generics: &BTreeMap<String, GenericBounds>,
     named: &BTreeSet<String>,
+    bridge_new: &BTreeSet<String>,
     file: &Path,
     out: &mut Vec<Diagnostic>,
 ) {
     match body {
-        FnBody::Block(block) => check_binding_stmts(&block.stmts, generics, named, file, out),
-        FnBody::Expr(expr) => check_binding_expr(expr, generics, named, file, out),
+        FnBody::Block(block) => check_binding_stmts(&block.stmts, generics, named, bridge_new, file, out),
+        FnBody::Expr(expr) => check_binding_expr(expr, generics, named, bridge_new, file, out),
     }
 }
 
@@ -793,11 +846,12 @@ fn check_binding_stmts(
     stmts: &[Spanned<Stmt>],
     generics: &BTreeMap<String, GenericBounds>,
     named: &BTreeSet<String>,
+    bridge_new: &BTreeSet<String>,
     file: &Path,
     out: &mut Vec<Diagnostic>,
 ) {
     for stmt in stmts {
-        check_binding_stmt(stmt, generics, named, file, out);
+        check_binding_stmt(stmt, generics, named, bridge_new, file, out);
     }
 }
 
@@ -805,6 +859,7 @@ fn check_binding_stmt(
     stmt: &Spanned<Stmt>,
     generics: &BTreeMap<String, GenericBounds>,
     named: &BTreeSet<String>,
+    bridge_new: &BTreeSet<String>,
     file: &Path,
     out: &mut Vec<Diagnostic>,
 ) {
@@ -812,61 +867,61 @@ fn check_binding_stmt(
         Stmt::Expr(expr)
         | Stmt::Assert(expr)
         | Stmt::Throw(Some(expr))
-        | Stmt::Spread { value: expr, .. } => check_binding_expr(expr, generics, named, file, out),
+        | Stmt::Spread { value: expr, .. } => check_binding_expr(expr, generics, named, bridge_new, file, out),
         Stmt::Var { value, .. }
         | Stmt::DestructureTuple { value, .. }
         | Stmt::DestructureRecord { value, .. }
-        | Stmt::DestructureArray { value, .. } => check_binding_expr(value, generics, named, file, out),
+        | Stmt::DestructureArray { value, .. } => check_binding_expr(value, generics, named, bridge_new, file, out),
         Stmt::Assign { target, value, .. } => {
-            check_binding_expr(target, generics, named, file, out);
-            check_binding_expr(value, generics, named, file, out);
+            check_binding_expr(target, generics, named, bridge_new, file, out);
+            check_binding_expr(value, generics, named, bridge_new, file, out);
         }
         Stmt::If { cond, then, otherwise } => {
             match cond {
-                crate::ast::IfCond::Expr(expr) => check_binding_expr(expr, generics, named, file, out),
-                crate::ast::IfCond::Let { value, .. } => check_binding_expr(value, generics, named, file, out),
+                crate::ast::IfCond::Expr(expr) => check_binding_expr(expr, generics, named, bridge_new, file, out),
+                crate::ast::IfCond::Let { value, .. } => check_binding_expr(value, generics, named, bridge_new, file, out),
             }
-            check_binding_stmts(&then.stmts, generics, named, file, out);
+            check_binding_stmts(&then.stmts, generics, named, bridge_new, file, out);
             match otherwise {
-                Some(crate::ast::Else::Block(block)) => check_binding_stmts(&block.stmts, generics, named, file, out),
-                Some(crate::ast::Else::If(stmt)) => check_binding_stmt(stmt, generics, named, file, out),
+                Some(crate::ast::Else::Block(block)) => check_binding_stmts(&block.stmts, generics, named, bridge_new, file, out),
+                Some(crate::ast::Else::If(stmt)) => check_binding_stmt(stmt, generics, named, bridge_new, file, out),
                 None => {}
             }
         }
         Stmt::For { iter, body, .. } | Stmt::While { cond: iter, body } => {
-            check_binding_expr(iter, generics, named, file, out);
-            check_binding_stmts(&body.stmts, generics, named, file, out);
+            check_binding_expr(iter, generics, named, bridge_new, file, out);
+            check_binding_stmts(&body.stmts, generics, named, bridge_new, file, out);
         }
         Stmt::DoWhile { body, cond } => {
-            check_binding_stmts(&body.stmts, generics, named, file, out);
-            check_binding_expr(cond, generics, named, file, out);
+            check_binding_stmts(&body.stmts, generics, named, bridge_new, file, out);
+            check_binding_expr(cond, generics, named, bridge_new, file, out);
         }
         Stmt::Switch { scrutinee, cases, default } => {
-            check_binding_expr(scrutinee, generics, named, file, out);
+            check_binding_expr(scrutinee, generics, named, bridge_new, file, out);
             for case in cases {
                 if let Some(guard) = &case.guard {
-                    check_binding_expr(guard, generics, named, file, out);
+                    check_binding_expr(guard, generics, named, bridge_new, file, out);
                 }
-                check_binding_stmts(&case.body, generics, named, file, out);
+                check_binding_stmts(&case.body, generics, named, bridge_new, file, out);
             }
             if let Some(default) = default {
-                check_binding_stmts(default, generics, named, file, out);
+                check_binding_stmts(default, generics, named, bridge_new, file, out);
             }
         }
-        Stmt::Return(Some(expr)) => check_binding_expr(expr, generics, named, file, out),
-        Stmt::Defer(block) | Stmt::UnsafeBlock(block) => check_binding_stmts(&block.stmts, generics, named, file, out),
-        Stmt::Slot { body, .. } => check_binding_stmts(&body.stmts, generics, named, file, out),
+        Stmt::Return(Some(expr)) => check_binding_expr(expr, generics, named, bridge_new, file, out),
+        Stmt::Defer(block) | Stmt::UnsafeBlock(block) => check_binding_stmts(&block.stmts, generics, named, bridge_new, file, out),
+        Stmt::Slot { body, .. } => check_binding_stmts(&body.stmts, generics, named, bridge_new, file, out),
         Stmt::Guard { value, otherwise, .. } => {
-            check_binding_expr(value, generics, named, file, out);
-            check_binding_stmts(&otherwise.stmts, generics, named, file, out);
+            check_binding_expr(value, generics, named, bridge_new, file, out);
+            check_binding_stmts(&otherwise.stmts, generics, named, bridge_new, file, out);
         }
         Stmt::Try { body, catch, finally } => {
-            check_binding_stmts(&body.stmts, generics, named, file, out);
+            check_binding_stmts(&body.stmts, generics, named, bridge_new, file, out);
             if let Some((_, block)) = catch {
-                check_binding_stmts(&block.stmts, generics, named, file, out);
+                check_binding_stmts(&block.stmts, generics, named, bridge_new, file, out);
             }
             if let Some(block) = finally {
-                check_binding_stmts(&block.stmts, generics, named, file, out);
+                check_binding_stmts(&block.stmts, generics, named, bridge_new, file, out);
             }
         }
         _ => {}
@@ -880,9 +935,28 @@ fn check_binding_module(
     file: &Path,
     out: &mut Vec<Diagnostic>,
 ) {
-    for decl in &module.decls {
+    let mut bridge_new: BTreeSet<String> = BTreeSet::new();
+    for decl in module.decls.iter() {
+        let Decl::Import(import) = &decl.node else { continue };
+        let ImportSource::Module(source) = &import.source else { continue };
+        if source.starts_with('@') || source.starts_with('.') {
+            continue;
+        }
+        match &import.clause {
+            ImportClause::Named(specs) => {
+                for spec in specs {
+                    bridge_new.insert(call_key(spec.alias.as_deref().unwrap_or(&spec.name)));
+                }
+            }
+            ImportClause::Default(name) | ImportClause::DefaultAndNamed(name, _) => {
+                bridge_new.insert(call_key(name));
+            }
+            _ => {}
+        }
+    }
+    for decl in module.decls.iter() {
         match &decl.node {
-            Decl::Fn(f) => check_binding_body(&f.body, generics, named, file, out),
+            Decl::Fn(f) => check_binding_body(&f.body, generics, named, &bridge_new, file, out),
             Decl::Class { members, .. }
             | Decl::Struct { members, .. }
             | Decl::Trait { members, .. }
@@ -890,21 +964,21 @@ fn check_binding_module(
             | Decl::Extension { members, .. } => {
                 for member in members {
                     match &member.node {
-                        ClassMember::Method(f) => check_binding_body(&f.body, generics, named, file, out),
+                        ClassMember::Method(f) => check_binding_body(&f.body, generics, named, &bridge_new, file, out),
                         ClassMember::Field(field) => {
                             if let Some(value) = &field.value {
-                                check_binding_expr(value, generics, named, file, out);
+                                check_binding_expr(value, generics, named, &bridge_new, file, out);
                             }
                         }
                         ClassMember::Init { body, .. } | ClassMember::OnReload { body, .. } | ClassMember::Deinit(body) => {
-                            check_binding_stmts(&body.stmts, generics, named, file, out);
+                            check_binding_stmts(&body.stmts, generics, named, &bridge_new, file, out);
                         }
                     }
                 }
             }
-            Decl::Const { value, .. } => check_binding_expr(value, generics, named, file, out),
-            Decl::ExportDefault(value) => check_binding_expr(&value.expr, generics, named, file, out),
-            Decl::Stmt(stmt) => check_binding_stmt(stmt, generics, named, file, out),
+            Decl::Const { value, .. } => check_binding_expr(value, generics, named, &bridge_new, file, out),
+            Decl::ExportDefault(value) => check_binding_expr(&value.expr, generics, named, &bridge_new, file, out),
+            Decl::Stmt(stmt) => check_binding_stmt(stmt, generics, named, &bridge_new, file, out),
             _ => {}
         }
     }
@@ -926,30 +1000,45 @@ pub fn rejected_rust_items_with_promise(
     used: Option<&BTreeSet<String>>,
     async_promise: bool,
 ) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    for (module, module_items) in items {
-        let module_traits = traits.get(module).map(Vec::as_slice).unwrap_or(&[]);
-        let tuples = monomorphs.get(module).map(Vec::as_slice).unwrap_or(&[]);
-        let lowered = crate::rustdep::abi::lower_module_with_promise(module, module_items, module_traits, tuples, async_promise, false);
-        let untyped: Vec<RustItem> = module_items
-            .iter()
-            .filter(|item| item.typed_signature.is_none())
-            .cloned()
-            .collect();
-        let (legacy, _) = crate::rustdep::wrapper::exports_from_items_with_promise(module, &untyped, tuples, async_promise);
-        let used_items: BTreeSet<String> = lowered
-            .fns
-            .iter()
-            .filter(|f| used.is_none_or(|symbols| symbols.contains(&f.symbol)))
-            .map(|f| f.rnx_name.clone())
-            .chain(
-                legacy
-                    .iter()
-                    .filter(|f| used.is_none_or(|symbols| symbols.contains(&f.symbol)))
-                    .map(|f| f.rnx_name.clone()),
-            )
-            .collect();
-        for item in module_items {
+    let snapshot = crate::rustdep::abi::AbiSnapshot {
+        media_modules: std::sync::Arc::new(crate::rustdep::abi::media_modules_snapshot()),
+        call_site_hints: std::sync::Arc::new(crate::rustdep::abi::call_site_hints_snapshot()),
+        type_identities: std::sync::Arc::new(crate::rustdep::abi::type_identities_snapshot()),
+        generated_roots: std::sync::Arc::new(crate::rustdep::abi::generated_roots_snapshot()),
+        seeded_bitflags: crate::rustdep::abi::seeded_bitflags_snapshot(),
+    };
+    let workers = {
+        let jobs = crate::config::resolve::current().jobs().unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+        jobs.min(4).max(1).min(items.len().max(1))
+    };
+    let check_module = |(module, module_items): &(&String, &Vec<RustItem>)| -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        let module_traits = traits.get(*module).map(Vec::as_slice).unwrap_or(&[]);
+        let tuples = monomorphs.get(*module).map(Vec::as_slice).unwrap_or(&[]);
+        let used_items: BTreeSet<String> = if used.is_none() {
+            BTreeSet::new()
+        } else {
+            let lowered = crate::rustdep::abi::lower_module_with_promise(module, module_items, module_traits, tuples, async_promise, false);
+            let untyped: Vec<RustItem> = module_items
+                .iter()
+                .filter(|item| item.typed_signature.is_none())
+                .cloned()
+                .collect();
+            let (legacy, _) = crate::rustdep::wrapper::exports_from_items_with_promise(module, &untyped, tuples, async_promise);
+            lowered
+                .fns
+                .iter()
+                .filter(|f| used.is_none_or(|symbols| symbols.contains(&f.symbol)))
+                .map(|f| f.rnx_name.clone())
+                .chain(
+                    legacy
+                        .iter()
+                        .filter(|f| used.is_none_or(|symbols| symbols.contains(&f.symbol)))
+                        .map(|f| f.rnx_name.clone()),
+                )
+                .collect()
+        };
+        for item in module_items.iter() {
             let rnx_name = rnx_function_name(&item.name);
             if used.is_some() && !used_items.contains(&rnx_name) && !used_items.iter().any(|name| {
                 name.strip_prefix(&rnx_name).is_some_and(|suffix| {
@@ -973,7 +1062,81 @@ pub fn rejected_rust_items_with_promise(
                         "block on the future inside Rust and expose a plain fn for rnx to call"
                     )),
                 );
+            }
+        }
+        out
+    };
+    let module_entries: Vec<(&String, &Vec<RustItem>)> = items.iter().collect();
+    let per_module: Vec<Vec<Diagnostic>> = if workers > 1 {
+        use rayon::prelude::*;
+        match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+            Ok(pool) => pool.install(|| {
+                let snapshot_ref = &snapshot;
+                module_entries.par_iter().map(|entry| {
+                    crate::rustdep::abi::install_abi_snapshot(snapshot_ref);
+                    check_module(entry)
+                }).collect()
+            }),
+            Err(_) => module_entries.iter().map(check_module).collect(),
+        }
+    } else {
+        module_entries.iter().map(check_module).collect()
+    };
+    per_module.into_iter().flatten().collect()
+}
+
+/// The async-item check from `rejected_rust_items_with_promise`, answered
+/// from an already-computed workspace lowering instead of lowering every
+/// module a second time just to collect the used rnx names. Diagnostics
+/// and their order match the lowering-based selection: items are visited
+/// in map order and only async items without a promise wrapper report.
+pub fn rejected_async_from_lowering(
+    lowering: &crate::rustdep::rustdoc::BridgeLowering,
+    items: &BTreeMap<String, Vec<RustItem>>,
+    used: Option<&BTreeSet<String>>,
+    async_promise: bool,
+) -> Vec<Diagnostic> {
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    if used.is_some() {
+        for core in lowering.modules.values() {
+            for function in &core.lowered.fns {
+                if used.is_none_or(|symbols| symbols.contains(&function.symbol)) {
+                    used_names.insert(function.rnx_name.clone());
+                }
+            }
+            for export in &core.legacy {
+                if used.is_none_or(|symbols| symbols.contains(&export.symbol)) {
+                    used_names.insert(export.rnx_name.clone());
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (module, module_items) in items {
+        for item in module_items {
+            let rnx_name = rnx_function_name(&item.name);
+            if used.is_some() && !used_names.contains(&rnx_name) && !used_names.iter().any(|name| {
+                name.strip_prefix(&rnx_name).is_some_and(|suffix| {
+                    suffix.chars().next().is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                })
+            }) {
                 continue;
+            }
+            let qualified = if module.is_empty() {
+                item.name.clone()
+            } else {
+                format!("{module}::{}", item.name)
+            };
+            if item.is_async && !async_promise {
+                out.push(
+                    Diagnostic::new(
+                        Code::E108,
+                        format!("Rust async fn `{qualified}` cannot be wrapped in rnx; provide a synchronous or blocking Rust wrapper instead"),
+                    )
+                    .with_hint(format!(
+                        "block on the future inside Rust and expose a plain fn for rnx to call"
+                    )),
+                );
             }
         }
     }
@@ -996,6 +1159,15 @@ pub fn check_call_site_bindings_with_opaques(
     items: &BTreeMap<String, Vec<RustItem>>,
     opaque_paths: &BTreeMap<String, String>,
 ) -> Vec<Diagnostic> {
+    let tree = parse_rnx_source_tree(root);
+    check_call_site_bindings_with_opaques_tree(&tree, items, opaque_paths)
+}
+
+pub fn check_call_site_bindings_with_opaques_tree(
+    tree: &RnxSourceTree,
+    items: &BTreeMap<String, Vec<RustItem>>,
+    opaque_paths: &BTreeMap<String, String>,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let mut generics: BTreeMap<String, GenericBounds> = BTreeMap::new();
     let mut named: BTreeSet<String> = opaque_paths.keys().cloned().collect();
@@ -1008,13 +1180,9 @@ pub fn check_call_site_bindings_with_opaques(
             }
         }
     }
-    let mut files = Vec::new();
-    let mut visited = BTreeSet::new();
-    rnx_files(root, &mut files, &mut visited);
-    for file in files {
-        let Ok(source) = std::fs::read_to_string(&file) else { continue };
-        if let Ok(module) = Parser::parse_module_all(&source) {
-            check_binding_module(&module, &generics, &named, &file, &mut out);
+    for (file, module) in tree.files.iter().zip(tree.modules.iter()) {
+        if let Some(module) = module {
+            check_binding_module(module, &generics, &named, file, &mut out);
         }
     }
     out
@@ -1110,6 +1278,17 @@ pub fn infer_from_rnx_sources(
 pub fn infer_from_rnx_sources_with_opaques(
     root: &Path,
     items: &BTreeMap<String, Vec<RustItem>>,
+    result: BTreeMap<String, Vec<Vec<String>>>,
+    opaque_paths: &BTreeMap<String, String>,
+) -> BTreeMap<String, Vec<Vec<String>>> {
+    let tree = parse_rnx_source_tree(root);
+    infer_from_rnx_sources_with_opaques_tree(root, tree, items, result, opaque_paths)
+}
+
+pub fn infer_from_rnx_sources_with_opaques_tree(
+    root: &Path,
+    tree: RnxSourceTree,
+    items: &BTreeMap<String, Vec<RustItem>>,
     mut result: BTreeMap<String, Vec<Vec<String>>>,
     opaque_paths: &BTreeMap<String, String>,
 ) -> BTreeMap<String, Vec<Vec<String>>> {
@@ -1133,72 +1312,76 @@ pub fn infer_from_rnx_sources_with_opaques(
         }
     }
     let mut imports = BTreeMap::new();
-    let mut files = Vec::new();
-    let mut visited = BTreeSet::new();
-    rnx_files(root, &mut files, &mut visited);
-    let infer_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let parse_batch = |files: &[PathBuf]| -> Vec<Option<crate::ast::Module>> {
-        let parse_one = |file: &PathBuf| -> Option<crate::ast::Module> {
-            let source = std::fs::read_to_string(file).ok()?;
-            Parser::parse_module_all(&source).ok()
-        };
-        if infer_workers > 1 && files.len() >= 4 {
-            use rayon::prelude::*;
-            files.par_iter().map(parse_one).collect()
-        } else {
-            files.iter().map(parse_one).collect()
-        }
-    };
-    let mut parsed_files: Vec<(PathBuf, crate::ast::Module)> = Vec::new();
-    fn absorb(
-        files: &[PathBuf],
-        modules: Vec<Option<crate::ast::Module>>,
-        parsed_files: &mut Vec<(PathBuf, crate::ast::Module)>,
-        imports: &mut BTreeMap<String, String>,
-    ) {
-        for (file, module) in files.iter().zip(modules) {
-            let Some(module) = module else { continue };
-            for decl in &module.decls {
-                if let crate::ast::Decl::Import(import) = &decl.node
-                    && let crate::ast::ImportSource::Module(source) = &import.source
-                {
-                    match &import.clause {
-                        crate::ast::ImportClause::Named(specs) | crate::ast::ImportClause::DefaultAndNamed(_, specs) => {
-                            for spec in specs {
-                                imports.insert(spec.alias.clone().unwrap_or_else(|| spec.name.clone()), source.clone());
-                            }
+    let RnxSourceTree { files, modules: mut parsed, mut visited } = tree;
+    let infer_workers = infer_workers_count();
+    fn scan_imports(module: &crate::ast::Module, imports: &mut BTreeMap<String, String>) {
+        for decl in module.decls.iter() {
+            if let crate::ast::Decl::Import(import) = &decl.node
+                && let crate::ast::ImportSource::Module(source) = &import.source
+            {
+                match &import.clause {
+                    crate::ast::ImportClause::Named(specs) | crate::ast::ImportClause::DefaultAndNamed(_, specs) => {
+                        for spec in specs {
+                            imports.insert(spec.alias.as_ref().map(|a| a.to_string()).unwrap_or_else(|| spec.name.to_string()), source.clone());
                         }
-                        crate::ast::ImportClause::Default(name) => {
-                            imports.insert(name.clone(), source.clone());
-                        }
-                        _ => {}
                     }
+                    crate::ast::ImportClause::Default(name) => {
+                        imports.insert(name.to_string(), source.clone());
+                    }
+                    _ => {}
                 }
             }
-            parsed_files.push((file.clone(), module));
         }
     }
-    absorb(&files, parse_batch(&files), &mut parsed_files, &mut imports);
+    let infer_started = std::time::Instant::now();
+    let mut all_files = files;
+    for module in parsed.iter().flatten() {
+        scan_imports(module, &mut imports);
+    }
+    timing_point(&format!("infer-rnx imports root-files={}", all_files.len()), infer_started);
     let dep_sources: BTreeSet<String> = imports.values().cloned().collect();
     for source in &dep_sources {
         if let Some(dir) = crate::fetch::local_override_dir(source, root) {
             let mut dep_files = Vec::new();
             rnx_files(&dir, &mut dep_files, &mut visited);
-            absorb(&dep_files, parse_batch(&dep_files), &mut parsed_files, &mut imports);
+            for batch in dep_files.chunks(8) {
+                let start = parsed.len();
+                parsed.extend(parse_rnx_files(batch, infer_workers));
+                for module in parsed[start..].iter().flatten() {
+                    scan_imports(module, &mut imports);
+                }
+            }
+            timing_point(&format!("infer-rnx imports dep={source} files={} total={}", dep_files.len(), all_files.len() + dep_files.len()), infer_started);
+            all_files.extend(dep_files);
         }
     }
+    let mut owner_path_by_name: BTreeMap<String, String> = BTreeMap::new();
+    for ((_, item_name), path) in &owner_paths {
+        owner_path_by_name.entry(item_name.clone()).or_insert_with(|| path.clone());
+    }
+    let (module_name, module_name_owner, global_name, global_name_owner) = build_call_index(items);
     let ctx = CallSiteContext {
         named: &named,
         opaque_paths,
         owner_paths,
+        owner_path_by_name,
         imports,
         items,
+        module_name,
+        module_name_owner,
+        global_name,
+        global_name_owner,
     };
     let mut raw_observed: Observed = BTreeMap::new();
     let mut annotations = BTreeMap::new();
     let mut bindings = BTreeMap::new();
-    for (_, module) in &parsed_files {
+    for module in parsed.iter().flatten() {
         collect_module(module, &ctx, &mut annotations, &mut bindings, &mut raw_observed);
+    }
+    if timing_enabled() {
+        let total: usize = raw_observed.values().map(|tuples| tuples.len()).sum();
+        let max_entry = raw_observed.iter().max_by_key(|(_, tuples)| tuples.len()).map(|(name, tuples)| (name.clone(), tuples.len())).unwrap_or_default();
+        eprintln!("[rnx-timing] infer-rnx collect: {:.3}s keys={} tuples={} max={:?}", infer_started.elapsed().as_secs_f64(), raw_observed.len(), total, max_entry);
     }
     let observed: Observed = raw_observed
         .into_iter()
@@ -1338,12 +1521,14 @@ pub fn infer_from_rnx_sources_with_opaques(
                 .collect(),
         )
     };
+    let compute_started = std::time::Instant::now();
     let computed: Vec<(String, Vec<Vec<String>>)> = if infer_workers > 1 && module_entries.len() >= 4 {
         use rayon::prelude::*;
         module_entries.par_iter().map(compute_module).collect()
     } else {
         module_entries.iter().map(compute_module).collect()
     };
+    timing_point("infer-rnx compute-modules", compute_started);
     for (module, tuples) in computed {
         result.insert(module, tuples);
     }
@@ -1871,6 +2056,47 @@ mod tests {
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
+    #[test]
+    fn new_on_stdlib_map_is_not_checked_against_rust_map() {
+        let dir = crate::scratch::dir("infer-stdlib-map-collision");
+        std::fs::write(
+            dir.join("main.rnx"),
+            "import { Map } from \"@std/collections\"\nfn Main(): Int {\n    let values = new Map<Int, MissingType>()\n    return 0\n}\n",
+        )
+        .unwrap();
+        let mut items = BTreeMap::new();
+        items.insert(
+            "probe".to_string(),
+            vec![crate::rustdep::docs::RustItem {
+                name: "map".to_string(),
+                typed_signature: None,
+                shape: None,
+                path: vec!["probe".to_string()],
+                owner: Some("Thing".to_string()),
+                impl_trait: None,
+                kind: crate::rustdep::docs::RustItemKind::Method,
+                doc: String::new(),
+                signature: None,
+                is_generic: true,
+                is_async: false,
+                type_params: Vec::new(),
+                fn_type_params: vec!["K".to_string(), "V".to_string()],
+                generic_lifetimes: 0,
+                impl_bounds: Vec::new(),
+                callback_params: BTreeMap::new(),
+                trait_bounds: BTreeMap::new(),
+                trait_bound_args: BTreeMap::new(),
+                trait_impls: std::sync::Arc::new(BTreeSet::new()),
+                alias_target: None,
+                owner_args: Vec::new(),
+                rust_def_path: Vec::new(),
+                ..Default::default()
+            }],
+        );
+        let diagnostics = check_call_site_bindings(&dir, &items);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
     fn bridge_item(name: &str, typed: Option<FnSig>, text: Option<&str>, is_async: bool) -> RustItem {
         RustItem {
             name: name.to_string(),
@@ -1924,6 +2150,100 @@ mod tests {
         );
         let unused = BTreeSet::from(["rnx_probe_something_else".to_string()]);
         assert!(rejected_rust_items(&items, &BTreeMap::new(), &BTreeMap::new(), Some(&unused)).is_empty());
+    }
+
+    fn typed_probe_fn(module: &str, name: &str, params: Vec<(String, RnxTy)>, result: Option<RnxTy>, is_async: bool) -> RustItem {
+        RustItem {
+            name: name.to_string(),
+            typed_signature: Some(FnSig { params, result }),
+            path: vec![module.to_string()],
+            kind: crate::rustdep::docs::RustItemKind::Function,
+            is_async,
+            ..Default::default()
+        }
+    }
+
+    fn l1_used_names(module: &str, module_items: &[RustItem], tuples: &[Vec<String>], async_promise: bool, used: Option<&BTreeSet<String>>) -> BTreeSet<String> {
+        let lowered = crate::rustdep::abi::lower_module_with_promise(module, module_items, &[], tuples, async_promise, false);
+        let untyped: Vec<RustItem> = module_items.iter().filter(|item| item.typed_signature.is_none()).cloned().collect();
+        let (legacy, _) = crate::rustdep::wrapper::exports_from_items_with_promise(module, &untyped, tuples, async_promise);
+        lowered.fns.iter().filter(|f| used.is_none_or(|symbols| symbols.contains(&f.symbol))).map(|f| f.rnx_name.clone())
+            .chain(legacy.iter().filter(|f| used.is_none_or(|symbols| symbols.contains(&f.symbol))).map(|f| f.rnx_name.clone()))
+            .collect()
+    }
+
+    fn candidate_used_names(items: &BTreeMap<String, Vec<RustItem>>, monomorphs: &BTreeMap<String, Vec<Vec<String>>>, async_promise: bool, native_trace: bool, main_class: Option<&str>, externals: &BTreeMap<String, BTreeMap<String, String>>, used: Option<&BTreeSet<String>>) -> BTreeMap<String, BTreeSet<String>> {
+        let module_crates: BTreeMap<String, String> = items.keys().map(|module| (module.clone(), module.clone())).collect();
+        let constructors = BTreeMap::new();
+        let methods = BTreeMap::new();
+        let media = BTreeSet::new();
+        let lowering = crate::rustdep::rustdoc::lower_bridge_workspace(items, &BTreeMap::new(), monomorphs, async_promise, native_trace, main_class, externals, &constructors, &methods, &media, &module_crates, 1);
+        lowering.modules.iter().map(|(module, core)| {
+            let names = core.lowered.fns.iter().filter(|f| used.is_none_or(|symbols| symbols.contains(&f.symbol))).map(|f| f.rnx_name.clone())
+                .chain(core.legacy.iter().filter(|f| used.is_none_or(|symbols| symbols.contains(&f.symbol))).map(|f| f.rnx_name.clone()))
+                .collect();
+            (module.clone(), names)
+        }).collect()
+    }
+
+    #[test]
+    fn rejected_raw_name_sets_differ_from_bridge_lowering_on_abi_items_and_externals() {
+        let empty_mono: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+        let empty_ext: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let probe_plain = BTreeMap::from([("probe".to_string(), vec![typed_probe_fn("probe", "add_one", vec![("x".to_string(), RnxTy::I32)], Some(RnxTy::I32), false)])]);
+        let plain_items = &probe_plain["probe"];
+        assert_eq!(l1_used_names("probe", plain_items, &[], false, None), BTreeSet::from(["addOne".to_string()]));
+        assert_eq!(candidate_used_names(&probe_plain, &empty_mono, false, false, None, &empty_ext, None)["probe"], BTreeSet::from(["addOne".to_string()]));
+        assert_eq!(candidate_used_names(&probe_plain, &empty_mono, false, true, None, &empty_ext, None)["probe"], BTreeSet::from(["addOne".to_string()]));
+        let parley = BTreeMap::from([("parley".to_string(), vec![typed_probe_fn("parley", "plain_count", vec![("text".to_string(), RnxTy::Str)], Some(RnxTy::Usize), false)])]);
+        let parley_items = &parley["parley"];
+        assert_eq!(l1_used_names("parley", parley_items, &[], false, None), BTreeSet::from(["plainCount".to_string()]));
+        assert_eq!(
+            candidate_used_names(&parley, &empty_mono, false, false, None, &empty_ext, None)["parley"],
+            BTreeSet::from(["graphemeNext".to_string(), "graphemePrev".to_string(), "plainCount".to_string()])
+        );
+        let grapheme_used = BTreeSet::from(["rnx_parley_grapheme_next".to_string()]);
+        assert!(l1_used_names("parley", parley_items, &[], false, Some(&grapheme_used)).is_empty());
+        assert_eq!(candidate_used_names(&parley, &empty_mono, false, false, None, &empty_ext, Some(&grapheme_used))["parley"], BTreeSet::from(["graphemeNext".to_string()]));
+        let ext_handle = RnxTy::Named { path: vec!["ExtHandle".to_string()], args: Vec::new() };
+        let probe_ext = BTreeMap::from([("probe".to_string(), vec![typed_probe_fn("probe", "hold_external", vec![("v".to_string(), ext_handle)], Some(RnxTy::I32), true)])]);
+        let ext_items = &probe_ext["probe"];
+        assert!(l1_used_names("probe", ext_items, &[], false, None).is_empty());
+        let externals = BTreeMap::from([("probe".to_string(), BTreeMap::from([("ExtHandle".to_string(), "ext::ExtHandle".to_string())]))]);
+        assert_eq!(
+            candidate_used_names(&probe_ext, &empty_mono, false, false, None, &externals, None)["probe"],
+            BTreeSet::from(["holdExternal".to_string(), "rustExtHandleDestroy".to_string()])
+        );
+        let hold_used = BTreeSet::from(["rnx_probe_hold_external".to_string()]);
+        assert!(l1_used_names("probe", ext_items, &[], false, Some(&hold_used)).is_empty());
+        assert!(candidate_used_names(&probe_ext, &empty_mono, false, false, None, &externals, Some(&hold_used))["probe"].contains("holdExternal"));
+        let mut generic_item = typed_probe_fn("probe", "pick", vec![("v".to_string(), RnxTy::Named { path: vec!["T".to_string()], args: Vec::new() })], Some(RnxTy::Named { path: vec!["T".to_string()], args: Vec::new() }), false);
+        generic_item.is_generic = true;
+        generic_item.type_params = vec!["T".to_string()];
+        let probe_generic = BTreeMap::from([("probe".to_string(), vec![generic_item.clone()])]);
+        let generic_mono = BTreeMap::from([("probe".to_string(), vec![vec!["i32".to_string()]])]);
+        assert_eq!(
+            l1_used_names("probe", &probe_generic["probe"], &generic_mono["probe"], false, None),
+            candidate_used_names(&probe_generic, &generic_mono, false, false, None, &empty_ext, None)["probe"]
+        );
+    }
+
+    #[test]
+    fn rejected_full_surface_keeps_async_diagnostics_in_module_order() {
+        let async_sig = || Some(FnSig { params: Vec::new(), result: Some(RnxTy::I32) });
+        let items = BTreeMap::from([
+            ("aaa".to_string(), vec![
+                bridge_item("sync_first", async_sig(), None, false),
+                bridge_item("first_async", async_sig(), None, true),
+            ]),
+            ("probe".to_string(), vec![bridge_item("second_async", async_sig(), None, true)]),
+        ]);
+        let diagnostics = rejected_rust_items(&items, &BTreeMap::new(), &BTreeMap::new(), None);
+        let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(messages.len(), 2, "{diagnostics:?}");
+        assert!(messages[0].contains("`aaa::first_async`"), "{}", messages[0]);
+        assert!(messages[1].contains("`probe::second_async`"), "{}", messages[1]);
+        assert!(rejected_rust_items_with_promise(&items, &BTreeMap::new(), &BTreeMap::new(), None, true).is_empty());
     }
 
     fn impl_method_item(

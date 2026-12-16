@@ -1,9 +1,12 @@
-use super::common::IntHashMap;
+use super::collections::{bytes_len_impl, bytes_state};
+use super::common::{IntHashMap, IntHashSet};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io::{Read, Write};
 use std::net::ToSocketAddrs;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tls.rs"]
@@ -15,6 +18,7 @@ const PARK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct SlotState {
     done: bool,
+    cancelled: bool,
     result: i64,
 }
 
@@ -22,24 +26,28 @@ pub(crate) struct OpSlot {
     state: Mutex<SlotState>,
     cond: Condvar,
     task: AtomicI64,
+    done_flag: AtomicBool,
+    cancelled_flag: AtomicBool,
 }
 
 impl OpSlot {
     pub(crate) fn new() -> OpSlot {
         OpSlot {
-            state: Mutex::new(SlotState { done: false, result: -1 }),
+            state: Mutex::new(SlotState { done: false, cancelled: false, result: -1 }),
             cond: Condvar::new(),
             task: AtomicI64::new(0),
+            done_flag: AtomicBool::new(false),
+            cancelled_flag: AtomicBool::new(false),
         }
     }
 
     pub fn bind_task(&self, task: i64) {
-        let mut s = match self.state.lock() {
+        let s = match self.state.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
         let prev = self.task.swap(task, Ordering::SeqCst);
-        if prev <= 0 && s.done {
+        if prev <= 0 && s.done && !s.cancelled {
             let result = s.result;
             drop(s);
             signal_task(task, result);
@@ -55,12 +63,60 @@ impl OpSlot {
             return;
         }
         s.done = true;
+        if s.cancelled {
+            s.result = -4;
+            self.done_flag.store(true, Ordering::SeqCst);
+            self.cancelled_flag.store(true, Ordering::SeqCst);
+            drop(s);
+            self.cond.notify_all();
+            return;
+        }
         s.result = result;
+        self.done_flag.store(true, Ordering::SeqCst);
         let task = self.task.load(Ordering::SeqCst);
         drop(s);
         self.cond.notify_all();
         if task > 0 {
             signal_task(task, result);
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        let mut s = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        s.cancelled = true;
+        self.cancelled_flag.store(true, Ordering::SeqCst);
+        if s.done {
+            return;
+        }
+        s.done = true;
+        s.result = -4;
+        self.done_flag.store(true, Ordering::SeqCst);
+        drop(s);
+        self.cond.notify_all();
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.done_flag.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled_flag.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn snapshot(&self) -> (bool, bool, i64) {
+        match self.state.lock() {
+            Ok(s) => (s.done, s.cancelled, s.result),
+            Err(_) => (true, false, -1),
+        }
+    }
+
+    pub(crate) fn result_peek(&self) -> i64 {
+        match self.state.lock() {
+            Ok(s) => s.result,
+            Err(_) => -1,
         }
     }
 
@@ -99,13 +155,136 @@ pub(crate) struct Request {
     pub(crate) handle: i64,
     pub(crate) op: Op,
     pub(crate) max: i64,
-    pub(crate) byte: i64,
     pub(crate) payload: Vec<u8>,
     pub(crate) slot: std::sync::Arc<OpSlot>,
+    pub(crate) recv_buf: i64,
+    pub(crate) buf_off: i64,
+    pub(crate) buf_len: i64,
+    pub(crate) deadline: Option<Instant>,
+}
+
+pub(crate) struct DeadlineOp {
+    slot: std::sync::Arc<OpSlot>,
+    handle: i64,
+    op: Op,
+}
+
+fn deadline_from_timeout_ms(timeout_ms: i64) -> Option<Instant> {
+    if timeout_ms < 0 {
+        None
+    } else {
+        Instant::now().checked_add(Duration::from_millis(timeout_ms as u64))
+    }
+}
+
+fn poll_timeout(conn: &mut ConnState) -> Option<Duration> {
+    loop {
+        let &(deadline, seq) = &conn.deadlines.peek()?.0;
+        let stale = match conn.deadline_ops.get(&seq) {
+            None => true,
+            Some(op) => op.slot.is_done(),
+        };
+        if stale {
+            conn.deadlines.pop();
+            conn.deadline_ops.remove(&seq);
+            continue;
+        }
+        return Some(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
+const DEADLINE_SCRUB_MIN: usize = 1024;
+
+fn scrub_deadline_ops(conn: &mut ConnState) {
+    conn.deadline_inserts_since_scrub = 0;
+    let mut stale: Vec<u64> = Vec::new();
+    for (seq, op) in conn.deadline_ops.iter() {
+        if op.slot.is_done() {
+            stale.push(*seq);
+        }
+    }
+    if stale.is_empty() {
+        return;
+    }
+    for seq in &stale {
+        conn.deadline_ops.remove(seq);
+    }
+    if conn.deadlines.is_empty() {
+        return;
+    }
+    let live: Vec<_> = std::mem::take(&mut conn.deadlines)
+        .into_iter()
+        .filter(|Reverse((_, seq))| conn.deadline_ops.contains_key(seq))
+        .collect();
+    conn.deadlines = live.into_iter().collect();
+}
+
+fn register_deadline(
+    inner: &std::sync::Arc<Inner>,
+    deadline: Instant,
+    handle: i64,
+    op: Op,
+    slot: std::sync::Arc<OpSlot>,
+) {
+    if let Ok(mut conn) = inner.conn.lock() {
+        let seq = conn.next_deadline_seq;
+        conn.next_deadline_seq = conn.next_deadline_seq.wrapping_add(1);
+        conn.deadline_ops.insert(seq, DeadlineOp { slot, handle, op });
+        conn.deadlines.push(Reverse((deadline, seq)));
+        conn.deadline_inserts_since_scrub += 1;
+        if conn.deadline_inserts_since_scrub >= DEADLINE_SCRUB_MIN
+            && conn.deadline_inserts_since_scrub * 2 >= conn.deadline_ops.len()
+        {
+            scrub_deadline_ops(&mut conn);
+        }
+    }
+}
+
+fn timeout_error(op: Op) -> &'static str {
+    match op {
+        Op::Write | Op::TlsWrite => "send failed: timed out",
+        Op::Connect => "connect failed: timed out",
+        Op::Accept => "accept failed: timed out",
+        Op::TlsHandshake => "handshake failed: timed out",
+        Op::Read | Op::TlsRead | Op::Dns => "recv failed: timed out",
+    }
+}
+
+fn expire_due(inner: &std::sync::Arc<Inner>) {
+    let due: Vec<DeadlineOp> = {
+        let mut conn = match inner.conn.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let now = Instant::now();
+        let mut due = Vec::new();
+        loop {
+            let Some(&(deadline, seq)) = conn.deadlines.peek().map(|r| &r.0) else {
+                break;
+            };
+            if deadline > now {
+                break;
+            }
+            conn.deadlines.pop();
+            if let Some(op) = conn.deadline_ops.remove(&seq) {
+                if !op.slot.is_done() {
+                    if let Some(entry) = conn.table.get_mut(&op.handle) {
+                        entry.error = timeout_error(op.op).to_string();
+                    }
+                    due.push(op);
+                }
+            }
+        }
+        due
+    };
+    for op in due {
+        op.slot.complete(-3);
+    }
 }
 
 pub(crate) struct SocketEntry {
     pub(crate) stream: mio::net::TcpStream,
+    pub(crate) token: mio::Token,
     read_buf: Vec<u8>,
     write_buf: Vec<u8>,
     write_pos: usize,
@@ -144,24 +323,259 @@ fn flush_entry_write(entry: &mut SocketEntry) -> FlushOutcome {
 
 struct ListenerEntry {
     listener: mio::net::TcpListener,
+    token: mio::Token,
     closed: bool,
 }
 
-pub(crate) struct Inner {
-    pub(crate) table: Mutex<IntHashMap<i64, SocketEntry>>,
-    listeners: Mutex<IntHashMap<i64, ListenerEntry>>,
+#[derive(Default)]
+pub(crate) struct TokenIndex {
+    by_token: Vec<Option<i64>>,
+    by_handle: IntHashMap<i64, Vec<mio::Token>>,
+    // Token numbers freed by clear/retain; take_token reuses them before
+    // the monotonic counter advances, so by_token is bounded by the peak
+    // concurrent token count instead of the ever-connected count.
+    // A token is freed only after deregister on every close path, and
+    // tokens are never exposed outside this module. A stale event from
+    // an already-polled batch naming a reused token therefore resolves
+    // to the new handle and triggers one spurious (idempotent) retry of
+    // its queued ops, never a wrong completion.
+    free: Vec<usize>,
+}
+
+impl TokenIndex {
+    pub(crate) fn get(&self, token: mio::Token) -> Option<i64> {
+        self.by_token.get(token.0).copied().flatten()
+    }
+
+    fn index_token(&mut self, handle: i64, token: mio::Token) {
+        let tokens = self.by_handle.entry(handle).or_default();
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    }
+
+    fn unindex_token(&mut self, handle: i64, token: mio::Token) {
+        let empty = match self.by_handle.get_mut(&handle) {
+            Some(tokens) => {
+                if let Some(pos) = tokens.iter().position(|t| *t == token) {
+                    tokens.remove(pos);
+                }
+                tokens.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.by_handle.remove(&handle);
+        }
+    }
+
+    pub(crate) fn insert(&mut self, token: mio::Token, handle: i64) {
+        if token.0 >= self.by_token.len() {
+            self.by_token.resize(token.0 + 1, None);
+        }
+        let old = self.by_token[token.0].replace(handle);
+        if let Some(old) = old {
+            if old != handle {
+                self.unindex_token(old, token);
+            }
+        }
+        self.index_token(handle, token);
+    }
+
+    pub(crate) fn take_token(&mut self, next: &AtomicUsize) -> mio::Token {
+        match self.free.pop() {
+            Some(index) => mio::Token(index),
+            None => mio::Token(next.fetch_add(1, Ordering::Relaxed)),
+        }
+    }
+
+    // Caller guarantees the token was never registered or inserted
+    // (the register-failed paths); those paths leak it otherwise.
+    pub(crate) fn recycle_unused(&mut self, token: mio::Token) {
+        if self.get(token).is_none() && !self.free.contains(&token.0) {
+            self.free.push(token.0);
+        }
+    }
+
+    pub(crate) fn clear(&mut self, token: mio::Token) {
+        let removed = match self.by_token.get_mut(token.0) {
+            Some(slot) => slot.take(),
+            None => None,
+        };
+        if let Some(handle) = removed {
+            self.free.push(token.0);
+            self.unindex_token(handle, token);
+        }
+    }
+
+    pub(crate) fn clear_handle(&mut self, handle: i64) {
+        let Some(mut tokens) = self.by_handle.remove(&handle) else {
+            return;
+        };
+        tokens.sort_unstable_by_key(|token| token.0);
+        for token in tokens {
+            if let Some(slot) = self.by_token.get_mut(token.0) {
+                if *slot == Some(handle) {
+                    *slot = None;
+                    self.free.push(token.0);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(mio::Token, &mut i64) -> bool,
+    {
+        for index in 0..self.by_token.len() {
+            let Some(mut handle) = self.by_token[index].take() else {
+                continue;
+            };
+            let original = handle;
+            let token = mio::Token(index);
+            if keep(token, &mut handle) {
+                self.by_token[index] = Some(handle);
+                if handle != original {
+                    self.unindex_token(original, token);
+                    self.index_token(handle, token);
+                }
+            } else {
+                self.free.push(index);
+                self.unindex_token(original, token);
+            }
+        }
+    }
+
+    pub(crate) fn rewrite_handle(&mut self, old_handle: i64, new_handle: i64) {
+        if old_handle == new_handle {
+            return;
+        }
+        let Some(tokens) = self.by_handle.remove(&old_handle) else {
+            return;
+        };
+        let mut moved = Vec::new();
+        for token in tokens {
+            if let Some(slot) = self.by_token.get_mut(token.0) {
+                if *slot == Some(old_handle) {
+                    *slot = Some(new_handle);
+                    moved.push(token);
+                }
+            }
+        }
+        let dest = self.by_handle.entry(new_handle).or_default();
+        for token in moved {
+            if !dest.contains(&token) {
+                dest.push(token);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn slots(&self) -> usize {
+        self.by_token.len()
+    }
+
+    #[cfg(test)]
+    fn free_count(&self) -> usize {
+        self.free.len()
+    }
+
+    #[cfg(test)]
+    fn tokens_for_handle(&self, handle: i64) -> Vec<mio::Token> {
+        self.by_handle.get(&handle).cloned().unwrap_or_default()
+    }
+}
+
+// All per-connection state sits behind this one lock. Lock ordering
+// is therefore trivial inside the connection state: the only locks
+// taken while holding it are last_error (accept-failure path in
+// try_accept) and OpSlot state (completions). OpSlot drops its state
+// before signal_task, and signal_task only touches scheduler state
+// without running user code or calling back into the reactor. The
+// queue lock is never taken while holding this lock; every enqueue,
+// requeue and take happens with no connection lock held. Before the
+// merge the cross-lock pairs were table->pending_dns (drain/retry
+// batches) and listeners->last_error; both are now plain field
+// accesses under the single lock. Poisoning now spans all connection
+// state instead of one map at a time.
+#[derive(Default)]
+pub(crate) struct ConnState {
+    table: IntHashMap<i64, SocketEntry>,
+    listeners: IntHashMap<i64, ListenerEntry>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) sessions: Mutex<IntHashMap<i64, tls::TlsSession>>,
-    pub(crate) parked_slots: Mutex<IntHashMap<i64, (i64, std::sync::Arc<OpSlot>)>>,
-    pub(crate) pending_dns: Mutex<IntHashMap<i64, Option<String>>>,
-    pub(crate) token_map: Mutex<IntHashMap<mio::Token, i64>>,
+    sessions: IntHashMap<i64, tls::TlsSession>,
+    #[cfg(not(target_arch = "wasm32"))]
+    tls_dirty: IntHashSet<i64>,
+    parked_slots: IntHashMap<i64, (i64, std::sync::Arc<OpSlot>)>,
+    parked_by_handle: IntHashMap<i64, Vec<i64>>,
+    pending_dns: IntHashMap<i64, Option<String>>,
+    pending_accepts: IntHashMap<i64, Vec<Request>>,
+    token_map: TokenIndex,
+    dns: IntHashMap<i64, DnsEntry>,
+    deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
+    deadline_ops: IntHashMap<u64, DeadlineOp>,
+    next_deadline_seq: u64,
+    deadline_inserts_since_scrub: usize,
+    tombstoned_tasks: IntHashSet<i64>,
+}
+
+impl ConnState {
+    fn unindex_parked(&mut self, handle: i64, slot_id: i64) {
+        let empty = match self.parked_by_handle.get_mut(&handle) {
+            Some(ids) => {
+                if let Some(pos) = ids.iter().position(|id| *id == slot_id) {
+                    ids.remove(pos);
+                }
+                ids.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.parked_by_handle.remove(&handle);
+        }
+    }
+
+    fn insert_parked(&mut self, slot_id: i64, handle: i64, slot: std::sync::Arc<OpSlot>) {
+        if let Some((old_handle, _)) = self.parked_slots.insert(slot_id, (handle, slot)) {
+            if old_handle != handle {
+                self.unindex_parked(old_handle, slot_id);
+            }
+        }
+        let ids = self.parked_by_handle.entry(handle).or_default();
+        if !ids.contains(&slot_id) {
+            ids.push(slot_id);
+        }
+    }
+
+    fn remove_parked(&mut self, slot_id: i64) -> Option<(i64, std::sync::Arc<OpSlot>)> {
+        let removed = self.parked_slots.remove(&slot_id)?;
+        self.unindex_parked(removed.0, slot_id);
+        Some(removed)
+    }
+
+    fn take_parked_for_handle(&mut self, handle: i64) -> Vec<std::sync::Arc<OpSlot>> {
+        let Some(ids) = self.parked_by_handle.remove(&handle) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for slot_id in ids {
+            if let Some((_, slot)) = self.parked_slots.remove(&slot_id) {
+                out.push(slot);
+            }
+        }
+        out
+    }
+}
+
+pub(crate) struct Inner {
+    pub(crate) conn: Mutex<ConnState>,
     pub(crate) queue: Mutex<PendingQueues>,
     pub(crate) next_handle: AtomicI64,
     pub(crate) next_slot: AtomicI64,
     pub(crate) next_token: AtomicUsize,
     pub(crate) last_error: Mutex<String>,
     pub(crate) registry: mio::Registry,
-    dns: Mutex<IntHashMap<i64, DnsEntry>>,
+    pub(crate) reactor_idle: AtomicBool,
 }
 
 #[derive(Default)]
@@ -194,7 +608,8 @@ impl PendingQueues {
     }
 
     fn take_all(&mut self) -> Vec<Request> {
-        let mut out = Vec::new();
+        let total: usize = self.by_handle.values().map(|queue| queue.len()).sum();
+        let mut out = Vec::with_capacity(total);
         while let Some(handle) = self.order.pop_front() {
             if let Some(queue) = self.by_handle.remove(&handle) {
                 out.extend(queue);
@@ -235,10 +650,156 @@ impl Inner {
         }
     }
 
+    pub(crate) fn park_accept(&self, req: Request) {
+        if let Ok(mut conn) = self.conn.lock() {
+            conn.pending_accepts.entry(req.handle).or_default().push(req);
+        }
+    }
+
+    pub(crate) fn take_parked_accepts(&self, handle: i64) -> Vec<Request> {
+        match self.conn.lock() {
+            Ok(mut conn) => conn.pending_accepts.remove(&handle).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     pub(crate) fn take_all_queue(&self) -> Vec<Request> {
         match self.queue.lock() {
             Ok(mut queue) => queue.take_all(),
             Err(_) => Vec::new(),
+        }
+    }
+
+    pub(crate) fn take_last_error(&self) -> String {
+        self.last_error
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn alloc_token(&self) -> mio::Token {
+        if let Ok(mut conn) = self.conn.lock() {
+            return conn.token_map.take_token(&self.next_token);
+        }
+        mio::Token(self.next_token.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn recycle_token(&self, token: mio::Token) {
+        if let Ok(mut conn) = self.conn.lock() {
+            conn.token_map.recycle_unused(token);
+        }
+    }
+
+    pub(crate) fn token_handle(&self, token: mio::Token) -> Option<i64> {
+        match self.conn.lock() {
+            Ok(conn) => conn.token_map.get(token),
+            Err(_) => None,
+        }
+    }
+
+    pub(crate) fn queue_nonempty(&self) -> bool {
+        match self.queue.lock() {
+            Ok(queue) => queue.by_handle.values().any(|queued| !queued.is_empty()),
+            Err(_) => false,
+        }
+    }
+
+    pub(crate) fn park_slot(&self, slot_id: i64, handle: i64, slot: std::sync::Arc<OpSlot>) {
+        if let Ok(mut conn) = self.conn.lock() {
+            conn.insert_parked(slot_id, handle, slot);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_tls_session<R>(
+        &self,
+        handle: i64,
+        f: impl FnOnce(&mut tls::TlsSession) -> R,
+    ) -> Result<Option<R>, ()> {
+        let mut conn = self.conn.lock().map_err(|_| ())?;
+        match conn.sessions.get_mut(&handle) {
+            Some(session) => {
+                let result = f(session);
+                if tls::session_needs_flush(session) {
+                    conn.tls_dirty.insert(handle);
+                } else {
+                    conn.tls_dirty.remove(&handle);
+                }
+                Ok(Some(result))
+            }
+            None => {
+                conn.tls_dirty.remove(&handle);
+                Ok(None)
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn flush_dirty_tls_sessions(&self) {
+        let mut conn = match self.conn.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if conn.tls_dirty.is_empty() {
+            return;
+        }
+        let dirty = std::mem::take(&mut conn.tls_dirty);
+        for handle in dirty {
+            match conn.sessions.get_mut(&handle) {
+                Some(session) => {
+                    tls::flush_session_writes(session);
+                    if tls::session_needs_flush(session) {
+                        conn.tls_dirty.insert(handle);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_table_entry(&self, handle: i64) -> Result<Option<SocketEntry>, ()> {
+        let mut conn = self.conn.lock().map_err(|_| ())?;
+        Ok(conn.table.remove(&handle))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn remove_tls_session(
+        &self,
+        handle: i64,
+    ) -> Result<Option<tls::TlsSession>, ()> {
+        let mut conn = self.conn.lock().map_err(|_| ())?;
+        conn.tls_dirty.remove(&handle);
+        Ok(conn.sessions.remove(&handle))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn insert_tls_session(
+        &self,
+        handle: i64,
+        session: tls::TlsSession,
+        old_handle: i64,
+    ) {
+        if let Ok(mut conn) = self.conn.lock() {
+            conn.sessions.insert(handle, session);
+            conn.tls_dirty.remove(&handle);
+            conn.token_map.rewrite_handle(old_handle, handle);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn tls_close_cleanup(&self, handle: i64) {
+        let slots = match self.conn.lock() {
+            Ok(mut conn) => {
+                let slots = conn.take_parked_for_handle(handle);
+                conn.token_map.clear_handle(handle);
+                conn.tls_dirty.remove(&handle);
+                slots
+            }
+            Err(_) => Vec::new(),
+        };
+        for slot in slots {
+            slot.complete(-1);
         }
     }
 }
@@ -263,20 +824,14 @@ fn reactor() -> &'static Reactor {
         let registry = poll.registry().try_clone().expect("net reactor registry");
         let waker = mio::Waker::new(&registry, WAKE_TOKEN).expect("net reactor waker");
         let inner = std::sync::Arc::new(Inner {
-            table: Mutex::new(IntHashMap::default()),
-            listeners: Mutex::new(IntHashMap::default()),
-            #[cfg(not(target_arch = "wasm32"))]
-            sessions: Mutex::new(IntHashMap::default()),
-            parked_slots: Mutex::new(IntHashMap::default()),
-            pending_dns: Mutex::new(IntHashMap::default()),
-            token_map: Mutex::new(IntHashMap::default()),
+            conn: Mutex::new(ConnState::default()),
             queue: Mutex::new(PendingQueues::default()),
             next_handle: AtomicI64::new(1),
             next_slot: AtomicI64::new(2),
             next_token: AtomicUsize::new(1),
             last_error: Mutex::new(String::new()),
             registry: registry.try_clone().expect("net reactor registry clone"),
-            dns: Mutex::new(IntHashMap::default()),
+            reactor_idle: AtomicBool::new(false),
         });
         let thread_inner = inner.clone();
         std::thread::Builder::new()
@@ -287,8 +842,26 @@ fn reactor() -> &'static Reactor {
     })
 }
 
-fn try_request(table: &mut IntHashMap<i64, SocketEntry>, req: &mut Request) -> Option<i64> {
-    let entry = table.get_mut(&req.handle)?;
+fn try_request(conn: &mut ConnState, req: &mut Request) -> Option<i64> {
+    let (done, cancelled, result) = req.slot.snapshot();
+    if done {
+        if cancelled {
+            let task = req.slot.task.load(Ordering::SeqCst);
+            if task > 0 {
+                conn.tombstoned_tasks.remove(&task);
+            }
+        }
+        return Some(result);
+    }
+    let task = req.slot.task.load(Ordering::SeqCst);
+    if cancelled || (task > 0 && conn.tombstoned_tasks.contains(&task)) {
+        req.slot.cancel();
+        if task > 0 {
+            conn.tombstoned_tasks.remove(&task);
+        }
+        return Some(-4);
+    }
+    let entry = conn.table.get_mut(&req.handle)?;
     if entry.closed {
         return Some(-1);
     }
@@ -315,6 +888,32 @@ fn try_request(table: &mut IntHashMap<i64, SocketEntry>, req: &mut Request) -> O
             }
         },
         Op::Read => {
+            if req.recv_buf != 0 {
+                let buf = req.recv_buf as usize as *mut u8;
+                let total = bytes_len_impl(buf);
+                if req.buf_off < 0
+                    || req.buf_len < 0
+                    || req.buf_off > total
+                    || req.buf_len > total - req.buf_off
+                {
+                    entry.error = "recv failed: byte buffer out of bounds".to_string();
+                    return Some(-1);
+                }
+                let cap = (req.buf_len as usize).min(MAX_CHUNK);
+                if cap == 0 {
+                    return Some(0);
+                }
+                let off = req.buf_off as usize;
+                let dst = &mut bytes_state(buf).data[off..off + cap];
+                return match entry.stream.read(dst) {
+                    Ok(n) => Some(n as i64),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+                    Err(e) => {
+                        entry.error = format!("recv failed: {e}");
+                        Some(-1)
+                    }
+                };
+            }
             let cap = (req.max.max(0) as usize).min(MAX_CHUNK).max(1);
             let mut buf = std::mem::take(&mut entry.read_buf);
             buf.resize(cap, 0);
@@ -363,10 +962,11 @@ fn try_request(table: &mut IntHashMap<i64, SocketEntry>, req: &mut Request) -> O
 
 fn try_accept(inner: &std::sync::Arc<Inner>, handle: i64) -> Option<i64> {
     let mut stream = {
-        let mut listeners = match inner.listeners.lock() {
+        let mut conn = match inner.conn.lock() {
             Ok(g) => g,
             Err(_) => return Some(-1),
         };
+        let listeners = &mut conn.listeners;
         let Some(entry) = listeners.get_mut(&handle) else { return Some(-1) };
         if entry.closed {
             return Some(-1);
@@ -381,63 +981,71 @@ fn try_accept(inner: &std::sync::Arc<Inner>, handle: i64) -> Option<i64> {
         }
     };
     let stream_handle = inner.next_handle.fetch_add(1, Ordering::Relaxed);
-    let token = mio::Token(inner.next_token.fetch_add(1, Ordering::Relaxed));
+    let token = inner.alloc_token();
     if inner
         .registry
         .register(&mut stream, token, mio::Interest::READABLE | mio::Interest::WRITABLE)
         .is_err()
     {
+        inner.recycle_token(token);
         set_last_error(inner, "reactor register failed".to_string());
         return Some(-1);
     }
-    if let Ok(mut t) = inner.table.lock() {
-        t.insert(stream_handle, SocketEntry {
+    if let Ok(mut conn) = inner.conn.lock() {
+        conn.table.insert(stream_handle, SocketEntry {
             stream,
+            token,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
             write_pos: 0,
             error: String::new(),
             closed: false,
         });
-    }
-    if let Ok(mut m) = inner.token_map.lock() {
-        m.insert(token, stream_handle);
+        conn.token_map.insert(token, stream_handle);
     }
     Some(stream_handle)
 }
 
 fn drain_queue(inner: &std::sync::Arc<Inner>) {
     let pending: Vec<Request> = inner.take_all_queue();
-    if pending.is_empty() {
-        return;
+    if !pending.is_empty() {
+        process_pending(inner, pending);
     }
-    let mut accepts = Vec::new();
-    let mut streams = Vec::new();
+}
+
+fn process_pending(inner: &std::sync::Arc<Inner>, pending: Vec<Request>) {
+    let mut accept_count = 0usize;
+    let mut stream_count = 0usize;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut tls_count = 0usize;
+    for req in &pending {
+        match req.op {
+            Op::Accept => accept_count += 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::TlsHandshake | Op::TlsRead | Op::TlsWrite => tls_count += 1,
+            _ => stream_count += 1,
+        }
+    }
+    let mut accepts = Vec::with_capacity(accept_count);
+    let mut streams = Vec::with_capacity(stream_count);
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut tls_reqs = Vec::with_capacity(tls_count);
     for req in pending {
-        if req.op == Op::Accept {
-            accepts.push(req);
-        } else {
-            streams.push(req);
+        match req.op {
+            Op::Accept => accepts.push(req),
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::TlsHandshake | Op::TlsRead | Op::TlsWrite => tls_reqs.push(req),
+            _ => streams.push(req),
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let mut tls_reqs = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut rest = Vec::new();
-        for req in streams {
-            match req.op {
-                Op::TlsHandshake | Op::TlsRead | Op::TlsWrite => tls_reqs.push(req),
-                _ => rest.push(req),
-            }
-        }
-        streams = rest;
     }
     let mut keep = Vec::new();
     for req in accepts {
+        if req.slot.is_done() {
+            continue;
+        }
         match try_accept(inner, req.handle) {
             Some(result) => req.slot.complete(result),
-            None => keep.push(req),
+            None => inner.park_accept(req),
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -445,7 +1053,7 @@ fn drain_queue(inner: &std::sync::Arc<Inner>) {
         tls::retry_tls(inner, req, &mut keep);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    tls::flush_all_tls_writes(inner);
+    inner.flush_dirty_tls_sessions();
     if streams.is_empty() {
         if !keep.is_empty() {
             if let Some(keep) = inner.try_requeue(keep) {
@@ -456,7 +1064,7 @@ fn drain_queue(inner: &std::sync::Arc<Inner>) {
         }
         return;
     }
-    let mut table = match inner.table.lock() {
+    let mut conn = match inner.conn.lock() {
         Ok(g) => g,
         Err(_) => {
             for req in streams {
@@ -468,21 +1076,27 @@ fn drain_queue(inner: &std::sync::Arc<Inner>) {
             return;
         }
     };
-    let mut touched: Vec<i64> = Vec::new();
+    let mut touched_buf = [0i64; 16];
+    let mut touched_len = 0usize;
+    let mut touched_extra: Vec<i64> = Vec::new();
     for mut req in streams {
-        touched.push(req.handle);
-        match try_request(&mut table, &mut req) {
+        if touched_extra.is_empty() && touched_len < touched_buf.len() {
+            touched_buf[touched_len] = req.handle;
+            touched_len += 1;
+        } else {
+            if touched_extra.is_empty() {
+                touched_extra.extend_from_slice(&touched_buf[..touched_len]);
+            }
+            touched_extra.push(req.handle);
+        }
+        match try_request(&mut conn, &mut req) {
             Some(result) => req.slot.complete(result),
             None => {
-                let pending = inner
-                    .pending_dns
-                    .lock()
-                    .map(|m| m.get(&req.handle).cloned())
-                    .unwrap_or_default();
+                let pending = conn.pending_dns.get(&req.handle).cloned();
                 match pending {
                     Some(None) => keep.push(req),
                     Some(Some(_)) => req.slot.complete(-1),
-                    None => match table.get(&req.handle) {
+                    None => match conn.table.get(&req.handle) {
                         Some(entry) if !entry.closed => keep.push(req),
                         _ => req.slot.complete(-1),
                     },
@@ -490,14 +1104,29 @@ fn drain_queue(inner: &std::sync::Arc<Inner>) {
             }
         }
     }
-    touched.sort_unstable();
-    touched.dedup();
-    for handle in touched {
-        if let Some(entry) = table.get_mut(&handle) {
-            let _ = flush_entry_write(entry);
+    if touched_extra.is_empty() {
+        let touched = &mut touched_buf[..touched_len];
+        touched.sort_unstable();
+        let mut prev: Option<i64> = None;
+        for handle in touched.iter().copied() {
+            if prev == Some(handle) {
+                continue;
+            }
+            prev = Some(handle);
+            if let Some(entry) = conn.table.get_mut(&handle) {
+                let _ = flush_entry_write(entry);
+            }
+        }
+    } else {
+        touched_extra.sort_unstable();
+        touched_extra.dedup();
+        for handle in touched_extra {
+            if let Some(entry) = conn.table.get_mut(&handle) {
+                let _ = flush_entry_write(entry);
+            }
         }
     }
-    drop(table);
+    drop(conn);
     if !keep.is_empty() {
         if let Some(keep) = inner.try_requeue(keep) {
             for req in keep {
@@ -508,112 +1137,35 @@ fn drain_queue(inner: &std::sync::Arc<Inner>) {
 }
 
 fn retry_handle(inner: &std::sync::Arc<Inner>, handle: i64) {
-    let pending: Vec<Request> = inner.take_handle_queue(handle);
-    if pending.is_empty() {
-        return;
+    let mut pending: Vec<Request> = inner.take_handle_queue(handle);
+    pending.extend(inner.take_parked_accepts(handle));
+    if !pending.is_empty() {
+        process_pending(inner, pending);
     }
-    let mut accepts = Vec::new();
-    let mut streams = Vec::new();
-    for req in pending {
-        if req.op == Op::Accept {
-            accepts.push(req);
-        } else {
-            streams.push(req);
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let mut tls_reqs = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut rest = Vec::new();
-        for req in streams {
-            match req.op {
-                Op::TlsHandshake | Op::TlsRead | Op::TlsWrite => tls_reqs.push(req),
-                _ => rest.push(req),
-            }
-        }
-        streams = rest;
-    }
-    let mut keep = Vec::new();
-    for req in accepts {
-        match try_accept(inner, req.handle) {
-            Some(result) => req.slot.complete(result),
-            None => keep.push(req),
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    for req in tls_reqs {
-        tls::retry_tls(inner, req, &mut keep);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    tls::flush_all_tls_writes(inner);
-    if streams.is_empty() {
-        if !keep.is_empty() {
-            if let Some(keep) = inner.try_requeue(keep) {
-                for req in keep {
-                    req.slot.complete(-1);
-                }
-            }
-        }
-        return;
-    }
-    let mut table = match inner.table.lock() {
-        Ok(g) => g,
-        Err(_) => {
-            for req in streams {
-                req.slot.complete(-1);
-            }
-            for req in keep {
-                req.slot.complete(-1);
-            }
-            return;
-        }
-    };
-    let mut touched: Vec<i64> = Vec::new();
-    for mut req in streams {
-        touched.push(req.handle);
-        match try_request(&mut table, &mut req) {
-            Some(result) => req.slot.complete(result),
-            None => {
-                let pending = inner
-                    .pending_dns
-                    .lock()
-                    .map(|m| m.get(&req.handle).cloned())
-                    .unwrap_or_default();
-                match pending {
-                    Some(None) => keep.push(req),
-                    Some(Some(_)) => req.slot.complete(-1),
-                    None => match table.get(&req.handle) {
-                        Some(entry) if !entry.closed => keep.push(req),
-                        _ => req.slot.complete(-1),
-                    },
-                }
-            }
-        }
-    }
-    touched.sort_unstable();
-    touched.dedup();
-    for handle in touched {
-        if let Some(entry) = table.get_mut(&handle) {
-            let _ = flush_entry_write(entry);
-        }
-    }
-    drop(table);
-    if !keep.is_empty() {
-        if let Some(keep) = inner.try_requeue(keep) {
-            for req in keep {
-                req.slot.complete(-1);
-            }
-        }
+}
+
+pub(crate) fn wake_if_idle(r: &Reactor) {
+    if r.inner.reactor_idle.load(Ordering::SeqCst) {
+        let _ = r.waker.wake();
     }
 }
 
 fn run_loop(poll: &mut mio::Poll, inner: &std::sync::Arc<Inner>) {
     let mut events = mio::Events::with_capacity(1024);
     loop {
-        if poll.poll(&mut events, None).is_err() {
+        let mut timeout = match inner.conn.lock() {
+            Ok(mut conn) => poll_timeout(&mut conn),
+            Err(_) => None,
+        };
+        inner.reactor_idle.store(true, Ordering::SeqCst);
+        if inner.queue_nonempty() {
+            timeout = Some(Duration::ZERO);
+        }
+        if poll.poll(&mut events, timeout).is_err() {
+            inner.reactor_idle.store(false, Ordering::SeqCst);
             continue;
         }
+        inner.reactor_idle.store(false, Ordering::SeqCst);
         drain_queue(inner);
         for ev in events.iter() {
             if ev.token() == WAKE_TOKEN {
@@ -627,11 +1179,12 @@ fn run_loop(poll: &mut mio::Poll, inner: &std::sync::Arc<Inner>) {
             if !ready {
                 continue;
             }
-            let handle = inner.token_map.lock().map(|m| m.get(&ev.token()).copied()).unwrap_or(None);
+            let handle = inner.token_handle(ev.token());
             if let Some(h) = handle {
                 retry_handle(inner, h);
             }
         }
+        expire_due(inner);
     }
 }
 
@@ -646,11 +1199,14 @@ fn signal_task(task: i64, result: i64) {
 }
 
 pub(crate) fn submit_op_bound(r: &Reactor, req: Request, task: i64) -> i64 {
+    if let Some(deadline) = req.deadline {
+        register_deadline(&r.inner, deadline, req.handle, req.op, req.slot.clone());
+    }
     req.slot.bind_task(task);
     if !r.inner.enqueue(req) {
         return -1;
     }
-    let _ = r.waker.wake();
+    wake_if_idle(r);
     0
 }
 
@@ -688,29 +1244,89 @@ fn connect_to_addr(r: &Reactor, addr: std::net::SocketAddr) -> i64 {
         }
     };
     let handle = r.inner.next_handle.fetch_add(1, Ordering::Relaxed);
-    let token = mio::Token(r.inner.next_token.fetch_add(1, Ordering::Relaxed));
+    let token = r.inner.alloc_token();
     if let Err(e) = r.registry.register(
         &mut stream,
         token,
         mio::Interest::READABLE | mio::Interest::WRITABLE,
     ) {
+        r.inner.recycle_token(token);
         set_last_error(&r.inner, format!("reactor register failed: {e}"));
         return -1;
     }
-    if let Ok(mut t) = r.inner.table.lock() {
-        t.insert(handle, SocketEntry {
+    if let Ok(mut conn) = r.inner.conn.lock() {
+        conn.table.insert(handle, SocketEntry {
             stream,
+            token,
             read_buf: Vec::new(),
             write_buf: Vec::new(),
             write_pos: 0,
             error: String::new(),
             closed: false,
         });
-    }
-    if let Ok(mut m) = r.inner.token_map.lock() {
-        m.insert(token, handle);
+        conn.token_map.insert(token, handle);
     }
     handle
+}
+
+struct DnsQueue {
+    jobs: Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
+    cv: Condvar,
+}
+
+static DNS_QUEUE: Mutex<Option<std::sync::Arc<DnsQueue>>> = Mutex::new(None);
+
+fn dns_queue() -> std::io::Result<std::sync::Arc<DnsQueue>> {
+    let mut slot = match DNS_QUEUE.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Some(queue) = slot.as_ref() {
+        return Ok(queue.clone());
+    }
+    let queue = std::sync::Arc::new(DnsQueue {
+        jobs: Mutex::new(std::collections::VecDeque::new()),
+        cv: Condvar::new(),
+    });
+    let worker = queue.clone();
+    std::thread::Builder::new()
+        .name("rnx-dns".to_string())
+        .spawn(move || {
+            super::guard::guard_thread_init();
+            loop {
+                let job = {
+                    let mut jobs = match worker.jobs.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    while jobs.is_empty() {
+                        jobs = match worker.cv.wait(jobs) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                    }
+                    jobs.pop_front()
+                };
+                if let Some(job) = job {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            }
+        })?;
+    *slot = Some(queue.clone());
+    Ok(queue)
+}
+
+fn dns_submit(job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    let queue = dns_queue()?;
+    {
+        let mut jobs = match queue.jobs.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        jobs.push_back(job);
+    }
+    queue.cv.notify_one();
+    Ok(())
 }
 
 pub fn net_connect_start(host: &str, port: i64) -> i64 {
@@ -726,72 +1342,73 @@ pub fn net_connect_start(host: &str, port: i64) -> i64 {
         return connect_to_addr(r, addr);
     }
     let handle = r.inner.next_handle.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut pending) = r.inner.pending_dns.lock() {
-        pending.insert(handle, None);
+    if let Ok(mut conn) = r.inner.conn.lock() {
+        conn.pending_dns.insert(handle, None);
     }
     let inner = r.inner.clone();
     let owned = host.to_string();
-    let fail = move |inner: &std::sync::Arc<Inner>, msg: String| {
-        if let Ok(mut pending) = inner.pending_dns.lock() {
-            if let Some(slot) = pending.get_mut(&handle) {
-                *slot = Some(msg);
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let fail = |msg: String| {
+            if let Ok(mut conn) = inner.conn.lock() {
+                if let Some(slot) = conn.pending_dns.get_mut(&handle) {
+                    *slot = Some(msg);
+                }
             }
-        }
-        let _ = reactor().waker.wake();
-    };
-    match std::thread::Builder::new().name("rnx-dns".to_string()).spawn(move || {
+            let _ = reactor().waker.wake();
+        };
         let ip = match resolve_host(&owned) {
             Ok(ip) => ip,
             Err(msg) => {
-                fail(&inner, msg);
+                fail(msg);
                 return;
             }
         };
         let addr = match port_u16(port) {
             Ok(p) => std::net::SocketAddr::new(ip, p),
             Err(msg) => {
-                fail(&inner, msg);
+                fail(msg);
                 return;
             }
         };
         let mut stream = match mio::net::TcpStream::connect(addr) {
             Ok(s) => s,
             Err(e) => {
-                fail(&inner, format!("connect `{addr}` failed: {e}"));
+                fail(format!("connect `{addr}` failed: {e}"));
                 return;
             }
         };
-        let token = mio::Token(inner.next_token.fetch_add(1, Ordering::Relaxed));
+        let token = inner.alloc_token();
         if let Err(e) = inner.registry.register(
             &mut stream,
             token,
             mio::Interest::READABLE | mio::Interest::WRITABLE,
         ) {
-            fail(&inner, format!("reactor register failed: {e}"));
+            inner.recycle_token(token);
+            fail(format!("reactor register failed: {e}"));
             return;
         }
-        if let Ok(mut t) = inner.table.lock() {
-            t.insert(handle, SocketEntry {
+        if let Ok(mut conn) = inner.conn.lock() {
+            conn.table.insert(handle, SocketEntry {
                 stream,
+                token,
                 read_buf: Vec::new(),
                 write_buf: Vec::new(),
                 write_pos: 0,
                 error: String::new(),
                 closed: false,
             });
+            conn.token_map.insert(token, handle);
         }
-        if let Ok(mut m) = inner.token_map.lock() {
-            m.insert(token, handle);
-        }
-        if let Ok(mut pending) = inner.pending_dns.lock() {
-            pending.remove(&handle);
+        if let Ok(mut conn) = inner.conn.lock() {
+            conn.pending_dns.remove(&handle);
         }
         let _ = reactor().waker.wake();
-    }) {
-        Ok(_) => handle,
+    });
+    match dns_submit(job) {
+        Ok(()) => handle,
         Err(e) => {
-            if let Ok(mut pending) = r.inner.pending_dns.lock() {
-                if let Some(slot) = pending.get_mut(&handle) {
+            if let Ok(mut conn) = r.inner.conn.lock() {
+                if let Some(slot) = conn.pending_dns.get_mut(&handle) {
                     *slot = Some(format!("DNS worker spawn failed: {e}"));
                 }
             }
@@ -802,11 +1419,11 @@ pub fn net_connect_start(host: &str, port: i64) -> i64 {
 
 pub fn net_take_error(handle: i64) -> i64 {
     let r = reactor();
-    let mut table = match r.inner.table.lock() {
+    let mut conn = match r.inner.conn.lock() {
         Ok(g) => g,
         Err(_) => return -1,
     };
-    let Some(entry) = table.get_mut(&handle) else { return -1 };
+    let Some(entry) = conn.table.get_mut(&handle) else { return -1 };
     if entry.closed {
         return -1;
     }
@@ -831,44 +1448,47 @@ fn submit(r: &Reactor, req: Request) -> i64 {
 pub(crate) fn submit_op(r: &Reactor, req: Request) -> i64 {
     let slot = req.slot.clone();
     let (op, handle) = (req.op, req.handle);
+    if let Some(deadline) = req.deadline {
+        register_deadline(&r.inner, deadline, handle, op, slot.clone());
+    }
     if !r.inner.enqueue(req) {
         return -1;
     }
-    let _ = r.waker.wake();
+    wake_if_idle(r);
     slot.park_timeout(op, handle, PARK_TIMEOUT)
 }
 
 pub fn net_connect_wait(handle: i64) -> i64 {
     let r = reactor();
     let slot = std::sync::Arc::new(OpSlot::new());
-    submit(r, Request { handle, op: Op::Connect, max: 0, byte: 0, payload: Vec::new(), slot })
+    submit(r, Request { handle, op: Op::Connect, max: 0, payload: Vec::new(), slot, recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None })
 }
 
 pub fn net_recv_or_wait(handle: i64, max: i64) -> i64 {
     let r = reactor();
     let slot = std::sync::Arc::new(OpSlot::new());
-    submit(r, Request { handle, op: Op::Read, max, byte: 0, payload: Vec::new(), slot })
+    submit(r, Request { handle, op: Op::Read, max, payload: Vec::new(), slot, recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None })
 }
 
 pub fn net_send_or_wait(handle: i64, byte: i64) -> i64 {
     let r = reactor();
     let slot = std::sync::Arc::new(OpSlot::new());
-    submit(r, Request { handle, op: Op::Write, max: 0, byte, payload: vec![byte as u8], slot })
+    submit(r, Request { handle, op: Op::Write, max: 0, payload: vec![byte as u8], slot, recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None })
 }
 
 pub fn net_send_buf(handle: i64, data: Vec<u8>) -> i64 {
     let r = reactor();
     let slot = std::sync::Arc::new(OpSlot::new());
-    submit(r, Request { handle, op: Op::Write, max: 0, byte: 0, payload: data, slot })
+    submit(r, Request { handle, op: Op::Write, max: 0, payload: data, slot, recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None })
 }
 
 pub fn net_recv_take(handle: i64, n: i64) -> Vec<u8> {
     let r = reactor();
-    let table = match r.inner.table.lock() {
+    let conn = match r.inner.conn.lock() {
         Ok(g) => g,
         Err(_) => return Vec::new(),
     };
-    let Some(entry) = table.get(&handle) else { return Vec::new() };
+    let Some(entry) = conn.table.get(&handle) else { return Vec::new() };
     if entry.closed {
         return Vec::new();
     }
@@ -878,11 +1498,11 @@ pub fn net_recv_take(handle: i64, n: i64) -> Vec<u8> {
 
 pub fn net_recv_get(handle: i64, idx: i64) -> i64 {
     let r = reactor();
-    let table = match r.inner.table.lock() {
+    let conn = match r.inner.conn.lock() {
         Ok(g) => g,
         Err(_) => return -1,
     };
-    let Some(entry) = table.get(&handle) else { return -1 };
+    let Some(entry) = conn.table.get(&handle) else { return -1 };
     if entry.closed {
         return -1;
     }
@@ -892,22 +1512,22 @@ pub fn net_recv_get(handle: i64, idx: i64) -> i64 {
 pub fn net_error_text(handle: i64) -> String {
     let r = reactor();
     if handle < 0 {
-        return r.inner.last_error.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+        return r.inner.take_last_error();
     }
-    let mut table = match r.inner.table.lock() {
+    let mut conn = match r.inner.conn.lock() {
         Ok(g) => g,
         Err(_) => return String::new(),
     };
-    let from_table = match table.get_mut(&handle) {
+    let from_table = match conn.table.get_mut(&handle) {
         Some(entry) => Some(std::mem::take(&mut entry.error)),
         None => None,
     };
-    drop(table);
+    drop(conn);
     if let Some(text) = from_table {
         return text;
     }
-    if let Ok(mut pending) = r.inner.pending_dns.lock() {
-        if let Some(Some(msg)) = pending.get_mut(&handle) {
+    if let Ok(mut conn) = r.inner.conn.lock() {
+        if let Some(Some(msg)) = conn.pending_dns.get_mut(&handle) {
             return std::mem::take(msg);
         }
     }
@@ -916,13 +1536,13 @@ pub fn net_error_text(handle: i64) -> String {
 
 pub fn net_close(handle: i64) -> i64 {
     let r = reactor();
-    let entry = match r.inner.table.lock() {
-        Ok(mut t) => t.remove(&handle),
+    let entry = match r.inner.conn.lock() {
+        Ok(mut conn) => conn.table.remove(&handle),
         Err(_) => return -1,
     };
     let Some(mut entry) = entry else {
-        if let Ok(mut pending) = r.inner.pending_dns.lock() {
-            pending.remove(&handle);
+        if let Ok(mut conn) = r.inner.conn.lock() {
+            conn.pending_dns.remove(&handle);
         }
         return -1;
     };
@@ -932,8 +1552,8 @@ pub fn net_close(handle: i64) -> i64 {
     for req in r.inner.take_handle_queue(handle) {
         req.slot.complete(-1);
     }
-    if let Ok(mut m) = r.inner.token_map.lock() {
-        m.retain(|_, h| *h != handle);
+    if let Ok(mut conn) = r.inner.conn.lock() {
+        conn.token_map.clear(entry.token);
     }
     0
 }
@@ -944,22 +1564,22 @@ pub fn dns_lookup_start(host: &str) -> i64 {
         let slot_id = r.inner.next_slot.fetch_add(1, Ordering::Relaxed);
         let slot = std::sync::Arc::new(OpSlot::new());
         slot.complete(0);
-        if let Ok(mut dns) = r.inner.dns.lock() {
-            dns.insert(slot_id, DnsEntry { slot, ip: Some(ip.to_string()), err: None });
+        if let Ok(mut conn) = r.inner.conn.lock() {
+            conn.dns.insert(slot_id, DnsEntry { slot, ip: Some(ip.to_string()), err: None });
         }
         return slot_id;
     }
     let slot_id = r.inner.next_slot.fetch_add(1, Ordering::Relaxed);
     let slot = std::sync::Arc::new(OpSlot::new());
-    if let Ok(mut dns) = r.inner.dns.lock() {
-        dns.insert(slot_id, DnsEntry { slot: slot.clone(), ip: None, err: None });
+    if let Ok(mut conn) = r.inner.conn.lock() {
+        conn.dns.insert(slot_id, DnsEntry { slot: slot.clone(), ip: None, err: None });
     }
     let inner = r.inner.clone();
     let owned = host.to_string();
-    match std::thread::Builder::new().name("rnx-dns".to_string()).spawn(move || {
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
         let result = resolve_host(&owned);
-        if let Ok(mut dns) = inner.dns.lock() {
-            if let Some(entry) = dns.get_mut(&slot_id) {
+        if let Ok(mut conn) = inner.conn.lock() {
+            if let Some(entry) = conn.dns.get_mut(&slot_id) {
                 match result {
                     Ok(ip) => {
                         entry.ip = Some(ip.to_string());
@@ -973,11 +1593,12 @@ pub fn dns_lookup_start(host: &str) -> i64 {
                 }
             }
         }
-    }) {
-        Ok(_) => slot_id,
+    });
+    match dns_submit(job) {
+        Ok(()) => slot_id,
         Err(e) => {
-            if let Ok(mut dns) = r.inner.dns.lock() {
-                if let Some(entry) = dns.get_mut(&slot_id) {
+            if let Ok(mut conn) = r.inner.conn.lock() {
+                if let Some(entry) = conn.dns.get_mut(&slot_id) {
                     entry.err = Some(format!("DNS worker spawn failed: {e}"));
                     entry.slot.complete(-1);
                 }
@@ -989,8 +1610,8 @@ pub fn dns_lookup_start(host: &str) -> i64 {
 
 pub fn dns_lookup_wait(slot_id: i64) -> i64 {
     let r = reactor();
-    let slot = match r.inner.dns.lock() {
-        Ok(g) => g.get(&slot_id).map(|e| e.slot.clone()),
+    let slot = match r.inner.conn.lock() {
+        Ok(g) => g.dns.get(&slot_id).map(|e| e.slot.clone()),
         Err(_) => None,
     };
     match slot {
@@ -1001,16 +1622,16 @@ pub fn dns_lookup_wait(slot_id: i64) -> i64 {
 
 pub fn dns_lookup_get(slot_id: i64) -> String {
     let r = reactor();
-    match r.inner.dns.lock() {
-        Ok(mut g) => g.remove(&slot_id).and_then(|e| e.ip).unwrap_or_default(),
+    match r.inner.conn.lock() {
+        Ok(mut g) => g.dns.remove(&slot_id).and_then(|e| e.ip).unwrap_or_default(),
         Err(_) => String::new(),
     }
 }
 
 pub fn dns_lookup_error(slot_id: i64) -> String {
     let r = reactor();
-    match r.inner.dns.lock() {
-        Ok(mut g) => g
+    match r.inner.conn.lock() {
+        Ok(mut g) => g.dns
             .remove(&slot_id)
             .and_then(|e| e.err)
             .unwrap_or_else(|| "DNS resolution failed".to_string()),
@@ -1018,7 +1639,94 @@ pub fn dns_lookup_error(slot_id: i64) -> String {
     }
 }
 
+
+#[cfg(unix)]
+fn bind_reuseport(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    use std::os::unix::io::FromRawFd;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const SO_REUSEPORT_VALUE: libc::c_int = 15;
+    #[cfg(target_os = "macos")]
+    const SO_REUSEPORT_VALUE: libc::c_int = 0x0200;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos"
+    )))]
+    const SO_REUSEPORT_VALUE: libc::c_int = 15;
+    unsafe {
+        let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+        let fd = libc::socket(domain, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let one: libc::c_int = 1;
+        for opt in [libc::SO_REUSEADDR, SO_REUSEPORT_VALUE] {
+            if libc::setsockopt(fd, libc::SOL_SOCKET, opt, &one as *const libc::c_int as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) < 0 {
+                let err = std::io::Error::last_os_error();
+                libc::close(fd);
+                return Err(err);
+            }
+        }
+        let (storage, len) = match addr {
+            std::net::SocketAddr::V4(v4) => {
+                let sin = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(v4.ip().octets()) },
+                    sin_zero: [0; 8],
+                };
+                let mut storage: libc::sockaddr_storage = std::mem::zeroed();
+                std::ptr::copy_nonoverlapping(&sin as *const libc::sockaddr_in as *const u8, &mut storage as *mut libc::sockaddr_storage as *mut u8, std::mem::size_of::<libc::sockaddr_in>());
+                (storage, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
+            }
+            std::net::SocketAddr::V6(v6) => {
+                let sin = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: libc::in6_addr { s6_addr: v6.ip().octets() },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                let mut storage: libc::sockaddr_storage = std::mem::zeroed();
+                std::ptr::copy_nonoverlapping(&sin as *const libc::sockaddr_in6 as *const u8, &mut storage as *mut libc::sockaddr_storage as *mut u8, std::mem::size_of::<libc::sockaddr_in6>());
+                (storage, std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)
+            }
+        };
+        if libc::bind(fd, &storage as *const libc::sockaddr_storage as *const libc::sockaddr, len) < 0 {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        if libc::listen(fd, 128) < 0 {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        Ok(std::net::TcpListener::from_raw_fd(fd))
+    }
+}
+
+#[cfg(not(unix))]
+fn bind_reuseport(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let _ = addr;
+    Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+}
+
+pub fn net_listener_bind_reuseport(host: &str, port: i64) -> i64 {
+    net_listener_bind_inner(host, port, true)
+}
+
 pub fn net_listener_bind(host: &str, port: i64) -> i64 {
+    net_listener_bind_inner(host, port, false)
+}
+
+fn net_listener_bind_inner(host: &str, port: i64, reuse_port: bool) -> i64 {
     let r = reactor();
     let ip = match resolve_host(host) {
         Ok(ip) => ip,
@@ -1034,7 +1742,12 @@ pub fn net_listener_bind(host: &str, port: i64) -> i64 {
             return -1;
         }
     };
-    let mut listener = match mio::net::TcpListener::bind(addr) {
+    let bound = if reuse_port {
+        bind_reuseport(addr).map(mio::net::TcpListener::from_std)
+    } else {
+        mio::net::TcpListener::bind(addr)
+    };
+    let mut listener = match bound {
         Ok(l) => l,
         Err(e) => {
             set_last_error(&r.inner, format!("bind `{addr}` failed: {e}"));
@@ -1042,27 +1755,26 @@ pub fn net_listener_bind(host: &str, port: i64) -> i64 {
         }
     };
     let handle = r.inner.next_handle.fetch_add(1, Ordering::Relaxed);
-    let token = mio::Token(r.inner.next_token.fetch_add(1, Ordering::Relaxed));
+    let token = r.inner.alloc_token();
     if let Err(e) = r.registry.register(&mut listener, token, mio::Interest::READABLE) {
+        r.inner.recycle_token(token);
         set_last_error(&r.inner, format!("reactor register failed: {e}"));
         return -1;
     }
-    if let Ok(mut t) = r.inner.listeners.lock() {
-        t.insert(handle, ListenerEntry { listener, closed: false });
-    }
-    if let Ok(mut m) = r.inner.token_map.lock() {
-        m.insert(token, handle);
+    if let Ok(mut conn) = r.inner.conn.lock() {
+        conn.listeners.insert(handle, ListenerEntry { listener, token, closed: false });
+        conn.token_map.insert(token, handle);
     }
     handle
 }
 
 pub fn net_listener_port(handle: i64) -> i64 {
     let r = reactor();
-    let listeners = match r.inner.listeners.lock() {
+    let conn = match r.inner.conn.lock() {
         Ok(g) => g,
         Err(_) => return -1,
     };
-    match listeners.get(&handle) {
+    match conn.listeners.get(&handle) {
         Some(entry) if !entry.closed => entry
             .listener
             .local_addr()
@@ -1074,8 +1786,8 @@ pub fn net_listener_port(handle: i64) -> i64 {
 
 pub fn net_listener_accept_start(handle: i64) -> i64 {
     let r = reactor();
-    if let Ok(listeners) = r.inner.listeners.lock() {
-        match listeners.get(&handle) {
+    if let Ok(conn) = r.inner.conn.lock() {
+        match conn.listeners.get(&handle) {
             Some(entry) if !entry.closed => {}
             _ => return -1,
         }
@@ -1089,13 +1801,11 @@ pub fn net_listener_accept_start(handle: i64) -> i64 {
             // never collides with the -1 fatal sentinel.
             let slot_id = r.inner.next_slot.fetch_add(1, Ordering::Relaxed);
             let slot = std::sync::Arc::new(OpSlot::new());
-            if let Ok(mut slots) = r.inner.parked_slots.lock() {
-                slots.insert(slot_id, (handle, slot.clone()));
-            }
-            if !r.inner.enqueue(Request { handle, op: Op::Accept, max: 0, byte: 0, payload: Vec::new(), slot }) {
+            r.inner.park_slot(slot_id, handle, slot.clone());
+            if !r.inner.enqueue(Request { handle, op: Op::Accept, max: 0, payload: Vec::new(), slot, recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None }) {
                 return -1;
             }
-            let _ = r.waker.wake();
+            wake_if_idle(r);
             -slot_id
         }
     }
@@ -1107,8 +1817,8 @@ pub fn net_listener_accept_wait(slot_id: i64) -> i64 {
 
 pub fn bind_slot_task(slot_id: i64, task: i64) -> i64 {
     let r = reactor();
-    match r.inner.parked_slots.lock() {
-        Ok(slots) => match slots.get(&slot_id.abs()) {
+    match r.inner.conn.lock() {
+        Ok(conn) => match conn.parked_slots.get(&slot_id.abs()) {
             Some((_, slot)) => {
                 slot.bind_task(task);
                 0
@@ -1123,7 +1833,7 @@ pub fn bind_slot_task(slot_id: i64, task: i64) -> i64 {
 pub unsafe extern "C" fn __rnx_reactor_bind_connect(handle: i64, task: i64) -> i64 {
     submit_op_bound(
         &reactor(),
-        Request { handle, op: Op::Connect, max: 0, byte: 0, payload: Vec::new(), slot: std::sync::Arc::new(OpSlot::new()) },
+        Request { handle, op: Op::Connect, max: 0, payload: Vec::new(), slot: std::sync::Arc::new(OpSlot::new()), recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None },
         task,
     )
 }
@@ -1132,7 +1842,7 @@ pub unsafe extern "C" fn __rnx_reactor_bind_connect(handle: i64, task: i64) -> i
 pub unsafe extern "C" fn __rnx_reactor_bind_recv(handle: i64, max: i64, task: i64) -> i64 {
     submit_op_bound(
         &reactor(),
-        Request { handle, op: Op::Read, max, byte: 0, payload: Vec::new(), slot: std::sync::Arc::new(OpSlot::new()) },
+        Request { handle, op: Op::Read, max, payload: Vec::new(), slot: std::sync::Arc::new(OpSlot::new()), recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None },
         task,
     )
 }
@@ -1141,16 +1851,131 @@ pub unsafe extern "C" fn __rnx_reactor_bind_recv(handle: i64, max: i64, task: i6
 pub unsafe extern "C" fn __rnx_reactor_bind_send(handle: i64, byte: i64, task: i64) -> i64 {
     submit_op_bound(
         &reactor(),
-        Request { handle, op: Op::Write, max: 0, byte, payload: vec![byte as u8], slot: std::sync::Arc::new(OpSlot::new()) },
+        Request { handle, op: Op::Write, max: 0, payload: vec![byte as u8], slot: std::sync::Arc::new(OpSlot::new()), recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None },
         task,
     )
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_recv_buf(
+    handle: i64,
+    buf: i64,
+    off: i64,
+    len: i64,
+    task: i64,
+    timeout_ms: i64,
+) -> i64 {
+    submit_op_bound(
+        &reactor(),
+        Request {
+            handle,
+            op: Op::Read,
+            max: len,
+            payload: Vec::new(),
+            slot: std::sync::Arc::new(OpSlot::new()),
+            recv_buf: buf,
+            buf_off: off,
+            buf_len: len,
+            deadline: deadline_from_timeout_ms(timeout_ms),
+        },
+        task,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_send_buf(
+    handle: i64,
+    buf: i64,
+    off: i64,
+    len: i64,
+    task: i64,
+    timeout_ms: i64,
+) -> i64 {
+    let r = reactor();
+    if buf == 0 {
+        set_last_error(&r.inner, "send failed: byte buffer out of bounds".to_string());
+        return -1;
+    }
+    let ptr = buf as usize as *mut u8;
+    let total = bytes_len_impl(ptr);
+    if off < 0 || len < 0 || off > total || len > total - off {
+        set_last_error(&r.inner, "send failed: byte buffer out of bounds".to_string());
+        return -1;
+    }
+    let payload = bytes_state(ptr).data[off as usize..(off + len) as usize].to_vec();
+    submit_op_bound(
+        r,
+        Request {
+            handle,
+            op: Op::Write,
+            max: 0,
+            payload,
+            slot: std::sync::Arc::new(OpSlot::new()),
+            recv_buf: 0,
+            buf_off: 0,
+            buf_len: 0,
+            deadline: deadline_from_timeout_ms(timeout_ms),
+        },
+        task,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_cancel_task(task: i64) -> i64 {
+    if task <= 0 {
+        return -1;
+    }
+    let r = reactor();
+    let mut matches: Vec<std::sync::Arc<OpSlot>> = Vec::new();
+    if let Ok(mut conn) = r.inner.conn.lock() {
+        conn.tombstoned_tasks.insert(task);
+        for (_, slot) in conn.parked_slots.values() {
+            if slot.task.load(Ordering::SeqCst) == task {
+                matches.push(slot.clone());
+            }
+        }
+        for entry in conn.dns.values() {
+            if entry.slot.task.load(Ordering::SeqCst) == task {
+                matches.push(entry.slot.clone());
+            }
+        }
+        let mut stale: Vec<u64> = Vec::new();
+        for (seq, op) in conn.deadline_ops.iter() {
+            if op.slot.is_done() {
+                stale.push(*seq);
+            } else if op.slot.task.load(Ordering::SeqCst) == task {
+                matches.push(op.slot.clone());
+            }
+        }
+        for seq in stale {
+            conn.deadline_ops.remove(&seq);
+        }
+    }
+    for slot in &matches {
+        slot.cancel();
+    }
+    let mut queued_matches: Vec<std::sync::Arc<OpSlot>> = Vec::new();
+    if let Ok(queue) = r.inner.queue.lock() {
+        for queued in queue.by_handle.values() {
+            for req in queued {
+                if req.slot.task.load(Ordering::SeqCst) == task {
+                    queued_matches.push(req.slot.clone());
+                }
+            }
+        }
+    }
+    for slot in &queued_matches {
+        slot.cancel();
+    }
+    let _ = r.waker.wake();
+    0
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_reactor_bind_accept(handle: i64, task: i64) -> i64 {
     let r = reactor();
-    match r.inner.listeners.lock() {
-        Ok(listeners) => match listeners.get(&handle) {
+    match r.inner.conn.lock() {
+        Ok(conn) => match conn.listeners.get(&handle) {
             Some(entry) if !entry.closed => {}
             _ => return -1,
         },
@@ -1161,20 +1986,20 @@ pub unsafe extern "C" fn __rnx_reactor_bind_accept(handle: i64, task: i64) -> i6
     match try_accept(&r.inner, handle) {
         Some(stream_handle) => slot.complete(stream_handle),
         None => {
-            if !r.inner.enqueue(Request { handle, op: Op::Accept, max: 0, byte: 0, payload: Vec::new(), slot }) {
+            if !r.inner.enqueue(Request { handle, op: Op::Accept, max: 0, payload: Vec::new(), slot, recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None }) {
                 return -1;
             }
         }
     }
-    let _ = r.waker.wake();
+    wake_if_idle(&r);
     0
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_reactor_bind_dns(slot_id: i64, task: i64) -> i64 {
     let r = reactor();
-    let slot = match r.inner.dns.lock() {
-        Ok(dns) => dns.get(&slot_id).map(|e| e.slot.clone()),
+    let slot = match r.inner.conn.lock() {
+        Ok(conn) => conn.dns.get(&slot_id).map(|e| e.slot.clone()),
         Err(_) => None,
     };
     match slot {
@@ -1190,8 +2015,8 @@ pub(crate) fn parked_wait(inner: &std::sync::Arc<Inner>, slot_id: i64, op: Op) -
     if slot_id <= 1 {
         return -1;
     }
-    let (handle, slot) = match inner.parked_slots.lock() {
-        Ok(mut slots) => match slots.remove(&slot_id) {
+    let (handle, slot) = match inner.conn.lock() {
+        Ok(mut conn) => match conn.remove_parked(slot_id) {
             Some(v) => v,
             None => return -1,
         },
@@ -1202,8 +2027,8 @@ pub(crate) fn parked_wait(inner: &std::sync::Arc<Inner>, slot_id: i64, op: Op) -
 
 pub fn net_listener_close(handle: i64) -> i64 {
     let r = reactor();
-    let entry = match r.inner.listeners.lock() {
-        Ok(mut t) => t.remove(&handle),
+    let entry = match r.inner.conn.lock() {
+        Ok(mut conn) => conn.listeners.remove(&handle),
         Err(_) => return -1,
     };
     let Some(mut entry) = entry else { return -1 };
@@ -1212,19 +2037,19 @@ pub fn net_listener_close(handle: i64) -> i64 {
     for req in r.inner.take_handle_queue(handle) {
         req.slot.complete(-1);
     }
-    if let Ok(mut slots) = r.inner.parked_slots.lock() {
-        let mut rest = IntHashMap::default();
-        for (id, (h, slot)) in slots.drain() {
-            if h == handle {
-                slot.complete(-1);
-            } else {
-                rest.insert(id, (h, slot));
-            }
-        }
-        *slots = rest;
+    for req in r.inner.take_parked_accepts(handle) {
+        req.slot.complete(-1);
     }
-    if let Ok(mut m) = r.inner.token_map.lock() {
-        m.retain(|_, h| *h != handle);
+    let slots = match r.inner.conn.lock() {
+        Ok(mut conn) => {
+            let slots = conn.take_parked_for_handle(handle);
+            conn.token_map.clear(entry.token);
+            slots
+        }
+        Err(_) => Vec::new(),
+    };
+    for slot in slots {
+        slot.complete(-1);
     }
     0
 }
@@ -1247,6 +2072,294 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         server.set_nonblocking(false).unwrap();
         (server, handle)
+    }
+
+    #[test]
+    fn token_index_lookup_clear_and_rewrite() {
+        let mut index = TokenIndex::default();
+        index.insert(mio::Token(1), 10);
+        index.insert(mio::Token(3), 30);
+        assert_eq!(index.get(mio::Token(0)), None);
+        assert_eq!(index.get(mio::Token(1)), Some(10));
+        assert_eq!(index.get(mio::Token(2)), None);
+        assert_eq!(index.get(mio::Token(3)), Some(30));
+        assert_eq!(index.tokens_for_handle(10), vec![mio::Token(1)]);
+        assert_eq!(index.tokens_for_handle(30), vec![mio::Token(3)]);
+        assert!(index.tokens_for_handle(999).is_empty());
+        index.rewrite_handle(999, 11);
+        assert_eq!(index.get(mio::Token(1)), Some(10));
+        index.rewrite_handle(10, 10);
+        assert_eq!(index.tokens_for_handle(10), vec![mio::Token(1)]);
+        index.rewrite_handle(10, 11);
+        assert_eq!(index.get(mio::Token(1)), Some(11));
+        assert!(index.tokens_for_handle(10).is_empty());
+        assert_eq!(index.tokens_for_handle(11), vec![mio::Token(1)]);
+        assert_eq!(index.tokens_for_handle(30), vec![mio::Token(3)]);
+        index.retain(|_, h| *h != 30);
+        assert_eq!(index.get(mio::Token(3)), None);
+        assert!(index.tokens_for_handle(30).is_empty());
+        assert_eq!(index.tokens_for_handle(11), vec![mio::Token(1)]);
+        index.clear(mio::Token(1));
+        assert_eq!(index.get(mio::Token(1)), None);
+        assert!(index.tokens_for_handle(11).is_empty());
+        index.insert(mio::Token(1), 12);
+        assert_eq!(index.get(mio::Token(1)), Some(12));
+        assert_eq!(index.tokens_for_handle(12), vec![mio::Token(1)]);
+    }
+
+    #[test]
+    fn token_index_reverse_index_on_overwrite_retain_and_rewrite_merge() {
+        let mut index = TokenIndex::default();
+        index.insert(mio::Token(1), 10);
+        index.insert(mio::Token(1), 10);
+        index.insert(mio::Token(2), 10);
+        assert_eq!(index.tokens_for_handle(10), vec![mio::Token(1), mio::Token(2)]);
+        index.insert(mio::Token(1), 20);
+        assert_eq!(index.get(mio::Token(1)), Some(20));
+        assert_eq!(index.tokens_for_handle(10), vec![mio::Token(2)]);
+        assert_eq!(index.tokens_for_handle(20), vec![mio::Token(1)]);
+        index.retain(|token, h| {
+            if token == mio::Token(2) {
+                *h = 21;
+            }
+            token != mio::Token(1)
+        });
+        assert_eq!(index.get(mio::Token(1)), None);
+        assert!(index.tokens_for_handle(20).is_empty());
+        assert_eq!(index.get(mio::Token(2)), Some(21));
+        assert!(index.tokens_for_handle(10).is_empty());
+        assert_eq!(index.tokens_for_handle(21), vec![mio::Token(2)]);
+        index.insert(mio::Token(3), 30);
+        index.insert(mio::Token(4), 30);
+        index.insert(mio::Token(5), 31);
+        index.rewrite_handle(30, 31);
+        assert!(index.tokens_for_handle(30).is_empty());
+        assert_eq!(index.get(mio::Token(3)), Some(31));
+        assert_eq!(index.get(mio::Token(4)), Some(31));
+        assert_eq!(
+            index.tokens_for_handle(31),
+            vec![mio::Token(5), mio::Token(3), mio::Token(4)]
+        );
+        index.clear(mio::Token(3));
+        assert_eq!(index.tokens_for_handle(31), vec![mio::Token(5), mio::Token(4)]);
+        index.insert(mio::Token(6), 99);
+        index.rewrite_handle(31, 32);
+        assert_eq!(index.get(mio::Token(3)), None);
+        assert_eq!(index.get(mio::Token(5)), Some(32));
+        assert_eq!(index.get(mio::Token(4)), Some(32));
+        assert!(index.tokens_for_handle(31).is_empty());
+        assert_eq!(index.tokens_for_handle(32), vec![mio::Token(5), mio::Token(4)]);
+        assert_eq!(index.get(mio::Token(6)), Some(99));
+        assert_eq!(index.tokens_for_handle(99), vec![mio::Token(6)]);
+    }
+
+    #[test]
+    fn token_index_reuses_freed_slots() {
+        let next = AtomicUsize::new(1);
+        let mut index = TokenIndex::default();
+        let first = index.take_token(&next);
+        let second = index.take_token(&next);
+        assert_eq!(first, mio::Token(1));
+        assert_eq!(second, mio::Token(2));
+        index.insert(first, 10);
+        index.insert(second, 20);
+        index.clear(first);
+        assert_eq!(index.get(first), None);
+        assert_eq!(index.free_count(), 1);
+        let reused = index.take_token(&next);
+        assert_eq!(reused, mio::Token(1));
+        index.insert(reused, 30);
+        assert_eq!(index.get(mio::Token(1)), Some(30));
+        assert_eq!(index.slots(), 3);
+        // Double clear must not queue the slot twice.
+        index.clear(reused);
+        index.clear(reused);
+        assert_eq!(index.free_count(), 1);
+        // Retain frees the removed token for reuse as well.
+        index.retain(|_, h| *h != 20);
+        assert_eq!(index.get(second), None);
+        assert_eq!(index.free_count(), 2);
+        let a = index.take_token(&next);
+        let b = index.take_token(&next);
+        let c = index.take_token(&next);
+        assert_eq!(a, mio::Token(2));
+        assert_eq!(b, mio::Token(1));
+        assert_eq!(c, mio::Token(3));
+        // Reuse alone never grows the table; inserting token 3 does, once.
+        assert_eq!(index.slots(), 3);
+        index.insert(c, 40);
+        assert_eq!(index.slots(), 4);
+        // Register-failed tokens recycle once only.
+        let unused = index.take_token(&next);
+        assert_eq!(unused, mio::Token(4));
+        index.recycle_unused(unused);
+        index.recycle_unused(unused);
+        assert_eq!(index.free_count(), 1);
+        assert_eq!(index.take_token(&next), mio::Token(4));
+    }
+
+    #[test]
+    fn tls_close_cleanup_takes_one_lock_for_parked_and_token() {
+        let poll = mio::Poll::new().unwrap();
+        let inner = std::sync::Arc::new(Inner {
+            conn: Mutex::new(ConnState::default()),
+            queue: Mutex::new(PendingQueues::default()),
+            next_handle: AtomicI64::new(1),
+            next_slot: AtomicI64::new(2),
+            next_token: AtomicUsize::new(6),
+            last_error: Mutex::new(String::new()),
+            registry: poll.registry().try_clone().unwrap(),
+            reactor_idle: AtomicBool::new(false),
+        });
+        let slot = std::sync::Arc::new(OpSlot::new());
+        inner.park_slot(9, 42, slot.clone());
+        {
+            let mut conn = inner.conn.lock().unwrap();
+            conn.token_map.insert(mio::Token(5), 42);
+        }
+        inner.tls_close_cleanup(42);
+        assert_eq!(slot.park_timeout(Op::TlsRead, 42, Duration::from_millis(10)), -1);
+        assert_eq!(inner.token_handle(mio::Token(5)), None);
+        {
+            let conn = inner.conn.lock().unwrap();
+            assert!(conn.token_map.tokens_for_handle(42).is_empty());
+        }
+        assert_eq!(inner.alloc_token(), mio::Token(5));
+    }
+
+    fn test_inner() -> std::sync::Arc<Inner> {
+        let poll = mio::Poll::new().unwrap();
+        std::sync::Arc::new(Inner {
+            conn: Mutex::new(ConnState::default()),
+            queue: Mutex::new(PendingQueues::default()),
+            next_handle: AtomicI64::new(1),
+            next_slot: AtomicI64::new(2),
+            next_token: AtomicUsize::new(100),
+            last_error: Mutex::new(String::new()),
+            registry: poll.registry().try_clone().unwrap(),
+            reactor_idle: AtomicBool::new(false),
+        })
+    }
+
+    fn test_request(handle: i64, op: Op, slot: std::sync::Arc<OpSlot>) -> Request {
+        Request {
+            handle,
+            op,
+            max: 16,
+            payload: Vec::new(),
+            slot,
+            recv_buf: 0,
+            buf_off: 0,
+            buf_len: 0,
+            deadline: None,
+        }
+    }
+
+    fn synthetic_stream_entry(
+        inner: &Inner,
+        handle: i64,
+        token: mio::Token,
+    ) -> std::net::TcpStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let stream = mio::net::TcpStream::from_std(client);
+        let mut conn = inner.conn.lock().unwrap();
+        conn.table.insert(handle, SocketEntry {
+            stream,
+            token,
+            read_buf: Vec::new(),
+            write_buf: Vec::new(),
+            write_pos: 0,
+            error: String::new(),
+            closed: false,
+        });
+        conn.token_map.insert(token, handle);
+        server
+    }
+
+    #[test]
+    fn process_pending_completes_unknown_and_drops_done_accepts() {
+        let inner = test_inner();
+        let unknown_slot = std::sync::Arc::new(OpSlot::new());
+        let done_slot = std::sync::Arc::new(OpSlot::new());
+        done_slot.complete(42);
+        let tls_slot = std::sync::Arc::new(OpSlot::new());
+        process_pending(&inner, vec![
+            test_request(999, Op::Read, unknown_slot.clone()),
+            test_request(998, Op::Accept, done_slot.clone()),
+            test_request(997, Op::TlsRead, tls_slot.clone()),
+        ]);
+        assert_eq!(unknown_slot.result_peek(), -1);
+        assert_eq!(done_slot.result_peek(), 42);
+        assert_eq!(tls_slot.result_peek(), -1);
+        assert!(inner.take_all_queue().is_empty());
+        process_pending(&inner, Vec::new());
+        assert!(inner.take_all_queue().is_empty());
+    }
+
+    #[test]
+    fn process_pending_requeues_stream_until_data_ready() {
+        let inner = test_inner();
+        let mut server = synthetic_stream_entry(&inner, 77, mio::Token(50));
+        {
+            let conn = inner.conn.lock().unwrap();
+            assert_eq!(conn.token_map.tokens_for_handle(77), vec![mio::Token(50)]);
+        }
+        let slot = std::sync::Arc::new(OpSlot::new());
+        process_pending(&inner, vec![test_request(77, Op::Read, slot.clone())]);
+        assert!(!slot.is_done());
+        let requeued = inner.take_handle_queue(77);
+        assert_eq!(requeued.len(), 1);
+        assert_eq!(requeued[0].handle, 77);
+        assert_eq!(requeued[0].op, Op::Read);
+        server.write_all(b"hi").unwrap();
+        process_pending(&inner, requeued);
+        assert_eq!(slot.result_peek(), 2);
+        {
+            let conn = inner.conn.lock().unwrap();
+            let entry = conn.table.get(&77).unwrap();
+            assert_eq!(entry.read_buf, b"hi".to_vec());
+            assert_eq!(conn.token_map.tokens_for_handle(77), vec![mio::Token(50)]);
+        }
+        assert!(inner.take_all_queue().is_empty());
+    }
+
+    #[test]
+    fn drain_and_retry_wrappers_delegate_to_process_pending() {
+        let inner = test_inner();
+        let drained = std::sync::Arc::new(OpSlot::new());
+        assert!(inner.enqueue(test_request(901, Op::Read, drained.clone())));
+        drain_queue(&inner);
+        assert_eq!(drained.result_peek(), -1);
+        let parked = std::sync::Arc::new(OpSlot::new());
+        assert!(inner.enqueue(test_request(903, Op::Read, parked.clone())));
+        retry_handle(&inner, 904);
+        assert!(!parked.is_done());
+        retry_handle(&inner, 903);
+        assert_eq!(parked.result_peek(), -1);
+        assert!(inner.take_all_queue().is_empty());
+    }
+
+    #[test]
+    fn concurrent_dns_lookups_share_single_worker() {
+        let _guard = serial();
+        let mut slots = Vec::new();
+        for _ in 0..16 {
+            slots.push(dns_lookup_start("localhost"));
+        }
+        for slot_id in slots {
+            assert_eq!(dns_lookup_wait(slot_id), 0);
+            let ip = dns_lookup_get(slot_id);
+            assert!(
+                ip == "127.0.0.1" || ip == "::1",
+                "unexpected dns result {ip:?}"
+            );
+        }
+        let queue = dns_queue().unwrap();
+        assert!(queue.jobs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 
     #[test]
@@ -1282,6 +2395,33 @@ mod tests {
         assert_eq!(net_recv_get(handle, 0), 120);
         assert_eq!(net_close(handle), 0);
     }
+    #[test]
+    fn blocked_accept_parks_until_listener_readable() {
+        let _guard = serial();
+        let inner = test_inner();
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = mio::net::TcpListener::bind(addr).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        {
+            let mut conn = inner.conn.lock().unwrap();
+            conn.listeners.insert(55, ListenerEntry {
+                listener,
+                token: mio::Token(77),
+                closed: false,
+            });
+        }
+        let slot = std::sync::Arc::new(OpSlot::new());
+        process_pending(&inner, vec![test_request(55, Op::Accept, slot.clone())]);
+        assert!(!slot.is_done());
+        assert!(inner.take_all_queue().is_empty());
+        assert_eq!(inner.take_parked_accepts(999).len(), 0);
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        retry_handle(&inner, 55);
+        assert!(slot.is_done());
+        assert!(slot.result_peek() > 0);
+        drop(client);
+    }
+
     #[test]
     fn listener_accept_round_trip() {
         let _guard = serial();
@@ -1376,4 +2516,353 @@ mod tests {
         assert_eq!(net_close(handle), 0);
         assert_eq!(net_recv_or_wait(handle, 16), -1);
     }
+
+    fn wait_done(slot: &OpSlot, budget: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < budget {
+            if slot.is_done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        slot.is_done()
+    }
+
+    #[test]
+    fn recv_buf_lands_in_caller_buffer() {
+        use crate::native::collections::{bytes_alloc_impl, bytes_free_impl, bytes_state};
+        let _guard = serial();
+        let (mut server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        let buf = bytes_alloc_impl(16);
+        let buf_addr = buf as usize as i64;
+        let slot = std::sync::Arc::new(OpSlot::new());
+        let rc = submit_op_bound(
+            reactor(),
+            Request {
+                handle,
+                op: Op::Read,
+                max: 8,
+                payload: Vec::new(),
+                slot: slot.clone(),
+                recv_buf: buf_addr,
+                buf_off: 4,
+                buf_len: 8,
+                deadline: None,
+            },
+            977101,
+        );
+        assert_eq!(rc, 0);
+        server.write_all(b"hello").unwrap();
+        assert!(wait_done(&slot, Duration::from_secs(10)), "recv_buf op did not complete");
+        assert_eq!(slot.result_peek(), 5);
+        assert_eq!(&bytes_state(buf).data[4..9], b"hello");
+        assert_eq!(&bytes_state(buf).data[0..4], &[0, 0, 0, 0]);
+        let rc = unsafe { __rnx_reactor_bind_recv_buf(handle, buf_addr, 12, 99, 0, -1) };
+        assert_eq!(rc, 0);
+        server.write_all(b"x").unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if net_error_text(handle) == "recv failed: byte buffer out of bounds" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(net_error_text(handle), "");
+        bytes_free_impl(buf);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn send_buf_bounded_by_write_buf_under_backpressure() {
+        use crate::native::collections::{bytes_alloc_impl, bytes_free_impl, bytes_state};
+        let _guard = serial();
+        let (mut server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        server.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let total = 16_000_000usize;
+        let buf = bytes_alloc_impl(total as i64);
+        for (i, b) in bytes_state(buf).data.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let buf_addr = buf as usize as i64;
+        assert_eq!(unsafe { __rnx_reactor_bind_send_buf(handle, buf_addr, total as i64 - 1, 2, 0, -1) }, -1);
+        let payload = bytes_state(buf).data.clone();
+        let slot = std::sync::Arc::new(OpSlot::new());
+        let rc = submit_op_bound(
+            reactor(),
+            Request {
+                handle,
+                op: Op::Write,
+                max: 0,
+                payload,
+                slot: slot.clone(),
+                recv_buf: 0,
+                buf_off: 0,
+                buf_len: 0,
+                deadline: None,
+            },
+            977102,
+        );
+        assert_eq!(rc, 0);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!slot.is_done(), "oversized send completed before any drain");
+        let mut got = vec![0u8; total];
+        server.read_exact(&mut got).unwrap();
+        assert!(wait_done(&slot, Duration::from_secs(10)), "send_buf op did not complete after drain");
+        assert_eq!(slot.result_peek(), total as i64);
+        for (i, b) in got.iter().enumerate() {
+            assert_eq!(*b, (i % 251) as u8, "byte {i} mismatch");
+        }
+        bytes_free_impl(buf);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn cancelled_op_does_not_execute_or_signal() {
+        use crate::native::collections::{bytes_alloc_impl, bytes_free_impl, bytes_state};
+        let _guard = serial();
+        let (mut server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        let buf = bytes_alloc_impl(16);
+        for b in bytes_state(buf).data.iter_mut() {
+            *b = 0xAA;
+        }
+        let slot = std::sync::Arc::new(OpSlot::new());
+        let rc = submit_op_bound(
+            reactor(),
+            Request {
+                handle,
+                op: Op::Read,
+                max: 8,
+                payload: Vec::new(),
+                slot: slot.clone(),
+                recv_buf: buf as usize as i64,
+                buf_off: 0,
+                buf_len: 8,
+                deadline: None,
+            },
+            977103,
+        );
+        assert_eq!(rc, 0);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(977103) }, 0);
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(0) }, -1);
+        server.write_all(b"hello").unwrap();
+        assert!(wait_done(&slot, Duration::from_secs(10)), "cancelled op never settled");
+        assert_eq!(slot.result_peek(), -4);
+        assert!(slot.is_cancelled());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(&bytes_state(buf).data[0..8], &[0xAA; 8]);
+        let late = std::sync::Arc::new(OpSlot::new());
+        late.cancel();
+        late.bind_task(977103);
+        assert_eq!(late.result_peek(), -4);
+        bytes_free_impl(buf);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn deadline_completes_idle_op() {
+        use crate::native::collections::{bytes_alloc_impl, bytes_free_impl};
+        let _guard = serial();
+        let (_server, handle) = loopback_pair();
+        assert_eq!(net_connect_wait(handle), 0);
+        let buf = bytes_alloc_impl(16);
+        let slot = std::sync::Arc::new(OpSlot::new());
+        let rc = submit_op_bound(
+            reactor(),
+            Request {
+                handle,
+                op: Op::Read,
+                max: 8,
+                payload: Vec::new(),
+                slot: slot.clone(),
+                recv_buf: buf as usize as i64,
+                buf_off: 0,
+                buf_len: 8,
+                deadline: Some(Instant::now() + Duration::from_millis(150)),
+            },
+            977104,
+        );
+        assert_eq!(rc, 0);
+        assert!(wait_done(&slot, Duration::from_secs(10)), "deadline op never expired");
+        assert_eq!(slot.result_peek(), -3);
+        assert_eq!(slot.park_timeout(Op::Read, handle, Duration::from_millis(10)), -3);
+        assert_eq!(net_error_text(handle), "recv failed: timed out");
+        bytes_free_impl(buf);
+        assert_eq!(net_close(handle), 0);
+    }
+
+    #[test]
+    fn no_deadlines_poll_stays_unbounded() {
+        let mut conn = ConnState::default();
+        assert_eq!(poll_timeout(&mut conn), None);
+        let slot = std::sync::Arc::new(OpSlot::new());
+        let seq = conn.next_deadline_seq;
+        conn.next_deadline_seq += 1;
+        conn.deadline_ops.insert(seq, DeadlineOp { slot: slot.clone(), handle: 7, op: Op::Read });
+        conn.deadlines.push(Reverse((Instant::now() + Duration::from_secs(3600), seq)));
+        let timeout = poll_timeout(&mut conn).expect("future deadline bounds the poll");
+        assert!(timeout > Duration::from_secs(3590) && timeout <= Duration::from_secs(3600));
+        slot.complete(0);
+        assert_eq!(poll_timeout(&mut conn), None);
+        assert!(conn.deadlines.is_empty());
+        assert!(conn.deadline_ops.is_empty());
+    }
+
+    #[test]
+    fn op_slot_flags_match_locked_state() {
+        let slot = OpSlot::new();
+        assert!(!slot.is_done() && !slot.is_cancelled());
+        assert_eq!(slot.snapshot(), (false, false, -1));
+        slot.complete(7);
+        assert!(slot.is_done() && !slot.is_cancelled());
+        assert_eq!(slot.snapshot(), (true, false, 7));
+        let cancelled = OpSlot::new();
+        cancelled.cancel();
+        assert!(cancelled.is_done() && cancelled.is_cancelled());
+        assert_eq!(cancelled.snapshot(), (true, true, -4));
+        cancelled.complete(9);
+        assert_eq!(cancelled.snapshot(), (true, true, -4));
+    }
+
+    #[test]
+    fn token_index_clear_handle_frees_only_that_handle() {
+        let next = AtomicUsize::new(10);
+        let mut index = TokenIndex::default();
+        index.insert(mio::Token(1), 10);
+        index.insert(mio::Token(2), 10);
+        index.insert(mio::Token(3), 20);
+        index.clear_handle(10);
+        assert_eq!(index.get(mio::Token(1)), None);
+        assert_eq!(index.get(mio::Token(2)), None);
+        assert_eq!(index.get(mio::Token(3)), Some(20));
+        assert!(index.tokens_for_handle(10).is_empty());
+        assert_eq!(index.tokens_for_handle(20), vec![mio::Token(3)]);
+        assert_eq!(index.take_token(&next), mio::Token(2));
+        assert_eq!(index.take_token(&next), mio::Token(1));
+        index.clear_handle(999);
+        assert_eq!(index.get(mio::Token(3)), Some(20));
+    }
+
+    #[test]
+    fn parked_by_handle_index_tracks_insert_remove_and_take() {
+        let mut conn = ConnState::default();
+        let a = std::sync::Arc::new(OpSlot::new());
+        let b = std::sync::Arc::new(OpSlot::new());
+        let c = std::sync::Arc::new(OpSlot::new());
+        conn.insert_parked(11, 42, a.clone());
+        conn.insert_parked(12, 42, b.clone());
+        conn.insert_parked(13, 43, c.clone());
+        conn.insert_parked(13, 44, c.clone());
+        assert!(conn.take_parked_for_handle(43).is_empty());
+        assert!(conn.parked_slots.contains_key(&13));
+        let removed = conn.remove_parked(11).expect("parked slot 11");
+        assert_eq!(removed.0, 42);
+        assert!(std::sync::Arc::ptr_eq(&removed.1, &a));
+        assert!(!conn.parked_slots.contains_key(&11));
+        let taken = conn.take_parked_for_handle(42);
+        assert_eq!(taken.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&taken[0], &b));
+        assert!(!conn.parked_slots.contains_key(&12));
+        let taken44 = conn.take_parked_for_handle(44);
+        assert_eq!(taken44.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&taken44[0], &c));
+        assert!(conn.parked_slots.is_empty() && conn.parked_by_handle.is_empty());
+    }
+
+    #[test]
+    fn tls_close_cleanup_leaves_other_handles_parked_and_tokenized() {
+        let inner = test_inner();
+        let keep_slot = std::sync::Arc::new(OpSlot::new());
+        let drop_slot = std::sync::Arc::new(OpSlot::new());
+        inner.park_slot(21, 420, drop_slot.clone());
+        inner.park_slot(22, 430, keep_slot.clone());
+        {
+            let mut conn = inner.conn.lock().unwrap();
+            conn.token_map.insert(mio::Token(7), 420);
+            conn.token_map.insert(mio::Token(8), 430);
+        }
+        inner.tls_close_cleanup(420);
+        assert!(drop_slot.is_done());
+        assert_eq!(drop_slot.result_peek(), -1);
+        assert!(!keep_slot.is_done());
+        assert_eq!(inner.token_handle(mio::Token(7)), None);
+        assert_eq!(inner.token_handle(mio::Token(8)), Some(430));
+        assert!(!keep_slot.is_done());
+        let conn = inner.conn.lock().unwrap();
+        assert!(conn.parked_slots.contains_key(&22));
+        assert_eq!(conn.parked_by_handle.get(&430).map(|ids| ids.len()), Some(1));
+    }
+
+    #[test]
+    fn deadline_scrub_removes_done_ops_and_rebuilds_heap() {
+        let mut conn = ConnState::default();
+        let live = std::sync::Arc::new(OpSlot::new());
+        let done = std::sync::Arc::new(OpSlot::new());
+        done.complete(0);
+        let future = Instant::now() + Duration::from_secs(3600);
+        conn.deadline_ops.insert(1, DeadlineOp { slot: done, handle: 7, op: Op::Read });
+        conn.deadline_ops.insert(2, DeadlineOp { slot: live, handle: 7, op: Op::Read });
+        conn.deadlines.push(Reverse((future, 1)));
+        conn.deadlines.push(Reverse((future, 2)));
+        scrub_deadline_ops(&mut conn);
+        assert_eq!(conn.deadline_ops.len(), 1);
+        assert!(conn.deadline_ops.contains_key(&2));
+        assert_eq!(conn.deadlines.len(), 1);
+        let timeout = poll_timeout(&mut conn).expect("live deadline remains");
+        assert!(timeout > Duration::from_secs(3590));
+    }
+
+    #[test]
+    fn register_deadline_scrubs_completed_ops_under_load() {
+        let inner = test_inner();
+        for _ in 0..2100 {
+            let slot = std::sync::Arc::new(OpSlot::new());
+            register_deadline(&inner, Instant::now() + Duration::from_secs(3600), 7, Op::Read, slot.clone());
+            slot.complete(0);
+        }
+        let conn = inner.conn.lock().unwrap();
+        assert!(conn.deadline_ops.len() < 100, "stale deadline ops retained: {}", conn.deadline_ops.len());
+        assert!(conn.deadlines.len() < 100, "stale heap entries retained: {}", conn.deadlines.len());
+    }
+
+    #[test]
+    fn process_pending_spills_touched_past_stack_buffer() {
+        let inner = test_inner();
+        let mut servers = Vec::new();
+        let mut reqs = Vec::new();
+        let mut slots = Vec::new();
+        for i in 0..20i64 {
+            let handle = 100 + i;
+            servers.push(synthetic_stream_entry(&inner, handle, mio::Token((100 + i) as usize)));
+            let slot = std::sync::Arc::new(OpSlot::new());
+            slots.push(slot.clone());
+            reqs.push(test_request(handle, Op::Read, slot));
+        }
+        process_pending(&inner, reqs);
+        for (i, slot) in slots.iter().enumerate() {
+            assert!(!slot.is_done(), "slot {i} completed without data");
+            assert_eq!(inner.take_handle_queue(100 + i as i64).len(), 1);
+        }
+        drop(servers);
+    }
+
+    #[test]
+    fn cancel_task_prunes_done_deadline_entries() {
+        let _guard = serial();
+        let r = reactor();
+        let slot = std::sync::Arc::new(OpSlot::new());
+        slot.bind_task(977_105);
+        register_deadline(&r.inner, Instant::now() + Duration::from_secs(3600), 7, Op::Read, slot.clone());
+        slot.complete(0);
+        assert_eq!(unsafe { __rnx_reactor_cancel_task(977_105) }, 0);
+        let conn = r.inner.conn.lock().unwrap();
+        assert!(
+            !conn.deadline_ops.values().any(|op| std::sync::Arc::ptr_eq(&op.slot, &slot)),
+            "done deadline entry survived cancel scan"
+        );
+    }
+
 }

@@ -8,7 +8,7 @@ mod source;
 
 use inkwell::context::Context;
 
-use llvm::codegen::Jit;
+use llvm::codegen::{Jit, OptLevel, emit_object};
 
 // Scratch names must be per-run. A fixed name lets two concurrent runs share
 // one directory, and each run wipes it on entry and exit, so the slower run
@@ -112,6 +112,24 @@ fn llvm_overwrite_releases_old() {
     );
     let jit = Jit::compile(&context, &lir, "overwrite_verify").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 3);
+}
+
+#[test]
+fn llvm_loop_carried_overwrite_no_leak() {
+    let dir = scratch_dir("loopoverwrite");
+    let main = dir.join("main.rnx");
+    std::fs::write(
+        &main,
+        "import { liveCount } from \"@std/testing\";\nclass P { let x: Int; init(x: Int) { this.x = x; } }\nfn Main(): Int { let fails = 0; let b0 = liveCount(); let p = new P(0); let i = 0; while i < 500 { p = new P(i); i = i + 1; } if liveCount() - b0 > 3 || p.x != 499 { fails = fails + 1; } let b1 = liveCount(); let s = \"a\"; let j = 0; while j < 500 { s = \"v\" + \"x\"; j = j + 1; } if liveCount() - b1 > 3 || s.length() != 2 { fails = fails + 1; } let b2 = liveCount(); let arr: Array<Int> = [0]; let k = 0; while k < 500 { arr = [k, k + 1]; k = k + 1; } if liveCount() - b2 > 3 || arr[0] != 499 { fails = fails + 1; } return fails; }\n",
+    )
+    .unwrap();
+    let context = Context::create();
+    let g = frontend::modules::ModuleGraph::build(&main).unwrap();
+    let mut m = g.resolve().unwrap();
+    assert!(frontend::desugar::desugar(&mut m).is_empty());
+    let lir = lir::lower::lower(&m).unwrap_or_else(|e| panic!("{e}"));
+    let jit = Jit::compile(&context, &lir, "loop_overwrite").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 0);
 }
 
 #[test]
@@ -259,6 +277,66 @@ fn llvm_enum_str_payload_drops() {
     let lir = lir_of("enum Msg { Blank, Text(String) } fn Len(m: Msg): Int { switch m { case .Blank: return 0; case .Text(t): return 7; } } fn Main(): Int { let i = 0 let t = 0 while i < 100 { let m = Text(\"hi\"); t = t + Len(m); i = i + 1; } return t; }");
     let jit = Jit::compile(&context, &lir, "enum_drop").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 700);
+}
+
+#[test]
+fn llvm_nested_result_unwrap_or_chain() {
+    let context = Context::create();
+    let lir = lir_of(
+        "fn inner(ok: Bool): Result<Int, String> { if ok { return Result.Ok<Int, String>(42); } return Result.Err<Int, String>(\"bad\"); } \
+         fn outer(ok: Bool): Result<Result<Int, String>, Int> { if ok { return Result.Ok<Result<Int, String>, Int>(inner(true)); } return Result.Err<Result<Int, String>, Int>(3); } \
+         fn Main(): Int { let a = outer(true).unwrapOr(Result.Err<Int, String>(\"fb\")); let b = outer(false).unwrapOr(Result.Err<Int, String>(\"fb\")); if a.unwrapOr(0) == 42 && b.unwrapOr(7) == 7 { return 42; } return 0; }",
+    );
+    let jit = Jit::compile(&context, &lir, "nested_unwrap_or").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 42);
+}
+
+#[test]
+fn llvm_nested_result_unwrap_after_unwrap_or() {
+    let context = Context::create();
+    let lir = lir_of(
+        "fn outer(ok: Bool): Result<Result<Int, String>, Int> { if ok { return Result.Ok<Result<Int, String>, Int>(Result.Ok<Int, String>(42)); } return Result.Err<Result<Int, String>, Int>(3); } \
+         fn Main(): Int { let a = outer(true).unwrapOr(Result.Err<Int, String>(\"fb\")); if a.unwrap() == 42 { return 42; } return 0; }",
+    );
+    let jit = Jit::compile(&context, &lir, "nested_unwrap").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 42);
+}
+
+#[test]
+fn llvm_triple_nested_result_unwrap_or_chain() {
+    let context = Context::create();
+    let lir = lir_of(
+        "fn outer(ok: Bool): Result<Result<Result<Int, String>, Int>, Int> { if ok { return Result.Ok<Result<Result<Int, String>, Int>, Int>(Result.Ok<Result<Int, String>, Int>(Result.Ok<Int, String>(42))); } return Result.Err<Result<Result<Int, String>, Int>, Int>(3); } \
+         fn Main(): Int { let a = outer(true).unwrapOr(Result.Err<Result<Int, String>, Int>(9)); let b = a.unwrapOr(Result.Err<Int, String>(\"fb\")); if b.unwrapOr(0) == 42 { return 42; } return 0; }",
+    );
+    let jit = Jit::compile(&context, &lir, "triple_unwrap_or").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 42);
+}
+
+#[test]
+fn llvm_nested_result_switch_binds_int_payload() {
+    let context = Context::create();
+    let lir = lir_of(
+        "fn outer(ok: Bool): Result<Result<Int, String>, Int> { if ok { return Result.Ok<Result<Int, String>, Int>(Result.Ok<Int, String>(42)); } return Result.Err<Result<Int, String>, Int>(3); } \
+         fn Main(): Int { let a = outer(true).unwrapOr(Result.Err<Int, String>(\"fb\")); let n = switch a { case .Ok(v): v case .Err(e): 0 } return n; }",
+    );
+    let jit = Jit::compile(&context, &lir, "nested_switch").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 42);
+}
+
+#[test]
+fn llvm_nested_result_emits_object_dev_and_release() {
+    let src = "fn inner(ok: Bool): Result<Int, String> { if ok { return Result.Ok<Int, String>(42); } return Result.Err<Int, String>(\"bad\"); } \
+         fn outer(ok: Bool): Result<Result<Int, String>, Int> { if ok { return Result.Ok<Result<Int, String>, Int>(inner(true)); } return Result.Err<Result<Int, String>, Int>(3); } \
+         fn Main(): Int { let a = outer(true).unwrapOr(Result.Err<Int, String>(\"fb\")); if a.unwrapOr(0) == 42 { return 42; } return 0; }";
+    let dev = lir_of(src);
+    let bytes = emit_object(&dev, "nested_dev", "Main", OptLevel::Dev, None).unwrap_or_else(|e| panic!("{e}"));
+    assert!(bytes.len() > 4 && &bytes[..4] == b"\x7fELF");
+    let mut release = lir_of(src);
+    let diags = runtime::lir_pipeline::optimize_for_release(&mut release, "Main");
+    assert!(diags.is_empty(), "{diags:?}");
+    let bytes = emit_object(&release, "nested_release", "Main", OptLevel::Release, None).unwrap_or_else(|e| panic!("{e}"));
+    assert!(bytes.len() > 4 && &bytes[..4] == b"\x7fELF");
 }
 
 #[test]

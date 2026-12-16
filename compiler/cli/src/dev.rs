@@ -5,6 +5,7 @@ use diagnostics::Diagnostic;
 use frontend::ast as A;
 use frontend::semantic::ScopeCache;
 use frontend::unsafe_taint::TaintCache;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -95,6 +96,7 @@ struct DevState {
     entry_done: bool,
     updates: mpsc::Receiver<DevUpdate>,
     pending_restart: Option<DevRestart>,
+    pending_events: VecDeque<DevEvent>,
 }
 
 thread_local! {
@@ -164,6 +166,10 @@ impl DevState {
                                     done.join(", "),
                                     detected.elapsed().as_millis()
                                 );
+                                self.pending_events.push_back(DevEvent::Swapped {
+                                    names: done,
+                                    elapsed_ms: elapsed_ms + install_ms,
+                                });
                                 applied = true;
                             }
                         }
@@ -199,6 +205,7 @@ impl DevState {
                             &count.to_string()
                         )
                     );
+                    self.pending_events.push_back(DevEvent::Broken { count });
                 }
             }
         }
@@ -212,7 +219,31 @@ pub struct DevRunner {
     no_rerun: bool,
     state: std::sync::Arc<std::sync::Mutex<DevState>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    entry_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
     compiler: Option<std::thread::JoinHandle<()>>,
+    applier: Option<std::thread::JoinHandle<()>>,
+}
+
+fn dev_applier_loop(
+    state: std::sync::Arc<std::sync::Mutex<DevState>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    entry_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        if entry_running.load(std::sync::atomic::Ordering::Acquire) {
+            let applied = {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                state.drain()
+            };
+            std::thread::sleep(if applied == 0 {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_millis(1)
+            });
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 fn dev_timing(label: &str, step: &mut Instant) {
@@ -307,7 +338,7 @@ fn finish_lowered(
     mut step: Instant,
 ) -> Result<lir::instr::Module, Vec<Diagnostic>> {
     // Dev builds must not inline: inlined callees bypass the dispatch table, so swaps would stay invisible.
-    lir::opt::optimize_lir(&mut lowered, 0, entry);
+    let _ = lir::opt::optimize_lir_timed_with_perf_scan(&mut lowered, 0, entry, false);
     dev_timing("opt", &mut step);
     let jobs = std::env::var("RNX_JOBS")
         .ok()
@@ -349,13 +380,13 @@ fn patch_expanded(
 ) -> bool {
     let mut classes: std::collections::BTreeMap<&str, &A::Decl> = std::collections::BTreeMap::new();
     let mut fns: std::collections::BTreeMap<&str, &A::FnDecl> = std::collections::BTreeMap::new();
-    for decl in &new.decls {
+    for decl in new.decls.iter() {
         match &decl.node {
             A::Decl::Fn(f) => {
-                fns.insert(f.name.as_str(), f);
+                fns.insert(&*f.name, f);
             }
             A::Decl::Class { name, .. } | A::Decl::Struct { name, .. } => {
-                classes.insert(name.as_str(), &decl.node);
+                classes.insert(&**name, &decl.node);
             }
             _ => {}
         }
@@ -378,7 +409,7 @@ fn patch_expanded(
                 _ => return false,
             };
             let found = members.iter().find_map(|m| match (&m.node, member) {
-                (A::ClassMember::Method(f), _) if f.name == member => Some(BodyRef::Fn(&f.body)),
+                (A::ClassMember::Method(f), _) if &*f.name == member => Some(BodyRef::Fn(&f.body)),
                 (A::ClassMember::Init { body, .. }, "init") => Some(BodyRef::Block(body)),
                 (A::ClassMember::Deinit(body), "deinit") => Some(BodyRef::Block(body)),
                 (A::ClassMember::OnReload { body, .. }, "onReload") => Some(BodyRef::Block(body)),
@@ -389,17 +420,29 @@ fn patch_expanded(
             };
             bodies.insert(name.clone(), body);
         } else {
-            let Some(f) = fns.get(name.as_str()) else {
+            let Some(f) = fns.get(&**name) else {
                 return false;
             };
             bodies.insert(name.clone(), BodyRef::Fn(&f.body));
         }
     }
     let mut patched = 0usize;
-    for decl in &mut expanded.decls {
+    for decl in std::sync::Arc::make_mut(&mut expanded.decls).iter_mut() {
+        let eligible = match &decl.node {
+            A::Decl::Fn(f) => bodies.contains_key(&*f.name),
+            A::Decl::Class { name, .. } | A::Decl::Struct { name, .. } => {
+                let prefix = format!("{name}.");
+                changed.iter().any(|key| key.starts_with(&prefix))
+            }
+            _ => false,
+        };
+        if !eligible {
+            continue;
+        }
+        let decl = std::sync::Arc::make_mut(decl);
         match &mut decl.node {
             A::Decl::Fn(f) => {
-                if let Some(BodyRef::Fn(body)) = bodies.remove(&f.name) {
+                if let Some(BodyRef::Fn(body)) = bodies.remove(&*f.name) {
                     f.body = body.clone();
                     patched += 1;
                 }
@@ -512,6 +555,12 @@ fn build_program_cached(
 
 type FileStamp = (PathBuf, Option<(u128, u64, u64)>);
 
+fn is_virtual_std_path(path: &Path) -> bool {
+    path.components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == "@std")
+}
+
 fn content_hash(path: &Path) -> Option<u64> {
     let bytes = std::fs::read(path).ok()?;
     let mut hash = 0xcbf29ce484222325u64;
@@ -525,6 +574,7 @@ fn content_hash(path: &Path) -> Option<u64> {
 fn snapshot_stat(files: &[PathBuf]) -> Vec<(PathBuf, Option<(u128, u64)>)> {
     let mut out: Vec<(PathBuf, Option<(u128, u64)>)> = files
         .iter()
+        .filter(|path| !is_virtual_std_path(path))
         .map(|path| {
             let stamp = std::fs::metadata(path).ok().and_then(|meta| {
                 let ticks = meta
@@ -545,6 +595,7 @@ fn snapshot_stat(files: &[PathBuf]) -> Vec<(PathBuf, Option<(u128, u64)>)> {
 fn snapshot(files: &[PathBuf]) -> Vec<FileStamp> {
     let mut out: Vec<FileStamp> = files
         .iter()
+        .filter(|path| !is_virtual_std_path(path))
         .map(|path| {
             let stamp = std::fs::metadata(path).ok().and_then(|meta| {
                 let ticks = meta
@@ -560,6 +611,34 @@ fn snapshot(files: &[PathBuf]) -> Vec<FileStamp> {
         .collect();
     out.sort();
     out
+}
+
+fn settle_watcher(
+    watcher: &mut Watcher,
+    stamps: &[FileStamp],
+    changed_paths: &mut std::collections::BTreeSet<PathBuf>,
+) {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        let more = watcher.poll_set(Duration::from_millis(15));
+        if more.is_empty() {
+            break;
+        }
+        let mut added = false;
+        for path in &more {
+            let base_hash = stamps
+                .iter()
+                .find(|(p, _)| p == path)
+                .and_then(|(_, s)| *s)
+                .map(|(_, _, h)| h);
+            if base_hash != content_hash(path) && changed_paths.insert(path.clone()) {
+                added = true;
+            }
+        }
+        if !added || Instant::now() >= deadline {
+            break;
+        }
+    }
 }
 
 fn compile_loop(
@@ -582,12 +661,19 @@ fn compile_loop(
             return;
         }
     };
+    let mut last_stat = Instant::now() - Duration::from_millis(250);
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
         // Notify is the fast path. The stat check catches saves that arrive
         // while a build is running, or that an editor performs as an atomic
         // rename the watcher does not report as a relevant path.
-        let events = watcher.poll_set(Duration::from_millis(20));
-        let stat_stamps = snapshot_stat(&files);
+        let events = watcher.poll_set(Duration::from_millis(50));
+        let do_stat = !events.is_empty() || last_stat.elapsed() >= Duration::from_millis(250);
+        let stat_stamps = if do_stat {
+            last_stat = Instant::now();
+            snapshot_stat(&files)
+        } else {
+            Vec::new()
+        };
         let mut candidate_paths: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
         {
             let baseline: std::collections::BTreeMap<&Path, &Option<(u128, u64, u64)>> =
@@ -614,11 +700,13 @@ fn compile_loop(
                     candidate_paths.insert(path.clone());
                 }
             }
-            let current: std::collections::BTreeSet<&Path> =
-                stat_stamps.iter().map(|(p, _)| p.as_path()).collect();
-            for path in baseline.keys() {
-                if !current.contains(path) {
-                    candidate_paths.insert((*path).to_path_buf());
+            if do_stat {
+                let current: std::collections::BTreeSet<&Path> =
+                    stat_stamps.iter().map(|(p, _)| p.as_path()).collect();
+                for path in baseline.keys() {
+                    if !current.contains(path) {
+                        candidate_paths.insert((*path).to_path_buf());
+                    }
                 }
             }
         }
@@ -656,7 +744,7 @@ fn compile_loop(
         if std::env::var_os("RNX_DEV_TRACE").is_some() {
             eprintln!("dev: change detected");
         }
-        watcher.poll_set(Duration::from_millis(100));
+        settle_watcher(&mut watcher, &stamps, &mut changed_paths);
         let started = Instant::now();
         if std::env::var_os("RNX_DEV_TRACE").is_some() {
             eprintln!("dev: build start");
@@ -670,7 +758,6 @@ fn compile_loop(
                     crate::report::render_compile_failure(&theme, &entry_file, &errs)
                 );
                 let _ = updates.send(DevUpdate::Broken { count: errs.diags.len() });
-                taint.clear();
                 stamps = snapshot(&files);
                 continue;
             }
@@ -685,6 +772,10 @@ fn compile_loop(
         let changed: Option<std::collections::BTreeSet<String>> = match &delta {
             Delta::Pure { swapped } => Some(swapped.iter().cloned().collect()),
             Delta::Structural { .. } => {
+                // Scope and taint diags depend on cross-declaration resolution,
+                // so a structural edit must drop both caches. Broken builds keep
+                // them: entries are fingerprint-keyed, so recovery reuses the
+                // unchanged declarations instead of re-walking the module.
                 taint.clear();
                 scope.clear();
                 None
@@ -707,8 +798,6 @@ fn compile_loop(
                 )
             );
             let _ = updates.send(DevUpdate::Broken { count: errors.len() });
-            taint.clear();
-            scope.clear();
             stamps = snapshot(&files);
             continue;
         }
@@ -762,8 +851,6 @@ fn compile_loop(
                 if let Ok(valid) = lir::lower::expand(&last) {
                     expanded = valid;
                 }
-                taint.clear();
-                scope.clear();
                 stamps = snapshot(&files);
                 continue;
             }
@@ -795,6 +882,7 @@ fn compile_loop(
         files = module.files;
         stamps = snapshot(&files);
         let _ = watcher.set_files(&files);
+        crate::trim_process_heap();
     }
 }
 
@@ -809,14 +897,12 @@ fn dev_bridge_build(entry_file: &Path) -> Result<Option<DevBridgeBuild>, Diagnos
     use frontend::config::resolve::SettingSource;
     use frontend::rustdep::bridge::{bridge_cache_key, BridgeInputs, BridgeProfile, LtoMode};
     use frontend::rustdep::graph::{requests_from_config, requests_from_configs};
-    use frontend::rustdep::toolchain::detect_toolchain;
-
     let anchor = entry_file.parent().unwrap_or_else(|| Path::new("."));
     let Some(root) = frontend::project::find_workspace_root(anchor) else {
         return Ok(None);
     };
     let manifest = frontend::project::load_manifest(&root).ok().flatten();
-    let mut configs: Vec<(PathBuf, frontend::project::ProjectConfig)> = match &manifest {
+    let mut configs: Vec<(PathBuf, std::sync::Arc<frontend::project::ProjectConfig>)> = match &manifest {
         Some(m) => match &m.workspace {
             Some(ws) => frontend::project::resolve_workspace_members(&root, ws)
                 .ok()
@@ -826,14 +912,14 @@ fn dev_bridge_build(entry_file: &Path) -> Result<Option<DevBridgeBuild>, Diagnos
         },
         None => Vec::new(),
     };
-    configs.extend(crate::imported_rust_configs(&[entry_file.to_path_buf()], 1));
+    configs.extend(crate::imported_rust_configs(&[entry_file.to_path_buf()], 1).iter().map(|(dir, cfg)| (dir.clone(), std::sync::Arc::new(cfg.clone()))));
     if !configs.iter().any(|(dir, cfg)| !requests_from_config(cfg, dir).is_empty()) {
         return Ok(None);
     }
-    let toolchain = detect_toolchain()
+    let toolchain = crate::detect_toolchain_cached()
         .map_err(|e| Diagnostic::new(diagnostics::Code::E108, e))?;
     let entries: Vec<(&Path, &frontend::project::ProjectConfig)> =
-        configs.iter().map(|(dir, cfg)| (dir.as_path(), cfg)).collect();
+        configs.iter().map(|(dir, cfg)| (dir.as_path(), &**cfg)).collect();
     let inputs = BridgeInputs {
         requests: requests_from_configs(&entries),
         rustc_version: toolchain.rustc.clone(),
@@ -903,10 +989,18 @@ impl DevRunner {
             entry_done: false,
             updates: rx,
             pending_restart: None,
+            pending_events: VecDeque::new(),
         }));
         runtime::native::dev::clear_restart();
         runtime::native::dev::install(dev_install_callback);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entry_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let applier = {
+            let state = state.clone();
+            let stop = stop.clone();
+            let entry_running = entry_running.clone();
+            std::thread::spawn(move || dev_applier_loop(state, stop, entry_running))
+        };
         let compiler = {
             let entry_file = entry_file.to_path_buf();
             let entry = entry.to_string();
@@ -923,7 +1017,9 @@ impl DevRunner {
             no_rerun,
             state,
             stop,
+            entry_running,
             compiler: Some(compiler),
+            applier: Some(applier),
         })
     }
 
@@ -947,7 +1043,9 @@ impl DevRunner {
         };
         // The Jit borrow is dropped before the call so the app loop can
         // install updates through the dev callback while this is running.
+        self.entry_running.store(true, std::sync::atomic::Ordering::Release);
         let result = unsafe { Jit::invoke(addr, epoch, &[]) };
+        self.entry_running.store(false, std::sync::atomic::Ordering::Release);
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -959,9 +1057,15 @@ impl DevRunner {
         let deadline = Instant::now() + timeout;
         loop {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(restart) = state.pending_restart.take() {
+            if !self.entry_running.load(std::sync::atomic::Ordering::Acquire)
+                && let Some(restart) = state.pending_restart.take()
+            {
                 drop(state);
                 return Some(self.restart(restart.reason, restart.module, restart.lowered));
+            }
+            if let Some(event) = state.pending_events.pop_front() {
+                drop(state);
+                return Some(event);
             }
             match state.updates.try_recv() {
                 Ok(DevUpdate::Swap { module, lowered, names, elapsed_ms, detected }) => {
@@ -1023,6 +1127,7 @@ impl DevRunner {
                 state.entry_done = false;
                 state.pending_restart = None;
                 drop(state);
+                crate::trim_process_heap();
                 runtime::native::dev::clear_restart();
                 DevEvent::Restarted { reason }
             }
@@ -1121,6 +1226,9 @@ impl Drop for DevRunner {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         runtime::native::dev::uninstall();
         ACTIVE.with(|slot| *slot.borrow_mut() = None);
+        if let Some(applier) = self.applier.take() {
+            let _ = applier.join();
+        }
         if let Some(compiler) = self.compiler.take() {
             let _ = compiler.join();
         }
@@ -1196,7 +1304,7 @@ pub fn run_watch_loop(mut runner: DevRunner, commands: Option<mpsc::Receiver<Dev
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        match runner.poll(Duration::from_millis(50)) {
+        match runner.poll(Duration::from_millis(20)) {
             None => {}
             Some(DevEvent::Swapped { names, elapsed_ms }) => {
                 eprintln!(
@@ -1232,6 +1340,23 @@ pub fn run_watch_loop(mut runner: DevRunner, commands: Option<mpsc::Receiver<Dev
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn virtual_std_paths_are_excluded_from_stat_snapshots() {
+        assert!(is_virtual_std_path(Path::new("@std/webserver")));
+        assert!(is_virtual_std_path(Path::new("@std/app/host/a11y")));
+        assert!(!is_virtual_std_path(Path::new("src/main.rnx")));
+        assert!(!is_virtual_std_path(Path::new("/home/user/proj/src/main.rnx")));
+        let files = vec![
+            PathBuf::from("@std/web"),
+            PathBuf::from("src/main.rnx"),
+        ];
+        let stats = snapshot_stat(&files);
+        assert_eq!(stats.len(), 1, "{stats:?}");
+        assert_eq!(stats[0].0, PathBuf::from("src/main.rnx"));
+        let stamps = snapshot(&files);
+        assert_eq!(stamps.len(), 1, "{stamps:?}");
+    }
 
     #[test]
     fn hot_report_maps_all_events() {

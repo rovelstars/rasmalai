@@ -1,10 +1,36 @@
 //! Process-wide allocator and the object layout the compiler's generated
 //! code relies on.
 //!
+//! Memory comes from page reservations obtained once with `AllocatePages`
+//! (`EFI_LOADER_DATA`), not one firmware call per allocation. The first
+//! reservation is 64 KiB; each further reservation doubles the previous one
+//! up to 16 MiB, and a reservation that firmware refuses is retried at half
+//! size down to the bytes the caller asked for. Requests over 16 MiB, and
+//! requests with alignment over one page, fall back to a single
+//! `AllocatePool` block each; if that fails too, allocation returns null
+//! and callers such as `array_push` take the usual `fail` path. Small
+//! requests (block span up to 4096) use segregated free lists by power-of-
+//! two size class, carved a page at a time from the current reservation;
+//! larger requests are carved from the reservation bump pointer and freed
+//! blocks go to a large free list that is scanned, split when the tail is
+//! worth keeping (>= 32 bytes, the minimum block), and reused. The unused
+//! tail of an old reservation is pushed to the free lists when a new
+//! reservation replaces it, so it is not lost.
+//!
 //! Every allocation carries a 16-byte header in front of the returned
-//! pointer. The header stores the pool block base, so `FreePool` always gets
-//! the exact pointer `AllocatePool` returned even when the body had to be
-//! aligned past it.
+//! pointer. The first header word stores the block base and the second
+//! stores the block span plus flags (bit 63 marks an `AllocatePool`
+//! fallback block, freed with `FreePool`). Storing the base keeps freeing
+//! exact even when the body had to be aligned past the block base, and
+//! storing the span matters because some callers free with a size of 0.
+//!
+//! After `ExitBootServices` the reservations already held keep working:
+//! bump carving, the free lists, and the registries below need no firmware.
+//! Growing a reservation (`AllocatePages`) and the `AllocatePool` fallback
+//! do need boot services, so past that point allocation fails once the
+//! held reservations are exhausted. The runtime never calls
+//! `ExitBootServices` today, and neither do the console or RNG paths that
+//! share the same constraint.
 //!
 //! Strings and arrays mirror the host runtime layout: a `u32` reference
 //! count at offset 0, then the type fields documented at `STR_HEADER` and
@@ -51,31 +77,313 @@ unsafe impl GlobalAlloc for UefiAllocator {
 #[global_allocator]
 static ALLOCATOR: UefiAllocator = UefiAllocator;
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rnx_alloc(size: usize, align: usize) -> *mut u8 {
+const PAGE_SIZE: usize = 4096;
+const MIN_BLOCK: usize = 32;
+const MAX_SMALL_SPAN: usize = 4096;
+const NUM_CLASSES: usize = 8;
+const INITIAL_RESERVATION: usize = 64 * 1024;
+const MAX_RESERVATION: usize = 16 * 1024 * 1024;
+const POOL_FLAG: u64 = 1 << 63;
+const SPAN_MASK: u64 = !POOL_FLAG;
+
+static mut CUR_BASE: usize = 0;
+static mut CUR_BUMP: usize = 0;
+static mut CUR_END: usize = 0;
+static mut NEXT_RESERVATION: usize = 0;
+static mut CLASS_HEADS: [usize; NUM_CLASSES] = [0; NUM_CLASSES];
+static mut LARGE_HEAD: usize = 0;
+
+fn align_up(value: usize, align: usize) -> usize {
+    value.wrapping_add(align - 1) & !(align - 1)
+}
+
+fn load_word(at: usize) -> usize {
+    unsafe { (at as *const usize).read_unaligned() }
+}
+
+fn store_word(at: usize, value: usize) {
+    unsafe { (at as *mut usize).write_unaligned(value) };
+}
+
+fn push_class(base: usize, span: usize) {
+    let at = span.trailing_zeros() as usize - 5;
+    let head = unsafe { CLASS_HEADS[at] };
+    store_word(base, head);
+    unsafe { CLASS_HEADS[at] = base };
+}
+
+fn push_large(base: usize, span: usize) {
+    let head = unsafe { LARGE_HEAD };
+    store_word(base, head);
+    store_word(base + 8, span);
+    unsafe { LARGE_HEAD = base };
+}
+
+fn push_free_block(base: usize, span: usize) {
+    if span >= MIN_BLOCK && span <= MAX_SMALL_SPAN && span.is_power_of_two() {
+        push_class(base, span);
+    } else {
+        push_large(base, span);
+    }
+}
+
+fn pop_class(at: usize) -> Option<usize> {
+    let head = unsafe { CLASS_HEADS[at] };
+    if head == 0 {
+        return None;
+    }
+    let next = load_word(head);
+    unsafe { CLASS_HEADS[at] = next };
+    Some(head)
+}
+
+fn class_span_for(needed: usize) -> usize {
+    let mut span = MIN_BLOCK;
+    while span < needed && span < MAX_SMALL_SPAN {
+        span <<= 1;
+    }
+    span
+}
+
+fn finish_alloc(
+    base: usize,
+    span: usize,
+    size: usize,
+    align: usize,
+    pool_block: bool,
+) -> Option<*mut u8> {
+    let start = align_up(base.checked_add(HEADER)?, align);
+    let end = start.checked_add(size)?;
+    if end > base.checked_add(span)? {
+        return None;
+    }
+    let header = (start - HEADER) as *mut u64;
+    let flags = if pool_block { POOL_FLAG } else { 0 };
+    unsafe {
+        header.write_unaligned(base as u64);
+        header.add(1).write_unaligned(span as u64 | flags);
+    }
+    Some(start as *mut u8)
+}
+
+fn grow_segment(need: usize) -> bool {
+    let min_bytes = align_up(need.max(INITIAL_RESERVATION), PAGE_SIZE);
+    let previous = unsafe { NEXT_RESERVATION };
+    let mut reservation = if previous == 0 {
+        INITIAL_RESERVATION
+    } else {
+        previous.saturating_mul(2).min(MAX_RESERVATION)
+    };
+    if reservation < min_bytes {
+        reservation = min_bytes;
+    }
+    loop {
+        let base = firmware::allocate_pages(reservation / PAGE_SIZE);
+        if !base.is_null() {
+            let old_base = unsafe { CUR_BASE };
+            if old_base != 0 {
+                let bump = unsafe { CUR_BUMP };
+                let end = unsafe { CUR_END };
+                if end > bump && end - bump >= MIN_BLOCK {
+                    push_free_block(bump, end - bump);
+                }
+            }
+            let base_at = base as usize;
+            unsafe {
+                CUR_BASE = base_at;
+                CUR_BUMP = base_at;
+                CUR_END = base_at + reservation;
+                NEXT_RESERVATION = reservation;
+            }
+            return true;
+        }
+        if reservation <= min_bytes {
+            return false;
+        }
+        reservation = (reservation / 2).max(min_bytes);
+    }
+}
+
+fn carve_slab(class_span: usize) -> Option<usize> {
+    for _ in 0..2 {
+        if unsafe { CUR_BASE } != 0 {
+            let bump = unsafe { CUR_BUMP };
+            let aligned = align_up(bump, class_span);
+            let slab_end = aligned.checked_add(PAGE_SIZE)?;
+            if slab_end <= unsafe { CUR_END } {
+                if aligned > bump && aligned - bump >= MIN_BLOCK {
+                    push_free_block(bump, aligned - bump);
+                }
+                unsafe { CUR_BUMP = slab_end };
+                let mut at = aligned + class_span;
+                while at < slab_end {
+                    push_free_block(at, class_span);
+                    at += class_span;
+                }
+                return Some(aligned);
+            }
+        }
+        if !grow_segment(PAGE_SIZE) {
+            return None;
+        }
+    }
+    None
+}
+
+fn alloc_small(size: usize, align: usize, span: usize) -> Option<*mut u8> {
+    let at = span.trailing_zeros() as usize - 5;
+    if let Some(base) = pop_class(at) {
+        if let Some(ptr) = finish_alloc(base, span, size, align, false) {
+            return Some(ptr);
+        }
+        push_large(base, span);
+    }
+    let base = carve_slab(span)?;
+    match finish_alloc(base, span, size, align, false) {
+        Some(ptr) => Some(ptr),
+        None => {
+            push_large(base, span);
+            None
+        }
+    }
+}
+
+fn take_large(size: usize, align: usize) -> Option<*mut u8> {
+    let mut prev = 0usize;
+    let mut cur = unsafe { LARGE_HEAD };
+    while cur != 0 {
+        let next = load_word(cur);
+        let span = load_word(cur + 8);
+        let start = align_up(cur.checked_add(HEADER)?, align);
+        let fits = start
+            .checked_add(size)
+            .and_then(|end| cur.checked_add(span).map(|block_end| end <= block_end))
+            .unwrap_or(false);
+        if fits {
+            let used = align_up(start.wrapping_add(size).wrapping_sub(cur), 8);
+            if prev == 0 {
+                unsafe { LARGE_HEAD = next };
+            } else {
+                store_word(prev, next);
+            }
+            let ptr = finish_alloc(cur, used, size, align, false)?;
+            let remainder = span.wrapping_sub(used);
+            if remainder >= MIN_BLOCK {
+                push_free_block(cur + used, remainder);
+            }
+            return Some(ptr);
+        }
+        prev = cur;
+        cur = next;
+    }
+    None
+}
+
+fn carve_large(size: usize, align: usize) -> Option<*mut u8> {
+    for _ in 0..2 {
+        if unsafe { CUR_BASE } != 0 {
+            let bump = unsafe { CUR_BUMP };
+            let start = align_up(bump.checked_add(HEADER)?, align);
+            let end = start.checked_add(size)?;
+            let span_end = align_up(end, 8);
+            if span_end <= unsafe { CUR_END } {
+                unsafe { CUR_BUMP = span_end };
+                return finish_alloc(bump, span_end - bump, size, align, false);
+            }
+            if !grow_segment(span_end - bump) {
+                return None;
+            }
+            continue;
+        }
+        let need = size.checked_add(HEADER)?.checked_add(align)?;
+        if !grow_segment(need) {
+            return None;
+        }
+    }
+    None
+}
+
+fn alloc_pool_fallback(size: usize, align: usize) -> *mut u8 {
     let services = firmware::boot_services();
     if services.is_null() {
         return core::ptr::null_mut();
     }
+    let Some(total) = size
+        .checked_add(HEADER)
+        .and_then(|value| value.checked_add(align))
+    else {
+        return core::ptr::null_mut();
+    };
+    if total >= 1 << 63 {
+        return core::ptr::null_mut();
+    }
+    let mut raw: *mut u8 = core::ptr::null_mut();
+    let status =
+        unsafe { ((*services).allocate_pool)(firmware::EFI_LOADER_DATA, total, &mut raw) };
+    if status != firmware::EFI_SUCCESS || raw.is_null() {
+        return core::ptr::null_mut();
+    }
+    if (raw as usize) % 8 != 0 {
+        unsafe { ((*services).free_pool)(raw) };
+        return core::ptr::null_mut();
+    }
+    match finish_alloc(raw as usize, total, size, align, true) {
+        Some(ptr) => ptr,
+        None => {
+            unsafe { ((*services).free_pool)(raw) };
+            core::ptr::null_mut()
+        }
+    }
+}
+
+fn release_block(ptr: *mut u8) {
+    if ptr.is_null() {
+        return;
+    }
+    let header = unsafe { (ptr as *const u64).sub(2) };
+    let base = unsafe { header.read_unaligned() } as usize;
+    let word = unsafe { header.add(1).read_unaligned() };
+    if base == 0 {
+        return;
+    }
+    if word & POOL_FLAG != 0 {
+        let services = firmware::boot_services();
+        if services.is_null() {
+            return;
+        }
+        unsafe { ((*services).free_pool)(base as *mut u8) };
+        return;
+    }
+    let span = (word & SPAN_MASK) as usize;
+    if span < MIN_BLOCK || span % 8 != 0 {
+        return;
+    }
+    push_free_block(base, span);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_alloc(size: usize, align: usize) -> *mut u8 {
     let align = if align < 8 { 8 } else { align };
     if !align.is_power_of_two() {
         return core::ptr::null_mut();
     }
-    let Some(total) = size.checked_add(HEADER).and_then(|v| v.checked_add(align)) else {
+    let Some(needed) = size.checked_add(HEADER.max(align)) else {
         return core::ptr::null_mut();
     };
-    let mut raw: *mut u8 = core::ptr::null_mut();
-    let status = unsafe { ((*services).allocate_pool)(firmware::EFI_LOADER_DATA, total, &mut raw) };
-    if status != firmware::EFI_SUCCESS || raw.is_null() || (raw as usize) % 8 != 0 {
-        return core::ptr::null_mut();
+    if align > PAGE_SIZE || needed > MAX_RESERVATION {
+        return alloc_pool_fallback(size, align);
     }
-    let start = ((raw as usize) + HEADER + (align - 1)) & !(align - 1);
-    let header = (start - HEADER) as *mut u64;
-    unsafe {
-        header.write_unaligned(raw as u64);
-        header.add(1).write_unaligned(size as u64);
+    if needed <= MAX_SMALL_SPAN {
+        let span = class_span_for(needed);
+        return match alloc_small(size, align, span) {
+            Some(ptr) => ptr,
+            None => alloc_pool_fallback(size, align),
+        };
     }
-    start as *mut u8
+    match take_large(size, align).or_else(|| carve_large(size, align)) {
+        Some(ptr) => ptr,
+        None => alloc_pool_fallback(size, align),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -83,17 +391,8 @@ pub unsafe extern "C" fn rnx_free(ptr: *mut u8, _size: usize) {
     if ptr.is_null() {
         return;
     }
-    let services = firmware::boot_services();
-    if services.is_null() {
-        return;
-    }
-    let header = unsafe { (ptr as *const u64).sub(2) };
-    let base = unsafe { header.read_unaligned() } as *mut u8;
-    if base.is_null() {
-        return;
-    }
     forget_ptr(ptr as usize);
-    unsafe { ((*services).free_pool)(base) };
+    release_block(ptr);
 }
 
 pub fn read_u64(ptr: *const u8, offset: usize) -> u64 {
@@ -197,42 +496,117 @@ pub fn release(ptr: *mut u8) -> bool {
     }
 }
 
-const SET_CAPACITY: usize = 4096;
+const SET_INITIAL_CAPACITY: usize = 256;
+
+fn registry_hash(value: usize) -> usize {
+    let mut x = ((value >> 4) as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (x ^ (x >> 31)) as usize
+}
+
+fn alloc_zeroed(bytes: usize) -> *mut u8 {
+    let raw = unsafe { rnx_alloc(bytes, 8) };
+    if raw.is_null() {
+        return raw;
+    }
+    let mut i = 0;
+    while i < bytes {
+        unsafe { raw.add(i).write(0) };
+        i += 1;
+    }
+    raw
+}
 
 struct PtrSet {
-    slots: [usize; SET_CAPACITY],
+    slots: *mut usize,
+    cap: usize,
     len: usize,
 }
 
 impl PtrSet {
     const fn new() -> PtrSet {
         PtrSet {
-            slots: [0; SET_CAPACITY],
+            slots: core::ptr::null_mut(),
+            cap: 0,
             len: 0,
         }
     }
 
-    fn hash(value: usize) -> usize {
-        let mut x = ((value >> 4) as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        (x ^ (x >> 31)) as usize & (SET_CAPACITY - 1)
+    fn slot(&self, at: usize) -> usize {
+        unsafe { self.slots.add(at).read() }
+    }
+
+    fn put(&mut self, at: usize, value: usize) {
+        unsafe { self.slots.add(at).write(value) };
+    }
+
+    fn insert_raw(&mut self, value: usize) {
+        let mut at = registry_hash(value) & (self.cap - 1);
+        loop {
+            let slot = self.slot(at);
+            if slot == 0 {
+                self.put(at, value);
+                self.len += 1;
+                return;
+            }
+            if slot == value {
+                return;
+            }
+            at = (at + 1) & (self.cap - 1);
+        }
+    }
+
+    fn grow(&mut self, new_cap: usize) -> bool {
+        let raw = alloc_zeroed(new_cap * core::mem::size_of::<usize>());
+        if raw.is_null() {
+            return false;
+        }
+        let mut grown = PtrSet {
+            slots: raw as *mut usize,
+            cap: new_cap,
+            len: 0,
+        };
+        let mut i = 0;
+        while i < self.cap {
+            let value = self.slot(i);
+            if value != 0 {
+                grown.insert_raw(value);
+            }
+            i += 1;
+        }
+        let old = self.slots;
+        *self = grown;
+        if !old.is_null() {
+            release_block(old as *mut u8);
+        }
+        true
+    }
+
+    fn ensure_room(&mut self) -> bool {
+        if self.cap == 0 {
+            return self.grow(SET_INITIAL_CAPACITY);
+        }
+        if (self.len + 1) * 2 > self.cap {
+            return self.grow(self.cap * 2);
+        }
+        true
     }
 
     fn contains(&self, value: usize) -> bool {
-        if value == 0 {
+        if value == 0 || self.cap == 0 {
             return false;
         }
-        let mut at = Self::hash(value);
+        let mut at = registry_hash(value) & (self.cap - 1);
         loop {
-            let slot = self.slots[at];
+            let slot = self.slot(at);
             if slot == 0 {
                 return false;
             }
             if slot == value {
                 return true;
             }
-            at = (at + 1) & (SET_CAPACITY - 1);
+            at = (at + 1) & (self.cap - 1);
         }
     }
 
@@ -240,49 +614,43 @@ impl PtrSet {
         if value == 0 {
             return false;
         }
-        if self.len == SET_CAPACITY {
-            return false;
+        if self.contains(value) {
+            return true;
         }
-        let mut at = Self::hash(value);
-        loop {
-            let slot = self.slots[at];
-            if slot == 0 {
-                self.slots[at] = value;
-                self.len += 1;
-                return true;
-            }
-            if slot == value {
-                return true;
-            }
-            at = (at + 1) & (SET_CAPACITY - 1);
+        if !self.ensure_room() {
+            crate::fail("pointer registry out of memory");
         }
+        self.insert_raw(value);
+        self.contains(value)
     }
 
     fn remove(&mut self, value: usize) -> bool {
-        let mut at = Self::hash(value);
-        let mut found = false;
+        if self.cap == 0 || value == 0 {
+            return false;
+        }
+        let mask = self.cap - 1;
+        let mut at = registry_hash(value) & mask;
         loop {
-            let slot = self.slots[at];
+            let slot = self.slot(at);
             if slot == 0 {
-                return found;
+                return false;
             }
             if slot == value {
-                found = true;
-                self.slots[at] = 0;
-                self.len -= 1;
                 break;
             }
-            at = (at + 1) & (SET_CAPACITY - 1);
+            at = (at + 1) & mask;
         }
-        let mut next = (at + 1) & (SET_CAPACITY - 1);
-        while self.slots[next] != 0 {
-            let value = self.slots[next];
-            self.slots[next] = 0;
+        self.put(at, 0);
+        self.len -= 1;
+        let mut next = (at + 1) & mask;
+        while self.slot(next) != 0 {
+            let displaced = self.slot(next);
+            self.put(next, 0);
             self.len -= 1;
-            self.insert(value);
-            next = (next + 1) & (SET_CAPACITY - 1);
+            self.insert_raw(displaced);
+            next = (next + 1) & mask;
         }
-        found
+        true
     }
 }
 
@@ -299,60 +667,130 @@ impl Boxes {
 }
 
 struct Kinds {
-    ptrs: [usize; SET_CAPACITY],
-    kinds: [u64; SET_CAPACITY],
+    entries: *mut (usize, u64),
+    cap: usize,
     len: usize,
 }
+
+const KIND_ENTRY: usize = core::mem::size_of::<(usize, u64)>();
 
 impl Kinds {
     const fn new() -> Kinds {
         Kinds {
-            ptrs: [0; SET_CAPACITY],
-            kinds: [0; SET_CAPACITY],
+            entries: core::ptr::null_mut(),
+            cap: 0,
             len: 0,
         }
     }
 
-    fn find(&self, ptr: usize) -> Option<usize> {
-        let mut n = 0;
-        while n < self.len {
-            if self.ptrs[n] == ptr {
-                return Some(n);
-            }
-            n += 1;
+    fn entry(&self, at: usize) -> (usize, u64) {
+        unsafe { self.entries.add(at).read() }
+    }
+
+    fn find_slot(&self, ptr: usize) -> Option<usize> {
+        if self.cap == 0 || ptr == 0 {
+            return None;
         }
-        None
+        let mask = self.cap - 1;
+        let mut at = registry_hash(ptr) & mask;
+        loop {
+            let (key, _) = self.entry(at);
+            if key == 0 {
+                return None;
+            }
+            if key == ptr {
+                return Some(at);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn insert_raw(&mut self, ptr: usize, kind: u64) {
+        let mut at = registry_hash(ptr) & (self.cap - 1);
+        loop {
+            let (key, _) = self.entry(at);
+            if key == 0 {
+                unsafe { self.entries.add(at).write((ptr, kind)) };
+                self.len += 1;
+                return;
+            }
+            if key == ptr {
+                unsafe { self.entries.add(at).write((ptr, kind)) };
+                return;
+            }
+            at = (at + 1) & (self.cap - 1);
+        }
+    }
+
+    fn grow(&mut self, new_cap: usize) -> bool {
+        let raw = alloc_zeroed(new_cap * KIND_ENTRY);
+        if raw.is_null() {
+            return false;
+        }
+        let mut grown = Kinds {
+            entries: raw as *mut (usize, u64),
+            cap: new_cap,
+            len: 0,
+        };
+        let mut i = 0;
+        while i < self.cap {
+            let (key, kind) = self.entry(i);
+            if key != 0 {
+                grown.insert_raw(key, kind);
+            }
+            i += 1;
+        }
+        let old = self.entries;
+        *self = grown;
+        if !old.is_null() {
+            release_block(old as *mut u8);
+        }
+        true
     }
 
     fn set(&mut self, ptr: usize, kind: u64) {
         if ptr == 0 {
             return;
         }
-        if let Some(at) = self.find(ptr) {
-            self.kinds[at] = kind;
+        if let Some(at) = self.find_slot(ptr) {
+            unsafe { self.entries.add(at).write((ptr, kind)) };
             return;
         }
-        if self.len == SET_CAPACITY {
-            return;
+        let room = if self.cap == 0 {
+            self.grow(SET_INITIAL_CAPACITY)
+        } else if (self.len + 1) * 2 > self.cap {
+            self.grow(self.cap * 2)
+        } else {
+            true
+        };
+        if !room {
+            crate::fail("pointer registry out of memory");
         }
-        self.ptrs[self.len] = ptr;
-        self.kinds[self.len] = kind;
-        self.len += 1;
+        self.insert_raw(ptr, kind);
     }
 
     fn remove(&mut self, ptr: usize) {
-        if let Some(at) = self.find(ptr) {
-            let last = self.len - 1;
-            self.ptrs[at] = self.ptrs[last];
-            self.kinds[at] = self.kinds[last];
-            self.ptrs[last] = 0;
-            self.kinds[last] = 0;
+        if self.cap == 0 {
+            return;
+        }
+        let Some(at) = self.find_slot(ptr) else {
+            return;
+        };
+        unsafe { self.entries.add(at).write((0, 0)) };
+        self.len -= 1;
+        let mask = self.cap - 1;
+        let mut next = (at + 1) & mask;
+        while self.entry(next).0 != 0 {
+            let (key, kind) = self.entry(next);
+            unsafe { self.entries.add(next).write((0, 0)) };
             self.len -= 1;
+            self.insert_raw(key, kind);
+            next = (next + 1) & mask;
         }
     }
 
     fn kind(&self, ptr: usize) -> Option<u64> {
-        self.find(ptr).map(|at| self.kinds[at])
+        self.find_slot(ptr).map(|at| self.entry(at).1)
     }
 }
 

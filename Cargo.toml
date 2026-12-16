@@ -9,6 +9,7 @@ members = [
     "compiler/linker",
     "compiler/lir",
     "compiler/llvm",
+    "compiler/registry",
     "compiler/runtime",
     "compiler/stdlib",
     "compiler/sysroot",
@@ -25,12 +26,43 @@ exclude = [
 lto = "thin"
 strip = "debuginfo"
 
+# Test binaries for CI and the local release-equivalent gate. Inherits
+# release opt-level and codegen-units so codegen tests run at release
+# speed, but drops the two costs test binaries do not need: ThinLTO
+# (measured 48s vs 732s clean build, see .config/nextest.toml) and
+# debuginfo (symbols bloat artifacts and the CI runner disk; the link
+# strips the rest). Native release builds are untouched: opt-in only.
+[profile.ci-test]
+inherits = "release"
+lto = false
+debug = 0
+
+# Playground wasm bundle only (wasm-pack --profile wasm-release).
+# Native release builds are untouched: this profile is opt-in.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+panic = "abort"
+strip = "symbols"
+codegen-units = 1
+debug = false
+
 # Dev builds run at release-like speed: optimized code with line-table
 # debuginfo (debug = 1: file/line and function names survive, variable
 # and type info does not) and incremental compilation, no LTO.
 # First-party and dependency crates alike (serde_json dominates rustdoc
 # parsing), so local iteration does not pay the plain-dev runtime
 # penalty; clean-build cost is paid once per target dir.
+# Measured cold `cargo build -p frontend --lib` in an isolated target
+# dir (16 cores, Dec 2026): this profile 50s / 1.1 GiB; opt-level 0 26s
+# but larger artifacts and slower test binaries; codegen-units 1 251s
+# and 256 100s, so 16 stays. debug = 0 with incremental off shrank the
+# same build to 169 MiB at similar cold time, but loses line tables and
+# the warm touch-rebuild loop, so neither change lands here. Disk
+# growth from accumulated hash units is bounded by whole-unit GC
+# instead: `rnx cache prune --cargo`, reported by
+# tools/cargo-footprint.sh.
 [profile.dev]
 opt-level = 2
 codegen-units = 16

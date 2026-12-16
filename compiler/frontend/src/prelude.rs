@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 struct PreludeEntry {
     spec: String,
     source_id: usize,
-    names: Arc<BTreeSet<String>>,
+    names: Arc<BTreeSet<Arc<str>>>,
     module: Option<Arc<Module>>,
 }
 
@@ -35,11 +35,11 @@ const REQUIRED: &[&str] = &[
 // `Null` is a language builtin with no declaration in the stock prelude.
 const BUILTIN_NAMES: &[&str] = &["Null"];
 
-fn collect_export_from(clause: &ExportClause, names: &mut BTreeSet<String>) {
+fn collect_export_from(clause: &ExportClause, names: &mut BTreeSet<Arc<str>>) {
     match clause {
         ExportClause::Named(specs) => {
             for spec in specs {
-                names.insert(spec.alias.clone().unwrap_or_else(|| spec.name.clone()));
+                names.insert(spec.alias.as_ref().map(|a| a.clone()).unwrap_or_else(|| spec.name.clone()));
             }
         }
         ExportClause::All { alias } => {
@@ -52,15 +52,15 @@ fn collect_export_from(clause: &ExportClause, names: &mut BTreeSet<String>) {
         }
         ExportClause::Native(specs) => {
             for spec in specs {
-                names.insert(spec.alias.clone().unwrap_or_else(|| spec.name.clone()));
+                names.insert(spec.alias.as_ref().map(|a| a.clone()).unwrap_or_else(|| spec.name.clone()));
             }
         }
     }
 }
 
-fn names_of(module: &Module) -> BTreeSet<String> {
+fn names_of(module: &Module) -> BTreeSet<Arc<str>> {
     let mut names = BTreeSet::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         match &decl.node {
             Decl::Fn(f) => {
                 names.insert(f.name.clone());
@@ -82,7 +82,7 @@ fn names_of(module: &Module) -> BTreeSet<String> {
     names
 }
 
-pub(crate) fn load_names(src: &str) -> BTreeSet<String> {
+pub(crate) fn load_names(src: &str) -> BTreeSet<Arc<str>> {
     match crate::parser::Parser::parse_module(src) {
         Ok(module) => names_of(&module),
         Err(_) => BTreeSet::new(),
@@ -137,7 +137,7 @@ fn entry() -> Arc<PreludeEntry> {
     built
 }
 
-fn contains(names: &BTreeSet<String>, name: &str) -> bool {
+fn contains(names: &BTreeSet<Arc<str>>, name: &str) -> bool {
     if names.contains(name) {
         return true;
     }
@@ -154,20 +154,20 @@ pub fn provides(name: &str) -> bool {
 pub fn canonical_path(name: &str) -> Option<String> {
     let cached = entry();
     let module = cached.module.as_ref()?;
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         match &decl.node {
-            Decl::Fn(f) if f.name == name => return Some(format!("std.prelude.{name}")),
+            Decl::Fn(f) if &*f.name == name => return Some(format!("std.prelude.{name}")),
             Decl::Class { name: n, .. }
             | Decl::Struct { name: n, .. }
             | Decl::Enum { name: n, .. }
             | Decl::Interface { name: n, .. }
             | Decl::Record { name: n, .. }
             | Decl::Trait { name: n, .. } => {
-                if n == name {
+                if &**n == name {
                     return Some(format!("std.prelude.{name}"));
                 }
             }
-            Decl::Const { name: n, .. } if n == name => {
+            Decl::Const { name: n, .. } if &**n == name => {
                 return Some(format!("std.prelude.{name}"));
             }
             Decl::ExportFrom(d) => {
@@ -175,7 +175,7 @@ pub fn canonical_path(name: &str) -> Option<String> {
                     && let ExportClause::Named(specs) = &d.clause
                 {
                     for spec in specs {
-                        if spec.alias.clone().unwrap_or_else(|| spec.name.clone()) == name {
+                        if spec.alias.as_deref().unwrap_or(&*spec.name) == name {
                             if crate::modules::is_std_spec(source) {
                                 let rest = crate::modules::std_rest(source);
                                 if rest == "foundation" {
@@ -217,7 +217,7 @@ pub fn symbol_count() -> usize {
     entry().names.len()
 }
 
-pub fn validate_catalog(names: &BTreeSet<String>) -> Result<(), Diagnostic> {
+pub fn validate_catalog(names: &BTreeSet<Arc<str>>) -> Result<(), Diagnostic> {
     for name in REQUIRED {
         if names.contains(*name) || BUILTIN_NAMES.contains(name) {
             continue;
@@ -255,7 +255,7 @@ mod tests {
         let mut names = BTreeSet::new();
         for name in REQUIRED {
             if *name != "Iterator" {
-                names.insert(name.to_string());
+                names.insert(Arc::from(*name));
             }
         }
         let err = validate_catalog(&names).unwrap_err();

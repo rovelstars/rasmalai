@@ -19,7 +19,7 @@ fn optimize(mut m: lir::instr::Module) -> lir::instr::Module {
 }
 
 fn main_func(m: &lir::instr::Module) -> &lir::instr::Function {
-    m.functions.iter().find(|f| f.name == "Main").expect("Main")
+    m.functions.iter().find(|f| &*f.name == "Main").expect("Main")
 }
 
 fn releases(func: &lir::instr::Function) -> Vec<Local> {
@@ -63,7 +63,7 @@ fn getfield_dsts(func: &lir::instr::Function) -> Vec<Local> {
 
 fn defines(ins: &Instr, local: Local) -> bool {
     match ins {
-        Instr::Call { dsts, err, .. } => dsts.contains(&local) || *err == Some(local),
+        Instr::Call(call) => { let dsts = &call.dsts; let err = &call.err; dsts.contains(&local) || *err == Some(local) },
         Instr::Copy { dst, .. }
         | Instr::Cast { dst, .. }
         | Instr::GetField { dst, .. }
@@ -132,7 +132,7 @@ fn returned_temp_has_no_early_release() {
     let made = m
         .functions
         .iter()
-        .find(|f| f.name == "makeOuter")
+        .find(|f| &*f.name == "makeOuter")
         .expect("makeOuter missing");
     let rel = releases(made);
     let obj = objnew_of(made, "Outer");
@@ -197,6 +197,167 @@ fn Main(): Int {
     return 0
 }
 "#;
+
+fn call_result_slot_site(m: &lir::instr::Module, caller: &str, callee: &str) -> Option<bool> {
+    let callee_id = m.functions.iter().position(|f| &*f.name == callee)?;
+    let func = m.functions.iter().find(|f| &*f.name == caller)?;
+    let mut temp = None;
+    for block in &func.blocks {
+        for ins in &block.instrs {
+            if let Instr::Call(call) = ins {
+                if matches!(&call.target, lir::instr::CallTarget::Fn(id) if *id == callee_id) {
+                    temp = call.dsts.first().copied();
+                }
+            }
+        }
+    }
+    let temp = temp?;
+    let mut site = None;
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ii, ins) in block.instrs.iter().enumerate() {
+            if let Instr::Copy { dst, src, .. } = ins {
+                if *src == temp {
+                    site = Some((bi, ii, *dst));
+                }
+            }
+        }
+    }
+    let (bi, ii, dst) = site?;
+    let stack = vec![false; func.locals.len()];
+    let (sites, ..) = lir::temp_sweep::release_old_sites(m, func, &stack, usize::MAX);
+    sites.get(&(bi, ii, dst)).copied()
+}
+
+#[test]
+fn parser_fresh_builtins_are_fresh() {
+    for name in [
+        "__rnx_bytes_to_array",
+        "__rnx_string_slice",
+        "__rnx_string_trim",
+        "__rnx_string_split",
+        "__rnx_string_from_char_code",
+        "__rnx_array_slice",
+        "__rnx_map_keys",
+        "__rnx_map_values",
+        "__rnx_gmap_keys",
+        "__rnx_gmap_values",
+    ] {
+        assert!(lir::temp_sweep::fresh_builtin(name), "{name} must be fresh");
+    }
+}
+
+const TRIM_OWS: &str = r#"fn trimOws(s: String): String {
+    let start = 0;
+    let end = s.length();
+    while start < end {
+        let c = s.charCodeAt(start);
+        if c != 32 && c != 9 { break; }
+        start = start + 1;
+    }
+    while end > start {
+        let c = s.charCodeAt(end - 1);
+        if c != 32 && c != 9 { break; }
+        end = end - 1;
+    }
+    if start == 0 && end == s.length() { return s; }
+    return s.slice(start, end);
+}
+"#;
+
+#[test]
+fn loop_value_copied_on_one_branch_still_releases_old() {
+    let src = format!(
+        r#"{TRIM_OWS}fn run(lines: Array<String>): Int {{
+    let hostVal = "";
+    let total = 0;
+    let idx = 0;
+    while idx < lines.length() {{
+        let line = lines[idx];
+        idx = idx + 1;
+        let colon = line.indexOf(":");
+        let value = trimOws(line.slice(colon + 1, line.length()));
+        total = total + value.length();
+        if line == "host: x" {{
+            hostVal = value;
+        }}
+    }}
+    return total + hostVal.length();
+}}
+fn Main(): Int {{
+    return run(["a: 1", "host: x"]);
+}}
+"#
+    );
+    let m = optimize(compile(&src));
+    assert_eq!(
+        call_result_slot_site(&m, "run", "trimOws"),
+        Some(true),
+        "loop-carried value slot must release its previous value on overwrite"
+    );
+}
+
+#[test]
+fn continue_edge_loop_local_still_releases_old() {
+    let src = r#"fn stripCr(line: String): String {
+    if line.length() > 0 && line.charCodeAt(line.length() - 1) == 13 {
+        return line.slice(0, line.length() - 1);
+    }
+    return line;
+}
+fn run(s: String, n: Int): Int {
+    let total = 0;
+    let i = 0;
+    while i < n {
+        let line = stripCr(s);
+        i = i + 1;
+        if line == "" { continue; }
+        total = total + line.length();
+    }
+    return total;
+}
+fn Main(): Int {
+    return run("\u{D}", 3);
+}
+"#;
+    let m = optimize(compile(src));
+    assert_eq!(
+        call_result_slot_site(&m, "run", "stripCr"),
+        Some(true),
+        "loop local skipped by continue must release its previous value on overwrite"
+    );
+}
+
+#[test]
+fn switch_scrutinee_is_not_released_before_the_switch() {
+    let src = r#"enum Token {
+    Eof,
+    Number(Int),
+    Operator(String, Int)
+}
+fn Main(): Int {
+    let t = Token.Eof;
+    let a = switch (t) {
+    case .Eof: 0,
+    default: -1,
+    };
+    return a;
+}
+"#;
+    let m = optimize(compile(src));
+    let main = main_func(&m);
+    let mut saw_switch = false;
+    for block in &main.blocks {
+        if let lir::instr::Terminator::Switch { scrut, .. } = &block.term {
+            saw_switch = true;
+            for ins in &block.instrs {
+                if let Instr::Release { obj, .. } = ins {
+                    assert_ne!(obj, scrut, "scrutinee released before the switch reads it");
+                }
+            }
+        }
+    }
+    assert!(saw_switch, "switch lost in optimization");
+}
 
 #[test]
 fn field_load_temps_are_never_released() {

@@ -10,7 +10,7 @@ pub struct ModuleFile {
     pub path: PathBuf,
     pub key: String,
     pub kind: ModuleKind,
-    pub module: A::Module,
+    pub module: Arc<A::Module>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub struct FnLine {
 /// Module-path sources referenced by `import ... from "..."` and
 /// `export ... from "..."` decls. Native sources (`from native "lib"`)
 /// declare foreign functions locally and reference no file.
-pub fn module_sources(decls: &[A::Spanned<A::Decl>]) -> Vec<(&str, Span)> {
+pub fn module_sources(decls: &[Arc<A::Spanned<A::Decl>>]) -> Vec<(&str, Span)> {
     let mut out = Vec::new();
     for decl in decls {
         match &decl.node {
@@ -55,12 +55,7 @@ pub fn module_sources(decls: &[A::Spanned<A::Decl>]) -> Vec<(&str, Span)> {
 
 /// Local names declared by the named/default+named clause of a native import.
 pub fn native_import_locals(clause: &A::ImportClause) -> Vec<String> {
-    match clause {
-        A::ImportClause::Named(specs) | A::ImportClause::DefaultAndNamed(_, specs) => {
-            specs.iter().map(import_local_name).collect()
-        }
-        _ => Vec::new(),
-    }
+    native_import_locals_arc(clause).iter().map(|s| s.to_string()).collect()
 }
 
 /// Local names declared by the named clause of a runtime import. Runtime
@@ -138,7 +133,7 @@ fn package_label(path: &Path) -> String {
     if let Some(root) = project::find_project_root(start)
         && let Ok(Some(cfg)) = ProjectConfig::load_from_dir(&root)
     {
-        return cfg.name;
+        return cfg.name.clone();
     }
     start
         .file_name()
@@ -154,15 +149,32 @@ struct ExportEntry {
 }
 /// Local name bound by an import specifier for module-local use.
 pub fn import_local_name(spec: &A::ImportSpecifier) -> String {
+    import_local_name_arc(spec).to_string()
+}
+
+fn import_local_name_arc(spec: &A::ImportSpecifier) -> Arc<str> {
     if let Some(sig) = &spec.native_fn {
         return sig.alias.clone().unwrap_or_else(|| sig.name.clone());
     }
     spec.alias.clone().unwrap_or_else(|| spec.name.clone())
 }
 
+fn native_import_locals_arc(clause: &A::ImportClause) -> Vec<Arc<str>> {
+    match clause {
+        A::ImportClause::Named(specs) | A::ImportClause::DefaultAndNamed(_, specs) => {
+            specs.iter().map(import_local_name_arc).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn native_local_names_arc(sigs: &[A::NativeFnSig]) -> Vec<Arc<str>> {
+    sigs.iter().map(|s| s.alias.clone().unwrap_or_else(|| s.name.clone())).collect()
+}
+
 /// Local names declared by a native function signature list.
 pub fn native_local_names(sigs: &[A::NativeFnSig]) -> Vec<String> {
-    sigs.iter().map(|s| s.alias.clone().unwrap_or_else(|| s.name.clone())).collect()
+    native_local_names_arc(sigs).iter().map(|s| s.to_string()).collect()
 }
 
 /// True for decls erased during qualify-and-merge (module re-exports,
@@ -180,7 +192,7 @@ pub fn is_erasable_decl(decl: &A::Decl) -> bool {
 pub fn merged_decl_files(graph: &ModuleGraph) -> diagnostics::DeclFiles {
     let mut out = diagnostics::DeclFiles::new();
     for f in &graph.files {
-        for decl in &f.module.decls {
+        for decl in f.module.decls.iter() {
             if is_erasable_decl(&decl.node) {
                 continue;
             }
@@ -195,29 +207,40 @@ pub fn merged_decl_files(graph: &ModuleGraph) -> diagnostics::DeclFiles {
     out
 }
 
-fn line_col(src: &str, offset: u32) -> (u32, u32) {
-    let off = (offset as usize).min(src.len());
-    let head = &src[..off];
-    let line = head.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
-    let col = off as u32 - head.rfind('\n').map(|i| i as u32 + 1).unwrap_or(0) + 1;
-    (line, col)
+fn line_starts(src: &str) -> Vec<u32> {
+    let mut starts = vec![0u32];
+    for (i, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i as u32 + 1);
+        }
+    }
+    starts
 }
 
-pub fn fn_lines(graph: &ModuleGraph) -> BTreeMap<String, FnLine> {
+fn line_col_at(starts: &[u32], src_len: usize, offset: u32) -> (u32, u32) {
+    let off = offset.min(src_len as u32);
+    let idx = starts.partition_point(|&s| s <= off);
+    let line = idx.max(1) as u32;
+    let start = starts[line as usize - 1];
+    (line, off - start + 1)
+}
+
+pub fn fn_lines(graph: &ModuleGraph) -> BTreeMap<Arc<str>, FnLine> {
     let mut out = BTreeMap::new();
     for f in &graph.files {
         let src = std::fs::read_to_string(&f.path).unwrap_or_default();
-        let mangled = |name: &str| {
+        let starts = line_starts(&src);
+        let mangled = |name: &Arc<str>| {
             if f.key.is_empty() {
-                name.to_string()
+                Arc::clone(name)
             } else {
-                format!("{}.{}", f.key, name)
+                Arc::from(format!("{}.{}", f.key, name))
             }
         };
-        for decl in &f.module.decls {
+        for decl in f.module.decls.iter() {
             match &decl.node {
                 A::Decl::Fn(d) => {
-                    let (line, col) = line_col(&src, decl.span.start);
+                    let (line, col) = line_col_at(&starts, src.len(), decl.span.start);
                     out.insert(mangled(&d.name), FnLine { line, col });
                 }
                 A::Decl::Class { name, members, .. }
@@ -225,15 +248,17 @@ pub fn fn_lines(graph: &ModuleGraph) -> BTreeMap<String, FnLine> {
                     let cname = mangled(name);
                     for mem in members {
                         let key = match &mem.node {
-                            A::ClassMember::Method(m) => format!("{cname}.{}", m.name),
+                            A::ClassMember::Method(m) => Arc::from(format!("{cname}.{}", m.name)),
                             A::ClassMember::Init { .. } => {
-                                format!("{cname}.init")
+                                Arc::from(format!("{cname}.init"))
                             }
-                            A::ClassMember::Deinit(_) => format!("{cname}.deinit"),
-                            A::ClassMember::OnReload { .. } => format!("{cname}.onReload"),
+                            A::ClassMember::Deinit(_) => Arc::from(format!("{cname}.deinit")),
+                            A::ClassMember::OnReload { .. } => {
+                                Arc::from(format!("{cname}.onReload"))
+                            }
                             A::ClassMember::Field(_) => continue,
                         };
-                        let (line, col) = line_col(&src, mem.span.start);
+                        let (line, col) = line_col_at(&starts, src.len(), mem.span.start);
                         out.insert(key, FnLine { line, col });
                     }
                 }
@@ -242,6 +267,966 @@ pub fn fn_lines(graph: &ModuleGraph) -> BTreeMap<String, FnLine> {
         }
     }
     out
+}
+
+struct RefScan {
+    names: BTreeSet<Arc<str>>,
+    has_async: bool,
+    locals: Vec<BTreeSet<Arc<str>>>,
+    type_params: Vec<BTreeSet<Arc<str>>>,
+}
+
+impl Default for RefScan {
+    fn default() -> Self {
+        RefScan {
+            names: BTreeSet::new(),
+            has_async: false,
+            locals: Vec::new(),
+            type_params: Vec::new(),
+        }
+    }
+}
+
+impl RefScan {
+    fn add(&mut self, name: &str) {
+        self.names.insert(Arc::from(name));
+        if name.contains('.') {
+            for seg in name.split('.') {
+                self.names.insert(Arc::from(seg));
+            }
+        }
+    }
+
+    fn add_arc(&mut self, name: &Arc<str>) {
+        self.names.insert(name.clone());
+        if name.contains('.') {
+            for seg in name.split('.') {
+                self.names.insert(Arc::from(seg));
+            }
+        }
+    }
+
+    fn declare(&mut self, name: &Arc<str>) {
+        if let Some(top) = self.locals.last_mut() {
+            top.insert(name.clone());
+        }
+    }
+
+    fn in_locals(&self, name: &str) -> bool {
+        self.locals.iter().any(|s| s.contains(name))
+    }
+
+    fn in_type_params(&self, name: &str) -> bool {
+        self.type_params.iter().any(|s| s.contains(name))
+    }
+
+    fn scope<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.locals.push(BTreeSet::new());
+        let out = f(self);
+        self.locals.pop();
+        out
+    }
+
+    fn with_type_params<T>(&mut self, params: &[std::sync::Arc<str>], f: impl FnOnce(&mut Self) -> T) -> T {
+        self.type_params.push(params.iter().map(|p| p.clone()).collect());
+        let out = f(self);
+        self.type_params.pop();
+        out
+    }
+
+    fn pattern_binds(p: &A::Pattern, out: &mut Vec<Arc<str>>) {
+        match p {
+            A::Pattern::Enum { args, .. } => {
+                for a in args {
+                    match a {
+                        A::Pattern::Literal(e) => {
+                            if let A::Expr::Ident(n) = &e.node {
+                                out.push(n.clone());
+                            }
+                        }
+                        nested => Self::pattern_binds(nested, out),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn module(&mut self, module: &A::Module) {
+        for decl in module.decls.iter() {
+            self.decl(decl);
+        }
+    }
+
+    fn attrs(&mut self, attrs: &[A::Attr]) {
+        for attr in attrs {
+            for arg in &attr.args {
+                self.expr(arg);
+            }
+        }
+    }
+
+    fn decl(&mut self, decl: &A::Spanned<A::Decl>) {
+        match &decl.node {
+            A::Decl::Class { type_params, extends, with, members, attrs, .. } => {
+                self.attrs(attrs);
+                self.with_type_params(type_params, |scan| {
+                    if let Some(t) = extends {
+                        scan.ty(t);
+                    }
+                    for t in with {
+                        scan.ty(t);
+                    }
+                    for m in members {
+                        scan.member(m);
+                    }
+                });
+            }
+            A::Decl::Struct { type_params, members, attrs, .. } => {
+                self.attrs(attrs);
+                self.with_type_params(type_params, |scan| {
+                    for m in members {
+                        scan.member(m);
+                    }
+                });
+            }
+            A::Decl::Trait { members, .. } => {
+                for m in members {
+                    self.member(m);
+                }
+            }
+            A::Decl::Interface { type_params, members, .. } => {
+                self.with_type_params(type_params, |scan| {
+                    for m in members {
+                        scan.member(m);
+                    }
+                });
+            }
+            A::Decl::Extension { target, members, .. } => {
+                self.ty(target);
+                for m in members {
+                    self.member(m);
+                }
+            }
+            A::Decl::Enum { type_params, members, attrs, .. } => {
+                self.attrs(attrs);
+                self.with_type_params(type_params, |scan| {
+                    for m in members {
+                        for t in &m.payload {
+                            scan.ty(t);
+                        }
+                    }
+                });
+            }
+            A::Decl::Record { type_params, fields, .. } => {
+                self.with_type_params(type_params, |scan| {
+                    for f in fields {
+                        scan.ty(&f.ty);
+                    }
+                });
+            }
+            A::Decl::Fn(f) => self.func(f),
+            A::Decl::Const { ty, value, .. } => {
+                if let Some(t) = ty {
+                    self.ty(t);
+                }
+                self.expr(value);
+            }
+            A::Decl::Import(d) => {
+                match &d.clause {
+                    A::ImportClause::Named(specs) | A::ImportClause::DefaultAndNamed(_, specs) => {
+                        for spec in specs {
+                            self.add_arc(&spec.name);
+                            if let Some(alias) = &spec.alias {
+                                self.add_arc(alias);
+                            }
+                            if let Some(sig) = &spec.native_fn {
+                                self.native_sig(sig);
+                            }
+                        }
+                    }
+                    A::ImportClause::Default(name) => {
+                        self.add_arc(name);
+                    }
+                    A::ImportClause::Namespace(name) => {
+                        self.add_arc(name);
+                    }
+                    A::ImportClause::Star | A::ImportClause::SideEffect => {}
+                }
+            }
+            A::Decl::ExportFrom(d) => match &d.clause {
+                A::ExportClause::Named(specs) => {
+                    for spec in specs {
+                        self.add_arc(&spec.name);
+                        if let Some(alias) = &spec.alias {
+                            self.add_arc(alias);
+                        }
+                    }
+                }
+                A::ExportClause::All { alias } => {
+                    if let Some(alias) = alias {
+                        self.add_arc(alias);
+                    }
+                }
+                A::ExportClause::Native(sigs) => {
+                    for sig in sigs {
+                        self.native_sig(sig);
+                    }
+                }
+            },
+            A::Decl::ExportList(specs) => {
+                for spec in specs {
+                    self.add_arc(&spec.name);
+                    if let Some(alias) = &spec.alias {
+                        self.add_arc(alias);
+                    }
+                }
+            }
+            A::Decl::ExportDefault(d) => self.expr(&d.expr),
+            A::Decl::Stmt(s) => {
+                self.has_async = true;
+                self.stmt(s);
+            }
+        }
+    }
+
+    fn native_sig(&mut self, sig: &A::NativeFnSig) {
+        for p in &sig.params {
+            if let Some(t) = &p.ty {
+                self.ty(t);
+            }
+            if let Some(d) = &p.default {
+                self.expr(d);
+            }
+        }
+        if let Some(t) = &sig.ret {
+            self.ty(t);
+        }
+    }
+
+    fn member(&mut self, m: &A::Spanned<A::ClassMember>) {
+        match &m.node {
+            A::ClassMember::Field(f) => {
+                self.attrs(&f.attrs);
+                if let Some(t) = &f.ty {
+                    self.ty(t);
+                }
+                if let Some(v) = &f.value {
+                    self.expr(v);
+                }
+            }
+            A::ClassMember::Method(f) => self.func(f),
+            A::ClassMember::Init { params, body } | A::ClassMember::OnReload { params, body } => {
+                self.scope(|scan| {
+                    for p in params {
+                        scan.param_decl(p);
+                    }
+                    scan.block(body);
+                });
+            }
+            A::ClassMember::Deinit(b) => self.block(b),
+        }
+    }
+
+    fn param(&mut self, p: &A::Param) {
+        if let Some(t) = &p.ty {
+            self.ty(t);
+        }
+        if let Some(d) = &p.default {
+            self.expr(d);
+        }
+    }
+
+    fn param_decl(&mut self, p: &A::Param) {
+        self.param(p);
+        self.declare(&p.name);
+    }
+
+    fn func(&mut self, f: &A::FnDecl) {
+        if f.is_async {
+            self.has_async = true;
+        }
+        self.attrs(&f.attrs);
+        self.with_type_params(&f.type_params, |scan| {
+            for p in &f.params {
+                if let Some(t) = &p.ty {
+                    scan.ty(t);
+                }
+            }
+            if let Some(t) = &f.ret {
+                scan.ty(t);
+            }
+            scan.scope(|scan| {
+                for p in &f.params {
+                    scan.declare(&p.name);
+                }
+                for p in &f.params {
+                    if let Some(d) = &p.default {
+                        scan.expr(d);
+                    }
+                }
+                match &f.body {
+                    A::FnBody::Block(b) => scan.block(b),
+                    A::FnBody::Expr(e) => scan.expr(e),
+                }
+            });
+        });
+    }
+
+    fn ty(&mut self, t: &A::Type) {
+        for seg in &t.path {
+            if !self.in_type_params(seg) {
+                self.add_arc(seg);
+            }
+        }
+        for a in &t.args {
+            self.ty(a);
+        }
+        if let Some(sig) = &t.fn_sig {
+            for p in &sig.params {
+                self.ty(p);
+            }
+            if let Some(r) = &sig.ret {
+                self.ty(r);
+            }
+        }
+        for x in &t.tuple {
+            self.ty(x);
+        }
+        for x in &t.union {
+            self.ty(x);
+        }
+    }
+
+    fn block(&mut self, b: &A::Block) {
+        self.scope(|scan| {
+            for s in &b.stmts {
+                scan.stmt(s);
+            }
+        });
+    }
+
+    fn stmt(&mut self, s: &A::Spanned<A::Stmt>) {
+        match &s.node {
+            A::Stmt::Var { ty, value, name, .. } => {
+                if let Some(t) = ty {
+                    self.ty(t);
+                }
+                self.expr(value);
+                self.declare(name);
+            }
+            A::Stmt::DestructureTuple { names, ty, value } => {
+                if let Some(t) = ty {
+                    self.ty(t);
+                }
+                self.expr(value);
+                for n in names {
+                    self.declare(n);
+                }
+            }
+            A::Stmt::DestructureRecord { fields, rest, value } => {
+                self.expr(value);
+                for (_, local) in fields {
+                    self.declare(local);
+                }
+                if let Some(r) = rest {
+                    self.declare(r);
+                }
+            }
+            A::Stmt::DestructureArray { names, rest, value } => {
+                self.expr(value);
+                for n in names.iter().chain(rest.iter()) {
+                    self.declare(n);
+                }
+            }
+            A::Stmt::Assign { target, value, .. } => {
+                self.expr(target);
+                self.expr(value);
+            }
+            A::Stmt::Expr(e) => self.expr(e),
+            A::Stmt::If { cond, then, otherwise } => {
+                match cond {
+                    A::IfCond::Expr(e) => {
+                        self.expr(e);
+                        if let A::Expr::Is { base, .. } = &e.node
+                            && let A::Expr::Ident(n) = &base.node
+                        {
+                            let name = n.clone();
+                            self.scope(|scan| {
+                                scan.declare(&name);
+                                scan.block(then);
+                            });
+                            if let Some(el) = otherwise {
+                                match el {
+                                    A::Else::Block(b) => self.block(b),
+                                    A::Else::If(s) => self.stmt(s),
+                                }
+                            }
+                            return;
+                        }
+                        self.block(then);
+                    }
+                    A::IfCond::Let { name, value } => {
+                        self.expr(value);
+                        self.scope(|scan| {
+                            scan.declare(name);
+                            scan.block(then);
+                        });
+                    }
+                }
+                if let Some(el) = otherwise {
+                    match el {
+                        A::Else::Block(b) => self.block(b),
+                        A::Else::If(s) => self.stmt(s),
+                    }
+                }
+            }
+            A::Stmt::For { binding, iter, body } => {
+                self.expr(iter);
+                let names: Vec<Arc<str>> = match binding {
+                    A::ForBinding::One(n) => vec![n.clone()],
+                    A::ForBinding::Many(ns) => ns.iter().map(|n| n.clone()).collect(),
+                };
+                self.scope(|scan| {
+                    for n in &names {
+                        scan.declare(n);
+                    }
+                    scan.block(body);
+                });
+            }
+            A::Stmt::While { cond, body } => {
+                self.expr(cond);
+                self.block(body);
+            }
+            A::Stmt::DoWhile { body, cond } => {
+                self.block(body);
+                self.expr(cond);
+            }
+            A::Stmt::Switch { scrutinee, cases, default } => {
+                self.expr(scrutinee);
+                let narrow = match &scrutinee.node {
+                    A::Expr::Ident(n) => Some(n.clone()),
+                    _ => None,
+                };
+                for c in cases {
+                    let mut binds = Vec::new();
+                    Self::pattern_binds(&c.pattern, &mut binds);
+                    let is_pat = matches!(&c.pattern, A::Pattern::Is(_));
+                    if is_pat {
+                        if let A::Pattern::Is(t) = &c.pattern {
+                            self.ty(t);
+                        }
+                        if let Some(n) = &narrow {
+                            binds.push(n.clone());
+                        }
+                    }
+                    self.scope(|scan| {
+                        for b in &binds {
+                            scan.declare(b);
+                        }
+                        if !is_pat {
+                            scan.pattern_uses(&c.pattern, &binds);
+                        }
+                        if let Some(g) = &c.guard {
+                            scan.expr(g);
+                        }
+                        for st in &c.body {
+                            scan.stmt(st);
+                        }
+                    });
+                }
+                if let Some(stmts) = default {
+                    self.scope(|scan| {
+                        for st in stmts {
+                            scan.stmt(st);
+                        }
+                    });
+                }
+            }
+            A::Stmt::Return(e) | A::Stmt::Throw(e) => {
+                if let Some(e) = e {
+                    self.expr(e);
+                }
+            }
+            A::Stmt::Assert(e) => self.expr(e),
+            A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => self.block(b),
+            A::Stmt::Guard { name, value, otherwise } => {
+                self.expr(value);
+                self.declare(name);
+                self.block(otherwise);
+            }
+            A::Stmt::Try { body, catch, finally } => {
+                self.block(body);
+                if let Some((name, b)) = catch {
+                    self.scope(|scan| {
+                        scan.declare(name);
+                        scan.block(b);
+                    });
+                }
+                if let Some(b) = finally {
+                    self.block(b);
+                }
+            }
+            A::Stmt::Slot { body, .. } => self.block(body),
+            A::Stmt::Spread { value, .. } => self.expr(value),
+            A::Stmt::Break
+            | A::Stmt::Continue
+            | A::Stmt::Fallthrough
+            | A::Stmt::Pass
+            | A::Stmt::Empty => {}
+        }
+    }
+
+    fn pattern_uses(&mut self, p: &A::Pattern, bound: &[Arc<str>]) {
+        match p {
+            A::Pattern::Literal(e) => {
+                if let A::Expr::Ident(n) = &e.node {
+                    if bound.iter().any(|b| &**b == &**n) {
+                        return;
+                    }
+                }
+                self.expr(e);
+            }
+            A::Pattern::Range { lo, hi, .. } => {
+                self.expr(lo);
+                self.expr(hi);
+            }
+            A::Pattern::Enum { path, args } => {
+                for seg in path {
+                    self.add_arc(seg);
+                }
+                for a in args {
+                    self.pattern_uses(a, bound);
+                }
+            }
+            A::Pattern::Is(t) => self.ty(t),
+            A::Pattern::Wildcard => {}
+        }
+    }
+
+    fn expr(&mut self, e: &A::Spanned<A::Expr>) {
+        match &e.node {
+            A::Expr::Ident(n) => {
+                if !self.in_locals(n) {
+                    self.add_arc(n);
+                    if &**n == "rnx" {
+                        self.add("RnxHost");
+                    }
+                }
+            }
+            A::Expr::This
+            | A::Expr::Super
+            | A::Expr::Bool(_)
+            | A::Expr::Null
+            | A::Expr::Int(_)
+            | A::Expr::UInt(_)
+            | A::Expr::Float(_)
+            | A::Expr::Bytes(_) => {}
+            A::Expr::Interp(parts) => {
+                for part in parts {
+                    if let A::InterpPart::Expr(x) = part {
+                        self.expr(x);
+                    }
+                }
+            }
+            A::Expr::Array(items) => {
+                for i in items {
+                    self.expr(&i.expr);
+                }
+            }
+            A::Expr::Record(fields) => {
+                for x in fields {
+                    self.expr(x.value());
+                }
+            }
+            A::Expr::MapLiteral(entries) => {
+                for x in entries {
+                    self.expr(x.value());
+                }
+            }
+            A::Expr::Binary { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            A::Expr::Unary { rhs, .. } => self.expr(rhs),
+            A::Expr::Postfix { expr, .. } => self.expr(expr),
+            A::Expr::Ternary { cond, then, otherwise } => {
+                self.expr(cond);
+                self.expr(then);
+                self.expr(otherwise);
+            }
+            A::Expr::Coalesce { lhs, rhs } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            A::Expr::OptChain { base, field } => {
+                self.expr(base);
+                self.add_arc(field);
+            }
+            A::Expr::OptCall { base, field, args } => {
+                self.expr(base);
+                self.add_arc(field);
+                for a in args {
+                    self.expr(&a.value);
+                }
+            }
+            A::Expr::Range { lo, hi, .. } => {
+                self.expr(lo);
+                self.expr(hi);
+            }
+            A::Expr::Call { callee, type_args, args, trailing } => {
+                self.expr(callee);
+                for t in type_args {
+                    self.ty(t);
+                }
+                for a in args {
+                    self.expr(&a.value);
+                }
+                if let Some(b) = trailing {
+                    self.block(b);
+                }
+            }
+            A::Expr::New { target, type_args, args } => {
+                self.add_arc(target);
+                for t in type_args {
+                    self.ty(t);
+                }
+                for a in args {
+                    self.expr(&a.value);
+                }
+            }
+            A::Expr::Index { base, index } => {
+                self.expr(base);
+                self.expr(index);
+            }
+            A::Expr::Member { base, field } => {
+                self.expr(base);
+                self.add_arc(field);
+            }
+            A::Expr::Cast { expr, ty } => {
+                self.expr(expr);
+                self.ty(ty);
+            }
+            A::Expr::Is { base, target } => {
+                self.expr(base);
+                self.ty(target);
+            }
+            A::Expr::ImplicitMember(names) => {
+                for n in names {
+                    self.add_arc(n);
+                }
+            }
+            A::Expr::Macro { name, args, .. } => {
+                self.add(name.strip_suffix('!').unwrap_or(name));
+                for a in args {
+                    self.expr(a);
+                }
+            }
+            A::Expr::Closure { is_async, params, ret, body, .. } => {
+                if *is_async {
+                    self.has_async = true;
+                }
+                for p in params {
+                    if let Some(t) = &p.ty {
+                        self.ty(t);
+                    }
+                }
+                if let Some(t) = ret {
+                    self.ty(t);
+                }
+                self.scope(|scan| {
+                    for p in params {
+                        scan.declare(&p.name);
+                    }
+                    for p in params {
+                        if let Some(d) = &p.default {
+                            scan.expr(d);
+                        }
+                    }
+                    match body {
+                        A::FnBody::Block(b) => scan.block(b),
+                        A::FnBody::Expr(x) => scan.expr(x),
+                    }
+                });
+            }
+            A::Expr::UnsafeBlock(b) => self.block(b),
+            A::Expr::Await(inner) => {
+                self.has_async = true;
+                self.expr(inner);
+            }
+            A::Expr::Propagate(inner) => self.expr(inner),
+            A::Expr::Tuple(items) => {
+                for i in items {
+                    self.expr(i);
+                }
+            }
+            A::Expr::TupleGet { base, .. } => self.expr(base),
+            A::Expr::Switch { scrutinee, cases, default } => {
+                self.expr(scrutinee);
+                let narrow = match &scrutinee.node {
+                    A::Expr::Ident(n) => Some(n.clone()),
+                    _ => None,
+                };
+                for c in cases {
+                    let mut binds = Vec::new();
+                    Self::pattern_binds(&c.pattern, &mut binds);
+                    let is_pat = matches!(&c.pattern, A::Pattern::Is(_));
+                    if is_pat {
+                        if let A::Pattern::Is(t) = &c.pattern {
+                            self.ty(t);
+                        }
+                        if let Some(n) = &narrow {
+                            binds.push(n.clone());
+                        }
+                    }
+                    self.scope(|scan| {
+                        for b in &binds {
+                            scan.declare(b);
+                        }
+                        if !is_pat {
+                            scan.pattern_uses(&c.pattern, &binds);
+                        }
+                        if let Some(g) = &c.guard {
+                            scan.expr(g);
+                        }
+                        match &c.body {
+                            A::SwitchExprBody::Expr(x) => scan.expr(x),
+                            A::SwitchExprBody::Block(b) => scan.block(b),
+                        }
+                    });
+                }
+                if let Some(d) = default {
+                    self.scope(|scan| match d {
+                        A::SwitchExprBody::Expr(x) => scan.expr(x),
+                        A::SwitchExprBody::Block(b) => scan.block(b),
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct PreludeTarget {
+    rest: String,
+    names: BTreeSet<Arc<str>>,
+    keep: bool,
+}
+
+fn prelude_targets(prelude: &A::Module) -> Vec<PreludeTarget> {
+    let mut out: Vec<PreludeTarget> = Vec::new();
+    for decl in prelude.decls.iter() {
+        let A::Decl::ExportFrom(d) = &decl.node else { continue };
+        let A::ImportSource::Module(source) = &d.source else { continue };
+        if !is_std_spec(source) {
+            continue;
+        }
+        let rest = std_rest(source).to_string();
+        if rest.is_empty() {
+            continue;
+        }
+        let mut names: BTreeSet<Arc<str>> = BTreeSet::new();
+        let mut keep = false;
+        match &d.clause {
+            A::ExportClause::Named(specs) => {
+                for spec in specs {
+                    names.insert(spec.name.clone());
+                    if let Some(alias) = &spec.alias {
+                        names.insert(alias.clone());
+                    }
+                }
+            }
+            A::ExportClause::All { alias } => match alias {
+                Some(ns) => {
+                    names.insert(ns.clone());
+                }
+                None => {
+                    keep = true;
+                }
+            },
+            A::ExportClause::Native(_) => {
+                keep = true;
+            }
+        }
+        if let Some(existing) = out.iter_mut().find(|t| t.rest == rest) {
+            existing.names.extend(names);
+            existing.keep |= keep;
+        } else {
+            out.push(PreludeTarget { rest, names, keep });
+        }
+    }
+    out
+}
+
+fn is_core_catalog_name(name: &str) -> bool {
+    is_foundation_type_name(name)
+        || matches!(name, "Map" | "Set" | "Error" | "Result" | "Iterator" | "Iterable" | "ArrayIter")
+}
+
+fn target_always_kept(
+    target: &PreludeTarget,
+    scan: &RefScan,
+    force_keep: &BTreeSet<String>,
+) -> bool {
+    if target.keep || target.rest == "prelude" {
+        return true;
+    }
+    // Callers that synthesize prelude references after `resolve_owned`
+    // pass those rests here: the CLI test and bench harnesses synthesize
+    // `std.io.println` calls (frontend/src/bench.rs, frontend/src/harness.rs),
+    // and the REPL base module must keep `@std/io` for later evals that
+    // reference `println!` without an import. Plain builds pass an empty
+    // set and prune `io` when nothing references it.
+    if force_keep.contains(&target.rest) {
+        return true;
+    }
+    // Desugar and async lowering synthesize `std.prelude.*` foundation types
+    // (Int, Void, Any) whether or not the program names them.
+    if target.names.iter().any(|n| is_core_catalog_name(n)) {
+        return true;
+    }
+    if target.names.iter().any(|n| scan.names.contains(n)) {
+        return true;
+    }
+    scan.has_async
+        && target
+            .names
+            .iter()
+            .any(|n| matches!(&**n, "Promise" | "PromiseWithResolvers" | "PromiseResult"))
+}
+
+fn compute_prelude_prune(
+    prelude: &A::Module,
+    seed: &[(PathBuf, Arc<A::Module>)],
+    load_std: &dyn Fn(&str) -> Option<Arc<A::Module>>,
+    force_keep: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let targets = prelude_targets(prelude);
+    if targets.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut scan = RefScan::default();
+    let mut required: BTreeSet<String> = BTreeSet::new();
+    for (path, module) in seed {
+        scan.module(module);
+        if is_virtual(path) {
+            let rest = std_submodule(path);
+            if !rest.is_empty() {
+                required.insert(rest);
+            }
+        }
+        for (spec, _) in module_sources(&module.decls) {
+            if is_std_spec(spec) {
+                let r = std_rest(spec);
+                if !r.is_empty() {
+                    required.insert(r.to_string());
+                }
+            }
+        }
+    }
+    let mut scanned: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut changed = false;
+        for target in &targets {
+            if !required.contains(&target.rest) && target_always_kept(target, &scan, force_keep) {
+                required.insert(target.rest.clone());
+                changed = true;
+            }
+        }
+        let pending: Vec<String> = required.difference(&scanned).cloned().collect();
+        if pending.is_empty() && !changed {
+            break;
+        }
+        for rest in pending {
+            scanned.insert(rest.clone());
+            if rest == "prelude" {
+                continue;
+            }
+            if let Some(module) = load_std(&rest) {
+                scan.module(&module);
+                for (spec, _) in module_sources(&module.decls) {
+                    if is_std_spec(spec) {
+                        let r = std_rest(spec);
+                        if !r.is_empty() && required.insert(r.to_string()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    targets
+        .iter()
+        .filter(|t| !t.keep && !required.contains(&t.rest))
+        .map(|t| t.rest.clone())
+        .collect()
+}
+
+fn strip_pruned_prelude_decls(module: &mut A::Module, pruned: &BTreeSet<String>) {
+    if pruned.is_empty() {
+        return;
+    }
+    let mut decls = module.decls.to_vec();
+    decls.retain(|decl| match &decl.node {
+        A::Decl::ExportFrom(d) => match &d.source {
+            A::ImportSource::Module(source) => {
+                !(is_std_spec(source) && pruned.contains(std_rest(source)))
+            }
+            _ => true,
+        },
+        _ => true,
+    });
+    module.decls = Arc::from(decls);
+}
+
+fn take_decls(file: &mut ModuleFile) -> Vec<Arc<A::Spanned<A::Decl>>> {
+    if let Some(module) = Arc::get_mut(&mut file.module) {
+        let taken = std::mem::take(&mut module.decls);
+        taken.to_vec()
+    } else {
+        let mut decls = Vec::with_capacity(file.module.decls.len());
+        for decl in file.module.decls.iter() {
+            if is_erasable_decl(&decl.node) {
+                if matches!(&decl.node, A::Decl::ExportDefault(_)) {
+                    decls.push(decl.clone());
+                }
+                continue;
+            }
+            decls.push(decl.clone());
+        }
+        decls
+    }
+}
+
+fn take_inner_attrs(file: &mut ModuleFile) -> Arc<[A::Attr]> {
+    if let Some(module) = Arc::get_mut(&mut file.module) {
+        std::mem::take(&mut module.inner_attrs)
+    } else {
+        file.module.inner_attrs.clone()
+    }
+}
+
+fn take_docs(file: &mut ModuleFile) -> Arc<str> {
+    if let Some(module) = Arc::get_mut(&mut file.module) {
+        std::mem::take(&mut module.docs)
+    } else {
+        file.module.docs.clone()
+    }
+}
+
+fn take_warnings(file: &mut ModuleFile) -> Arc<[Diagnostic]> {
+    if let Some(module) = Arc::get_mut(&mut file.module) {
+        std::mem::take(&mut module.warnings)
+    } else {
+        file.module.warnings.clone()
+    }
+}
+
+fn load_prelude_module() -> Result<Arc<A::Module>, Diagnostic> {
+    let src = match selected_prelude() {
+        Some((_, src)) => src,
+        None => load_std_module_source("prelude")?,
+    };
+    parse_cached_one_at(Path::new(PRELUDE_SPEC), &src)
 }
 
 impl ModuleGraph {
@@ -259,59 +1244,272 @@ impl ModuleGraph {
     }
 
     pub fn from_source_graph(src: &str) -> Result<ModuleGraph, Diagnostic> {
+        Self::from_source_graph_with_keep(src, &BTreeSet::new())
+    }
+
+    pub fn from_source_graph_with_keep(
+        src: &str,
+        force_keep: &BTreeSet<String>,
+    ) -> Result<ModuleGraph, Diagnostic> {
         let project = std_project_ctx()?;
         let (project_root, cfg) = match &project {
-            Some((root, cfg)) => (Some(root.as_path()), Some(cfg)),
+            Some((root, cfg)) => (Some(root.as_path()), Some(&**cfg)),
             None => (None, None),
         };
         prepare_prelude(project_root, cfg)?;
-        let user = crate::parser::Parser::parse_module(src)?;
+        let mut user = crate::parser::Parser::parse_module(src)?;
+        if crate::data_import::has_data_imports(&user) {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let confinement = project_root.unwrap_or(cwd.as_path());
+            let importer = cwd.join("main.rnx");
+            crate::data_import::synthesize_data_imports(&mut user, &importer, Some(confinement))
+                .map_err(|errs| {
+                    errs.into_iter().next().unwrap_or_else(|| {
+                        Diagnostic::new(Code::E108, "data import failed")
+                    })
+                })?;
+        }
         let root = PathBuf::from("inline/main.rnx");
-        let mut files = vec![ModuleFile { path: root.clone(), key: String::new(), kind: ModuleKind::Entry, module: user }];
+        let user_arc = Arc::new(user);
+        let mut files = vec![ModuleFile { path: root.clone(), key: String::new(), kind: ModuleKind::Entry, module: Arc::clone(&user_arc) }];
+        let mut file_paths: BTreeSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
         let mut queue: Vec<String> = Vec::new();
-        for (spec, _) in module_sources(&files[0].module.decls) {
+        let mut queued: BTreeSet<String> = BTreeSet::new();
+        for (spec, _) in module_sources(&user_arc.decls) {
             if is_std_spec(spec) {
                 let rest = std_rest(spec);
-                if !rest.is_empty() && !queue.iter().any(|n| n == rest) {
+                if !rest.is_empty() && !queued.contains(rest) {
+                    queued.insert(rest.to_string());
                     queue.push(rest.to_string());
                 }
             }
         }
-        if !queue.iter().any(|n| n == "prelude") {
+        if !queued.contains("prelude") {
+            queued.insert("prelude".to_string());
             queue.push("prelude".to_string());
         }
-        while let Some(name) = queue.pop() {
-            if files.iter().any(|f| f.path == PathBuf::from(format!("@std/{name}"))) {
-                continue;
-            }
-            let src = if name == "prelude" {
+        let prelude_arc = load_prelude_module()?;
+        let seed = vec![(root.clone(), Arc::clone(&user_arc))];
+        let loader = |rest: &str| -> Option<Arc<A::Module>> {
+            let src = if rest == "prelude" {
                 match selected_prelude() {
-                    Some((_, src)) => src,
-                    None => load_std_module_source(&name)?,
+                    Some((_, s)) => s,
+                    None => load_std_module_source(rest).ok()?,
                 }
             } else {
-                load_std_module_source(&name)?
+                load_std_module_source(rest).ok()?
             };
-            let module = parse_cached_one(&src)?;
+            parse_cached_one_at(Path::new(&format!("@std/{rest}")), &src).ok()
+        };
+        let pruned = compute_prelude_prune(&prelude_arc, &seed, &loader, force_keep);
+        while let Some(name) = queue.pop() {
+            queued.remove(&name);
+            if name != "prelude" && pruned.contains(&name) {
+                continue;
+            }
+            let path = PathBuf::from(format!("@std/{name}"));
+            if file_paths.contains(&path) {
+                continue;
+            }
+            let module = if name == "prelude" {
+                let mut m = (*prelude_arc).clone();
+                strip_pruned_prelude_decls(&mut m, &pruned);
+                Arc::new(m)
+            } else {
+                let src = load_std_module_source(&name)?;
+                parse_cached_one_at(Path::new(&format!("@std/{name}")), &src)?
+            };
             for (spec, _) in module_sources(&module.decls) {
                 if is_std_spec(spec) {
                     let rest = std_rest(spec);
-                    if !files.iter().any(|f| f.path == PathBuf::from(format!("@std/{rest}")))
-                        && !queue.iter().any(|n| n == rest)
-                        && !rest.is_empty()
+                    if !rest.is_empty()
+                        && !file_paths.contains(&PathBuf::from(format!("@std/{rest}")))
+                        && !queued.contains(rest)
                     {
+                        queued.insert(rest.to_string());
                         queue.push(rest.to_string());
                     }
                 }
             }
+            file_paths.insert(path.clone());
             files.push(ModuleFile {
-                path: PathBuf::from(format!("@std/{name}")),
+                path,
                 key: format!("std.{}", name.replace('/', ".")),
                 kind: ModuleKind::Imported,
                 module,
             });
         }
         Ok(ModuleGraph { root, files })
+    }
+
+    pub fn from_sources_graph(
+        base: &Path,
+        entry: &Path,
+        sources: Vec<(PathBuf, String)>,
+    ) -> Result<ModuleGraph, Diagnostic> {
+        Self::from_sources_graph_with_keep(base, entry, sources, &BTreeSet::new())
+    }
+
+    pub fn from_sources_graph_with_keep(
+        base: &Path,
+        entry: &Path,
+        sources: Vec<(PathBuf, String)>,
+        force_keep: &BTreeSet<String>,
+    ) -> Result<ModuleGraph, Diagnostic> {
+        let mut modules = Vec::with_capacity(sources.len());
+        for (path, src) in sources {
+            let module = match parse_cached_at(&path, &src) {
+                Ok(module) => module,
+                Err(_) => {
+                    return Err(crate::parser::Parser::parse_module(&src)
+                        .err()
+                        .unwrap_or_else(|| Diagnostic::new(Code::E108, "parse failed")));
+                }
+            };
+            modules.push((path, module));
+        }
+        Self::from_arc_parsed_graph_with_keep(base, entry, modules, force_keep)
+    }
+
+    pub fn from_parsed_graph(
+        base: &Path,
+        entry: &Path,
+        modules: Vec<(PathBuf, A::Module)>,
+    ) -> Result<ModuleGraph, Diagnostic> {
+        Self::from_parsed_graph_with_keep(base, entry, modules, &BTreeSet::new())
+    }
+
+    pub fn from_parsed_graph_with_keep(
+        base: &Path,
+        entry: &Path,
+        modules: Vec<(PathBuf, A::Module)>,
+        force_keep: &BTreeSet<String>,
+    ) -> Result<ModuleGraph, Diagnostic> {
+        let modules: Vec<(PathBuf, Arc<A::Module>)> =
+            modules.into_iter().map(|(path, module)| (path, Arc::new(module))).collect();
+        Self::from_arc_parsed_graph_with_keep(base, entry, modules, force_keep)
+    }
+
+    fn from_arc_parsed_graph_with_keep(
+        base: &Path,
+        entry: &Path,
+        modules: Vec<(PathBuf, Arc<A::Module>)>,
+        force_keep: &BTreeSet<String>,
+    ) -> Result<ModuleGraph, Diagnostic> {
+        let mut provided: BTreeMap<PathBuf, Arc<A::Module>> = BTreeMap::new();
+        for (path, module) in modules {
+            provided.entry(path).or_insert(module);
+        }
+        if !provided.contains_key(entry) {
+            return Err(Diagnostic::new(
+                Code::E108,
+                format!("entry module `{}` was not provided", entry.display()),
+            ));
+        }
+        let entry_ctx = package_ctx_of(entry)?;
+        let want_prelude = if cfg!(target_arch = "wasm32") {
+            crate::stdvfs::std_source("prelude").is_some()
+        } else {
+            true
+        };
+        if want_prelude {
+            let (entry_root, cfg) = match &entry_ctx {
+                Some((r, cfg)) => (Some(r.as_path()), Some(&**cfg)),
+                None => (None, None),
+            };
+            prepare_prelude(entry_root, cfg)?;
+        }
+        let entry_root = entry_ctx.map(|(r, _)| r);
+        let backend = MemoryBackend { provided };
+        let mut order: Vec<ModuleFile> = Vec::new();
+        let mut state: BTreeMap<PathBuf, u8> = BTreeMap::new();
+        let mut stack: Vec<PathBuf> = Vec::new();
+        if let Some(r) = entry_root.clone() {
+            stack.push(r);
+        }
+        let mut parse_errors: Vec<Diagnostic> = Vec::new();
+        let mut edge_log: Vec<LoggedEdge> = Vec::new();
+        visit_impl(
+            entry,
+            base,
+            entry,
+            entry_root.as_ref(),
+            &mut state,
+            &mut order,
+            &mut stack,
+            &mut parse_errors,
+            &mut edge_log,
+            &backend,
+            None,
+        )?;
+        if want_prelude {
+            let prelude = selected_prelude()
+                .map(|(spec, _)| prelude_virtual_path(&spec))
+                .unwrap_or_else(|| PathBuf::from(PRELUDE_SPEC));
+            let pruned = if parse_errors.is_empty() {
+                match load_prelude_module() {
+                    Ok(prelude_module) => {
+                        let seed: Vec<(PathBuf, Arc<A::Module>)> = order
+                            .iter()
+                            .map(|f| (f.path.clone(), Arc::clone(&f.module)))
+                            .collect();
+                        let loader = |rest: &str| -> Option<Arc<A::Module>> {
+                            match backend.load(Path::new(&format!("@std/{rest}"))) {
+                                LoadResult::Ready(m) => Some(m),
+                                _ => None,
+                            }
+                        };
+                        compute_prelude_prune(&prelude_module, &seed, &loader, force_keep)
+                    }
+                    Err(_) => BTreeSet::new(),
+                }
+            } else {
+                BTreeSet::new()
+            };
+            visit_impl(
+                &prelude,
+                base,
+                entry,
+                entry_root.as_ref(),
+                &mut state,
+                &mut order,
+                &mut stack,
+                &mut parse_errors,
+                &mut edge_log,
+                &backend,
+                Some((prelude.as_path(), &pruned)),
+            )?;
+        }
+        if parse_errors.is_empty() {
+            Ok(ModuleGraph { root: entry.to_path_buf(), files: order })
+        } else {
+            Err(parse_errors.remove(0))
+        }
+    }
+
+    fn syntactic_relative_target(&self, from: &Path, source: &str) -> Option<PathBuf> {
+        if !source.starts_with('.') {
+            return None;
+        }
+        let candidates = relative_candidates(from, source);
+        for cand in &candidates {
+            if let Some(f) = self.files.iter().find(|f| &f.path == cand) {
+                return Some(f.path.clone());
+            }
+        }
+        for cand in &candidates {
+            if let Some(f) = self.files.iter().find(|f| normalize_lexical(&f.path) == *cand) {
+                return Some(f.path.clone());
+            }
+        }
+        None
+    }
+
+    fn resolve_in_graph(&self, from: &Path, source: &str) -> Result<PathBuf, Diagnostic> {
+        if let Some(hit) = self.syntactic_relative_target(from, source) {
+            return Ok(hit);
+        }
+        resolve_source(from, Path::new("."), source)
     }
 
     pub fn build(root: &Path) -> Result<ModuleGraph, Diagnostic> {        ModuleGraph::build_with_extra(root, &[])
@@ -329,19 +1527,28 @@ impl ModuleGraph {
         root: &Path,
         extra: &[PathBuf],
     ) -> Result<ModuleGraph, Vec<Diagnostic>> {
-        Self::build_collecting_extra_inner(root, extra, false)
+        Self::build_collecting_extra_with_keep(root, extra, &BTreeSet::new())
+    }
+
+    pub fn build_collecting_extra_with_keep(
+        root: &Path,
+        extra: &[PathBuf],
+        force_keep: &BTreeSet<String>,
+    ) -> Result<ModuleGraph, Vec<Diagnostic>> {
+        Self::build_collecting_extra_inner(root, extra, false, force_keep)
     }
 
     pub fn build_collecting_reuse_deps(
         root: &Path,
     ) -> Result<ModuleGraph, Vec<Diagnostic>> {
-        Self::build_collecting_extra_inner(root, &[], true)
+        Self::build_collecting_extra_inner(root, &[], true, &BTreeSet::new())
     }
 
     fn build_collecting_extra_inner(
         root: &Path,
         extra: &[PathBuf],
         reuse_deps: bool,
+        force_keep: &BTreeSet<String>,
     ) -> Result<ModuleGraph, Vec<Diagnostic>> {
         let trace = std::env::var_os("RNX_DEV_TRACE").is_some();
         let mut step = trace.then(std::time::Instant::now);
@@ -359,7 +1566,7 @@ impl ModuleGraph {
         };
         if want_prelude {
             let (entry_root, cfg) = match &entry_ctx {
-                Some((r, cfg)) => (Some(r.as_path()), Some(cfg)),
+                Some((r, cfg)) => (Some(r.as_path()), Some(&**cfg)),
                 None => (None, None),
             };
             prepare_prelude(entry_root, cfg).map_err(|e| vec![e])?;
@@ -395,27 +1602,10 @@ impl ModuleGraph {
             &mut stack,
             &mut parse_errors,
             &mut edge_log,
+            None,
         )
         .map_err(|e| vec![e])?;
         trace_step(&mut step, "graph visit entry");
-        if want_prelude {
-            let prelude = selected_prelude()
-                .map(|(spec, _)| prelude_virtual_path(&spec))
-                .unwrap_or_else(|| PathBuf::from(PRELUDE_SPEC));
-            visit(
-                &prelude,
-                &base,
-                &root,
-                entry_root.as_ref(),
-                &mut state,
-                &mut order,
-                &mut stack,
-                &mut parse_errors,
-                &mut edge_log,
-            )
-            .map_err(|e| vec![e])?;
-        }
-        trace_step(&mut step, "graph visit prelude");
         let mut extras: Vec<PathBuf> = Vec::new();
         for e in extra {
             match canonical(e) {
@@ -441,9 +1631,49 @@ impl ModuleGraph {
                 &mut stack,
                 &mut parse_errors,
                 &mut edge_log,
+                None,
             )
             .map_err(|e| vec![e])?;
         }
+        if want_prelude {
+            let prelude = selected_prelude()
+                .map(|(spec, _)| prelude_virtual_path(&spec))
+                .unwrap_or_else(|| PathBuf::from(PRELUDE_SPEC));
+            let pruned = if parse_errors.is_empty() {
+                match load_prelude_module() {
+                    Ok(prelude_module) => {
+                        let seed: Vec<(PathBuf, Arc<A::Module>)> = order
+                            .iter()
+                            .map(|f| (f.path.clone(), Arc::clone(&f.module)))
+                            .collect();
+                        let loader = |rest: &str| -> Option<Arc<A::Module>> {
+                            match LiveBackend.load(Path::new(&format!("@std/{rest}"))) {
+                                LoadResult::Ready(m) => Some(m),
+                                _ => None,
+                            }
+                        };
+                        compute_prelude_prune(&prelude_module, &seed, &loader, force_keep)
+                    }
+                    Err(_) => BTreeSet::new(),
+                }
+            } else {
+                BTreeSet::new()
+            };
+            visit(
+                &prelude,
+                &base,
+                &root,
+                entry_root.as_ref(),
+                &mut state,
+                &mut order,
+                &mut stack,
+                &mut parse_errors,
+                &mut edge_log,
+                Some((prelude.as_path(), &pruned)),
+            )
+            .map_err(|e| vec![e])?;
+        }
+        trace_step(&mut step, "graph visit prelude");
         if parse_errors.is_empty() {
             if !reuse_deps && dep_gen.is_some() {
                 dep_populate_for_entry(entry_root.as_ref(), &edge_log);
@@ -455,7 +1685,15 @@ impl ModuleGraph {
     }
 
     pub fn build_collecting_parallel(root: &Path, jobs: usize) -> Result<ModuleGraph, Vec<Diagnostic>> {
-        Self::build_collecting_extra_parallel(root, &[], jobs)
+        Self::build_collecting_parallel_with_keep(root, jobs, &BTreeSet::new())
+    }
+
+    pub fn build_collecting_parallel_with_keep(
+        root: &Path,
+        jobs: usize,
+        force_keep: &BTreeSet<String>,
+    ) -> Result<ModuleGraph, Vec<Diagnostic>> {
+        Self::build_collecting_extra_parallel_with_keep(root, &[], jobs, force_keep)
     }
 
     pub fn build_collecting_extra_parallel(
@@ -463,8 +1701,17 @@ impl ModuleGraph {
         extra: &[PathBuf],
         jobs: usize,
     ) -> Result<ModuleGraph, Vec<Diagnostic>> {
+        Self::build_collecting_extra_parallel_with_keep(root, extra, jobs, &BTreeSet::new())
+    }
+
+    pub fn build_collecting_extra_parallel_with_keep(
+        root: &Path,
+        extra: &[PathBuf],
+        jobs: usize,
+        force_keep: &BTreeSet<String>,
+    ) -> Result<ModuleGraph, Vec<Diagnostic>> {
         if jobs <= 1 {
-            return Self::build_collecting_extra(root, extra);
+            return Self::build_collecting_extra_with_keep(root, extra, force_keep);
         }
         let pool = match rayon::ThreadPoolBuilder::new().num_threads(jobs).build() {
             Ok(pool) => Some(pool),
@@ -483,7 +1730,7 @@ impl ModuleGraph {
         };
         if want_prelude {
             let (entry_root, cfg) = match &entry_ctx {
-                Some((r, cfg)) => (Some(r.as_path()), Some(cfg)),
+                Some((r, cfg)) => (Some(r.as_path()), Some(&**cfg)),
                 None => (None, None),
             };
             prepare_prelude(entry_root, cfg).map_err(|e| vec![e])?;
@@ -507,12 +1754,6 @@ impl ModuleGraph {
             .collect();
         let mut discover = Discover::new(pool.as_ref(), overlay_base);
         discover.run(vec![root.clone()]);
-        let prelude = selected_prelude()
-            .map(|(spec, _)| prelude_virtual_path(&spec))
-            .unwrap_or_else(|| PathBuf::from(PRELUDE_SPEC));
-        if !discover.clash && want_prelude && !discover.visited.contains(&prelude) {
-            discover.run(vec![prelude]);
-        }
         if !discover.clash {
             let mut seeds: Vec<PathBuf> = extra_canon
                 .iter()
@@ -525,140 +1766,80 @@ impl ModuleGraph {
                 discover.run(seeds);
             }
         }
+        let prelude = selected_prelude()
+            .map(|(spec, _)| prelude_virtual_path(&spec))
+            .unwrap_or_else(|| PathBuf::from(PRELUDE_SPEC));
+        let mut prune: Option<(PathBuf, BTreeSet<String>)> = None;
+        if !discover.clash && want_prelude && !discover.visited.contains(&prelude) {
+            let pruned = match load_prelude_module() {
+                Ok(prelude_module) => {
+                    let seed: Vec<(PathBuf, Arc<A::Module>)> = discover
+                        .files
+                        .iter()
+                        .filter_map(|(path, cached)| match &cached.load {
+                            LoadResult::Ready(m) => Some((path.clone(), Arc::clone(m))),
+                            _ => None,
+                        })
+                        .collect();
+                    let loader = |rest: &str| -> Option<Arc<A::Module>> {
+                        match LiveBackend.load(Path::new(&format!("@std/{rest}"))) {
+                            LoadResult::Ready(m) => Some(m),
+                            _ => None,
+                        }
+                    };
+                    compute_prelude_prune(&prelude_module, &seed, &loader, force_keep)
+                }
+                Err(_) => BTreeSet::new(),
+            };
+            discover.prune_from = Some(prelude.clone());
+            discover.prune_rests = pruned.clone();
+            prune = Some((prelude.clone(), pruned));
+            discover.run(vec![prelude]);
+        }
         if discover.clash {
             restore_overlay(&discover.overlay_base);
-            assemble_graph(&root, &base, entry_root, &extra_canon, want_prelude, &LiveBackend, dep_gen)
+            assemble_graph(
+                &root,
+                &base,
+                entry_root,
+                &extra_canon,
+                want_prelude,
+                &LiveBackend,
+                dep_gen,
+                None,
+            )
         } else {
             let backend = ReplayBackend {
                 files: std::cell::RefCell::new(std::mem::take(&mut discover.files)),
             };
-            assemble_graph(&root, &base, entry_root, &extra_canon, want_prelude, &backend, dep_gen)
+            assemble_graph(
+                &root,
+                &base,
+                entry_root,
+                &extra_canon,
+                want_prelude,
+                &backend,
+                dep_gen,
+                prune.as_ref(),
+            )
         }
     }
 
     pub fn resolve(&self) -> Result<A::Module, Diagnostic> {
-        for f in &self.files {
-            if f.kind != ModuleKind::Imported || is_virtual(&f.path) {
-                continue;
-            }
-            for decl in &f.module.decls {
-                if let A::Decl::Stmt(_) = &decl.node {
-                    return Err(Diagnostic::new(
-                        Code::E112,
-                        "top-level imperative statements and top-level 'await' are only permitted in the root entrypoint file",
-                    )
-                    .with_span(decl.span)
-                    .with_file(f.path.clone())
-                    .with_hint("move execution logic into a function or class method"));
-                }
-            }
-        }
-        let base = self.root.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-        let index: BTreeMap<PathBuf, usize> =
-            self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
-        let mut exports = self.export_tables(&base, &index)?;
-        let prelude_idx = prelude_index(&self.files);
-        let mut merged: Vec<A::Spanned<A::Decl>> = Vec::new();
-        let mut root_attrs = Vec::new();
-        let mut all_ns: BTreeMap<String, (String, String)> = BTreeMap::new();
-        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
-        for (i, f) in self.files.iter().enumerate() {
-            if f.path == self.root {
-                root_attrs = f.module.inner_attrs.clone();
-            }
-            // One file can be reached by two routes (real vendor path and
-            // virtual "@std/<pkg>/<subpath>" spec) that now share a key.
-            // Emit its declarations once; keep the duplicate entry in
-            // `files` so path-based import resolution still finds it.
-            let duplicate_file = !seen_keys.insert(f.key.clone());
-            let (own, aliases, namespaces, macros) =
-                self.file_scope(i, &mut exports, &index, &base, prelude_idx)?;
-            let mut rw = Rewriter {
-                own: &own,
-                aliases: &aliases,
-                namespaces: &namespaces,
-                macros: &macros,
-                locals: Vec::new(),
-            };
-            for (alias, key) in &namespaces {
-                if key.is_empty() {
-                    continue;
-                }
-                all_ns.entry(ns_class_name(alias, key)).or_insert((alias.clone(), key.clone()));
-            }
-            if duplicate_file {
-                continue;
-            }
-            for decl in &f.module.decls {
-                if is_erasable_decl(&decl.node) {
-                    if let A::Decl::ExportDefault(d) = &decl.node {
-                        let span = decl.span;
-                        merged.push(A::sp(
-                            A::Decl::Const {
-                                access: A::Access::Internal,
-                                name: "__default_export".to_string(),
-                                ty: None,
-                                value: d.expr.clone(),
-                                docs: String::new(),
-                            },
-                            span,
-                        ));
-                    }
-                    continue;
-                }
-                let mut decl = decl.clone();
-                rename_decl(&mut decl.node, &own);
-                rw.decl(&mut decl.node);
-                merged.push(decl);
-            }
-        }
-        self.check_prelude_graph(&base)?;
-        for synth in all_ns.keys() {
-            merged.push(A::sp(
-                A::Decl::Class {
-                    access: A::Access::Internal,
-                    name: synth.clone(),
-                    type_params: Vec::new(),
-                    extends: None,
-                    with: Vec::new(),
-                    members: Vec::new(),
-                    attrs: Vec::new(),
-                    docs: String::new(),
-                },
-                diagnostics::Span { start: 0, end: 0 },
-            ));
-        }
-        let mut docs = Vec::new();
-        for f in &self.files {
-            if is_virtual(&f.path) {
-                continue;
-            }
-            if !f.module.docs.is_empty() {
-                docs.push(f.module.docs.clone());
-            }
-        }
-        docs.sort();
-        docs.dedup();
-        let mut warnings = Vec::new();
-        for f in &self.files {
-            if is_virtual(&f.path) {
-                continue;
-            }
-            let mut w = f.module.warnings.clone();
-            diagnostics::tag_new(&mut w, 0, Some(f.path.clone()));
-            warnings.extend(w);
-        }
-        let explicit_std_collections = self
-            .reachable_packages(&base)
-            .contains("@std/collections");
-        crate::fetch::warn_local_overrides();
-        Ok(A::Module {
-            inner_attrs: root_attrs,
-            decls: merged,
-            docs: docs.join("\n\n"),
-            warnings,
-            explicit_std_collections,
-        })
+        let graph = ModuleGraph {
+            root: self.root.clone(),
+            files: self
+                .files
+                .iter()
+                .map(|f| ModuleFile {
+                    path: f.path.clone(),
+                    key: f.key.clone(),
+                    kind: f.kind,
+                    module: Arc::clone(&f.module),
+                })
+                .collect(),
+        };
+        graph.resolve_owned()
     }
 
     pub fn resolve_owned(mut self) -> Result<A::Module, Diagnostic> {
@@ -666,7 +1847,7 @@ impl ModuleGraph {
             if f.kind != ModuleKind::Imported || is_virtual(&f.path) {
                 continue;
             }
-            for decl in &f.module.decls {
+            for decl in f.module.decls.iter() {
                 if let A::Decl::Stmt(_) = &decl.node {
                     return Err(Diagnostic::new(
                         Code::E112,
@@ -685,72 +1866,74 @@ impl ModuleGraph {
             self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
         let mut exports = self.export_tables(&base, &index)?;
         let prelude_idx = prelude_index(&self.files);
-        let mut merged: Vec<A::Spanned<A::Decl>> = Vec::new();
-        let mut root_attrs = Vec::new();
+        let mut merged: Vec<Arc<A::Spanned<A::Decl>>> = Vec::new();
+        let mut root_attrs: Arc<[A::Attr]> = Arc::from(Vec::new());
         let mut all_ns: BTreeMap<String, (String, String)> = BTreeMap::new();
         let mut seen_keys: BTreeSet<String> = BTreeSet::new();
         for i in 0..self.files.len() {
             if self.files[i].path == self.root {
-                root_attrs = std::mem::take(&mut self.files[i].module.inner_attrs);
+                root_attrs = take_inner_attrs(&mut self.files[i]);
             }
             let duplicate_file = !seen_keys.insert(self.files[i].key.clone());
-            let (own, aliases, namespaces, macros) =
+            let (own, aliases, namespaces, macros, data_bindings) =
                 self.file_scope(i, &mut exports, &index, &base, prelude_idx)?;
             let mut rw = Rewriter {
                 own: &own,
                 aliases: &aliases,
                 namespaces: &namespaces,
                 macros: &macros,
+                data: &data_bindings,
                 locals: Vec::new(),
             };
             for (alias, key) in &namespaces {
                 if key.is_empty() {
                     continue;
                 }
-                all_ns.entry(ns_class_name(alias, key)).or_insert((alias.clone(), key.clone()));
+                all_ns.entry(ns_class_name(alias, key)).or_insert((alias.to_string(), key.clone()));
             }
             if duplicate_file {
-                let _ = std::mem::take(&mut self.files[i].module.decls);
                 continue;
             }
-            let decls = std::mem::take(&mut self.files[i].module.decls);
+            let decls = take_decls(&mut self.files[i]);
             for mut decl in decls {
                 if is_erasable_decl(&decl.node) {
+                    let decl = Arc::try_unwrap(decl).unwrap_or_else(|a| (*a).clone());
                     if let A::Decl::ExportDefault(d) = decl.node {
                         let span = decl.span;
-                        merged.push(A::sp(
+                        merged.push(Arc::new(A::sp(
                             A::Decl::Const {
                                 access: A::Access::Internal,
-                                name: "__default_export".to_string(),
+                                name: "__default_export".into(),
                                 ty: None,
                                 value: d.expr,
-                                docs: String::new(),
+                                docs: A::empty_docs(),
                             },
                             span,
-                        ));
+                        )));
                     }
                     continue;
                 }
-                rename_decl(&mut decl.node, &own);
-                rw.decl(&mut decl.node);
+                let decl_mut = Arc::make_mut(&mut decl);
+                rename_decl(&mut decl_mut.node, &own);
+                rw.decl(&mut decl_mut.node);
                 merged.push(decl);
             }
         }
         prelude_graph?;
         for synth in all_ns.keys() {
-            merged.push(A::sp(
+            merged.push(Arc::new(A::sp(
                 A::Decl::Class {
                     access: A::Access::Internal,
-                    name: synth.clone(),
+                    name: synth.as_str().into(),
                     type_params: Vec::new(),
                     extends: None,
                     with: Vec::new(),
                     members: Vec::new(),
                     attrs: Vec::new(),
-                    docs: String::new(),
+                    docs: A::empty_docs(),
                 },
                 diagnostics::Span { start: 0, end: 0 },
-            ));
+            )));
         }
         let mut docs = Vec::new();
         let mut warnings = Vec::new();
@@ -758,11 +1941,11 @@ impl ModuleGraph {
             if is_virtual(&f.path) {
                 continue;
             }
-            let file_docs = std::mem::take(&mut f.module.docs);
+            let file_docs = take_docs(f);
             if !file_docs.is_empty() {
                 docs.push(file_docs);
             }
-            let mut w = std::mem::take(&mut f.module.warnings);
+            let mut w = take_warnings(f).to_vec();
             diagnostics::tag_new(&mut w, 0, Some(f.path.clone()));
             warnings.extend(w);
         }
@@ -771,22 +1954,22 @@ impl ModuleGraph {
         crate::fetch::warn_local_overrides();
         Ok(A::Module {
             inner_attrs: root_attrs,
-            decls: merged,
-            docs: docs.join("\n\n"),
-            warnings,
+            decls: Arc::from(merged),
+            docs: Arc::from(docs.iter().map(|d| &**d).collect::<Vec<&str>>().join("\n\n")),
+            warnings: Arc::from(warnings),
             explicit_std_collections,
         })
     }
 
     fn export_tables(
         &self,
-        base: &Path,
+        _base: &Path,
         index: &BTreeMap<PathBuf, usize>,
-    ) -> Result<Vec<BTreeMap<String, ExportEntry>>, Diagnostic> {
-        let mut exports: Vec<BTreeMap<String, ExportEntry>> = Vec::new();
+    ) -> Result<Vec<BTreeMap<Arc<str>, ExportEntry>>, Diagnostic> {
+        let mut exports: Vec<BTreeMap<Arc<str>, ExportEntry>> = Vec::new();
         for f in &self.files {
             let mut table = BTreeMap::new();
-            for decl in &f.module.decls {
+            for decl in f.module.decls.iter() {
                 match &decl.node {
                     A::Decl::Fn(d) => {
                         let mangled = mangle(export_key(&f.key), &d.name);
@@ -827,11 +2010,11 @@ impl ModuleGraph {
                     }
                     A::Decl::Import(d) => {
                         if let A::ImportSource::Native(_) = d.source {
-                            for local in native_import_locals(&d.clause) {
+                            for local in native_import_locals_arc(&d.clause) {
                                 table.insert(
                                     local.clone(),
                                     ExportEntry {
-                                        mangled: local,
+                                        mangled: local.to_string(),
                                         private: false,
                                         is_macro: false,
                                     },
@@ -843,11 +2026,11 @@ impl ModuleGraph {
                         if let A::ImportSource::Native(_) = d.source
                             && let A::ExportClause::Native(sigs) = &d.clause
                         {
-                            for local in native_local_names(sigs) {
+                            for local in native_local_names_arc(sigs) {
                                 table.insert(
                                     local.clone(),
                                     ExportEntry {
-                                        mangled: local,
+                                        mangled: local.to_string(),
                                         private: false,
                                         is_macro: false,
                                     },
@@ -861,12 +2044,12 @@ impl ModuleGraph {
             exports.push(table);
         }
         for (i, f) in self.files.iter().enumerate() {
-            let mut reexp: BTreeMap<String, ExportEntry> = BTreeMap::new();
-            for decl in &f.module.decls {
+            let mut reexp: BTreeMap<Arc<str>, ExportEntry> = BTreeMap::new();
+            for decl in f.module.decls.iter() {
                 match &decl.node {
                     A::Decl::ExportFrom(d) => {
                         if let A::ImportSource::Module(source) = &d.source {
-                            let target = resolve_source(&f.path, base, source)
+                            let target = self.resolve_in_graph(&f.path, source)
                                 .map_err(|mut e: Diagnostic| {
                                     e.span = Some(d.source_span);
                                     if e.file.is_none() {
@@ -883,7 +2066,7 @@ impl ModuleGraph {
                                 A::ExportClause::Named(specs) => {
                                     for spec in specs {
                                         let entry =
-                                            exports[ti].get(&spec.name).ok_or_else(|| {
+                                            exports[ti].get(&*spec.name).ok_or_else(|| {
                                                 Diagnostic::new(
                                                     Code::E108,
                                                     format!(
@@ -943,8 +2126,8 @@ impl ModuleGraph {
                     }
                     A::Decl::ExportList(specs) => {
                         for spec in specs {
-                            let entry = exports[i].get(&spec.name).cloned().or_else(|| {
-                                reexp.get(&spec.name).cloned()
+                            let entry = exports[i].get(&*spec.name).cloned().or_else(|| {
+                                reexp.get(&*spec.name).cloned()
                             }).ok_or_else(|| {
                                 Diagnostic::new(
                                     Code::E108,
@@ -965,7 +2148,7 @@ impl ModuleGraph {
                     }
                     A::Decl::ExportDefault(_) => {
                         reexp.insert(
-                            "default".to_string(),
+                            Arc::from("default"),
                             ExportEntry {
                                 mangled: "__default_export".to_string(),
                                 private: false,
@@ -981,11 +2164,11 @@ impl ModuleGraph {
         Ok(exports)
     }
 
-    fn package_edges(&self, base: &Path) -> BTreeMap<String, BTreeSet<String>> {
+    fn package_edges(&self, _base: &Path) -> BTreeMap<String, BTreeSet<String>> {
         let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for f in &self.files {
             let from = package_label(&f.path);
-            for decl in &f.module.decls {
+            for decl in f.module.decls.iter() {
                 let source = match &decl.node {
                     A::Decl::Import(d) => match &d.source {
                         A::ImportSource::Module(source) => source,
@@ -1004,7 +2187,7 @@ impl ModuleGraph {
                         _ => continue,
                     }
                 } else if source.starts_with('.') {
-                    match resolve_source(&f.path, base, source) {
+                    match self.resolve_in_graph(&f.path, source) {
                         Ok(target) => package_label(&target),
                         Err(_) => continue,
                     }
@@ -1091,37 +2274,49 @@ impl ModuleGraph {
     fn file_scope(
         &self,
         idx: usize,
-        exports: &mut Vec<BTreeMap<String, ExportEntry>>,
+        exports: &mut Vec<BTreeMap<Arc<str>, ExportEntry>>,
         index: &BTreeMap<PathBuf, usize>,
-        base: &Path,
+        _base: &Path,
         prelude_idx: Option<usize>,
     ) -> Result<
         (
-            BTreeMap<String, String>,
-            BTreeMap<String, String>,
-            BTreeMap<String, String>,
-            BTreeMap<String, String>,
+            BTreeMap<Arc<str>, String>,
+            BTreeMap<Arc<str>, String>,
+            BTreeMap<Arc<str>, String>,
+            BTreeMap<Arc<str>, String>,
+            BTreeMap<Arc<str>, String>,
         ),
         Diagnostic,
     > {
         let f = &self.files[idx];
-        let mut own: BTreeMap<String, String> = BTreeMap::new();
+        let mut own: BTreeMap<Arc<str>, String> = BTreeMap::new();
         for (plain, entry) in &exports[idx] {
             // Identity entries included: a file's own declarations
             // shadow prelude aliases of the same name in the Rewriter.
             own.insert(plain.clone(), entry.mangled.clone());
         }
-        let mut aliases: BTreeMap<String, String> = BTreeMap::new();
-        let mut namespaces: BTreeMap<String, String> = BTreeMap::new();
+        let mut aliases: BTreeMap<Arc<str>, String> = BTreeMap::new();
+        let mut namespaces: BTreeMap<Arc<str>, String> = BTreeMap::new();
         // Call macros are a separate namespace: they answer `name!` only and
         // never take part in ordinary value resolution.
-        let mut macros: BTreeMap<String, String> = BTreeMap::new();
+        let mut macros: BTreeMap<Arc<str>, String> = BTreeMap::new();
         for (plain, entry) in &exports[idx] {
             if entry.is_macro {
                 macros.insert(plain.clone(), entry.mangled.clone());
             }
         }
-        for decl in &f.module.decls {
+        let mut data_bindings: BTreeMap<Arc<str>, String> = BTreeMap::new();
+        for decl in f.module.decls.iter() {
+            let A::Decl::Fn(d) = &decl.node else { continue };
+            let Some(binding) = d.name.strip_prefix(crate::data_import::HOLDER_PREFIX) else {
+                continue;
+            };
+            if let Some(entry) = exports[idx].get(&*d.name) {
+                data_bindings.insert(Arc::from(binding), entry.mangled.clone());
+                own.entry(Arc::from(binding)).or_insert_with(|| entry.mangled.clone());
+            }
+        }
+        for decl in f.module.decls.iter() {
             let import = match &decl.node {
                 A::Decl::Import(d) => d,
                 _ => continue,
@@ -1132,7 +2327,7 @@ impl ModuleGraph {
                 A::ImportClause::Default(d) => {
                     let nskey = match &import.source {
                         A::ImportSource::Module(source) => {
-                            let target = resolve_source(&f.path, base, source)
+                            let target = self.resolve_in_graph(&f.path, source)
                                 .map_err(|mut e: Diagnostic| {
                                     e.span = Some(import.source_span);
                                     if e.file.is_none() {
@@ -1144,13 +2339,15 @@ impl ModuleGraph {
                         }
                         A::ImportSource::Native(_) => String::new(),
                 A::ImportSource::Runtime(_) => String::new(),
+                A::ImportSource::Json(_) | A::ImportSource::Toml(_) => String::new(),
+                A::ImportSource::Rust(_) => String::new(),
                     };
                     namespaces.entry(d.clone()).or_insert(nskey);
                     continue;
                 }
                 A::ImportClause::Namespace(ns) => {
                     if let A::ImportSource::Module(source) = &import.source {
-                        let target = resolve_source(&f.path, base, source)
+                        let target = self.resolve_in_graph(&f.path, source)
                             .map_err(|mut e: Diagnostic| {
                                 e.span = Some(import.source_span);
                                 if e.file.is_none() {
@@ -1169,7 +2366,7 @@ impl ModuleGraph {
                 }
                 A::ImportClause::Star => {
                     if let A::ImportSource::Module(source) = &import.source {
-                        let target = resolve_source(&f.path, base, source)
+                        let target = self.resolve_in_graph(&f.path, source)
                             .map_err(|mut e: Diagnostic| {
                                 e.span = Some(import.source_span);
                                 if e.file.is_none() {
@@ -1200,31 +2397,58 @@ impl ModuleGraph {
             match &import.source {
                 A::ImportSource::Native(_) => {
                     for spec in &named {
-                        let local = import_local_name(spec);
-                        aliases.entry(local.clone()).or_insert(local.clone());
+                        let local = import_local_name_arc(spec);
+                        aliases.entry(local.clone()).or_insert_with(|| local.to_string());
                         if spec.is_export {
                             exports[idx].insert(
                                 local.clone(),
                                 ExportEntry {
-                                    mangled: local.clone(),
+                                    mangled: local.to_string(),
                                     private: false,
                                     is_macro: false,
                                 },
                             );
-                            own.insert(local.clone(), local.clone());
+                            own.insert(local.clone(), local.to_string());
                         }
                     }
                     continue;
                 }
                 A::ImportSource::Runtime(_) => {
                     for spec in &named {
-                        let local = import_local_name(spec);
-                        aliases.entry(local.clone()).or_insert(local.clone());
+                        let local = import_local_name_arc(spec);
+                        aliases.entry(local.clone()).or_insert_with(|| local.to_string());
                     }
                     continue;
                 }
+                A::ImportSource::Rust(_) => {
+                    for spec in &named {
+                        let local = import_local_name_arc(spec);
+                        aliases.entry(local.clone()).or_insert_with(|| local.to_string());
+                        if spec.is_export {
+                            exports[idx].insert(
+                                local.clone(),
+                                ExportEntry {
+                                    mangled: local.to_string(),
+                                    private: false,
+                                    is_macro: false,
+                                },
+                            );
+                            own.insert(local.clone(), local.to_string());
+                        }
+                    }
+                    continue;
+                }
+                A::ImportSource::Json(_) | A::ImportSource::Toml(_) => {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "data imports bind exactly one default name",
+                    )
+                    .with_span(import.source_span)
+                    .with_file(f.path.clone())
+                    .with_hint("use `import settings from json \"./settings.json\"`"));
+                }
                 A::ImportSource::Module(source) => {
-                    let target = resolve_source(&f.path, base, source)
+                    let target = self.resolve_in_graph(&f.path, source)
                         .map_err(|mut e: Diagnostic| {
                             e.span = Some(import.source_span);
                             if e.file.is_none() {
@@ -1249,7 +2473,7 @@ impl ModuleGraph {
                             .with_span(import.source_span)
                             .with_file(f.path.clone()));
                         }
-                        let entry = exports[ti].get(&spec.name).cloned().ok_or_else(|| {
+                        let entry = exports[ti].get(&*spec.name).cloned().ok_or_else(|| {
                             Diagnostic::new(Code::E108, format!("`{}` is not exported by `{source}`", spec.name))
                                 .with_span(import.source_span)
                                 .with_file(f.path.clone())
@@ -1262,7 +2486,7 @@ impl ModuleGraph {
                             .with_span(import.source_span)
                             .with_file(f.path.clone()));
                         }
-                        let local = import_local_name(spec);
+                        let local = import_local_name_arc(spec);
                         if entry.is_macro {
                             macros.entry(local.clone()).or_insert_with(|| entry.mangled.clone());
                         } else {
@@ -1289,7 +2513,7 @@ impl ModuleGraph {
                     if entry.private {
                         continue;
                     }
-                    if matches!(plain.as_str(), "IO" | "Thread" | "ThreadPool") {
+                    if matches!(&**plain, "IO" | "Thread" | "ThreadPool") {
                         continue;
                     }
                     if entry.is_macro {
@@ -1300,7 +2524,7 @@ impl ModuleGraph {
                 }
             }
         }
-        Ok((own, aliases, namespaces, macros))
+        Ok((own, aliases, namespaces, macros, data_bindings))
     }
 
     /// Per-file import isolation: every user file must resolve each name it
@@ -1318,10 +2542,10 @@ impl ModuleGraph {
         };
         let prelude_idx = prelude_index(&self.files);
         let mut out = Vec::new();
-        let mut traits = BTreeSet::new();
-        let mut variants = BTreeSet::new();
+        let mut traits: BTreeSet<Arc<str>> = BTreeSet::new();
+        let mut variants: BTreeSet<Arc<str>> = BTreeSet::new();
         for f in &self.files {
-            for decl in &f.module.decls {
+            for decl in f.module.decls.iter() {
                 match &decl.node {
                     A::Decl::Trait { name, .. } => {
                         traits.insert(name.clone());
@@ -1339,7 +2563,7 @@ impl ModuleGraph {
             if is_virtual(&self.files[i].path) {
                 continue;
             }
-            let (own, aliases, namespaces, _) = match self.file_scope(i, &mut exports, &index, &base, prelude_idx) {
+            let (own, aliases, namespaces, _, _) = match self.file_scope(i, &mut exports, &index, &base, prelude_idx) {
                 Ok(s) => s,
                 Err(e) => {
                     out.push(e);
@@ -1369,9 +2593,9 @@ const AMBIENT_TYS: &[&str] = &[
     "Byte", "Float32", "FastFloat32", "Vec4f", "Vec4i", "Range",
 ];
 
-fn prelude_variants() -> std::sync::Arc<BTreeSet<String>> {
+fn prelude_variants() -> std::sync::Arc<BTreeSet<Arc<str>>> {
     static MEMBERS: std::sync::Mutex<
-        Option<(String, std::sync::Arc<BTreeSet<String>>)>,
+        Option<(String, std::sync::Arc<BTreeSet<Arc<str>>>)>,
     > = std::sync::Mutex::new(None);
     let (spec, src) = selected_prelude().unwrap_or_else(|| {
         let spec = prelude_spec(None);
@@ -1384,7 +2608,7 @@ fn prelude_variants() -> std::sync::Arc<BTreeSet<String>> {
         let mut out = BTreeSet::new();
         let mut sources = vec![src];
         if let Ok(module) = crate::parser::Parser::parse_module(&sources[0]) {
-            for decl in &module.decls {
+            for decl in module.decls.iter() {
                 if let A::Decl::ExportFrom(d) = &decl.node
                     && let A::ImportSource::Module(source) = &d.source
                     && crate::modules::std_rest(source) == "foundation"
@@ -1396,7 +2620,7 @@ fn prelude_variants() -> std::sync::Arc<BTreeSet<String>> {
         }
         for source in &sources {
             if let Ok(module) = crate::parser::Parser::parse_module(source) {
-                for decl in &module.decls {
+                for decl in module.decls.iter() {
                     if let A::Decl::Enum { members, .. } = &decl.node {
                         for m in members {
                             out.insert(m.name.clone());
@@ -1415,15 +2639,15 @@ fn prelude_variants() -> std::sync::Arc<BTreeSet<String>> {
 
 fn check_file_isolation(
     file: &ModuleFile,
-    own: &BTreeMap<String, String>,
-    aliases: &BTreeMap<String, String>,
-    namespaces: &BTreeMap<String, String>,
-    traits: &BTreeSet<String>,
-    project_variants: &BTreeSet<String>,
+    own: &BTreeMap<Arc<str>, String>,
+    aliases: &BTreeMap<Arc<str>, String>,
+    namespaces: &BTreeMap<Arc<str>, String>,
+    traits: &BTreeSet<Arc<str>>,
+    project_variants: &BTreeSet<Arc<str>>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    let mut extra_variants: BTreeSet<String> = project_variants.clone();
-    for decl in &file.module.decls {
+    let mut extra_variants: BTreeSet<Arc<str>> = project_variants.clone();
+    for decl in file.module.decls.iter() {
         if let A::Decl::Enum { members, .. } = &decl.node {
             for m in members {
                 extra_variants.insert(m.name.clone());
@@ -1442,7 +2666,7 @@ fn check_file_isolation(
         locals: Vec::new(),
         diags: Vec::new(),
     };
-    for decl in &file.module.decls {
+    for decl in file.module.decls.iter() {
         ck.decl(decl);
     }
     diags.extend(ck.diags);
@@ -1450,14 +2674,14 @@ fn check_file_isolation(
 
 struct IsoCheck<'a> {
     file: &'a PathBuf,
-    own: &'a BTreeMap<String, String>,
-    aliases: &'a BTreeMap<String, String>,
-    namespaces: &'a BTreeMap<String, String>,
-    variants: std::sync::Arc<BTreeSet<String>>,
-    extra_variants: &'a BTreeSet<String>,
-    traits: &'a BTreeSet<String>,
-    type_params: Vec<BTreeSet<String>>,
-    locals: Vec<BTreeSet<String>>,
+    own: &'a BTreeMap<Arc<str>, String>,
+    aliases: &'a BTreeMap<Arc<str>, String>,
+    namespaces: &'a BTreeMap<Arc<str>, String>,
+    variants: std::sync::Arc<BTreeSet<Arc<str>>>,
+    extra_variants: &'a BTreeSet<Arc<str>>,
+    traits: &'a BTreeSet<Arc<str>>,
+    type_params: Vec<BTreeSet<Arc<str>>>,
+    locals: Vec<BTreeSet<Arc<str>>>,
     diags: Vec<Diagnostic>,
 }
 
@@ -1517,16 +2741,16 @@ impl IsoCheck<'_> {
         out
     }
 
-    fn with_type_params<T>(&mut self, params: &[String], f: impl FnOnce(&mut Self) -> T) -> T {
-        self.type_params.push(params.iter().cloned().collect());
+    fn with_type_params<T>(&mut self, params: &[std::sync::Arc<str>], f: impl FnOnce(&mut Self) -> T) -> T {
+        self.type_params.push(params.iter().map(|p| p.clone()).collect());
         let out = f(self);
         self.type_params.pop();
         out
     }
 
-    fn declare(&mut self, name: &str) {
+    fn declare(&mut self, name: &Arc<str>) {
         if let Some(top) = self.locals.last_mut() {
-            top.insert(name.to_string());
+            top.insert(name.clone());
         }
     }
 
@@ -1680,6 +2904,12 @@ impl IsoCheck<'_> {
     }
 
     fn ty(&mut self, t: &A::Type, span: Span) {
+        if !t.union.is_empty() {
+            for x in &t.union {
+                self.ty(x, span);
+            }
+            return;
+        }
         if !t.tuple.is_empty() {
             for x in &t.tuple {
                 self.ty(x, span);
@@ -1898,7 +3128,7 @@ impl IsoCheck<'_> {
         }
     }
 
-    fn pattern_binds(p: &A::Pattern, out: &mut Vec<String>) {
+    fn pattern_binds(p: &A::Pattern, out: &mut Vec<Arc<str>>) {
         match p {
             A::Pattern::Enum { args, .. } => {
                 for a in args {
@@ -1916,11 +3146,11 @@ impl IsoCheck<'_> {
         }
     }
 
-    fn pattern_uses(&mut self, p: &A::Pattern, bound: &[String]) {
+    fn pattern_uses(&mut self, p: &A::Pattern, bound: &[Arc<str>]) {
         match p {
             A::Pattern::Literal(e) => {
                 if let A::Expr::Ident(n) = &e.node {
-                    if bound.contains(n) {
+                    if bound.iter().any(|b| &**b == &**n) {
                         return;
                     }
                 }
@@ -1932,7 +3162,7 @@ impl IsoCheck<'_> {
             }
             A::Pattern::Enum { path, args } => {
                 if let Some(first) = path.first() {
-                    if !matches!(first.as_str(), "Some" | "None" | "Option")
+                    if !matches!(&**first, "Some" | "None" | "Option")
                         && !self.visible_global(first)
                     {
                         self.err(first, Span { start: 0, end: 0 });
@@ -1950,10 +3180,10 @@ impl IsoCheck<'_> {
     fn expr(&mut self, e: &A::Spanned<A::Expr>) {
         match &e.node {
             A::Expr::Ident(n) => {
-                if n == "this" || n == "super" {
+                if &**n == "this" || &**n == "super" {
                     return;
                 }
-                if matches!(n.as_str(), "Some" | "None" | "Option") {
+                if matches!(&**n, "Some" | "None" | "Option") {
                     return;
                 }
                 if !starts_uppercase(n) {
@@ -1968,6 +3198,7 @@ impl IsoCheck<'_> {
             | A::Expr::Bool(_)
             | A::Expr::Null
             | A::Expr::Int(_)
+            | A::Expr::UInt(_)
             | A::Expr::Float(_) => {}
             A::Expr::Interp(parts) => {
                 for part in parts {
@@ -2061,7 +3292,7 @@ impl IsoCheck<'_> {
             A::Expr::Macro { name, args, .. } => {
                 let owned_by_later_pass = crate::macros::is_syntax_macro(name)
                     || matches!(
-                        name.as_str(),
+                        &**name,
                         "Assert"
                             | "PanicIf"
                             | "Some"
@@ -2410,54 +3641,146 @@ pub(crate) fn trace_step(step: &mut Option<std::time::Instant>, label: &str) {
     *step = Some(std::time::Instant::now());
 }
 
-const PARSE_CACHE_MAX: usize = 64;
+const PARSE_CACHE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+const PARSE_CACHE_MAX_ENTRIES: usize = 4096;
+const PARSE_DIGEST_MEMO_MAX: usize = 1024;
+
+type ParseStamp = (u64, std::time::SystemTime);
+type ParseKey = (PathBuf, [u8; 32]);
+
+fn file_stamp(path: &Path) -> Option<ParseStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH)))
+}
+
+fn sha256_digest(src: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(src.as_bytes());
+    hasher.finalize().into()
+}
+
+fn parse_digest_memo() -> &'static Mutex<BTreeMap<(PathBuf, u64, std::time::SystemTime), [u8; 32]>> {
+    static MEMO: OnceLock<Mutex<BTreeMap<(PathBuf, u64, std::time::SystemTime), [u8; 32]>>> =
+        OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn parse_digest_for(path: &Path, stamp: Option<ParseStamp>, src: &str) -> ([u8; 32], bool) {
+    if let Some((len, mtime)) = stamp
+        && len == src.len() as u64
+    {
+        let key = (path.to_path_buf(), len, mtime);
+        if let Some(digest) = parse_digest_memo()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+        {
+            return (digest, true);
+        }
+        let digest = sha256_digest(src);
+        let mut memo = parse_digest_memo().lock().unwrap_or_else(|e| e.into_inner());
+        if memo.len() >= PARSE_DIGEST_MEMO_MAX {
+            memo.clear();
+        }
+        memo.insert(key, digest);
+        return (digest, false);
+    }
+    (sha256_digest(src), false)
+}
+
+struct ParseEntry {
+    module: Arc<A::Module>,
+    used: u64,
+    weight: u64,
+}
 
 struct ParseCache {
-    map: BTreeMap<[u8; 32], (std::sync::Arc<A::Module>, u64)>,
+    map: BTreeMap<ParseKey, ParseEntry>,
+    lru: BTreeSet<(u64, ParseKey)>,
     tick: u64,
+    weight: u64,
 }
 
 fn parse_cache() -> &'static Mutex<ParseCache> {
     static CACHE: OnceLock<Mutex<ParseCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(ParseCache { map: BTreeMap::new(), tick: 0 }))
+    CACHE.get_or_init(|| {
+        Mutex::new(ParseCache {
+            map: BTreeMap::new(),
+            lru: BTreeSet::new(),
+            tick: 0,
+            weight: 0,
+        })
+    })
 }
 
-fn parse_cached(src: &str) -> Result<A::Module, Vec<Diagnostic>> {
-    let mut hasher = Sha256::new();
-    hasher.update(src.as_bytes());
-    let key: [u8; 32] = hasher.finalize().into();
-    {
-        let mut cache = parse_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.tick += 1;
-        let tick = cache.tick;
-        if let Some((module, used)) = cache.map.get_mut(&key) {
-            *used = tick;
-            let module = std::sync::Arc::clone(module);
-            drop(cache);
-            return Ok((*module).clone());
-        }
+fn parse_cache_get(key: &ParseKey) -> Option<Arc<A::Module>> {
+    let mut cache = parse_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.tick += 1;
+    let tick = cache.tick;
+    let (used, module) = {
+        let entry = cache.map.get_mut(key)?;
+        (entry.used, Arc::clone(&entry.module))
+    };
+    cache.lru.remove(&(used, key.clone()));
+    cache.lru.insert((tick, key.clone()));
+    if let Some(entry) = cache.map.get_mut(key) {
+        entry.used = tick;
     }
-    let module = std::sync::Arc::new(crate::parser::Parser::parse_module_all(src)?);
-    {
-        let mut cache = parse_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.tick += 1;
-        let tick = cache.tick;
-        cache.map.insert(key, (std::sync::Arc::clone(&module), tick));
-        if cache.map.len() > PARSE_CACHE_MAX
-            && let Some(old) = cache
-                .map
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(key, _)| *key)
-        {
-            cache.map.remove(&old);
-        }
-    }
-    Ok((*module).clone())
+    Some(module)
 }
 
-fn parse_cached_one(src: &str) -> Result<A::Module, Diagnostic> {
-    parse_cached(src).map_err(|mut errs| {
+fn parse_cache_put(key: ParseKey, module: Arc<A::Module>, weight: u64) {
+    let mut cache = parse_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.tick += 1;
+    let tick = cache.tick;
+    if let Some(old) = cache.map.insert(
+        key.clone(),
+        ParseEntry { module, used: tick, weight },
+    ) {
+        cache.weight = cache.weight.saturating_sub(old.weight);
+        cache.lru.remove(&(old.used, key.clone()));
+    }
+    cache.lru.insert((tick, key));
+    cache.weight = cache.weight.saturating_add(weight);
+    while cache.map.len() > 1
+        && (cache.weight > PARSE_CACHE_BUDGET_BYTES
+            || cache.map.len() > PARSE_CACHE_MAX_ENTRIES)
+    {
+        let Some(&(used, ref old_key)) = cache.lru.iter().next() else {
+            break;
+        };
+        let old_key = old_key.clone();
+        cache.lru.remove(&(used, old_key.clone()));
+        if let Some(old) = cache.map.remove(&old_key) {
+            cache.weight = cache.weight.saturating_sub(old.weight);
+        }
+    }
+}
+
+fn parse_cached_stamp(path: &Path) -> Option<Arc<A::Module>> {
+    let (len, mtime) = file_stamp(path)?;
+    let digest = parse_digest_memo()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(path.to_path_buf(), len, mtime))
+        .copied()?;
+    parse_cache_get(&(path.to_path_buf(), digest))
+}
+
+fn parse_cached_at(path: &Path, src: &str) -> Result<Arc<A::Module>, Vec<Diagnostic>> {
+    let (digest, _) = parse_digest_for(path, file_stamp(path), src);
+    let key: ParseKey = (path.to_path_buf(), digest);
+    if let Some(module) = parse_cache_get(&key) {
+        return Ok(module);
+    }
+    let module = Arc::new(crate::parser::Parser::parse_module_all(src)?);
+    parse_cache_put(key, Arc::clone(&module), src.len() as u64);
+    Ok(module)
+}
+
+fn parse_cached_one_at(path: &Path, src: &str) -> Result<Arc<A::Module>, Diagnostic> {
+    parse_cached_at(path, src).map_err(|mut errs| {
         if errs.is_empty() {
             Diagnostic::new(Code::E108, "parse failed")
         } else {
@@ -2530,7 +3853,7 @@ fn resolve_source(from: &Path, _base: &Path, source: &str) -> Result<PathBuf, Di
     resolve_import(from, source).map(|(target, _)| target)
 }
 
-fn virtual_package_ctx(file: &Path) -> Result<Option<(PathBuf, ProjectConfig)>, Diagnostic> {
+fn virtual_package_ctx(file: &Path) -> Result<Option<(PathBuf, Arc<ProjectConfig>)>, Diagnostic> {
     let rest = file.to_string_lossy();
     let rest = rest.strip_prefix(STD_SCOPE).unwrap_or(&rest);
     let Some(top) = rest.split('/').next().filter(|name| !name.is_empty()) else {
@@ -2549,7 +3872,7 @@ fn virtual_package_ctx(file: &Path) -> Result<Option<(PathBuf, ProjectConfig)>, 
     Ok(ProjectConfig::load_from_dir(&dir)?.map(|cfg| (dir, cfg)))
 }
 
-fn package_ctx_of(file: &Path) -> Result<Option<(PathBuf, ProjectConfig)>, Diagnostic> {
+fn package_ctx_of(file: &Path) -> Result<Option<(PathBuf, Arc<ProjectConfig>)>, Diagnostic> {
     if is_virtual(file) {
         return virtual_package_ctx(file);
     }
@@ -2823,7 +4146,7 @@ pub(crate) fn exact_version(range: &str) -> Option<String> {
     }
 }
 
-fn std_project_ctx() -> Result<Option<(PathBuf, ProjectConfig)>, Diagnostic> {
+fn std_project_ctx() -> Result<Option<(PathBuf, Arc<ProjectConfig>)>, Diagnostic> {
     let Ok(cwd) = std::env::current_dir() else {
         return Ok(None);
     };
@@ -3169,15 +4492,18 @@ fn ensure_target_capabilities(pkg: &str, cfg: &ProjectConfig) -> Result<(), Diag
                 format!("package `{pkg}` declares {e}"),
             )
         })?;
-        if !target.capabilities.contains(&capability) {
-            return Err(Diagnostic::new(
-                Code::E108,
-                format!(
-                    "package `{pkg}` requires capability `{name}` but target `{}` does not provide it",
-                    target.triple
-                ),
-            )
-            .with_hint("remove the import, choose a target that provides the capability, or use a prelude that omits the package"));
+        for facility in capability.facilities() {
+            if !target.facilities.contains(facility) {
+                return Err(Diagnostic::new(
+                    Code::E108,
+                    format!(
+                        "package `{pkg}` requires capability `{name}` (facility `{}`) but target `{}` does not provide it",
+                        facility.as_str(),
+                        target.triple
+                    ),
+                )
+                .with_hint("remove the import, choose a target that provides the facility, or use a prelude that omits the package"));
+            }
         }
     }
     Ok(())
@@ -3189,7 +4515,7 @@ fn resolve_dep_source(
     requested: &str,
     real_pkg: &str,
     spec: &crate::project::DependencySpec,
-) -> Result<(PathBuf, ProjectConfig, String), Diagnostic> {
+) -> Result<(PathBuf, Arc<ProjectConfig>, String), Diagnostic> {
     let scope_root =
         project::find_workspace_root(proj_root).unwrap_or_else(|| proj_root.to_path_buf());
     match spec {
@@ -3259,9 +4585,15 @@ fn resolve_dep_source(
             let consumer_root = std::env::current_dir()
                 .ok()
                 .and_then(|cwd| project::find_project_root(&cwd));
-            let path = crate::rustdep::rustdoc::wrapper_path(&scope_root, requested)
+            let vendor_root = std::env::var(crate::fetch::LOCAL_VENDOR_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from);
+            let path = consumer_root.as_ref()
+                .and_then(|root| crate::rustdep::rustdoc::wrapper_path(root, requested))
+                .or_else(|| crate::rustdep::rustdoc::wrapper_path(&scope_root, requested))
                 .or_else(|| crate::rustdep::rustdoc::wrapper_path(&proj_root, requested))
-                .or_else(|| consumer_root.as_ref()
+                .or_else(|| vendor_root.as_ref()
                     .and_then(|root| crate::rustdep::rustdoc::wrapper_path(root, requested)))
                 .ok_or_else(|| {
                     Diagnostic::new(
@@ -3288,13 +4620,14 @@ fn resolve_dep_source(
                 keywords: Vec::new(),
                 artifacts: None,
                 rust_bridge_artifacts: None,
+                shims: None,
                 license: None,
                 native_pins: BTreeMap::new(),
                 patch: None,
                 tasks: BTreeMap::new(),
                 bindgen: None,
             };
-            Ok((dir, generated, "rust".to_string()))
+            Ok((dir, Arc::new(generated), "rust".to_string()))
         }
         crate::project::DependencySpec::Alias { .. } => Err(Diagnostic::new(
             Code::E108,
@@ -3490,7 +4823,7 @@ fn effective_dep_spec(
 fn workspace_sibling(
     proj_root: &Path,
     pkg: &str,
-) -> Result<Option<(PathBuf, ProjectConfig)>, Diagnostic> {
+) -> Result<Option<(PathBuf, Arc<ProjectConfig>)>, Diagnostic> {
     let ws_root = match project::find_workspace_root_strict(proj_root) {
         Some(r) => r,
         None => return Ok(None),
@@ -3503,7 +4836,7 @@ fn workspace_sibling(
         None => return Ok(None),
     };
     let members = project::resolve_workspace_members(&ws_root, &ws)?;
-    Ok(members.get(pkg).cloned())
+    Ok(members.get(pkg).map(|(dir, cfg)| (dir.clone(), cfg.clone())))
 }
 
 fn std_overlay_lookup(path: &Path) -> Option<PathBuf> {
@@ -3550,7 +4883,7 @@ fn dep_scope_root(entry_root: &Path) -> PathBuf {
 
 fn dep_entry_snapshot(
     entry_root: &Path,
-) -> Option<(ProjectConfig, Vec<u8>, Vec<u8>, Vec<u8>)> {
+) -> Option<(Arc<ProjectConfig>, Vec<u8>, Vec<u8>, Vec<u8>)> {
     let entry_cfg = ProjectConfig::load_from_dir(entry_root).ok()??;
     let entry_raw =
         std::fs::read(entry_root.join(project::MANIFEST_FILE)).unwrap_or_default();
@@ -4345,7 +5678,7 @@ pub struct LoggedEdge {
 }
 
 enum LoadResult {
-    Ready(A::Module),
+    Ready(Arc<A::Module>),
     ParseErrs(Vec<Diagnostic>),
     Fatal(Diagnostic),
 }
@@ -4363,19 +5696,26 @@ struct LiveBackend;
 
 impl VisitBackend for LiveBackend {
     fn load(&self, path: &Path) -> LoadResult {
+        if !is_virtual(path)
+            && !project_has(path)
+            && crate::depcache::bytes_get(path).is_none()
+            && let Some(module) = parse_cached_stamp(path)
+        {
+            return LoadResult::Ready(module);
+        }
         if is_virtual(path)
             && overlay_value(path).is_none()
             && crate::depcache::bytes_get(path).is_none()
             && let Some(src) = crate::stdvfs::std_source_arc(&std_submodule(path))
         {
-            return match parse_cached(&src) {
+            return match parse_cached_at(path, &src) {
                 Ok(module) => LoadResult::Ready(module),
                 Err(errs) => LoadResult::ParseErrs(tag_file(errs, path)),
             };
         }
         match read_source(path) {
             Err(e) => LoadResult::Fatal(e),
-            Ok(src) => match parse_cached(&src) {
+            Ok(src) => match parse_cached_at(path, &src) {
                 Ok(module) => LoadResult::Ready(module),
                 Err(errs) => LoadResult::ParseErrs(tag_file(errs, path)),
             },
@@ -4389,6 +5729,99 @@ impl VisitBackend for LiveBackend {
     ) -> Result<(PathBuf, Option<PathBuf>, Option<(String, String)>), Diagnostic> {
         resolve_import_meta(path, source)
     }
+}
+
+struct MemoryBackend {
+    provided: BTreeMap<PathBuf, Arc<A::Module>>,
+}
+
+impl MemoryBackend {
+    fn provided_relative(&self, from: &Path, source: &str) -> Option<PathBuf> {
+        let candidates = relative_candidates(from, source);
+        for cand in &candidates {
+            if self.provided.contains_key(cand) {
+                return Some(cand.clone());
+            }
+        }
+        for cand in &candidates {
+            if let Some(key) = self
+                .provided
+                .keys()
+                .find(|key| normalize_lexical(key) == *cand)
+            {
+                return Some(key.clone());
+            }
+        }
+        None
+    }
+}
+
+impl VisitBackend for MemoryBackend {
+    fn load(&self, path: &Path) -> LoadResult {
+        if let Some(module) = self.provided.get(path) {
+            return LoadResult::Ready(Arc::clone(module));
+        }
+        LiveBackend.load(path)
+    }
+
+    fn resolve(
+        &self,
+        path: &Path,
+        source: &str,
+    ) -> Result<(PathBuf, Option<PathBuf>, Option<(String, String)>), Diagnostic> {
+        if source.starts_with('.') {
+            if let Some(hit) = self.provided_relative(path, source) {
+                return Ok((hit, None, None));
+            }
+        }
+        if is_std_spec(source) {
+            let virtual_path = PathBuf::from(format!("{}{}", STD_SCOPE, std_rest(source)));
+            if self.provided.contains_key(&virtual_path) {
+                return Ok((virtual_path, None, None));
+            }
+        }
+        let (target, dep_root, meta) = LiveBackend.resolve(path, source)?;
+        if self.provided.contains_key(&target) {
+            return Ok((target, dep_root, meta));
+        }
+        Ok((target, dep_root, meta))
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => out.push(Path::new("/")),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            std::path::Component::Normal(s) => out.push(s),
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+        }
+    }
+    out
+}
+
+fn relative_candidates(from: &Path, source: &str) -> Vec<PathBuf> {
+    let origin = if is_virtual(from) {
+        virtual_source_path(from).unwrap_or_else(|| from.to_path_buf())
+    } else {
+        from.to_path_buf()
+    };
+    let base = origin.parent().unwrap_or(Path::new(".")).join(source);
+    let mut probed: Vec<PathBuf> = Vec::new();
+    if base.extension().is_some() {
+        probed.push(base.clone());
+    } else {
+        probed.push(base.with_extension("rnx"));
+        probed.push(base.join("mod.rnx"));
+        probed.push(base.join("index.rnx"));
+    }
+    probed.iter().map(|p| normalize_lexical(p)).collect()
 }
 
 fn tag_file(errs: Vec<Diagnostic>, path: &Path) -> Vec<Diagnostic> {
@@ -4451,6 +5884,8 @@ struct Discover<'a> {
     overlay_base: BTreeMap<PathBuf, PathBuf>,
     observed: BTreeMap<PathBuf, (Option<PathBuf>, BTreeSet<Option<PathBuf>>)>,
     clash: bool,
+    prune_from: Option<PathBuf>,
+    prune_rests: BTreeSet<String>,
 }
 
 impl<'a> Discover<'a> {
@@ -4463,6 +5898,8 @@ impl<'a> Discover<'a> {
             overlay_base,
             observed: BTreeMap::new(),
             clash: false,
+            prune_from: None,
+            prune_rests: BTreeSet::new(),
         }
     }
 
@@ -4476,7 +5913,9 @@ impl<'a> Discover<'a> {
         entry.1.insert(current);
         let (base, seen) = entry;
         if seen.len() > 1
-            || (seen.len() == 1 && seen.iter().next().and_then(|o| o.as_ref()) != base.as_ref())
+            || (base.is_some()
+                && seen.len() == 1
+                && seen.iter().next().and_then(|o| o.as_ref()) != base.as_ref())
         {
             self.clash = true;
         }
@@ -4525,6 +5964,17 @@ impl<'a> Discover<'a> {
                     }
                     _ => Vec::new(),
                 };
+                let sources: Vec<String> =
+                    if self.prune_from.as_ref() == Some(&path) && !self.prune_rests.is_empty() {
+                        sources
+                            .into_iter()
+                            .filter(|s| {
+                                !(is_std_spec(s) && self.prune_rests.contains(std_rest(s)))
+                            })
+                            .collect()
+                    } else {
+                        sources
+                    };
                 for source in &sources {
                     let target = match resolve_import_meta(&path, source) {
                         Ok((target, _, _)) => Some(target),
@@ -4555,6 +6005,7 @@ fn assemble_graph<B: VisitBackend>(
     want_prelude: bool,
     backend: &B,
     dep_gen: Option<u64>,
+    prelude_prune: Option<&(PathBuf, BTreeSet<String>)>,
 ) -> Result<ModuleGraph, Vec<Diagnostic>> {
     let mut order: Vec<ModuleFile> = Vec::new();
     let mut state: BTreeMap<PathBuf, u8> = BTreeMap::new();
@@ -4575,26 +6026,9 @@ fn assemble_graph<B: VisitBackend>(
         &mut parse_errors,
         &mut edge_log,
         backend,
+        None,
     )
     .map_err(|e| vec![e])?;
-    if want_prelude {
-        let prelude = selected_prelude()
-            .map(|(spec, _)| prelude_virtual_path(&spec))
-            .unwrap_or_else(|| PathBuf::from(PRELUDE_SPEC));
-        visit_impl(
-            &prelude,
-            base,
-            root,
-            entry_root.as_ref(),
-            &mut state,
-            &mut order,
-            &mut stack,
-            &mut parse_errors,
-            &mut edge_log,
-            backend,
-        )
-        .map_err(|e| vec![e])?;
-    }
     let mut extras: Vec<PathBuf> = Vec::new();
     for (orig, result) in extra_canon {
         match result {
@@ -4621,6 +6055,28 @@ fn assemble_graph<B: VisitBackend>(
             &mut parse_errors,
             &mut edge_log,
             backend,
+            None,
+        )
+        .map_err(|e| vec![e])?;
+    }
+    if want_prelude {
+        let prelude = selected_prelude()
+            .map(|(spec, _)| prelude_virtual_path(&spec))
+            .unwrap_or_else(|| PathBuf::from(PRELUDE_SPEC));
+        let prune_arg: PreludePrune<'_> =
+            prelude_prune.map(|(p, s)| (p.as_path(), s));
+        visit_impl(
+            &prelude,
+            base,
+            root,
+            entry_root.as_ref(),
+            &mut state,
+            &mut order,
+            &mut stack,
+            &mut parse_errors,
+            &mut edge_log,
+            backend,
+            prune_arg,
         )
         .map_err(|e| vec![e])?;
     }
@@ -4634,6 +6090,8 @@ fn assemble_graph<B: VisitBackend>(
     }
 }
 
+type PreludePrune<'a> = Option<(&'a Path, &'a BTreeSet<String>)>;
+
 fn visit(
     path: &Path,
     base: &Path,
@@ -4644,9 +6102,20 @@ fn visit(
     stack: &mut Vec<PathBuf>,
     parse_errors: &mut Vec<Diagnostic>,
     edge_log: &mut Vec<LoggedEdge>,
+    prelude_prune: PreludePrune<'_>,
 ) -> Result<(), Diagnostic> {
     visit_impl(
-        path, base, root, entry_root, state, order, stack, parse_errors, edge_log, &LiveBackend,
+        path,
+        base,
+        root,
+        entry_root,
+        state,
+        order,
+        stack,
+        parse_errors,
+        edge_log,
+        &LiveBackend,
+        prelude_prune,
     )
 }
 
@@ -4661,13 +6130,14 @@ fn visit_impl<B: VisitBackend>(
     parse_errors: &mut Vec<Diagnostic>,
     edge_log: &mut Vec<LoggedEdge>,
     backend: &B,
+    prelude_prune: PreludePrune<'_>,
 ) -> Result<(), Diagnostic> {
     match state.get(path) {
         Some(_) => return Ok(()),
         None => {}
     }
     state.insert(path.to_path_buf(), 1);
-    let module = match backend.load(path) {
+    let mut module = match backend.load(path) {
         LoadResult::Ready(module) => module,
         LoadResult::ParseErrs(errs) => {
             parse_errors.extend(errs);
@@ -4675,6 +6145,36 @@ fn visit_impl<B: VisitBackend>(
         }
         LoadResult::Fatal(e) => return Err(e),
     };
+    if let Some((prelude_path, pruned)) = prelude_prune
+        && path == prelude_path
+        && !pruned.is_empty()
+    {
+        strip_pruned_prelude_decls(Arc::make_mut(&mut module), pruned);
+    }
+    if crate::data_import::has_data_imports(&module) {
+        let confinement = package_ctx_of(path)
+            .ok()
+            .flatten()
+            .map(|(root, _)| root)
+            .or_else(|| entry_root.cloned());
+        match crate::data_import::synthesize_data_imports(Arc::make_mut(&mut module), path, confinement.as_deref()) {
+            Ok(data_files) => {
+                for (target, source) in data_files {
+                    edge_log.push(LoggedEdge {
+                        from: path.to_path_buf(),
+                        source,
+                        target,
+                        dep_root: None,
+                        meta: None,
+                    });
+                }
+            }
+            Err(errs) => {
+                parse_errors.extend(tag_file(errs, path));
+                return Ok(());
+            }
+        }
+    }
     let mut deps: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
     for (source, source_span) in module_sources(&module.decls) {
         {
@@ -4715,14 +6215,14 @@ fn visit_impl<B: VisitBackend>(
             stack.push(dep);
             let r = visit_impl(
                 &child, base, root, entry_root, state, order, stack, parse_errors, edge_log,
-                backend,
+                backend, prelude_prune,
             );
             stack.pop();
             r?;
         } else {
             visit_impl(
                 &child, base, root, entry_root, state, order, stack, parse_errors, edge_log,
-                backend,
+                backend, prelude_prune,
             )?;
         }
     }
@@ -4798,7 +6298,7 @@ fn package_key(path: &Path, base: &Path, entry_root: Option<&PathBuf>) -> Result
     out
 }
 
-fn rename_decl(decl: &mut A::Decl, own: &BTreeMap<String, String>) {
+fn rename_decl(decl: &mut A::Decl, own: &BTreeMap<Arc<str>, String>) {
     let slot = match decl {
         A::Decl::Fn(d) => Some(&mut d.name),
         A::Decl::Class { name, .. }
@@ -4810,18 +6310,19 @@ fn rename_decl(decl: &mut A::Decl, own: &BTreeMap<String, String>) {
         _ => None,
     };
     if let Some(name) = slot {
-        if let Some(mangled) = own.get(name) {
-            *name = mangled.clone();
+        if let Some(mangled) = own.get(&**name) {
+            *name = mangled.as_str().into();
         }
     }
 }
 
 struct Rewriter<'a> {
-    own: &'a BTreeMap<String, String>,
-    aliases: &'a BTreeMap<String, String>,
-    namespaces: &'a BTreeMap<String, String>,
-    macros: &'a BTreeMap<String, String>,
-    locals: Vec<BTreeSet<String>>,
+    own: &'a BTreeMap<Arc<str>, String>,
+    aliases: &'a BTreeMap<Arc<str>, String>,
+    namespaces: &'a BTreeMap<Arc<str>, String>,
+    macros: &'a BTreeMap<Arc<str>, String>,
+    data: &'a BTreeMap<Arc<str>, String>,
+    locals: Vec<BTreeSet<Arc<str>>>,
 }
 
 impl Rewriter<'_> {
@@ -4835,9 +6336,9 @@ impl Rewriter<'_> {
         self.aliases.get(name).cloned()
     }
 
-    fn ident(&self, name: &mut String) {
+    fn ident(&self, name: &mut std::sync::Arc<str>) {
         if let Some(m) = self.mapped(name) {
-            *name = m;
+            *name = m.into();
         }
     }
 
@@ -4848,27 +6349,26 @@ impl Rewriter<'_> {
         let A::Expr::Ident(name) = &callee.node else {
             return;
         };
-        if self.locals.iter().any(|s| s.contains(name))
-            || self.own.contains_key(name)
-            || self.aliases.contains_key(name)
+        if self.locals.iter().any(|s| s.contains(&**name))
+            || self.own.contains_key(&**name)
+            || self.aliases.contains_key(&**name)
             || crate::semantic::scope_builtin(name)
         {
             return;
         }
-        if let Some(m) = self.macros.get(name) {
-            callee.node = A::Expr::Ident(m.clone());
+        if let Some(m) = self.macros.get(&**name) {
+            callee.node = A::Expr::Ident(m.as_str().into());
         }
     }
 
     fn ty(&self, t: &mut A::Type) {
         if let Some(first) = t.path.first() {
-            let key = first.clone();
-            if !is_foundation_type_name(&key) && self.locals.iter().all(|s| !s.contains(&key)) {
-                if let Some(m) = self.own.get(&key).or_else(|| self.aliases.get(&key)) {
-                    t.path[0] = m.clone();
-                } else if let Some(nskey) = self.namespaces.get(&key) {
+            if !is_foundation_type_name(first) && self.locals.iter().all(|s| !s.contains(&**first)) {
+                if let Some(m) = self.own.get(&**first).or_else(|| self.aliases.get(&**first)) {
+                    t.path[0] = m.as_str().into();
+                } else if let Some(nskey) = self.namespaces.get(&**first) {
                     if t.path.len() > 1 {
-                        t.path[0] = format!("{}.{}", nskey, t.path[1]);
+                        t.path[0] = format!("{}.{}", nskey, t.path[1]).into();
                         t.path.remove(1);
                     }
                 }
@@ -4878,6 +6378,9 @@ impl Rewriter<'_> {
             self.ty(a);
         }
         for x in &mut t.tuple {
+            self.ty(x);
+        }
+        for x in &mut t.union {
             self.ty(x);
         }
         if let Some(sig) = t.fn_sig.as_mut() {
@@ -5018,9 +6521,9 @@ impl Rewriter<'_> {
         self.declare(&p.name);
     }
 
-    fn declare(&mut self, name: &str) {
+    fn declare(&mut self, name: &Arc<str>) {
         if let Some(top) = self.locals.last_mut() {
-            top.insert(name.to_string());
+            top.insert(name.clone());
         }
     }
 
@@ -5175,9 +6678,8 @@ impl Rewriter<'_> {
             A::Pattern::Enum { path, args } => {
                 if path.len() > 1 {
                     if let Some(first) = path.first() {
-                        let key = first.clone();
-                        if let Some(m) = self.own.get(&key).or_else(|| self.aliases.get(&key)) {
-                            path[0] = m.clone();
+                        if let Some(m) = self.own.get(&**first).or_else(|| self.aliases.get(&**first)) {
+                            path[0] = m.as_str().into();
                         }
                     }
                 }
@@ -5192,29 +6694,40 @@ impl Rewriter<'_> {
     fn expr(&mut self, e: &mut A::Expr) {
         match e {
             A::Expr::Ident(n) => {
-                if n == "rnx"
-                    && !self.locals.iter().any(|s| s.contains(n.as_str()))
-                    && !self.own.contains_key(n)
-                    && !self.aliases.contains_key(n)
-                    && !self.namespaces.contains_key(n)
+                if !self.locals.iter().any(|s| s.contains(&**n))
+                    && let Some(target) = self.data.get(&**n).cloned()
+                {
+                    *e = A::Expr::Call {
+                        callee: Box::new(A::sp(A::Expr::Ident(target.into()), Span { start: 0, end: 0 })),
+                        type_args: Vec::new(),
+                        args: Vec::new(),
+                        trailing: None,
+                    };
+                    return;
+                }
+                if &**n == "rnx"
+                    && !self.locals.iter().any(|s| s.contains(&**n))
+                    && !self.own.contains_key(&**n)
+                    && !self.aliases.contains_key(&**n)
+                    && !self.namespaces.contains_key(&**n)
                 {
                     if let Some(target) = crate::prelude::canonical_path("RnxHost") {
                         *e = A::Expr::New {
-                            target,
+                            target: target.into(),
                             type_args: Vec::new(),
                             args: Vec::new(),
                         };
                         return;
                     }
                 }
-                if !self.locals.iter().any(|s| s.contains(n.as_str()))
-                    && !self.own.contains_key(n)
-                    && !self.aliases.contains_key(n)
+                if !self.locals.iter().any(|s| s.contains(&**n))
+                    && !self.own.contains_key(&**n)
+                    && !self.aliases.contains_key(&**n)
                 {
-                    if let Some(nskey) = self.namespaces.get(n).cloned() {
+                    if let Some(nskey) = self.namespaces.get(&**n).cloned() {
                         if !nskey.is_empty() {
                             *e = A::Expr::New {
-                                target: ns_class_name(n, &nskey),
+                                target: ns_class_name(n, &nskey).into(),
                                 type_args: Vec::new(),
                                 args: Vec::new(),
                             };
@@ -5305,12 +6818,12 @@ impl Rewriter<'_> {
             }
             A::Expr::Member { base, field } => {
                 if let A::Expr::Ident(ns) = &base.node {
-                    if !self.locals.iter().any(|s| s.contains(ns))
-                        && !self.own.contains_key(ns)
-                        && !self.aliases.contains_key(ns)
+                    if !self.locals.iter().any(|s| s.contains(&**ns))
+                        && !self.own.contains_key(&**ns)
+                        && !self.aliases.contains_key(&**ns)
                     {
-                        if let Some(nskey) = self.namespaces.get(ns).cloned() {
-                            *e = A::Expr::Ident(format!("{nskey}.{field}"));
+                        if let Some(nskey) = self.namespaces.get(&**ns).cloned() {
+                            *e = A::Expr::Ident(format!("{nskey}.{field}").into());
                             return;
                         }
                     }
@@ -5318,8 +6831,8 @@ impl Rewriter<'_> {
                 self.expr(&mut base.node)
             }
             A::Expr::Macro { name, args, .. } => {
-                if let Some(m) = self.macros.get(name) {
-                    *name = m.clone();
+                if let Some(m) = self.macros.get(&**name) {
+                    *name = m.as_str().into();
                 } else {
                     self.ident(name);
                 }
@@ -5393,41 +6906,127 @@ mod tests {
             path: PathBuf::from(path),
             key: key.to_string(),
             kind: ModuleKind::Imported,
-            module: crate::parser::Parser::parse_module(src).unwrap(),
+            module: Arc::new(crate::parser::Parser::parse_module(src).unwrap()),
         }
+    }
+
+    #[test]
+    fn parse_cache_hit_returns_same_arc() {
+        let dir = crate::scratch::dir("parse-cache-arc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("probe.rnx");
+        let src = "fn parse_cache_arc_probe(): Int { return 1; }\n";
+        std::fs::write(&path, src).unwrap();
+        let a = parse_cached_at(&path, src).unwrap();
+        let b = parse_cached_at(&path, src).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        std::fs::write(&path, src).unwrap();
+        let c = parse_cached_at(&path, src).unwrap();
+        assert!(Arc::ptr_eq(&a, &c));
+    }
+
+    #[test]
+    fn line_col_at_matches_scan_on_every_offset() {
+        fn scan(src: &str, offset: u32) -> (u32, u32) {
+            let off = (offset as usize).min(src.len());
+            let head = &src[..off];
+            let line = head.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+            let col = off as u32 - head.rfind('\n').map(|i| i as u32 + 1).unwrap_or(0) + 1;
+            (line, col)
+        }
+        for src in ["", "a", "ab\ncd\n", "\n\nx\n", "no newline at end\nlast", "a\n\n"] {
+            let starts = line_starts(src);
+            for off in 0..=(src.len() as u32 + 2) {
+                assert_eq!(line_col_at(&starts, src.len(), off), scan(src, off), "src={src:?} off={off}");
+            }
+        }
+    }
+
+    #[test]
+    fn live_backend_stamp_hits_unchanged_file_and_reparses_changed_file() {
+        fn load(path: &Path) -> Arc<A::Module> {
+            match LiveBackend.load(path) {
+                LoadResult::Ready(module) => module,
+                _ => panic!("expected a ready module for {}", path.display()),
+            }
+        }
+        let dir = crate::scratch::dir("live-backend-stamp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stamp_probe.rnx");
+        std::fs::write(&path, "fn stamp_probe_one(): Int { return 1; }\n").unwrap();
+        let first = load(&path);
+        let second = load(&path);
+        assert!(Arc::ptr_eq(&first, &second), "unchanged file must hit the parse cache");
+        std::fs::write(&path, "fn stamp_probe_two_longer(): Int { return 2; }\n").unwrap();
+        let third = load(&path);
+        assert!(!Arc::ptr_eq(&first, &third), "changed file must not reuse the stale module");
+        let names: Vec<&str> = third
+            .decls
+            .iter()
+            .filter_map(|d| match &d.node {
+                A::Decl::Fn(f) => Some(&*f.name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["stamp_probe_two_longer"]);
+    }
+
+    #[test]
+    fn parse_digest_memo_skips_rehash_for_unchanged_stamp() {
+        let dir = crate::scratch::dir("parse-digest-memo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("digest_probe.rnx");
+        let src = "fn parse_digest_memo_probe(): Int { return 2; }\n";
+        let stamp = (
+            src.len() as u64,
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        );
+        let (d1, hit1) = parse_digest_for(&path, Some(stamp), src);
+        assert!(!hit1);
+        let other = "fn parse_digest_memo_probe(): Int { return 3; }\n";
+        assert_eq!(other.len(), src.len());
+        let (d2, hit2) = parse_digest_for(&path, Some(stamp), other);
+        assert!(hit2);
+        assert_eq!(d1, d2);
+        let bumped = (stamp.0, stamp.1 + std::time::Duration::from_secs(5));
+        let (d3, hit3) = parse_digest_for(&path, Some(bumped), src);
+        assert!(!hit3);
+        assert_eq!(d1, d3);
     }
 
     #[test]
     fn implicit_variant_patterns_ignore_import_aliases() {
         let own = BTreeMap::new();
-        let aliases = BTreeMap::from([
-            ("Date".to_string(), "std.time.Date".to_string()),
-            ("AriaCurrent".to_string(), "AccesskitAriaCurrent".to_string()),
+        let aliases: BTreeMap<Arc<str>, String> = BTreeMap::from([
+            ("Date".into(), "std.time.Date".to_string()),
+            ("AriaCurrent".into(), "AccesskitAriaCurrent".to_string()),
         ]);
         let namespaces = BTreeMap::new();
         let macros = BTreeMap::new();
+        let data = BTreeMap::new();
         let mut rw = Rewriter {
             own: &own,
             aliases: &aliases,
             namespaces: &namespaces,
             macros: &macros,
+            data: &data,
             locals: Vec::new(),
         };
         let mut implicit = A::Pattern::Enum {
-            path: vec!["Date".to_string()],
+            path: vec!["Date".into()],
             args: Vec::new(),
         };
         rw.pattern(&mut implicit);
         let A::Pattern::Enum { path, .. } = implicit else { panic!("enum pattern expected") };
-        assert_eq!(path, vec!["Date".to_string()]);
+        assert_eq!(path, vec!["Date".into()]);
 
         let mut qualified = A::Pattern::Enum {
-            path: vec!["AriaCurrent".to_string(), "Date".to_string()],
+            path: vec!["AriaCurrent".into(), "Date".into()],
             args: Vec::new(),
         };
         rw.pattern(&mut qualified);
         let A::Pattern::Enum { path, .. } = qualified else { panic!("enum pattern expected") };
-        assert_eq!(path, vec!["AccesskitAriaCurrent".to_string(), "Date".to_string()]);
+        assert_eq!(path, vec!["AccesskitAriaCurrent".into(), "Date".into()]);
     }
 
     #[test]
@@ -5465,24 +7064,64 @@ mod tests {
             ],
         };
         let merged = graph.resolve().unwrap();
-        let classes: Vec<&String> = merged
+        let classes: Vec<&str> = merged
             .decls
             .iter()
             .filter_map(|decl| match &decl.node {
-                A::Decl::Class { name, .. } => Some(name),
+                A::Decl::Class { name, .. } => Some(&**name),
                 _ => None,
             })
             .collect();
         assert_eq!(
-            classes.iter().filter(|name| name.as_str() == "std.app.host.a11y.A11yNode").count(),
+            classes.iter().filter(|name| **name == "std.app.host.a11y.A11yNode").count(),
             1,
             "{classes:?}"
         );
         assert_eq!(
-            classes.iter().filter(|name| name.as_str() == "std.time.host.a11y.A11yNode").count(),
+            classes.iter().filter(|name| **name == "std.time.host.a11y.A11yNode").count(),
             1,
             "{classes:?}"
         );
+    }
+
+    #[test]
+    fn in_memory_graph_resolves_relative_imports_without_files() {
+        let base = crate::scratch::dir("inmem-graph");
+        std::fs::create_dir_all(&base).unwrap();
+        let entry = base.join("main.rnx");
+        let helper = base.join("helper.rnx");
+        assert!(!entry.exists() && !helper.exists());
+        let graph = ModuleGraph::from_sources_graph(
+            &base,
+            &entry,
+            vec![
+                (
+                    entry.clone(),
+                    "import { answer } from \"./helper\";\nfn Main(): Int { return answer(); }\n"
+                        .to_string(),
+                ),
+                (
+                    helper.clone(),
+                    "pub fn answer(): Int { return 42; }\n".to_string(),
+                ),
+            ],
+        )
+        .unwrap();
+        assert!(graph.files.iter().any(|f| f.path == entry));
+        assert!(graph.files.iter().any(|f| f.path == helper));
+        let merged = graph.resolve().unwrap();
+        let names: Vec<&str> = merged
+            .decls
+            .iter()
+            .filter_map(|decl| match &decl.node {
+                A::Decl::Fn(f) => Some(&*f.name),
+                _ => None,
+            })
+            .collect();
+        assert!(names.iter().any(|n| n.ends_with("answer")), "{names:?}");
+        assert!(names.iter().any(|n| n.ends_with("Main")), "{names:?}");
+        assert!(!entry.exists() && !helper.exists());
+        drop(base);
     }
 
     #[test]
@@ -6804,5 +8443,237 @@ mod tests {
             par2_ms.as_millis(),
             par_ms.as_millis()
         );
+    }
+
+    fn plant_stock_std() -> testkit::VendorDirGuard {
+        crate::stdvfs::clear();
+        testkit::set_vendor_dir(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../stdlib/src"
+        )))
+    }
+
+    fn graph_keys(graph: &ModuleGraph) -> Vec<String> {
+        let mut keys: Vec<String> = graph.files.iter().map(|f| f.key.clone()).collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    #[test]
+    fn prelude_prune_hello_world_skips_unused_targets() {
+        let _guard = testkit::isolate_cache("prunehello");
+        let _vendor = plant_stock_std();
+        let graph = ModuleGraph::from_source_graph(
+            "fn Main(): Int { println!(\"hi\"); return 0; }\n",
+        )
+        .unwrap();
+        let keys = graph_keys(&graph);
+        assert_eq!(
+            keys,
+            vec![
+                "",
+                "std.async",
+                "std.bytes",
+                "std.env",
+                "std.foundation",
+                "std.fs",
+                "std.io",
+                "std.prelude",
+                "std.sync"
+            ],
+            "graph files: {:?}",
+            graph
+                .files
+                .iter()
+                .map(|f| f.path.display().to_string())
+                .collect::<Vec<_>>()
+        );
+        let merged = graph.resolve_owned().unwrap();
+        assert!(
+            merged.decls.iter().any(|d| matches!(
+                &d.node,
+                A::Decl::Class { name, .. } if &**name == "std.prelude.Int"
+            )),
+            "foundation Int missing from merged module"
+        );
+    }
+
+    #[test]
+    fn prelude_prune_keeps_targets_whose_names_are_referenced() {
+        let _guard = testkit::isolate_cache("prunekeep");
+        let _vendor = plant_stock_std();
+        let graph = ModuleGraph::from_source_graph(
+            "fn Main(): Int { let d: Date = new Date(); return 0; }\n",
+        )
+        .unwrap();
+        assert!(
+            graph_keys(&graph).contains(&"std.time".to_string()),
+            "Date referenced but std.time pruned: {:?}",
+            graph_keys(&graph)
+        );
+        let merged = graph.resolve_owned().unwrap();
+        assert!(
+            merged.decls.iter().any(|d| matches!(
+                &d.node,
+                A::Decl::Class { name, .. } if &**name == "std.time.Date"
+            )),
+            "std.time.Date missing from merged module"
+        );
+        let graph = ModuleGraph::from_source_graph(
+            "async fn work(): Int { return 1; }\nfn Main(): Int { return 0; }\n",
+        )
+        .unwrap();
+        assert!(
+            graph_keys(&graph).contains(&"std.async".to_string()),
+            "async fn present but std.async pruned: {:?}",
+            graph_keys(&graph)
+        );
+        graph.resolve_owned().unwrap();
+    }
+
+    #[test]
+    fn prelude_prune_ambient_rnx_keeps_env() {
+        let (_guard, _cache) = testkit::isolate_cache("prunernx");
+        let _vendor = plant_stock_std();
+        let (_g, entry) = par_fixture(
+            "prunernx",
+            &[(
+                "main.rnx",
+                "fn Main(): Int {\n    let cwd = rnx.cwd();\n    return cwd.length();\n}\n",
+            )],
+        );
+        let graph = ModuleGraph::build_collecting(&entry).unwrap();
+        let keys = graph_keys(&graph);
+        assert!(
+            keys.contains(&"std.env".to_string()),
+            "ambient rnx but std.env pruned: {keys:?}"
+        );
+        let merged = graph.resolve_owned().unwrap();
+        assert!(
+            merged.decls.iter().any(|d| matches!(
+                &d.node,
+                A::Decl::Class { name, .. } if &**name == "std.env.RnxHost"
+            )),
+            "RnxHost missing from merged module"
+        );
+        let graph = ModuleGraph::build_collecting_extra_parallel(&entry, &[], 2).unwrap();
+        let keys = graph_keys(&graph);
+        assert!(
+            keys.contains(&"std.env".to_string()),
+            "parallel path pruned std.env: {keys:?}"
+        );
+        graph.resolve_owned().unwrap();
+        let (_g, entry) = par_fixture("prunernxexit", &[("main.rnx", "rnx.exit(3);\n")]);
+        let graph = ModuleGraph::build_collecting(&entry).unwrap();
+        let keys = graph_keys(&graph);
+        assert!(
+            keys.contains(&"std.env".to_string()),
+            "top-level rnx.exit but std.env pruned: {keys:?}"
+        );
+        graph.resolve_owned().unwrap();
+    }
+
+    #[test]
+    fn prelude_prune_unused_import_program_still_resolves() {
+        let (_guard, _cache) = testkit::isolate_cache("pruneunused");
+        let _vendor = plant_stock_std();
+        let (_g, entry) = par_fixture(
+            "pruneunused",
+            &[(
+                "main.rnx",
+                "import { File } from \"@std/fs\";\nfn Main(): Int { println!(\"x\"); return 0; }\n",
+            )],
+        );
+        let graph = ModuleGraph::build_collecting(&entry).unwrap();
+        let keys = graph_keys(&graph);
+        assert!(keys.contains(&"std.fs".to_string()), "explicit import pruned: {keys:?}");
+        assert!(!keys.contains(&"std.time".to_string()), "unused target loaded: {keys:?}");
+        assert!(!keys.contains(&"std.log".to_string()), "unused target loaded: {keys:?}");
+        let iso = graph.isolation_errors();
+        assert!(iso.is_empty(), "isolation errors changed: {iso:?}");
+        graph.resolve_owned().unwrap();
+        let graph = ModuleGraph::build_collecting_extra_parallel(&entry, &[], 2).unwrap();
+        let keys = graph_keys(&graph);
+        assert!(!keys.contains(&"std.time".to_string()), "parallel path loaded std.time: {keys:?}");
+        assert!(!keys.contains(&"std.log".to_string()), "parallel path loaded std.log: {keys:?}");
+        graph.resolve_owned().unwrap();
+    }
+
+    #[test]
+    fn prelude_prune_pure_compute_skips_io_tree() {
+        let _guard = testkit::isolate_cache("prunepure");
+        let _vendor = plant_stock_std();
+        let graph = ModuleGraph::from_source_graph(
+            "fn Main(): Int { let x: Int = 40 + 2; return x; }\n",
+        )
+        .unwrap();
+        let keys = graph_keys(&graph);
+        for dropped in ["std.io", "std.fs", "std.bytes", "std.sync", "std.env", "std.async"] {
+            assert!(
+                !keys.iter().any(|k| k == dropped),
+                "{dropped} kept for pure compute: {keys:?}"
+            );
+        }
+        assert!(keys.contains(&"std.foundation".to_string()), "foundation pruned: {keys:?}");
+        assert!(keys.contains(&"std.prelude".to_string()), "prelude pruned: {keys:?}");
+        let merged = graph.resolve_owned().unwrap();
+        assert!(
+            merged.decls.iter().any(|d| matches!(
+                &d.node,
+                A::Decl::Class { name, .. } if &**name == "std.prelude.Int"
+            )),
+            "foundation Int missing from merged module"
+        );
+    }
+
+    #[test]
+    fn prelude_prune_force_keep_io_restores_io_tree() {
+        let _guard = testkit::isolate_cache("pruneforcekeep");
+        let _vendor = plant_stock_std();
+        let keep: BTreeSet<String> = ["io".to_string()].into_iter().collect();
+        let graph = ModuleGraph::from_source_graph_with_keep(
+            "fn Main(): Int { let x: Int = 40 + 2; return x; }\n",
+            &keep,
+        )
+        .unwrap();
+        let keys = graph_keys(&graph);
+        for kept in ["std.io", "std.fs", "std.bytes", "std.sync", "std.env", "std.async"] {
+            assert!(keys.iter().any(|k| k == kept), "{kept} missing under force_keep: {keys:?}");
+        }
+        graph.resolve_owned().unwrap();
+    }
+
+    #[test]
+    fn prelude_prune_io_file_builders_default_prune_and_keepset() {
+        let (_guard, _cache) = testkit::isolate_cache("pruneiofile");
+        let _vendor = plant_stock_std();
+        let (_g, entry) = par_fixture(
+            "pruneiofile",
+            &[("main.rnx", "fn Main(): Int { return 42; }\n")],
+        );
+        let keep: BTreeSet<String> = ["io".to_string()].into_iter().collect();
+        let graph = ModuleGraph::build_collecting(&entry).unwrap();
+        let keys = graph_keys(&graph);
+        assert!(!keys.contains(&"std.io".to_string()), "seq build kept std.io: {keys:?}");
+        graph.resolve_owned().unwrap();
+        let graph = ModuleGraph::build_collecting_extra_with_keep(&entry, &[], &keep).unwrap();
+        let keys = graph_keys(&graph);
+        assert!(keys.contains(&"std.io".to_string()), "seq keep build dropped std.io: {keys:?}");
+        graph.resolve_owned().unwrap();
+        let graph = ModuleGraph::build_collecting_extra_parallel(&entry, &[], 2).unwrap();
+        let keys = graph_keys(&graph);
+        assert!(!keys.contains(&"std.io".to_string()), "parallel build kept std.io: {keys:?}");
+        graph.resolve_owned().unwrap();
+        let graph =
+            ModuleGraph::build_collecting_extra_parallel_with_keep(&entry, &[], 2, &keep).unwrap();
+        let keys = graph_keys(&graph);
+        assert!(keys.contains(&"std.io".to_string()), "parallel keep build dropped std.io: {keys:?}");
+        graph.resolve_owned().unwrap();
+        let graph =
+            ModuleGraph::build_collecting_extra_parallel_with_keep(&entry, &[], 1, &keep).unwrap();
+        let keys = graph_keys(&graph);
+        assert!(keys.contains(&"std.io".to_string()), "jobs=1 keep build dropped std.io: {keys:?}");
+        graph.resolve_owned().unwrap();
     }
 }

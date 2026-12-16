@@ -91,9 +91,9 @@ pub fn seed_stdlib_cache_local(
     let _origin = fetch::origin_direct_guard();
     let requirements = std_requirements();
     let base = fetch::registry_base_for("@std/prelude", default_registry, overrides);
-    let mut have = fetch::scan_cache_have();
+    let mut have = fetch::scan_cache_have().to_vec();
     let root = fetch::project_registry_root(scope_root);
-    have.extend(fetch::scan_have_under(&root));
+    have.extend(fetch::scan_have_under(&root).iter().cloned());
     have.sort_by(|a, b| (&a.full, &a.version).cmp(&(&b.full, &b.version)));
     have.dedup_by(|a, b| a.full == b.full && a.version == b.version);
     let fetched = fetch::ensure_registry_requirements_in(
@@ -278,21 +278,24 @@ fn parse_pin(body: &[u8]) -> Option<StdPin> {
 
 pub fn missing_std_packages() -> Vec<String> {
     let have = fetch::scan_cache_have();
+    let mut present: std::collections::BTreeSet<(&str, &str)> = std::collections::BTreeSet::new();
+    let mut present_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for h in have.iter() {
+        present.insert((h.full.as_str(), h.version.as_str()));
+        present_names.insert(h.full.as_str());
+    }
     let mut missing = Vec::new();
     match read_std_pin() {
         Some(pin) => {
             for (full, version) in &pin.packages {
-                if !have
-                    .iter()
-                    .any(|h| &h.full == full && &h.version == version)
-                {
+                if !present.contains(&(full.as_str(), version.as_str())) {
                     missing.push(format!("{full}@{version}"));
                 }
             }
         }
         None => {
             for name in std_package_names() {
-                if !have.iter().any(|h| h.full == name) {
+                if !present_names.contains(name.as_str()) {
                     missing.push(name);
                 }
             }
@@ -333,13 +336,13 @@ fn std_stage_permissions(name: &str) -> Option<&'static str> {
             "permissions: [{ perm: \"env:read:*\", reason: \"Env.get reads caller-provided keys\" }]",
         ),
         "fs" => Some(
-            "permissions: [{ perm: \"fs:read:*\", reason: \"File reads and directory scans take caller-provided paths\" }, { perm: \"fs:write:*\", reason: \"File writes, creates, and removals take caller-provided paths\" }, { perm: \"fs:delegated\", reason: \"path helpers pass caller paths through to fs sinks\" }, \"term:read\", \"term:write\", { perm: \"unsafe:raw_memory\", reason: \"mmap is backed by a raw address\" }]",
+            "permissions: [{ perm: \"fs:read:*\", reason: \"File reads and directory scans take caller-provided paths\" }, { perm: \"fs:write:*\", reason: \"File writes, creates, and removals take caller-provided paths\" }, { perm: \"fs:delegated\", reason: \"path helpers pass caller paths through to fs sinks\" }, \"term:read\", \"term:write\", { perm: \"raw-pointers\", reason: \"mmap is backed by a raw address\" }]",
         ),
         "io" => Some(
-            "permissions: [\"term:read\", \"term:write\", { perm: \"env:read:NO_COLOR\", reason: \"color detection reads NO_COLOR\" }, { perm: \"env:read:COLORTERM\", reason: \"color detection reads COLORTERM\" }, { perm: \"env:read:TERM\", reason: \"color detection reads TERM\" }, { perm: \"fs:read:*\", reason: \"stdin and file handles read through @std/fs\" }, { perm: \"fs:write:*\", reason: \"stdout and file handles write through @std/fs\" }, { perm: \"fs:delegated\", reason: \"file-handle helpers pass caller paths through to fs sinks\" }, { perm: \"unsafe:raw_memory\", reason: \"wrapped File handles include raw-memory mappings\" }]",
+            "permissions: [\"term:read\", \"term:write\", { perm: \"env:read:NO_COLOR\", reason: \"color detection reads NO_COLOR\" }, { perm: \"env:read:COLORTERM\", reason: \"color detection reads COLORTERM\" }, { perm: \"env:read:TERM\", reason: \"color detection reads TERM\" }, { perm: \"fs:read:*\", reason: \"stdin and file handles read through @std/fs\" }, { perm: \"fs:write:*\", reason: \"stdout and file handles write through @std/fs\" }, { perm: \"fs:delegated\", reason: \"file-handle helpers pass caller paths through to fs sinks\" }, { perm: \"raw-pointers\", reason: \"wrapped File handles include raw-memory mappings\" }]",
         ),
         "process" => Some(
-            "permissions: [{ perm: \"env:read:*\", reason: \"flattenEnv reads caller-provided keys\" }, { perm: \"sys:exec:*\", reason: \"Process.spawn and Process.run execute caller-provided binaries\" }]",
+            "permissions: [{ perm: \"env:read:*\", reason: \"flattenEnv reads caller-provided keys\" }, { perm: \"process:spawn:*\", reason: \"Process.spawn and Process.run execute caller-provided binaries\" }]",
         ),
         _ => None,
     }
@@ -775,7 +778,7 @@ mod tests {
         }
         let have = fetch::scan_cache_have();
         assert_eq!(have.len(), std_package_tops().len());
-        for h in &have {
+        for h in have.iter() {
             assert_eq!(digests.get(&h.full).map(String::as_str), Some(h.integrity.as_str()), "{}", h.full);
         }
         assert!(missing_std_packages().is_empty());

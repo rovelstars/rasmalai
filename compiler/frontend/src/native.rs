@@ -1,4 +1,5 @@
 use diagnostics::{Code, Diagnostic};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NativePrefer {
@@ -214,7 +215,7 @@ pub fn resolve_native_links_with(
     scope_root: &std::path::Path,
     prefer: NativePrefer,
     wanted: &[String],
-    extra_roots: &[(std::path::PathBuf, crate::project::ProjectConfig)],
+    extra_roots: &[(std::path::PathBuf, Arc<crate::project::ProjectConfig>)],
 ) -> Result<Vec<NativeLink>, Diagnostic> {
     let manifest = crate::project::load_manifest(scope_root)?;
     let Some(manifest) = manifest else {
@@ -227,7 +228,7 @@ pub fn resolve_native_links_with(
             })
             .collect());
     };
-    let mut roots: Vec<(std::path::PathBuf, crate::project::ProjectConfig)> = Vec::new();
+    let mut roots: Vec<(std::path::PathBuf, Arc<crate::project::ProjectConfig>)> = Vec::new();
     let pins: std::collections::BTreeMap<String, crate::project::NativePin> = match &manifest.workspace {
         Some(ws) => {
             let members = crate::project::resolve_workspace_members(scope_root, ws)?;
@@ -241,7 +242,7 @@ pub fn resolve_native_links_with(
             crate::project::ProjectConfig::load_from_dir(scope_root)
                 .ok()
                 .flatten()
-                .map(|c| c.native_pins)
+                .map(|c| c.native_pins.clone())
                 .unwrap_or_default()
         }
         None => {
@@ -270,7 +271,7 @@ pub fn resolve_native_links_with(
         }
         let mut deps: Vec<(&String, &crate::project::DependencySpec)> = cfg.dependencies.iter().collect();
         deps.sort_by(|a, b| a.0.cmp(b.0));
-        let mut pending: Vec<(std::path::PathBuf, crate::project::ProjectConfig)> = Vec::new();
+        let mut pending: Vec<(std::path::PathBuf, Arc<crate::project::ProjectConfig>)> = Vec::new();
         for (dep_name, spec) in deps {
             if let crate::project::DependencySpec::Native { lib, system, version, from, .. } = spec {
                 if decls.contains_key(lib) {
@@ -396,7 +397,66 @@ fn pkg_config_command() -> std::process::Command {
     cmd
 }
 
+type PkgConfigKey = (String, String, String, Option<std::path::PathBuf>);
+
+type LdconfigIndex = std::collections::BTreeMap<String, Option<String>>;
+
+// Per-library memos live for the whole process and are never refreshed
+// within one provenance. A changed PATH, PKG_CONFIG_PATH, or wrapper dir
+// is a different key because those inputs decide which tool answers.
+fn pkg_config_lib_dirs_cache(
+) -> &'static std::sync::Mutex<std::collections::BTreeMap<PkgConfigKey, Vec<std::path::PathBuf>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<PkgConfigKey, Vec<std::path::PathBuf>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn pkg_config_versions_cache(
+) -> &'static std::sync::Mutex<std::collections::BTreeMap<PkgConfigKey, Option<String>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<PkgConfigKey, Option<String>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn ldconfig_cache() -> &'static std::sync::Mutex<std::collections::BTreeMap<String, Option<LdconfigIndex>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<String, Option<LdconfigIndex>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn path_env() -> String {
+    std::env::var_os("PATH")
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn pkg_config_cache_key(lib: &str) -> PkgConfigKey {
+    (
+        lib.to_string(),
+        path_env(),
+        std::env::var_os("PKG_CONFIG_PATH")
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        crate::patch::active_wrappers(),
+    )
+}
+
 fn pkg_config_lib_dirs(lib: &str) -> Vec<std::path::PathBuf> {
+    let key = pkg_config_cache_key(lib);
+    let mut cache = pkg_config_lib_dirs_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(dirs) = cache.get(&key) {
+        return dirs.clone();
+    }
+    let dirs = pkg_config_lib_dirs_uncached(lib);
+    cache.insert(key, dirs.clone());
+    dirs
+}
+
+fn pkg_config_lib_dirs_uncached(lib: &str) -> Vec<std::path::PathBuf> {
     let Ok(out) = pkg_config_command()
         .args(["--libs-only-L", lib])
         .output()
@@ -421,6 +481,19 @@ fn valid_probe_name(lib: &str) -> bool {
 }
 
 fn pkg_config_version(lib: &str) -> Option<String> {
+    let key = pkg_config_cache_key(lib);
+    let mut cache = pkg_config_versions_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(version) = cache.get(&key) {
+        return version.clone();
+    }
+    let version = pkg_config_version_uncached(lib);
+    cache.insert(key, version.clone());
+    version
+}
+
+fn pkg_config_version_uncached(lib: &str) -> Option<String> {
     let out = pkg_config_command()
         .arg("--modversion")
         .arg(lib)
@@ -433,34 +506,72 @@ fn pkg_config_version(lib: &str) -> Option<String> {
     if version.is_empty() { None } else { Some(version) }
 }
 
-fn ldconfig_soname_version(lib: &str) -> Option<Option<String>> {
-    let out = std::process::Command::new("ldconfig").arg("-p").output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let want = format!("lib{lib}.so");
-    let mut found = false;
-    let mut version: Option<String> = None;
+fn parse_ldconfig_index(text: &str) -> LdconfigIndex {
+    let mut index: LdconfigIndex = std::collections::BTreeMap::new();
     for line in text.lines() {
         let entry = line.trim();
         let Some(name) = entry.split_whitespace().next() else {
             continue;
         };
-        if name == want || name.starts_with(&format!("{want}.")) {
-            found = true;
-            if let Some(suffix) = name.strip_prefix(&format!("{want}.")) {
-                let candidate = suffix.split_whitespace().next().unwrap_or_default();
-                if !candidate.is_empty()
-                    && candidate.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                    && version.is_none()
-                {
-                    version = Some(candidate.to_string());
+        let Some(rest) = name.strip_prefix("lib") else {
+            continue;
+        };
+        let mut search_from = 0;
+        while let Some(rel) = rest[search_from..].find(".so") {
+            let pos = search_from + rel;
+            let after = &rest[pos + 3..];
+            if after.is_empty() || after.starts_with('.') {
+                let lib_name = &rest[..pos];
+                if !lib_name.is_empty() {
+                    let version = if after.is_empty() {
+                        None
+                    } else {
+                        let candidate = &after[1..];
+                        if !candidate.is_empty()
+                            && candidate
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || b == b'.')
+                        {
+                            Some(candidate.to_string())
+                        } else {
+                            None
+                        }
+                    };
+                    let slot = index.entry(lib_name.to_string()).or_insert_with(|| version.clone());
+                    if slot.is_none() && version.is_some() {
+                        *slot = version;
+                    }
                 }
             }
+            search_from = pos + 3;
         }
     }
-    if found { Some(version) } else { None }
+    index
+}
+
+fn ldconfig_soname_version_from_index(
+    index: &LdconfigIndex,
+    lib: &str,
+) -> Option<Option<String>> {
+    index.get(lib).cloned()
+}
+
+fn ldconfig_soname_version(lib: &str) -> Option<Option<String>> {
+    let key = path_env();
+    let mut cache = ldconfig_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.contains_key(&key) {
+        let index = std::process::Command::new("ldconfig")
+            .arg("-p")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| parse_ldconfig_index(&String::from_utf8_lossy(&out.stdout)));
+        cache.insert(key.clone(), index);
+    }
+    match cache.get(&key) {
+        Some(Some(index)) => ldconfig_soname_version_from_index(index, lib),
+        _ => None,
+    }
 }
 
 pub fn verify_system_lib(lib: &str, constraint: Option<&str>) -> Result<String, Diagnostic> {
@@ -833,6 +944,64 @@ mod tests {
         let err = verify_system_lib("nosuchlib_xyz", None).unwrap_err();
         assert_eq!(err.code, diagnostics::Code::E108);
         assert!(err.message.contains("not found"), "{}", err.message);
+    }
+
+    #[test]
+    fn ldconfig_index_parses_sonames_and_first_valid_version_wins() {
+        let text = "\
+3118 libs found in cache `/etc/ld.so.cache'
+\tlibz.so.1 (libc6,x86-64) => /usr/lib/libz.so.1
+\tlibz.so (libc6,x86-64) => /usr/lib/libz.so
+\tlibfoo.so.beta (libc6,x86-64) => /usr/lib/libfoo.so.beta
+\tlibfoo.so.2.5 (libc6,x86-64) => /usr/lib/libfoo.so.2.5
+\tlibfoo.so.9.9 (libc6,x86-64) => /usr/lib/libfoo.so.9.9
+\tlibbar.so (libc6,x86-64) => /usr/lib/libbar.so
+\tlibzzipwrap-0.so.13 (libc6,x86-64) => /usr/lib/libzzipwrap-0.so.13
+\tlibweird.soX (libc6,x86-64) => /usr/lib/libweird.soX
+\tnotalib.so.7 (libc6,x86-64) => /usr/lib/notalib.so.7
+";
+        let index = parse_ldconfig_index(text);
+        assert_eq!(ldconfig_soname_version_from_index(&index, "z"), Some(Some("1".to_string())));
+        assert_eq!(ldconfig_soname_version_from_index(&index, "foo"), Some(Some("2.5".to_string())));
+        assert_eq!(ldconfig_soname_version_from_index(&index, "bar"), Some(None));
+        assert_eq!(ldconfig_soname_version_from_index(&index, "zzipwrap-0"), Some(Some("13".to_string())));
+        assert_eq!(ldconfig_soname_version_from_index(&index, "weird"), None);
+        assert_eq!(ldconfig_soname_version_from_index(&index, "absent"), None);
+        assert_eq!(ldconfig_soname_version_from_index(&index, "notalib"), None);
+    }
+
+    #[test]
+    fn probe_memoizes_pkg_config_and_ldconfig_spawns() {
+        let _guard = test_path_guard();
+        let counts = crate::scratch::dir("native-memo-counts");
+        let pkg_count = counts.join("pkg-config.count");
+        let ld_count = counts.join("ldconfig.count");
+        let pkg_dir = stub_bin(
+            "memo-pc",
+            "pkg-config",
+            &format!("#!/bin/sh\necho x >> {}\nexit 1\n", pkg_count.display()),
+        );
+        let ld_dir = stub_bin(
+            "memo-ld",
+            "ldconfig",
+            &format!(
+                "#!/bin/sh\necho x >> {}\ncat <<'EOF'\n2 libs found in cache `/etc/ld.so.cache'\n\tlibcountme.so.3 (libc6,x86-64) => /usr/lib/libcountme.so.3\n\tlibcountme.so (libc6,x86-64) => /usr/lib/libcountme.so\nEOF\n",
+                ld_count.display()
+            ),
+        );
+        let _path_pc = PathOverride::prepend(&pkg_dir);
+        let _path_ld = PathOverride::prepend(&ld_dir);
+        let count = |path: &std::path::Path| {
+            std::fs::read_to_string(path)
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+        assert_eq!(verify_system_lib("countme", None).unwrap(), "3");
+        assert_eq!(verify_system_lib("countme", None).unwrap(), "3");
+        assert!(verify_system_lib("absentmemo", None).is_err());
+        assert!(verify_system_lib("absentmemo", None).is_err());
+        assert_eq!(count(&pkg_count), 2);
+        assert_eq!(count(&ld_count), 1);
     }
 
     #[test]

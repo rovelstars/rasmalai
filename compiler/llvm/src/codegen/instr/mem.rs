@@ -231,13 +231,13 @@ pub(super) fn lower_mem(
             for (i, (l, ty)) in payload.iter().zip(ptys.iter()).enumerate() {
                 let v = load(cx, *l)?;
                 let declared_heap = match ty {
-                    LirType::Obj(name) => lir.class_index.contains_key(name),
+                    LirType::Obj(name) => lir.class_index.contains_key(&**name),
                     LirType::Str | LirType::Array(_) | LirType::Enum(_) => true,
                     _ => false,
                 };
                 if declared_heap {
                     let p = as_ptr(cx, v)?;
-                    crate::codegen::emit_retain(cx, p)?;
+                    crate::codegen::emit_retain(cx, p, false)?;
                 }
                 if matches!(ty, LirType::Any) || matches!(ty, LirType::Obj(_)) && !declared_heap {
                     if matches!(
@@ -382,7 +382,7 @@ pub(super) fn lower_mem(
             ..
         } => {
             let (ci, fty) = match cx.ftypes.get(*obj as usize) {
-                Some(LirType::Obj(name)) => match lir.class_index.get(name) {
+                Some(LirType::Obj(name)) => match lir.class_index.get(&**name) {
                     Some(ci) => match lir.classes[*ci].fields.get(*field) {
                         Some(f) => (*ci, f.ty.clone()),
                         None => {
@@ -435,9 +435,7 @@ pub(super) fn lower_mem(
                             .i64_type()
                             .const_int(lir::instr::elem_size(&inner) as u64, false);
                         let dtor = array_elem_dtor(cx, lir, &inner)?;
-                        cx.builder
-                            .build_call(cx.release_array, &[ptr.into(), n.into(), dtor.into()], "")
-                            .map_err(err)?;
+                        release_fast(cx, cx.release_array, ptr, &[n.into(), dtor.into()])?;
                     }
                     _ => {}
                 }
@@ -459,20 +457,16 @@ pub(super) fn lower_mem(
                     },
                     _ => return Err(Diagnostic::new(Code::E108, "llvm subset: unreachable")),
                 };
-                cx.builder
-                    .build_call(cx.release, &[ptr.into(), n.into(), dtor.into()], "")
-                    .map_err(err)?;
+                release_fast(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
             } else if matches!(fty, LirType::Closure) {
                 let ptr = as_ptr(cx, old)?;
-                cx.builder
-                    .build_call(cx.closure_release, &[ptr.into()], "")
-                    .map_err(err)?;
+                release_fast(cx, cx.closure_release, ptr, &[])?;
             } else if let LirType::Obj(name) = &fty {
-                if lir.interface_index.contains_key(name) {
+                if lir.interface_index.contains_key(&**name) {
                     any_release_val(cx, old)?;
                 } else {
                     let ptr = as_ptr(cx, old)?;
-                    let size = match lir.class_index.get(name) {
+                    let size = match lir.class_index.get(&**name) {
                         Some(fci) => instance_size(lir.classes[*fci].fields.len()) as u64,
                         None => {
                             return Err(Diagnostic::new(
@@ -483,9 +477,7 @@ pub(super) fn lower_mem(
                     };
                     let n = cx.context.i64_type().const_int(size, false);
                     let dtor = field_dtor_ptr(cx, lir, *obj, *field)?;
-                    cx.builder
-                        .build_call(cx.release, &[ptr.into(), n.into(), dtor.into()], "")
-                        .map_err(err)?;
+                    release_fast(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
                 }
             }
         }
@@ -497,8 +489,8 @@ pub(super) fn lower_mem(
             ..
         } => {
             let off = match cx.ftypes.get(*obj as usize) {
-                Some(LirType::Obj(name)) => match lir.class_index.get(name) {
-                    Some(ci) => match lir.classes[*ci].field_index.get(field) {
+                Some(LirType::Obj(name)) => match lir.class_index.get(&**name) {
+                    Some(ci) => match lir.classes[*ci].field_index.get(&**field) {
                         Some(fi) => field_offset(*fi),
                         None => {
                             return Err(Diagnostic::new(Code::E108, "llvm subset: unknown field"));
@@ -542,8 +534,8 @@ pub(super) fn lower_mem(
             ..
         } => {
             let (fi, fty) = match cx.ftypes.get(*obj as usize) {
-                Some(LirType::Obj(name)) => match lir.class_index.get(name) {
-                    Some(ci) => match lir.classes[*ci].field_index.get(field) {
+                Some(LirType::Obj(name)) => match lir.class_index.get(&**name) {
+                    Some(ci) => match lir.classes[*ci].field_index.get(&**field) {
                         Some(fi) => (*fi, lir.classes[*ci].fields[*fi].ty.clone()),
                         None => {
                             return Err(Diagnostic::new(Code::E108, "llvm subset: unknown field"));
@@ -595,9 +587,7 @@ pub(super) fn lower_mem(
                             .i64_type()
                             .const_int(lir::instr::elem_size(&inner) as u64, false);
                         let dtor = array_elem_dtor(cx, lir, &inner)?;
-                        cx.builder
-                            .build_call(cx.release_array, &[ptr.into(), n.into(), dtor.into()], "")
-                            .map_err(err)?;
+                        release_fast(cx, cx.release_array, ptr, &[n.into(), dtor.into()])?;
                     }
                     _ => {}
                 }
@@ -619,20 +609,16 @@ pub(super) fn lower_mem(
                     },
                     _ => return Err(Diagnostic::new(Code::E108, "llvm subset: unreachable")),
                 };
-                cx.builder
-                    .build_call(cx.release, &[ptr.into(), n.into(), dtor.into()], "")
-                    .map_err(err)?;
+                release_fast(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
             } else if matches!(fty, LirType::Closure) {
                 let ptr = as_ptr(cx, old)?;
-                cx.builder
-                    .build_call(cx.closure_release, &[ptr.into()], "")
-                    .map_err(err)?;
+                release_fast(cx, cx.closure_release, ptr, &[])?;
             } else if let LirType::Obj(name) = &fty {
-                if lir.interface_index.contains_key(name) {
+                if lir.interface_index.contains_key(&**name) {
                     any_release_val(cx, old)?;
                 } else {
                     let ptr = as_ptr(cx, old)?;
-                    let size = match lir.class_index.get(name) {
+                    let size = match lir.class_index.get(&**name) {
                         Some(fci) => instance_size(lir.classes[*fci].fields.len()) as u64,
                         None => {
                             return Err(Diagnostic::new(
@@ -643,9 +629,7 @@ pub(super) fn lower_mem(
                     };
                     let n = cx.context.i64_type().const_int(size, false);
                     let dtor = field_dtor_ptr(cx, lir, *obj, fi)?;
-                    cx.builder
-                        .build_call(cx.release, &[ptr.into(), n.into(), dtor.into()], "")
-                        .map_err(err)?;
+                    release_fast(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
                 }
             }
         }
@@ -695,10 +679,31 @@ pub(super) fn lower_mem(
                 .build_call(cx.genref_invalidate, &[raw.into()], "")
                 .map_err(err)?;
         }
-        Instr::Retain { obj, .. } => {
+        Instr::StaticLoad { dst, slot, .. } => {
+            let gv = cx
+                .cells
+                .get(*slot)
+                .ok_or_else(|| err("static slot out of range"))?;
+            let v = cx
+                .builder
+                .build_load(cx.context.i64_type(), gv.as_pointer_value(), "static")
+                .map_err(err)?
+                .into_int_value();
+            store(cx, *dst, v.into())?;
+        }
+        Instr::StaticStore { slot, src, .. } => {
+            let gv = cx
+                .cells
+                .get(*slot)
+                .ok_or_else(|| err("static slot out of range"))?;
+            let v = load(cx, *src)?;
+            cx.builder
+                .build_store(gv.as_pointer_value(), v)
+                .map_err(err)?;
+        }
+        Instr::Retain { obj, local, .. } => {
             let raw = load(cx, *obj)?;
-            let ptr = as_ptr(cx, raw)?;
-            crate::codegen::emit_retain(cx, ptr)?;
+            crate::codegen::retain_word(cx, lir, *obj, raw, *local)?;
         }
         Instr::ClosureNew {
             dst,
@@ -781,13 +786,13 @@ pub(super) fn lower_mem(
                     inkwell::values::IntValue,
                     inkwell::values::PointerValue,
                 ) = match cty.as_ref() {
-                    Some(LirType::Obj(name)) => match lir.class_index.get(name) {
+                    Some(LirType::Obj(name)) => match lir.class_index.get(&**name) {
                         Some(ci) => {
                             let size = i64t.const_int(
                                 lir::instr::instance_size(lir.classes[*ci].fields.len()) as u64,
                                 false,
                             );
-                            let dtor = array_elem_dtor(cx, lir, &LirType::Obj(name.clone()))
+                            let dtor = array_elem_dtor(cx, lir, &LirType::Obj(name.clone().into()))
                                 .map_err(|e| {
                                     Diagnostic::new(
                                         Code::E108,
@@ -1039,8 +1044,14 @@ pub(super) fn lower_mem(
                 }
             }
         },
-        Instr::Release { obj, .. } => {
-            release_any(cx, lir, *obj, None)?;
+        Instr::Release { obj, local, .. } => {
+            release_any(cx, lir, *obj, None, *local)?;
+            cx.builder
+                .build_store(
+                    cx.locals[*obj as usize],
+                    cx.context.i64_type().const_zero(),
+                )
+                .map_err(err)?;
         }
         Instr::PtrLoad {
             span: _,
@@ -1123,7 +1134,7 @@ pub(super) fn lower_mem(
                 })?;
             }
         }
-        Instr::ReleaseAs { obj, class, .. } => {
+        Instr::ReleaseAs { obj, class, local, .. } => {
             let desc = lir.classes.get(*class).ok_or_else(|| {
                 Diagnostic::new(Code::E108, "llvm subset: release of unknown class")
             })?;
@@ -1144,15 +1155,22 @@ pub(super) fn lower_mem(
                 }
                 None => ptr_t.const_null(),
             };
-            cx.builder
-                .build_call(cx.release, &[ptr.into(), n.into(), dtor.into()], "")
-                .map_err(err)?;
+            if *local {
+                release_fast_local(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
+            } else {
+                release_fast(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
+            }
             cx.owned.remove(obj);
-            cx.ever_owned.remove(obj);
+            cx.builder
+                .build_store(
+                    cx.locals[*obj as usize],
+                    cx.context.i64_type().const_zero(),
+                )
+                .map_err(err)?;
         }
         Instr::ReleaseField { obj, field, .. } => {
             let (ci, off) = match cx.ftypes.get(*obj as usize) {
-                Some(LirType::Obj(name)) => match lir.class_index.get(name) {
+                Some(LirType::Obj(name)) => match lir.class_index.get(&**name) {
                     Some(ci) if *field < lir.classes[*ci].fields.len() => {
                         (*ci, field_offset(*field))
                     }
@@ -1189,9 +1207,7 @@ pub(super) fn lower_mem(
                 }
                 LirType::Closure => {
                     let ptr = as_ptr(cx, v)?;
-                    cx.builder
-                        .build_call(cx.closure_release, &[ptr.into()], "")
-                        .map_err(err)?;
+                    release_fast(cx, cx.closure_release, ptr, &[])?;
                     return Ok(());
                 }
                 LirType::Array(inner) => {
@@ -1201,9 +1217,7 @@ pub(super) fn lower_mem(
                         .i64_type()
                         .const_int(lir::instr::elem_size(&inner) as u64, false);
                     let dtor = array_elem_dtor(cx, lir, &inner)?;
-                    cx.builder
-                        .build_call(cx.release_array, &[ptr.into(), n.into(), dtor.into()], "")
-                        .map_err(err)?;
+                    release_fast(cx, cx.release_array, ptr, &[n.into(), dtor.into()])?;
                     return Ok(());
                 }
                 _ => {}
@@ -1220,11 +1234,11 @@ pub(super) fn lower_mem(
                     let dtor = enum_dtor_ptr(cx, lir, ei)?;
                     (n, dtor)
                 }
-                LirType::Obj(name) if lir.interface_index.contains_key(&name) => {
+                LirType::Obj(name) if lir.interface_index.contains_key(&*name) => {
                     any_release_val(cx, v)?;
                     return Ok(());
                 }
-                LirType::Obj(name) => match lir.class_index.get(&name) {
+                LirType::Obj(name) => match lir.class_index.get(&*name) {
                     Some(fci) => {
                         let size = instance_size(lir.classes[*fci].fields.len()) as u64;
                         let n = cx.context.i64_type().const_int(size, false);
@@ -1246,9 +1260,7 @@ pub(super) fn lower_mem(
                 }
             };
             let ptr = as_ptr(cx, v)?;
-            cx.builder
-                .build_call(cx.release, &[ptr.into(), n.into(), dtor.into()], "")
-                .map_err(err)?;
+            release_fast(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
         }
         _ => {
             return Err(Diagnostic::new(

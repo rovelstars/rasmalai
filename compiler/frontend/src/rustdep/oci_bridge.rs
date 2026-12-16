@@ -1,4 +1,4 @@
-use crate::checksum::Sha256;
+use crate::checksum::{hex_of, Sha256};
 use crate::fetch::{parse_json, JsonValue};
 use crate::oci;
 use crate::rustdep::artifact::BridgeArtifact;
@@ -461,33 +461,58 @@ fn project_blob(root: &Path, digest: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn global_blob(root: &Path, digest: &str) -> Option<PathBuf> {
+fn global_blob_file(digest: &str) -> Option<PathBuf> {
     let hex = digest.strip_prefix("sha256:")?;
     let path = oci::global_blob_path(hex);
-    if !path.is_file() {
-        return None;
-    }
-    let bytes = std::fs::read(&path).ok()?;
-    if format!("sha256:{}", Sha256::hexdigest(&bytes)) != digest {
-        return None;
-    }
-    let project = oci::project_blob_path(root, hex);
-    if let Some(parent) = project.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::copy(&path, &project);
-    Some(path)
+    path.is_file().then_some(path)
 }
 
-fn cached_blob_bytes(root: &Path, digest: &str) -> Option<Vec<u8>> {
-    for path in [project_blob(root, digest), global_blob(root, digest)].into_iter().flatten() {
-        if let Ok(bytes) = std::fs::read(&path)
-            && format!("sha256:{}", Sha256::hexdigest(&bytes)) == digest
-        {
-            return Some(bytes);
+const HASH_BUF_BYTES: usize = 64 * 1024;
+
+fn hash_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut input = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
+    loop {
+        let read = input.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hex_of(&hasher.finish()))
+}
+
+fn stream_copy_hash(
+    src: &Path,
+    dsts: &[&Path],
+    retain: Option<&mut Vec<u8>>,
+) -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    let mut input = std::fs::File::open(src)?;
+    let mut outputs = Vec::with_capacity(dsts.len());
+    for dst in dsts {
+        outputs.push(std::fs::File::create(dst)?);
+    }
+    let mut hasher = Sha256::new();
+    let mut retain = retain;
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
+    loop {
+        let read = input.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let chunk = &buf[..read];
+        hasher.update(chunk);
+        if let Some(bytes) = retain.as_deref_mut() {
+            bytes.extend_from_slice(chunk);
+        }
+        for output in &mut outputs {
+            output.write_all(chunk)?;
         }
     }
-    None
+    Ok(hex_of(&hasher.finish()))
 }
 
 fn write_blob_caches(root: &Path, digest: &str, bytes: &[u8]) -> Result<(), Diagnostic> {
@@ -582,6 +607,7 @@ pub fn ensure_cached_bridge(
     if !static_path.is_file() || !shared_path.is_file() || !wrappers.is_file() {
         return Ok(None);
     }
+    let mut static_sha256: Option<String> = None;
     for (title, path) in [
         (TITLE_STATIC, &static_path),
         (TITLE_SHARED, &shared_path),
@@ -590,18 +616,24 @@ pub fn ensure_cached_bridge(
         let Some(want) = marker.metadata.layer_digests.get(title) else {
             return Ok(None);
         };
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(hex) = hash_file(path) else {
             return Ok(None);
         };
-        if format!("sha256:{}", Sha256::hexdigest(&bytes)) != *want {
+        let digest = format!("sha256:{hex}");
+        if digest != *want {
             return Ok(None);
         }
+        if title == TITLE_STATIC {
+            static_sha256 = Some(digest);
+        }
     }
-    let static_bytes = std::fs::read(&static_path).map_err(|e| bad(e.to_string()))?;
+    let Some(static_sha256) = static_sha256 else {
+        return Ok(None);
+    };
     Ok(Some(BridgeArtifact {
         static_path,
         shared_path,
-        sha256: format!("sha256:{}", Sha256::hexdigest(&static_bytes)),
+        sha256: static_sha256,
         key: key.to_string(),
         native_libs: marker.metadata.native_libs.clone(),
         native_lib_paths: Vec::new(),
@@ -617,6 +649,73 @@ pub fn acquire_bridge(
     pinned_digest: &str,
     expected: &BridgeMetadata,
 ) -> Result<BridgeArtifact, Diagnostic> {
+    let dir = bridge::bridge_dir(root, key);
+    let staging = dir.join(".oci-staging");
+    let outcome = acquire_bridge_staged(root, key, repo, pinned_digest, expected, &dir, &staging);
+    if outcome.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    outcome
+}
+
+fn layout_component_is_safe(layout_digest: &str) -> bool {
+    !layout_digest.is_empty()
+        && layout_digest != "."
+        && layout_digest != ".."
+        && !layout_digest.contains(['/', '\\'])
+        && !Path::new(layout_digest).is_absolute()
+        && Path::new(layout_digest).components().count() == 1
+        && matches!(
+            Path::new(layout_digest).components().next(),
+            Some(std::path::Component::Normal(name)) if name.to_str() == Some(layout_digest)
+        )
+}
+
+// The layout directory only becomes visible by renaming a fully extracted
+// staging directory, so an existing target is always a complete layout and
+// a failed extraction leaves nothing behind under the builds root.
+fn extract_wrappers_to_layout(
+    wrappers: &[u8],
+    builds: &Path,
+    layout_digest: &str,
+) -> Result<(), Diagnostic> {
+    if layout_digest.is_empty() {
+        return Ok(());
+    }
+    if !layout_component_is_safe(layout_digest) {
+        return Err(bad(format!(
+            "bridge.json has a malformed layoutDigest `{layout_digest}` (expected a single path component)"
+        )));
+    }
+    std::fs::create_dir_all(builds)
+        .map_err(|e| bad(format!("cannot create {}: {e}", builds.display())))?;
+    let target = builds.join(layout_digest);
+    if target.is_dir() {
+        return Ok(());
+    }
+    let staged = build_layout::staging_path(builds, &format!(".{layout_digest}"));
+    std::fs::create_dir_all(&staged)
+        .map_err(|e| bad(format!("cannot create {}: {e}", staged.display())))?;
+    if let Err(e) = oci::extract_pack_archive(wrappers, &staged) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(e);
+    }
+    if let Err(e) = build_layout::publish_dir(&staged, &target) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn acquire_bridge_staged(
+    root: &Path,
+    key: &str,
+    repo: &str,
+    pinned_digest: &str,
+    expected: &BridgeMetadata,
+    dir: &Path,
+    staging: &Path,
+) -> Result<BridgeArtifact, Diagnostic> {
     let (index_bytes, served) = oci::fetch_index_at(repo, pinned_digest)?;
     if served != pinned_digest {
         return Err(bad(format!(
@@ -626,7 +725,11 @@ pub fn acquire_bridge(
     let index = oci::parse_index(repo, pinned_digest, &index_bytes, &served)?;
     let selected = select_bridge_descriptors(&index, &expected.target)?;
 
-    let mut blobs: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    std::fs::create_dir_all(dir).map_err(|e| bad(format!("cannot create {}: {e}", dir.display())))?;
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(staging)
+        .map_err(|e| bad(format!("cannot create {}: {e}", staging.display())))?;
+
     let mut layer_digests: BTreeMap<String, String> = BTreeMap::new();
     let mut metadata_bytes: Option<Vec<u8>> = None;
     for (title, descriptor) in &selected {
@@ -639,22 +742,58 @@ pub fn acquire_bridge(
             )));
         }
         let digest = layers[0].clone();
-        let bytes = match cached_blob_bytes(root, &digest) {
-            Some(bytes) => bytes,
-            None => {
-                let bytes = oci::fetch_blob(repo, &digest)?;
-                write_blob_caches(root, &digest, &bytes)?;
-                bytes
+        let staged = staging.join(title);
+        let is_metadata = *title == TITLE_METADATA;
+        let mut secured = false;
+        if let Some(src) = project_blob(root, &digest) {
+            let mut keep: Option<Vec<u8>> = is_metadata.then(Vec::new);
+            match stream_copy_hash(&src, &[staged.as_path()], keep.as_mut()) {
+                Ok(hex) if format!("sha256:{hex}") == digest => {
+                    secured = true;
+                    if is_metadata {
+                        metadata_bytes = keep;
+                    }
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&staged);
+                }
             }
-        };
-        if format!("sha256:{}", Sha256::hexdigest(&bytes)) != digest {
-            return Err(bad(format!("blob for `{title}` failed digest verification")));
+        }
+        if !secured
+            && let Some(src) = global_blob_file(&digest)
+            && let Some(hex) = digest.strip_prefix("sha256:")
+        {
+            let project = oci::project_blob_path(root, hex);
+            if let Some(parent) = project.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut keep: Option<Vec<u8>> = is_metadata.then(Vec::new);
+            match stream_copy_hash(&src, &[staged.as_path(), project.as_path()], keep.as_mut()) {
+                Ok(copied) if format!("sha256:{copied}") == digest => {
+                    secured = true;
+                    if is_metadata {
+                        metadata_bytes = keep;
+                    }
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&staged);
+                    let _ = std::fs::remove_file(&project);
+                }
+            }
+        }
+        if !secured {
+            let bytes = oci::fetch_blob(repo, &digest)?;
+            if format!("sha256:{}", Sha256::hexdigest(&bytes)) != digest {
+                return Err(bad(format!("blob for `{title}` failed digest verification")));
+            }
+            if is_metadata {
+                metadata_bytes = Some(bytes.clone());
+            }
+            write_blob_caches(root, &digest, &bytes)?;
+            std::fs::write(&staged, &bytes)
+                .map_err(|e| bad(format!("cannot stage `{title}`: {e}")))?;
         }
         layer_digests.insert((*title).to_string(), digest);
-        if *title == TITLE_METADATA {
-            metadata_bytes = Some(bytes.clone());
-        }
-        blobs.insert(title, bytes);
     }
     let metadata_bytes = metadata_bytes.ok_or_else(|| bad("no bridge.json layer"))?;
     let metadata = validate_bridge_metadata(&metadata_bytes, expected)?;
@@ -666,18 +805,20 @@ pub fn acquire_bridge(
         ));
     }
 
-    let dir = bridge::bridge_dir(root, key);
-    std::fs::create_dir_all(&dir).map_err(|e| bad(format!("cannot create {}: {e}", dir.display())))?;
-    for (title, bytes) in &blobs {
-        let path = dir.join(title);
-        std::fs::write(&path, bytes)
+    {
+        let wrappers = std::fs::read(staging.join(TITLE_WRAPPERS))
+            .map_err(|e| bad(format!("cannot read staged `{TITLE_WRAPPERS}`: {e}")))?;
+        extract_wrappers_to_layout(
+            &wrappers,
+            &build_layout::builds_root(),
+            &metadata.layout_digest,
+        )?;
+    }
+    for title in TITLES {
+        std::fs::rename(staging.join(title), dir.join(title))
             .map_err(|e| bad(format!("cannot stage `{title}`: {e}")))?;
     }
-    let wrappers = &blobs[TITLE_WRAPPERS];
-    let builds = build_layout::builds_root();
-    std::fs::create_dir_all(&builds)
-        .map_err(|e| bad(format!("cannot create {}: {e}", builds.display())))?;
-    oci::extract_pack_archive(wrappers, &builds)?;
+    let _ = std::fs::remove_dir_all(staging);
     if !metadata.layout_digest.is_empty() {
         let marker = dir.join("wrapper-layout");
         std::fs::write(&marker, &metadata.layout_digest)
@@ -692,13 +833,10 @@ pub fn acquire_bridge(
     }
     .store(root, key)?;
 
-    let static_path = dir.join(TITLE_STATIC);
-    let shared_path = dir.join(TITLE_SHARED);
-    let static_bytes = std::fs::read(&static_path).map_err(|e| bad(e.to_string()))?;
     Ok(BridgeArtifact {
-        static_path,
-        shared_path,
-        sha256: format!("sha256:{}", Sha256::hexdigest(&static_bytes)),
+        static_path: dir.join(TITLE_STATIC),
+        shared_path: dir.join(TITLE_SHARED),
+        sha256: layer_digests[TITLE_STATIC].clone(),
         key: key.to_string(),
         native_libs,
         native_lib_paths: Vec::new(),
@@ -833,29 +971,39 @@ pub fn verify_bridge_index(
             return Err(bad(format!("manifest for `{}` has {} layers", descriptor.title, layers.len())));
         }
         let layer = &layers[0];
-        let bytes = read_verified(blobs, layer, "blob")?;
-        if descriptor.title == TITLE_METADATA {
-            let metadata = BridgeMetadata::parse(&bytes)?;
-            if metadata.graph_digest() != digest {
-                return Err(bad(format!(
-                    "{} has graph digest {}, but the descriptor annotation records {digest}",
-                    TITLE_METADATA,
-                    metadata.graph_digest()
-                )));
+        if descriptor.title != TITLE_METADATA {
+            let hex = layer
+                .strip_prefix("sha256:")
+                .ok_or_else(|| bad(format!("blob has a bad digest `{layer}`")))?;
+            let path = blobs.join(hex);
+            let served_hex = hash_file(&path)
+                .map_err(|e| bad(format!("cannot read blob `{}`: {e}", path.display())))?;
+            let served = format!("sha256:{served_hex}");
+            if served != *layer {
+                return Err(bad(format!("blob hashes to {served}, expected {layer}")));
             }
-            if !metadata.is_canonical() || metadata.target != descriptor.target {
-                return Err(bad(format!(
-                    "{} for `{}` is not the canonical bridge for that target",
-                    TITLE_METADATA, descriptor.target
-                )));
-            }
-            metadata_by_target.insert(descriptor.target.clone(), bytes);
-        } else {
             digests_by_target
                 .entry(descriptor.target.clone())
                 .or_default()
                 .insert(descriptor.title.clone(), layer.clone());
+            continue;
         }
+        let bytes = read_verified(blobs, layer, "blob")?;
+        let metadata = BridgeMetadata::parse(&bytes)?;
+        if metadata.graph_digest() != digest {
+            return Err(bad(format!(
+                "{} has graph digest {}, but the descriptor annotation records {digest}",
+                TITLE_METADATA,
+                metadata.graph_digest()
+            )));
+        }
+        if !metadata.is_canonical() || metadata.target != descriptor.target {
+            return Err(bad(format!(
+                "{} for `{}` is not the canonical bridge for that target",
+                TITLE_METADATA, descriptor.target
+            )));
+        }
+        metadata_by_target.insert(descriptor.target.clone(), bytes);
     }
     for (target, bytes) in &metadata_by_target {
         let metadata = BridgeMetadata::parse(bytes)?;
@@ -1043,8 +1191,24 @@ mod tests {
         assert!(verify_bridge_index(&duplicate.index_bytes, &duplicate.digest, &all[..1], None, None).is_err());
     }
 
+    static ACQUIRE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn builds_entry_names(builds: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(builds)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn acquire_bridge_stages_layers_and_warms_the_cache() {
+        let _guard = ACQUIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_env_guard, _cache_home) = crate::fetch::testkit::isolate_cache("oci-bridge-acquire");
+        let builds = build_layout::builds_root();
+        std::fs::create_dir_all(&builds).unwrap();
+        std::fs::write(builds.join("keep.txt"), "keep\n").unwrap();
         let target = "x86_64-unknown-linux-gnu";
         let assembly = assembled_matrix(&[target], |_| {});
         let files: BTreeMap<String, Vec<u8>> = assembly
@@ -1069,6 +1233,21 @@ mod tests {
             std::fs::read_to_string(staged.join("wrapper-layout")).unwrap(),
             expected.layout_digest
         );
+        let layout_dir = builds.join(&expected.layout_digest);
+        assert_eq!(
+            std::fs::read_to_string(layout_dir.join("bridge.rnx")).unwrap(),
+            "export fn ping(): Int { return 1; }\n"
+        );
+        assert!(!layout_dir.join(build_layout::BUILD_GENERATION_FILE).exists());
+        assert!(!builds.join("bridge.rnx").exists());
+        assert_eq!(std::fs::read_to_string(builds.join("keep.txt")).unwrap(), "keep\n");
+        assert_eq!(
+            builds_entry_names(&builds),
+            vec![
+                expected.layout_digest.clone(),
+                "keep.txt".to_string(),
+            ]
+        );
         assert_eq!(artifact.key, key);
         let cached = ensure_cached_bridge(&dir, key, &origin.bare, &assembly.digest, &expected)
             .unwrap()
@@ -1086,12 +1265,219 @@ mod tests {
 
     #[test]
     fn corrupt_cached_blob_is_rejected() {
+        let _guard = ACQUIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_env_guard, _cache_home) = crate::fetch::testkit::isolate_cache("oci-bridge-corrupt");
+        let target = "x86_64-unknown-linux-gnu";
+        let assembly = assembled_matrix(&[target], |_| {});
+        let files: BTreeMap<String, Vec<u8>> = assembly
+            .manifests
+            .iter()
+            .chain(assembly.blobs.iter())
+            .cloned()
+            .collect();
+        let origin = oci::testkit::start_origin(assembly.index_bytes.clone(), files);
+        let mut expected = metadata(target);
+        expected.layer_digests.clear();
+        expected.native_libs.clear();
         let dir = crate::scratch::dir("oci-bridge-corrupt");
-        let digest = format!("sha256:{}", "66".repeat(32));
-        let path = oci::project_blob_path(&dir, &"66".repeat(32));
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"corrupt").unwrap();
-        assert!(cached_blob_bytes(&dir, &digest).is_none());
+        let key = "0123456789abcdef0123";
+        let good = acquire_bridge(&dir, key, &origin.bare, &assembly.digest, &expected).unwrap();
+        let want = format!("{target}/{TITLE_STATIC}").into_bytes();
+        let hex = Sha256::hexdigest(&want);
+        let cached_blob = oci::project_blob_path(&dir, &hex);
+        std::fs::write(&cached_blob, b"corrupt").unwrap();
+        assert_ne!(std::fs::read(&cached_blob).unwrap(), want);
+        let artifact = acquire_bridge(&dir, key, &origin.bare, &assembly.digest, &expected).unwrap();
+        assert_eq!(artifact.sha256, good.sha256);
+        assert_eq!(artifact.sha256, format!("sha256:{hex}"));
+        let staged = bridge::bridge_dir(&dir, key);
+        assert_eq!(std::fs::read(staged.join(TITLE_STATIC)).unwrap(), want);
+        assert_eq!(std::fs::read(&cached_blob).unwrap(), want);
+        let cached = ensure_cached_bridge(&dir, key, &origin.bare, &assembly.digest, &expected)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.sha256, artifact.sha256);
+    }
+
+    #[test]
+    fn streaming_hash_and_copy_match_one_shot() {
+        let dir = crate::scratch::dir("oci-bridge-hash-stream");
+        for size in [0usize, 1, 65_535, 65_536, 65_537, 200_001] {
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let path = dir.join(format!("blob-{size}"));
+            std::fs::write(&path, &bytes).unwrap();
+            let want = Sha256::hexdigest(&bytes);
+            assert_eq!(hash_file(&path).unwrap(), want, "size {size}");
+            for dsts in 1..=2usize {
+                let outs: Vec<PathBuf> = (0..dsts).map(|i| dir.join(format!("staged-{size}-{i}"))).collect();
+                let refs: Vec<&Path> = outs.iter().map(PathBuf::as_path).collect();
+                let mut retained: Option<Vec<u8>> = Some(Vec::new());
+                let got = stream_copy_hash(&path, &refs, retained.as_mut()).unwrap();
+                assert_eq!(got, want, "size {size}");
+                assert_eq!(retained.unwrap(), bytes, "size {size}");
+                for out in &outs {
+                    assert_eq!(std::fs::read(out).unwrap(), bytes, "size {size}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_acquire_preserves_previous_bridge() {
+        let _guard = ACQUIRE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_env_guard, _cache_home) =
+            crate::fetch::testkit::isolate_cache("oci-bridge-acquire-atomic");
+        let builds = build_layout::builds_root();
+        std::fs::create_dir_all(&builds).unwrap();
+        std::fs::write(builds.join("keep.txt"), "keep\n").unwrap();
+        let target = "x86_64-unknown-linux-gnu";
+        let assembly = assembled_matrix(&[target], |_| {});
+        let files: BTreeMap<String, Vec<u8>> = assembly
+            .manifests
+            .iter()
+            .chain(assembly.blobs.iter())
+            .cloned()
+            .collect();
+        let origin = oci::testkit::start_origin(assembly.index_bytes.clone(), files);
+        let mut expected = metadata(target);
+        expected.layer_digests.clear();
+        expected.native_libs.clear();
+        let dir = crate::scratch::dir("oci-bridge-acquire-atomic");
+        let key = "0123456789abcdef0123";
+        let good = acquire_bridge(&dir, key, &origin.bare, &assembly.digest, &expected).unwrap();
+        let staged = bridge::bridge_dir(&dir, key);
+        let layout_dir = builds.join(&expected.layout_digest);
+        let builds_before = builds_entry_names(&builds);
+        let layout_before = std::fs::read(layout_dir.join("bridge.rnx")).unwrap();
+        assert_eq!(
+            builds_before,
+            vec![expected.layout_digest.clone(), "keep.txt".to_string()]
+        );
+        let mut drifted = expected.clone();
+        drifted.rustc_version = "1.99.0".to_string();
+        assert!(acquire_bridge(&dir, key, &origin.bare, &assembly.digest, &drifted).is_err());
+        assert!(!staged.join(".oci-staging").exists());
+        assert_eq!(builds_entry_names(&builds), builds_before);
+        assert_eq!(std::fs::read(layout_dir.join("bridge.rnx")).unwrap(), layout_before);
+        assert_eq!(std::fs::read_to_string(builds.join("keep.txt")).unwrap(), "keep\n");
+        assert!(!builds.join("bridge.rnx").exists());
+        let still = ensure_cached_bridge(&dir, key, &origin.bare, &assembly.digest, &expected)
+            .unwrap()
+            .unwrap();
+        assert_eq!(still.sha256, good.sha256);
+        assert_eq!(
+            std::fs::read(staged.join(TITLE_STATIC)).unwrap(),
+            format!("{target}/{TITLE_STATIC}").into_bytes()
+        );
+    }
+
+    fn partial_wrappers_bytes() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, kind, link, data) in [
+            ("bridge.rnx", tar::EntryType::Regular, None, b"partial\n".as_slice()),
+            ("evil-link", tar::EntryType::Symlink, Some("bridge.rnx"), b"".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(kind);
+            let bytes = header.as_mut_bytes();
+            bytes[..path.len()].copy_from_slice(path.as_bytes());
+            if let Some(link) = link {
+                bytes[157..157 + link.len()].copy_from_slice(link.as_bytes());
+            }
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn extract_wrappers_lands_under_layout_only() {
+        let root = crate::scratch::dir("oci-bridge-layout");
+        let builds = root.join("builds");
+        std::fs::create_dir_all(&builds).unwrap();
+        std::fs::write(builds.join("keep.txt"), "keep\n").unwrap();
+        std::fs::create_dir_all(builds.join("other-layout")).unwrap();
+        std::fs::write(builds.join("other-layout/bridge.rnx"), "other\n").unwrap();
+        let layout = "22".repeat(32);
+        let wrappers = wrappers_bytes();
+        extract_wrappers_to_layout(&wrappers, &builds, &layout).unwrap();
+        let target = builds.join(&layout);
+        assert_eq!(
+            std::fs::read_to_string(target.join("bridge.rnx")).unwrap(),
+            "export fn ping(): Int { return 1; }\n"
+        );
+        assert!(!target.join(build_layout::BUILD_GENERATION_FILE).exists());
+        assert!(!builds.join("bridge.rnx").exists());
+        assert_eq!(std::fs::read_to_string(builds.join("keep.txt")).unwrap(), "keep\n");
+        assert_eq!(
+            std::fs::read_to_string(builds.join("other-layout/bridge.rnx")).unwrap(),
+            "other\n"
+        );
+        assert_eq!(
+            builds_entry_names(&builds),
+            vec![layout.clone(), "keep.txt".to_string(), "other-layout".to_string()]
+        );
+        extract_wrappers_to_layout(&wrappers, &builds, &layout).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("bridge.rnx")).unwrap(),
+            "export fn ping(): Int { return 1; }\n"
+        );
+
+        let missing_builds = root.join("missing-builds");
+        extract_wrappers_to_layout(&wrappers, &missing_builds, "").unwrap();
+        assert!(!missing_builds.exists());
+    }
+
+    #[test]
+    fn extract_wrappers_rejects_unsafe_layout_digests() {
+        let root = crate::scratch::dir("oci-bridge-layout-unsafe");
+        let builds = root.join("builds");
+        std::fs::create_dir_all(&builds).unwrap();
+        std::fs::write(builds.join("keep.txt"), "keep\n").unwrap();
+        let wrappers = wrappers_bytes();
+        for digest in ["../escape", "a/b", "a\\b", ".", "..", "/absolute"] {
+            assert!(
+                extract_wrappers_to_layout(&wrappers, &builds, digest).is_err(),
+                "digest {digest}"
+            );
+            assert_eq!(builds_entry_names(&builds), vec!["keep.txt".to_string()]);
+        }
+        assert!(!root.join("escape").exists());
+        assert_eq!(std::fs::read_to_string(builds.join("keep.txt")).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn extract_wrappers_partial_failure_leaves_no_trace() {
+        let root = crate::scratch::dir("oci-bridge-layout-partial");
+        let builds = root.join("builds");
+        std::fs::create_dir_all(&builds).unwrap();
+        std::fs::write(builds.join("keep.txt"), "keep\n").unwrap();
+        let layout = "22".repeat(32);
+        assert!(extract_wrappers_to_layout(&partial_wrappers_bytes(), &builds, &layout).is_err());
+        assert_eq!(builds_entry_names(&builds), vec!["keep.txt".to_string()]);
+        assert!(!builds.join(&layout).exists());
+        assert_eq!(std::fs::read_to_string(builds.join("keep.txt")).unwrap(), "keep\n");
+    }
+
+    #[test]
+    fn extract_wrappers_tolerates_existing_layout() {
+        let root = crate::scratch::dir("oci-bridge-layout-concurrent");
+        let builds = root.join("builds");
+        let layout = "44".repeat(32);
+        let winner = builds.join(&layout);
+        std::fs::create_dir_all(&winner).unwrap();
+        std::fs::write(winner.join("bridge.rnx"), "winner\n").unwrap();
+        std::fs::write(builds.join("keep.txt"), "keep\n").unwrap();
+        extract_wrappers_to_layout(&wrappers_bytes(), &builds, &layout).unwrap();
+        assert_eq!(std::fs::read_to_string(winner.join("bridge.rnx")).unwrap(), "winner\n");
+        assert_eq!(std::fs::read_to_string(builds.join("keep.txt")).unwrap(), "keep\n");
+        assert!(!builds.join("bridge.rnx").exists());
+        assert_eq!(
+            builds_entry_names(&builds),
+            vec![layout, "keep.txt".to_string()]
+        );
     }
 
     #[test]

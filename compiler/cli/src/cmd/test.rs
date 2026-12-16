@@ -15,6 +15,16 @@ pub(super) fn run_test(filter: Option<String>, package: Option<String>, opt_leve
                 eprintln!("{e}");
                 std::process::exit(1);
             });
+            let test_roots: Vec<std::path::PathBuf> =
+                targets.iter().map(|(pkg_root, _)| pkg_root.clone()).collect();
+            for root in &test_roots {
+                frontend::cache::register_project_root(
+                    &frontend::cache::global_cache_dir(),
+                    root,
+                    None,
+                    frontend::cache::unix_now_secs(),
+                );
+            }
             if verbose {
                 eprintln!("rnx: testing {} target(s)", targets.len());
                 eprintln!(
@@ -23,10 +33,11 @@ pub(super) fn run_test(filter: Option<String>, package: Option<String>, opt_leve
                     cli::resolve_memory_cap(memory_cap)
                 );
             }
-            if !cli::test_runner::is_worker() {
+            let bypass_spawn = targets.len() == 1 && nocapture;
+            if !cli::test_runner::is_worker() && !bypass_spawn {
                 let mut code = 0;
                 let theme = diagnostics::theme::AuraTheme::active();
-                for (pkg_root, _) in &targets {
+                for (pkg_root, cfg) in &targets {
                     let req = cli::test_runner::TargetRequest {
                         pkg_root: pkg_root.clone(),
                         filter: filter.clone(),
@@ -37,6 +48,12 @@ pub(super) fn run_test(filter: Option<String>, package: Option<String>, opt_leve
                         quiet,
                         jobs,
                         memory_cap,
+                        config_fingerprint: cli::test_runner::worker_config_fingerprint(
+                            cfg,
+                            opt_level,
+                            jobs,
+                            memory_cap,
+                        ),
                     };
                     if nocapture {
                         if cli::test_runner::run_nocapture(&req, pkg_root) != 0 {
@@ -46,7 +63,14 @@ pub(super) fn run_test(filter: Option<String>, package: Option<String>, opt_leve
                         code = 1;
                     }
                 }
+                super::cache::auto_gc_at_completion(
+                    &frontend::cache::global_cache_dir(),
+                    &test_roots,
+                );
                 std::process::exit(code);
+            }
+            if bypass_spawn {
+                let _ = std::env::set_current_dir(&targets[0].0);
             }
             let mut code = 0;
             let theme = diagnostics::theme::AuraTheme::active();
@@ -58,6 +82,7 @@ pub(super) fn run_test(filter: Option<String>, package: Option<String>, opt_leve
                 jobs: cli::resolve_jobs(jobs),
                 memory_cap: cli::resolve_memory_cap(memory_cap),
                 expand_macros: false,
+                perf_scan: false,
                 bench_harness: None,
             };
             for (pkg_root, _) in &targets {
@@ -102,5 +127,9 @@ pub(super) fn run_test(filter: Option<String>, package: Option<String>, opt_leve
                     }
                 }
             }
+            super::cache::auto_gc_at_completion(
+                &frontend::cache::global_cache_dir(),
+                &test_roots,
+            );
             std::process::exit(code);
 }

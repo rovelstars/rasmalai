@@ -53,7 +53,8 @@ fn chains(u: User): String {
             (argument_list
               (argument
                 (expression
-                  (string_literal)))
+                  (string_literal
+                    (string_fragment))))
               (argument
                 (expression
                   (number_literal)))))))
@@ -92,7 +93,8 @@ fn chains(u: User): String {
             (record_field
               (identifier)
               (expression
-                (string_literal)))
+                (string_literal
+                  (string_fragment))))
             (spread_expression
               (expression
                 (identifier))))))
@@ -107,10 +109,12 @@ fn chains(u: User): String {
                   (implicit_member_expression
                     (identifier))))
               (expression
-                (string_literal)))
+                (string_literal
+                  (string_fragment))))
             (switch_expression_default
               (expression
-                (string_literal))))))
+                (string_literal
+                  (string_fragment)))))))
       (statement
         (return_statement
           (expression

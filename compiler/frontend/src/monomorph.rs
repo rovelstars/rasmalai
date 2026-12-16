@@ -16,12 +16,12 @@ pub fn type_suffix(name: &str) -> String {
 fn attr_types(attrs: &[Attr]) -> Vec<String> {
     let mut out = Vec::new();
     for attr in attrs {
-        if attr.name != "Monomorph" {
+        if &*attr.name != "Monomorph" {
             continue;
         }
         for arg in &attr.args {
             if let Expr::Ident(name) = &arg.node {
-                out.push(name.clone());
+                out.push(name.to_string());
             }
         }
     }
@@ -33,7 +33,7 @@ fn subst_type(ty: &mut Type, subst: &BTreeMap<String, Type>) {
         && ty.args.is_empty()
         && ty.fn_sig.is_none()
         && ty.tuple.is_empty()
-        && let Some(replacement) = subst.get(&ty.path[0])
+        && let Some(replacement) = subst.get(&*ty.path[0])
     {
         let nullable = ty.nullable;
         *ty = replacement.clone();
@@ -46,6 +46,9 @@ fn subst_type(ty: &mut Type, subst: &BTreeMap<String, Type>) {
     for item in &mut ty.tuple {
         subst_type(item, subst);
     }
+    for item in &mut ty.union {
+        subst_type(item, subst);
+    }
     if let Some(sig) = &mut ty.fn_sig {
         for param in &mut sig.params {
             subst_type(param, subst);
@@ -56,7 +59,7 @@ fn subst_type(ty: &mut Type, subst: &BTreeMap<String, Type>) {
     }
 }
 
-pub fn expand(decls: &mut Vec<Spanned<Decl>>, diags: &mut Vec<Diagnostic>) {
+pub fn expand(decls: &mut Vec<std::sync::Arc<Spanned<Decl>>>, diags: &mut Vec<Diagnostic>) {
     let mut additions = Vec::new();
     for decl in decls.iter() {
         let Decl::Fn(f) = &decl.node else {
@@ -87,16 +90,17 @@ pub fn expand(decls: &mut Vec<Spanned<Decl>>, diags: &mut Vec<Diagnostic>) {
         for types in concrete.chunks(f.type_params.len()) {
             let mut subst = BTreeMap::new();
             for (param, ty) in f.type_params.iter().zip(types.iter()) {
-                subst.insert(param.clone(), Type::named(ty));
+                subst.insert(param.to_string(), Type::named(ty));
             }
             let mut specialized = f.clone();
             specialized.name = format!(
                 "{}{}",
                 f.name,
                 types.iter().map(|ty| type_suffix(ty)).collect::<String>()
-            );
+            )
+            .into();
             specialized.type_params.clear();
-            specialized.attrs.retain(|attr| attr.name != "Monomorph");
+            specialized.attrs.retain(|attr| &*attr.name != "Monomorph");
             for param in &mut specialized.params {
                 if let Some(ty) = &mut param.ty {
                     subst_type(ty, &subst);
@@ -105,13 +109,13 @@ pub fn expand(decls: &mut Vec<Spanned<Decl>>, diags: &mut Vec<Diagnostic>) {
             if let Some(ret) = &mut specialized.ret {
                 subst_type(ret, &subst);
             }
-            additions.push(Spanned { node: Decl::Fn(specialized), span: decl.span });
+            additions.push(std::sync::Arc::new(Spanned { node: Decl::Fn(specialized), span: decl.span }));
         }
     }
     let existing: std::collections::BTreeSet<String> = decls
         .iter()
         .filter_map(|decl| match &decl.node {
-            Decl::Fn(f) => Some(f.name.clone()),
+            Decl::Fn(f) => Some(f.name.to_string()),
             _ => None,
         })
         .collect();
@@ -119,7 +123,7 @@ pub fn expand(decls: &mut Vec<Spanned<Decl>>, diags: &mut Vec<Diagnostic>) {
         let Decl::Fn(f) = &addition.node else {
             continue;
         };
-        if existing.contains(&f.name) {
+        if existing.contains(&*f.name) {
             diags.push(
                 Diagnostic::new(
                     Code::E108,
@@ -144,14 +148,14 @@ mod tests {
             "#[Monomorph(Int, Float)]\nfn scale<T>(value: T, by: T): T { return value * by }\nfn Main(): Int { return 0 }\n",
         )
         .unwrap();
-        let mut decls = module.decls;
+        let mut decls = module.decls.to_vec();
         let mut diags = Vec::new();
         expand(&mut decls, &mut diags);
         assert!(diags.is_empty(), "{diags:?}");
         let names: Vec<&str> = decls
             .iter()
             .filter_map(|decl| match &decl.node {
-                Decl::Fn(f) => Some(f.name.as_str()),
+                Decl::Fn(f) => Some(&*f.name),
                 _ => None,
             })
             .collect();
@@ -159,14 +163,14 @@ mod tests {
         let specialized = decls
             .iter()
             .find_map(|decl| match &decl.node {
-                Decl::Fn(f) if f.name == "scaleF64" => Some(f),
+                Decl::Fn(f) if &*f.name == "scaleF64" => Some(f),
                 _ => None,
             })
             .unwrap();
         assert!(specialized.type_params.is_empty());
-        assert_eq!(specialized.params[0].ty.as_ref().unwrap().path, vec!["Float"]);
-        assert_eq!(specialized.ret.as_ref().unwrap().path, vec!["Float"]);
-        assert!(specialized.attrs.iter().all(|attr| attr.name != "Monomorph"));
+        assert_eq!(specialized.params[0].ty.as_ref().unwrap().path, vec!["Float".into()]);
+        assert_eq!(specialized.ret.as_ref().unwrap().path, vec!["Float".into()]);
+        assert!(specialized.attrs.iter().all(|attr| &*attr.name != "Monomorph"));
     }
 
     #[test]
@@ -174,7 +178,7 @@ mod tests {
         let module =
             Parser::parse_module("#[Monomorph(Int, Float, Bool)]\nfn pair<T, U>(a: T, b: U): T { return a }\n")
                 .unwrap();
-        let mut decls = module.decls;
+        let mut decls = module.decls.to_vec();
         let mut diags = Vec::new();
         expand(&mut decls, &mut diags);
         assert!(!decls.iter().any(|decl| matches!(&decl.node, Decl::Fn(f) if f.name.contains("I32"))));

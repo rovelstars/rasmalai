@@ -1,0 +1,46 @@
+//! Names every compilation unit sees without an import on freestanding
+//! targets (`x86_64-unknown-none` and `aarch64-unknown-none`).
+//!
+//! These targets declare only the `alloc` capability, so this prelude
+//! re-exports the foundation catalog from `@std/foundation` and `RnxHost`
+//! from `@std/env`, and nothing else. It does not re-export `Date` from
+//! `@std/time`, the promise types from `@std/async`, the print family from
+//! `@std/io`, or the log family from `@std/log`. Naming one of those
+//! packages in a program still loads that package, and the capability
+//! gate then rejects it on a none target with `E108`, naming the missing
+//! capability. There is no silent substitute.
+//!
+//! `Date` stays in the catalog as a local stub with no members, the same
+//! declaration `@std/time` carries. The clock itself lives in
+//! `@std/time`, so using `Clock` still needs the `clock` capability.
+//!
+//! ```rnx
+//! fn Main(): Int {
+//!     let xs = [1, 2, 3];
+//!     return xs.length();
+//! }
+//! ```
+export {
+    Int,
+    Float,
+    FastFloat,
+    Bool,
+    String,
+    Char,
+    Array,
+    Map,
+    Set,
+    Error,
+    Any,
+    Void,
+    GenRef,
+    Result,
+    Iterator,
+    Iterable,
+    ArrayIter
+} from "@std/foundation";
+export { RnxHost } from "@std/env";
+
+/** Calendar view over the wall clock. Catalog stub: a freestanding target
+ * has no clock, and `@std/time` is not re-exported here. */
+pub class Date {}

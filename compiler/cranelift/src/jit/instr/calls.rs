@@ -39,7 +39,7 @@ impl<M: Module> FnLower<'_, M> {
                 let c = self.val(b, *rhs);
                 let inst = b.ins().call(callee, &[a, c]);
                 let v = b.inst_results(inst)[0];
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
                 self.own(*dst);
         Ok(())
     }
@@ -54,7 +54,7 @@ impl<M: Module> FnLower<'_, M> {
                         let v = self.val(b, *src);
                         let inst = b.ins().call(callee, &[v]);
                         let r = b.inst_results(inst)[0];
-                        self.set(b, *dst, r);
+                        self.set(b, *dst, r)?;
                         self.own(*dst);
                     }
                     Some(LirType::U64) => {
@@ -62,7 +62,7 @@ impl<M: Module> FnLower<'_, M> {
                         let v = self.val(b, *src);
                         let inst = b.ins().call(callee, &[v]);
                         let r = b.inst_results(inst)[0];
-                        self.set(b, *dst, r);
+                        self.set(b, *dst, r)?;
                         self.own(*dst);
                     }
                     Some(LirType::I64) | Some(LirType::I8) => {
@@ -70,7 +70,7 @@ impl<M: Module> FnLower<'_, M> {
                         let v = self.val(b, *src);
                         let inst = b.ins().call(callee, &[v]);
                         let r = b.inst_results(inst)[0];
-                        self.set(b, *dst, r);
+                        self.set(b, *dst, r)?;
                         self.own(*dst);
                     }
                     Some(LirType::F64(_)) => {
@@ -78,7 +78,7 @@ impl<M: Module> FnLower<'_, M> {
                         let v = self.val(b, *src);
                         let inst = b.ins().call(callee, &[v]);
                         let r = b.inst_results(inst)[0];
-                        self.set(b, *dst, r);
+                        self.set(b, *dst, r)?;
                         self.own(*dst);
                     }
                     _ => return Err("tostr of non-scalar".to_string()),
@@ -87,16 +87,23 @@ impl<M: Module> FnLower<'_, M> {
     }
 
     pub(super) fn lower_call(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
-        let Instr::Call { dsts, target, args, err, span, .. } = ins else {
+        let Instr::Call(call) = ins else {
             return Err("unreachable".to_string());
         };
+        let dsts = &call.dsts;
+        let target = &call.target;
+        let args = &call.args;
+        let err = &call.err;
+        let span = &call.span;
                 let dst = dsts.first();
                 let mut hot_slot: Option<FunctionSlotId> = None;
+                let mut fn_idx: Option<usize> = None;
                 let (id, release_args) = match target {
                     CallTarget::Fn(lid) => {
+                        fn_idx = Some(*lid);
                         let name = &self.lir.functions[*lid].name;
                         if let Some(slots) = self.hot_slots {
-                            hot_slot = slots.get(name).copied();
+                            hot_slot = slots.get(&**name).copied();
                         }
                         for a in args.iter() {
                             if matches!(self.ftypes.get(*a as usize), Some(LirType::Any)) {
@@ -105,125 +112,125 @@ impl<M: Module> FnLower<'_, M> {
                             }
                         }
                         (
-                            *self.ids.get(name).ok_or("unknown callee")?,
+                            *self.ids.get(&**name).ok_or("unknown callee")?,
                             !lir::temp_sweep::callee_may_consume(self.lir, *lid),
                         )
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_crypto_random_u64" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_crypto_random_u64" => {
                         let callee = self.module.declare_func_in_func(self.crypto_random, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_prng_seed" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_prng_seed" => {
                         let callee = self.module.declare_func_in_func(self.prng_seed, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_prng_next" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_prng_next" => {
                         let callee = self.module.declare_func_in_func(self.prng_next, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_file_open" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_file_open" => {
                         let callee = self.module.declare_func_in_func(self.file_open, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_file_close" || n == "__rnx_file_flush" => {
-                        let fid = if n == "__rnx_file_close" { self.file_close } else { self.file_flush };
+                    CallTarget::Builtin(n) if &**n == "__rnx_file_close" || &**n == "__rnx_file_flush" => {
+                        let fid = if &**n == "__rnx_file_close" { self.file_close } else { self.file_flush };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_file_seek" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_file_seek" => {
                         let callee = self.module.declare_func_in_func(self.file_seek, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_file_tell" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_file_tell" => {
                         let callee = self.module.declare_func_in_func(self.file_tell, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_file_from_handle" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_file_from_handle" => {
                         let callee = self.module.declare_func_in_func(self.file_from_handle, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_io_is_tty" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_io_is_tty" => {
                         let callee = self.module.declare_func_in_func(self.io_is_tty, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_env_has" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_env_has" => {
                         let callee = self.module.declare_func_in_func(self.env_has, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_io_winsize" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_io_winsize" => {
                         let callee = self.module.declare_func_in_func(self.io_winsize, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_io_read_line" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_io_read_line" => {
                         let callee = self.module.declare_func_in_func(self.io_read_line, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_io_warn_missing_arg" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_io_warn_missing_arg" => {
                         let fid = *self.bytes_fns.get("rnx_io_warn_missing_arg").ok_or_else(|| {
                             "cranelift subset: missing runtime `rnx_io_warn_missing_arg`".to_string()
                         })?;
@@ -231,13 +238,13 @@ impl<M: Module> FnLower<'_, M> {
                         b.ins().call(callee, &[]);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_io_set_raw" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_io_set_raw" => {
                         let callee = self.module.declare_func_in_func(self.io_set_raw, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
@@ -259,9 +266,9 @@ impl<M: Module> FnLower<'_, M> {
                         if let Some(d) = dst {
                             if sym == "rnx_gmap_has" || sym == "rnx_gmap_delete" {
                                 let w = b.ins().uextend(types::I64, r);
-                                self.set(b, *d, w);
+                                self.set(b, *d, w)?;
                             } else {
-                                self.set(b, *d, r);
+                                self.set(b, *d, r)?;
                                 if sym == "rnx_gmap_keys" || sym == "rnx_gmap_values" {
                                     self.own(*d);
                                 }
@@ -269,12 +276,48 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
+                    CallTarget::Builtin(n) if n.starts_with("__rnx_arena_") => {
+                        if &**n == "__rnx_arena_install_global" {
+                            let set_fid = *self.bytes_fns.get("rnx_set_allocator").ok_or_else(|| {
+                                "cranelift subset: missing runtime `rnx_set_allocator`".to_string()
+                            })?;
+                            let alloc_fid = *self.bytes_fns.get("rnx_arena_alloc_fn").ok_or_else(|| {
+                                "cranelift subset: missing runtime `rnx_arena_alloc_fn`".to_string()
+                            })?;
+                            let free_fid = *self.bytes_fns.get("rnx_arena_free_fn").ok_or_else(|| {
+                                "cranelift subset: missing runtime `rnx_arena_free_fn`".to_string()
+                            })?;
+                            let set_callee = self.module.declare_func_in_func(set_fid, &mut b.func);
+                            let alloc_ref = self.module.declare_func_in_func(alloc_fid, &mut b.func);
+                            let free_ref = self.module.declare_func_in_func(free_fid, &mut b.func);
+                            let alloc_addr = b.ins().func_addr(types::I64, alloc_ref);
+                            let free_addr = b.ins().func_addr(types::I64, free_ref);
+                            b.ins().call(set_callee, &[alloc_addr, free_addr]);
+                            return Ok(());
+                        }
+                        let sym = format!("rnx_{}", &n[6..]);
+                        let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
+                            format!("cranelift subset: missing runtime `{sym}`")
+                        })?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        if dst.is_none() {
+                            b.ins().call(callee, &argv);
+                            return Ok(());
+                        }
+                        let inst = b.ins().call(callee, &argv);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, r)?;
+                        }
+                        return Ok(());
+                    }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_json_parse"
-                            || n == "__rnx_json_parse_typed"
-                            || n == "__rnx_json_stringify"
-                            || n == "__rnx_json_stringify_into"
-                            || n == "__rnx_json_unwrap" =>
+                        if &**n == "__rnx_json_parse"
+                            || &**n == "__rnx_json_parse_typed"
+                            || &**n == "__rnx_json_stringify"
+                            || &**n == "__rnx_json_stringify_into"
+                            || &**n == "__rnx_json_unwrap" =>
                     {
                         let sym = format!("rnx_{}", &n[6..]);
                         let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
@@ -289,7 +332,7 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             if sym != "rnx_json_unwrap" {
                                 self.own(*d);
                             }
@@ -297,10 +340,10 @@ impl<M: Module> FnLower<'_, M> {
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_dns_lookup_start"
-                            || n == "__rnx_dns_lookup_wait"
-                            || n == "__rnx_dns_lookup_get"
-                            || n == "__rnx_dns_lookup_error" =>
+                        if &**n == "__rnx_dns_lookup_start"
+                            || &**n == "__rnx_dns_lookup_wait"
+                            || &**n == "__rnx_dns_lookup_get"
+                            || &**n == "__rnx_dns_lookup_error" =>
                     {
                         let sym = format!("rnx_{}", &n[6..]);
                         let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
@@ -315,7 +358,7 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             if sym == "rnx_dns_lookup_get" || sym == "rnx_dns_lookup_error" {
                                 self.own(*d);
                             }
@@ -324,11 +367,11 @@ impl<M: Module> FnLower<'_, M> {
                     }
                     CallTarget::Builtin(n)
                         if n.starts_with("__rnx_bytes_")
-                            || n == "__rnx_file_read_bytes"
-                            || n == "__rnx_file_write_bytes"
-                            || n == "__rnx_fs_read_bytes"
-                            || n == "__rnx_fs_write_text"
-                            || n == "__rnx_fs_write_bytes" =>
+                            || &**n == "__rnx_file_read_bytes"
+                            || &**n == "__rnx_file_write_bytes"
+                            || &**n == "__rnx_fs_read_bytes"
+                            || &**n == "__rnx_fs_write_text"
+                            || &**n == "__rnx_fs_write_bytes" =>
                     {
                         let sym = format!("rnx_{}", &n[6..]);
                         let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
@@ -343,7 +386,7 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             if sym == "rnx_bytes_read_string" || sym == "rnx_bytes_to_array" {
                                 self.own(*d);
                                 if sym == "rnx_bytes_to_array"
@@ -355,32 +398,69 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_file_read_text" => {
+                    CallTarget::Builtin(n)
+                        if n.starts_with("__rnx_regex_") =>
+                    {
+                        let sym = format!("rnx_{}", &n[6..]);
+                        let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
+                            format!("cranelift subset: missing runtime `{sym}`")
+                        })?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        if dst.is_none() {
+                            b.ins().call(callee, &argv);
+                            return Ok(());
+                        }
+                        let inst = b.ins().call(callee, &argv);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            if sym == "rnx_regex_is_match" {
+                                let w = b.ins().uextend(types::I64, r);
+                                self.set(b, *d, w)?;
+                            } else {
+                                self.set(b, *d, r)?;
+                                if matches!(
+                                    sym.as_str(),
+                                    "rnx_regex_error"
+                                        | "rnx_regex_escape"
+                                        | "rnx_regex_group_names"
+                                        | "rnx_regex_captures_spans"
+                                        | "rnx_regex_capture_texts"
+                                        | "rnx_regex_replace"
+                                        | "rnx_regex_split"
+                                ) {
+                                    self.own(*d);
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if &**n == "__rnx_file_read_text" => {
                         let callee = self.module.declare_func_in_func(self.file_read, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_string_len"
-                            || n == "__rnx_string_slice"
-                            || n == "__rnx_string_index_of" || n == "__rnx_string_index_of_from"
-                            || n == "__rnx_string_trim"
-                            || n == "__rnx_string_concat"
-                            || n == "__rnx_string_split"
-                            || n == "__rnx_int_to_str"
-                            || n == "__rnx_uint_to_str"
-                            || n == "__rnx_float_to_str"
-                            || n == "__rnx_bool_to_str"
-                            || n == "__rnx_string_char_code_at"
-                            || n == "__rnx_string_from_char_code" =>
+                        if &**n == "__rnx_string_len"
+                            || &**n == "__rnx_string_slice"
+                            || &**n == "__rnx_string_index_of" || &**n == "__rnx_string_index_of_from"
+                            || &**n == "__rnx_string_trim"
+                            || &**n == "__rnx_string_concat"
+                            || &**n == "__rnx_string_split"
+                            || &**n == "__rnx_int_to_str"
+                            || &**n == "__rnx_uint_to_str"
+                            || &**n == "__rnx_float_to_str"
+                            || &**n == "__rnx_bool_to_str"
+                            || &**n == "__rnx_string_char_code_at"
+                            || &**n == "__rnx_string_from_char_code" =>
                     {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_string_len" => self.string_len,
                             "__rnx_string_slice" => self.string_slice,
                             "__rnx_string_index_of" => self.string_index_of,
@@ -395,7 +475,7 @@ impl<M: Module> FnLower<'_, M> {
                             "__rnx_bool_to_str" => self.bool_to_str,
                             _ => self.string_char_code_at,
                         };
-                        let recv_idxs: &[usize] = match n.as_str() {
+                        let recv_idxs: &[usize] = match &**n {
                             "__rnx_string_concat" | "__rnx_string_split" | "__rnx_string_index_of" => &[0, 1],
                             "__rnx_string_index_of_from" => &[0, 1],
                             "__rnx_string_len" | "__rnx_string_slice" | "__rnx_string_trim"
@@ -409,7 +489,7 @@ impl<M: Module> FnLower<'_, M> {
                             }
                         }
                         let owns = matches!(
-                            n.as_str(),
+                            &**n,
                             "__rnx_string_slice"
                                 | "__rnx_string_trim"
                                 | "__rnx_string_concat"
@@ -425,7 +505,7 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             if owns {
                                 self.own(*d);
                             }
@@ -433,22 +513,22 @@ impl<M: Module> FnLower<'_, M> {
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_pool_new" =>
+                        if &**n == "__rnx_pool_new" =>
                     {
                         let callee = self.module.declare_func_in_func(self.pool_new, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_thread_join_val"
-                            || n == "__rnx_task_await_val" =>
+                        if &**n == "__rnx_thread_join_val"
+                            || &**n == "__rnx_task_await_val" =>
                     {
-                        let fid = if n == "__rnx_thread_join_val" {
+                        let fid = if &**n == "__rnx_thread_join_val" {
                             self.join_val
                         } else {
                             self.task_val
@@ -458,7 +538,7 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             if matches!(self.ftypes.get(*d as usize), Some(LirType::Any)) {
                                 self.own(*d);
                             }
@@ -466,10 +546,10 @@ impl<M: Module> FnLower<'_, M> {
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_thread_join_err"
-                            || n == "__rnx_task_await_err" =>
+                        if &**n == "__rnx_thread_join_err"
+                            || &**n == "__rnx_task_await_err" =>
                     {
-                        let fid = if n == "__rnx_thread_join_err" {
+                        let fid = if &**n == "__rnx_thread_join_err" {
                             self.join_err
                         } else {
                             self.task_err
@@ -479,12 +559,12 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_array_pop" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_array_pop" => {
                         if let Some(a) = args.first() {
                             let recv = self.val(b, *a);
                             self.trap_if_null(b, *span, "got null or a value of the wrong type", recv)?;
@@ -494,20 +574,23 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             if matches!(
                                 self.ftypes.get(*d as usize),
                                 Some(LirType::Str)
                                     | Some(LirType::Obj(_))
                                     | Some(LirType::Array(_))
                                     | Some(LirType::Enum(_))
+                                    | Some(LirType::Any)
+                                    | Some(LirType::Closure)
+                                    | Some(LirType::Error)
                             ) {
                                 self.own(*d);
                             }
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_array_len" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_array_len" => {
                         if let Some(a) = args.first() {
                             let recv = self.val(b, *a);
                             self.trap_if_null(b, *span, "got null or a value of the wrong type", recv)?;
@@ -517,153 +600,153 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_any_box" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_any_box" => {
                         let callee = self.module.declare_func_in_func(self.any_box, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             if matches!(self.ftypes.get(*d as usize), Some(LirType::Any)) {
                                 self.own(*d);
                             }
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_any_unbox" || n == "__rnx_any_unbox_heap" => {
-                        let fid = if n == "__rnx_any_unbox_heap" { self.any_unbox_heap } else { self.any_unbox };
+                    CallTarget::Builtin(n) if &**n == "__rnx_any_unbox" || &**n == "__rnx_any_unbox_heap" => {
+                        let fid = if &**n == "__rnx_any_unbox_heap" { self.any_unbox_heap } else { self.any_unbox };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_any_retain" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_any_retain" => {
                         let callee = self.module.declare_func_in_func(self.any_retain, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_any_release_box" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_any_release_box" => {
                         let callee = self.module.declare_func_in_func(self.any_release_box, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_any_tag" || n == "__rnx_obj_class" =>
+                        if &**n == "__rnx_any_tag" || &**n == "__rnx_obj_class" =>
                     {
-                        let fid = if n == "__rnx_any_tag" { self.any_tag } else { self.obj_class };
+                        let fid = if &**n == "__rnx_any_tag" { self.any_tag } else { self.obj_class };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_note_type" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_note_type" => {
                         let callee = self.module.declare_func_in_func(self.note_type, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_async_reject" || n == "__rnx_error_take_last" =>
+                        if &**n == "__rnx_async_reject" || &**n == "__rnx_error_take_last" =>
                     {
                         let fid = *self
                             .ids
-                            .get(n.as_str())
+                            .get(&**n)
                             .ok_or("unknown async reject builtin")?;
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let result = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, result);
+                            self.set(b, *d, result)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n) if n.starts_with("__rnx_error_record_") => {
                         let fid = *self
                             .ids
-                            .get(n.as_str())
+                            .get(&**n)
                             .ok_or("unknown error record builtin")?;
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let result = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, result);
+                            self.set(b, *d, result)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_error_class" || n == "__rnx_error_unbox" =>
+                        if &**n == "__rnx_error_class" || &**n == "__rnx_error_unbox" =>
                     {
-                        let fid = if n == "__rnx_error_class" { self.error_class } else { self.error_unbox };
+                        let fid = if &**n == "__rnx_error_class" { self.error_class } else { self.error_unbox };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_error_str" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_error_str" => {
                         let callee = self.module.declare_func_in_func(self.error_str, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_error_release" || n == "__rnx_error_set" =>
+                        if &**n == "__rnx_error_release" || &**n == "__rnx_error_set" =>
                     {
-                        let fid = if n == "__rnx_error_release" { self.error_release } else { self.error_set };
+                        let fid = if &**n == "__rnx_error_release" { self.error_release } else { self.error_set };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_type_name" || n == "__rnx_typeof_any" =>
+                        if &**n == "__rnx_type_name" || &**n == "__rnx_typeof_any" =>
                     {
-                        let fid = if n == "__rnx_type_name" { self.type_name } else { self.typeof_any };
+                        let fid = if &**n == "__rnx_type_name" { self.type_name } else { self.typeof_any };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_io_pretty" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_io_pretty" => {
                         let callee = self.module.declare_func_in_func(self.io_pretty, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_array_slice" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_array_slice" => {
                         if let Some(a) = args.first() {
                             let recv = self.val(b, *a);
                             self.trap_if_null(b, *span, "got null or a value of the wrong type", recv)?;
@@ -673,55 +756,55 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_file_write_text" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_file_write_text" => {
                         let callee = self.module.declare_func_in_func(self.file_write, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "assert" => {
+                    CallTarget::Builtin(n) if &**n == "assert" => {
                         let callee = self.module.declare_func_in_func(self.test_assert, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__testCheck" => {
+                    CallTarget::Builtin(n) if &**n == "__testCheck" => {
                         let callee = self.module.declare_func_in_func(self.test_check, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_path_exists" || n == "__rnx_path_remove" => {
-                        let fid = if n == "__rnx_path_exists" { self.path_exists } else { self.path_remove };
+                    CallTarget::Builtin(n) if &**n == "__rnx_path_exists" || &**n == "__rnx_path_remove" => {
+                        let fid = if &**n == "__rnx_path_exists" { self.path_exists } else { self.path_remove };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_fs_exists"
-                            || n == "__rnx_fs_is_file"
-                            || n == "__rnx_fs_is_dir"
-                            || n == "__rnx_fs_remove"
-                            || n == "__rnx_fs_remove_all" =>
+                        if &**n == "__rnx_fs_exists"
+                            || &**n == "__rnx_fs_is_file"
+                            || &**n == "__rnx_fs_is_dir"
+                            || &**n == "__rnx_fs_remove"
+                            || &**n == "__rnx_fs_remove_all" =>
                     {
                         let sym = format!("rnx_{}", &n[6..]);
                         let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
@@ -733,15 +816,15 @@ impl<M: Module> FnLower<'_, M> {
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_fs_mmap"
-                            || n == "__rnx_fs_mmap_anon"
-                            || n == "__rnx_fs_mmap_addr"
-                            || n == "__rnx_fs_mmap_len" =>
+                        if &**n == "__rnx_fs_mmap"
+                            || &**n == "__rnx_fs_mmap_anon"
+                            || &**n == "__rnx_fs_mmap_addr"
+                            || &**n == "__rnx_fs_mmap_len" =>
                     {
                         let sym = format!("rnx_{}", &n[6..]);
                         let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
@@ -752,12 +835,12 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_fs_mmap_close" || n == "__rnx_fs_mmap_flush" =>
+                        if &**n == "__rnx_fs_mmap_close" || &**n == "__rnx_fs_mmap_flush" =>
                     {
                         let sym = format!("rnx_{}", &n[6..]);
                         let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
@@ -769,32 +852,32 @@ impl<M: Module> FnLower<'_, M> {
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_fs_stat"
-                            || n == "__rnx_fs_stat_err"
-                            || n == "__rnx_file_read_text_err"
-                            || n == "__rnx_fs_read_dir"
-                            || n == "__rnx_fs_read_dir_err"
-                            || n == "__rnx_fs_glob"
-                            || n == "__rnx_fs_glob_err"
-                            || n == "__rnx_fs_read_link"
-                            || n == "__rnx_fs_read_link_err"
-                            || n == "__rnx_fs_remove_err"
-                            || n == "__rnx_fs_remove_all_err"
-                            || n == "__rnx_fs_mkdir_err"
-                            || n == "__rnx_fs_copy_err"
-                            || n == "__rnx_fs_move_err"
-                            || n == "__rnx_fs_rename_err"
-                            || n == "__rnx_fs_truncate_err"
-                            || n == "__rnx_fs_chmod_err"
-                            || n == "__rnx_fs_symlink_err"
-                            || n == "__rnx_fs_fsync_err"
-                            || n == "__rnx_fs_read_text"
-                            || n == "__rnx_fs_read_text_err"
-                            || n == "__rnx_fs_read_bytes_err"
-                            || n == "__rnx_fs_write_text_err"
-                            || n == "__rnx_fs_write_bytes_err"
-                            || n == "__rnx_fs_mmap_err"
-                            || n == "__rnx_fs_mmap_anon_err" =>
+                        if &**n == "__rnx_fs_stat"
+                            || &**n == "__rnx_fs_stat_err"
+                            || &**n == "__rnx_file_read_text_err"
+                            || &**n == "__rnx_fs_read_dir"
+                            || &**n == "__rnx_fs_read_dir_err"
+                            || &**n == "__rnx_fs_glob"
+                            || &**n == "__rnx_fs_glob_err"
+                            || &**n == "__rnx_fs_read_link"
+                            || &**n == "__rnx_fs_read_link_err"
+                            || &**n == "__rnx_fs_remove_err"
+                            || &**n == "__rnx_fs_remove_all_err"
+                            || &**n == "__rnx_fs_mkdir_err"
+                            || &**n == "__rnx_fs_copy_err"
+                            || &**n == "__rnx_fs_move_err"
+                            || &**n == "__rnx_fs_rename_err"
+                            || &**n == "__rnx_fs_truncate_err"
+                            || &**n == "__rnx_fs_chmod_err"
+                            || &**n == "__rnx_fs_symlink_err"
+                            || &**n == "__rnx_fs_fsync_err"
+                            || &**n == "__rnx_fs_read_text"
+                            || &**n == "__rnx_fs_read_text_err"
+                            || &**n == "__rnx_fs_read_bytes_err"
+                            || &**n == "__rnx_fs_write_text_err"
+                            || &**n == "__rnx_fs_write_bytes_err"
+                            || &**n == "__rnx_fs_mmap_err"
+                            || &**n == "__rnx_fs_mmap_anon_err" =>
                     {
                         let sym = format!("rnx_{}", &n[6..]);
                         let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
@@ -809,77 +892,77 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_env_args_count" || n == "__rnx_env_cwd" || n == "__rnx_host_version" => {
-                        let fid = if n == "__rnx_env_args_count" { self.env_count } else if n == "__rnx_env_cwd" { self.env_cwd } else { self.host_version };
+                    CallTarget::Builtin(n) if &**n == "__rnx_env_args_count" || &**n == "__rnx_env_cwd" || &**n == "__rnx_host_version" => {
+                        let fid = if &**n == "__rnx_env_args_count" { self.env_count } else if &**n == "__rnx_env_cwd" { self.env_cwd } else { self.host_version };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
-                            if n != "__rnx_env_args_count" {
+                            self.set(b, *d, r)?;
+                            if &**n != "__rnx_env_args_count" {
                                 self.own(*d);
                             }
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_env_args_get" || n == "__rnx_env_get" => {
-                        let fid = if n == "__rnx_env_args_get" { self.env_args_get } else { self.env_get };
+                    CallTarget::Builtin(n) if &**n == "__rnx_env_args_get" || &**n == "__rnx_env_get" => {
+                        let fid = if &**n == "__rnx_env_args_get" { self.env_args_get } else { self.env_get };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_env_set" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_env_set" => {
                         let callee = self.module.declare_func_in_func(self.env_set, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_env_exit" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_env_exit" => {
                         let callee = self.module.declare_func_in_func(self.env_exit, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_net_connect_start" || n == "__rnx_net_recv_or_wait" || n == "__rnx_net_send_or_wait" || n == "__rnx_net_send_buf" || n == "__rnx_net_recv_get" || n == "__rnx_net_listener_bind" || n == "__rnx_tls_connect_start" || n == "__rnx_tls_recv_or_wait" || n == "__rnx_tls_send_or_wait" || n == "__rnx_tls_recv_get" => {
-                        let fid = if n == "__rnx_net_connect_start" { self.net_connect } else if n == "__rnx_net_recv_or_wait" { self.net_recv_wait } else if n == "__rnx_net_recv_get" { self.net_recv_get } else if n == "__rnx_net_send_buf" { self.net_send_buf } else if n == "__rnx_net_listener_bind" { self.net_listener_bind } else if n == "__rnx_tls_connect_start" { self.tls_connect_start } else if n == "__rnx_tls_recv_or_wait" { self.tls_recv_wait } else if n == "__rnx_tls_recv_get" { self.tls_recv_get } else if n == "__rnx_tls_send_or_wait" { self.tls_send_wait } else { self.net_send_wait };
+                    CallTarget::Builtin(n) if &**n == "__rnx_net_connect_start" || &**n == "__rnx_net_recv_or_wait" || &**n == "__rnx_net_send_or_wait" || &**n == "__rnx_net_send_buf" || &**n == "__rnx_net_recv_get" || &**n == "__rnx_net_listener_bind" || &**n == "__rnx_net_listener_bind_reuseport" || &**n == "__rnx_tls_connect_start" || &**n == "__rnx_tls_recv_or_wait" || &**n == "__rnx_tls_send_or_wait" || &**n == "__rnx_tls_recv_get" => {
+                        let fid = if &**n == "__rnx_net_connect_start" { self.net_connect } else if &**n == "__rnx_net_recv_or_wait" { self.net_recv_wait } else if &**n == "__rnx_net_recv_get" { self.net_recv_get } else if &**n == "__rnx_net_send_buf" { self.net_send_buf } else if &**n == "__rnx_net_listener_bind" { self.net_listener_bind } else if &**n == "__rnx_net_listener_bind_reuseport" { self.net_listener_bind_reuseport } else if &**n == "__rnx_tls_connect_start" { self.tls_connect_start } else if &**n == "__rnx_tls_recv_or_wait" { self.tls_recv_wait } else if &**n == "__rnx_tls_recv_get" { self.tls_recv_get } else if &**n == "__rnx_tls_send_or_wait" { self.tls_send_wait } else { self.net_send_wait };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_net_take_error" || n == "__rnx_net_connect_wait" || n == "__rnx_net_close" || n == "__rnx_net_listener_port" || n == "__rnx_net_listener_accept_start" || n == "__rnx_net_listener_accept_wait" || n == "__rnx_net_listener_close" || n == "__rnx_tls_handshake_start" || n == "__rnx_tls_handshake_wait" || n == "__rnx_tls_close" => {
-                        let fid = if n == "__rnx_net_take_error" { self.net_take_error } else if n == "__rnx_net_connect_wait" { self.net_connect_wait } else if n == "__rnx_net_listener_port" { self.net_listener_port } else if n == "__rnx_net_listener_accept_start" { self.net_listener_accept_start } else if n == "__rnx_net_listener_accept_wait" { self.net_listener_accept_wait } else if n == "__rnx_net_listener_close" { self.net_listener_close } else if n == "__rnx_tls_handshake_start" { self.tls_handshake_start } else if n == "__rnx_tls_handshake_wait" { self.tls_handshake_wait } else if n == "__rnx_tls_close" { self.tls_close } else { self.net_close };
+                    CallTarget::Builtin(n) if &**n == "__rnx_net_take_error" || &**n == "__rnx_net_connect_wait" || &**n == "__rnx_net_close" || &**n == "__rnx_net_listener_port" || &**n == "__rnx_net_listener_accept_start" || &**n == "__rnx_net_listener_accept_wait" || &**n == "__rnx_net_listener_close" || &**n == "__rnx_tls_handshake_start" || &**n == "__rnx_tls_handshake_wait" || &**n == "__rnx_tls_close" => {
+                        let fid = if &**n == "__rnx_net_take_error" { self.net_take_error } else if &**n == "__rnx_net_connect_wait" { self.net_connect_wait } else if &**n == "__rnx_net_listener_port" { self.net_listener_port } else if &**n == "__rnx_net_listener_accept_start" { self.net_listener_accept_start } else if &**n == "__rnx_net_listener_accept_wait" { self.net_listener_accept_wait } else if &**n == "__rnx_net_listener_close" { self.net_listener_close } else if &**n == "__rnx_tls_handshake_start" { self.tls_handshake_start } else if &**n == "__rnx_tls_handshake_wait" { self.tls_handshake_wait } else if &**n == "__rnx_tls_close" { self.tls_close } else { self.net_close };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_net_recv_array" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_net_recv_array" => {
                         let callee = self.module.declare_func_in_func(self.net_recv_array, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             let rc = self.module.declare_func_in_func(self.retain, &mut b.func);
                             b.ins().call(rc, &[r]);
                             self.own(*d);
@@ -889,25 +972,25 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_net_error_text" || n == "__rnx_tls_error_text" => {
-                        let fid = if n == "__rnx_net_error_text" { self.net_error_text } else { self.tls_error_text };
+                    CallTarget::Builtin(n) if &**n == "__rnx_net_error_text" || &**n == "__rnx_tls_error_text" => {
+                        let fid = if &**n == "__rnx_net_error_text" { self.net_error_text } else { self.tls_error_text };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_process_pid"
-                            || n == "__rnx_process_all_env_count"
-                            || n == "__rnx_os_cpu_count"
-                            || n == "__rnx_os_uptime" =>
+                        if &**n == "__rnx_process_pid"
+                            || &**n == "__rnx_process_all_env_count"
+                            || &**n == "__rnx_os_cpu_count"
+                            || &**n == "__rnx_os_uptime" =>
                     {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_process_pid" => self.proc_pid,
                             "__rnx_process_all_env_count" => self.proc_all_env_count,
                             "__rnx_os_cpu_count" => self.os_cpu_count,
@@ -917,16 +1000,16 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_process_remove_env"
-                            || n == "__rnx_process_close_stdin"
-                            || n == "__rnx_process_forget" =>
+                        if &**n == "__rnx_process_remove_env"
+                            || &**n == "__rnx_process_close_stdin"
+                            || &**n == "__rnx_process_forget" =>
                     {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_process_remove_env" => self.proc_remove_env,
                             "__rnx_process_close_stdin" => self.proc_close_stdin,
                             _ => self.proc_forget,
@@ -937,14 +1020,14 @@ impl<M: Module> FnLower<'_, M> {
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_process_all_env_get"
-                            || n == "__rnx_os_platform"
-                            || n == "__rnx_os_arch"
-                            || n == "__rnx_os_hostname"
-                            || n == "__rnx_os_tmpdir"
-                            || n == "__rnx_os_homedir" =>
+                        if &**n == "__rnx_process_all_env_get"
+                            || &**n == "__rnx_os_platform"
+                            || &**n == "__rnx_os_arch"
+                            || &**n == "__rnx_os_hostname"
+                            || &**n == "__rnx_os_tmpdir"
+                            || &**n == "__rnx_os_homedir" =>
                     {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_process_all_env_get" => self.proc_all_env_get,
                             "__rnx_os_platform" => self.os_platform,
                             "__rnx_os_arch" => self.os_arch,
@@ -957,22 +1040,22 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_process_chdir"
-                            || n == "__rnx_process_pid_of"
-                            || n == "__rnx_process_wait"
-                            || n == "__rnx_process_try_wait"
-                            || n == "__rnx_process_exit_code"
-                            || n == "__rnx_process_take_stdout"
-                            || n == "__rnx_process_take_stderr"
-                            || n == "__rnx_process_kill" =>
+                        if &**n == "__rnx_process_chdir"
+                            || &**n == "__rnx_process_pid_of"
+                            || &**n == "__rnx_process_wait"
+                            || &**n == "__rnx_process_try_wait"
+                            || &**n == "__rnx_process_exit_code"
+                            || &**n == "__rnx_process_take_stdout"
+                            || &**n == "__rnx_process_take_stderr"
+                            || &**n == "__rnx_process_kill" =>
                     {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_process_chdir" => self.proc_chdir,
                             "__rnx_process_pid_of" => self.proc_pid_of,
                             "__rnx_process_wait" => self.proc_wait,
@@ -987,18 +1070,18 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_process_write_stdin"
-                            || n == "__rnx_process_read_stdout"
-                            || n == "__rnx_process_read_stderr"
-                            || n == "__rnx_process_spawn"
-                            || n == "__rnx_process_run" =>
+                        if &**n == "__rnx_process_write_stdin"
+                            || &**n == "__rnx_process_read_stdout"
+                            || &**n == "__rnx_process_read_stderr"
+                            || &**n == "__rnx_process_spawn"
+                            || &**n == "__rnx_process_run" =>
                     {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_process_write_stdin" => self.proc_write_stdin,
                             "__rnx_process_read_stdout" => self.proc_read_stdout,
                             "__rnx_process_read_stderr" => self.proc_read_stderr,
@@ -1010,70 +1093,70 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_map_new" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_map_new" => {
                         let callee = self.module.declare_func_in_func(self.map_new, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_map_set" || n == "__rnx_map_clear" => {
-                        let fid = if n == "__rnx_map_set" { self.map_set } else { self.map_clear };
+                    CallTarget::Builtin(n) if &**n == "__rnx_map_set" || &**n == "__rnx_map_clear" => {
+                        let fid = if &**n == "__rnx_map_set" { self.map_set } else { self.map_clear };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_map_get" || n == "__rnx_map_len" => {
-                        let fid = if n == "__rnx_map_get" { self.map_get } else { self.map_len };
+                    CallTarget::Builtin(n) if &**n == "__rnx_map_get" || &**n == "__rnx_map_len" => {
+                        let fid = if &**n == "__rnx_map_get" { self.map_get } else { self.map_len };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_map_has" || n == "__rnx_map_delete" => {
-                        let fid = if n == "__rnx_map_has" { self.map_has } else { self.map_delete };
+                    CallTarget::Builtin(n) if &**n == "__rnx_map_has" || &**n == "__rnx_map_delete" => {
+                        let fid = if &**n == "__rnx_map_has" { self.map_has } else { self.map_delete };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_map_keys" || n == "__rnx_map_values" => {
-                        let fid = if n == "__rnx_map_keys" { self.map_keys } else { self.map_values };
+                    CallTarget::Builtin(n) if &**n == "__rnx_map_keys" || &**n == "__rnx_map_values" => {
+                        let fid = if &**n == "__rnx_map_keys" { self.map_keys } else { self.map_values };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                             self.own(*d);
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_black_box"
-                            || n == "__rnx_sync_atomic_get"
-                            || n == "__rnx_sync_channel_recv"
-                            || n == "__rnx_sync_channel_try_recv"
-                            || n == "__rnx_sync_channel_len"
-                            || n == "__rnx_fs_pool_depth" =>
+                        if &**n == "__rnx_black_box"
+                            || &**n == "__rnx_sync_atomic_get"
+                            || &**n == "__rnx_sync_channel_recv"
+                            || &**n == "__rnx_sync_channel_try_recv"
+                            || &**n == "__rnx_sync_channel_len"
+                            || &**n == "__rnx_fs_pool_depth" =>
                     {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_black_box" => self.black_box,
                             "__rnx_sync_atomic_get" => self.sync_atomic_get,
                             "__rnx_sync_channel_recv" => self.sync_channel_recv,
@@ -1086,8 +1169,8 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
-                            if n.as_str() == "__rnx_sync_channel_recv"
+                            self.set(b, *d, r)?;
+                            if &**n == "__rnx_sync_channel_recv"
                                 && matches!(self.ftypes.get(*d as usize), Some(LirType::Any))
                             {
                                 self.own(*d);
@@ -1095,20 +1178,20 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_sync_atomic_fetch_add" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_sync_atomic_fetch_add" => {
                         let callee = self.module.declare_func_in_func(self.sync_atomic_fetch_add, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_sync_atomic_set" || n == "__rnx_sync_channel_send" =>
+                        if &**n == "__rnx_sync_atomic_set" || &**n == "__rnx_sync_channel_send" =>
                     {
-                        let fid = if n == "__rnx_sync_atomic_set" {
+                        let fid = if &**n == "__rnx_sync_atomic_set" {
                             self.sync_atomic_set
                         } else {
                             self.sync_channel_send
@@ -1119,10 +1202,10 @@ impl<M: Module> FnLower<'_, M> {
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_sync_channel_send_str"
-                            || n == "__rnx_sync_channel_drop" =>
+                        if &**n == "__rnx_sync_channel_send_str"
+                            || &**n == "__rnx_sync_channel_drop" =>
                     {
-                        let fid = if n == "__rnx_sync_channel_send_str" {
+                        let fid = if &**n == "__rnx_sync_channel_send_str" {
                             self.sync_channel_send_str
                         } else {
                             self.sync_channel_drop
@@ -1132,12 +1215,12 @@ impl<M: Module> FnLower<'_, M> {
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_sync_channel_send_obj" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_sync_channel_send_obj" => {
                         if args.len() != 2 {
                             return Err("channel obj send takes 2 args".to_string());
                         }
                         let (size, dtor) = match self.ftypes.get(args[1] as usize).cloned() {
-                            Some(LirType::Obj(name)) => match self.lir.class_index.get(&name) {
+                            Some(LirType::Obj(name)) => match self.lir.class_index.get(&*name) {
                                 Some(ci) => (
                                     instance_size(self.lir.classes[*ci].fields.len()) as i64,
                                     self.dtor_for_class(b, *ci)?,
@@ -1154,12 +1237,12 @@ impl<M: Module> FnLower<'_, M> {
                         b.ins().call(callee, &[idv, ptr, n, dtor]);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_sync_channel_send_array" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_sync_channel_send_array" => {
                         if args.len() != 2 {
                             return Err("channel array send takes 2 args".to_string());
                         }
                         let elem = match self.ftypes.get(args[1] as usize).cloned() {
-                            Some(LirType::Array(inner)) => *inner,
+                            Some(LirType::Array(inner)) => (*inner).clone(),
                             _ => return Err("channel array send of non-array".to_string()),
                         };
                         let dtor = self.array_elem_dtor(b, &elem)?;
@@ -1173,25 +1256,25 @@ impl<M: Module> FnLower<'_, M> {
                         b.ins().call(callee, &[idv, ptr, n, dtor]);
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_debug_live_count" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_debug_live_count" => {
                         let callee =
                             self.module.declare_func_in_func(self.debug_live, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_mutex_lock"
-                            || n == "__rnx_mutex_unlock"
-                            || n == "__rnx_rwlock_read_lock"
-                            || n == "__rnx_rwlock_read_unlock"
-                            || n == "__rnx_rwlock_write_lock"
-                            || n == "__rnx_rwlock_write_unlock" =>
+                        if &**n == "__rnx_mutex_lock"
+                            || &**n == "__rnx_mutex_unlock"
+                            || &**n == "__rnx_rwlock_read_lock"
+                            || &**n == "__rnx_rwlock_read_unlock"
+                            || &**n == "__rnx_rwlock_write_lock"
+                            || &**n == "__rnx_rwlock_write_unlock" =>
                     {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_mutex_lock" => self.mutex_lock,
                             "__rnx_mutex_unlock" => self.mutex_unlock,
                             "__rnx_rwlock_read_lock" => self.rwlock_read_lock,
@@ -1205,11 +1288,11 @@ impl<M: Module> FnLower<'_, M> {
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_mutex_try_lock"
-                            || n == "__rnx_rwlock_try_read_lock"
-                            || n == "__rnx_rwlock_try_write_lock" =>
+                        if &**n == "__rnx_mutex_try_lock"
+                            || &**n == "__rnx_rwlock_try_read_lock"
+                            || &**n == "__rnx_rwlock_try_write_lock" =>
                     {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_mutex_try_lock" => self.mutex_try_lock,
                             "__rnx_rwlock_try_read_lock" => self.rwlock_try_read_lock,
                             _ => self.rwlock_try_write_lock,
@@ -1220,16 +1303,16 @@ impl<M: Module> FnLower<'_, M> {
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if n == "__rnx_condvar_wait"
-                            || n == "__rnx_condvar_notify_one"
-                            || n == "__rnx_condvar_notify_all" =>
+                        if &**n == "__rnx_condvar_wait"
+                            || &**n == "__rnx_condvar_notify_one"
+                            || &**n == "__rnx_condvar_notify_all" =>
                     {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_condvar_wait" => self.condvar_wait,
                             "__rnx_condvar_notify_one" => self.condvar_notify_one,
                             _ => self.condvar_notify_all,
@@ -1239,49 +1322,59 @@ impl<M: Module> FnLower<'_, M> {
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
+                    CallTarget::Builtin(n) if &**n == "__rnx_sync_evict" => {
+                        let fid = *self
+                            .ids
+                            .get(&**n)
+                            .ok_or("unknown sync builtin")?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        b.ins().call(callee, &argv);
+                        return Ok(());
+                    }
                     CallTarget::Builtin(n) if n.starts_with("__rnx_sched_") => {
                         let fid = *self
                             .ids
-                            .get(n.as_str())
+                            .get(&**n)
                             .ok_or("unknown scheduler builtin")?;
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let result = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, result);
+                            self.set(b, *d, result)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n) if n.starts_with("__rnx_future_") => {
                         let fid = *self
                             .ids
-                            .get(n.as_str())
+                            .get(&**n)
                             .ok_or("unknown future builtin")?;
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let result = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, result);
+                            self.set(b, *d, result)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n) if n.starts_with("__rnx_reactor_bind_") => {
                         let fid = *self
                             .ids
-                            .get(n.as_str())
+                            .get(&**n)
                             .ok_or("unknown reactor bind builtin")?;
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let result = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, result);
+                            self.set(b, *d, result)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_barrier_wait" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_barrier_wait" => {
                         let callee =
                             self.module.declare_func_in_func(self.barrier_wait, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
@@ -1289,11 +1382,11 @@ impl<M: Module> FnLower<'_, M> {
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_condvar_wait_timeout" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_condvar_wait_timeout" => {
                         let callee =
                             self.module.declare_func_in_func(self.condvar_wait_timeout, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
@@ -1301,23 +1394,23 @@ impl<M: Module> FnLower<'_, M> {
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_sync_atomic_cas" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_sync_atomic_cas" => {
                         let callee = self.module.declare_func_in_func(self.sync_atomic_cas, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
                     CallTarget::Builtin(n) if n.starts_with("__rnx_math_") => {
-                        let fid = match n.as_str() {
+                        let fid = match &**n {
                             "__rnx_math_sqrt" => self.math_sqrt,
                             "__rnx_math_sin" => self.math_sin,
                             "__rnx_math_cos" => self.math_cos,
@@ -1335,7 +1428,7 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
@@ -1349,66 +1442,66 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_dev_tick" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_dev_tick" => {
                         let callee = self.module.declare_func_in_func(self.dev_tick, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_clock_mono" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_clock_mono" => {
                         let callee = self.module.declare_func_in_func(self.clock_mono, &mut b.func);
                         let inst = b.ins().call(callee, &[]);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "streq" => {
+                    CallTarget::Builtin(n) if &**n == "streq" => {
                         let callee = self.module.declare_func_in_func(self.streq, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r8 = b.inst_results(inst)[0];
                         let r = b.ins().uextend(types::I64, r8);
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "strcmp" => {
+                    CallTarget::Builtin(n) if &**n == "strcmp" => {
                         let callee = self.module.declare_func_in_func(self.strcmp, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_eq_any_str" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_eq_any_str" => {
                         let callee = self.module.declare_func_in_func(self.eq_any_str, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if n == "__rnx_eq_any" => {
+                    CallTarget::Builtin(n) if &**n == "__rnx_eq_any" => {
                         let callee = self.module.declare_func_in_func(self.eq_any, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
-                            self.set(b, *d, r);
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }
@@ -1427,7 +1520,7 @@ impl<M: Module> FnLower<'_, M> {
                             .enumerate()
                             .filter(|(_, f)| f.is_closure)
                             .map(|(i, f)| {
-                                let id = *self.ids.get(&f.name).ok_or("unknown closure".to_string())?;
+                                let id = *self.ids.get(&*f.name).ok_or("unknown closure".to_string())?;
                                 Ok((i, id))
                             })
                             .collect::<Result<Vec<_>, String>>()?;
@@ -1464,10 +1557,11 @@ impl<M: Module> FnLower<'_, M> {
                                             | Some(LirType::Array(_))
                                             | Some(LirType::Enum(_))
                                             | Some(LirType::Any)
+                                            | Some(LirType::Closure)
                                     ) {
                                         self.own(*d);
                                     }
-                                    self.set(b, *d, r);
+                                    self.set(b, *d, r)?;
                                 }
                             }
                             return Ok(());
@@ -1574,10 +1668,11 @@ impl<M: Module> FnLower<'_, M> {
                                         | Some(LirType::Array(_))
                                         | Some(LirType::Enum(_))
                                         | Some(LirType::Any)
+                                        | Some(LirType::Closure)
                                 ) {
                                     self.own(*d);
                                 }
-                                self.set(b, *d, r);
+                                self.set(b, *d, r)?;
                             }
                         }
                         return Ok(());
@@ -1592,7 +1687,7 @@ impl<M: Module> FnLower<'_, M> {
                             .lir
                             .foreign
                             .iter()
-                            .find(|f| &f.lib == lib && &f.symbol == symbol)
+                            .find(|f| &*f.lib == &**lib && &*f.symbol == &**symbol)
                             .ok_or("unknown foreign callee".to_string())?;
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let mut callargs = Vec::with_capacity(args.len());
@@ -1612,20 +1707,20 @@ impl<M: Module> FnLower<'_, M> {
                                 if let Some(d) = dst {
                                     let r = b.inst_results(inst)[0];
                                     let w = b.ins().uextend(types::I64, r);
-                                    self.set(b, *d, w);
+                                    self.set(b, *d, w)?;
                                 }
                             }
                             LirType::F64(_) => {
                                 if let Some(d) = dst {
                                     let r = b.inst_results(inst)[0];
                                     let w = b.ins().bitcast(types::I64, MemFlagsData::new(), r);
-                                    self.set(b, *d, w);
+                                    self.set(b, *d, w)?;
                                 }
                             }
                             _ => {
                                 if let Some(d) = dst {
                                     let r = b.inst_results(inst)[0];
-                                    self.set(b, *d, r);
+                                    self.set(b, *d, r)?;
                                 }
                             }
                         }
@@ -1658,10 +1753,12 @@ impl<M: Module> FnLower<'_, M> {
                 };
                 for (i, d) in dsts.iter().enumerate() {
                     let r = b.inst_results(inst)[i];
-                    if matches!(self.ftypes.get(*d as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Any) | Some(LirType::Error) | Some(LirType::Closure)) {
+                    self.set(b, *d, r)?;
+                    if matches!(self.ftypes.get(*d as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Any) | Some(LirType::Error) | Some(LirType::Closure))
+                        && fn_idx.map_or(false, |fi| self.fn_fresh.get(&fi).copied().unwrap_or(false))
+                    {
                         self.own(*d);
                     }
-                    self.set(b, *d, r);
                 }
                 for a in args.iter() {
                     if !release_args {

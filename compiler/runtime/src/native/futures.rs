@@ -25,7 +25,7 @@ struct FutureEntry {
     dropped: AtomicBool,
 }
 
-// The per-entry lock serializes poll_fn against drop_fn; the table lock is
+// The per-entry lock serializes poll_fn against drop_fn; a shard lock is
 // only held long enough to insert, clone, or remove the entry Arc.
 unsafe impl Send for FutureEntry {}
 unsafe impl Sync for FutureEntry {}
@@ -49,11 +49,37 @@ impl Wake for TaskWaker {
     }
 }
 
-static FUTURES: Mutex<BTreeMap<i64, Arc<FutureEntry>>> = Mutex::new(BTreeMap::new());
+const FUTURE_SHARDS: usize = 16;
+
+fn reg_shard(key: u64) -> usize {
+    ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 60) as usize
+}
+
+static FUTURES: std::sync::LazyLock<Vec<Mutex<BTreeMap<i64, Arc<FutureEntry>>>>> =
+    std::sync::LazyLock::new(|| {
+        (0..FUTURE_SHARDS)
+            .map(|_| Mutex::new(BTreeMap::new()))
+            .collect()
+    });
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
-fn table() -> std::sync::MutexGuard<'static, BTreeMap<i64, Arc<FutureEntry>>> {
-    FUTURES.lock().unwrap_or_else(|e| e.into_inner())
+fn future_shard(id: i64) -> &'static Mutex<BTreeMap<i64, Arc<FutureEntry>>> {
+    &FUTURES[reg_shard(id as u64)]
+}
+
+fn table(id: i64) -> std::sync::MutexGuard<'static, BTreeMap<i64, Arc<FutureEntry>>> {
+    future_shard(id).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// FUTURES entries store no outcome word: FutureOutcome is a stack local in
+// poll_entry until it is signalled to the done scheduler task, and
+// FutureEntry.future is an opaque Rust future pointer, not a tracked heap
+// word. The snapshot is therefore always empty; signalled outcomes are
+// covered by heap_root_words_scheduler, and values still inside the opaque
+// future or on a native stack are not enumerable from here. This set alone
+// is never sufficient to free from.
+pub(crate) fn heap_root_words_futures() -> Vec<usize> {
+    Vec::new()
 }
 
 fn next_id() -> i64 {
@@ -92,7 +118,7 @@ fn poll_entry(entry: &Arc<FutureEntry>, id: i64) -> i64 {
     let done_task = entry.done_task;
     let poll_task = entry.poll_task;
     drop(_guard);
-    table().remove(&id);
+    table(id).remove(&id);
     let err = if out.flag == 2 { 1 } else { 0 };
     unsafe {
         super::scheduler::__rnx_sched_cancel(poll_task);
@@ -136,14 +162,14 @@ pub unsafe extern "C" fn __rnx_future_start(
         poll_lock: Mutex::new(()),
         dropped: AtomicBool::new(false),
     });
-    table().insert(id, Arc::clone(&entry));
+    table(id).insert(id, Arc::clone(&entry));
     let _ = poll_entry(&entry, id);
     id
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_future_poll(id: i64) -> i64 {
-    let Some(entry) = table().get(&id).cloned() else {
+    let Some(entry) = table(id).get(&id).cloned() else {
         return -1;
     };
     poll_entry(&entry, id)
@@ -151,7 +177,7 @@ pub unsafe extern "C" fn __rnx_future_poll(id: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_future_cancel(id: i64) -> i64 {
-    let Some(entry) = table().remove(&id) else {
+    let Some(entry) = table(id).remove(&id) else {
         return -1;
     };
     entry.live.store(false, Ordering::SeqCst);
@@ -406,5 +432,73 @@ mod tests {
             .expect("future saved a waker");
         waker.wake();
         assert_eq!(unsafe { super::super::scheduler::__rnx_sched_drain(4) }, 0);
+    }
+
+    #[test]
+    fn sharded_futures_parallel_balance() {
+        const THREADS: usize = 8;
+        const ITERS: usize = 400;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                s.spawn(move || unsafe {
+                    for i in 0..ITERS {
+                        let base = 9_000_000i64 + (t as i64) * 100_000 + (i as i64) * 2;
+                        let (ptr, polls, drops, saved) = make_future(0, i64::MAX / 2);
+                        let id = __rnx_future_start(base, base + 1, ptr, test_poll as *const () as i64, test_drop as *const () as i64);
+                        assert!(id > 0);
+                        assert_eq!(polls.load(Ordering::SeqCst), 1);
+                        assert!(std::ptr::eq(future_shard(id), &FUTURES[reg_shard(id as u64)]));
+                        let first = table(id).get(&id).cloned().expect("future missing after start");
+                        let second = table(id).get(&id).cloned().expect("future missing on lookup");
+                        assert!(Arc::ptr_eq(&first, &second));
+                        assert_eq!(__rnx_future_poll(id), 0);
+                        assert_eq!(polls.load(Ordering::SeqCst), 2);
+                        assert!(Arc::ptr_eq(&table(id).get(&id).cloned().expect("future missing after poll"), &first));
+                        let waker = saved.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("future saved a waker");
+                        waker.wake();
+                        assert_eq!(__rnx_future_cancel(id), 0);
+                        assert_eq!(drops.load(Ordering::SeqCst), 1);
+                        assert_eq!(__rnx_future_poll(id), -1);
+                        assert_eq!(__rnx_future_cancel(id), -1);
+                        assert!(table(id).get(&id).is_none());
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn root_words_snapshot_is_empty_for_pending_and_cancelled_futures() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (ptr, polls, drops, _saved) = make_future(0, i64::MAX / 2);
+        let id = unsafe { __rnx_future_start(10, 11, ptr, test_poll as *const () as i64, test_drop as *const () as i64) };
+        assert!(id > 0);
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        let roots = heap_root_words_futures();
+        assert!(roots.is_empty(), "pending future produced roots: {roots:x?}");
+        assert!(!roots.contains(&(ptr as usize)), "opaque future ptr kept as root");
+        assert_eq!(unsafe { __rnx_future_cancel(id) }, 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(heap_root_words_futures().is_empty());
+    }
+
+    #[test]
+    fn root_words_snapshot_during_concurrent_start_cancel() {
+        std::thread::scope(|s| {
+            for t in 0..8i64 {
+                s.spawn(move || unsafe {
+                    for i in 0..100 {
+                        let base = 9_500_000i64 + t * 100_000 + i * 2;
+                        let (ptr, _polls, _drops, _saved) = make_future(0, i64::MAX / 2);
+                        let id = __rnx_future_start(base, base + 1, ptr, test_poll as *const () as i64, test_drop as *const () as i64);
+                        assert!(id > 0);
+                        assert_eq!(__rnx_future_cancel(id), 0);
+                    }
+                });
+            }
+            for _ in 0..200 {
+                assert!(heap_root_words_futures().is_empty());
+            }
+        });
     }
 }

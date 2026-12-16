@@ -1,9 +1,11 @@
 use diagnostics::Span;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TokenKind {
-    Ident(String),
-    Int(i128),
+    Ident(Arc<str>),
+    Int(i64),
+    UInt(u64),
     Float(f64),
     StrOpen,
     StrText(String),

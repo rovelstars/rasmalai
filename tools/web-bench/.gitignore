@@ -1,0 +1,8 @@
+# Raw results, logs and build outputs stay out of git. peer-baseline.json is
+# tracked on purpose as a curated reference baseline (see README).
+**/target/
+go-server/server
+rnx-server/.rnx-cache/
+results/tmp/
+*.log
+results/

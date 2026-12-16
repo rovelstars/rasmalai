@@ -254,17 +254,15 @@ pub(super) fn lower_calls(
                 .build_call(cx.pool_shutdown, &[p.into()], "")
                 .map_err(err)?;
         }
-        Instr::Call {
-            dsts,
-            target,
-            args,
-            err: call_err,
-            span,
-            ..
-        } => {
+        Instr::Call(call) => {
+            let dsts = &call.dsts;
+            let target = &call.target;
+            let args = &call.args;
+            let call_err = &call.err;
+            let span = &call.span;
             let dst = dsts.first();
             if let CallTarget::Builtin(n) = target {
-                if n == "streq" {
+                if &**n == "streq" {
                     let argv: Vec<_> = args
                         .iter()
                         .map(|a| load(cx, *a).and_then(|v| as_ptr(cx, v).map(|p| p.into())))
@@ -289,7 +287,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "strcmp" {
+                if &**n == "strcmp" {
                     let argv: Vec<_> = args
                         .iter()
                         .map(|a| load(cx, *a).and_then(|v| as_ptr(cx, v).map(|p| p.into())))
@@ -310,7 +308,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_eq_any_str" {
+                if &**n == "__rnx_eq_any_str" {
                     if args.len() != 2 {
                         return Err(Diagnostic::new(Code::E108, "llvm subset: eq_any_str arity"));
                     }
@@ -336,7 +334,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_eq_any" {
+                if &**n == "__rnx_eq_any" {
                     if args.len() != 2 {
                         return Err(Diagnostic::new(Code::E108, "llvm subset: eq_any arity"));
                     }
@@ -361,7 +359,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_crypto_random_u64" {
+                if &**n == "__rnx_crypto_random_u64" {
                     let site = cx
                         .builder
                         .build_call(cx.crypto_random, &[], "")
@@ -381,7 +379,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_prng_seed" {
+                if &**n == "__rnx_prng_seed" {
                     let argv: Vec<_> = args
                         .iter()
                         .map(|a| load(cx, *a).and_then(|v| as_ptr(cx, v).map(|p| p.into())))
@@ -395,7 +393,7 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_prng_next" {
+                if &**n == "__rnx_prng_next" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     let site = cx
@@ -417,7 +415,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_file_open" {
+                if &**n == "__rnx_file_open" {
                     let path = load(cx, args[0])?;
                     let pp = as_ptr(cx, path)?;
                     let mode = load(cx, args[1])?;
@@ -448,10 +446,10 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_file_close" || n == "__rnx_file_flush" {
+                if &**n == "__rnx_file_close" || &**n == "__rnx_file_flush" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
-                    let callee = if n == "__rnx_file_close" {
+                    let callee = if &**n == "__rnx_file_close" {
                         cx.file_close
                     } else {
                         cx.file_flush
@@ -462,11 +460,11 @@ pub(super) fn lower_calls(
                     return Ok(());
                 }
                 if n.starts_with("__rnx_bytes_")
-                    || n == "__rnx_file_read_bytes"
-                    || n == "__rnx_file_write_bytes"
+                    || &**n == "__rnx_file_read_bytes"
+                    || &**n == "__rnx_file_write_bytes"
                 {
                     let sym = format!("rnx_{}", &n[6..]);
-                    let callee = cx.bytes_fns.get(&sym).copied().ok_or_else(|| {
+                    let callee = cx.bytes_fns.get(sym.as_str()).copied().ok_or_else(|| {
                         Diagnostic::new(Code::E108, format!("llvm subset: missing runtime `{sym}`"))
                     })?;
                     let handle = || -> Result<inkwell::values::PointerValue<'_>, Diagnostic> {
@@ -657,7 +655,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_file_read_text" {
+                if &**n == "__rnx_file_read_text" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     let site = cx
@@ -688,7 +686,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_file_read_text_err" {
+                if &**n == "__rnx_file_read_text_err" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     let site = cx
@@ -719,7 +717,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_string_len" {
+                if &**n == "__rnx_string_len" {
                     let raw = load(cx, args[0])?;
                     trap_if_null(cx, *span, "got null or a value of the wrong type", raw)?;
                     let ptr = as_ptr(cx, raw)?;
@@ -742,7 +740,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_string_slice" {
+                if &**n == "__rnx_string_slice" {
                     let r0 = load(cx, args[0])?;
                     trap_if_null(cx, *span, "got null or a value of the wrong type", r0)?;
                     let a = as_ptr(cx, r0)?;
@@ -776,7 +774,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_string_index_of" {
+                if &**n == "__rnx_string_index_of" {
                     let r0 = load(cx, args[0])?;
                     trap_if_null(cx, *span, "got null or a value of the wrong type", r0)?;
                     let r1 = load(cx, args[1])?;
@@ -802,7 +800,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_string_index_of_from" {
+                if &**n == "__rnx_string_index_of_from" {
                     let r0 = load(cx, args[0])?;
                     trap_if_null(cx, *span, "got null or a value of the wrong type", r0)?;
                     let r1 = load(cx, args[1])?;
@@ -829,7 +827,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_string_trim" {
+                if &**n == "__rnx_string_trim" {
                     let raw = load(cx, args[0])?;
                     trap_if_null(cx, *span, "got null or a value of the wrong type", raw)?;
                     let ptr = as_ptr(cx, raw)?;
@@ -861,7 +859,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_string_concat" {
+                if &**n == "__rnx_string_concat" {
                     let r0 = load(cx, args[0])?;
                     trap_if_null(cx, *span, "got null or a value of the wrong type", r0)?;
                     let r1 = load(cx, args[1])?;
@@ -896,7 +894,142 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_string_split" {
+                if n.starts_with("__rnx_arena_") {
+                    if &**n == "__rnx_arena_install_global" {
+                        let setter = cx.bytes_fns.get("rnx_set_allocator").copied().ok_or_else(|| {
+                            Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: missing runtime `rnx_set_allocator`",
+                            )
+                        })?;
+                        let alloc_fn = cx.bytes_fns.get("rnx_arena_alloc_fn").copied().ok_or_else(|| {
+                            Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: missing runtime `rnx_arena_alloc_fn`",
+                            )
+                        })?;
+                        let free_fn = cx.bytes_fns.get("rnx_arena_free_fn").copied().ok_or_else(|| {
+                            Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: missing runtime `rnx_arena_free_fn`",
+                            )
+                        })?;
+                        let alloc_ptr = alloc_fn.as_global_value().as_pointer_value();
+                        let free_ptr = free_fn.as_global_value().as_pointer_value();
+                        cx.builder
+                            .build_call(setter, &[alloc_ptr.into(), free_ptr.into()], "")
+                            .map_err(err)?;
+                        return Ok(());
+                    }
+                    let sym = format!("rnx_{}", &n[6..]);
+                    let callee = cx.bytes_fns.get(sym.as_str()).copied().ok_or_else(|| {
+                        Diagnostic::new(Code::E108, format!("llvm subset: missing runtime `{sym}`"))
+                    })?;
+                    let mut argv: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
+                    for (i, a) in args.iter().enumerate() {
+                        let raw = load(cx, *a)?;
+                        if i == 0
+                            && (sym == "rnx_arena_reset" || sym == "rnx_arena_destroy" || sym == "rnx_arena_alloc")
+                        {
+                            argv.push(as_ptr(cx, raw)?.into());
+                        } else {
+                            argv.push(raw.into());
+                        }
+                    }
+                    let site = cx.builder.build_call(callee, &argv, "").map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                let h = cx
+                                    .builder
+                                    .build_ptr_to_int(v.into_pointer_value(), cx.context.i64_type(), "")
+                                    .map_err(err)?;
+                                store(cx, *d, h.into())?;
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            if sym != "rnx_arena_reset"
+                                && sym != "rnx_arena_destroy"
+                                && sym != "rnx_arena_global_reset"
+                            {
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    "llvm subset: arena call returned void",
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                if n.starts_with("__rnx_regex_") {
+                    let sym = format!("rnx_{}", &n[6..]);
+                    let callee = cx.bytes_fns.get(sym.as_str()).copied().ok_or_else(|| {
+                        Diagnostic::new(Code::E108, format!("llvm subset: missing runtime `{sym}`"))
+                    })?;
+                    let mut argv: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
+                    for (i, a) in args.iter().enumerate() {
+                        let raw = load(cx, *a)?;
+                        let is_str = sym == "rnx_regex_escape"
+                            || sym == "rnx_regex_fail"
+                            || (sym == "rnx_regex_compile" && i == 0)
+                            || (matches!(
+                                sym.as_str(),
+                                "rnx_regex_is_match"
+                                    | "rnx_regex_group_index"
+                                    | "rnx_regex_captures_spans"
+                                    | "rnx_regex_capture_texts"
+                                    | "rnx_regex_split"
+                            ) && i == 1)
+                            || (sym == "rnx_regex_replace" && (i == 1 || i == 2));
+                        if is_str {
+                            argv.push(as_ptr(cx, raw)?.into());
+                        } else {
+                            argv.push(raw.into());
+                        }
+                    }
+                    let site = cx.builder.build_call(callee, &argv, "").map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                if sym == "rnx_regex_is_match" {
+                                    let w = cx
+                                        .builder
+                                        .build_int_z_extend(v.into_int_value(), cx.context.i64_type(), "")
+                                        .map_err(err)?;
+                                    store(cx, *d, w.into())?;
+                                } else if matches!(
+                                    sym.as_str(),
+                                    "rnx_regex_error"
+                                        | "rnx_regex_escape"
+                                        | "rnx_regex_group_names"
+                                        | "rnx_regex_captures_spans"
+                                        | "rnx_regex_capture_texts"
+                                        | "rnx_regex_replace"
+                                        | "rnx_regex_split"
+                                ) {
+                                    let h = cx
+                                        .builder
+                                        .build_ptr_to_int(v.into_pointer_value(), cx.context.i64_type(), "")
+                                        .map_err(err)?;
+                                    store(cx, *d, h.into())?;
+                                    own(cx, *d);
+                                } else {
+                                    store(cx, *d, v)?;
+                                }
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            if sym != "rnx_regex_free" && sym != "rnx_regex_fail" {
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    "llvm subset: regex call returned void",
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                if &**n == "__rnx_string_split" {
                     let r0 = load(cx, args[0])?;
                     trap_if_null(cx, *span, "got null or a value of the wrong type", r0)?;
                     let r1 = load(cx, args[1])?;
@@ -931,15 +1064,15 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_int_to_str" || n == "__rnx_uint_to_str"
-                    || n == "__rnx_float_to_str" || n == "__rnx_bool_to_str"
+                if &**n == "__rnx_int_to_str" || &**n == "__rnx_uint_to_str"
+                    || &**n == "__rnx_float_to_str" || &**n == "__rnx_bool_to_str"
                 {
                     let v = load(cx, args[0])?;
-                    let callee = if n == "__rnx_int_to_str" {
+                    let callee = if &**n == "__rnx_int_to_str" {
                         cx.int_to_str
-                    } else if n == "__rnx_uint_to_str" {
+                    } else if &**n == "__rnx_uint_to_str" {
                         cx.uint_to_str
-                    } else if n == "__rnx_float_to_str" {
+                    } else if &**n == "__rnx_float_to_str" {
                         cx.float_to_str
                     } else {
                         cx.bool_to_str
@@ -972,7 +1105,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_string_char_code_at" {
+                if &**n == "__rnx_string_char_code_at" {
                     let r0 = load(cx, args[0])?;
                     trap_if_null(cx, *span, "got null or a value of the wrong type", r0)?;
                     let a = as_ptr(cx, r0)?;
@@ -996,7 +1129,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_string_from_char_code" {
+                if &**n == "__rnx_string_from_char_code" {
                     let v = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -1026,7 +1159,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_array_pop" {
+                if &**n == "__rnx_array_pop" {
                     let r0 = load(cx, args[0])?;
                     trap_if_null(cx, *span, "got null or a value of the wrong type", r0)?;
                     let a = as_ptr(cx, r0)?;
@@ -1043,7 +1176,10 @@ pub(super) fn lower_calls(
                                     Some(LirType::Str)
                                     | Some(LirType::Obj(_))
                                     | Some(LirType::Array(_))
-                                    | Some(LirType::Enum(_)) => {
+                                    | Some(LirType::Enum(_))
+                                    | Some(LirType::Any)
+                                    | Some(LirType::Closure)
+                                    | Some(LirType::Error) => {
                                         own(cx, *d);
                                     }
                                     _ => {}
@@ -1059,7 +1195,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_array_len" {
+                if &**n == "__rnx_array_len" {
                     let r0 = load(cx, args[0])?;
                     trap_if_null(cx, *span, "got null or a value of the wrong type", r0)?;
                     let a = as_ptr(cx, r0)?;
@@ -1082,7 +1218,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_any_box" {
+                if &**n == "__rnx_any_box" {
                     let a = load(cx, args[0])?;
                     let b = load(cx, args[1])?;
                     let site = cx
@@ -1107,9 +1243,9 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_any_unbox" || n == "__rnx_any_unbox_heap" {
+                if &**n == "__rnx_any_unbox" || &**n == "__rnx_any_unbox_heap" {
                     let a = load(cx, args[0])?;
-                    let callee = if n == "__rnx_any_unbox_heap" {
+                    let callee = if &**n == "__rnx_any_unbox_heap" {
                         cx.any_unbox_heap
                     } else {
                         cx.any_unbox
@@ -1133,22 +1269,22 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_any_retain" {
+                if &**n == "__rnx_any_retain" {
                     let a = load(cx, args[0])?;
                     cx.builder
                         .build_call(cx.any_retain, &[a.into()], "")
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_any_release_box" {
+                if &**n == "__rnx_any_release_box" {
                     let a = load(cx, args[0])?;
                     cx.builder
                         .build_call(cx.any_release_box, &[a.into()], "")
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_any_tag" || n == "__rnx_obj_class" {
-                    let f = if n == "__rnx_any_tag" {
+                if &**n == "__rnx_any_tag" || &**n == "__rnx_obj_class" {
+                    let f = if &**n == "__rnx_any_tag" {
                         cx.any_tag
                     } else {
                         cx.obj_class
@@ -1170,7 +1306,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_note_type" {
+                if &**n == "__rnx_note_type" {
                     let a = load(cx, args[0])?;
                     let b = load(cx, args[1])?;
                     cx.builder
@@ -1178,8 +1314,8 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_error_class" || n == "__rnx_error_unbox" {
-                    let f = if n == "__rnx_error_class" {
+                if &**n == "__rnx_error_class" || &**n == "__rnx_error_unbox" {
+                    let f = if &**n == "__rnx_error_class" {
                         cx.error_class
                     } else {
                         cx.error_unbox
@@ -1201,7 +1337,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_error_str" {
+                if &**n == "__rnx_error_str" {
                     let a = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -1222,8 +1358,8 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_error_release" || n == "__rnx_error_set" {
-                    let f = if n == "__rnx_error_release" {
+                if &**n == "__rnx_error_release" || &**n == "__rnx_error_set" {
+                    let f = if &**n == "__rnx_error_release" {
                         cx.error_release
                     } else {
                         cx.error_set
@@ -1232,8 +1368,8 @@ pub(super) fn lower_calls(
                     cx.builder.build_call(f, &[a.into()], "").map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_type_name" || n == "__rnx_typeof_any" {
-                    let f = if n == "__rnx_type_name" {
+                if &**n == "__rnx_type_name" || &**n == "__rnx_typeof_any" {
+                    let f = if &**n == "__rnx_type_name" {
                         cx.type_name
                     } else {
                         cx.typeof_any
@@ -1256,7 +1392,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_io_pretty" {
+                if &**n == "__rnx_io_pretty" {
                     let a = load(cx, args[0])?;
                     let fd = load(cx, args[1])?;
                     let site = cx
@@ -1279,7 +1415,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_uefi_println" {
+                if &**n == "__rnx_uefi_println" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     cx.builder
@@ -1287,7 +1423,7 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_uefi_write" {
+                if &**n == "__rnx_uefi_write" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     cx.builder
@@ -1295,12 +1431,12 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_wasi_println"
-                    || n == "__rnx_wasi_eprintln"
-                    || n == "__rnx_wasi_write"
-                    || n == "__rnx_wasi_ewrite"
+                if &**n == "__rnx_wasi_println"
+                    || &**n == "__rnx_wasi_eprintln"
+                    || &**n == "__rnx_wasi_write"
+                    || &**n == "__rnx_wasi_ewrite"
                 {
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_wasi_println" => cx.wasi_println,
                         "__rnx_wasi_eprintln" => cx.wasi_eprintln,
                         "__rnx_wasi_write" => cx.wasi_write,
@@ -1313,7 +1449,7 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_array_slice" {
+                if &**n == "__rnx_array_slice" {
                     if let Some(first) = args.first() {
                         let r0 = load(cx, *first)?;
                         trap_if_null(cx, *span, "got null or a value of the wrong type", r0)?;
@@ -1342,7 +1478,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_pool_new" {
+                if &**n == "__rnx_pool_new" {
                     let w = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -1363,7 +1499,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_thread_join_val" {
+                if &**n == "__rnx_thread_join_val" {
                     let raw = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -1387,7 +1523,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_task_await_val" {
+                if &**n == "__rnx_task_await_val" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     let site = cx
@@ -1412,7 +1548,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_thread_join_err" {
+                if &**n == "__rnx_thread_join_err" {
                     let raw = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -1442,7 +1578,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_task_await_err" {
+                if &**n == "__rnx_task_await_err" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     let site = cx
@@ -1473,7 +1609,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_file_write_text" {
+                if &**n == "__rnx_file_write_text" {
                     let raw = load(cx, args[0])?;
                     let hp = as_ptr(cx, raw)?;
                     let text = load(cx, args[1])?;
@@ -1497,7 +1633,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_file_seek" {
+                if &**n == "__rnx_file_seek" {
                     let raw = load(cx, args[0])?;
                     let hp = as_ptr(cx, raw)?;
                     let pos = load(cx, args[1])?;
@@ -1520,7 +1656,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_file_tell" {
+                if &**n == "__rnx_file_tell" {
                     let raw = load(cx, args[0])?;
                     let hp = as_ptr(cx, raw)?;
                     let site = cx
@@ -1542,7 +1678,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_file_from_handle" {
+                if &**n == "__rnx_file_from_handle" {
                     let fd = load(cx, args[0])?;
                     let readable = load(cx, args[1])?;
                     let writable = load(cx, args[2])?;
@@ -1569,7 +1705,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_env_has" {
+                if &**n == "__rnx_env_has" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     let site = cx
@@ -1595,7 +1731,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_io_is_tty" {
+                if &**n == "__rnx_io_is_tty" {
                     let fd = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -1620,7 +1756,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_io_winsize" {
+                if &**n == "__rnx_io_winsize" {
                     let site = cx.builder.build_call(cx.io_winsize, &[], "").map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
@@ -1646,7 +1782,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_io_read_line" {
+                if &**n == "__rnx_io_read_line" {
                     let site = cx.builder.build_call(cx.io_read_line, &[], "").map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
@@ -1672,7 +1808,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_io_set_raw" {
+                if &**n == "__rnx_io_set_raw" {
                     let fd = load(cx, args[0])?;
                     let enabled = load(cx, args[1])?;
                     let site = cx
@@ -1703,13 +1839,13 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_io_warn_missing_arg" {
+                if &**n == "__rnx_io_warn_missing_arg" {
                     cx.builder
                         .build_call(cx.io_warn_missing_arg, &[], "")
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "assert" {
+                if &**n == "assert" {
                     let c = load(cx, args[0])?;
                     let m = load(cx, args[1])?;
                     cx.builder
@@ -1717,7 +1853,7 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__testCheck" {
+                if &**n == "__testCheck" {
                     let site = cx.builder.build_call(cx.test_check, &[], "").map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
@@ -1738,10 +1874,10 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_path_exists" || n == "__rnx_path_remove" {
+                if &**n == "__rnx_path_exists" || &**n == "__rnx_path_remove" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
-                    let callee = if n == "__rnx_path_exists" {
+                    let callee = if &**n == "__rnx_path_exists" {
                         cx.path_exists
                     } else {
                         cx.path_remove
@@ -1769,21 +1905,21 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_exists"
-                    || n == "__rnx_fs_is_file"
-                    || n == "__rnx_fs_is_dir"
-                    || n == "__rnx_fs_remove"
-                    || n == "__rnx_fs_remove_all"
+                if &**n == "__rnx_fs_exists"
+                    || &**n == "__rnx_fs_is_file"
+                    || &**n == "__rnx_fs_is_dir"
+                    || &**n == "__rnx_fs_remove"
+                    || &**n == "__rnx_fs_remove_all"
                 {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
-                    let callee = if n == "__rnx_fs_exists" {
+                    let callee = if &**n == "__rnx_fs_exists" {
                         cx.fs_exists
-                    } else if n == "__rnx_fs_is_file" {
+                    } else if &**n == "__rnx_fs_is_file" {
                         cx.fs_is_file
-                    } else if n == "__rnx_fs_is_dir" {
+                    } else if &**n == "__rnx_fs_is_dir" {
                         cx.fs_is_dir
-                    } else if n == "__rnx_fs_remove" {
+                    } else if &**n == "__rnx_fs_remove" {
                         cx.fs_remove
                     } else {
                         cx.fs_remove_all
@@ -1811,48 +1947,48 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_stat"
-                    || n == "__rnx_fs_stat_err"
-                    || n == "__rnx_fs_read_dir"
-                    || n == "__rnx_fs_read_dir_err"
-                    || n == "__rnx_fs_glob"
-                    || n == "__rnx_fs_glob_err"
-                    || n == "__rnx_fs_read_link"
-                    || n == "__rnx_fs_read_link_err"
-                    || n == "__rnx_fs_remove_err"
-                    || n == "__rnx_fs_remove_all_err"
-                    || n == "__rnx_fs_fsync_err"
-                    || n == "__rnx_fs_read_text"
-                    || n == "__rnx_fs_read_text_err"
-                    || n == "__rnx_fs_read_bytes_err"
+                if &**n == "__rnx_fs_stat"
+                    || &**n == "__rnx_fs_stat_err"
+                    || &**n == "__rnx_fs_read_dir"
+                    || &**n == "__rnx_fs_read_dir_err"
+                    || &**n == "__rnx_fs_glob"
+                    || &**n == "__rnx_fs_glob_err"
+                    || &**n == "__rnx_fs_read_link"
+                    || &**n == "__rnx_fs_read_link_err"
+                    || &**n == "__rnx_fs_remove_err"
+                    || &**n == "__rnx_fs_remove_all_err"
+                    || &**n == "__rnx_fs_fsync_err"
+                    || &**n == "__rnx_fs_read_text"
+                    || &**n == "__rnx_fs_read_text_err"
+                    || &**n == "__rnx_fs_read_bytes_err"
                 {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
-                    let callee = if n == "__rnx_fs_stat" {
+                    let callee = if &**n == "__rnx_fs_stat" {
                         cx.fs_stat
-                    } else if n == "__rnx_fs_stat_err" {
+                    } else if &**n == "__rnx_fs_stat_err" {
                         cx.fs_stat_err
-                    } else if n == "__rnx_fs_read_dir" {
+                    } else if &**n == "__rnx_fs_read_dir" {
                         cx.fs_read_dir
-                    } else if n == "__rnx_fs_read_dir_err" {
+                    } else if &**n == "__rnx_fs_read_dir_err" {
                         cx.fs_read_dir_err
-                    } else if n == "__rnx_fs_glob" {
+                    } else if &**n == "__rnx_fs_glob" {
                         cx.fs_glob
-                    } else if n == "__rnx_fs_glob_err" {
+                    } else if &**n == "__rnx_fs_glob_err" {
                         cx.fs_glob_err
-                    } else if n == "__rnx_fs_read_link" {
+                    } else if &**n == "__rnx_fs_read_link" {
                         cx.fs_read_link
-                    } else if n == "__rnx_fs_read_link_err" {
+                    } else if &**n == "__rnx_fs_read_link_err" {
                         cx.fs_read_link_err
-                    } else if n == "__rnx_fs_remove_err" {
+                    } else if &**n == "__rnx_fs_remove_err" {
                         cx.fs_remove_err
-                    } else if n == "__rnx_fs_remove_all_err" {
+                    } else if &**n == "__rnx_fs_remove_all_err" {
                         cx.fs_remove_all_err
-                    } else if n == "__rnx_fs_fsync_err" {
+                    } else if &**n == "__rnx_fs_fsync_err" {
                         cx.fs_fsync_err
-                    } else if n == "__rnx_fs_read_text" {
+                    } else if &**n == "__rnx_fs_read_text" {
                         cx.fs_read_text
-                    } else if n == "__rnx_fs_read_text_err" {
+                    } else if &**n == "__rnx_fs_read_text_err" {
                         cx.fs_read_text_err
                     } else {
                         cx.fs_read_bytes_err
@@ -1885,15 +2021,15 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_move_err"
-                    || n == "__rnx_fs_rename_err"
-                    || n == "__rnx_fs_symlink_err"
+                if &**n == "__rnx_fs_move_err"
+                    || &**n == "__rnx_fs_rename_err"
+                    || &**n == "__rnx_fs_symlink_err"
                 {
                     let a = as_ptr(cx, load(cx, args[0])?)?;
                     let b = as_ptr(cx, load(cx, args[1])?)?;
-                    let callee = if n == "__rnx_fs_move_err" {
+                    let callee = if &**n == "__rnx_fs_move_err" {
                         cx.fs_move_err
-                    } else if n == "__rnx_fs_rename_err" {
+                    } else if &**n == "__rnx_fs_rename_err" {
                         cx.fs_rename_err
                     } else {
                         cx.fs_symlink_err
@@ -1926,15 +2062,15 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_mkdir_err"
-                    || n == "__rnx_fs_truncate_err"
-                    || n == "__rnx_fs_chmod_err"
+                if &**n == "__rnx_fs_mkdir_err"
+                    || &**n == "__rnx_fs_truncate_err"
+                    || &**n == "__rnx_fs_chmod_err"
                 {
                     let a = as_ptr(cx, load(cx, args[0])?)?;
                     let b = load(cx, args[1])?;
-                    let callee = if n == "__rnx_fs_mkdir_err" {
+                    let callee = if &**n == "__rnx_fs_mkdir_err" {
                         cx.fs_mkdir_err
-                    } else if n == "__rnx_fs_truncate_err" {
+                    } else if &**n == "__rnx_fs_truncate_err" {
                         cx.fs_truncate_err
                     } else {
                         cx.fs_chmod_err
@@ -1967,16 +2103,16 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_copy_err"
-                    || n == "__rnx_fs_write_text_err"
-                    || n == "__rnx_fs_write_bytes_err"
+                if &**n == "__rnx_fs_copy_err"
+                    || &**n == "__rnx_fs_write_text_err"
+                    || &**n == "__rnx_fs_write_bytes_err"
                 {
                     let a = as_ptr(cx, load(cx, args[0])?)?;
                     let b = as_ptr(cx, load(cx, args[1])?)?;
                     let c = load(cx, args[2])?;
-                    let callee = if n == "__rnx_fs_copy_err" {
+                    let callee = if &**n == "__rnx_fs_copy_err" {
                         cx.fs_copy_err
-                    } else if n == "__rnx_fs_write_text_err" {
+                    } else if &**n == "__rnx_fs_write_text_err" {
                         cx.fs_write_text_err
                     } else {
                         cx.fs_write_bytes_err
@@ -2009,11 +2145,11 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_write_text" || n == "__rnx_fs_write_bytes" {
+                if &**n == "__rnx_fs_write_text" || &**n == "__rnx_fs_write_bytes" {
                     let a = as_ptr(cx, load(cx, args[0])?)?;
                     let b = as_ptr(cx, load(cx, args[1])?)?;
                     let c = load(cx, args[2])?;
-                    let callee = if n == "__rnx_fs_write_text" {
+                    let callee = if &**n == "__rnx_fs_write_text" {
                         cx.fs_write_text
                     } else {
                         cx.fs_write_bytes
@@ -2037,7 +2173,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_read_bytes" {
+                if &**n == "__rnx_fs_read_bytes" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     let site = cx
@@ -2067,7 +2203,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_mmap" {
+                if &**n == "__rnx_fs_mmap" {
                     let a = as_ptr(cx, load(cx, args[0])?)?;
                     let b = load(cx, args[1])?;
                     let site = cx
@@ -2097,7 +2233,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_mmap_err" {
+                if &**n == "__rnx_fs_mmap_err" {
                     let a = as_ptr(cx, load(cx, args[0])?)?;
                     let b = load(cx, args[1])?;
                     let site = cx
@@ -2128,7 +2264,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_mmap_anon" {
+                if &**n == "__rnx_fs_mmap_anon" {
                     let a = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -2157,7 +2293,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_mmap_anon_err" {
+                if &**n == "__rnx_fs_mmap_anon_err" {
                     let a = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -2187,10 +2323,10 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_mmap_addr" || n == "__rnx_fs_mmap_len" {
+                if &**n == "__rnx_fs_mmap_addr" || &**n == "__rnx_fs_mmap_len" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
-                    let callee = if n == "__rnx_fs_mmap_addr" {
+                    let callee = if &**n == "__rnx_fs_mmap_addr" {
                         cx.fs_mmap_addr
                     } else {
                         cx.fs_mmap_len
@@ -2214,7 +2350,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_fs_mmap_flush" {
+                if &**n == "__rnx_fs_mmap_flush" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     cx.builder
@@ -2222,7 +2358,7 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_fs_mmap_close" {
+                if &**n == "__rnx_fs_mmap_close" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     cx.builder
@@ -2230,11 +2366,11 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_env_args_count" || n == "__rnx_env_cwd" || n == "__rnx_host_version"
+                if &**n == "__rnx_env_args_count" || &**n == "__rnx_env_cwd" || &**n == "__rnx_host_version"
                 {
-                    let callee = if n == "__rnx_env_args_count" {
+                    let callee = if &**n == "__rnx_env_args_count" {
                         cx.env_count
-                    } else if n == "__rnx_env_cwd" {
+                    } else if &**n == "__rnx_env_cwd" {
                         cx.env_cwd
                     } else {
                         cx.host_version
@@ -2243,7 +2379,7 @@ pub(super) fn lower_calls(
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
                             if let Some(d) = dst {
-                                if n == "__rnx_env_cwd" || n == "__rnx_host_version" {
+                                if &**n == "__rnx_env_cwd" || &**n == "__rnx_host_version" {
                                     let h = cx
                                         .builder
                                         .build_ptr_to_int(
@@ -2268,14 +2404,14 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_env_args_get" || n == "__rnx_env_get" {
-                    let callee = if n == "__rnx_env_args_get" {
+                if &**n == "__rnx_env_args_get" || &**n == "__rnx_env_get" {
+                    let callee = if &**n == "__rnx_env_args_get" {
                         cx.env_args_get
                     } else {
                         cx.env_get
                     };
                     let argv: Vec<inkwell::values::BasicMetadataValueEnum> =
-                        if n == "__rnx_env_args_get" {
+                        if &**n == "__rnx_env_args_get" {
                             let i = load(cx, args[0])?;
                             vec![i.into()]
                         } else {
@@ -2307,7 +2443,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_env_set" {
+                if &**n == "__rnx_env_set" {
                     let ka = load(cx, args[0])?;
                     let va = load(cx, args[1])?;
                     let kp = as_ptr(cx, ka)?;
@@ -2317,11 +2453,13 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_net_connect_start" || n == "__rnx_net_listener_bind" {
+                if &**n == "__rnx_net_connect_start" || &**n == "__rnx_net_listener_bind" || &**n == "__rnx_net_listener_bind_reuseport" {
                     let hp = as_ptr(cx, load(cx, args[0])?)?;
                     let port = load(cx, args[1])?;
-                    let callee = if n == "__rnx_net_connect_start" {
+                    let callee = if &**n == "__rnx_net_connect_start" {
                         cx.net_connect
+                    } else if &**n == "__rnx_net_listener_bind_reuseport" {
+                        cx.net_listener_bind_reuseport
                     } else {
                         cx.net_listener_bind
                     };
@@ -2344,7 +2482,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_tls_connect_start" {
+                if &**n == "__rnx_tls_connect_start" {
                     let tcp = load(cx, args[0])?;
                     let dp = as_ptr(cx, load(cx, args[1])?)?;
                     let site = cx
@@ -2366,34 +2504,34 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_net_take_error"
-                    || n == "__rnx_net_connect_wait"
-                    || n == "__rnx_net_close"
-                    || n == "__rnx_net_listener_port"
-                    || n == "__rnx_net_listener_accept_start"
-                    || n == "__rnx_net_listener_accept_wait"
-                    || n == "__rnx_net_listener_close"
-                    || n == "__rnx_tls_handshake_start"
-                    || n == "__rnx_tls_handshake_wait"
-                    || n == "__rnx_tls_close"
+                if &**n == "__rnx_net_take_error"
+                    || &**n == "__rnx_net_connect_wait"
+                    || &**n == "__rnx_net_close"
+                    || &**n == "__rnx_net_listener_port"
+                    || &**n == "__rnx_net_listener_accept_start"
+                    || &**n == "__rnx_net_listener_accept_wait"
+                    || &**n == "__rnx_net_listener_close"
+                    || &**n == "__rnx_tls_handshake_start"
+                    || &**n == "__rnx_tls_handshake_wait"
+                    || &**n == "__rnx_tls_close"
                 {
-                    let callee = if n == "__rnx_net_take_error" {
+                    let callee = if &**n == "__rnx_net_take_error" {
                         cx.net_take_error
-                    } else if n == "__rnx_net_connect_wait" {
+                    } else if &**n == "__rnx_net_connect_wait" {
                         cx.net_connect_wait
-                    } else if n == "__rnx_net_listener_port" {
+                    } else if &**n == "__rnx_net_listener_port" {
                         cx.net_listener_port
-                    } else if n == "__rnx_net_listener_accept_start" {
+                    } else if &**n == "__rnx_net_listener_accept_start" {
                         cx.net_listener_accept_start
-                    } else if n == "__rnx_net_listener_accept_wait" {
+                    } else if &**n == "__rnx_net_listener_accept_wait" {
                         cx.net_listener_accept_wait
-                    } else if n == "__rnx_net_listener_close" {
+                    } else if &**n == "__rnx_net_listener_close" {
                         cx.net_listener_close
-                    } else if n == "__rnx_tls_handshake_start" {
+                    } else if &**n == "__rnx_tls_handshake_start" {
                         cx.tls_handshake_start
-                    } else if n == "__rnx_tls_handshake_wait" {
+                    } else if &**n == "__rnx_tls_handshake_wait" {
                         cx.tls_handshake_wait
-                    } else if n == "__rnx_tls_close" {
+                    } else if &**n == "__rnx_tls_close" {
                         cx.tls_close
                     } else {
                         cx.net_close
@@ -2418,25 +2556,25 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_net_recv_or_wait"
-                    || n == "__rnx_net_recv_get"
-                    || n == "__rnx_net_send_or_wait"
-                    || n == "__rnx_net_send_buf"
-                    || n == "__rnx_tls_recv_or_wait"
-                    || n == "__rnx_tls_recv_get"
-                    || n == "__rnx_tls_send_or_wait"
+                if &**n == "__rnx_net_recv_or_wait"
+                    || &**n == "__rnx_net_recv_get"
+                    || &**n == "__rnx_net_send_or_wait"
+                    || &**n == "__rnx_net_send_buf"
+                    || &**n == "__rnx_tls_recv_or_wait"
+                    || &**n == "__rnx_tls_recv_get"
+                    || &**n == "__rnx_tls_send_or_wait"
                 {
-                    let callee = if n == "__rnx_net_recv_or_wait" {
+                    let callee = if &**n == "__rnx_net_recv_or_wait" {
                         cx.net_recv_wait
-                    } else if n == "__rnx_net_recv_get" {
+                    } else if &**n == "__rnx_net_recv_get" {
                         cx.net_recv_get
-                    } else if n == "__rnx_net_send_buf" {
+                    } else if &**n == "__rnx_net_send_buf" {
                         cx.net_send_buf
-                    } else if n == "__rnx_tls_recv_or_wait" {
+                    } else if &**n == "__rnx_tls_recv_or_wait" {
                         cx.tls_recv_wait
-                    } else if n == "__rnx_tls_recv_get" {
+                    } else if &**n == "__rnx_tls_recv_get" {
                         cx.tls_recv_get
-                    } else if n == "__rnx_tls_send_or_wait" {
+                    } else if &**n == "__rnx_tls_send_or_wait" {
                         cx.tls_send_wait
                     } else {
                         cx.net_send_wait
@@ -2462,7 +2600,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_net_recv_array" {
+                if &**n == "__rnx_net_recv_array" {
                     let a = load(cx, args[0])?;
                     let b = load(cx, args[1])?;
                     let site = cx
@@ -2481,7 +2619,7 @@ pub(super) fn lower_calls(
                                     )
                                     .map_err(err)?;
                                 store(cx, *d, h.into())?;
-                                crate::codegen::emit_retain(cx, v.into_pointer_value())?;
+                                crate::codegen::emit_retain(cx, v.into_pointer_value(), false)?;
                                 own(cx, *d);
                                 if let Some(LirType::Array(inner)) = cx.ftypes.get(*d as usize).cloned() {
                                     let e = cx
@@ -2512,9 +2650,9 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_net_error_text" || n == "__rnx_tls_error_text" {
+                if &**n == "__rnx_net_error_text" || &**n == "__rnx_tls_error_text" {
                     let a = load(cx, args[0])?;
-                    let callee = if n == "__rnx_net_error_text" {
+                    let callee = if &**n == "__rnx_net_error_text" {
                         cx.net_error_text
                     } else {
                         cx.tls_error_text
@@ -2547,19 +2685,19 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_env_exit" {
+                if &**n == "__rnx_env_exit" {
                     let code = load(cx, args[0])?;
                     cx.builder
                         .build_call(cx.env_exit, &[code.into()], "")
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_process_pid"
-                    || n == "__rnx_process_all_env_count"
-                    || n == "__rnx_os_cpu_count"
-                    || n == "__rnx_os_uptime"
+                if &**n == "__rnx_process_pid"
+                    || &**n == "__rnx_process_all_env_count"
+                    || &**n == "__rnx_os_cpu_count"
+                    || &**n == "__rnx_os_uptime"
                 {
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_process_pid" => cx.proc_pid,
                         "__rnx_process_all_env_count" => cx.proc_all_env_count,
                         "__rnx_os_cpu_count" => cx.os_cpu_count,
@@ -2581,13 +2719,13 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_os_platform"
-                    || n == "__rnx_os_arch"
-                    || n == "__rnx_os_hostname"
-                    || n == "__rnx_os_tmpdir"
-                    || n == "__rnx_os_homedir"
+                if &**n == "__rnx_os_platform"
+                    || &**n == "__rnx_os_arch"
+                    || &**n == "__rnx_os_hostname"
+                    || &**n == "__rnx_os_tmpdir"
+                    || &**n == "__rnx_os_homedir"
                 {
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_os_platform" => cx.os_platform,
                         "__rnx_os_arch" => cx.os_arch,
                         "__rnx_os_hostname" => cx.os_hostname,
@@ -2619,16 +2757,16 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_process_remove_env"
-                    || n == "__rnx_process_close_stdin"
-                    || n == "__rnx_process_forget"
+                if &**n == "__rnx_process_remove_env"
+                    || &**n == "__rnx_process_close_stdin"
+                    || &**n == "__rnx_process_forget"
                 {
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_process_remove_env" => cx.proc_remove_env,
                         "__rnx_process_close_stdin" => cx.proc_close_stdin,
                         _ => cx.proc_forget,
                     };
-                    if n == "__rnx_process_remove_env" {
+                    if &**n == "__rnx_process_remove_env" {
                         let raw = load(cx, args[0])?;
                         let p = as_ptr(cx, raw)?;
                         cx.builder
@@ -2642,15 +2780,15 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_process_all_env_get" || n == "__rnx_process_chdir" {
-                    let callee = if n == "__rnx_process_all_env_get" {
+                if &**n == "__rnx_process_all_env_get" || &**n == "__rnx_process_chdir" {
+                    let callee = if &**n == "__rnx_process_all_env_get" {
                         cx.proc_all_env_get
                     } else {
                         cx.proc_chdir
                     };
                     let raw = load(cx, args[0])?;
                     let argv: Vec<inkwell::values::BasicMetadataValueEnum> =
-                        if n == "__rnx_process_all_env_get" {
+                        if &**n == "__rnx_process_all_env_get" {
                             vec![raw.into()]
                         } else {
                             vec![as_ptr(cx, raw)?.into()]
@@ -2659,7 +2797,7 @@ pub(super) fn lower_calls(
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
                             if let Some(d) = dst {
-                                if n == "__rnx_process_all_env_get" {
+                                if &**n == "__rnx_process_all_env_get" {
                                     let h = cx
                                         .builder
                                         .build_ptr_to_int(
@@ -2684,14 +2822,14 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_process_pid_of"
-                    || n == "__rnx_process_wait"
-                    || n == "__rnx_process_try_wait"
-                    || n == "__rnx_process_exit_code"
-                    || n == "__rnx_process_take_stdout"
-                    || n == "__rnx_process_take_stderr"
+                if &**n == "__rnx_process_pid_of"
+                    || &**n == "__rnx_process_wait"
+                    || &**n == "__rnx_process_try_wait"
+                    || &**n == "__rnx_process_exit_code"
+                    || &**n == "__rnx_process_take_stdout"
+                    || &**n == "__rnx_process_take_stderr"
                 {
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_process_pid_of" => cx.proc_pid_of,
                         "__rnx_process_wait" => cx.proc_wait,
                         "__rnx_process_try_wait" => cx.proc_try_wait,
@@ -2719,7 +2857,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_process_kill" {
+                if &**n == "__rnx_process_kill" {
                     let a = load(cx, args[0])?;
                     let b = load(cx, args[1])?;
                     let site = cx
@@ -2741,11 +2879,11 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_process_write_stdin"
-                    || n == "__rnx_process_read_stdout"
-                    || n == "__rnx_process_read_stderr"
+                if &**n == "__rnx_process_write_stdin"
+                    || &**n == "__rnx_process_read_stdout"
+                    || &**n == "__rnx_process_read_stderr"
                 {
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_process_write_stdin" => cx.proc_write_stdin,
                         "__rnx_process_read_stdout" => cx.proc_read_stdout,
                         _ => cx.proc_read_stderr,
@@ -2774,8 +2912,8 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_process_spawn" || n == "__rnx_process_run" {
-                    let callee = if n == "__rnx_process_spawn" {
+                if &**n == "__rnx_process_spawn" || &**n == "__rnx_process_run" {
+                    let callee = if &**n == "__rnx_process_spawn" {
                         cx.proc_spawn
                     } else {
                         cx.proc_run
@@ -2818,14 +2956,14 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_black_box"
-                    || n == "__rnx_sync_atomic_get"
-                    || n == "__rnx_sync_channel_recv"
-                    || n == "__rnx_sync_channel_try_recv"
-                    || n == "__rnx_sync_channel_len"
-                    || n == "__rnx_fs_pool_depth"
+                if &**n == "__rnx_black_box"
+                    || &**n == "__rnx_sync_atomic_get"
+                    || &**n == "__rnx_sync_channel_recv"
+                    || &**n == "__rnx_sync_channel_try_recv"
+                    || &**n == "__rnx_sync_channel_len"
+                    || &**n == "__rnx_fs_pool_depth"
                 {
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_black_box" => cx.black_box,
                         "__rnx_sync_atomic_get" => cx.sync_atomic_get,
                         "__rnx_sync_channel_recv" => cx.sync_channel_recv,
@@ -2842,7 +2980,7 @@ pub(super) fn lower_calls(
                         ValueKind::Basic(v) => {
                             if let Some(d) = dst {
                                 store(cx, *d, v)?;
-                                if n.as_str() == "__rnx_sync_channel_recv"
+                                if &**n == "__rnx_sync_channel_recv"
                                     && matches!(cx.ftypes.get(*d as usize), Some(LirType::Any))
                                 {
                                     own(cx, *d);
@@ -2858,7 +2996,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_sync_atomic_fetch_add" {
+                if &**n == "__rnx_sync_atomic_fetch_add" {
                     let id = load(cx, args[0])?;
                     let delta = load(cx, args[1])?;
                     let site = cx
@@ -2880,10 +3018,10 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_sync_atomic_set" || n == "__rnx_sync_channel_send" {
+                if &**n == "__rnx_sync_atomic_set" || &**n == "__rnx_sync_channel_send" {
                     let id = load(cx, args[0])?;
                     let val = load(cx, args[1])?;
-                    let callee = if n == "__rnx_sync_atomic_set" {
+                    let callee = if &**n == "__rnx_sync_atomic_set" {
                         cx.sync_atomic_set
                     } else {
                         cx.sync_channel_send
@@ -2893,7 +3031,7 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_sync_channel_send_str" {
+                if &**n == "__rnx_sync_channel_send_str" {
                     let id = load(cx, args[0])?;
                     let val = load(cx, args[1])?;
                     let vp = as_ptr(cx, val)?;
@@ -2902,14 +3040,14 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_sync_channel_drop" {
+                if &**n == "__rnx_sync_channel_drop" {
                     let id = load(cx, args[0])?;
                     cx.builder
                         .build_call(cx.sync_channel_drop, &[id.into()], "")
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_sync_channel_send_obj" {
+                if &**n == "__rnx_sync_channel_send_obj" {
                     if args.len() != 2 {
                         return Err(Diagnostic::new(
                             Code::E108,
@@ -2931,7 +3069,7 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_sync_channel_send_array" {
+                if &**n == "__rnx_sync_channel_send_array" {
                     if args.len() != 2 {
                         return Err(Diagnostic::new(
                             Code::E108,
@@ -2939,7 +3077,7 @@ pub(super) fn lower_calls(
                         ));
                     }
                     let inner = match cx.ftypes.get(args[1] as usize).cloned() {
-                        Some(LirType::Array(inner)) => *inner,
+                        Some(LirType::Array(inner)) => (*inner).clone(),
                         _ => {
                             return Err(Diagnostic::new(
                                 Code::E108,
@@ -2964,7 +3102,7 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_debug_live_count" {
+                if &**n == "__rnx_debug_live_count" {
                     let site = cx.builder.build_call(cx.debug_live, &[], "").map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
@@ -2981,14 +3119,14 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_mutex_lock"
-                    || n == "__rnx_mutex_unlock"
-                    || n == "__rnx_rwlock_read_lock"
-                    || n == "__rnx_rwlock_read_unlock"
-                    || n == "__rnx_rwlock_write_lock"
-                    || n == "__rnx_rwlock_write_unlock"
+                if &**n == "__rnx_mutex_lock"
+                    || &**n == "__rnx_mutex_unlock"
+                    || &**n == "__rnx_rwlock_read_lock"
+                    || &**n == "__rnx_rwlock_read_unlock"
+                    || &**n == "__rnx_rwlock_write_lock"
+                    || &**n == "__rnx_rwlock_write_unlock"
                 {
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_mutex_lock" => cx.mutex_lock,
                         "__rnx_mutex_unlock" => cx.mutex_unlock,
                         "__rnx_rwlock_read_lock" => cx.rwlock_read_lock,
@@ -3002,11 +3140,11 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_mutex_try_lock"
-                    || n == "__rnx_rwlock_try_read_lock"
-                    || n == "__rnx_rwlock_try_write_lock"
+                if &**n == "__rnx_mutex_try_lock"
+                    || &**n == "__rnx_rwlock_try_read_lock"
+                    || &**n == "__rnx_rwlock_try_write_lock"
                 {
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_mutex_try_lock" => cx.mutex_try_lock,
                         "__rnx_rwlock_try_read_lock" => cx.rwlock_try_read_lock,
                         _ => cx.rwlock_try_write_lock,
@@ -3039,10 +3177,11 @@ pub(super) fn lower_calls(
                     || n.starts_with("__rnx_reactor_bind_")
                     || n.starts_with("__rnx_future_")
                     || n.starts_with("__rnx_error_record_")
-                    || n == "__rnx_async_reject"
-                    || n == "__rnx_error_take_last"
+                    || &**n == "__rnx_async_reject"
+                    || &**n == "__rnx_error_take_last"
+                    || &**n == "__rnx_sync_evict"
                 {
-                    let callee = cx.func_get(n.as_str()).ok_or_else(|| {
+                    let callee = cx.func_get(&**n).ok_or_else(|| {
                         Diagnostic::new(Code::E108, format!("llvm subset: missing {n}"))
                     })?;
                     let argv: Vec<_> = args
@@ -3057,11 +3196,11 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_condvar_wait"
-                    || n == "__rnx_condvar_notify_one"
-                    || n == "__rnx_condvar_notify_all"
+                if &**n == "__rnx_condvar_wait"
+                    || &**n == "__rnx_condvar_notify_one"
+                    || &**n == "__rnx_condvar_notify_all"
                 {
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_condvar_wait" => cx.condvar_wait,
                         "__rnx_condvar_notify_one" => cx.condvar_notify_one,
                         _ => cx.condvar_notify_all,
@@ -3073,7 +3212,7 @@ pub(super) fn lower_calls(
                     cx.builder.build_call(callee, &argv, "").map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_barrier_wait" {
+                if &**n == "__rnx_barrier_wait" {
                     let id = load(cx, args[0])?;
                     let th = load(cx, args[1])?;
                     let site = cx
@@ -3099,7 +3238,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_condvar_wait_timeout" {
+                if &**n == "__rnx_condvar_wait_timeout" {
                     let cv = load(cx, args[0])?;
                     let m = load(cx, args[1])?;
                     let ms = load(cx, args[2])?;
@@ -3130,7 +3269,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_sync_atomic_cas" {
+                if &**n == "__rnx_sync_atomic_cas" {
                     let id = load(cx, args[0])?;
                     let exp = load(cx, args[1])?;
                     let nxt = load(cx, args[2])?;
@@ -3157,7 +3296,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_map_new" {
+                if &**n == "__rnx_map_new" {
                     let site = cx.builder.build_call(cx.map_new, &[], "").map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
@@ -3182,10 +3321,10 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_map_set" || n == "__rnx_map_clear" {
+                if &**n == "__rnx_map_set" || &**n == "__rnx_map_clear" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
-                    if n == "__rnx_map_set" {
+                    if &**n == "__rnx_map_set" {
                         let key = load(cx, args[1])?;
                         let kp = as_ptr(cx, key)?;
                         let val = load(cx, args[2])?;
@@ -3199,10 +3338,10 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_map_get" || n == "__rnx_map_len" {
+                if &**n == "__rnx_map_get" || &**n == "__rnx_map_len" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
-                    let site = if n == "__rnx_map_get" {
+                    let site = if &**n == "__rnx_map_get" {
                         let key = load(cx, args[1])?;
                         let kp = as_ptr(cx, key)?;
                         cx.builder
@@ -3228,12 +3367,12 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_map_has" || n == "__rnx_map_delete" {
+                if &**n == "__rnx_map_has" || &**n == "__rnx_map_delete" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
                     let key = load(cx, args[1])?;
                     let kp = as_ptr(cx, key)?;
-                    let callee = if n == "__rnx_map_has" {
+                    let callee = if &**n == "__rnx_map_has" {
                         cx.map_has
                     } else {
                         cx.map_delete
@@ -3261,10 +3400,10 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_map_keys" || n == "__rnx_map_values" {
+                if &**n == "__rnx_map_keys" || &**n == "__rnx_map_values" {
                     let raw = load(cx, args[0])?;
                     let ptr = as_ptr(cx, raw)?;
-                    let callee = if n == "__rnx_map_keys" {
+                    let callee = if &**n == "__rnx_map_keys" {
                         cx.map_keys
                     } else {
                         cx.map_values
@@ -3297,7 +3436,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_gmap_new" {
+                if &**n == "__rnx_gmap_new" {
                     if !args.is_empty() {
                         return Err(Diagnostic::new(
                             Code::E108,
@@ -3328,9 +3467,9 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_gmap_free" || n == "__rnx_gmap_clear" {
+                if &**n == "__rnx_gmap_free" || &**n == "__rnx_gmap_clear" {
                     let h = load(cx, args[0])?;
-                    let callee = if n == "__rnx_gmap_free" {
+                    let callee = if &**n == "__rnx_gmap_free" {
                         cx.gmap_free
                     } else {
                         cx.gmap_clear
@@ -3340,7 +3479,7 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_gmap_set" {
+                if &**n == "__rnx_gmap_set" {
                     let h = load(cx, args[0])?;
                     let k = load(cx, args[1])?;
                     let v = load(cx, args[2])?;
@@ -3349,7 +3488,7 @@ pub(super) fn lower_calls(
                         .map_err(err)?;
                     return Ok(());
                 }
-                if n == "__rnx_gmap_get" {
+                if &**n == "__rnx_gmap_get" {
                     let h = load(cx, args[0])?;
                     let k = load(cx, args[1])?;
                     let site = cx
@@ -3371,10 +3510,10 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_gmap_has" || n == "__rnx_gmap_delete" {
+                if &**n == "__rnx_gmap_has" || &**n == "__rnx_gmap_delete" {
                     let h = load(cx, args[0])?;
                     let k = load(cx, args[1])?;
-                    let callee = if n == "__rnx_gmap_has" {
+                    let callee = if &**n == "__rnx_gmap_has" {
                         cx.gmap_has
                     } else {
                         cx.gmap_delete
@@ -3402,7 +3541,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_gmap_len" {
+                if &**n == "__rnx_gmap_len" {
                     let h = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -3423,9 +3562,9 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_gmap_keys" || n == "__rnx_gmap_values" {
+                if &**n == "__rnx_gmap_keys" || &**n == "__rnx_gmap_values" {
                     let h = load(cx, args[0])?;
-                    let callee = if n == "__rnx_gmap_keys" {
+                    let callee = if &**n == "__rnx_gmap_keys" {
                         cx.gmap_keys
                     } else {
                         cx.gmap_values
@@ -3458,7 +3597,34 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_json_parse" {
+                if &**n == "__rnx_gmap_next_key" || &**n == "__rnx_gmap_key_at" {
+                    let h = load(cx, args[0])?;
+                    let p = load(cx, args[1])?;
+                    let callee = if &**n == "__rnx_gmap_next_key" {
+                        cx.gmap_next_key
+                    } else {
+                        cx.gmap_key_at
+                    };
+                    let site = cx
+                        .builder
+                        .build_call(callee, &[h.into(), p.into()], "")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                store(cx, *d, v)?;
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: gmap cursor returned void",
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
+                if &**n == "__rnx_json_parse" {
                     let t = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -3480,7 +3646,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_json_parse_typed" {
+                if &**n == "__rnx_json_parse_typed" {
                     let t = load(cx, args[0])?;
                     let d = load(cx, args[1])?;
                     let site = cx
@@ -3511,7 +3677,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_json_stringify_into" {
+                if &**n == "__rnx_json_stringify_into" {
                     let v = load(cx, args[0])?;
                     let b = load(cx, args[1])?;
                     let p = load(cx, args[2])?;
@@ -3534,7 +3700,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_json_stringify" {
+                if &**n == "__rnx_json_stringify" {
                     let v = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -3564,7 +3730,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_json_unwrap" {
+                if &**n == "__rnx_json_unwrap" {
                     let v = load(cx, args[0])?;
                     let site = cx
                         .builder
@@ -3585,9 +3751,9 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_dns_lookup_start" || n == "__rnx_dns_lookup_wait" {
+                if &**n == "__rnx_dns_lookup_start" || &**n == "__rnx_dns_lookup_wait" {
                     let v = load(cx, args[0])?;
-                    let callee = if n == "__rnx_dns_lookup_start" {
+                    let callee = if &**n == "__rnx_dns_lookup_start" {
                         cx.dns_lookup_start
                     } else {
                         cx.dns_lookup_wait
@@ -3611,9 +3777,9 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_dns_lookup_get" || n == "__rnx_dns_lookup_error" {
+                if &**n == "__rnx_dns_lookup_get" || &**n == "__rnx_dns_lookup_error" {
                     let v = load(cx, args[0])?;
-                    let callee = if n == "__rnx_dns_lookup_get" {
+                    let callee = if &**n == "__rnx_dns_lookup_get" {
                         cx.dns_lookup_get
                     } else {
                         cx.dns_lookup_error
@@ -3647,15 +3813,15 @@ pub(super) fn lower_calls(
                     return Ok(());
                 }
                 if n.starts_with("__rnx_math_") {
-                    if n.as_str() == "__rnx_math_sqrt" && args.len() == 1 {
+                    if &**n == "__rnx_math_sqrt" && args.len() == 1 {
                         if let Some(bits) = try_sqrt_intrinsic(cx, args[0])? {
                             if let Some(d) = dst {
-                                store(cx, *d, bits.into())?;
+                                store_no_release(cx, *d, bits.into())?;
                             }
                             return Ok(());
                         }
                     }
-                    let callee = match n.as_str() {
+                    let callee = match &**n {
                         "__rnx_math_sqrt" => cx.math_sqrt,
                         "__rnx_math_sin" => cx.math_sin,
                         "__rnx_math_cos" => cx.math_cos,
@@ -3695,7 +3861,7 @@ pub(super) fn lower_calls(
                 }
                 if n.starts_with("__rnx_float_") {
                     let sym = format!("rnx_{}", &n[6..]);
-                    let callee = cx.bytes_fns.get(&sym).copied().ok_or_else(|| {
+                    let callee = cx.bytes_fns.get(sym.as_str()).copied().ok_or_else(|| {
                         Diagnostic::new(Code::E108, format!("llvm subset: missing runtime `{sym}`"))
                     })?;
                     let argv: Vec<inkwell::values::BasicMetadataValueEnum> = args
@@ -3718,7 +3884,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_dev_tick" {
+                if &**n == "__rnx_dev_tick" {
                     let site = cx.builder.build_call(cx.dev_tick, &[], "").map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
@@ -3735,7 +3901,7 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if n == "__rnx_clock_mono" {
+                if &**n == "__rnx_clock_mono" {
                     let site = cx.builder.build_call(cx.clock_mono, &[], "").map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
@@ -3809,6 +3975,30 @@ pub(super) fn lower_calls(
                 let join = cx.context.append_basic_block(fv, "clo_join");
                 if cands.is_empty() {
                     cx.builder.build_unconditional_branch(join).map_err(err)?;
+                    cx.builder.position_at_end(join);
+                    if let Some(d) = dst {
+                        let ty = local_alloca_ty(
+                            cx.context,
+                            &cx.ftypes.get(*d as usize).cloned().unwrap_or(LirType::Any),
+                        );
+                        let r = cx
+                            .builder
+                            .build_load(ty, slot.unwrap(), "clo_res")
+                            .map_err(err)?;
+                        store(cx, *d, r)?;
+                        if matches!(
+                            cx.ftypes.get(*d as usize),
+                            Some(LirType::Obj(_))
+                                | Some(LirType::Str)
+                                | Some(LirType::Array(_))
+                                | Some(LirType::Enum(_))
+                                | Some(LirType::Any)
+                                | Some(LirType::Closure)
+                        ) {
+                            own(cx, *d);
+                        }
+                    }
+                    return Ok(());
                 }
                 let ncaps = {
                     let p = byte_ptr(cx, bv, 16)?;
@@ -4022,7 +4212,7 @@ pub(super) fn lower_calls(
                     let fdecl = lir
                         .foreign
                         .iter()
-                        .find(|f| &f.symbol == symbol)
+                        .find(|f| &*f.symbol == &**symbol)
                         .ok_or_else(|| {
                             Diagnostic::new(
                                 Code::E108,
@@ -4183,7 +4373,8 @@ pub(super) fn lower_calls(
                             | Some(LirType::Any)
                             | Some(LirType::Error)
                             | Some(LirType::Closure)
-                    ) {
+                    ) && cx.fn_fresh.get(&id).copied().unwrap_or(false)
+                    {
                         own(cx, *d);
                     }
                 }
@@ -4200,7 +4391,8 @@ pub(super) fn lower_calls(
                                 | Some(LirType::Any)
                                 | Some(LirType::Error)
                                 | Some(LirType::Closure)
-                        ) {
+                        ) && cx.fn_fresh.get(&id).copied().unwrap_or(false)
+                        {
                             own(cx, *d);
                         }
                     }

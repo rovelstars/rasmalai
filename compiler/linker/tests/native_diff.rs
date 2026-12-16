@@ -742,7 +742,7 @@ fn stripped_static_drops_symtab_keeps_build_id_and_runs() {
     let (code, stdout) = run_bin(&stripped);
     assert_eq!((code, stdout.as_str()), (42, ""));
     let secs = read_sections(&stripped);
-    let names: Vec<&str> = secs.iter().map(|(name, _, _, _)| name.as_str()).collect();
+    let names: Vec<&str> = secs.iter().map(|(name, _, _, _)| &**name).collect();
     assert!(!names.contains(&".symtab"), "stripped output kept .symtab: {names:?}");
     assert!(!names.contains(&".strtab"), "stripped output kept .strtab: {names:?}");
     assert!(names.contains(&".note.gnu.build-id"), "stripped output lacks .note.gnu.build-id: {names:?}");

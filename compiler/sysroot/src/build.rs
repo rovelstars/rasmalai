@@ -1,4 +1,4 @@
-use crate::pack::{self, MANIFEST_FILE, Pack};
+use crate::pack::{self, MANIFEST_FILE};
 use crate::target::{Libc, ObjectFormat, Target};
 use diagnostics::{Code, Diagnostic};
 use serde_json::json;
@@ -42,6 +42,15 @@ fn file_name(path: &Path) -> Result<String, Diagnostic> {
 }
 
 pub fn build(target: &Target, out: &Path, options: &BuildOptions) -> Result<BuiltPack, Diagnostic> {
+    let pre_existing = out.exists();
+    let result = build_inner(target, out, options);
+    if result.is_err() && (!pre_existing || options.force) {
+        let _ = std::fs::remove_dir_all(out);
+    }
+    result
+}
+
+fn build_inner(target: &Target, out: &Path, options: &BuildOptions) -> Result<BuiltPack, Diagnostic> {
     if out.exists() {
         if !options.force {
             return Err(fail(format!(
@@ -95,7 +104,11 @@ pub fn build(target: &Target, out: &Path, options: &BuildOptions) -> Result<Buil
             .transpose()?
     };
 
-    let libc = find_lib(&candidates, "c", target);
+    let libc = if target.libc == Libc::None {
+        None
+    } else {
+        find_lib(&candidates, "c", target)
+    };
     if let Some(path) = &libc {
         stager.stage(path)?;
     }
@@ -169,11 +182,10 @@ pub fn build(target: &Target, out: &Path, options: &BuildOptions) -> Result<Buil
     write_manifest(&manifest_path, &manifest(&placeholder()))?;
     let digest = pack::Pack::digest(out).map_err(|e| e.diagnostic())?;
     write_manifest(&manifest_path, &manifest(&digest))?;
-    let pack = Pack::load_structural(out).map_err(|e| e.diagnostic())?;
     Ok(BuiltPack {
         dir: out.to_path_buf(),
         digest,
-        target: pack.target.triple.clone(),
+        target: target.triple.clone(),
     })
 }
 
@@ -313,6 +325,9 @@ fn discover_crt(
     target: &Target,
     stager: &mut Stager,
 ) -> Result<(CrtModes, CrtModes), Diagnostic> {
+    if target.libc == Libc::None {
+        return Ok((BTreeMap::new(), BTreeMap::new()));
+    }
     let mut crt = BTreeMap::new();
     let mut crt_end = BTreeMap::new();
 
@@ -466,6 +481,7 @@ fn longest_prefix(candidates: &[PathBuf], names: &[&str]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pack::Pack;
     use std::fs;
 
     struct Scratch(PathBuf);
@@ -597,6 +613,16 @@ mod tests {
     }
 
     #[test]
+    fn failed_build_leaves_no_output_directory() {
+        let scratch = scratch("failed-cleanup");
+        let target = Target::parse("x86_64-unknown-none").unwrap();
+        let out = scratch.0.join("pack");
+        let err = build(&target, &out, &BuildOptions::default()).unwrap_err();
+        assert!(err.message.contains("--runtime"), "{}", err.message);
+        assert!(!out.exists(), "failed build left `{}` behind", out.display());
+    }
+
+    #[test]
     fn build_rejects_conflicting_file_names() {
         let scratch = scratch("collision");
         let one = scratch.0.join("one");
@@ -644,5 +670,76 @@ mod tests {
         assert!(pack.manifest.link.crt.is_empty());
         assert!(pack.manifest.link.libs.is_empty());
         assert_eq!(pack.manifest.runtime.file, "libruntime_native.a");
+    }
+
+    #[test]
+    fn discover_crt_never_probes_host_crt_for_libc_none_targets() {
+        let scratch = scratch("crt-none");
+        let source = scratch.0.join("source");
+        fs::create_dir_all(&source).unwrap();
+        for name in [
+            "crt1.o",
+            "crti.o",
+            "crtbeginT.o",
+            "crtbegin.o",
+            "crtend.o",
+            "crtn.o",
+            "Scrt1.o",
+            "crtbeginS.o",
+            "crt2.o",
+        ] {
+            touch(&source, name, name.as_bytes());
+        }
+        let mut stager = Stager {
+            dir: scratch.0.join("staged"),
+            staged: BTreeMap::new(),
+        };
+        fs::create_dir_all(&stager.dir).unwrap();
+        for triple in [
+            "x86_64-unknown-none",
+            "aarch64-unknown-none",
+            "x86_64-unknown-uefi",
+            "wasm32-unknown-wasi",
+        ] {
+            let target = Target::parse(triple).unwrap();
+            assert_eq!(target.libc, Libc::None, "{triple}");
+            let (crt, crt_end) = discover_crt(&[source.clone()], &target, &mut stager).unwrap();
+            assert!(crt.is_empty(), "{triple}: {crt:?}");
+            assert!(crt_end.is_empty(), "{triple}: {crt_end:?}");
+        }
+        assert!(stager.staged.is_empty(), "{:?}", stager.staged.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn build_for_none_target_stages_no_host_crt() {
+        let scratch = scratch("none-pack");
+        let source = scratch.0.join("source");
+        fs::create_dir_all(&source).unwrap();
+        for name in ["crt1.o", "crti.o", "crtbeginT.o", "crtend.o", "crtn.o", "libc.a", "libm.a"] {
+            touch(&source, name, name.as_bytes());
+        }
+        touch(&source, "libruntime_native.a", b"freestanding runtime");
+        for triple in ["x86_64-unknown-none", "aarch64-unknown-none"] {
+            let target = Target::parse(triple).unwrap();
+            let out = scratch.0.join(format!("pack-{triple}"));
+            let built = build(
+                &target,
+                &out,
+                &BuildOptions {
+                    from: vec![source.clone()],
+                    runtime: Some(source.join("libruntime_native.a")),
+                    ..BuildOptions::default()
+                },
+            )
+            .unwrap();
+            let pack = Pack::load(&built.dir).unwrap();
+            assert!(pack.manifest.link.crt.is_empty(), "{triple}");
+            assert!(pack.manifest.link.crt_end.is_empty(), "{triple}");
+            assert!(pack.manifest.link.libs.is_empty(), "{triple}");
+            let lib_dir = out.join(format!("lib/rustlib/{triple}/lib"));
+            for name in ["crt1.o", "crti.o", "crtbeginT.o", "crtend.o", "crtn.o", "libc.a", "libm.a"] {
+                assert!(!lib_dir.join(name).is_file(), "{triple} staged {name}");
+            }
+        }
     }
 }

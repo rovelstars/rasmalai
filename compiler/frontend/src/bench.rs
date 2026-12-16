@@ -5,11 +5,11 @@ use diagnostics::{Diagnostic, Span};
 const Z: Span = Span { start: 0, end: 0 };
 
 fn ident(name: &str) -> A::Spanned<A::Expr> {
-    sp(A::Expr::Ident(name.to_string()), Z)
+    sp(A::Expr::Ident(name.into()), Z)
 }
 
 fn intlit(n: i64) -> A::Spanned<A::Expr> {
-    sp(A::Expr::Int(n as i128), Z)
+    sp(A::Expr::Int(n), Z)
 }
 
 fn floatlit(n: f64) -> A::Spanned<A::Expr> {
@@ -51,7 +51,7 @@ fn var(name: &str, ty: &str, value: A::Spanned<A::Expr>) -> A::Spanned<A::Stmt> 
     stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
-        name: name.to_string(),
+        name: name.into(),
         ty: Some(A::Type::named(ty)),
         value,
     })
@@ -232,16 +232,17 @@ pub fn generate_bench_harness(
     module: &mut A::Module,
     benches: &[(String, String)],
 ) -> Result<(), Diagnostic> {
-    module.decls.retain(|d| !matches!(&d.node, A::Decl::Fn(f) if f.name == "Main"));
+    let mut decls = module.decls.to_vec();
+    decls.retain(|d| !matches!(&d.node, A::Decl::Fn(f) if &*f.name == "Main"));
     let mut stmts = Vec::new();
     for (display, internal) in benches {
         stmts.extend(bench_block(display, internal));
     }
     stmts.push(stmt(A::Stmt::Return(Some(intlit(0)))));
     let main = A::Decl::Fn(A::FnDecl {
-        docs: String::new(),
+        docs: A::empty_docs(),
         access: A::Access::Internal,
-        name: "Main".to_string(),
+        name: "Main".into(),
         type_params: Vec::new(),
         params: Vec::new(),
         ret: Some(A::Type::named("Int")),
@@ -255,7 +256,8 @@ pub fn generate_bench_harness(
         body: A::FnBody::Block(A::Block { stmts }),
         attrs: Vec::new(),
     });
-    module.decls.push(sp(main, Z));
+    decls.push(std::sync::Arc::new(sp(main, Z)));
+    module.decls = std::sync::Arc::from(decls);
     if !benches.is_empty() {
         crate::runtime::ensure_import(module, "__rnx_clock_mono");
         crate::runtime::ensure_import(module, "__rnx_math_sqrt");

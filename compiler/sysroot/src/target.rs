@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Arch {
     X86_64,
     Aarch64,
-    Riscv64,
     Wasm32,
 }
 
@@ -15,7 +14,6 @@ impl Arch {
         match self {
             Arch::X86_64 => "x86_64",
             Arch::Aarch64 => "aarch64",
-            Arch::Riscv64 => "riscv64",
             Arch::Wasm32 => "wasm32",
         }
     }
@@ -35,6 +33,7 @@ pub enum Os {
     Uefi,
     Wasi,
     FreeBsd,
+    None,
 }
 
 impl Os {
@@ -46,6 +45,7 @@ impl Os {
             Os::Uefi => "uefi",
             Os::Wasi => "wasi",
             Os::FreeBsd => "freebsd",
+            Os::None => "none",
         }
     }
 }
@@ -219,6 +219,28 @@ impl Capability {
     }
 }
 
+impl Capability {
+    pub fn facilities(self) -> &'static [Facility] {
+        match self {
+            Capability::Alloc => &[Facility::Alloc],
+            Capability::Console => &[Facility::Console],
+            Capability::Clock => &[Facility::Clock],
+            Capability::Fs => &[Facility::Fs],
+            Capability::Log => &[Facility::Console],
+            Capability::Net => &[
+                Facility::NetClient,
+                Facility::Sockets,
+                Facility::ListenHost,
+                Facility::Dns,
+            ],
+            Capability::Process => &[Facility::Process],
+            Capability::Random => &[Facility::Random],
+            Capability::Threads => &[Facility::Threads],
+            Capability::Firmware => &[Facility::Firmware],
+        }
+    }
+}
+
 impl fmt::Display for Capability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -241,6 +263,84 @@ impl std::str::FromStr for Capability {
             "threads" => Ok(Capability::Threads),
             "firmware" => Ok(Capability::Firmware),
             _ => Err(format!("unknown capability `{s}`")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum Facility {
+    Alloc,
+    Console,
+    Clock,
+    Random,
+    Fs,
+    NetClient,
+    Sockets,
+    ListenHost,
+    Dns,
+    Process,
+    Threads,
+    Firmware,
+    Dom,
+    CFfi,
+    RawPointers,
+    NativeHost,
+    ProcessExit,
+}
+
+impl Facility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Facility::Alloc => "alloc",
+            Facility::Console => "console",
+            Facility::Clock => "clock",
+            Facility::Random => "random",
+            Facility::Fs => "fs",
+            Facility::NetClient => "net-client",
+            Facility::Sockets => "sockets",
+            Facility::ListenHost => "listen-host",
+            Facility::Dns => "dns",
+            Facility::Process => "process",
+            Facility::Threads => "threads",
+            Facility::Firmware => "firmware",
+            Facility::Dom => "dom",
+            Facility::CFfi => "c-ffi",
+            Facility::RawPointers => "raw-pointers",
+            Facility::NativeHost => "native-host",
+            Facility::ProcessExit => "process-exit",
+        }
+    }
+}
+
+impl fmt::Display for Facility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Facility {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "alloc" => Ok(Facility::Alloc),
+            "console" => Ok(Facility::Console),
+            "clock" => Ok(Facility::Clock),
+            "random" => Ok(Facility::Random),
+            "fs" => Ok(Facility::Fs),
+            "net-client" => Ok(Facility::NetClient),
+            "sockets" => Ok(Facility::Sockets),
+            "listen-host" => Ok(Facility::ListenHost),
+            "dns" => Ok(Facility::Dns),
+            "process" => Ok(Facility::Process),
+            "threads" => Ok(Facility::Threads),
+            "firmware" => Ok(Facility::Firmware),
+            "dom" => Ok(Facility::Dom),
+            "c-ffi" => Ok(Facility::CFfi),
+            "raw-pointers" => Ok(Facility::RawPointers),
+            "native-host" => Ok(Facility::NativeHost),
+            "process-exit" => Ok(Facility::ProcessExit),
+            _ => Err(format!("unknown facility `{s}`")),
         }
     }
 }
@@ -289,6 +389,7 @@ pub struct Target {
     pub endian: Endian,
     pub libc: Libc,
     pub tier: Tier,
+    pub facilities: BTreeSet<Facility>,
     pub capabilities: BTreeSet<Capability>,
     pub prelude: String,
     pub runtime: RuntimeSpec,
@@ -369,6 +470,8 @@ const MACOS_CAPABILITIES: &[Capability] = &[
 const UEFI_CAPABILITIES: &[Capability] = &[
     Capability::Alloc,
     Capability::Console,
+    Capability::Clock,
+    Capability::Random,
     Capability::Firmware,
 ];
 
@@ -381,6 +484,44 @@ const WASI_CAPABILITIES: &[Capability] = &[
     Capability::Random,
 ];
 
+const FREESTANDING_CAPABILITIES: &[Capability] = &[Capability::Alloc];
+
+const NATIVE_FACILITIES: &[Facility] = &[
+    Facility::Alloc,
+    Facility::Console,
+    Facility::Clock,
+    Facility::Random,
+    Facility::Fs,
+    Facility::NetClient,
+    Facility::Sockets,
+    Facility::ListenHost,
+    Facility::Dns,
+    Facility::Process,
+    Facility::Threads,
+    Facility::CFfi,
+    Facility::RawPointers,
+    Facility::NativeHost,
+    Facility::ProcessExit,
+];
+
+const UEFI_FACILITIES: &[Facility] = &[
+    Facility::Alloc,
+    Facility::Console,
+    Facility::Clock,
+    Facility::Random,
+    Facility::Firmware,
+];
+
+const WASI_FACILITIES: &[Facility] = &[
+    Facility::Alloc,
+    Facility::Console,
+    Facility::Clock,
+    Facility::Random,
+    Facility::Fs,
+];
+
+const FREESTANDING_FACILITIES: &[Facility] = &[Facility::Alloc];
+
 static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
     let mut targets = vec![
         descriptor(
@@ -391,6 +532,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::MachO,
             Libc::LibSystem,
             Tier::Two,
+            NATIVE_FACILITIES,
             MACOS_CAPABILITIES,
             "generic",
             None,
@@ -404,6 +546,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::Elf,
             Libc::Glibc,
             Tier::Two,
+            NATIVE_FACILITIES,
             LINUX_CAPABILITIES,
             "generic",
             Some("/lib/ld-linux-aarch64.so.1"),
@@ -417,10 +560,25 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::Elf,
             Libc::Musl,
             Tier::Two,
+            NATIVE_FACILITIES,
             LINUX_CAPABILITIES,
             "generic",
             Some("/lib/ld-musl-aarch64.so.1"),
             &["c", "m", "pthread", "dl", "rt"],
+        ),
+        descriptor(
+            "aarch64-unknown-none",
+            Arch::Aarch64,
+            Os::None,
+            Env::None,
+            ObjectFormat::Elf,
+            Libc::None,
+            Tier::Three,
+            FREESTANDING_FACILITIES,
+            FREESTANDING_CAPABILITIES,
+            "generic",
+            None,
+            &[],
         ),
         descriptor(
             "wasm32-unknown-wasi",
@@ -430,6 +588,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::Wasm,
             Libc::None,
             Tier::Three,
+            WASI_FACILITIES,
             WASI_CAPABILITIES,
             "generic",
             None,
@@ -443,6 +602,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::MachO,
             Libc::LibSystem,
             Tier::Two,
+            NATIVE_FACILITIES,
             MACOS_CAPABILITIES,
             "x86-64",
             None,
@@ -456,6 +616,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::Coff,
             Libc::Mingw,
             Tier::Two,
+            NATIVE_FACILITIES,
             WINDOWS_CAPABILITIES,
             "x86-64",
             None,
@@ -469,6 +630,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::Elf,
             Libc::Glibc,
             Tier::One,
+            NATIVE_FACILITIES,
             LINUX_CAPABILITIES,
             "x86-64",
             Some("/lib64/ld-linux-x86-64.so.2"),
@@ -482,10 +644,25 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::Elf,
             Libc::Musl,
             Tier::Two,
+            NATIVE_FACILITIES,
             LINUX_CAPABILITIES,
             "x86-64",
             Some("/lib/ld-musl-x86_64.so.1"),
             &["c", "m", "pthread", "dl", "rt"],
+        ),
+        descriptor(
+            "x86_64-unknown-none",
+            Arch::X86_64,
+            Os::None,
+            Env::None,
+            ObjectFormat::Elf,
+            Libc::None,
+            Tier::Three,
+            FREESTANDING_FACILITIES,
+            FREESTANDING_CAPABILITIES,
+            "x86-64",
+            None,
+            &[],
         ),
         descriptor(
             "x86_64-unknown-uefi",
@@ -495,6 +672,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::Coff,
             Libc::None,
             Tier::Three,
+            UEFI_FACILITIES,
             UEFI_CAPABILITIES,
             "x86-64",
             None,
@@ -511,6 +689,9 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
         if target.triple == "x86_64-unknown-uefi" {
             target.prelude = "@std/uefi".to_string();
         }
+        if target.os == Os::None {
+            target.prelude = "@std/freestanding".to_string();
+        }
     }
     targets.sort_by(|a, b| a.triple.cmp(&b.triple));
     targets
@@ -524,6 +705,7 @@ fn descriptor(
     object: ObjectFormat,
     libc: Libc,
     tier: Tier,
+    facilities: &[Facility],
     capabilities: &[Capability],
     cpu: &str,
     loader: Option<&str>,
@@ -539,10 +721,14 @@ fn descriptor(
         os,
         env,
         object,
-        pointer_width: if arch == Arch::Wasm32 { 32 } else { 64 },
+        pointer_width: match arch {
+            Arch::Wasm32 => 32,
+            _ => 64,
+        },
         endian: Endian::Little,
         libc,
         tier,
+        facilities: facilities.iter().copied().collect(),
         capabilities: capabilities.iter().copied().collect(),
         prelude: "@std/prelude".to_string(),
         runtime: RuntimeSpec::native(),
@@ -653,7 +839,7 @@ pub fn accepted_triples() -> Vec<&'static str> {
 static ACTIVE_TARGET: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
 
 #[cfg(test)]
-static TEST_ACTIVE_TARGET: Mutex<Option<Target>> = Mutex::new(None);
+static TEST_ACTIVE_TARGET: std::sync::Mutex<Option<Target>> = std::sync::Mutex::new(None);
 
 pub fn set_active_target(target: Target) {
     #[cfg(test)]
@@ -737,6 +923,18 @@ mod tests {
     }
 
     #[test]
+    fn riscv64_triple_is_rejected_with_the_accepted_list() {
+        for triple in ["riscv64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"] {
+            let err = Target::parse(triple).expect_err("riscv64 has no built-in descriptor");
+            assert!(err.to_string().contains(&format!("unsupported target `{triple}`")), "{err}");
+            for accepted in accepted_triples() {
+                assert!(err.to_string().contains(accepted), "missing {accepted}");
+                assert!(!accepted.starts_with("riscv"), "{accepted}");
+            }
+        }
+    }
+
+    #[test]
     fn host_returns_a_supported_descriptor() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let host = Target::host().expect("host target is supported");
@@ -762,9 +960,33 @@ mod tests {
     }
 
     #[test]
-    fn tiers_and_capabilities_match_the_plan() {
+    fn tiers_and_facilities_match_the_plan() {
         let linux = Target::parse("x86_64-unknown-linux-gnu").unwrap();
         assert_eq!(linux.tier, Tier::One);
+        assert_eq!(
+            linux
+                .facilities
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "alloc",
+                "console",
+                "clock",
+                "random",
+                "fs",
+                "net-client",
+                "sockets",
+                "listen-host",
+                "dns",
+                "process",
+                "threads",
+                "c-ffi",
+                "raw-pointers",
+                "native-host",
+                "process-exit"
+            ]
+        );
         assert_eq!(
             linux
                 .capabilities
@@ -777,17 +999,32 @@ mod tests {
         );
         let arm = Target::parse("aarch64-unknown-linux-gnu").unwrap();
         assert_eq!(arm.tier, Tier::Two);
+        assert_eq!(arm.facilities, linux.facilities);
         let uefi = Target::parse("x86_64-unknown-uefi").unwrap();
         assert_eq!(uefi.tier, Tier::Three);
+        assert_eq!(
+            uefi.facilities
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alloc", "console", "clock", "random", "firmware"]
+        );
         assert_eq!(
             uefi.capabilities
                 .iter()
                 .map(|c| c.as_str())
                 .collect::<Vec<_>>(),
-            vec!["alloc", "console", "firmware"]
+            vec!["alloc", "console", "clock", "random", "firmware"]
         );
         let wasi = Target::parse("wasm32-unknown-wasi").unwrap();
         assert_eq!(wasi.tier, Tier::Three);
+        assert_eq!(
+            wasi.facilities
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alloc", "console", "clock", "random", "fs"]
+        );
         assert_eq!(
             wasi.capabilities
                 .iter()
@@ -795,6 +1032,73 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["alloc", "console", "clock", "fs", "log", "random"]
         );
+        for triple in ["x86_64-unknown-none", "aarch64-unknown-none"] {
+            let none = Target::parse(triple).unwrap();
+            assert_eq!(none.tier, Tier::Three, "{triple}");
+            assert_eq!(
+                none.facilities
+                    .iter()
+                    .map(|f| f.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["alloc"],
+                "{triple}"
+            );
+            assert_eq!(
+                none.capabilities
+                    .iter()
+                    .map(|c| c.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["alloc"],
+                "{triple}"
+            );
+        }
+    }
+
+    #[test]
+    fn facility_and_capability_names() {
+        assert_eq!("net-client".parse::<Facility>().unwrap(), Facility::NetClient);
+        assert_eq!("c-ffi".parse::<Facility>().unwrap(), Facility::CFfi);
+        assert_eq!(
+            Capability::Net.facilities(),
+            &[Facility::NetClient, Facility::Sockets, Facility::ListenHost, Facility::Dns]
+        );
+        assert_eq!(Capability::Log.facilities(), &[Facility::Console]);
+    }
+
+    #[test]
+    fn freestanding_descriptors_parse_exact() {
+        let x86 = Target::parse("x86_64-unknown-none").unwrap();
+        assert_eq!(x86.arch, Arch::X86_64);
+        assert_eq!(x86.os, Os::None);
+        assert_eq!(x86.env, Env::None);
+        assert_eq!(x86.object, ObjectFormat::Elf);
+        assert_eq!(x86.libc, Libc::None);
+        assert_eq!(x86.pointer_width, 64);
+        assert_eq!(x86.endian, Endian::Little);
+        assert_eq!(x86.loader, None);
+        assert_eq!(x86.cpu.model, "x86-64");
+        assert!(x86.link.libs.is_empty());
+        assert!(x86.link.crt.is_empty());
+        assert!(x86.link.crt_end.is_empty());
+        assert_eq!(x86.link.builtins, None);
+        assert_eq!(x86.prelude, "@std/freestanding");
+        assert_eq!(Os::None.as_str(), "none");
+
+        let arm = Target::parse("aarch64-unknown-none").unwrap();
+        assert_eq!(arm.arch, Arch::Aarch64);
+        assert_eq!(arm.os, Os::None);
+        assert_eq!(arm.env, Env::None);
+        assert_eq!(arm.object, ObjectFormat::Elf);
+        assert_eq!(arm.libc, Libc::None);
+        assert_eq!(arm.pointer_width, 64);
+        assert_eq!(arm.endian, Endian::Little);
+        assert_eq!(arm.loader, None);
+        assert_eq!(arm.cpu.model, "generic");
+        assert!(arm.link.libs.is_empty());
+        assert!(arm.link.crt.is_empty());
+        assert!(arm.link.crt_end.is_empty());
+        assert_eq!(arm.link.builtins, None);
+        assert_eq!(arm.prelude, "@std/freestanding");
     }
 
     #[test]
@@ -840,6 +1144,10 @@ mod tests {
             }
             if target.triple == "x86_64-unknown-uefi" {
                 assert_eq!(target.prelude, "@std/uefi", "{}", target.triple);
+                continue;
+            }
+            if target.os == Os::None {
+                assert_eq!(target.prelude, "@std/freestanding", "{}", target.triple);
                 continue;
             }
             assert_eq!(target.prelude, "@std/prelude", "{}", target.triple);

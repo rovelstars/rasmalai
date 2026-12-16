@@ -90,10 +90,9 @@ wgpu 30, accesskit 0.25, accesskit_winit 0.34, and raw-window-handle 0.6
 `src/host/` calls them directly. There is no hand-written host crate.
 `host_cabi` is no longer a dependency of the app. The CPU renderer is rnx code
 that calls `vello_cpu` 0.4 directly through generated wrappers; there is no
-CPU wrapper crate or `cpu_cabi` dependency. `wrappers/scene` remains the one
-hand-written Rust crate. It decodes the display list for the GPU renderer,
-handles blur and compositing, and depends on vello 0.11 in its own
-`Cargo.toml`.
+CPU wrapper crate or `cpu_cabi` dependency. The GPU renderer calls vello 0.11
+directly through generated wrappers declared in `@std/app`; there is no
+hand-written scene wrapper crate.
 The media surface calls rfd, rodio, nokhwa, and ffmpeg-next directly through
 generated wrappers. There is no media wrapper crate and `media_cabi` is no
 longer a native dependency of the app. The bridge links `asound` and the FFmpeg

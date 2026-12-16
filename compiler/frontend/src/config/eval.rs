@@ -35,6 +35,18 @@ pub struct ConfigTarget {
 }
 
 impl ConfigTarget {
+    pub fn from_triple(triple: &str) -> Option<ConfigTarget> {
+        let parts: Vec<&str> = triple.split('-').collect();
+        if parts.len() < 3 || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        Some(ConfigTarget {
+            os: parts[2].to_string(),
+            arch: parts[0].to_string(),
+            env: parts.get(3).unwrap_or(&"").to_string(),
+        })
+    }
+
     pub fn host() -> ConfigTarget {
         let os = std::env::consts::OS.to_string();
         let arch = std::env::consts::ARCH.to_string();
@@ -49,6 +61,24 @@ impl ConfigTarget {
         });
         ConfigTarget { os, arch, env }
     }
+}
+
+static EVALUATION_TARGET: std::sync::Mutex<Option<ConfigTarget>> = std::sync::Mutex::new(None);
+
+pub fn set_evaluation_target(target: ConfigTarget) {
+    *EVALUATION_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
+}
+
+pub fn clear_evaluation_target() {
+    *EVALUATION_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn evaluation_target() -> ConfigTarget {
+    EVALUATION_TARGET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(ConfigTarget::host)
 }
 
 pub struct ConfigContext {
@@ -70,10 +100,10 @@ fn err(span: Span, what: &str) -> Diagnostic {
 pub fn eval_module(module: &A::Module, target: ConfigTarget) -> Result<ConfigValue, Diagnostic> {
     let mut ctx = ConfigContext::new(target);
     let mut default: Option<ConfigValue> = None;
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         match &decl.node {
             A::Decl::Const { name, value, .. } => {
-                if ctx.constants.contains_key(name) {
+                if ctx.constants.contains_key(&**name) {
                     return Err(Diagnostic::new(
                         Code::E108,
                         format!("duplicate config constant `{name}`"),
@@ -81,7 +111,7 @@ pub fn eval_module(module: &A::Module, target: ConfigTarget) -> Result<ConfigVal
                     .with_span(decl.span));
                 }
                 let v = eval_expr(&mut ctx, value)?;
-                ctx.constants.insert(name.clone(), v);
+                ctx.constants.insert(name.to_string(), v);
             }
             A::Decl::ExportDefault(d) => {
                 if default.is_some() {
@@ -129,13 +159,11 @@ pub fn eval_expr(ctx: &mut ConfigContext, e: &A::Spanned<A::Expr>) -> Result<Con
     let span = e.span;
     match &e.node {
         A::Expr::Bool(b) => Ok(ConfigValue::Bool(*b)),
-        A::Expr::Int(n) => {
-            let v = i64::try_from(*n).map_err(|_| {
-                Diagnostic::new(Code::E306, "integer literal does not fit in a signed 64-bit config value")
-                    .with_span(span)
-            })?;
-            Ok(ConfigValue::Int(v))
-        }
+        A::Expr::Int(n) => Ok(ConfigValue::Int(*n)),
+        A::Expr::UInt(_) => Err(
+            Diagnostic::new(Code::E306, "integer literal does not fit in a signed 64-bit config value")
+                .with_span(span),
+        ),
         A::Expr::Interp(parts) => {
             if parts.is_empty() {
                 return Ok(ConfigValue::String(String::new()));
@@ -149,14 +177,14 @@ pub fn eval_expr(ctx: &mut ConfigContext, e: &A::Spanned<A::Expr>) -> Result<Con
         }
         A::Expr::Ident(name) => ctx
             .constants
-            .get(name)
+            .get(&**name)
             .cloned()
             .ok_or_else(|| Diagnostic::new(Code::E108, format!("unknown config name `{name}`")).with_span(span)),
         A::Expr::Member { base, field } => {
             if let A::Expr::Ident(root) = &base.node
-                && root == "target"
+                && &**root == "target"
             {
-                return match field.as_str() {
+                return match &**field {
                     "os" => Ok(ConfigValue::String(ctx.target.os.clone())),
                     "arch" => Ok(ConfigValue::String(ctx.target.arch.clone())),
                     "env" => Ok(ConfigValue::String(ctx.target.env.clone())),
@@ -171,7 +199,7 @@ pub fn eval_expr(ctx: &mut ConfigContext, e: &A::Spanned<A::Expr>) -> Result<Con
             match &base_v {
                 ConfigValue::Object(fields) => fields
                     .iter()
-                    .find(|(k, _)| k == field)
+                    .find(|(k, _)| k.as_str() == &**field)
                     .map(|(_, v)| v.clone())
                     .ok_or_else(|| {
                         Diagnostic::new(Code::E108, format!("unknown field `{field}`")).with_span(span)
@@ -198,15 +226,15 @@ pub fn eval_expr(ctx: &mut ConfigContext, e: &A::Spanned<A::Expr>) -> Result<Con
             Ok(ConfigValue::Array(out))
         }
         A::Expr::Record(fields) => {
-            let mut out = Vec::new();
+            let mut out: Vec<(String, ConfigValue)> = Vec::new();
             for e in fields {
                 match e {
                     A::RecordEntry::Field(k, v) => {
                         let val = eval_expr(ctx, v)?;
-                        if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
+                        if let Some(slot) = out.iter_mut().find(|(ek, _)| ek.as_str() == &**k) {
                             slot.1 = val;
                         } else {
-                            out.push((k.clone(), val));
+                            out.push((k.to_string(), val));
                         }
                     }
                     A::RecordEntry::Spread(v) => {
@@ -228,15 +256,15 @@ pub fn eval_expr(ctx: &mut ConfigContext, e: &A::Spanned<A::Expr>) -> Result<Con
             Ok(ConfigValue::Object(out))
         }
         A::Expr::MapLiteral(entries) => {
-            let mut out = Vec::new();
+            let mut out: Vec<(String, ConfigValue)> = Vec::new();
             for e in entries {
                 match e {
                     A::MapEntry::Field(k, v) => {
                         let val = eval_expr(ctx, v)?;
-                        if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
+                        if let Some(slot) = out.iter_mut().find(|(ek, _)| ek.as_str() == &**k) {
                             slot.1 = val;
                         } else {
-                            out.push((k.clone(), val));
+                            out.push((k.to_string(), val));
                         }
                     }
                     A::MapEntry::Spread(v) => match eval_expr(ctx, v)? {

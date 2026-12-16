@@ -1,8 +1,10 @@
 use crate::checksum::Sha256;
 use crate::project::{self, ProjectConfig, RegistryConfig};
 use diagnostics::{Code, Diagnostic};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const REGISTRY_SPEC: u32 = 0;
 pub const DEFAULT_REGISTRY_DOMAIN: &str = "rasmalai.rovelstars.com";
@@ -208,7 +210,7 @@ fn check_local_override(
     dir: &Path,
     range: &str,
     pinned: Option<&str>,
-) -> Result<(ProjectConfig, String), Diagnostic> {
+) -> Result<(Arc<ProjectConfig>, String), Diagnostic> {
     let cfg = ProjectConfig::load_from_dir(dir)?.ok_or_else(|| {
         Diagnostic::new(
             Code::E108,
@@ -282,7 +284,7 @@ pub fn resolve_local_override(
     range: &str,
     pinned: Option<&str>,
     anchor: &Path,
-) -> Result<Option<(PathBuf, ProjectConfig, String)>, Diagnostic> {
+) -> Result<Option<(PathBuf, Arc<ProjectConfig>, String)>, Diagnostic> {
     let Some(dir) = local_override_dir(pkg, anchor) else {
         return Ok(None);
     };
@@ -452,7 +454,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), Diagnostic> {
     for path in entries {
         let name = path
             .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
+            .map(|s| s.to_string_lossy())
             .unwrap_or_default();
         let ft = std::fs::symlink_metadata(&path).map_err(|e| {
             Diagnostic::new(Code::E108, format!("cannot read `{}`: {e}", path.display()))
@@ -460,13 +462,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), Diagnostic> {
         if ft.file_type().is_symlink() {
             continue;
         }
-        let dest = to.join(&name);
+        let dest = to.join(&*name);
         if ft.file_type().is_dir() {
             if !excluded_dir(&name) {
                 copy_tree(&path, &dest)?;
             }
         } else if ft.file_type().is_file() {
-            if name == ".rnx-fetch" {
+            if &*name == ".rnx-fetch" {
                 continue;
             }
             std::fs::copy(&path, &dest).map_err(|e| {
@@ -481,11 +483,11 @@ pub fn fetch_all_git_deps(scope_root: &Path) -> Result<Vec<(String, String, Stri
     let manifest = project::load_manifest(scope_root)?.ok_or_else(|| {
         Diagnostic::new(Code::E108, "No file specified and no Project.config found")
     })?;
-    let mut starts: Vec<(PathBuf, ProjectConfig)> = Vec::new();
+    let mut starts: Vec<(PathBuf, Arc<ProjectConfig>)> = Vec::new();
     match manifest.workspace {
         Some(ws) => {
             let members = project::resolve_workspace_members(scope_root, &ws)?;
-            starts.extend(members.into_values());
+            starts.extend(members.into_values().map(|(dir, cfg)| (dir, cfg)));
         }
         None => {
             let cfg = manifest.project.ok_or_else(|| {
@@ -495,7 +497,7 @@ pub fn fetch_all_git_deps(scope_root: &Path) -> Result<Vec<(String, String, Stri
         }
     }
     let mut seen: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut stack: Vec<(PathBuf, ProjectConfig)> = starts;
+    let mut stack: Vec<(PathBuf, Arc<ProjectConfig>)> = starts;
     while let Some((pkg_root, cfg)) = stack.pop() {
         for (dep_key, raw_spec) in &cfg.dependencies {
             let rewritten = match raw_spec {
@@ -571,14 +573,21 @@ fn scope_dep_spec(scope_root: &Path, name: &str) -> Option<crate::project::Depen
     match manifest.workspace {
         Some(ws) => {
             let members = project::resolve_workspace_members(scope_root, &ws).ok()?;
-            for (_, cfg) in members.values() {
-                if let Some(spec) = cfg.dependencies.get(name) {
-                    return Some(spec.clone());
+            for (_, cfg) in members.into_values() {
+                if let Some(spec) = cfg.dependencies.get(name).cloned() {
+                    return Some(spec);
                 }
             }
             None
         }
-        None => manifest.project?.dependencies.get(name).cloned(),
+        None => {
+            let project = manifest.project?;
+            project
+                .dependencies
+                .iter()
+                .find(|(k, _)| k.as_str() == name)
+                .map(|(_, spec)| spec.clone())
+        }
     }
 }
 
@@ -587,7 +596,7 @@ fn scope_alias_target(
     name: &str,
 ) -> Option<(String, crate::project::DependencySpec)> {
     let manifest = project::load_manifest(scope_root).ok()??;
-    let cfgs: Vec<ProjectConfig> = match manifest.workspace {
+    let cfgs: Vec<Arc<ProjectConfig>> = match manifest.workspace {
         Some(ws) => project::resolve_workspace_members(scope_root, &ws)
             .ok()?
             .into_values()
@@ -640,16 +649,15 @@ fn best_cached_version(have: &[HaveEntry], name: &str, range: &str) -> Option<St
         let Some(v) = parse_semver(&h.version) else {
             continue;
         };
-        let key = (v.0, v.1, v.2, v.3.clone());
         let take = match &best {
             None => true,
             Some((bk, _)) => {
-                cmp_semver((key.0, key.1, key.2, key.3.as_str()), (bk.0, bk.1, bk.2, bk.3.as_str()))
+                cmp_semver((v.0, v.1, v.2, v.3.as_str()), (bk.0, bk.1, bk.2, bk.3.as_str()))
                     == std::cmp::Ordering::Greater
             }
         };
         if take {
-            best = Some((key, h.version.clone()));
+            best = Some(((v.0, v.1, v.2, v.3), h.version.clone()));
         }
     }
     best.map(|(_, version)| version)
@@ -692,8 +700,8 @@ fn vendor_registry_package(
         return Ok(staged);
     }
     let anchor = cache_anchor(scope_root);
-    let mut have = scan_cache_have();
-    have.extend(scan_have_under(&project_registry_root(scope_root)));
+    let mut have = scan_cache_have().to_vec();
+    have.extend(scan_have_under(&project_registry_root(scope_root)).iter().cloned());
     have.sort_by(|a, b| (&a.full, &a.version).cmp(&(&b.full, &b.version)));
     have.dedup_by(|a, b| a.full == b.full && a.version == b.version);
     let locked = crate::modules::locked_registry_version(scope_root, name);
@@ -863,7 +871,7 @@ pub fn package_dir_under(root: &Path, base: &str, full: &str, version: &str) -> 
     root.join(host_of(base)).join(sanitize_full(full)).join(sanitize_segment(version))
 }
 
-pub fn scan_have_under(root: &Path) -> Vec<HaveEntry> {
+pub fn scan_have_under(root: &Path) -> std::sync::Arc<[HaveEntry]> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -902,7 +910,7 @@ pub fn scan_have_under(root: &Path) -> Vec<HaveEntry> {
     }
     out.sort_by(|a, b| (&a.full, &a.version).cmp(&(&b.full, &b.version)));
     out.dedup_by(|a, b| a.full == b.full && a.version == b.version);
-    out
+    std::sync::Arc::from(out)
 }
 
 pub fn download_packages(
@@ -928,13 +936,13 @@ pub fn download_packages_with(
     let (root, have) = match scope_root {
         Some(scope) => {
             let root = project_registry_root(scope);
-            let mut have = scan_cache_have();
-            have.extend(scan_have_under(&root));
+            let mut have = scan_cache_have().to_vec();
+            have.extend(scan_have_under(&root).iter().cloned());
             have.sort_by(|a, b| (&a.full, &a.version).cmp(&(&b.full, &b.version)));
             have.dedup_by(|a, b| a.full == b.full && a.version == b.version);
             (root, have)
         }
-        None => (store_root(), scan_cache_have()),
+        None => (store_root(), scan_cache_have().to_vec()),
     };
     Ok(
         ensure_registry_requirements_in(
@@ -1115,41 +1123,6 @@ pub fn ca_cert_fs_path(raw: &str) -> PathBuf {
     } else {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(path)
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub fn load_ca_cert(raw: &str) -> Result<reqwest::Certificate, Diagnostic> {
-    let path = ca_cert_fs_path(raw);
-    let bytes = std::fs::read(&path).map_err(|e| {
-        Diagnostic::new(
-            Code::E108,
-            format!("cannot read CA file `{}`: {e}", path.display()),
-        )
-        .with_hint("check `ca_cert` for this registry points at a readable PEM file")
-    })?;
-    let invalid = || {
-        Diagnostic::new(
-            Code::E108,
-            format!("CA file `{}` is not a valid PEM certificate", path.display()),
-        )
-        .with_hint("check `ca_cert` for this registry points at a PEM-encoded root certificate")
-    };
-    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return Err(invalid());
-    }
-    if !bytes.windows(b"-----BEGIN CERTIFICATE-----".len()).any(|w| w == b"-----BEGIN CERTIFICATE-----") {
-        return Err(invalid());
-    }
-    let cert = reqwest::Certificate::from_pem(&bytes).map_err(|_| invalid())?;
-    // The rustls backend stores the bytes without parsing, so force the
-    // parse now with a throwaway client: this runs the same root-store
-    // load the real client will do, and a bad file fails here with the
-    // file named instead of as an obscure TLS error later.
-    reqwest::blocking::Client::builder()
-        .add_root_certificate(cert.clone())
-        .build()
-        .map_err(|_| invalid())?;
-    Ok(cert)
 }
 
 pub fn is_valid_range(range: &str) -> bool {
@@ -1410,14 +1383,14 @@ pub fn origin_direct_guard() -> OriginDirectGuard {
     OriginDirectGuard { prev }
 }
 
-fn direct_url(url: &str, direct: bool) -> String {
+fn direct_url(url: &str, direct: bool) -> std::borrow::Cow<'_, str> {
     if !direct {
-        return url.to_string();
+        return std::borrow::Cow::Borrowed(url);
     }
     if url.contains('?') {
-        format!("{url}&origin-direct=1")
+        std::borrow::Cow::Owned(format!("{url}&origin-direct=1"))
     } else {
-        format!("{url}?origin-direct=1")
+        std::borrow::Cow::Owned(format!("{url}?origin-direct=1"))
     }
 }
 
@@ -1433,30 +1406,15 @@ pub fn set_registry_transport(transport: std::sync::Arc<dyn RegistryTransport>) 
     *slot = Some(transport);
 }
 
-/// Installs the built-in HTTP/2 client. The registry answers ALPN with
-/// h2, so one session per host carries the whole chunk burst of a cold
-/// seed: the streams multiplex over it instead of every request paying
-/// its own handshake.
-pub fn install_http2_transport() {
-    set_registry_transport(http2_transport());
+pub fn default_transport() -> std::sync::Arc<dyn RegistryTransport> {
+    std::sync::Arc::new(StdTransport)
 }
 
-fn http2_transport() -> std::sync::Arc<dyn RegistryTransport> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        static CLIENT: std::sync::OnceLock<std::sync::Arc<dyn RegistryTransport>> =
-            std::sync::OnceLock::new();
-        CLIENT
-            .get_or_init(|| match H2Transport::new() {
-                Ok(client) => std::sync::Arc::new(client),
-                Err(_) => std::sync::Arc::new(StdTransport),
-            })
-            .clone()
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        std::sync::Arc::new(StdTransport)
-    }
+/// Installs the built-in transport. Native https registries are served by
+/// the HTTP/2 client in the `registry` crate, which the rnx binary
+/// installs at startup; the built-in transport serves plain http.
+pub fn install_http2_transport() {
+    set_registry_transport(default_transport());
 }
 
 fn transport() -> std::sync::Arc<dyn RegistryTransport> {
@@ -1466,7 +1424,7 @@ fn transport() -> std::sync::Arc<dyn RegistryTransport> {
             return active;
         }
     }
-    let lazy = http2_transport();
+    let lazy = default_transport();
     let mut slot = TRANSPORT.lock().unwrap_or_else(|e| e.into_inner());
     slot.get_or_insert_with(|| lazy.clone()).clone()
 }
@@ -1499,7 +1457,7 @@ fn is_unreachable_error(error: &Diagnostic) -> bool {
 
 struct StdTransport;
 
-fn split_http_url(url: &str) -> Result<(String, u16, String), Diagnostic> {
+fn split_http_url(url: &str) -> Result<(&str, u16, &str), Diagnostic> {
     let rest = url.strip_prefix("http://").ok_or_else(|| {
         Diagnostic::new(
             Code::E108,
@@ -1507,12 +1465,12 @@ fn split_http_url(url: &str) -> Result<(String, u16, String), Diagnostic> {
         )
     })?;
     let (authority, path) = match rest.find('/') {
-        Some(i) => (rest[..i].to_string(), rest[i..].to_string()),
-        None => (rest.to_string(), "/".to_string()),
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
     };
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => match p.parse::<u16>() {
-            Ok(n) => (h.to_string(), n),
+            Ok(n) => (h, n),
             Err(_) => (authority, 80),
         },
         None => (authority, 80),
@@ -1539,9 +1497,9 @@ fn read_http_response(stream: &mut std::net::TcpStream) -> Result<(RegistryReply
             return Err(Diagnostic::new(Code::E108, "registry response header too large"));
         }
     }
-    let text = String::from_utf8_lossy(&head).into_owned();
+    let text = String::from_utf8_lossy(&head);
     let mut lines = text.lines();
-    let status_line = lines.next().unwrap_or_default().to_string();
+    let status_line = lines.next().unwrap_or_default();
     let status = status_line
         .split_whitespace()
         .nth(1)
@@ -1641,8 +1599,8 @@ fn read_chunked(stream: &mut std::net::TcpStream) -> Result<Vec<u8>, Diagnostic>
                 return Err(Diagnostic::new(Code::E108, "bad chunk size"));
             }
         }
-        let size_text = String::from_utf8_lossy(&line).trim().to_string();
-        let size_text = size_text.split(';').next().unwrap_or("").trim();
+        let size_cow = String::from_utf8_lossy(&line);
+        let size_text = size_cow.trim().split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_text, 16)
             .map_err(|_| Diagnostic::new(Code::E108, "bad chunk size"))?;
         if size == 0 {
@@ -1697,130 +1655,6 @@ impl RegistryTransport for StdTransport {
     }
 }
 
-// One session per host, many streams on it: the chunk reads of a cold
-// seed share one handshake instead of paying one per request.
-#[cfg(not(target_arch = "wasm32"))]
-static CA_CLIENTS: std::sync::Mutex<BTreeMap<String, reqwest::blocking::Client>> =
-    std::sync::Mutex::new(BTreeMap::new());
-
-#[cfg(not(target_arch = "wasm32"))]
-fn build_registry_client(ca_cert: Option<&str>) -> Result<reqwest::blocking::Client, Diagnostic> {
-    let mut builder = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .user_agent("rnx");
-    if let Some(raw) = ca_cert {
-        builder = builder.add_root_certificate(load_ca_cert(raw)?);
-    }
-    builder.build().map_err(|e| {
-        Diagnostic::new(Code::E108, format!("cannot start the registry client: {e}"))
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct H2Transport {
-    default: reqwest::blocking::Client,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl H2Transport {
-    fn new() -> Result<H2Transport, Diagnostic> {
-        Ok(H2Transport { default: build_registry_client(None)? })
-    }
-
-    fn client_for(&self, auth: &RegistryAuth) -> Result<reqwest::blocking::Client, Diagnostic> {
-        let Some(raw) = auth.ca_cert.as_deref() else {
-            return Ok(self.default.clone());
-        };
-        if let Some(hit) = CA_CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).get(raw) {
-            return Ok(hit.clone());
-        }
-        let client = build_registry_client(Some(raw))?;
-        CA_CLIENTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(raw.to_string(), client.clone());
-        Ok(client)
-    }
-
-    fn reply(
-        what: &str,
-        result: Result<reqwest::blocking::Response, reqwest::Error>,
-    ) -> Result<(RegistryReply, Option<String>), Diagnostic> {
-        use std::io::Read;
-        let response = result.map_err(|e| {
-            if e.is_timeout() {
-                Diagnostic::new(
-                    Code::E108,
-                    format!("{what} timed out after {REQUEST_TIMEOUT_SECS}s"),
-                )
-            } else {
-                Diagnostic::new(Code::E108, format!("{what} failed: {}", reqwest_chain(&e)))
-            }
-        })?;
-        let status = response.status().as_u16();
-        let spec_header = response
-            .headers()
-            .get("rnx-registry-spec")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
-        let content_encoding = response
-            .headers()
-            .get("content-encoding")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string());
-        let mut body = Vec::new();
-        response
-            .take((MAX_DOWNLOAD_BYTES + 1) as u64)
-            .read_to_end(&mut body)
-            .map_err(|e| Diagnostic::new(Code::E108, format!("{what} failed: {e}")))?;
-        if body.len() > MAX_DOWNLOAD_BYTES {
-            return Err(Diagnostic::new(Code::E108, "registry response too large"));
-        }
-        Ok((RegistryReply { status, spec_header, body }, content_encoding))
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl RegistryTransport for H2Transport {
-    fn get(&self, url: &str, auth: &RegistryAuth) -> Result<RegistryReply, Diagnostic> {
-        let client = self.client_for(auth)?;
-        let mut req = client.get(url).header("Accept", "application/json");
-        if let Some(header) = auth.bearer_header() {
-            req = req.header("Authorization", header);
-        }
-        let result = req.send();
-        Self::reply("registry request", result).map(|(reply, _)| reply)
-    }
-
-    fn post_json(&self, url: &str, body: &str, auth: &RegistryAuth) -> Result<RegistryReply, Diagnostic> {
-        let client = self.client_for(auth)?;
-        let mut req = client
-            .post(url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .body(body.to_string());
-        if let Some(header) = auth.bearer_header() {
-            req = req.header("Authorization", header);
-        }
-        let result = req.send();
-        Self::reply("registry request", result).map(|(reply, _)| reply)
-    }
-
-    fn manifest_get(&self, url: &str, auth: &RegistryAuth) -> Result<ManifestReply, Diagnostic> {
-        let client = self.client_for(auth)?;
-        let mut req = client
-            .get(url)
-            .header("Accept", "application/json")
-            .header("Accept-Encoding", "gzip");
-        if let Some(header) = auth.bearer_header() {
-            req = req.header("Authorization", header);
-        }
-        let result = req.send();
-        let (reply, content_encoding) = Self::reply("registry request", result)?;
-        Ok(ManifestReply { reply, content_encoding })
-    }
-}
 
 fn std_request(
     method: &str,
@@ -1870,15 +1704,21 @@ fn pool_take(host: &str, port: u16) -> Option<std::net::TcpStream> {
     POOLED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get_mut(&(host.to_string(), port))
-        .and_then(|idle| idle.pop())
+        .iter_mut()
+        .find(|((h, p), _)| h == host && *p == port)
+        .and_then(|(_, idle)| idle.pop())
 }
 
 fn pool_put(host: &str, port: u16, stream: std::net::TcpStream) {
     let mut pool = POOLED.lock().unwrap_or_else(|e| e.into_inner());
-    let idle = pool.entry((host.to_string(), port)).or_default();
-    if idle.len() < POOL_MAX_PER_HOST {
-        idle.push(stream);
+    if let Some((_, idle)) = pool.iter_mut().find(|((h, p), _)| h == host && *p == port) {
+        if idle.len() < POOL_MAX_PER_HOST {
+            idle.push(stream);
+        }
+        return;
+    }
+    if POOL_MAX_PER_HOST > 0 {
+        pool.insert((host.to_string(), port), vec![stream]);
     }
 }
 
@@ -1948,18 +1788,6 @@ fn retryable_status(status: u16) -> bool {
     matches!(status, 429 | 502 | 503 | 504)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn reqwest_chain(error: &reqwest::Error) -> String {
-    use std::error::Error;
-    let mut out = error.to_string();
-    let mut next = error.source();
-    while let Some(source) = next {
-        out.push_str(": ");
-        out.push_str(&source.to_string());
-        next = source.source();
-    }
-    out
-}
 
 fn is_fast_fail_offline(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
@@ -2453,29 +2281,33 @@ pub fn discover(base: &str, auth: &RegistryAuth) -> Result<Discovery, Diagnostic
     Ok(Discovery { spec: REGISTRY_SPEC, capabilities, registry })
 }
 
-fn json_string(value: &JsonValue, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string()
+fn json_string<'a>(value: &'a JsonValue, key: &str) -> &'a str {
+    value.get(key).and_then(|v| v.as_str()).unwrap_or_default()
 }
 
 fn engine_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn resolve_request_body(
-    requirements: &BTreeMap<String, String>,
+fn resolve_request_body<K, V>(
+    requirements: &BTreeMap<K, V>,
     have: &[HaveEntry],
     inline_chunks: bool,
-) -> String {
+) -> String
+where
+    K: Borrow<str>,
+    V: Borrow<str>,
+{
     let mut out = String::from("{\"requirements\": {");
     for (i, (full, range)) in requirements.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!("\"{}\": \"{}\"", json_escape(full), json_escape(range)));
+        out.push_str(&format!(
+            "\"{}\": \"{}\"",
+            json_escape(full.borrow()),
+            json_escape(range.borrow())
+        ));
     }
     out.push_str("}, \"have\": [");
     for (i, h) in have.iter().enumerate() {
@@ -2521,14 +2353,14 @@ fn resolve_status_error(status: u16, body: &[u8]) -> Diagnostic {
         );
         if !message.is_empty() {
             text.push_str(": ");
-            text.push_str(&message);
+            text.push_str(message);
         } else if !code.is_empty() {
             text.push_str(&format!(" (code {code})"));
         }
         return Diagnostic::new(Code::E108, text);
     }
     let text = if !message.is_empty() {
-        message
+        message.to_string()
     } else if !code.is_empty() {
         format!("registry resolve failed ({code})")
     } else {
@@ -2544,7 +2376,22 @@ pub fn resolve_requirements(
     inline_chunks: bool,
     auth: &RegistryAuth,
 ) -> Result<ResolveResponse, Diagnostic> {
+    resolve_requirements_borrowed(base, requirements, have, inline_chunks, auth)
+}
+
+fn resolve_requirements_borrowed<K, V>(
+    base: &str,
+    requirements: &BTreeMap<K, V>,
+    have: &[HaveEntry],
+    inline_chunks: bool,
+    auth: &RegistryAuth,
+) -> Result<ResolveResponse, Diagnostic>
+where
+    K: Borrow<str>,
+    V: Borrow<str>,
+{
     for (name, range) in requirements {
+        let (name, range) = (name.borrow(), range.borrow());
         if !is_valid_range(range) {
             return Err(Diagnostic::new(
                 Code::E108,
@@ -2566,33 +2413,47 @@ pub fn resolve_requirements(
     Err(resolve_status_error(reply.status, &reply.body))
 }
 
+fn take_json_field(fields: &mut Vec<(String, JsonValue)>, key: &str) -> Option<JsonValue> {
+    fields.iter().position(|(k, _)| k == key).map(|i| fields.remove(i).1)
+}
+
+fn take_json_str(fields: &mut Vec<(String, JsonValue)>, key: &str) -> Option<String> {
+    match take_json_field(fields, key) {
+        Some(JsonValue::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+
 fn parse_resolve(body: &[u8]) -> Result<ResolveResponse, Diagnostic> {
     let bad = || Diagnostic::new(Code::E108, "registry resolve returned malformed JSON");
     let value = parse_json(body).map_err(|_| bad())?;
+    let mut fields = match value {
+        JsonValue::Object(fields) => fields,
+        _ => return Err(bad()),
+    };
     let mut resolved = BTreeMap::new();
-    match value.get("resolved") {
+    match take_json_field(&mut fields, "resolved") {
         Some(JsonValue::Object(map)) => {
             for (k, v) in map {
-                match v.as_str() {
-                    Some(s) => {
-                        resolved.insert(k.clone(), s.to_string());
+                match v {
+                    JsonValue::Str(s) => {
+                        resolved.insert(k, s);
                     }
-                    None => return Err(bad()),
+                    _ => return Err(bad()),
                 }
             }
         }
         _ => return Err(bad()),
     }
-    let base = value
-        .get("base")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+    let base = take_json_str(&mut fields, "base").unwrap_or_default();
     let mut levels: Vec<Vec<ResolveNode>> = Vec::new();
-    match value.get("levels") {
+    match take_json_field(&mut fields, "levels") {
         Some(JsonValue::Array(rows)) => {
             for row in rows {
-                let items = row.as_array().ok_or_else(bad)?;
+                let items = match row {
+                    JsonValue::Array(items) => items,
+                    _ => return Err(bad()),
+                };
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     out.push(parse_node(item)?);
@@ -2605,40 +2466,36 @@ fn parse_resolve(body: &[u8]) -> Result<ResolveResponse, Diagnostic> {
     Ok(ResolveResponse { resolved, base, levels })
 }
 
-fn parse_node(value: &JsonValue) -> Result<ResolveNode, Diagnostic> {
+fn parse_node(value: JsonValue) -> Result<ResolveNode, Diagnostic> {
     let bad = || Diagnostic::new(Code::E108, "registry resolve returned malformed JSON");
-    let obj = match value {
+    let mut fields = match value {
         JsonValue::Object(fields) => fields,
         _ => return Err(bad()),
     };
-    let req = |key: &str| {
-        obj.iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, v)| v.as_str())
-            .map(|s| s.to_string())
-            .ok_or_else(bad)
+    let req = |fields: &mut Vec<(String, JsonValue)>, key: &str| -> Result<String, Diagnostic> {
+        take_json_str(fields, key).ok_or_else(bad)
     };
-    let deps = match obj.iter().find(|(k, _)| k.as_str() == "deps").map(|(_, v)| v) {
+    let deps = match take_json_field(&mut fields, "deps") {
         Some(JsonValue::Array(items)) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(item.as_str().ok_or_else(bad)?.to_string());
+                match item {
+                    JsonValue::Str(s) => out.push(s),
+                    _ => return Err(bad()),
+                }
             }
             out
         }
         Some(_) => return Err(bad()),
         None => Vec::new(),
     };
-    let yanked = obj
-        .iter()
-        .find(|(k, _)| k.as_str() == "yanked")
-        .and_then(|(_, v)| v.as_bool())
-        .unwrap_or(false);
-    // Unknown to a registry without the capability, so the field is simply
-    // absent and the download path falls back to the chunk manifest.
-    let full = req("full")?;
-    let version = req("version")?;
-    let entries = match obj.iter().find(|(k, _)| k.as_str() == "entries").map(|(_, v)| v) {
+    let yanked = match take_json_field(&mut fields, "yanked") {
+        Some(JsonValue::Bool(b)) => b,
+        _ => false,
+    };
+    let full = req(&mut fields, "full")?;
+    let version = req(&mut fields, "version")?;
+    let entries = match take_json_field(&mut fields, "entries") {
         Some(JsonValue::Array(items)) => Some(parse_entries(
             items,
             &full,
@@ -2650,21 +2507,12 @@ fn parse_node(value: &JsonValue) -> Result<ResolveNode, Diagnostic> {
     Ok(ResolveNode {
         full,
         version,
-        path: req("path")?,
-        integrity: req("integrity")?,
-        engine_range: obj
-            .iter()
-            .find(|(k, _)| k.as_str() == "engineRange")
-            .and_then(|(_, v)| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
+        path: req(&mut fields, "path")?,
+        integrity: req(&mut fields, "integrity")?,
+        engine_range: take_json_str(&mut fields, "engineRange").unwrap_or_default(),
         deps,
         yanked,
-        artifact_digest: obj
-            .iter()
-            .find(|(k, _)| k.as_str() == "artifactDigest")
-            .and_then(|(_, v)| v.as_str())
-            .map(|s| s.to_string()),
+        artifact_digest: take_json_str(&mut fields, "artifactDigest"),
         entries,
     })
 }
@@ -2883,9 +2731,9 @@ struct StoreIndexEntry {
 }
 
 fn store_index_memo(
-) -> &'static std::sync::Mutex<Option<(PathBuf, u64, u64, u64, Vec<StoreIndexEntry>)>> {
+) -> &'static std::sync::Mutex<Option<(PathBuf, u64, u64, u64, std::sync::Arc<Vec<StoreIndexEntry>>)>> {
     static MEMO: std::sync::OnceLock<
-        std::sync::Mutex<Option<(PathBuf, u64, u64, u64, Vec<StoreIndexEntry>)>>,
+        std::sync::Mutex<Option<(PathBuf, u64, u64, u64, std::sync::Arc<Vec<StoreIndexEntry>>)>>,
     > = std::sync::OnceLock::new();
     MEMO.get_or_init(|| std::sync::Mutex::new(None))
 }
@@ -2900,7 +2748,7 @@ fn store_index_stamp(path: &Path) -> Option<(u64, u64, u64)> {
     Some((modified.as_secs(), u64::from(modified.subsec_nanos()), meta.len()))
 }
 
-fn read_store_index() -> Vec<StoreIndexEntry> {
+fn read_store_index() -> std::sync::Arc<Vec<StoreIndexEntry>> {
     let path = store_index_path();
     if let Some((secs, nanos, len)) = store_index_stamp(&path) {
         if let Some(hit) = store_index_memo().lock().unwrap_or_else(|e| e.into_inner()).as_ref()
@@ -2912,7 +2760,7 @@ fn read_store_index() -> Vec<StoreIndexEntry> {
             return hit.4.clone();
         }
     }
-    let entries = read_store_index_uncached();
+    let entries = std::sync::Arc::new(read_store_index_uncached());
     if let Some((secs, nanos, len)) = store_index_stamp(&path) {
         *store_index_memo().lock().unwrap_or_else(|e| e.into_inner()) =
             Some((path, secs, nanos, len, entries.clone()));
@@ -2965,7 +2813,7 @@ fn note_store_install(base: &str, full: &str, version: &str, integrity: &str) {
     let Some(hex) = normalize_hex64(integrity) else {
         return;
     };
-    let mut entries = read_store_index_uncached();
+    let mut entries: Vec<StoreIndexEntry> = read_store_index().iter().cloned().collect();
     if let Some(hit) =
         entries.iter_mut().find(|e| e.base == base && e.full == full && e.version == version)
     {
@@ -3006,14 +2854,30 @@ fn note_store_install(base: &str, full: &str, version: &str, integrity: &str) {
     set_store_file_mode(&tmp);
     if std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if let Some((secs, nanos, len)) = store_index_stamp(&path) {
+        *store_index_memo().lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((path, secs, nanos, len, std::sync::Arc::new(entries)));
     }
 }
 
 pub fn find_store_pkg(base: &str, full: &str, version: &str) -> Option<PathBuf> {
-    for entry in read_store_index() {
+    let indexed = read_store_index();
+    for entry in indexed.iter() {
         if entry.base == base && entry.full == full && entry.version == version {
             let dir = store_pkg_dir(&entry.integrity)?;
             if store_integrity_matches(&dir, full, version, &entry.integrity) {
+                return Some(dir);
+            }
+        }
+    }
+    for h in store_have().iter() {
+        if h.full == full && h.version == version {
+            let Some(dir) = store_pkg_dir(&h.integrity) else {
+                continue;
+            };
+            if store_integrity_matches(&dir, full, version, &h.integrity) {
                 return Some(dir);
             }
         }
@@ -3043,10 +2907,12 @@ pub fn find_store_pkg(base: &str, full: &str, version: &str) -> Option<PathBuf> 
 }
 
 fn store_have_memo() -> &'static std::sync::Mutex<
-    Option<(PathBuf, u64, u64, Option<(u64, u64, u64)>, Vec<HaveEntry>)>,
+    Option<(PathBuf, u64, u64, Option<(u64, u64, u64)>, std::sync::Arc<[HaveEntry]>)>,
 > {
     static MEMO: std::sync::OnceLock<
-        std::sync::Mutex<Option<(PathBuf, u64, u64, Option<(u64, u64, u64)>, Vec<HaveEntry>)>>,
+        std::sync::Mutex<
+            Option<(PathBuf, u64, u64, Option<(u64, u64, u64)>, std::sync::Arc<[HaveEntry]>)>,
+        >,
     > = std::sync::OnceLock::new();
     MEMO.get_or_init(|| std::sync::Mutex::new(None))
 }
@@ -3061,7 +2927,7 @@ fn store_have_stamp(root: &Path) -> Option<(PathBuf, u64, u64, Option<(u64, u64,
     ))
 }
 
-pub fn store_have() -> Vec<HaveEntry> {
+pub fn store_have() -> std::sync::Arc<[HaveEntry]> {
     let root = store_pkgs_dir();
     let stamp = store_have_stamp(&root);
     if let Some((path, secs, nanos, index_stamp)) = &stamp {
@@ -3071,7 +2937,7 @@ pub fn store_have() -> Vec<HaveEntry> {
             }
         }
     }
-    let out = store_have_uncached();
+    let out: std::sync::Arc<[HaveEntry]> = std::sync::Arc::from(store_have_uncached());
     if let Some((path, secs, nanos, index_stamp)) = stamp {
         *store_have_memo().lock().unwrap_or_else(|e| e.into_inner()) =
             Some((path, secs, nanos, index_stamp, out.clone()));
@@ -3168,6 +3034,54 @@ pub fn store_usage_bytes() -> u64 {
     dir_tree_usage_bytes(&store_root())
 }
 
+const STALE_STORE_TMP: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const STORE_TMP_SWEEP_INTERVAL_SECS: u64 = 60;
+
+fn clear_stale_store_tmp() {
+    let root = store_pkgs_dir();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !name.starts_with(".tmp-pkg-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let top = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if now.duration_since(top).is_ok_and(|age| age <= STALE_STORE_TMP) {
+            continue;
+        }
+        let newest = sysroot::store::tree_newest_mtime(&path).unwrap_or(top);
+        if now.duration_since(newest).is_ok_and(|age| age > STALE_STORE_TMP) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn maybe_clear_stale_store_tmp() {
+    static LAST_SWEEP_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST_SWEEP_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_secs.saturating_sub(last) < STORE_TMP_SWEEP_INTERVAL_SECS {
+        return;
+    }
+    LAST_SWEEP_SECS.store(now_secs, std::sync::atomic::Ordering::Relaxed);
+    clear_stale_store_tmp();
+}
+
 fn integrity_path(dir: &Path) -> PathBuf {
     dir.join(".rnx-integrity")
 }
@@ -3178,9 +3092,9 @@ fn artifact_marker_path(dir: &Path) -> PathBuf {
 
 pub fn cached_artifact_digest(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(artifact_marker_path(dir)).ok()?;
-    let digest = text.lines().next().unwrap_or_default().trim().to_string();
-    if crate::oci::is_artifact_digest(&digest) {
-        Some(digest)
+    let digest = text.lines().next().unwrap_or_default().trim();
+    if crate::oci::is_artifact_digest(digest) {
+        Some(digest.to_string())
     } else {
         None
     }
@@ -3271,7 +3185,7 @@ pub fn cached_integrity(dir: &Path) -> Option<String> {
     lines.next().map(|s| s.trim().to_string())
 }
 
-pub fn scan_cache_have() -> Vec<HaveEntry> {
+pub fn scan_cache_have() -> std::sync::Arc<[HaveEntry]> {
     store_have()
 }
 
@@ -3290,8 +3204,7 @@ pub fn probe_cache(name: &str, range: &str) -> CacheProbe {
         range.trim()
     };
     let trees = cached_selection_inventory(name);
-    let mut cached_versions: Vec<String> =
-        trees.iter().map(|t| t.version.clone()).collect();
+    let mut cached_versions: Vec<String> = trees.into_iter().map(|t| t.version).collect();
     cached_versions.sort();
     cached_versions.dedup();
     let verdict = judge_cached(name, range);
@@ -3373,17 +3286,17 @@ pub struct ChunkEntry {
 }
 
 fn decode_chunk_manifest_body(
-    body: &[u8],
+    body: Vec<u8>,
     encoding: Option<&str>,
     full: &str,
     version: &str,
 ) -> Result<Vec<u8>, Diagnostic> {
     let tag = encoding.unwrap_or("").trim();
     if tag.is_empty() || tag.eq_ignore_ascii_case("identity") {
-        return Ok(body.to_vec());
+        return Ok(body);
     }
     if tag.eq_ignore_ascii_case("gzip") {
-        let out = crate::gzip::decompress_gzip(body).map_err(|e| {
+        let out = crate::gzip::decompress_gzip(&body).map_err(|e| {
             Diagnostic::new(
                 Code::E108,
                 format!(
@@ -3419,46 +3332,39 @@ fn check_chunk_entry_cap(count: usize, full: &str, version: &str) -> Result<(), 
     Ok(())
 }
 
-fn parse_entries(items: &[JsonValue], full: &str, version: &str, bad: &str) -> Result<Vec<ChunkEntry>, Diagnostic> {
+fn parse_entries(items: Vec<JsonValue>, full: &str, version: &str, bad: &str) -> Result<Vec<ChunkEntry>, Diagnostic> {
     check_chunk_entry_cap(items.len(), full, version)?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let obj = match item {
+        let mut fields = match item {
             JsonValue::Object(fields) => fields,
             _ => return Err(Diagnostic::new(Code::E108, bad)),
         };
-        let str_field = |key: &str| {
-            obj.iter()
-                .find(|(k, _)| k == key)
-                .and_then(|(_, v)| v.as_str())
-                .map(|s| s.to_string())
-                .ok_or_else(|| Diagnostic::new(Code::E108, bad))
+        let name = match take_json_field(&mut fields, "name") {
+            Some(JsonValue::Str(s)) => s,
+            _ => return Err(Diagnostic::new(Code::E108, bad)),
         };
-        let size = obj
-            .iter()
-            .find(|(k, _)| k == "size")
-            .and_then(|(_, v)| v.as_u64())
+        let size = take_json_field(&mut fields, "size")
+            .and_then(|v| v.as_u64())
             .ok_or_else(|| Diagnostic::new(Code::E108, bad))?;
-        let dir = obj
-            .iter()
-            .find(|(k, _)| k == "dir")
-            .and_then(|(_, v)| v.as_bool())
-            .unwrap_or(false);
-        let hashes = match obj.iter().find(|(k, _)| k == "chunks").map(|(_, v)| v) {
+        let dir = match take_json_field(&mut fields, "dir") {
+            Some(JsonValue::Bool(b)) => b,
+            _ => false,
+        };
+        let hashes = match take_json_field(&mut fields, "chunks") {
             Some(JsonValue::Array(hashes)) => {
                 let mut out = Vec::with_capacity(hashes.len());
                 for h in hashes {
-                    out.push(
-                        h.as_str()
-                            .ok_or_else(|| Diagnostic::new(Code::E108, bad))?
-                            .to_string(),
-                    );
+                    match h {
+                        JsonValue::Str(s) => out.push(s),
+                        _ => return Err(Diagnostic::new(Code::E108, bad)),
+                    }
                 }
                 out
             }
             _ => return Err(Diagnostic::new(Code::E108, bad)),
         };
-        out.push(ChunkEntry { name: str_field("name")?, size, dir, chunks: hashes });
+        out.push(ChunkEntry { name, size, dir, chunks: hashes });
     }
     Ok(out)
 }
@@ -3473,17 +3379,17 @@ fn fetch_chunks_manifest(url: &str, full: &str, version: &str, direct: bool, aut
     if fetched.reply.status != 200 {
         return Err(chunk_fetch_error(fetched.reply.status, &fetched.reply.body, full, version));
     }
-    let raw = decode_chunk_manifest_body(
-        &fetched.reply.body,
-        fetched.content_encoding.as_deref(),
-        full,
-        version,
-    )?;
+    let ManifestReply { reply: fetched_reply, content_encoding } = fetched;
+    let raw = decode_chunk_manifest_body(fetched_reply.body, content_encoding.as_deref(), full, version)?;
     let value = parse_json(&raw).map_err(|_| Diagnostic::new(Code::E108, bad.clone()))?;
-    let items = value
-        .get("entries")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| Diagnostic::new(Code::E108, bad.clone()))?;
+    let mut fields = match value {
+        JsonValue::Object(fields) => fields,
+        _ => return Err(Diagnostic::new(Code::E108, bad.clone())),
+    };
+    let items = match take_json_field(&mut fields, "entries") {
+        Some(JsonValue::Array(items)) => items,
+        _ => return Err(Diagnostic::new(Code::E108, bad.clone())),
+    };
     parse_entries(items, full, version, &bad)
 }
 
@@ -3548,14 +3454,14 @@ impl Drop for BudgetTicket<'_> {
     }
 }
 
-struct FetchShare {
-    chunks: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+struct FetchShare<'a> {
+    chunks: std::sync::Mutex<BTreeMap<String, std::sync::Arc<Vec<u8>>>>,
     budget: ChunkBudget,
-    auth: RegistryAuth,
+    auth: &'a RegistryAuth,
 }
 
-impl FetchShare {
-    fn new(auth: RegistryAuth) -> FetchShare {
+impl<'a> FetchShare<'a> {
+    fn new(auth: &'a RegistryAuth) -> FetchShare<'a> {
         FetchShare {
             chunks: std::sync::Mutex::new(BTreeMap::new()),
             budget: ChunkBudget::new(GLOBAL_CHUNK_INFLIGHT),
@@ -3570,7 +3476,7 @@ impl FetchShare {
         full: &str,
         version: &str,
         direct: bool,
-    ) -> Result<Vec<u8>, Diagnostic> {
+    ) -> Result<std::sync::Arc<Vec<u8>>, Diagnostic> {
         if let Some(hit) = self.chunks.lock().unwrap_or_else(|e| e.into_inner()).get(hash) {
             return Ok(hit.clone());
         }
@@ -3580,11 +3486,12 @@ impl FetchShare {
         }
         match cas_get(hash) {
             Ok(Some(bytes)) => {
+                let shared = std::sync::Arc::new(bytes);
                 self.chunks
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(hash.to_string(), bytes.clone());
-                return Ok(bytes);
+                    .insert(hash.to_string(), shared.clone());
+                return Ok(shared);
             }
             Ok(None) => {}
             Err(_) => {
@@ -3592,30 +3499,31 @@ impl FetchShare {
             }
         }
         let url = format!("{chunk_base}/chunk/{hash}");
-        let bytes = fetch_chunk(&url, hash, full, version, direct, &self.auth)?;
+        let bytes = fetch_chunk(&url, hash, full, version, direct, self.auth)?;
         let _ = cas_put(hash, &bytes);
+        let shared = std::sync::Arc::new(bytes);
         self.chunks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(hash.to_string(), bytes.clone());
-        Ok(bytes)
+            .insert(hash.to_string(), shared.clone());
+        Ok(shared)
     }
 }
 
 fn fetch_chunks_parallel(
     chunk_base: &str,
-    hashes: &[String],
+    hashes: &[&str],
     full: &str,
     version: &str,
     direct: bool,
     share: &FetchShare,
-) -> Result<BTreeMap<String, Vec<u8>>, Diagnostic> {
+) -> Result<BTreeMap<String, std::sync::Arc<Vec<u8>>>, Diagnostic> {
     if hashes.is_empty() {
         return Ok(BTreeMap::new());
     }
     let width = CHUNK_FETCH_CONCURRENCY.min(hashes.len()).max(1);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Option<Result<Vec<u8>, Diagnostic>>>> =
+    let slots: Vec<std::sync::Mutex<Option<Result<std::sync::Arc<Vec<u8>>, Diagnostic>>>> =
         (0..hashes.len()).map(|_| std::sync::Mutex::new(None)).collect();
     std::thread::scope(|s| {
         for _ in 0..width {
@@ -3630,12 +3538,12 @@ fn fetch_chunks_parallel(
             });
         }
     });
-    let mut out: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut out: BTreeMap<String, std::sync::Arc<Vec<u8>>> = BTreeMap::new();
     for (i, hash) in hashes.iter().enumerate() {
         let mut slot = slots[i].lock().unwrap_or_else(|e| e.into_inner());
         match slot.take() {
             Some(Ok(bytes)) => {
-                out.insert(hash.clone(), bytes);
+                out.insert(hash.to_string(), bytes);
             }
             Some(Err(e)) => return Err(e),
             None => {
@@ -3688,7 +3596,7 @@ fn chunk_fetch_error(status: u16, body: &[u8], full: &str, version: &str) -> Dia
                     format!("fetch of `{full}@{version}` failed with HTTP {status}"),
                 )
             } else {
-                Diagnostic::new(Code::E108, message)
+                Diagnostic::new(Code::E108, message.to_string())
             }
         }
     }
@@ -3743,7 +3651,6 @@ fn tar_entry_header(entry: &ChunkEntry, full: &str, version: &str) -> Result<[u8
 struct DirectTree {
     files: BTreeMap<String, Vec<u8>>,
     dirs: BTreeSet<String>,
-    digest: String,
 }
 
 fn feed_capped(
@@ -3765,16 +3672,9 @@ fn feed_capped(
 }
 
 fn verify_manifest_digest(entries: &[ChunkEntry], node: &ResolveNode) -> Result<(), Diagnostic> {
-    let digest_entries: Vec<crate::checksum::DigestEntry> = entries
-        .iter()
-        .map(|e| crate::checksum::DigestEntry {
-            name: e.name.clone(),
-            size: e.size,
-            dir: e.dir,
-            chunks: e.chunks.clone(),
-        })
-        .collect();
-    let digest = crate::checksum::manifest_digest_hex(&digest_entries).map_err(|_| {
+    let digest_entries: Vec<(&str, u64, bool, &[String])> =
+        entries.iter().map(|e| (e.name.as_str(), e.size, e.dir, e.chunks.as_slice())).collect();
+    let digest = crate::checksum::manifest_digest_hex_borrowed(&digest_entries).map_err(|_| {
         Diagnostic::new(
             Code::E108,
             format!(
@@ -3806,7 +3706,7 @@ fn rehydrate_manifest_version(dir: &Path, full: &str, version: &str) -> Result<(
                 Code::E108,
                 format!("package `{full}` ships a Project.config without the published version marker"),
             )
-            .with_hint(e.message.clone())
+            .with_hint(e.message)
         })?;
     std::fs::write(&path, rehydrated).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", path.display()))
@@ -3816,7 +3716,7 @@ fn rehydrate_manifest_version(dir: &Path, full: &str, version: &str) -> Result<(
 
 fn assemble_direct_tree(
     entries: &[ChunkEntry],
-    by_hash: &BTreeMap<String, Vec<u8>>,
+    by_hash: &BTreeMap<String, std::sync::Arc<Vec<u8>>>,
     full: &str,
     version: &str,
 ) -> Result<DirectTree, Diagnostic> {
@@ -3884,7 +3784,7 @@ fn assemble_direct_tree(
         files.insert(path, data);
     }
     feed_capped(&mut hash, &ZEROS, &mut total, full, version)?;
-    Ok(DirectTree { files, dirs, digest: crate::checksum::hex_of(&hash.finish()) })
+    Ok(DirectTree { files, dirs })
 }
 
 fn write_direct_tree(tree: &DirectTree, full: &str, dest: &Path, store_modes: bool) -> Result<(), Diagnostic> {
@@ -4026,7 +3926,7 @@ fn adopt_store_tree(node: &ResolveNode, dest: &Path, base: &str) -> Result<PathB
             Code::E108,
             format!("package `{}` ships a Project.config without the published version marker", node.full),
         )
-        .with_hint(e.message.clone())
+        .with_hint(e.message)
     })?;
     std::fs::write(&path, restamped).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", path.display()))
@@ -4051,7 +3951,44 @@ fn adopt_store_tree(node: &ResolveNode, dest: &Path, base: &str) -> Result<PathB
     canonical_cached(dest)
 }
 
+fn stage_store_tree(node: &ResolveNode, tree: &DirectTree) -> Result<PathBuf, Diagnostic> {
+    let staged = store_pkgs_dir().join(unique_tmp_name("pkg"));
+    let write_outcome = (|| {
+        write_direct_tree(tree, &node.full, &staged, true)?;
+        rehydrate_manifest_version(&staged, &node.full, &node.version)?;
+        std::fs::write(
+            integrity_path(&staged),
+            format!("{}\n{}\n{}\n", node.full, node.version, node.integrity),
+        )
+        .map_err(|e| {
+            Diagnostic::new(
+                Code::E108,
+                format!("cannot write `{}`: {e}", staged.display()),
+            )
+        })?;
+        set_store_file_mode(&integrity_path(&staged));
+        if node.yanked {
+            std::fs::write(yanked_marker_path(&staged), "yanked\n").map_err(|e| {
+                Diagnostic::new(
+                    Code::E108,
+                    format!("cannot write `{}`: {e}", staged.display()),
+                )
+            })?;
+            set_store_file_mode(&yanked_marker_path(&staged));
+        }
+        Ok::<(), Diagnostic>(())
+    })();
+    match write_outcome {
+        Ok(()) => Ok(staged),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged);
+            Err(e)
+        }
+    }
+}
+
 fn install_store_tree(node: &ResolveNode, tree: &DirectTree, base: &str) -> Result<PathBuf, Diagnostic> {
+    maybe_clear_stale_store_tmp();
     let Some(dest) = store_pkg_dir(&node.integrity) else {
         return Err(Diagnostic::new(
             Code::E108,
@@ -4075,21 +4012,7 @@ fn install_store_tree(node: &ResolveNode, tree: &DirectTree, base: &str) -> Resu
         );
     let mut tmp: Option<PathBuf> = None;
     if !adoptable {
-        let staged = parent.join(unique_tmp_name("pkg"));
-        write_direct_tree(tree, &node.full, &staged, true)?;
-        rehydrate_manifest_version(&staged, &node.full, &node.version)?;
-        std::fs::write(integrity_path(&staged), format!("{}\n{}\n{}\n", node.full, node.version, node.integrity))
-            .map_err(|e| {
-                Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", staged.display()))
-            })?;
-        set_store_file_mode(&integrity_path(&staged));
-        if node.yanked {
-            std::fs::write(yanked_marker_path(&staged), "yanked\n").map_err(|e| {
-                Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", staged.display()))
-            })?;
-            set_store_file_mode(&yanked_marker_path(&staged));
-        }
-        tmp = Some(staged);
+        tmp = Some(stage_store_tree(node, tree)?);
     }
     let _guard = install_lock().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = store_hit_for_node(node) {
@@ -4126,23 +4049,7 @@ fn install_store_tree(node: &ResolveNode, tree: &DirectTree, base: &str) -> Resu
     }
     let tmp = match tmp {
         Some(staged) => staged,
-        None => {
-            let staged = parent.join(unique_tmp_name("pkg"));
-            write_direct_tree(tree, &node.full, &staged, true)?;
-            rehydrate_manifest_version(&staged, &node.full, &node.version)?;
-            std::fs::write(integrity_path(&staged), format!("{}\n{}\n{}\n", node.full, node.version, node.integrity))
-                .map_err(|e| {
-                    Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", staged.display()))
-                })?;
-            set_store_file_mode(&integrity_path(&staged));
-            if node.yanked {
-                std::fs::write(yanked_marker_path(&staged), "yanked\n").map_err(|e| {
-                    Diagnostic::new(Code::E108, format!("cannot write `{}`: {e}", staged.display()))
-                })?;
-                set_store_file_mode(&yanked_marker_path(&staged));
-            }
-            staged
-        }
+        None => stage_store_tree(node, tree)?,
     };
     if store_hit_for_node(node).is_some() {
         let _ = std::fs::remove_dir_all(&tmp);
@@ -4219,8 +4126,7 @@ fn ensure_node(
                 Code::E108,
                 format!("registry sent a bad chunk manifest path for `{}@{}`", node.full, node.version),
             )
-        })?
-        .to_string();
+        })?;
     let outer_direct = origin_direct();
     let download = |retry_direct: bool| -> Result<DirectTree, Diagnostic> {
         // The chunk manifest is the generation-sensitive read: a stale edge
@@ -4241,9 +4147,14 @@ fn ensure_node(
         // an entry list from a stale generation still fails into that path
         // instead of silently installing the wrong bytes.
         let inlined = if retry_direct { None } else { node.entries.as_ref() };
-        let entries: Vec<ChunkEntry> = match inlined {
-            Some(entries) => entries.clone(),
-            None => fetch_chunks_manifest(&manifest_url, &node.full, &node.version, manifest_direct, auth)?,
+        let fetched_entries: Vec<ChunkEntry>;
+        let entries: &[ChunkEntry] = match inlined {
+            Some(entries) => entries,
+            None => {
+                fetched_entries =
+                    fetch_chunks_manifest(&manifest_url, &node.full, &node.version, manifest_direct, auth)?;
+                &fetched_entries
+            }
         };
         // A version with no file index is not a broken download: the
         // registry never shipped one. Saying that keeps it apart from the
@@ -4254,16 +4165,16 @@ fn ensure_node(
                 format!("package `{}@{}` ships no file index", node.full, node.version),
             ));
         }
-        let mut uniq: BTreeSet<String> = BTreeSet::new();
-        for entry in &entries {
+        let mut uniq: BTreeSet<&str> = BTreeSet::new();
+        for entry in entries {
             for hash in &entry.chunks {
-                uniq.insert(hash.clone());
+                uniq.insert(hash.as_str());
             }
         }
-        let ordered: Vec<String> = uniq.into_iter().collect();
-        let by_hash = fetch_chunks_parallel(&chunk_base, &ordered, &node.full, &node.version, chunk_direct, share)?;
-        verify_manifest_digest(&entries, node)?;
-        let tree = assemble_direct_tree(&entries, &by_hash, &node.full, &node.version)?;
+        let ordered: Vec<&str> = uniq.into_iter().collect();
+        let by_hash = fetch_chunks_parallel(chunk_base, &ordered, &node.full, &node.version, chunk_direct, share)?;
+        verify_manifest_digest(entries, node)?;
+        let tree = assemble_direct_tree(entries, &by_hash, &node.full, &node.version)?;
         Ok(tree)
     };
     let downloaded = match download(false) {
@@ -4346,7 +4257,7 @@ pub fn ensure_registry_requirements_in(
             "offline mode is set (RNX_OFFLINE)",
         ));
     }
-    let mut by_base: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut by_base: BTreeMap<String, BTreeMap<&str, &str>> = BTreeMap::new();
     for (full, range) in requirements {
         if !is_valid_range(range) {
             return Err(Diagnostic::new(
@@ -4356,18 +4267,25 @@ pub fn ensure_registry_requirements_in(
                 ),
             ));
         }
-        by_base
-            .entry(registry_base_for(full, default_registry, overrides))
-            .or_default()
-            .insert(full.clone(), range.clone());
+        let base = registry_base_for(full, default_registry, overrides);
+        match by_base.get_mut(base.as_str()) {
+            Some(reqs) => {
+                reqs.insert(full.as_str(), range.as_str());
+            }
+            None => {
+                let mut reqs = BTreeMap::new();
+                reqs.insert(full.as_str(), range.as_str());
+                by_base.insert(base, reqs);
+            }
+        }
     }
     let mut out: BTreeMap<String, FetchedPackage> = BTreeMap::new();
     for (base, reqs) in &by_base {
         let auth = registry_auth_for_base(base, default_registry, overrides);
         if registry_unreachable(base) {
-            let pkg = reqs.keys().next().cloned().unwrap_or_default();
+            let pkg = reqs.keys().next().copied().unwrap_or_default();
             return Err(offline_package_error(
-                &pkg,
+                pkg,
                 base,
                 "registry was unreachable earlier in this process",
             ));
@@ -4382,7 +4300,7 @@ pub fn ensure_registry_requirements_in(
             }
         };
         let inline_chunks = discovery.capabilities.iter().any(|c| c == RESOLVE_INLINE_CHUNKS);
-        let mut response = match resolve_requirements(base, reqs, have, inline_chunks, &auth) {
+        let mut response = match resolve_requirements_borrowed(base, reqs, have, inline_chunks, &auth) {
             Ok(found) => found,
             Err(e) => {
                 if is_unreachable_error(&e) {
@@ -4399,10 +4317,10 @@ pub fn ensure_registry_requirements_in(
             }
         }
         let api_base = api_base_for(&response.base, base);
-        let mut nodes: BTreeMap<(String, String), &ResolveNode> = BTreeMap::new();
+        let mut nodes: BTreeMap<(&str, &str), &ResolveNode> = BTreeMap::new();
         for level in &response.levels {
             for node in level {
-                nodes.insert((node.full.clone(), node.version.clone()), node);
+                nodes.insert((node.full.as_str(), node.version.as_str()), node);
             }
         }
         let ordered: Vec<&ResolveNode> = nodes.values().copied().collect();
@@ -4410,7 +4328,7 @@ pub fn ensure_registry_requirements_in(
             (0..ordered.len()).map(|_| std::sync::Mutex::new(None)).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         let width = PACKAGE_FETCH_CONCURRENCY.min(ordered.len().max(1));
-        let share = FetchShare::new(auth.clone());
+        let share = FetchShare::new(&auth);
         std::thread::scope(|s| {
             for _ in 0..width {
                 s.spawn(|| loop {
@@ -4457,7 +4375,7 @@ pub fn ensure_registry_requirements_in(
     Ok(out.into_values().collect())
 }
 
-fn pinned_cache_hit(dir: &Path, _pkg: &str, pin: &str) -> Option<(PathBuf, ProjectConfig, String)> {
+fn pinned_cache_hit(dir: &Path, _pkg: &str, pin: &str) -> Option<(PathBuf, Arc<ProjectConfig>, String)> {
     if !(dir.join(crate::project::MANIFEST_FILE).is_file() && cached_integrity(dir).is_some()) {
         return None;
     }
@@ -4478,7 +4396,7 @@ fn cached_is_withdrawn(dir: &Path) -> bool {
 }
 
 pub(crate) fn note_store_withdrawn(full: &str, version: &str) {
-    for h in store_have() {
+    for h in store_have().iter() {
         if h.full != full || h.version != version {
             continue;
         }
@@ -4495,7 +4413,7 @@ pub(crate) fn note_store_withdrawn(full: &str, version: &str) {
 struct CachedTree {
     version: String,
     dir: PathBuf,
-    cfg: ProjectConfig,
+    cfg: Arc<ProjectConfig>,
     yanked: bool,
     withdrawn: bool,
 }
@@ -4503,7 +4421,7 @@ struct CachedTree {
 fn cached_selection_inventory(pkg: &str) -> Vec<CachedTree> {
     let mut out: Vec<CachedTree> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for h in store_have() {
+    for h in store_have().iter() {
         if h.full != pkg || !seen.insert(h.version.clone()) {
             continue;
         }
@@ -4524,7 +4442,7 @@ fn cached_selection_inventory(pkg: &str) -> Vec<CachedTree> {
 
 #[derive(Debug, Default)]
 pub(crate) struct CachedVerdict {
-    pub pick: Option<(PathBuf, ProjectConfig, String)>,
+    pub pick: Option<(PathBuf, Arc<ProjectConfig>, String)>,
     pub seen: Vec<String>,
     pub engine_blocked: Vec<(String, String)>,
     pub yanked_skipped: Vec<String>,
@@ -4538,43 +4456,42 @@ fn toolchain_version() -> &'static str {
 pub(crate) fn judge_cached(pkg: &str, range: &str) -> CachedVerdict {
     let mut verdict = CachedVerdict::default();
     let trees = cached_selection_inventory(pkg);
-    let mut best: Option<((u64, u64, u64, String), usize)> = None;
-    for (i, tree) in trees.iter().enumerate() {
-        verdict.seen.push(tree.version.clone());
-        let Some(v) = parse_semver(tree.version.trim()) else {
+    let mut best: Option<((u64, u64, u64, String), (PathBuf, Arc<ProjectConfig>, String))> = None;
+    for tree in trees {
+        let CachedTree { version, dir, cfg, yanked, withdrawn } = tree;
+        verdict.seen.push(version.clone());
+        let Some(v) = parse_semver(version.trim()) else {
             continue;
         };
-        if !engine_satisfied(range, &tree.version) {
+        if !engine_satisfied(range, &version) {
             continue;
         }
-        let engine_range = tree.cfg.engine.trim().to_string();
-        if !engine_range.is_empty() && !engine_satisfied(&engine_range, toolchain_version()) {
-            verdict.engine_blocked.push((tree.version.clone(), engine_range));
+        let engine_range = cfg.engine.trim();
+        if !engine_range.is_empty() && !engine_satisfied(engine_range, toolchain_version()) {
+            verdict.engine_blocked.push((version, engine_range.to_string()));
             continue;
         }
-        if tree.withdrawn {
-            verdict.withdrawn_skipped.push(tree.version.clone());
+        if withdrawn {
+            verdict.withdrawn_skipped.push(version);
             continue;
         }
-        if tree.yanked {
-            verdict.yanked_skipped.push(tree.version.clone());
+        if yanked {
+            verdict.yanked_skipped.push(version);
             continue;
         }
-        let key = (v.0, v.1, v.2, v.3.clone());
         let take = match &best {
             None => true,
             Some((bk, _)) => {
-                cmp_semver((key.0, key.1, key.2, key.3.as_str()), (bk.0, bk.1, bk.2, bk.3.as_str()))
+                cmp_semver((v.0, v.1, v.2, v.3.as_str()), (bk.0, bk.1, bk.2, bk.3.as_str()))
                     == std::cmp::Ordering::Greater
             }
         };
         if take {
-            best = Some((key, i));
+            best = Some(((v.0, v.1, v.2, v.3), (dir, cfg, version)));
         }
     }
-    if let Some((_, i)) = best {
-        let tree = &trees[i];
-        verdict.pick = Some((tree.dir.clone(), tree.cfg.clone(), tree.version.clone()));
+    if let Some((_, pick)) = best {
+        verdict.pick = Some(pick);
     }
     verdict
 }
@@ -4615,7 +4532,7 @@ pub fn resolve_registry_package(
     pinned: Option<String>,
     have: &[HaveEntry],
     anchor: Option<&Path>,
-) -> Result<(PathBuf, ProjectConfig, String), Diagnostic> {
+) -> Result<(PathBuf, Arc<ProjectConfig>, String), Diagnostic> {
     if let Some(root) = anchor {
         if let Some(found) = resolve_local_override(pkg, range, pinned.as_deref(), root)? {
             return Ok(found);
@@ -4649,20 +4566,21 @@ pub fn resolve_registry_package(
         }
     }
     let base = registry_base_for(pkg, default_registry, overrides);
-    let requirement = pinned.clone().unwrap_or_else(|| range.to_string());
+    let was_pinned = pinned.is_some();
+    let requirement = pinned.unwrap_or_else(|| range.to_string());
     let mut reqs = BTreeMap::new();
     reqs.insert(pkg.to_string(), requirement);
     match ensure_registry_requirements(&reqs, default_registry, overrides, have) {
         Ok(fetched) => {
-            let found = fetched.iter().find(|f| f.name == pkg).ok_or_else(|| {
+            let found = fetched.into_iter().find(|f| f.name == pkg).ok_or_else(|| {
                 Diagnostic::new(Code::E108, format!("registry resolved no version for package `{pkg}`"))
             })?;
             let cfg = ProjectConfig::load_from_dir(&found.dir)?.ok_or_else(|| {
                 Diagnostic::new(Code::E108, format!("package `{pkg}` has no Project.config"))
             })?;
-            Ok((found.dir.clone(), cfg, found.version.clone()))
+            Ok((found.dir, cfg, found.version))
         }
-        Err(e) if pinned.is_none() && (e.code == Code::E113 || is_fast_fail_offline(&e.message)) => {
+        Err(e) if !was_pinned && (e.code == Code::E113 || is_fast_fail_offline(&e.message)) => {
             let verdict = judge_cached(pkg, range);
             match verdict.pick {
                 Some((dir, cfg, version)) => Ok((dir, cfg, version)),
@@ -4679,25 +4597,25 @@ pub fn fetch_all_registry_deps(
     let manifest = project::load_manifest(scope_root)?.ok_or_else(|| {
         Diagnostic::new(Code::E108, "No file specified and no Project.config found")
     })?;
-    let mut cfgs: Vec<(String, ProjectConfig)> = Vec::new();
+    let mut cfgs: Vec<Arc<ProjectConfig>> = Vec::new();
     match manifest.workspace {
         Some(ws) => {
             let members = project::resolve_workspace_members(scope_root, &ws)?;
-            for (name, (_, cfg)) in members {
-                cfgs.push((name, cfg));
+            for (_, (_, cfg)) in members {
+                cfgs.push(cfg);
             }
         }
         None => {
             let cfg = manifest.project.ok_or_else(|| {
                 Diagnostic::new(Code::E108, "No file specified and no Project.config found")
             })?;
-            cfgs.push((cfg.name.clone(), cfg));
+            cfgs.push(cfg);
         }
     }
-    cfgs.sort_by(|a, b| a.0.cmp(&b.0));
+    cfgs.sort_by(|a, b| a.name.cmp(&b.name));
     let mut have = scan_cache_have();
     let mut out: BTreeMap<String, String> = BTreeMap::new();
-    for (_, cfg) in &cfgs {
+    for cfg in &cfgs {
         let mut reqs: BTreeMap<String, String> = BTreeMap::new();
         for (dep_key, raw_spec) in &cfg.dependencies {
             let rewritten = match raw_spec {
@@ -6170,6 +6088,67 @@ mod tests {
     }
 
     #[test]
+    fn find_store_pkg_falls_back_to_store_have_when_index_is_gone() {
+        let (_guard, _dir) = isolate_cache("storeindexfallback");
+        let (manifest, pairs, digest, _, _) = fixture_tree("@acme/widget", "1.2.0");
+        let node = node_json("@acme/widget", "1.2.0", &digest, false);
+        let server = start_tree(&[node], &manifest, pairs);
+        let cfg = registry_cfg(&server.base);
+        ensure_registry_requirements(
+            &requirements_for("@acme/widget", "1.2.0"),
+            Some(&cfg),
+            &BTreeMap::new(),
+            &[],
+        )
+        .unwrap();
+        let store_dir = store_pkg_dir(&digest).expect("store dir for the manifest digest");
+        assert_eq!(find_store_pkg(&cfg.url, "@acme/widget", "1.2.0"), Some(store_dir.clone()));
+        std::fs::remove_file(store_index_path()).unwrap();
+        assert_eq!(
+            find_store_pkg(&cfg.url, "@acme/widget", "1.2.0"),
+            Some(store_dir.clone()),
+            "store scan finds packages when the index is missing"
+        );
+        assert_eq!(find_cached_package_dir(&cfg.url, "@acme/widget", "1.2.0"), Some(store_dir));
+    }
+
+    #[cfg(unix)]
+    fn set_store_tmp_mtime(path: &Path, when: std::time::SystemTime) {
+        std::fs::File::open(path).unwrap().set_modified(when).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_store_tmp_cleanup_spares_dirs_with_fresh_writes() {
+        let (_guard, _dir) = isolate_cache("store_tmp_sweep");
+        let now = std::time::SystemTime::now();
+        let old = now - STALE_STORE_TMP - std::time::Duration::from_secs(60);
+        let root = store_pkgs_dir();
+
+        let orphan = root.join(".tmp-pkg-dead");
+        std::fs::create_dir_all(&orphan).unwrap();
+        std::fs::write(orphan.join("main.rnx"), b"stale").unwrap();
+        set_store_tmp_mtime(&orphan.join("main.rnx"), old);
+        set_store_tmp_mtime(&orphan, old);
+
+        let live = root.join(".tmp-pkg-live");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("main.rnx"), b"live").unwrap();
+        set_store_tmp_mtime(&live, old);
+
+        let innocent = root.join("a".repeat(64));
+        std::fs::create_dir_all(&innocent).unwrap();
+        std::fs::write(innocent.join("main.rnx"), b"kept").unwrap();
+        set_store_tmp_mtime(&innocent.join("main.rnx"), old);
+        set_store_tmp_mtime(&innocent, old);
+
+        clear_stale_store_tmp();
+        assert!(!orphan.exists(), "orphaned staging tree removed");
+        assert!(live.is_dir(), "staging tree with fresh writes kept");
+        assert!(innocent.is_dir(), "package dirs are never swept");
+    }
+
+    #[test]
     fn store_concurrent_first_use_writes_once() {
         use std::collections::BTreeSet;
         let (_guard, _dir) = isolate_cache("storeconcurrent");
@@ -6490,7 +6469,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn http2_transport_refused_connection_fails_fast_with_one_attempt() {
+    fn builtin_transport_refused_connection_fails_fast_with_one_attempt() {
         struct Counting<'a> {
             inner: &'a dyn RegistryTransport,
             calls: std::sync::Mutex<u32>,
@@ -6506,7 +6485,7 @@ mod tests {
             }
         }
         let (_guard, _dir) = isolate_cache("h2offline");
-        let h2 = H2Transport::new().unwrap();
+        let h2 = StdTransport;
         let fake = Counting { inner: &h2, calls: std::sync::Mutex::new(0) };
         let err =
             http_get_via(&fake, "http://127.0.0.1:9/api/version", "registry discovery", &RegistryAuth::none("http://127.0.0.1:9"))
@@ -6557,7 +6536,7 @@ mod tests {
         }
     }
 
-    fn resolve_offline_float(full: &str, range: &str) -> Result<(PathBuf, ProjectConfig, String), Diagnostic> {
+    fn resolve_offline_float(full: &str, range: &str) -> Result<(PathBuf, Arc<ProjectConfig>, String), Diagnostic> {
         resolve_registry_package(
             full,
             range,
@@ -8484,13 +8463,13 @@ mod tests {
     #[test]
     fn manifest_body_decode_absent_means_identity_bytes() {
         let raw = br#"{"entries": []}"#;
-        assert_eq!(decode_chunk_manifest_body(raw, None, "pkg", "1.0.0").unwrap(), raw);
+        assert_eq!(decode_chunk_manifest_body(raw.to_vec(), None, "pkg", "1.0.0").unwrap(), raw);
         assert_eq!(
-            decode_chunk_manifest_body(raw, Some("identity"), "pkg", "1.0.0").unwrap(),
+            decode_chunk_manifest_body(raw.to_vec(), Some("identity"), "pkg", "1.0.0").unwrap(),
             raw
         );
         assert_eq!(
-            decode_chunk_manifest_body(raw, Some("Identity"), "pkg", "1.0.0").unwrap(),
+            decode_chunk_manifest_body(raw.to_vec(), Some("Identity"), "pkg", "1.0.0").unwrap(),
             raw
         );
     }
@@ -8500,11 +8479,11 @@ mod tests {
         let raw = br#"{"entries": [{"name": "a.rnx", "size": 3, "dir": false, "chunks": ["ab"]}]}"#;
         let gz = crate::gzip::compress_gzip(raw);
         assert_eq!(
-            decode_chunk_manifest_body(&gz, Some("gzip"), "pkg", "1.0.0").unwrap(),
+            decode_chunk_manifest_body(gz.clone(), Some("gzip"), "pkg", "1.0.0").unwrap(),
             raw
         );
         assert_eq!(
-            decode_chunk_manifest_body(&gz, Some("GZIP"), "pkg", "1.0.0").unwrap(),
+            decode_chunk_manifest_body(gz.clone(), Some("GZIP"), "pkg", "1.0.0").unwrap(),
             raw
         );
     }
@@ -8512,7 +8491,7 @@ mod tests {
     #[test]
     fn manifest_body_decode_rejects_corrupt_and_unknown() {
         let bad =
-            decode_chunk_manifest_body(b"not gzip bytes at all!!!!", Some("gzip"), "pkg", "9.9.9")
+            decode_chunk_manifest_body(b"not gzip bytes at all!!!!".to_vec(), Some("gzip"), "pkg", "9.9.9")
                 .unwrap_err();
         assert_eq!(bad.code, Code::E108);
         assert!(bad.message.contains("cannot be decoded"), "{}", bad.message);
@@ -8520,10 +8499,10 @@ mod tests {
         let gz = crate::gzip::compress_gzip(br#"{"entries": []}"#);
         let mut cut = gz.clone();
         cut.truncate(cut.len() / 2);
-        assert!(decode_chunk_manifest_body(&cut, Some("gzip"), "pkg", "1.0.0").is_err());
+        assert!(decode_chunk_manifest_body(cut, Some("gzip"), "pkg", "1.0.0").is_err());
         for enc in ["zstd", "br", "gzip, br", "compress"] {
             let err =
-                decode_chunk_manifest_body(br#"{"entries": []}"#, Some(enc), "pkg", "1.0.0")
+                decode_chunk_manifest_body(br#"{"entries": []}"#.to_vec(), Some(enc), "pkg", "1.0.0")
                     .unwrap_err();
             assert_eq!(err.code, Code::E108);
             assert!(err.message.contains("unsupported content encoding"), "{}", err.message);
@@ -8912,67 +8891,6 @@ mod tests {
         assert_eq!(std::fs::read(fetched[0].dir.join("Project.config")).unwrap(), INTEROP_PC);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn the_http2_transport_speaks_the_registry_protocol() {
-        let node = node_json("test/interop", "1.0.0", &"0".repeat(64), false);
-        let server = MockRegistry::start_encoded(
-            MockConfig {
-                version_spec: 0,
-                capabilities: vec!["tombstones"],
-                resolve_status: 200,
-                resolve_body: resolve_json_static(&[node]),
-                manifest_status: 200,
-                fallback_tarball: Vec::new(),
-                manifest_error: String::new(),
-                manifest_override: None,
-                chunk_override: None,
-            },
-            crate::gzip::compress_gzip(br#"{"entries": []}"#),
-            Some("gzip"),
-        );
-        let transport = H2Transport::new().unwrap();
-
-        let version = transport.get(&format!("{}/api/version", server.base), &RegistryAuth::none(&server.base)).unwrap();
-        assert_eq!(version.status, 200);
-        assert_eq!(version.spec_header.as_deref(), Some("0"));
-        assert!(String::from_utf8_lossy(&version.body).contains("\"spec\": 0"));
-
-        let resolved = transport.post_json(&format!("{}/api/v0/resolve", server.base), "{}", &RegistryAuth::none(&server.base)).unwrap();
-        assert_eq!(resolved.status, 200);
-
-        let manifest = transport
-            .manifest_get(&format!("{}/api/v0/packages/test/interop@1.0.0/chunks", server.base), &RegistryAuth::none(&server.base))
-            .unwrap();
-        assert_eq!(manifest.reply.status, 200);
-        assert_eq!(manifest.content_encoding.as_deref(), Some("gzip"));
-        let decoded = decode_chunk_manifest_body(
-            &manifest.reply.body,
-            manifest.content_encoding.as_deref(),
-            "test/interop",
-            "1.0.0",
-        )
-        .unwrap();
-        assert_eq!(decoded, br#"{"entries": []}"#);
-
-        let mut manifests = 0;
-        for (method, path, headers, _) in server.requests_with_headers() {
-            let asks_gzip = headers.iter().any(|(k, v)| {
-                k.eq_ignore_ascii_case("accept-encoding") && v.trim().eq_ignore_ascii_case("gzip")
-            });
-            let route = path.split('?').next().unwrap_or_default();
-            if method == "GET" && route.ends_with("/chunks") {
-                assert!(asks_gzip, "the chunk manifest read must ask for gzip: {headers:?}");
-                manifests += 1;
-            } else {
-                assert!(
-                    !asks_gzip,
-                    "only the chunk manifest read asks for gzip: {method} {path} {headers:?}"
-                );
-            }
-        }
-        assert_eq!(manifests, 1);
-    }
 
     #[test]
     fn artifact_pin_installs_blobs_and_locks_the_digest() {
@@ -9414,80 +9332,6 @@ mod tests {
         set_auth_var(AUTH_MAIN_VAR, None);
     }
 
-    const TEST_CA_PEM: &str = concat!(
-        "-----BEGIN CERTIFICATE-----\n",
-        "MIIDDTCCAfWgAwIBAgIUdWih3/71Dj74u64DIoGHx0uQ2M8wDQYJKoZIhvcNAQEL\n",
-        "BQAwFjEUMBIGA1UEAwwLcm54LXRlc3QtY2EwHhcNMjYxMDI4MTEzMDI0WhcNMzYx\n",
-        "MDI1MTEzMDI0WjAWMRQwEgYDVQQDDAtybngtdGVzdC1jYTCCASIwDQYJKoZIhvcN\n",
-        "AQEBBQADggEPADCCAQoCggEBAOODVObYvvXch4wJYTAv9Scvoe3rW20NnJUKDa/O\n",
-        "wA5FSEP0Y7rOE6/gZpWqnBWCc1kVINYz8a2kNM6UGNAcF1zHoUjtQPPOvm88XfzQ\n",
-        "fgTvr8/3AFNsznJwHVVZZSdIKsZLTjpGzJkyTU9yYW55LkGTenl+UaKMyWFZ5hm1\n",
-        "5dkrQK5f5wH325PZsKRW5YxWGUHclFjBrWNYB7X1TEWZk8t4yZgEktXR+zrUhJg2\n",
-        "LzPfrRoTAufPGKTPrkbekdxBeIk2D/SrwL8Rebyey8e0YES1bB9YRFmUZLOjZYga\n",
-        "ky46yM1EiXfXSne6MuWFJ7OSWT8q61NmZTA0Lj2ZemCR/qMCAwEAAaNTMFEwHQYD\n",
-        "VR0OBBYEFOuzsfVRBI8xqZRP2TUnbA8IbwkOMB8GA1UdIwQYMBaAFOuzsfVRBI8x\n",
-        "qZRP2TUnbA8IbwkOMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEB\n",
-        "AIPfCBbADPg1bbk5HJ2TS+/V8GA4Rbh3Prjln6TgYwRwkFMY2n+JnGBvqHbId75S\n",
-        "i8uLyJ9EvtvEFJiSTb1hkMFmfsoPRBISmsfpeWyIvrSC44nKbzmx1cv9NTxnHwNU\n",
-        "tyQPbxbvlh4NuPKnHHp5XczO5q8YPti3G/8+NoQHCnERO2YlaSK1EbELhuADVm+p\n",
-        "rUtCl2FbVh2UcdxwRUVEKiLfjTYDDv7BK+1sbWbg72tDPdGbrpqfbq6ZF/hj2GrT\n",
-        "ncPQ8DdSL100p8ZzG0NBMx7zlmCWz16CqbDA4XVYsfdv9fENoiHHCOprjKS9qiNE\n",
-        "Jwx5VbwyD57Lkj+U51L3lJc=\n",
-        "-----END CERTIFICATE-----\n",
-    );
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn auth_ca_cert_loads_and_builds_a_client() {
-        let (_guard, dir) = isolate_cache("authca");
-        let pem_path = dir.join("test-ca.pem");
-        std::fs::write(&pem_path, TEST_CA_PEM).unwrap();
-        let raw = pem_path.to_str().unwrap();
-        let auth = RegistryAuth {
-            base: "https://example.invalid".to_string(),
-            token_env: None,
-            ca_cert: Some(raw.to_string()),
-        };
-        assert!(auth.ca_cert.is_some());
-        load_ca_cert(raw).unwrap();
-        build_registry_client(Some(raw)).unwrap();
-        build_registry_client(None).unwrap();
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn auth_ca_cert_missing_file_is_actionable() {
-        let (_guard, _dir) = isolate_cache("authcamissing");
-        let missing = "/nonexistent-dir-rnx-test/missing-ca.pem";
-        let err = load_ca_cert(missing).unwrap_err();
-        assert_eq!(err.code, Code::E108);
-        assert!(err.message.contains(missing), "{}", err.message);
-        assert!(err.hint.as_deref().unwrap_or_default().contains("ca_cert"), "{err:?}");
-        let err = build_registry_client(Some(missing)).unwrap_err();
-        assert!(err.message.contains(missing), "{}", err.message);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn auth_ca_cert_garbage_is_rejected_without_echo() {
-        let (_guard, dir) = isolate_cache("authcagarbage");
-        for (tag, contents) in [
-            ("plain", "not-a-certificate-rnx-probe-7721"),
-            ("armored", "-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n"),
-        ] {
-            let path = dir.join(format!("{tag}.pem"));
-            std::fs::write(&path, contents).unwrap();
-            let raw = path.to_str().unwrap();
-            let err = load_ca_cert(raw).unwrap_err();
-            assert_eq!(err.code, Code::E108);
-            assert!(err.message.contains(raw), "{tag}: {}", err.message);
-            assert!(!err.message.contains(contents), "{tag}: {}", err.message);
-            assert!(!format!("{err:?}").contains(contents), "{tag}");
-            let err = build_registry_client(Some(raw)).unwrap_err();
-            assert!(err.message.contains(raw), "{tag}: {}", err.message);
-            assert!(!err.message.contains(contents), "{tag}: {}", err.message);
-        }
-    }
 
     #[test]
     fn auth_ca_cert_relative_path_resolves_from_the_working_directory() {

@@ -28,7 +28,11 @@ dependencies: {
     accesskit: { rust: "0.25" },
     accesskit_winit: { rust: "0.34" },
     raw_window_handle: { rust: "0.6", package: "raw-window-handle" },
-    scene: { rust: { path: "wrappers/scene" }, package: "scene" },
+    vello: { rust: "0.11", default_features: false, features: ["wgpu"] },
+    png: { rust: "0.18" },
+    zune_jpeg: { rust: "0.5", package: "zune-jpeg" },
+    resvg: { rust: "0.49", default_features: false },
+    image_webp: { rust: "0.2", package: "image-webp" },
     rfd: { rust: "0.18", features: ["xdg-portal"], default_features: false },
     rodio: { rust: "0.23" },
     nokhwa: { rust: "0.10.11" },
@@ -49,9 +53,13 @@ is rnx code under `src/host/` that calls winit, wgpu, accesskit,
 accesskit_winit, and raw-window-handle through generated wrappers. `rnx lock`
 and `rnx build` generate those wrappers and cache the generated manifests and
 bindings under `.rnx-cache/rust-bridge`. There is no hand-written host crate.
-`wrappers/scene` is the remaining hand-written Rust crate. It decodes the
-display list for the GPU renderer, handles blur and compositing, and depends
-on vello 0.11 in its own `Cargo.toml`. Media calls `rfd`, `rodio`, `nokhwa`,
+The GPU scene renderer is rnx code under `src/host/scene.rnx`. It decodes the
+display list, handles blur and compositing, and calls vello, wgpu, parley,
+png, zune-jpeg, resvg, and image-webp through generated wrappers. `Project.config`
+carries dependency metadata only. Harvest declarations for types and methods
+the generator cannot lower on its own (generic trait methods, field access,
+and small Rust template bodies) live in `src/shims.rnx`; `rnx bridge shim check`
+validates that file. Media calls `rfd`, `rodio`, `nokhwa`,
 and `ffmpeg-next` directly through generated wrappers; there is no media
 wrapper crate. `fontconfig`, `asound`,
 and the FFmpeg libraries are still system libraries linked by the bridge;

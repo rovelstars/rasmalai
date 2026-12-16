@@ -86,26 +86,51 @@ pub(super) fn run_task(
                 let listed = cli::task::list_all_tasks(&registry);
                 list_tasks(&listed);
             } else {
-                let listed = cli::task::list_tasks(&project.config);
+                let listed = cli::task::list_tasks(&*project.config);
                 list_tasks(&listed);
             }
             return;
         }
         Some(task) if watch && !explain => {
-            let root = project.dir.clone();
             println!(
                 "Watching {} for changes. Press Ctrl-C to stop.",
-                root.display()
+                project.dir.display()
             );
+            let mut watcher = match cli::watcher::Watcher::new_tree(&project.dir) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    eprintln!("warning: file watch failed ({e}); falling back to periodic scan");
+                    None
+                }
+            };
+            let options = cli::task::RunOptions::new(allow, force, false);
             loop {
-                let options = cli::task::RunOptions::new(allow.clone(), force, false);
                 if let Err(e) = cli::task::run_task(&project, &task, &options, prefer) {
                     eprintln!("{e}");
                 }
-                let baseline = cli::task::tree_fingerprint(&root);
+                if let Some(w) = watcher.as_mut() {
+                    w.drain();
+                }
+                let baseline = cli::task::tree_fingerprint(&project.dir);
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                    if cli::task::tree_fingerprint(&root) != baseline {
+                    let mut events_changed = false;
+                    let mut watcher_died = false;
+                    match watcher.as_mut() {
+                        Some(w) => {
+                            let started = std::time::Instant::now();
+                            let events = w.poll_set(cli::task::WATCH_SAFETY_INTERVAL);
+                            events_changed = !events.is_empty();
+                            watcher_died = events.is_empty()
+                                && started.elapsed() < cli::task::WATCH_SAFETY_INTERVAL;
+                        }
+                        None => std::thread::sleep(cli::task::WATCH_SAFETY_INTERVAL),
+                    }
+                    if watcher_died {
+                        watcher = None;
+                    }
+                    let fingerprint_changed = !events_changed
+                        && cli::task::tree_fingerprint(&project.dir) != baseline;
+                    if cli::task::watch_should_rerun(events_changed, fingerprint_changed) {
                         println!("Change detected. Rerunning.");
                         break;
                     }

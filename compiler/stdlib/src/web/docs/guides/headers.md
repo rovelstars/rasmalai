@@ -39,8 +39,35 @@ true false
 Every name is folded to lowercase on the way in, so each lookup, update, and
 delete uses the same entry. `get()` returns null when the name is absent and
 `""` when the header exists with an empty value. `keys()` and `values()` keep
-insertion order and align by index. `set()` on an existing name overwrites the
-value without moving it; `delete()` reports whether anything was removed.
+insertion order and align by index. `set()` on an existing name replaces every
+value for it without moving the name; `delete()` reports whether anything was
+removed.
+
+A name can hold several values. `append()` adds one more at the end, `getAll()`
+reads them separately, and `get()` joins them with `", "` as the list form.
+`len()` counts entries, so two appended values count twice, while `keys()`
+still lists the name once. `entries()` gives every `[name, value]` pair in
+insertion order, and a `for` loop over a `Headers` value walks the same pairs.
+This is how repeated header lines survive parsing: a response can carry two
+`Set-Cookie` values and both stay readable with `getAll("set-cookie")`.
+
+```rnx
+import { Headers } from "@std/web";
+
+let h = new Headers();
+h.append("X-Tag", "a");
+h.append("x-tag", "b");
+println!(h.getAll("X-Tag").join(","), h.get("x-tag") ?? "", h.len());
+for pair in h {
+    println!(pair[0], pair[1]);
+}
+```
+
+```text
+a,b a, b 2
+x-tag a
+x-tag b
+```
 
 Build a table from an existing `Map` with `Headers.fromMap()`, or from an
 array of pairs with `Headers.fromPairs()`, which reads the first two elements

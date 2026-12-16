@@ -18,20 +18,21 @@ import {
     fn __rnx_async_reject(reason: String, error: Int): Int,
 } from runtime "core";
 import {
-    fn __rnx_condvar_notify_all(id: Int): Void,
-    fn __rnx_condvar_wait_timeout(cond: Int, mutex: Int, millis: Int): Bool,
     fn __rnx_error_record_release(handle: Int): Int,
     fn __rnx_future_cancel(id: Int): Int,
     fn __rnx_future_poll(id: Int): Int,
     fn __rnx_future_start(pollTask: Int, doneTask: Int, ptr: Int, pollFn: Int, dropFn: Int): Int,
-    fn __rnx_mutex_lock(id: Int): Void,
-    fn __rnx_mutex_unlock(id: Int): Void,
     fn __rnx_sched_after(task: Int, ms: Int, value: Any, err: Int): Int,
     fn __rnx_sched_drain(max: Int): Int,
+    fn __rnx_sched_poke(): Int,
+    fn __rnx_sched_wait_activity(timeoutMs: Int): Int,
     fn __rnx_sched_register(closure: Any): Int,
     fn __rnx_sched_signal(task: Int, value: Any, err: Int): Int,
     fn __rnx_sched_signal_error(task: Int, value: Any, err: Int, error: Int): Int,
+    fn __rnx_sync_evict(id: Int): Void,
+    fn __rnx_sync_atomic_cas(id: Int, expected: Int, newVal: Int): Bool,
     fn __rnx_sync_atomic_fetch_add(id: Int, d: Int): Int,
+    fn __rnx_sync_atomic_get(id: Int): Int,
     fn __rnx_sync_atomic_set(id: Int, value: Int): Void,
 } from runtime "sync";
 
@@ -139,15 +140,15 @@ pub class Promise<T> {
     let _value: T;
     /** Rejection message, read once `_state` is 2. */
     let _reason: String;
-    /** Fulfillment continuations queued while pending. */
+    /** Cleared by generated await code on rejection; never read by this class. */
     let _handlers: Array<fn(T): Void>;
-    /** Rejection continuations queued while pending. */
+    /** Cleared by generated await code on fulfillment; never read by this class. */
     let _rejectHandlers: Array<fn(String): Void>;
-    /** Scheduler task ids for handlers registered while pending. */
+    /** Scheduler task ids for handlers registered while pending, null until the first one registers. */
     let _tasks: Array<Int>;
     /** Native future id bound while pending, 0 once settled. */
     let _futureTask: Int;
-    /** Registry id of the mutex and condvar guarding this promise. */
+    /** Atomic guard cell id for a pending promise, 0 when settled at birth. */
     let _syncId: Int;
     /** Handle of the ingested native error record, 0 when there is none. */
     let _errorHandle: Int;
@@ -159,15 +160,16 @@ pub class Promise<T> {
     * @param state 0 pending, 1 fulfilled, 2 rejected.
     * @param value fulfillment payload.
     * @param reason rejection message.
-    * @param syncId registry id for the guard, from `Promise.freshId()`.
+    * @param syncId atomic guard cell id for a pending promise, 0 when
+    * the promise is settled at birth and never needs a guard.
     */
     init(state: Int, value: T, reason: String, syncId: Int) {
         this._state = state;
         this._value = value;
         this._reason = reason;
-        this._handlers = [];
-        this._rejectHandlers = [];
-        this._tasks = [];
+        this._handlers = null;
+        this._rejectHandlers = null;
+        this._tasks = null;
         this._futureTask = 0;
         this._syncId = syncId;
         this._errorHandle = 0;
@@ -180,6 +182,9 @@ pub class Promise<T> {
     * integer only and adds no object edge to the promise.
     */
     deinit {
+        if this._syncId != 0 {
+            __rnx_sync_evict(this._syncId);
+        }
         if this._futureTask > 0 {
             __rnx_future_cancel(this._futureTask);
         }
@@ -189,15 +194,59 @@ pub class Promise<T> {
         }
     }
 
+    fn _ensureSyncId(): Int {
+        if this._syncId == 0 {
+            this._syncId = Promise.freshId();
+        }
+        return this._syncId;
+    }
+
+    fn _acquireSync(): Bool {
+        if this._syncId == 0 {
+            return true;
+        }
+        while true {
+            if __rnx_sync_atomic_cas(this._syncId, 0, 1) {
+                return true;
+            }
+            if __rnx_sync_atomic_get(this._syncId) == 2 {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn _releaseSync(): Void {
+        if this._syncId != 0 {
+            __rnx_sync_atomic_set(this._syncId, 0);
+        }
+    }
+
+    fn _finishSync(): Void {
+        if this._syncId != 0 {
+            __rnx_sync_atomic_set(this._syncId, 2);
+        }
+    }
+
     /**
-    * Take the next id from the shared counter. Internal: every promise
-    * needs its own mutex and condvar id.
+    * Take the next id from the shared counter. Internal: pending
+    * promises and combinator counters take ids from here; a promise
+    * settled at birth carries id 0 and takes none, so id 0 is never
+    * handed out here.
     * @returns a fresh registry id.
     * @example
     * println!(Promise.freshId() != Promise.freshId());
     */
     static freshId(): Int {
-        return __rnx_sync_atomic_fetch_add(90001, 1);
+        // The 2^40 offset keeps promise guard ids out of the counter
+        // cell's own id and out of the small byId range: at offset 0 the
+        // counter eventually hands out its own cell (90001), whose value
+        // is never 0 or 2, so _acquireSync would spin on it forever.
+        let id = __rnx_sync_atomic_fetch_add(90001, 1);
+        if id == 0 {
+            id = __rnx_sync_atomic_fetch_add(90001, 1);
+        }
+        return id + 1099511627776;
     }
 
     /**
@@ -208,7 +257,7 @@ pub class Promise<T> {
     * println!(Promise.resolve(41).wait().unwrapOr(0));
     */
     static resolve<T>(val: T): Promise<T> {
-        return new Promise<T>(1, val, "", Promise.freshId());
+        return new Promise<T>(1, val, "", 0);
     }
 
     /**
@@ -220,9 +269,7 @@ pub class Promise<T> {
     * println!(Promise.reject<Int>("boom").wait().unwrapOr(0));
     */
     static reject<T>(reason: String): Promise<T> {
-        let p: Promise<T> = new Promise<T>(0, null, "", Promise.freshId());
-        p.rejectWith(reason);
-        return p;
+        return new Promise<T>(2, null, reason, 0);
     }
 
     /**
@@ -287,9 +334,9 @@ pub class Promise<T> {
 
     /**
     * Settle as fulfilled with `val`. Ignored unless the promise is
-    * still pending, so the first settlement wins. Both handler arrays and
-    * the scheduler task array are cleared, so neither can keep a frame
-    * alive after settlement. Registered handlers are posted to the
+     * still pending, so the first settlement wins. The scheduler task
+     * list is cleared, so no task can keep a frame alive after
+     * settlement. Registered handlers are posted to the
     * scheduler after the guard is released, never while holding it.
     * @param val payload for the fulfillment.
     * @example
@@ -298,35 +345,41 @@ pub class Promise<T> {
     * println!(wr.promise.wait().unwrapOr(0));
     */
     fn fulfill(val: T): Void {
-        __rnx_mutex_lock(this._syncId);
-        let st = this._state;
-        let tasks: Array<Int> = [];
-        if st == 0 {
-            this._value = val;
-            this._state = 1;
-            tasks = this._tasks;
-            this._handlers = [];
-            this._rejectHandlers = [];
-            this._tasks = [];
-            this._futureTask = 0;
-            let handle = this._errorHandle;
-            this._errorHandle = 0;
-            if handle > 0 {
-                __rnx_error_record_release(handle);
-            }
-            __rnx_condvar_notify_all(this._syncId);
+        if this._state != 0 {
+            return;
         }
-        __rnx_mutex_unlock(this._syncId);
-        for task in tasks {
-            __rnx_sched_signal(task, val, 0);
+        this._ensureSyncId();
+        if !this._acquireSync() {
+            return;
+        }
+        if this._state != 0 {
+            this._releaseSync();
+            return;
+        }
+        this._value = val;
+        this._state = 1;
+        let tasks: Array<Int> = this._tasks;
+        this._tasks = null;
+        this._futureTask = 0;
+        let handle = this._errorHandle;
+        this._errorHandle = 0;
+        this._finishSync();
+        if handle > 0 {
+            __rnx_error_record_release(handle);
+        }
+        __rnx_sched_poke();
+        if tasks != null {
+            for task in tasks {
+                __rnx_sched_signal(task, val, 0);
+            }
         }
     }
 
     /**
     * Settle as rejected with `reason`. Ignored unless the promise is
-    * still pending, so the first settlement wins. Both handler arrays and
-    * the scheduler task array are cleared, so neither can keep a frame
-    * alive after settlement. Registered handlers are posted to the
+     * still pending, so the first settlement wins. The scheduler task
+     * list is cleared, so no task can keep a frame alive after
+     * settlement. Registered handlers are posted to the
     * scheduler after the guard is released, never while holding it.
     * @param reason message for the rejection.
     * @example
@@ -335,27 +388,33 @@ pub class Promise<T> {
     * println!(wr.promise.wait().unwrapOr(0));
     */
     fn rejectWith(reason: String): Void {
-        __rnx_mutex_lock(this._syncId);
-        let st = this._state;
-        let tasks: Array<Int> = [];
-        if st == 0 {
-            this._reason = reason;
-            this._state = 2;
-            tasks = this._tasks;
-            this._rejectHandlers = [];
-            this._handlers = [];
-            this._tasks = [];
-            this._futureTask = 0;
-            let handle = this._errorHandle;
-            this._errorHandle = 0;
-            if handle > 0 {
-                __rnx_error_record_release(handle);
-            }
-            __rnx_condvar_notify_all(this._syncId);
+        if this._state != 0 {
+            return;
         }
-        __rnx_mutex_unlock(this._syncId);
-        for task in tasks {
-            __rnx_sched_signal(task, reason, 1);
+        this._ensureSyncId();
+        if !this._acquireSync() {
+            return;
+        }
+        if this._state != 0 {
+            this._releaseSync();
+            return;
+        }
+        this._reason = reason;
+        this._state = 2;
+        let tasks: Array<Int> = this._tasks;
+        this._tasks = null;
+        this._futureTask = 0;
+        let handle = this._errorHandle;
+        this._errorHandle = 0;
+        this._finishSync();
+        if handle > 0 {
+            __rnx_error_record_release(handle);
+        }
+        __rnx_sched_poke();
+        if tasks != null {
+            for task in tasks {
+                __rnx_sched_signal(task, reason, 1);
+            }
         }
     }
 
@@ -368,28 +427,41 @@ pub class Promise<T> {
      * @param error positive handle from `rnx_error_ingest`, 0 for none.
      */
     fn rejectForeign(reason: String, error: Int): Void {
-        __rnx_mutex_lock(this._syncId);
-        let st = this._state;
-        let tasks: Array<Int> = [];
-        if st == 0 {
-            this._reason = reason;
-            this._state = 2;
-            this._errorHandle = error;
-            tasks = this._tasks;
-            this._rejectHandlers = [];
-            this._handlers = [];
-            this._tasks = [];
-            this._futureTask = 0;
-            __rnx_condvar_notify_all(this._syncId);
-        } else if error > 0 {
-            __rnx_error_record_release(error);
-        }
-        __rnx_mutex_unlock(this._syncId);
-        for task in tasks {
+        if this._state != 0 {
             if error > 0 {
-                __rnx_sched_signal_error(task, reason, 1, error);
-            } else {
-                __rnx_sched_signal(task, reason, 1);
+                __rnx_error_record_release(error);
+            }
+            return;
+        }
+        this._ensureSyncId();
+        if !this._acquireSync() {
+            if error > 0 {
+                __rnx_error_record_release(error);
+            }
+            return;
+        }
+        if this._state != 0 {
+            this._releaseSync();
+            if error > 0 {
+                __rnx_error_record_release(error);
+            }
+            return;
+        }
+        this._reason = reason;
+        this._state = 2;
+        this._errorHandle = error;
+        let tasks: Array<Int> = this._tasks;
+        this._tasks = null;
+        this._futureTask = 0;
+        this._finishSync();
+        __rnx_sched_poke();
+        if tasks != null {
+            for task in tasks {
+                if error > 0 {
+                    __rnx_sched_signal_error(task, reason, 1, error);
+                } else {
+                    __rnx_sched_signal(task, reason, 1);
+                }
             }
         }
     }
@@ -411,11 +483,17 @@ pub class Promise<T> {
     * wr.promise.bindFuture(987654321);
     */
     fn bindFuture(id: Int): Void {
-        __rnx_mutex_lock(this._syncId);
+        if this._state != 0 {
+            return;
+        }
+        this._ensureSyncId();
+        if !this._acquireSync() {
+            return;
+        }
         if this._state == 0 {
             this._futureTask = id;
         }
-        __rnx_mutex_unlock(this._syncId);
+        this._releaseSync();
     }
 
     /**
@@ -452,29 +530,53 @@ pub class Promise<T> {
     *  wr.resolve(7);
      */
     fn attach(onF: fn(T): Void, onR: fn(String): Void): Void {
-        __rnx_mutex_lock(this._syncId);
-        let st = this._state;
-        let v = this._value;
-        let reason = this._reason;
-        if st == 0 {
-            let dispatch = (payload: Any, flag: Int): Void => {
-                if flag == 0 {
-                    onF(payload)
-                } else {
-                    onR(payload)
+        let settledState = this._state;
+        if settledState == 1 {
+            onF(this._value);
+            return;
+        }
+        if settledState == 2 {
+            onR(this._reason);
+            return;
+        }
+        this._ensureSyncId();
+        if this._acquireSync() {
+            let st = this._state;
+            let v = this._value;
+            let reason = this._reason;
+            if st == 0 {
+                let dispatch = (payload: Any, flag: Int): Void => {
+                    if flag == 0 {
+                        onF(payload)
+                    } else {
+                        onR(payload)
+                    }
+                };
+                let task = __rnx_sched_register(dispatch);
+                if task > 0 {
+                    if this._tasks == null {
+                        this._tasks = [];
+                    }
+                    this._tasks.push(task);
                 }
-            };
-            let task = __rnx_sched_register(dispatch);
-            if task > 0 {
-                this._tasks.push(task);
+                this._releaseSync();
+                return;
             }
+            this._releaseSync();
+            if st == 1 {
+                onF(v);
+            }
+            if st == 2 {
+                onR(reason);
+            }
+            return;
         }
-        __rnx_mutex_unlock(this._syncId);
-        if st == 1 {
-            onF(v);
+        let racedState = this._state;
+        if racedState == 1 {
+            onF(this._value);
         }
-        if st == 2 {
-            onR(reason);
+        if racedState == 2 {
+            onR(this._reason);
         }
     }
 
@@ -581,25 +683,25 @@ pub class Promise<T> {
     *  println!(r.unwrap());
      */
     fn wait(): Result<T, String> {
+        if this._state == 1 {
+            return Result.Ok(this._value);
+        }
+        if this._state == 2 {
+            return Result.Err(this._reason);
+        }
         let done = false;
         let out: Result<T, String> = Result.Err("");
         while !done {
             __rnx_sched_drain(64);
-            __rnx_mutex_lock(this._syncId);
             let st = this._state;
-            if st != 0 {
-                let v = this._value;
-                let reason = this._reason;
-                __rnx_mutex_unlock(this._syncId);
-                if st == 1 {
-                    out = Result.Ok(v);
-                } else {
-                    out = Result.Err(reason);
-                }
+            if st == 1 {
+                out = Result.Ok(this._value);
+                done = true;
+            } else if st == 2 {
+                out = Result.Err(this._reason);
                 done = true;
             } else {
-                __rnx_condvar_wait_timeout(this._syncId, this._syncId, 10);
-                __rnx_mutex_unlock(this._syncId);
+                __rnx_sched_wait_activity(1);
             }
         }
         return out;

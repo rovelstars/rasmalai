@@ -1,0 +1,2724 @@
+//! HTTP/1.1 protocol plumbing for servers.
+//!
+//! `@std/webserver` holds the part of a server that works on wire
+//! bytes and core values, with no routing opinions of its own.
+//! `HttpRequestParser` turns bytes into a core `@std/web` `Request`
+//! one feed at a time, and `serializeResponse()` turns a core
+//! `Response` back into wire bytes, so framing, keep-alive, and
+//! malformed-request answers are testable with no socket open.
+//! `Server` binds those pieces to `@std/net` when a program wants a
+//! listener: one accept task and one handler task per connection,
+//! socket reads and writes bound to reactor completions, never a
+//! thread per connection. Importing this package opens no socket;
+//! only `Server.listen` binds one, and a project that calls it needs
+//! the `net` capability, the same grant a `fetch` call needs today.
+//!
+//! Handlers have one shape, `fn(Request): Promise<Response>`. The
+//! listener calls the handler once per parsed request and writes
+//! the returned `Response`. A handler that throws or rejects gets a
+//! `500` response with an empty body; `invokeHandler` applies that
+//! rule to any handler value, and the listener applies it per
+//! request, so handler failures never reach the socket loop and
+//! the connection stays usable when keep-alive allows it.
+//!
+//! Routing is not in this package. A handler can branch on
+//! `req.url.pathname()` with plain `if` statements and can build
+//! each answer as a plain `Response` value. Route tables, pattern matching,
+//! middleware, and response-construction helpers belong in
+//! third-party packages built on the handler shape above.
+//!
+//! This package depends on the `@std/web` core types and does not
+//! fork them: requests and responses are the core `Request` and
+//! `Response`. It also does not invent a body-stream or
+//! protocol-switching layer beside the core. `Upgrade` requests
+//! parse like any other request and the parser result reports the
+//! protocol; switching protocols after the handler answers is not
+//! done here.
+
+import {
+    Request,
+    Response,
+    Headers,
+    ByteStream,
+    ByteSink,
+    AbortController,
+    AbortSignal,
+    lowerAscii,
+    statusFromCode,
+    statusReason
+} from "@std/web";
+import {
+    TcpListener,
+    TcpStream
+} from "@std/net";
+import {
+    Thread
+} from "@std/sync";
+import {
+    ByteBuffer
+} from "@std/bytes";
+import {
+    Clock
+} from "@std/time";
+
+/**
+ * Call one async handler and settle with its response. A handler that
+ * throws before returning its promise, or whose promise rejects, gets
+ * a `500` with an empty body. The listener calls this once per
+ * request, so handler failures never reach the socket loop.
+ * @param handler handler to call.
+ * @param req incoming request.
+ * @returns promise for the handler response, or the `500` answer.
+ * @example
+ * import { invokeHandler } from "@std/webserver";
+ * import { Headers, Request, Response } from "@std/web";
+ *
+ * async fn greet(req: Request): Promise<Response> {
+ *     return new Response(200, "OK", Headers.fromPairs([["Content-Type", "text/plain"]]), "hi " + req.url.pathname());
+ * }
+ * let res = await invokeHandler((req: Request): Promise<Response> => greet(req), new Request("GET", "/ada"));
+ * println!(res.status, res.text());
+ */
+fn invokeHandler(handler: fn(Request): Promise<Response>, req: Request): Promise<Response> {
+    let wr = Promise.withResolvers<Response>();
+    try {
+        let hp: Promise<Response> = handler(req);
+        hp.attach((res: Response): Void => wr.resolve(res), (e: String): Void => wr.resolve(new Response(500, "Internal Server Error", new Headers(), "")));
+    } catch (e) {
+        wr.resolve(new Response(500, "Internal Server Error", new Headers(), ""));
+    }
+    return wr.promise;
+}
+
+/**
+* Server policy: the timeouts and bounds the listener and the request
+* parser enforce. One `ServerOptions` value configures both, so a
+* test can shrink every bound at once and a deployment can raise the
+* ones it needs without touching handler code.
+*
+* Defaults, all in milliseconds where they name a duration:
+* `headTimeoutMs` 10000, the total budget from the first byte of a
+* request head to its blank line, counted from connection open for
+* the first request and from the previous response for later ones.
+* `bodyTimeoutMs` 30000, the longest idle gap between body chunks.
+* `keepAliveTimeoutMs` 5000, how long an idle kept-alive connection
+* waits for the next request before the server closes it.
+* `maxHeadBytes` 16384, the largest request head accepted; larger
+* heads get a `431`. `maxBodyBytes` 1048576, the largest request
+* body the parser materializes into a `Request`; larger bodies get
+* a `413`. `maxConnections` 1024, accepted sockets held at once;
+* extra connections are closed as soon as they are accepted.
+* `keepAlive` true allows connection reuse. `chunkedResponses`
+* false frames responses with `Content-Length`; true frames them
+* chunked. `shutdownGraceMs` 5000 is how long `serve()` lets
+* in-flight requests finish after `shutdown()` before closing
+* their sockets.
+*
+* `streamRequestBodies` false keeps the default request shape:
+* the parser hands the handler a finished body in `body` and
+* `raw`. Set it true and the parser hands over the request at
+* the head, with the body still arriving on `bodyStream()` under
+* the same size cap and body idle timeout; handlers in that mode
+* read the body with the promise readers or `bodyStream()`, not
+* the `body` field. `streamChunkCapacity` 16 bounds how many
+* body chunks the stream queue holds ahead of the reader.
+*
+* A timeout of `0` or less disables that deadline. A negative size
+* cap is treated as `0`. Fields are plain values, set them after
+* construction: `let o = new ServerOptions(); o.headTimeoutMs = 2000;`
+* @example
+* import { ServerOptions } from "@std/webserver";
+*
+* let o = new ServerOptions();
+* println!(o.headTimeoutMs, o.bodyTimeoutMs, o.maxBodyBytes, o.keepAlive);
+*/
+class ServerOptions {
+    /** Total head budget in milliseconds; `0` or less disables it. */
+    let headTimeoutMs: Int;
+    /** Idle budget between body chunks in milliseconds; `0` or less disables it. */
+    let bodyTimeoutMs: Int;
+    /** Idle budget between keep-alive requests in milliseconds; `0` or less disables it. */
+    let keepAliveTimeoutMs: Int;
+    /** Largest request head in bytes before a `431` answer. */
+    let maxHeadBytes: Int;
+    /** Largest materialized request body in bytes before a `413` answer. */
+    let maxBodyBytes: Int;
+    /** Largest number of connections held at once; `0` or less means no bound. */
+    let maxConnections: Int;
+    /** Allow connection reuse when the request version permits it. */
+    let keepAlive: Bool;
+    /** Frame responses chunked instead of with `Content-Length`. */
+    let chunkedResponses: Bool;
+    /** Milliseconds `serve()` waits for in-flight work at shutdown. */
+    let shutdownGraceMs: Int;
+    /** Hand requests to handlers at the head with a live body stream. */
+    let streamRequestBodies: Bool;
+    /** Queued chunk bound for a streaming request body stream. */
+    let streamChunkCapacity: Int;
+    /**
+    * Accept loops sharing one address through SO_REUSEPORT. `1` (the
+    * default) is one loop on the calling thread. Larger values need
+    * `Server.listen`: each extra loop binds its own reuse-port
+    * listener on the same address and runs on its own thread, so the
+    * handler runs concurrently and any state it shares across
+    * requests must be synchronized by the handler itself.
+    */
+    let workers: Int;
+
+    /**
+    * Options with the defaults listed on the class.
+    * @example
+    * import { ServerOptions } from "@std/webserver";
+    *
+    * println!(new ServerOptions().keepAliveTimeoutMs);
+    */
+    init() {
+        this.headTimeoutMs = 10000;
+        this.bodyTimeoutMs = 30000;
+        this.keepAliveTimeoutMs = 5000;
+        this.maxHeadBytes = 16384;
+        this.maxBodyBytes = 1048576;
+        this.maxConnections = 1024;
+        this.keepAlive = true;
+        this.chunkedResponses = false;
+        this.shutdownGraceMs = 5000;
+        this.streamRequestBodies = false;
+        this.streamChunkCapacity = 16;
+        this.workers = 1;
+    }
+}
+
+/**
+* What one `HttpRequestParser.feed()` call decided. `NeedMore` means
+* the buffered bytes are a partial request so far. `WantContinue`
+* means the head is complete, the client asked for `100-continue`,
+* and the body has not finished arriving: the caller writes the
+* interim response, then keeps feeding. `Done` carries the parsed
+* `Request`. `Error` carries the status the caller answers with
+* before closing: `400` for a malformed head or body framing, `413`
+* when the body passes `maxBodyBytes`, `431` when the head passes
+* `maxHeadBytes`, `501` for a `Transfer-Encoding` this server does
+* not decode, and `505` for a version that is not HTTP/1.0 or 1.1.
+*/
+enum ParseState {
+    /** More bytes are needed before the request is decided. */
+    NeedMore,
+    /** Head complete; send `100 Continue` before reading the body. */
+    WantContinue,
+    /** One complete request is in the result. */
+    Done,
+    /**
+    * Head complete in streaming mode; the request is in the
+    * result with its body still arriving on its stream. Later
+    * feeds answer `NeedMore` until `bodyComplete()` is true.
+    */
+    HeadDone,
+    /** The message is malformed; answer `errorStatus` and close. */
+    Error
+}
+
+/**
+* The outcome of feeding bytes to an `HttpRequestParser`. Exactly
+* one payload is meaningful per state: `request`, `keepAlive`,
+* `http10`, and the upgrade fields on `Done`; `errorStatus` on
+* `Error`. Build results with the parser, not by hand.
+* @example
+* import { HttpRequestParser, ParseState } from "@std/webserver";
+* import { ByteBuffer } from "@std/bytes";
+*
+* let p = new HttpRequestParser();
+* let r = p.feed(ByteBuffer.fromString("GET /ping HTTP/1.1\u{D}\nHost: x\u{D}\n\u{D}\n"), 0, 31);
+* println!(r.state == ParseState.Done, r.request?.method ?? "none");
+*/
+class ParseResult {
+    /** What the parser decided on this feed. */
+    let state: ParseState;
+    /** The parsed request; set only on `Done`. */
+    let request: Request?;
+    /** Whether the connection may carry another request after this one. */
+    let keepAlive: Bool;
+    /** True when the request line said HTTP/1.0. */
+    let http10: Bool;
+    /** True when the request carried an `Upgrade` header. */
+    let isUpgrade: Bool;
+    /** The `Upgrade` header value, trimmed; `""` when absent. */
+    let upgradeProtocol: String;
+    /** Answer status for a malformed message; set only on `Error`. */
+    let errorStatus: Int;
+
+    /**
+    * Build a result from its parts. The parser uses this; programs
+    * read the fields instead.
+    * @param state parser decision.
+    * @param request parsed request, or `null` unless `Done`.
+    * @param keepAlive connection reuse verdict for `Done`.
+    * @param http10 HTTP/1.0 flag for `Done`.
+    * @param isUpgrade upgrade flag for `Done`.
+    * @param upgradeProtocol `Upgrade` value for `Done`.
+    * @param errorStatus answer status for `Error`.
+    * @example
+    * import { ParseResult, ParseState } from "@std/webserver";
+    *
+    * let r = ParseResult.error(400);
+    * println!(r.state == ParseState.Error, r.errorStatus);
+    */
+    init(state: ParseState, request: Request?, keepAlive: Bool, http10: Bool, isUpgrade: Bool, upgradeProtocol: String, errorStatus: Int) {
+        this.state = state;
+        this.request = request;
+        this.keepAlive = keepAlive;
+        this.http10 = http10;
+        this.isUpgrade = isUpgrade;
+        this.upgradeProtocol = upgradeProtocol;
+        this.errorStatus = errorStatus;
+    }
+
+    /**
+    * `NeedMore` result: the message is still arriving.
+    * @returns result asking for more bytes.
+    * @example
+    * import { ParseResult, ParseState } from "@std/webserver";
+    *
+    * println!(ParseResult.needMore().state == ParseState.NeedMore);
+    */
+    static fn needMore(): ParseResult {
+        return new ParseResult(ParseState.NeedMore, null, false, false, false, "", 0);
+    }
+
+    /**
+    * `WantContinue` result: send the interim `100` response, then
+    * keep feeding body bytes.
+    * @returns result asking for the interim response.
+    * @example
+    * import { ParseResult, ParseState } from "@std/webserver";
+    *
+    * println!(ParseResult.wantContinue().state == ParseState.WantContinue);
+    */
+    static fn wantContinue(): ParseResult {
+        return new ParseResult(ParseState.WantContinue, null, false, false, false, "", 0);
+    }
+
+    /**
+    * `Done` result carrying one parsed request.
+    * @param request parsed request.
+    * @param keepAlive connection reuse verdict.
+    * @param http10 HTTP/1.0 flag.
+    * @param upgradeProtocol `Upgrade` value, `""` when absent.
+    * @returns completed result.
+    * @example
+    * import { ParseResult, ParseState } from "@std/webserver";
+    * import { Request } from "@std/web";
+    *
+    * let r = ParseResult.done(new Request("GET", "/ping"), true, false, "");
+    * println!(r.state == ParseState.Done, r.keepAlive, r.isUpgrade);
+    */
+    static fn done(request: Request, keepAlive: Bool, http10: Bool, upgradeProtocol: String): ParseResult {
+        return new ParseResult(ParseState.Done, request, keepAlive, http10, upgradeProtocol != "", upgradeProtocol, 0);
+    }
+
+    /**
+    * `HeadDone` result carrying a streaming request whose body
+    * is still arriving. Streaming mode only; see
+    * `HttpRequestParser`.
+    * @param request streaming request.
+    * @param keepAlive connection reuse verdict for the head.
+    * @param http10 HTTP/1.0 flag.
+    * @param upgradeProtocol `Upgrade` value, `""` when absent.
+    * @returns head-complete result.
+    * @example
+    * import { ParseResult, ParseState } from "@std/webserver";
+    * import { Request } from "@std/web";
+    *
+    * let r = ParseResult.headDone(new Request("GET", "/ping"), true, false, "");
+    * println!(r.state == ParseState.HeadDone, r.keepAlive);
+    */
+    static fn headDone(request: Request, keepAlive: Bool, http10: Bool, upgradeProtocol: String): ParseResult {
+        return new ParseResult(ParseState.HeadDone, request, keepAlive, http10, upgradeProtocol != "", upgradeProtocol, 0);
+    }
+
+    /**
+    * `Error` result carrying the answer status.
+    * @param status status to answer with, such as `400`.
+    * @returns error result.
+    * @example
+    * import { ParseResult, ParseState } from "@std/webserver";
+    *
+    * println!(ParseResult.error(431).errorStatus);
+    */
+    static fn error(status: Int): ParseResult {
+        return new ParseResult(ParseState.Error, null, false, false, false, "", status);
+    }
+}
+
+private fn isTokenChar(c: Int): Bool {
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+        return true;
+    }
+    if c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 {
+        return true;
+    }
+    if c == 94 || c == 95 || c == 96 || c == 124 || c == 126 {
+        return true;
+    }
+    return false;
+}
+
+private fn validToken(s: String): Bool {
+    if s.length() == 0 {
+        return false;
+    }
+    let i = 0;
+    while i < s.length() {
+        if !isTokenChar(s.charCodeAt(i)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+private fn trimOws(s: String): String {
+    let start = 0;
+    let end = s.length();
+    while start < end {
+        let c = s.charCodeAt(start);
+        if c != 32 && c != 9 {
+            break;
+        }
+        start = start + 1;
+    }
+    while end > start {
+        let c = s.charCodeAt(end - 1);
+        if c != 32 && c != 9 {
+            break;
+        }
+        end = end - 1;
+    }
+    if start == 0 && end == s.length() {
+        return s;
+    }
+    return s.slice(start, end);
+}
+
+private fn parseDecimalCap(s: String): Int {
+    if s.length() == 0 {
+        return -1;
+    }
+    let v = 0;
+    let over = false;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        if !over {
+            v = v * 10 + (c - 48);
+            if v > 1000000000000000 {
+                over = true;
+            }
+        }
+        i = i + 1;
+    }
+    if over {
+        return -2;
+    }
+    return v;
+}
+
+private fn parseHexCap(s: String): Int {
+    if s.length() == 0 {
+        return -1;
+    }
+    let v = 0;
+    let over = false;
+    let i = 0;
+    while i < s.length() {
+        let c = s.charCodeAt(i);
+        let d = -1;
+        if c >= 48 && c <= 57 {
+            d = c - 48;
+        } else if c >= 97 && c <= 102 {
+            d = c - 87;
+        } else if c >= 65 && c <= 70 {
+            d = c - 55;
+        }
+        if d < 0 {
+            return -1;
+        }
+        if !over {
+            v = v * 16 + d;
+            if v > 1000000000000000 {
+                over = true;
+            }
+        }
+        i = i + 1;
+    }
+    if over {
+        return -2;
+    }
+    return v;
+}
+
+private fn splitTrimmed(value: String): Array<String> {
+    let parts = value.split(",");
+    let out: Array<String> = [];
+    let i = 0;
+    while i < parts.length() {
+        out.push(trimOws(parts[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+private fn valuesContainToken(values: Array<String>, token: String): Bool {
+    let i = 0;
+    while i < values.length() {
+        let parts = splitTrimmed(values[i]);
+        let j = 0;
+        while j < parts.length() {
+            if lowerAscii(parts[j]) == token {
+                return true;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+private fn findByte(bytes: Array<Int>, byte: Int, startAt: Int): Int {
+    let i = startAt;
+    while i < bytes.length() {
+        if bytes[i] == byte {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+private fn sliceBytes(bytes: Array<Int>, start: Int, end: Int): Array<Int> {
+    let lo = start;
+    if lo < 0 {
+        lo = 0;
+    }
+    let hi = end;
+    if hi > bytes.length() {
+        hi = bytes.length();
+    }
+    if hi < lo {
+        hi = lo;
+    }
+    let out: Array<Int> = [];
+    let i = lo;
+    while i < hi {
+        out.push(bytes[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+private fn appendBytes(dst: Array<Int>, src: Array<Int>) {
+    let i = 0;
+    while i < src.length() {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+private fn decodeBytes(bytes: Array<Int>, start: Int, end: Int): String {
+    let b = ByteBuffer.fromArray(sliceBytes(bytes, start, end));
+    return b.readString(0, b.length());
+}
+
+private fn findHeadEnd(bytes: Array<Int>): Int {
+    let pos = 0;
+    while pos < bytes.length() {
+        let lf = findByte(bytes, 10, pos);
+        if lf == -1 {
+            return -1;
+        }
+        let lineEnd = lf;
+        if lineEnd > pos && bytes[lineEnd - 1] == 13 {
+            lineEnd = lineEnd - 1;
+        }
+        if lineEnd == pos {
+            return lf + 1;
+        }
+        pos = lf + 1;
+    }
+    return -1;
+}
+
+private fn stripCr(line: String): String {
+    if line.length() > 0 && line.charCodeAt(line.length() - 1) == 13 {
+        return line.slice(0, line.length() - 1);
+    }
+    return line;
+}
+
+/**
+* Incremental HTTP/1.1 request parser. Feed socket bytes as they
+* arrive; each `feed()` answers `NeedMore`, `WantContinue`, `Done`,
+* `HeadDone` (streaming mode), or `Error`. One parser serves one
+* connection: after a `Done` result, or after `bodyComplete()` in
+* streaming mode, the parser keeps pipelined bytes it holds, so
+* the caller calls `beginRequest()` for the next request signal and
+* feeds again (an empty feed replays the buffered bytes) before
+* reading more from the socket.
+*
+* The head is the request line plus header lines up to the blank
+* line. Lines may end in CRLF or a bare LF, and leading empty lines
+* before the request line are skipped. The method and header names
+* must be tokens; a header line starting with space or tab, a space
+* before the colon, an empty target, and control bytes in header
+* values are all `400`. The body is framed by `Content-Length` or
+* by chunked `Transfer-Encoding` (extensions after `;` on chunk
+* sizes and trailer lines are consumed and ignored). Both framings
+* together are `400`, as are differing duplicate `Content-Length`
+* values. A body with neither framing has length zero. HTTP/1.0
+* and HTTP/1.1 are accepted; another `HTTP/` version is `505` and
+* anything else in the version slot is `400`.
+*
+* The parser bounds itself with the `ServerOptions` it was built
+* with: a head past `maxHeadBytes` is `431`, a body past
+* `maxBodyBytes` is `413`. The finished `Request` carries the body
+* text in `body` and the exact bytes in `raw`, so `bytes()` stays
+* exact for binary bodies even when the text is lossy. The request
+* URL is absolute when the target is absolute-form, and built from
+* the `Host` header plus an origin-form target otherwise.
+* `Upgrade` requests parse like any other request; `Done` reports
+* the protocol in `upgradeProtocol`. Switching protocols after the
+* handler answers is not done by this package yet. Setting
+* `autoContinue` turns the `WantContinue` answer into `NeedMore`
+* plus a pending flag readable with `takeInterim()`, which is how
+* the listener writes the interim response from its read loop
+* without a separate parser state in the hot path.
+*
+* With `streamRequestBodies` set in the options, the feed that
+* completes the head answers `HeadDone` with a request whose
+* `bodyStream()` is live, and later feeds push each body piece
+* into that stream, answering `NeedMore` until the framing
+* completes; then `bodyComplete()` is true and the stream is
+* closed, and feeds answer `NeedMore` until `beginRequest()`.
+* A parse error or a cap failure cancels the stream and
+* `bodyFailed()` reads true; an embedding transport that ends a
+* body early calls `cancelBody()`. In this mode the interim
+* flag is set instead of a `WantContinue` answer, and repeated
+* header lines (including `Set-Cookie`) keep every value in the
+* request headers. A second `Host` header is `400`, and an
+* `Expect` value other than `100-continue` is `417`.
+* @example
+* import { HttpRequestParser, ParseState } from "@std/webserver";
+* import { ByteBuffer } from "@std/bytes";
+*
+* let p = new HttpRequestParser();
+* let wire = "POST /echo HTTP/1.1\u{D}\nHost: x\u{D}\nContent-Length: 5\u{D}\n\u{D}\nhello";
+* let r = p.feed(ByteBuffer.fromString(wire), 0, wire.length());
+* println!(r.state == ParseState.Done, r.request?.body ?? "none");
+*/
+class HttpRequestParser {
+    /** Bounds enforced while parsing. */
+    let options: ServerOptions;
+    /** Abort signal stamped on the next completed request. */
+    let signal: AbortSignal?;
+    let buf: Array<Int>;
+    let headDone: Bool;
+    let method: String;
+    let target: String;
+    let hostVal: String;
+    let http10: Bool;
+    let headers: Headers;
+    let chunked: Bool;
+    let clRemaining: Int;
+    let bodyBytes: Array<Int>;
+    let expectContinue: Bool;
+    let continueSent: Bool;
+    let autoContinue: Bool;
+    let interimPending: Bool;
+    let keepNow: Bool;
+    let upgradeVal: String;
+    let chunkPhase: Int;
+    let chunkRemaining: Int;
+    let bodyDelivered: Int;
+    let bodyStream: ByteStream?;
+    let bodySink: ByteSink?;
+    let pendingRequest: Request?;
+    let headIssued: Bool;
+    let bodyDoneFlag: Bool;
+    let bodyFailedFlag: Bool;
+    let streamStarted: Bool;
+    let streamWriterDone: Bool;
+    let streamEffectiveKeep: Bool;
+    let streamBodyError: Int;
+    let streamSocketDead: Bool;
+    let streamEarlyClose: Bool;
+
+    /**
+    * Parser bound by `options`, stamping `signal` on each completed
+    * request. Both may be omitted: default options and a fresh
+    * signal per request.
+    * @param options size bounds, defaults when `null`.
+    * @param signal abort signal for the first request, fresh when `null`.
+    * @example
+    * import { HttpRequestParser, ServerOptions } from "@std/webserver";
+    *
+    * let o = new ServerOptions();
+    * o.maxBodyBytes = 64;
+    * let p = new HttpRequestParser(o);
+    * println!(p.hasBuffered(), p.phase());
+    */
+    init(options: ServerOptions? = null, signal: AbortSignal? = null) {
+        this.options = options ?? new ServerOptions();
+        this.signal = signal;
+        this.buf = [];
+        this.headDone = false;
+        this.method = "";
+        this.target = "";
+        this.hostVal = "";
+        this.http10 = false;
+        this.headers = new Headers();
+        this.chunked = false;
+        this.clRemaining = 0;
+        this.bodyBytes = [];
+        this.expectContinue = false;
+        this.continueSent = false;
+        this.autoContinue = false;
+        this.interimPending = false;
+        this.keepNow = true;
+        this.upgradeVal = "";
+        this.chunkPhase = 0;
+        this.chunkRemaining = 0;
+        this.bodyDelivered = 0;
+        this.streamStarted = false;
+        this.streamWriterDone = false;
+        this.streamEffectiveKeep = false;
+        this.streamBodyError = 0;
+        this.streamSocketDead = false;
+        this.streamEarlyClose = false;
+        this.bodyStream = null;
+        this.bodySink = null;
+        this.pendingRequest = null;
+        this.headIssued = false;
+        this.bodyDoneFlag = false;
+        this.bodyFailedFlag = false;
+    }
+
+
+    /**
+    * Take the pending interim response flag set by automatic
+    * continue handling. True once per `100-continue` head, then
+    * false until the next request asks. The listener sets
+    * `autoContinue` before feeding and writes the interim response
+    * when this answers true.
+    * @returns true when an interim `100` response is due.
+    * @example
+    * import { HttpRequestParser } from "@std/webserver";
+    *
+    * println!(new HttpRequestParser().takeInterim());
+    */
+    fn takeInterim(): Bool {
+        let pending = this.interimPending;
+        this.interimPending = false;
+        return pending;
+    }
+
+    /**
+    * Append bytes and parse as far as they go. An out-of-range
+    * window is clamped to the buffer. Feed an empty window to
+    * replay buffered pipelined bytes after a `Done` result.
+    * @param data source bytes.
+    * @param off first byte of the window.
+    * @param len window length.
+    * @returns what the parser decided with the bytes it now holds.
+    * @example
+    * import { HttpRequestParser, ParseState } from "@std/webserver";
+    * import { ByteBuffer } from "@std/bytes";
+    *
+    * let p = new HttpRequestParser();
+    * let wire = "GET /ping HTTP/1.1\u{D}\nHost: x\u{D}\n\u{D}\n";
+    * let early = p.feed(ByteBuffer.fromString(wire.slice(0, 10)), 0, 10);
+    * let r = p.feed(ByteBuffer.fromString(wire.slice(10, wire.length())), 0, wire.length() - 10);
+    * println!(early.state == ParseState.NeedMore, r.state == ParseState.Done);
+    */
+    fn feed(data: ByteBuffer, off: Int, len: Int): ParseResult {
+        let start = off;
+        if start < 0 {
+            start = 0;
+        }
+        if start > data.length() {
+            start = data.length();
+        }
+        let count = len;
+        if count < 0 {
+            count = 0;
+        }
+        if count > data.length() - start {
+            count = data.length() - start;
+        }
+        let i = start;
+        let stop = start + count;
+        if count > 0 && this.buf.length() == 0 {
+            this.buf = data.slice(start, stop).toArray();
+        } else {
+            while i < stop {
+                this.buf.push(data.readUInt8(i));
+                i = i + 1;
+            }
+        }
+        return this.pump();
+    }
+
+    /**
+    * Bytes buffered past the last completed request. True means a
+    * pipelined request may already be parseable with no new input.
+    * @returns true when undecoded bytes remain.
+    * @example
+    * import { HttpRequestParser } from "@std/webserver";
+    * import { ByteBuffer } from "@std/bytes";
+    *
+    * let p = new HttpRequestParser();
+    * println!(p.hasBuffered());
+    */
+    fn hasBuffered(): Bool {
+        return this.buf.length() > 0;
+    }
+
+    /**
+    * Where the current message stands: `0` between requests with
+    * nothing buffered, `1` inside a head, `2` inside a body. The
+    * listener picks its read deadline from this.
+    * @returns parse phase, `0`, `1`, or `2`.
+    * @example
+    * import { HttpRequestParser } from "@std/webserver";
+    *
+    * println!(new HttpRequestParser().phase());
+    */
+    fn phase(): Int {
+        if this.streamingEnabled() && this.bodyDoneFlag {
+            if this.buf.length() > 0 {
+                return 1;
+            }
+            return 0;
+        }
+        if this.headDone {
+            return 2;
+        }
+        if this.buf.length() > 0 {
+            return 1;
+        }
+        return 0;
+    }
+
+    /**
+    * Streaming mode only: true once the current request body has
+    * been framed in full and its stream closed. Stays true until
+    * `beginRequest()` starts the next request. Always false in
+    * the default materialized mode.
+    * @returns true when the streaming body is complete.
+    * @example
+    * import { HttpRequestParser, ParseState, ServerOptions } from "@std/webserver";
+    * import { ByteBuffer } from "@std/bytes";
+    *
+    * let o = new ServerOptions();
+    * o.streamRequestBodies = true;
+    * let p = new HttpRequestParser(o);
+    * let wire = "GET /ping HTTP/1.1\u{D}\u{A}Host: x\u{D}\u{A}\u{D}\u{A}";
+    * let r = p.feed(ByteBuffer.fromString(wire), 0, wire.length());
+    * println!(r.state == ParseState.HeadDone, p.bodyComplete(), p.bodyFailed());
+    */
+    fn bodyComplete(): Bool {
+        return this.bodyDoneFlag;
+    }
+
+    /**
+    * Streaming mode only: true when the current request body
+    * failed (a parse error status, a size cap, or `cancelBody()`)
+    * and its stream was cancelled. Stays true until
+    * `beginRequest()` starts the next request.
+    * @returns true when the streaming body failed.
+    * @example
+    * import { HttpRequestParser, ServerOptions } from "@std/webserver";
+    * import { ByteBuffer } from "@std/bytes";
+    *
+    * let o = new ServerOptions();
+    * o.streamRequestBodies = true;
+    * let p = new HttpRequestParser(o);
+    * let wire = "POST /x HTTP/1.1\u{D}\u{A}Host: x\u{D}\u{A}Content-Length: 5\u{D}\u{A}\u{D}\u{A}";
+    * p.feed(ByteBuffer.fromString(wire), 0, wire.length());
+    * p.cancelBody("client went away");
+    * println!(p.bodyFailed(), p.bodyComplete());
+    */
+    fn bodyFailed(): Bool {
+        return this.bodyFailedFlag;
+    }
+
+    /**
+    * Cancel the live streaming body, if any. Pending and later
+    * reads reject with `reason`, and `bodyFailed()` reads true.
+    * Embeddings call this when their transport ends a body early,
+    * for example on a socket timeout or close. A no-op in
+    * materialized mode, and after the body already completed.
+    * @param reason rejection text, "aborted" when "".
+    * @example
+    * import { HttpRequestParser } from "@std/webserver";
+    *
+    * let p = new HttpRequestParser();
+    * p.cancelBody("no body in flight");
+    * println!(p.bodyFailed());
+    */
+    fn cancelBody(reason: String = "") {
+        if this.bodyDoneFlag {
+            return;
+        }
+        let sink = this.bodySink;
+        if sink != null {
+            sink.cancel(reason);
+            this.bodyFailedFlag = true;
+        }
+    }
+
+    /**
+    * Start the next request on this connection: stamp `signal` on
+    * the request it completes and clear per-request state. Bytes
+    * buffered past the previous request stay buffered. The listener
+    * calls this after every `Done` result it keeps alive.
+    * @param signal abort signal for the next request; a fresh one
+    * when `null`.
+    * @example
+    * import { HttpRequestParser, ParseState } from "@std/webserver";
+    * import { ByteBuffer } from "@std/bytes";
+    * import { AbortController } from "@std/web";
+    *
+    * let p = new HttpRequestParser();
+    * let wire = "GET /a HTTP/1.1\u{D}\nHost: x\u{D}\n\u{D}\n";
+    * p.feed(ByteBuffer.fromString(wire), 0, wire.length());
+    * let c = new AbortController();
+    * p.beginRequest(c.signal);
+    * println!(p.phase());
+    */
+    fn beginRequest(signal: AbortSignal? = null) {
+        this.signal = signal;
+        this.resetMessageState();
+    }
+
+    private fn headCap(): Int {
+        if this.options.maxHeadBytes < 0 {
+            return 0;
+        }
+        return this.options.maxHeadBytes;
+    }
+
+    private fn streamingEnabled(): Bool {
+        return this.options.streamRequestBodies;
+    }
+
+    private fn buildRequestUrl(): String {
+        let urlText = this.target;
+        let lowered = lowerAscii(this.target);
+        let absolute = lowered.startsWith("http://") || lowered.startsWith("https://");
+        if !absolute && this.target != "*" && this.hostVal != "" {
+            if this.target.startsWith("/") {
+                urlText = "http://" + this.hostVal + this.target;
+            } else {
+                urlText = "http://" + this.hostVal + "/" + this.target;
+            }
+        }
+        return urlText;
+    }
+
+    private fn beginStreamingBody() {
+        if this.signal == null {
+            let fresh = new AbortController();
+            this.signal = fresh.signal;
+        }
+        let stream = new ByteStream(this.options.streamChunkCapacity, this.signal);
+        this.bodyStream = stream;
+        this.bodySink = stream.sink();
+        this.pendingRequest = new Request(this.method, this.buildRequestUrl(), this.headers, "", null, this.signal, stream);
+        this.headIssued = false;
+        this.bodyDoneFlag = false;
+        this.bodyFailedFlag = false;
+    }
+
+    private fn enqueueBodyChunk(data: Array<Int>) {
+        let sink = this.bodySink;
+        if sink == null || data.length() == 0 {
+            return;
+        }
+        let written: Promise<Int> = sink.write(ByteBuffer.fromArray(data));
+        written.attach((v: Int): Void => {}, (e: String): Void => {});
+    }
+
+    private fn closeStreamingBody() {
+        let sink = this.bodySink;
+        if sink != null {
+            let closed: Promise<Int> = sink.close();
+            closed.attach((v: Int): Void => {}, (e: String): Void => {});
+        }
+    }
+
+    private fn issuedRequest(): Request {
+        let pending = this.pendingRequest;
+        if pending != null {
+            return pending;
+        }
+        return new Request(this.method, this.buildRequestUrl(), this.headers, "", null, this.signal, this.bodyStream);
+    }
+
+    private fn bodyCap(): Int {
+        if this.options.maxBodyBytes < 0 {
+            return 0;
+        }
+        return this.options.maxBodyBytes;
+    }
+
+    private fn resetMessageState() {
+        this.headDone = false;
+        this.method = "";
+        this.target = "";
+        this.hostVal = "";
+        this.http10 = false;
+        this.headers = new Headers();
+        this.chunked = false;
+        this.clRemaining = 0;
+        this.bodyBytes = [];
+        this.expectContinue = false;
+        this.continueSent = false;
+        this.interimPending = false;
+        this.keepNow = true;
+        this.upgradeVal = "";
+        this.chunkPhase = 0;
+        this.chunkRemaining = 0;
+        this.bodyDelivered = 0;
+        this.bodyStream = null;
+        this.bodySink = null;
+        this.pendingRequest = null;
+        this.headIssued = false;
+        this.bodyDoneFlag = false;
+        this.bodyFailedFlag = false;
+    }
+
+    private fn fail(status: Int): ParseResult {
+        let sink = this.bodySink;
+        this.buf = [];
+        this.resetMessageState();
+        if sink != null {
+            sink.cancel("request body error " + status.toString());
+            this.bodyFailedFlag = true;
+        }
+        return ParseResult.error(status);
+    }
+
+    private fn pump(): ParseResult {
+        if this.streamingEnabled() && this.bodyDoneFlag {
+            return ParseResult.needMore();
+        }
+        if !this.headDone {
+            let decided = this.parseHead();
+            if decided != null {
+                return decided;
+            }
+        }
+        let result: ParseResult;
+        if this.chunked {
+            result = this.pumpChunked();
+        } else {
+            result = this.pumpFixed();
+        }
+        if this.streamingEnabled() {
+            if result.state == ParseState.Error || result.state == ParseState.HeadDone {
+                return result;
+            }
+            if !this.headIssued {
+                this.headIssued = true;
+                if this.expectContinue && !this.continueSent && this.bodyPending() {
+                    this.continueSent = true;
+                    this.interimPending = true;
+                }
+                return ParseResult.headDone(this.issuedRequest(), this.keepNow, this.http10, this.upgradeVal);
+            }
+            return ParseResult.needMore();
+        }
+        if result.state == ParseState.NeedMore && this.expectContinue && !this.continueSent && this.bodyPending() {
+            this.continueSent = true;
+            if this.autoContinue {
+                this.interimPending = true;
+                return ParseResult.needMore();
+            }
+            return ParseResult.wantContinue();
+        }
+        return result;
+    }
+
+    private fn bodyPending(): Bool {
+        if this.chunked {
+            return true;
+        }
+        return this.clRemaining > 0;
+    }
+
+    private fn parseHead(): ParseResult? {
+        let end = findHeadEnd(this.buf);
+        if end == -1 {
+            if this.buf.length() > this.headCap() {
+                return this.fail(431);
+            }
+            return ParseResult.needMore();
+        }
+        if end > this.headCap() {
+            return this.fail(431);
+        }
+        let text = decodeBytes(this.buf, 0, end);
+        let lines = text.split("\n");
+        let idx = 0;
+        while idx < lines.length() && stripCr(lines[idx]) == "" {
+            idx = idx + 1;
+        }
+        if idx >= lines.length() {
+            return this.fail(400);
+        }
+        let requestLine = stripCr(lines[idx]);
+        idx = idx + 1;
+        let firstSp = requestLine.indexOf(" ");
+        let secondSp = -1;
+        if firstSp != -1 {
+            secondSp = requestLine.indexOf(" ", firstSp + 1);
+        }
+        if firstSp <= 0 || secondSp <= firstSp || secondSp >= requestLine.length() - 1 {
+            return this.fail(400);
+        }
+        let method = requestLine.slice(0, firstSp);
+        let target = requestLine.slice(firstSp + 1, secondSp);
+        let version = requestLine.slice(secondSp + 1, requestLine.length());
+        if version.indexOf(" ") != -1 {
+            return this.fail(400);
+        }
+        if !validToken(method) || target.length() == 0 || target.indexOf(" ") != -1 {
+            return this.fail(400);
+        }
+        let ti = 0;
+        while ti < target.length() {
+            let tc = target.charCodeAt(ti);
+            if tc <= 32 || tc == 127 {
+                return this.fail(400);
+            }
+            ti = ti + 1;
+        }
+        let http10 = false;
+        if version == "HTTP/1.1" {
+            http10 = false;
+        } else if version == "HTTP/1.0" {
+            http10 = true;
+        } else if version.startsWith("HTTP/") {
+            return this.fail(505);
+        } else {
+            return this.fail(400);
+        }
+        let headers = new Headers();
+        let clValues: Array<String> = [];
+        let teValues: Array<String> = [];
+        let connValues: Array<String> = [];
+        let expectValues: Array<String> = [];
+        let hostVal = "";
+        let hostSeen = false;
+        let upgradeVal = "";
+        while idx < lines.length() {
+            let line = stripCr(lines[idx]);
+            idx = idx + 1;
+            if line == "" {
+                continue;
+            }
+            let c0 = line.charCodeAt(0);
+            if c0 == 32 || c0 == 9 {
+                return this.fail(400);
+            }
+            let colon = line.indexOf(":");
+            if colon <= 0 {
+                return this.fail(400);
+            }
+            let name = line.slice(0, colon);
+            if !validToken(name) {
+                return this.fail(400);
+            }
+            let value = trimOws(line.slice(colon + 1, line.length()));
+            let vi = 0;
+            while vi < value.length() {
+                let vc = value.charCodeAt(vi);
+                if (vc < 32 && vc != 9) || vc == 127 {
+                    return this.fail(400);
+                }
+                vi = vi + 1;
+            }
+            headers.append(name, value);
+            let lower = lowerAscii(name);
+            if lower == "content-length" {
+                clValues.push(value);
+            } else if lower == "transfer-encoding" {
+                teValues.push(value);
+            } else if lower == "connection" {
+                connValues.push(value);
+            } else if lower == "expect" {
+                expectValues.push(value);
+            } else if lower == "host" {
+                if hostSeen {
+                    return this.fail(400);
+                }
+                hostSeen = true;
+                hostVal = value;
+            } else if lower == "upgrade" {
+                if upgradeVal == "" {
+                    upgradeVal = value;
+                }
+            }
+        }
+        let hasTe = teValues.length() > 0;
+        let chunked = false;
+        let teTokens: Array<String> = [];
+        if hasTe {
+            let joined = teValues.join(",");
+            let rawTokens = splitTrimmed(joined);
+            let k = 0;
+            while k < rawTokens.length() {
+                teTokens.push(lowerAscii(rawTokens[k]));
+                k = k + 1;
+            }
+            if teTokens.length() == 0 || teTokens[teTokens.length() - 1] != "chunked" {
+                return this.fail(400);
+            }
+            chunked = true;
+        }
+        if hasTe && clValues.length() > 0 {
+            return this.fail(400);
+        }
+        if chunked && teTokens.length() > 1 {
+            return this.fail(501);
+        }
+        let contentLength = 0;
+        if clValues.length() > 0 {
+            let parsed = -1;
+            let ci = 0;
+            while ci < clValues.length() {
+                let pieces = splitTrimmed(clValues[ci]);
+                if pieces.length() == 0 {
+                    return this.fail(400);
+                }
+                let pi = 0;
+                while pi < pieces.length() {
+                    let n = parseDecimalCap(pieces[pi]);
+                    if n == -1 {
+                        return this.fail(400);
+                    }
+                    if n == -2 {
+                        return this.fail(413);
+                    }
+                    if parsed == -1 {
+                        parsed = n;
+                    } else if parsed != n {
+                        return this.fail(400);
+                    }
+                    pi = pi + 1;
+                }
+                ci = ci + 1;
+            }
+            contentLength = parsed;
+            if contentLength > this.bodyCap() {
+                return this.fail(413);
+            }
+        }
+        let expectContinue = false;
+        let ei = 0;
+        while ei < expectValues.length() {
+            let expectToken = lowerAscii(trimOws(expectValues[ei]));
+            if expectToken == "100-continue" {
+                expectContinue = true;
+            } else if expectToken != "" {
+                return this.fail(417);
+            }
+            ei = ei + 1;
+        }
+        let closeTok = valuesContainToken(connValues, "close");
+        let kaTok = valuesContainToken(connValues, "keep-alive");
+        this.method = method;
+        this.target = target;
+        this.hostVal = hostVal;
+        this.http10 = http10;
+        this.headers = headers;
+        this.chunked = chunked;
+        this.clRemaining = contentLength;
+        this.expectContinue = expectContinue;
+        this.upgradeVal = upgradeVal;
+        this.keepNow = this.options.keepAlive && !closeTok && (!http10 || kaTok);
+        this.headDone = true;
+        this.buf = sliceBytes(this.buf, end, this.buf.length());
+        if this.streamingEnabled() {
+            this.beginStreamingBody();
+        }
+        return null;
+    }
+
+    private fn pumpFixed(): ParseResult {
+        if this.clRemaining > 0 && this.buf.length() > 0 {
+            let take = this.clRemaining;
+            if take > this.buf.length() {
+                take = this.buf.length();
+            }
+            let piece = sliceBytes(this.buf, 0, take);
+            if this.streamingEnabled() {
+                this.enqueueBodyChunk(piece);
+            } else {
+                appendBytes(this.bodyBytes, piece);
+            }
+            this.bodyDelivered = this.bodyDelivered + take;
+            this.buf = sliceBytes(this.buf, take, this.buf.length());
+            this.clRemaining = this.clRemaining - take;
+        }
+        if this.clRemaining == 0 {
+            return this.finishDone();
+        }
+        return ParseResult.needMore();
+    }
+
+    private fn pumpChunked(): ParseResult {
+        while true {
+            if this.chunkPhase == 0 {
+                let lf = findByte(this.buf, 10, 0);
+                if lf == -1 {
+                    if this.buf.length() > 8192 {
+                        return this.fail(400);
+                    }
+                    return ParseResult.needMore();
+                }
+                let lineEnd = lf;
+                if lineEnd > 0 && this.buf[lineEnd - 1] == 13 {
+                    lineEnd = lineEnd - 1;
+                }
+                let sizeText = trimOws(decodeBytes(this.buf, 0, lineEnd).split(";")[0]);
+                this.buf = sliceBytes(this.buf, lf + 1, this.buf.length());
+                let size = parseHexCap(sizeText);
+                if size == -1 {
+                    return this.fail(400);
+                }
+                if size == -2 || size > this.bodyCap() - this.bodyDelivered {
+                    return this.fail(413);
+                }
+                if size == 0 {
+                    this.chunkPhase = 3;
+                } else {
+                    this.chunkRemaining = size;
+                    this.chunkPhase = 1;
+                }
+            } else if this.chunkPhase == 1 {
+                if this.buf.length() == 0 {
+                    return ParseResult.needMore();
+                }
+                let take = this.chunkRemaining;
+                if take > this.buf.length() {
+                    take = this.buf.length();
+                }
+                let piece = sliceBytes(this.buf, 0, take);
+                if this.streamingEnabled() {
+                    this.enqueueBodyChunk(piece);
+                } else {
+                    appendBytes(this.bodyBytes, piece);
+                }
+                this.bodyDelivered = this.bodyDelivered + take;
+                this.buf = sliceBytes(this.buf, take, this.buf.length());
+                this.chunkRemaining = this.chunkRemaining - take;
+                if this.chunkRemaining == 0 {
+                    this.chunkPhase = 2;
+                }
+            } else if this.chunkPhase == 2 {
+                if this.buf.length() == 0 {
+                    return ParseResult.needMore();
+                }
+                let b0 = this.buf[0];
+                if b0 == 10 {
+                    this.buf = sliceBytes(this.buf, 1, this.buf.length());
+                    this.chunkPhase = 0;
+                } else if b0 == 13 {
+                    if this.buf.length() < 2 {
+                        return ParseResult.needMore();
+                    }
+                    if this.buf[1] != 10 {
+                        return this.fail(400);
+                    }
+                    this.buf = sliceBytes(this.buf, 2, this.buf.length());
+                    this.chunkPhase = 0;
+                } else {
+                    return this.fail(400);
+                }
+            } else {
+                let lf = findByte(this.buf, 10, 0);
+                if lf == -1 {
+                    if this.buf.length() > 8192 {
+                        return this.fail(400);
+                    }
+                    return ParseResult.needMore();
+                }
+                let lineEnd = lf;
+                if lineEnd > 0 && this.buf[lineEnd - 1] == 13 {
+                    lineEnd = lineEnd - 1;
+                }
+                let empty = lineEnd == 0;
+                this.buf = sliceBytes(this.buf, lf + 1, this.buf.length());
+                if empty {
+                    return this.finishDone();
+                }
+            }
+        }
+        return ParseResult.needMore();
+    }
+
+    private fn finishDone(): ParseResult {
+        if this.streamingEnabled() {
+            this.closeStreamingBody();
+            this.bodyDoneFlag = true;
+            if !this.headIssued {
+                this.headIssued = true;
+                return ParseResult.headDone(this.issuedRequest(), this.keepNow, this.http10, this.upgradeVal);
+            }
+            return ParseResult.needMore();
+        }
+        let urlText = this.buildRequestUrl();
+        let bodyBuf = ByteBuffer.fromArray(this.bodyBytes);
+        let bodyText = bodyBuf.readString(0, bodyBuf.length());
+        let req = new Request(this.method, urlText, this.headers, bodyText, bodyBuf, this.signal);
+        let result = ParseResult.done(req, this.keepNow, this.http10, this.upgradeVal);
+        this.resetMessageState();
+        return result;
+    }
+}
+
+private fn lookupReason(status: Int): String {
+    let named = statusFromCode(status);
+    if named != null {
+        return statusReason(named);
+    }
+    if status == 100 {
+        return "Continue";
+    }
+    if status == 101 {
+        return "Switching Protocols";
+    }
+    if status == 102 {
+        return "Processing";
+    }
+    if status == 103 {
+        return "Early Hints";
+    }
+    if status == 408 {
+        return "Request Timeout";
+    }
+    if status == 411 {
+        return "Length Required";
+    }
+    if status == 413 {
+        return "Content Too Large";
+    }
+    if status == 414 {
+        return "URI Too Long";
+    }
+    if status == 417 {
+        return "Expectation Failed";
+    }
+    if status == 426 {
+        return "Upgrade Required";
+    }
+    if status == 431 {
+        return "Request Header Fields Too Large";
+    }
+    if status == 501 {
+        return "Not Implemented";
+    }
+    if status == 505 {
+        return "HTTP Version Not Supported";
+    }
+    return "";
+}
+
+private fn wireReason(status: Int, text: String): String {
+    if text != "" && text.indexOf("\u{D}") == -1 && text.indexOf("\n") == -1 {
+        return text;
+    }
+    return lookupReason(status);
+}
+
+private fn headerValueBad(value: String): Bool {
+    let i = 0;
+    while i < value.length() {
+        let c = value.charCodeAt(i);
+        if (c < 32 && c != 9) || c == 127 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/**
+* Frame bytes as one HTTP chunk: lowercase hex size, CRLF, the
+* bytes, CRLF. A zero length gives an empty buffer; the terminal
+* chunk belongs to `ChunkedEncoder.finish()`.
+* @param data source bytes.
+* @param off first byte of the window.
+* @param len window length, clamped to the buffer.
+* @returns framed chunk bytes.
+* @example
+* import { chunkFrame } from "@std/webserver";
+* import { ByteBuffer } from "@std/bytes";
+*
+* let b = ByteBuffer.fromString("hello");
+* let framed = chunkFrame(b, 0, 5);
+* println!(framed.readString(0, framed.length()));
+*/
+fn chunkFrame(data: ByteBuffer, off: Int, len: Int): ByteBuffer {
+    let enc = new ChunkedEncoder();
+    return enc.encode(data, off, len);
+}
+
+private fn toHexLower(n: Int): String {
+    let digits = "0123456789abcdef";
+    if n == 0 {
+        return "0";
+    }
+    let out = "";
+    let v = n;
+    while v > 0 {
+        out = digits.slice(v % 16, v % 16 + 1) + out;
+        v = v / 16;
+    }
+    return out;
+}
+
+/**
+* Incremental chunked-body encoder for streaming writers. Feed body
+* pieces with `encode()` as they are produced; each call returns
+* the framed bytes to write. `finish()` returns the terminal chunk
+* exactly once. The listener frames whole materialized responses
+* itself and does not need this class; it exists for writers that
+* produce a body in pieces over a longer-lived sink.
+* @example
+* import { ChunkedEncoder } from "@std/webserver";
+* import { ByteBuffer } from "@std/bytes";
+*
+* let enc = new ChunkedEncoder();
+* let part = enc.encode(ByteBuffer.fromString("hi"), 0, 2);
+* let tail = enc.finish();
+* println!(part.readString(0, part.length()) + tail.readString(0, tail.length()));
+*/
+class ChunkedEncoder {
+    /** True once `finish()` has handed out the terminal chunk. */
+    let finished: Bool;
+
+    /**
+    * New encoder, not finished.
+    * @example
+    * import { ChunkedEncoder } from "@std/webserver";
+    *
+    * println!(new ChunkedEncoder().finished);
+    */
+    init() {
+        this.finished = false;
+    }
+
+    /**
+    * Frame one body piece. The window clamps to the buffer, and a
+    * zero-length piece frames to nothing so callers can skip empty
+    * reads without emitting a chunk. After `finish()` every piece
+    * frames to nothing.
+    * @param data source bytes.
+    * @param off first byte of the window.
+    * @param len window length.
+    * @returns framed chunk bytes, possibly empty.
+    * @example
+    * import { ChunkedEncoder } from "@std/webserver";
+    * import { ByteBuffer } from "@std/bytes";
+    *
+    * let enc = new ChunkedEncoder();
+    * let framed = enc.encode(ByteBuffer.fromString("hello"), 1, 3);
+    * println!(framed.readString(0, framed.length()));
+    */
+    fn encode(data: ByteBuffer, off: Int, len: Int): ByteBuffer {
+        if this.finished {
+            return ByteBuffer.allocate(0);
+        }
+        let start = off;
+        if start < 0 {
+            start = 0;
+        }
+        if start > data.length() {
+            start = data.length();
+        }
+        let count = len;
+        if count < 0 {
+            count = 0;
+        }
+        if count > data.length() - start {
+            count = data.length() - start;
+        }
+        if count == 0 {
+            return ByteBuffer.allocate(0);
+        }
+        let bytes: Array<Int> = [];
+        appendBytes(bytes, ByteBuffer.fromString(toHexLower(count) + "\u{D}\n").toArray());
+        let i = start;
+        while i < start + count {
+            bytes.push(data.readUInt8(i));
+            i = i + 1;
+        }
+        appendBytes(bytes, ByteBuffer.fromString("\u{D}\n").toArray());
+        return ByteBuffer.fromArray(bytes);
+    }
+
+    /**
+    * The terminal chunk, once. Later calls return an empty buffer.
+    * @returns terminal chunk bytes or an empty buffer.
+    * @example
+    * import { ChunkedEncoder } from "@std/webserver";
+    *
+    * let enc = new ChunkedEncoder();
+    * let tail = enc.finish();
+    * println!(tail.length(), enc.finish().length());
+    */
+    fn finish(): ByteBuffer {
+        if this.finished {
+            return ByteBuffer.allocate(0);
+        }
+        this.finished = true;
+        return ByteBuffer.fromString("0\u{D}\n\u{D}\n");
+    }
+}
+
+/**
+* Serialize a response to wire bytes. The status line uses the
+* response reason phrase, falling back to the `@std/web` status
+* table and then to a small local table for codes the core does
+* not name (`408`, `413`, `431`, and friends). Handler headers are
+* written in insertion order, except the framing headers this
+* function owns: any handler `Content-Length`,
+* `Transfer-Encoding`, or `Connection` is dropped and recomputed,
+* and a header whose name is not a token or whose value holds
+* control bytes is skipped rather than written.
+*
+* Framing follows the response shape. A materialized body is known
+* length, so the default is `Content-Length`; pass `chunked` for
+* `Transfer-Encoding: chunked` with the body as one chunk. Chunked
+* framing needs HTTP/1.1, so with `http10` a materialized body
+* falls back to `Content-Length`. A response with a streaming
+* body cannot be serialized here; use `writeResponse()` on a
+* socket or `serializeResponseStream()` for an in-memory drain.
+* Responses to `HEAD` (pass `headOnly`), `1xx`, `204`, and `304`
+* carry no body bytes. `204` and `1xx` also carry no length
+* header. `Connection: close` is written when `keepAlive` is
+* false; `Connection: keep-alive` is written when `keepAlive` is
+* true and the request was HTTP/1.0 (`http10`), where reuse is
+* opt-in. HTTP/1.1 reuse needs no header.
+* @param res response to frame.
+* @param keepAlive whether the connection stays open after it.
+* @param headOnly suppress body bytes, as for a `HEAD` response.
+* @param chunked frame chunked instead of `Content-Length`.
+* @param http10 the request was HTTP/1.0.
+* @returns complete wire bytes: head, then framed body.
+* @example
+* import { serializeResponse } from "@std/webserver";
+* import { Headers, Response } from "@std/web";
+*
+* let res = new Response(200, "OK", Headers.fromPairs([["Content-Type", "text/plain"]]), "pong");
+* let wire = serializeResponse(res, true);
+* println!(wire.readString(0, wire.length()));
+*/
+fn serializeResponse(res: Response, keepAlive: Bool, headOnly: Bool = false, chunked: Bool = false, http10: Bool = false): ByteBuffer {
+    if res.streamBody != null {
+        throw "serializeResponse: response body is a stream; use writeResponse() or serializeResponseStream()";
+    }
+    let status = res.status;
+    let isInfo = status >= 100 && status < 200;
+    let noBody = headOnly || isInfo || status == 204 || status == 304;
+    let bodyBuf = res.bytes();
+    let useChunked = chunked && !http10 && !noBody;
+    let framing = 1;
+    let length = bodyBuf.length();
+    if isInfo || status == 204 {
+        framing = 0;
+        length = -1;
+    } else if useChunked {
+        framing = 2;
+        length = -1;
+    }
+    let headBuf = buildResponseHead(res, keepAlive, http10, framing, length);
+    if noBody {
+        return headBuf;
+    }
+    if framing == 2 {
+        let enc = new ChunkedEncoder();
+        let chunkBuf = enc.encode(bodyBuf, 0, bodyBuf.length());
+        let tailBuf = enc.finish();
+        let out = ByteBuffer.allocate(headBuf.length() + chunkBuf.length() + tailBuf.length());
+        copyBufferInto(out, 0, headBuf);
+        copyBufferInto(out, headBuf.length(), chunkBuf);
+        copyBufferInto(out, headBuf.length() + chunkBuf.length(), tailBuf);
+        return out;
+    }
+    let out = ByteBuffer.allocate(headBuf.length() + bodyBuf.length());
+    copyBufferInto(out, 0, headBuf);
+    copyBufferInto(out, headBuf.length(), bodyBuf);
+    return out;
+}
+
+private fn copyBufferInto(dst: ByteBuffer, off: Int, src: ByteBuffer) {
+    let n = src.length();
+    let i = 0;
+    while i + 8 <= n {
+        dst.writeInt64LE(off + i, src.readInt64LE(i));
+        i = i + 8;
+    }
+    while i < n {
+        dst.writeUInt8(off + i, src.readUInt8(i));
+        i = i + 1;
+    }
+}
+
+private fn buildResponseHead(res: Response, keepAlive: Bool, http10: Bool, framing: Int, length: Int): ByteBuffer {
+    let status = res.status;
+    let reason = wireReason(status, res.statusText);
+    let head = "HTTP/1.1 " + status.toString();
+    if reason != "" {
+        head = head + " " + reason;
+    }
+    head = head + "\u{D}\n";
+    let pairs = res.headers.entries();
+    let i = 0;
+    while i < pairs.length() {
+        let pair: Array<String> = pairs[i];
+        let name = pair[0];
+        let value = pair[1];
+        let lower = lowerAscii(name);
+        if lower != "content-length" && lower != "transfer-encoding" && lower != "connection" {
+            if validToken(name) && !headerValueBad(value) {
+                head = head + name + ": " + value + "\u{D}\n";
+            }
+        }
+        i = i + 1;
+    }
+    if framing == 1 {
+        head = head + "Content-Length: " + length.toString() + "\u{D}\n";
+    } else if framing == 2 {
+        head = head + "Transfer-Encoding: chunked\u{D}\n";
+    }
+    if !keepAlive {
+        head = head + "Connection: close\u{D}\n";
+    } else if http10 {
+        head = head + "Connection: keep-alive\u{D}\n";
+    }
+    head = head + "\u{D}\n";
+    return ByteBuffer.fromString(head);
+}
+
+private fn knownContentLength(res: Response): Int {
+    let raw = res.headers.get("content-length");
+    if raw == null {
+        return -1;
+    }
+    let text: String = raw;
+    let parsed = parseDecimalCap(text.trim());
+    if parsed < 0 {
+        return -1;
+    }
+    return parsed;
+}
+
+private class StreamFraming {
+    let framing: Int;
+    let length: Int;
+    let effectiveKeepAlive: Bool;
+    let noBody: Bool;
+
+    init(framing: Int, length: Int, effectiveKeepAlive: Bool, noBody: Bool) {
+        this.framing = framing;
+        this.length = length;
+        this.effectiveKeepAlive = effectiveKeepAlive;
+        this.noBody = noBody;
+    }
+}
+
+private fn streamFramingFor(res: Response, keepAlive: Bool, headOnly: Bool, http10: Bool): StreamFraming {
+    let status = res.status;
+    let isInfo = status >= 100 && status < 200;
+    let noBody = headOnly || isInfo || status == 204 || status == 304;
+    if isInfo || status == 204 {
+        return new StreamFraming(0, -1, keepAlive, true);
+    }
+    let known = knownContentLength(res);
+    if noBody {
+        if known >= 0 {
+            return new StreamFraming(1, known, keepAlive, true);
+        }
+        return new StreamFraming(0, -1, keepAlive, true);
+    }
+    if known >= 0 {
+        return new StreamFraming(1, known, keepAlive, false);
+    }
+    if http10 {
+        return new StreamFraming(0, -1, false, false);
+    }
+    return new StreamFraming(2, -1, keepAlive, false);
+}
+
+private fn streamFramingModeFor(res: Response, keepAlive: Bool, headOnly: Bool, http10: Bool): Int {
+    return streamFramingFor(res, keepAlive, headOnly, http10).framing;
+}
+
+private fn streamFramingLengthFor(res: Response, keepAlive: Bool, headOnly: Bool, http10: Bool): Int {
+    return streamFramingFor(res, keepAlive, headOnly, http10).length;
+}
+
+private fn streamFramingNoBodyFor(res: Response, keepAlive: Bool, headOnly: Bool, http10: Bool): Bool {
+    return streamFramingFor(res, keepAlive, headOnly, http10).noBody;
+}
+
+private fn streamEffectiveKeepFor(res: Response, keepAlive: Bool, headOnly: Bool, http10: Bool): Bool {
+    return streamFramingFor(res, keepAlive, headOnly, http10).effectiveKeepAlive;
+}
+
+/**
+* Drain a response body chunk by chunk into wire bytes. A
+* materialized body goes through `serializeResponse()`. A
+* streaming body is read one chunk at a time and framed on the
+* way: with a handler `Content-Length` header as raw bytes under
+* that length, with chunked framing on HTTP/1.1, or
+* close-delimited on HTTP/1.0 (the result then ends at the last
+* byte, with no length or chunk markers). A stream that ends
+* before its declared length, runs past it, or rejects fails the
+* promise. Responses with no body (`HEAD`, `1xx`, `204`, `304`)
+* do not drain their stream; it is cancelled instead.
+*
+* This assembles the whole wire message in memory. On a socket,
+* `writeResponse()` writes each frame as its chunk arrives.
+* @param res response to frame.
+* @param keepAlive whether the connection stays open after it.
+* @param headOnly suppress body bytes, as for a `HEAD` response.
+* @param chunked ignored for streaming bodies, which are chunked
+* on HTTP/1.1 whenever their length is unknown.
+* @param http10 the request was HTTP/1.0.
+* @returns promise for the complete wire bytes.
+* @example
+* import { serializeResponseStream } from "@std/webserver";
+* import { ByteStream, Response } from "@std/web";
+* import { ByteBuffer } from "@std/bytes";
+*
+* let src = new ByteStream(4);
+* await src.sink().write(ByteBuffer.fromString("ab"));
+* await src.sink().close();
+* let wire: ByteBuffer = await serializeResponseStream(Response.stream(src), true);
+* println!(wire.readString(0, wire.length()));
+*/
+async fn serializeResponseStream(res: Response, keepAlive: Bool, headOnly: Bool = false, chunked: Bool = false, http10: Bool = false): Promise<ByteBuffer> {
+    if res.streamBody == null {
+        return serializeResponse(res, keepAlive, headOnly, chunked, http10);
+    }
+    let stream: ByteStream = res.streamBody ?? ByteStream.empty();
+    res.bodyUsed = true;
+    let framingMode = streamFramingModeFor(res, keepAlive, headOnly, http10);
+    let framingLength = streamFramingLengthFor(res, keepAlive, headOnly, http10);
+    let framingNoBody = streamFramingNoBodyFor(res, keepAlive, headOnly, http10);
+    let headBuf = buildResponseHead(res, streamEffectiveKeepFor(res, keepAlive, headOnly, http10), http10, framingMode, framingLength);
+    let bytes: Array<Int> = [];
+    appendBytes(bytes, headBuf.toArray());
+    if framingNoBody {
+        stream.cancel("response has no body");
+        return ByteBuffer.fromArray(bytes);
+    }
+    let total = 0;
+    while true {
+        let chunk: ByteBuffer = await stream.read();
+        if chunk.length() == 0 {
+            break;
+        }
+        if framingMode == 1 {
+            if total + chunk.length() > framingLength {
+                throw "serializeResponseStream: stream exceeds Content-Length";
+            }
+            appendBytes(bytes, chunk.toArray());
+        } else if framingMode == 2 {
+            appendBytes(bytes, chunkFrame(chunk, 0, chunk.length()).toArray());
+        } else {
+            appendBytes(bytes, chunk.toArray());
+        }
+        total = total + chunk.length();
+    }
+    if framingMode == 1 && total != framingLength {
+        throw "serializeResponseStream: stream ended before Content-Length";
+    }
+    if framingMode == 2 {
+        appendBytes(bytes, ByteBuffer.fromString("0\u{D}\n\u{D}\n").toArray());
+    }
+    return ByteBuffer.fromArray(bytes);
+}
+
+private async fn writeResponseChunk(sock: TcpStream, chunk: ByteBuffer, framingMode: Int, remaining: Int, timeoutMs: Int): Promise<Int> {
+    if framingMode == 1 && remaining <= 0 {
+        return 0 - 1;
+    }
+    let toWrite = chunk;
+    let overrun = false;
+    if framingMode == 1 {
+        toWrite = trimmedChunk(chunk, remaining);
+        overrun = chunk.length() > remaining;
+    } else if framingMode == 2 {
+        toWrite = chunkFrame(chunk, 0, chunk.length());
+    }
+    let ok: Bool = await writeBytes(sock, toWrite, timeoutMs);
+    if !ok {
+        return 0 - 1;
+    }
+    if overrun {
+        return 1;
+    }
+    return 0;
+}
+
+private fn trimmedChunk(chunk: ByteBuffer, count: Int): ByteBuffer {
+    if count >= chunk.length() {
+        return chunk;
+    }
+    let all = chunk.toArray();
+    let out: Array<Int> = [];
+    let i = 0;
+    while i < count {
+        out.push(all[i]);
+        i = i + 1;
+    }
+    return ByteBuffer.fromArray(out);
+}
+
+/**
+* Write a response to a socket, streaming its body chunk by chunk
+* when it has one. The head goes out first, then each stream
+* chunk is framed and written before the next chunk is read, so
+* a streaming producer needs no extra buffering here. Framing
+* follows `serializeResponseStream()`: a handler
+* `Content-Length` header frames raw bytes under that length,
+* HTTP/1.1 otherwise uses chunked framing, and HTTP/1.0 without
+* a known length sends raw bytes until the end and closes.
+*
+* A producer that must be awaited before the handler returns
+* parks once it runs past the stream bound, because nothing
+* drains it until the handler returns this response. Queue the
+* writes without awaiting them when they fit the bound (each one
+* settles as the listener drains), return the stream first and
+* let a task you start fill it, or preload it with
+* `ByteStream.fromBytes()` or `fromString()`.
+*
+* The promise settles true when the connection may carry another
+* request: the write completed, the framing completed exactly
+* (a declared length met, a terminal chunk sent), and the
+* effective keep-alive verdict still allows reuse. A short,
+* overlong, or rejected stream, and any write failure, settle
+* false; the caller then closes the socket, because a partially
+* framed response cannot be followed by a clean next request.
+* @param sock socket to write to.
+* @param res response to write.
+* @param keepAlive whether the connection stays open after it.
+* @param headOnly suppress body bytes, as for a `HEAD` response.
+* @param chunked frame materialized bodies chunked instead of
+* with `Content-Length`; streaming bodies follow their own rules.
+* @param http10 the request was HTTP/1.0.
+* @param timeoutMs per-write deadline in milliseconds, `-1` for none.
+* @returns promise for the reuse verdict.
+* @example
+* import { writeResponse } from "@std/webserver";
+* import { TcpListener, TcpStream } from "@std/net";
+* import { ByteStream, Response } from "@std/web";
+* import { ByteBuffer } from "@std/bytes";
+*
+* let listener = TcpListener.bind("127.0.0.1", 0);
+* let client: TcpStream = await TcpStream.connect("127.0.0.1", listener.port());
+* let server: TcpStream = await listener.accept();
+* let reusable: Bool = await writeResponse(server, Response.stream(ByteStream.fromString("streamed")), true);
+* let buf = ByteBuffer.allocate(4096);
+* let n: Int = await client.readInto(buf, 0, 4096);
+* println!(reusable, buf.readString(0, n));
+*/
+private async fn readStreamChunkOrEmpty(s: ByteStream): Promise<ByteBuffer> {
+    let wr = Promise.withResolvers<ByteBuffer>();
+    s.read().attach((c: ByteBuffer): Void => {
+        wr.resolve(c);
+    }, (e: String): Void => {
+        wr.resolve(ByteBuffer.allocate(0));
+    });
+    let out: ByteBuffer = await wr.promise;
+    return out;
+}
+
+async fn writeResponse(sock: TcpStream, res: Response, keepAlive: Bool, headOnly: Bool = false, chunked: Bool = false, http10: Bool = false, timeoutMs: Int = -1): Promise<Bool> {
+    let isStream = res.streamBody != null;
+    let framingMode = 1;
+    let framingLength = -1;
+    let framingNoBody = false;
+    let framingKeep = keepAlive;
+    let stream: ByteStream? = null;
+    let firstWrite: ByteBuffer? = null;
+    if isStream {
+        stream = res.streamBody ?? ByteStream.empty();
+        res.bodyUsed = true;
+        framingMode = streamFramingModeFor(res, keepAlive, headOnly, http10);
+        framingLength = streamFramingLengthFor(res, keepAlive, headOnly, http10);
+        framingNoBody = streamFramingNoBodyFor(res, keepAlive, headOnly, http10);
+        framingKeep = streamEffectiveKeepFor(res, keepAlive, headOnly, http10);
+        firstWrite = buildResponseHead(res, framingKeep, http10, framingMode, framingLength);
+    }
+    if !isStream {
+        firstWrite = serializeResponse(res, keepAlive, headOnly, chunked, http10);
+    }
+    let headOk: Bool = await writeBytes(sock, firstWrite ?? ByteBuffer.allocate(0), timeoutMs);
+    if !isStream {
+        return headOk && keepAlive;
+    }
+    let liveStream: ByteStream = stream ?? ByteStream.empty();
+    if !headOk {
+        liveStream.cancel("response write failed");
+        return false;
+    }
+    if framingNoBody {
+        liveStream.cancel("response has no body");
+        return framingKeep;
+    }
+    let total = 0;
+    while true {
+        let chunk: ByteBuffer = await readStreamChunkOrEmpty(liveStream);
+        if chunk.length() == 0 {
+            break;
+        }
+        let remaining = framingLength - total;
+        let code: Int = await writeResponseChunk(sock, chunk, framingMode, remaining, timeoutMs);
+        if code < 0 {
+            if framingMode == 1 && remaining <= 0 {
+                liveStream.cancel("stream exceeds Content-Length");
+            }
+            return false;
+        }
+        if framingMode == 1 {
+            let counted = chunk.length();
+            if counted > remaining {
+                counted = remaining;
+            }
+            total = total + counted;
+        } else {
+            total = total + chunk.length();
+        }
+        if code > 0 {
+            return false;
+        }
+    }
+    if liveStream.cancelled() {
+        return false;
+    }
+    if framingMode == 1 && total != framingLength {
+        return false;
+    }
+    let tailBuf = ByteBuffer.allocate(0);
+    if framingMode == 2 {
+        tailBuf = ByteBuffer.fromString("0\u{D}\n\u{D}\n");
+    }
+    let tailOk: Bool = await writeBytes(sock, tailBuf, timeoutMs);
+    if framingMode == 2 && !tailOk {
+        return false;
+    }
+    return framingKeep;
+}
+
+private async fn sleepMs(ms: Int): Promise<Int> {
+    let wr = Promise.withResolvers<Int>();
+    Promise.timeout<Int>(ms).attach((v: Int): Void => wr.resolve(v), (e: String): Void => wr.resolve(0));
+    let out = await wr.promise;
+    return out;
+}
+
+class ConnSlot {
+    let slot: Int;
+
+    init(slot: Int) {
+        this.slot = slot;
+    }
+}
+
+private async fn acceptHandle(l: TcpListener): Promise<Int> {
+    let wr = Promise.withResolvers<Int>();
+    let ap = l.accept();
+    ap.attach((s: TcpStream): Void => wr.resolve(s.handle), (e: String): Void => wr.resolve(-1));
+    let h = await wr.promise;
+    return h;
+}
+
+private fn connIndex(server: Server, stream: TcpStream): Int {
+    let i = 0;
+    while i < connFieldCount(server) {
+        if server.conns[i].handle == stream.handle {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+private fn removeConn(server: Server, stream: TcpStream, holder: ConnSlot) {
+    let at = holder.slot;
+    if at < 0 || at >= connFieldCount(server) || server.conns[at].handle != stream.handle {
+        at = connIndex(server, stream);
+    }
+    if at == -1 {
+        return;
+    }
+    let last = connFieldCount(server) - 1;
+    if at != last {
+        server.conns[at] = server.conns[last];
+        server.connSignals[at] = server.connSignals[last];
+        server.connHolders[at] = server.connHolders[last];
+        server.connHolders[at].slot = at;
+    }
+    server.conns.pop();
+    server.connSignals.pop();
+    server.connHolders.pop();
+    holder.slot = -1;
+}
+
+private fn setConnSignal(server: Server, holder: ConnSlot, controller: AbortController) {
+    let at = holder.slot;
+    if at >= 0 && at < signalFieldCount(server) {
+        server.connSignals[at] = controller;
+    }
+}
+
+private fn pruneSettledTasks(server: Server) {
+    let next: Array<Promise<Void>> = [];
+    let i = 0;
+    while i < taskFieldCount(server) {
+        let task = server.connTasks[i];
+        if !task.settled() {
+            next.push(task);
+        }
+        i = i + 1;
+    }
+    server.connTasks = next;
+}
+
+private fn writeTimeoutMs(options: ServerOptions): Int {
+    if options.bodyTimeoutMs <= 0 {
+        return -1;
+    }
+    return options.bodyTimeoutMs;
+}
+
+private fn bufLen(b: ByteBuffer): Int {
+    return b.length();
+}
+
+private fn connFieldCount(server: Server): Int {
+    return server.conns.length();
+}
+
+private fn taskFieldCount(server: Server): Int {
+    return server.connTasks.length();
+}
+
+private fn signalFieldCount(server: Server): Int {
+    return server.connSignals.length();
+}
+
+private async fn writeBytes(stream: TcpStream, data: ByteBuffer, timeoutMs: Int): Promise<Bool> {
+    let sent = await stream.writeBufStatus(data, 0, bufLen(data), timeoutMs);
+    return sent >= 0;
+}
+
+private fn errorResponse(status: Int): Response {
+    return new Response(status, "", new Headers(), "");
+}
+
+private fn invokeHandlerOrError(handler: fn(Request): Promise<Response>, req: Request, status: Int): Promise<Response> {
+    if status > 0 {
+        return Promise.resolve(errorResponse(status));
+    }
+    return invokeHandler(handler, req);
+}
+
+private async fn respondDone(stream: TcpStream, handler: fn(Request): Promise<Response>, req: Request, keepAlive: Bool, headOnly: Bool, chunked: Bool, http10: Bool, timeoutMs: Int, errStatus: Int): Promise<Bool> {
+    let res: Response = await invokeHandlerOrError(handler, req, errStatus);
+    let usable: Bool = await writeResponse(stream, res, keepAlive, headOnly, chunked, http10, timeoutMs);
+    return usable;
+}
+
+private async fn writeStreamingRequestResponse(parser: HttpRequestParser, sock: TcpStream, handlerPromise: Promise<Response>, keepAlive: Bool, http10: Bool, headOnly: Bool, chunked: Bool, timeoutMs: Int): Promise<Void> {
+    let res: Response = await handlerPromise;
+    let effectiveRes = res;
+    let wantKeep = keepAlive;
+    if parser.streamBodyError > 0 {
+        effectiveRes = errorResponse(parser.streamBodyError);
+        wantKeep = false;
+    }
+    let usable: Bool = await writeResponse(sock, effectiveRes, wantKeep, headOnly, chunked, http10, timeoutMs);
+    parser.streamEffectiveKeep = usable;
+    if !usable || !parser.bodyComplete() {
+        if !parser.bodyComplete() {
+            parser.streamEarlyClose = true;
+            parser.cancelBody("response written before the request body was fully read");
+        }
+        sock.close();
+    }
+    parser.streamWriterDone = true;
+    return null;
+}
+
+private async fn writeParserErrorHead(sock: TcpStream, send: Bool, status: Int, chunked: Bool, http10: Bool, timeoutMs: Int): Promise<Bool> {
+    let wire = ByteBuffer.allocate(0);
+    if send {
+        wire = serializeResponse(errorResponse(status), false, false, chunked, http10);
+    }
+    let ok: Bool = await writeBytes(sock, wire, timeoutMs);
+    if send && !ok {
+        sock.close();
+    }
+    return ok;
+}
+
+private async fn serveConnectionStreaming(server: Server, stream: TcpStream, holder: ConnSlot, controller: AbortController, handler: fn(Request): Promise<Response>): Promise<Void> {
+    let options: ServerOptions = server.options;
+    let parser: HttpRequestParser = new HttpRequestParser(options, controller.signal);
+    parser.autoContinue = true;
+    let readBuf: ByteBuffer = ByteBuffer.allocate(16384);
+    let emptyBuf = ByteBuffer.allocate(0);
+    let reqStart: Int = Clock.mono().nanos;
+    let servedAny: Bool = false;
+    let sockDone: Bool = false;
+    let current: AbortController = controller;
+    while !sockDone {
+        parser.streamStarted = false;
+        parser.streamWriterDone = false;
+        parser.streamEffectiveKeep = false;
+        parser.streamBodyError = 0;
+        parser.streamSocketDead = false;
+        parser.streamEarlyClose = false;
+        let result: ParseResult = parser.feed(emptyBuf, 0, 0);
+        let feeding = true;
+        while feeding && !sockDone {
+            if parser.takeInterim() {
+                let interim: ByteBuffer = ByteBuffer.fromString("HTTP/1.1 100 Continue\u{D}\n\u{D}\n");
+                stream.writeBuf(interim, 0, bufLen(interim), writeTimeoutMs(options));
+            }
+            if result.state == ParseState.HeadDone && !parser.streamStarted {
+                let reqOpt = result.request;
+                if reqOpt == null {
+                    sockDone = true;
+                    feeding = false;
+                }
+                if reqOpt != null {
+                    let req: Request = reqOpt;
+                    parser.streamStarted = true;
+                    writeStreamingRequestResponse(parser, stream, invokeHandler(handler, req), result.keepAlive, result.http10, req.method == "HEAD", options.chunkedResponses, writeTimeoutMs(options));
+                }
+            }
+            if result.state == ParseState.Error {
+                if parser.streamStarted {
+                    parser.streamBodyError = result.errorStatus;
+                }
+                sockDone = true;
+                feeding = false;
+            }
+            if parser.bodyComplete() {
+                feeding = false;
+            }
+            let ph: Int = parser.phase();
+            let phaseBefore: Int = ph;
+            let timeoutMs: Int = -1;
+            if ph == 2 {
+                timeoutMs = writeTimeoutMs(options);
+            }
+            if ph == 0 && servedAny && options.keepAliveTimeoutMs > 0 {
+                timeoutMs = options.keepAliveTimeoutMs;
+            }
+            if ph != 2 && !(ph == 0 && servedAny) && options.headTimeoutMs > 0 {
+                let elapsed: Int = (Clock.mono().nanos - reqStart) / 1000000;
+                let remaining: Int = options.headTimeoutMs - elapsed;
+                if remaining <= 0 {
+                    parser.cancelBody("head timeout");
+                    feeding = false;
+                    sockDone = true;
+                }
+                if remaining > 0 {
+                    timeoutMs = remaining;
+                }
+            }
+            let oneRead = true;
+            while oneRead && feeding && !sockDone {
+                let n: Int = await stream.readIntoStatus(readBuf, 0, bufLen(readBuf), timeoutMs);
+                if n <= 0 {
+                    if parser.streamStarted && !parser.bodyComplete() && !parser.streamEarlyClose {
+                        parser.streamSocketDead = true;
+                        if n == -3 {
+                            parser.cancelBody("request body timeout");
+                        } else {
+                            parser.cancelBody("connection closed");
+                        }
+                    }
+                    feeding = false;
+                    if !parser.streamStarted {
+                        sockDone = true;
+                    }
+                }
+                if n > 0 {
+                    if phaseBefore == 0 && servedAny {
+                        reqStart = Clock.mono().nanos;
+                    }
+                    result = parser.feed(readBuf, 0, n);
+                }
+                oneRead = false;
+            }
+        }
+        while parser.streamStarted && !parser.streamWriterDone {
+            let tick: Int = await sleepMs(1);
+        }
+        let errSent: Bool = await writeParserErrorHead(stream, result.state == ParseState.Error && !parser.streamStarted, result.errorStatus, options.chunkedResponses, result.http10, writeTimeoutMs(options));
+        if !errSent {
+            stream.close();
+        }
+        let reuse = parser.streamStarted && parser.streamEffectiveKeep && parser.bodyComplete() && !parser.streamSocketDead && parser.streamBodyError == 0 && !sockDone;
+        if reuse {
+            servedAny = true;
+            reqStart = Clock.mono().nanos;
+            let nextController: AbortController = new AbortController();
+            setConnSignal(server, holder, nextController);
+            current = nextController;
+            parser.beginRequest(nextController.signal);
+        } else {
+            sockDone = true;
+        }
+    }
+    stream.close();
+    current.abort("connection closed");
+    removeConn(server, stream, holder);
+    return null;
+}
+
+private async fn serveConnection(server: Server, stream: TcpStream, holder: ConnSlot, controller: AbortController, handler: fn(Request): Promise<Response>): Promise<Void> {
+    let options: ServerOptions = server.options;
+    let parser: HttpRequestParser = new HttpRequestParser(options, controller.signal);
+    parser.autoContinue = true;
+    let readBuf: ByteBuffer = ByteBuffer.allocate(16384);
+    let emptyBuf = ByteBuffer.allocate(0);
+    let result: ParseResult = parser.feed(emptyBuf, 0, 0);
+    let reqStart: Int = Clock.mono().nanos;
+    let servedAny: Bool = false;
+    let sockDone: Bool = false;
+    let errStatus: Int = 0;
+    let current: AbortController = controller;
+    while !sockDone {
+        let reading: Bool = result.state == ParseState.NeedMore || result.state == ParseState.WantContinue;
+        while reading && !sockDone {
+            if parser.takeInterim() {
+                let interim: ByteBuffer = ByteBuffer.fromString("HTTP/1.1 100 Continue\u{D}\n\u{D}\n");
+                stream.writeBuf(interim, 0, bufLen(interim), writeTimeoutMs(options));
+            }
+            let ph: Int = parser.phase();
+            let timeoutMs: Int = -1;
+            if ph == 2 {
+                timeoutMs = writeTimeoutMs(options);
+            }
+            if ph == 0 && servedAny && options.keepAliveTimeoutMs > 0 {
+                timeoutMs = options.keepAliveTimeoutMs;
+            }
+            if ph != 2 && !(ph == 0 && servedAny) && options.headTimeoutMs > 0 {
+                let elapsed: Int = (Clock.mono().nanos - reqStart) / 1000000;
+                let remaining: Int = options.headTimeoutMs - elapsed;
+                if remaining <= 0 {
+                    sockDone = true;
+                    reading = false;
+                }
+                if remaining > 0 {
+                    timeoutMs = remaining;
+                }
+            }
+            if !sockDone {
+                let phaseBefore: Int = ph;
+                let n: Int = await stream.readIntoStatus(readBuf, 0, bufLen(readBuf), timeoutMs);
+                if n <= 0 {
+                    stream.close();
+                    sockDone = true;
+                    reading = false;
+                }
+                if n > 0 {
+                    if phaseBefore == 0 && servedAny {
+                        reqStart = Clock.mono().nanos;
+                    }
+                    result = parser.feed(readBuf, 0, n);
+                    reading = result.state == ParseState.NeedMore || result.state == ParseState.WantContinue;
+                }
+            }
+        }
+        if result.state == ParseState.Error {
+            errStatus = result.errorStatus;
+            result = ParseResult.done(new Request("GET", "/"), false, false, "");
+        }
+        if result.state == ParseState.Done && !sockDone {
+            if result.request == null {
+                sockDone = true;
+            } else {
+                let req: Request = result.request ?? new Request("GET", "/");
+                let keepGoing: Bool = await respondDone(stream, handler, req, result.keepAlive, req.method == "HEAD", options.chunkedResponses, result.http10, writeTimeoutMs(options), errStatus);
+                if keepGoing {
+                    servedAny = true;
+                    reqStart = Clock.mono().nanos;
+                    let nextController: AbortController = new AbortController();
+                    setConnSignal(server, holder, nextController);
+                    current = nextController;
+                    parser.beginRequest(nextController.signal);
+                    result = parser.feed(emptyBuf, 0, 0);
+                }
+                if !keepGoing {
+                    stream.close();
+                    sockDone = true;
+                }
+            }
+        }
+    }
+    stream.close();
+    current.abort("connection closed");
+    removeConn(server, stream, holder);
+    return null;
+}
+
+private async fn serveAndJoinWorkers(server: Server, handler: fn(Request): Promise<Response>): Promise<Void> {
+    await serveLoopWork(server, handler);
+    let k = 0;
+    while k < server.workerThreads.length() {
+        server.workerThreads[k].join();
+        k = k + 1;
+    }
+    return null;
+}
+
+private async fn serveLoopWork(server: Server, handler: fn(Request): Promise<Response>): Promise<Int> {
+    if server.serving || server.stopping {
+        return 0;
+    }
+    server.serving = true;
+    let done = false;
+    while !done {
+        pruneSettledTasks(server);
+        let h = await acceptHandle(server.listener);
+        if h < 0 {
+            done = true;
+        }
+        if h >= 0 && server.stopping {
+            new TcpStream(h).close();
+            done = true;
+        }
+        if h >= 0 && !server.stopping && server.options.maxConnections > 0 && connFieldCount(server) >= server.options.maxConnections {
+            new TcpStream(h).close();
+        }
+        if h >= 0 && !server.stopping && (server.options.maxConnections <= 0 || connFieldCount(server) < server.options.maxConnections) {
+            let stream = new TcpStream(h);
+            let controller = new AbortController();
+            let holder = new ConnSlot(connFieldCount(server));
+            server.conns.push(stream);
+            server.connSignals.push(controller);
+            server.connHolders.push(holder);
+            if server.options.streamRequestBodies {
+                server.connTasks.push(serveConnectionStreaming(server, stream, holder, controller, handler));
+            } else {
+                server.connTasks.push(serveConnection(server, stream, holder, controller, handler));
+            }
+        }
+    }
+    server.serving = false;
+    if server.options.shutdownGraceMs > 0 {
+        let waited = 0;
+        while waited < server.options.shutdownGraceMs {
+            pruneSettledTasks(server);
+            if taskFieldCount(server) == 0 {
+                break;
+            }
+            let tick = await sleepMs(10);
+            waited = waited + 10;
+        }
+    }
+    let i = 0;
+    while i < signalFieldCount(server) {
+        server.connSignals[i].abort("server shutdown");
+        i = i + 1;
+    }
+    let j = 0;
+    while j < connFieldCount(server) {
+        server.conns[j].close();
+        j = j + 1;
+    }
+    server.conns = [];
+    server.connSignals = [];
+    server.connHolders = [];
+    server.connTasks = [];
+    return 0;
+}
+
+/**
+* A listening HTTP/1.1 server over the reactor. `listen()` binds the
+* socket and throws on bind failure, like `TcpListener.bind`.
+* `serve()` runs the accept loop as a scheduler task: each accepted
+* connection gets one handler task whose reads and writes are the
+* task-bound `@std/net` bulk operations, so an idle connection
+* holds no thread and the accept loop keeps running while handlers
+* work. `serve()` settles when `shutdown()` closes the listener;
+* in-flight requests get `shutdownGraceMs` to finish before their
+* signals abort and their sockets close. One `serve()` call per
+* `Server` at a time; a second call while one runs settles at once.
+*
+* Per connection the loop is: parse with `HttpRequestParser`
+* (answering `100 Continue` when the parser asks for it, and the
+* parser error status on malformed input, then closing), invoke
+* the handler through `invokeHandler`, and write the framed
+* response. Reads carry the `ServerOptions` deadlines: the head
+* deadline is total per request, body reads time out when idle,
+* and the wait for a next request on a kept-alive connection uses
+* the keep-alive budget. A read timeout or a peer close ends the
+* connection without an answer. Request bodies reach handlers
+* whole by default, bounded by `maxBodyBytes`. With
+* `streamRequestBodies` set, the handler starts at the head and
+* reads the arriving body from `bodyStream()` (or through the
+* promise readers) while the connection task keeps feeding it,
+* under the same cap and the body idle timeout; a handler that
+* answers before its body finished still gets its response
+* written, and the connection then closes instead of reusing a
+* socket whose request body was never fully read. Responses
+* built with `Response.stream()` are written chunk by chunk by
+* `writeResponse()` in both modes.
+*
+* Routing is not in this class. The handler decides what each
+* request means, for example by branching on
+* `req.url.pathname()` with `if` statements, and builds plain
+* `Response` values.
+* @example
+* import { Server } from "@std/webserver";
+* import { Headers, Request, Response } from "@std/web";
+*
+* async fn app(req: Request): Promise<Response> {
+*     if req.url.pathname() == "/ping" {
+*         return new Response(200, "OK", Headers.fromPairs([["Content-Type", "text/plain"]]), "pong");
+*     }
+*     return new Response(404, "Not Found", new Headers(), "");
+* }
+* let server = Server.listen("127.0.0.1", 0);
+* println!(server.port() > 0);
+* server.shutdown();
+*/
+class Server {
+    /** The bound listener behind this server. */
+    let listener: TcpListener;
+    /** Policy this server enforces. */
+    let options: ServerOptions;
+    let conns: Array<TcpStream>;
+    let connSignals: Array<AbortController>;
+    let connHolders: Array<ConnSlot>;
+    let connTasks: Array<Promise<Void>>;
+    let stopping: Bool;
+    let serving: Bool;
+    let bindHost: String;
+    let reusePortBound: Bool;
+    let workerServers: Array<Server>;
+    let workerThreads: Array<Thread>;
+
+    /**
+    * Wrap an already-bound listener. `listen()` is the usual entry;
+    * this constructor exists for tests that bind through `@std/net`
+    * directly.
+    * @param listener bound listener from `TcpListener.bind`.
+    * @param options server policy, defaults when `null`.
+    * @example
+    * import { Server } from "@std/webserver";
+    * import { TcpListener } from "@std/net";
+    *
+    * let raw = TcpListener.bind("127.0.0.1", 0);
+    * let server = new Server(raw);
+    * println!(server.port() > 0);
+    * server.shutdown();
+    */
+    init(listener: TcpListener, options: ServerOptions? = null) {
+        this.listener = listener;
+        this.options = options ?? new ServerOptions();
+        this.conns = [];
+        this.connSignals = [];
+        this.connHolders = [];
+        this.connTasks = [];
+        this.stopping = false;
+        this.serving = false;
+        this.bindHost = "";
+        this.reusePortBound = false;
+        this.workerServers = [];
+        this.workerThreads = [];
+    }
+
+    /**
+    * Bind a listener and wrap it as a server.
+    * @param host interface address to bind, as in `TcpListener.bind`.
+    * @param port TCP port, `0` for an ephemeral port read back with `port()`.
+    * @param options server policy, defaults when `null`.
+    * @returns the bound server.
+    * @throws `TcpListener.bind failed: ...` when the bind fails.
+    * @example
+    * import { Server } from "@std/webserver";
+    *
+    * let server = Server.listen("127.0.0.1", 0);
+    * println!(server.port() > 0);
+    * server.shutdown();
+    */
+    static fn listen(host: String, port: Int, options: ServerOptions? = null): Server {
+        let opts = options ?? new ServerOptions();
+        if opts.workers > 1 {
+            let server = new Server(TcpListener.bindReusePort(host, port), opts);
+            server.bindHost = host;
+            server.reusePortBound = true;
+            return server;
+        }
+        let server = new Server(TcpListener.bind(host, port), opts);
+        server.bindHost = host;
+        return server;
+    }
+
+    /**
+    * The bound port. Port `0` at bind time shows up here as the
+    * ephemeral port the OS picked.
+    * @returns bound port, or `-1` after `shutdown()`.
+    * @example
+    * import { Server } from "@std/webserver";
+    *
+    * let server = Server.listen("127.0.0.1", 0);
+    * println!(server.port() > 0);
+    * server.shutdown();
+    */
+    fn port(): Int {
+        return this.listener.port();
+    }
+
+    /**
+    * Accept and serve until `shutdown()`. Start it and keep the
+    * promise; the loop runs as its own task while the caller does
+    * other work. Settles with `null` once the listener is closed
+    * and in-flight connections have been given their grace.
+    * @param handler handler for every parsed request.
+    * @returns promise that settles at shutdown.
+    * @example
+    * import { Server } from "@std/webserver";
+    * import { Headers, Request, Response } from "@std/web";
+    *
+    * async fn app(req: Request): Promise<Response> {
+    *     return new Response(200, "OK", Headers.fromPairs([["Content-Type", "text/plain"]]), "pong");
+    * }
+    * let server = Server.listen("127.0.0.1", 0);
+    * let served = server.serve((req: Request): Promise<Response> => app(req));
+    * server.shutdown();
+    * await served;
+    * println!("stopped");
+    */
+    fn serve(handler: fn(Request): Promise<Response>): Promise<Void> {
+        if this.options.workers > 1 && this.reusePortBound && !this.serving && !this.stopping {
+            this.startWorkers(handler);
+        }
+        if this.workerThreads.length() > 0 {
+            return serveAndJoinWorkers(this, handler);
+        }
+        let wr = Promise.withResolvers<Void>();
+        serveLoopWork(this, handler).attach((v: Int): Void => wr.resolve(null), (e: String): Void => wr.resolve(null));
+        return wr.promise;
+    }
+
+    private fn startWorkers(handler: fn(Request): Promise<Response>): Void {
+        let port = this.port();
+        if port <= 0 {
+            return;
+        }
+        let want = this.options.workers;
+        if want > 64 {
+            want = 64;
+        }
+        let w = 1;
+        let failed = false;
+        while w < want && !failed {
+            let subListener = this.listener;
+            try {
+                subListener = TcpListener.bindReusePort(this.bindHost, port);
+            } catch (e) {
+                failed = true;
+            }
+            if !failed {
+                let sub: Server = new Server(subListener, this.options);
+                this.workerServers.push(sub);
+                this.workerThreads.push(Thread.spawn((): Int => {
+                    serveLoopWork(sub, handler).wait();
+                    return 0;
+                }));
+            }
+            w = w + 1;
+        }
+    }
+
+    /**
+    * Stop accepting. The running `serve()` promise settles after
+    * in-flight connections finish or pass `shutdownGraceMs`, when
+    * their request signals abort and their sockets close. Safe to
+    * call more than once, and safe before `serve()` starts.
+    * @example
+    * import { Server } from "@std/webserver";
+    *
+    * let server = Server.listen("127.0.0.1", 0);
+    * server.shutdown();
+    * println!(server.isShutdown());
+    */
+    fn shutdown() {
+        if this.stopping {
+            return;
+        }
+        this.stopping = true;
+        this.listener.close();
+        let k = 0;
+        while k < this.workerServers.length() {
+            this.workerServers[k].stopping = true;
+            this.workerServers[k].listener.close();
+            k = k + 1;
+        }
+    }
+
+    /**
+    * Whether `shutdown()` has been called.
+    * @returns true after the first `shutdown()`.
+    * @example
+    * import { Server } from "@std/webserver";
+    *
+    * let server = Server.listen("127.0.0.1", 0);
+    * println!(server.isShutdown());
+    * server.shutdown();
+    * println!(server.isShutdown());
+    */
+    fn isShutdown(): Bool {
+        return this.stopping;
+    }
+
+    /**
+    * Connections currently held by the serve loop. Finished
+    * connections leave the count when their handler task winds
+    * down, so the value is exact between scheduler turns and may
+    * lag a just-closed peer by one turn.
+    * @returns live connection count.
+    * @example
+    * import { Server } from "@std/webserver";
+    *
+    * let server = Server.listen("127.0.0.1", 0);
+    * println!(server.connectionCount());
+    * server.shutdown();
+    */
+    fn connectionCount(): Int {
+        let total = this.conns.length();
+        let k = 0;
+        while k < this.workerServers.length() {
+            total = total + this.workerServers[k].conns.length();
+            k = k + 1;
+        }
+        return total;
+    }
+}

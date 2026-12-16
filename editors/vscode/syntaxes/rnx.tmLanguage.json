@@ -12,6 +12,9 @@
             "include": "#comments"
         },
         {
+            "include": "#regex-pattern"
+        },
+        {
             "include": "#strings"
         },
         {
@@ -81,6 +84,74 @@
                     "patterns": [
                         {
                             "include": "#block-comment"
+                        }
+                    ]
+                }
+            ]
+        },
+        "regex-pattern": {
+            "patterns": [
+                {
+                    "name": "string.regexp.rnx",
+                    "begin": "(Pattern\\s*\\.\\s*(?:compile|tryCompile|literalText)\\s*\\(\\s*)(\")",
+                    "beginCaptures": {
+                        "2": {
+                            "name": "punctuation.definition.string.begin.regexp.rnx"
+                        }
+                    },
+                    "end": "\"",
+                    "endCaptures": {
+                        "0": {
+                            "name": "punctuation.definition.string.end.regexp.rnx"
+                        }
+                    },
+                    "patterns": [
+                        {
+                            "name": "constant.other.character-class.set.regexp.rnx",
+                            "begin": "\\[",
+                            "end": "\\]",
+                            "patterns": [
+                                {
+                                    "name": "constant.character.escape.regexp.rnx",
+                                    "match": "\\\\."
+                                },
+                                {
+                                    "name": "keyword.operator.negation.regexp.rnx",
+                                    "match": "\\^"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "meta.group.regexp.rnx",
+                            "match": "\\(\\?(?:P?<[A-Za-z_][A-Za-z0-9_]*>|\\?[A-Za-z]*[:)])"
+                        },
+                        {
+                            "name": "constant.character.escape.regexp.rnx",
+                            "match": "\\\\[dswDSWbBAzZ]"
+                        },
+                        {
+                            "name": "constant.character.escape.regexp.rnx",
+                            "match": "\\\\."
+                        },
+                        {
+                            "name": "keyword.operator.quantifier.regexp.rnx",
+                            "match": "[*+?]"
+                        },
+                        {
+                            "name": "constant.numeric.regexp.rnx",
+                            "match": "\\{\\d+(?:,\\d*)?\\}"
+                        },
+                        {
+                            "name": "punctuation.definition.group.regexp.rnx",
+                            "match": "[()]"
+                        },
+                        {
+                            "name": "keyword.control.anchor.regexp.rnx",
+                            "match": "\\^|\\$"
+                        },
+                        {
+                            "name": "keyword.operator.or.regexp.rnx",
+                            "match": "\\|"
                         }
                     ]
                 }

@@ -27,18 +27,20 @@ concurrency:
 
 jobs:
   rust:
-    name: ${{ matrix.total == 1 && 'nextest --workspace' || format('nextest --workspace ({0}/{1})', matrix.shard, matrix.total) }}
+    name: ${{ matrix.group == 'all' && 'nextest --workspace' || format('nextest --workspace ({0})', matrix.group) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    env:
-      CARGO_PROFILE_RELEASE_LTO: off
     strategy:
       fail-fast: false
       matrix:
-        # PR runs keep the affected-only filter and one shard; main runs the
-        # full suite split across four hash partitions.
-        shard: ${{ github.event_name == 'pull_request' && fromJSON('[1]') || fromJSON('[1,2,3,4]') }}
-        total: ${{ github.event_name == 'pull_request' && fromJSON('[1]') || fromJSON('[4]') }}
+        # PR runs keep the affected-only filter in the single "all" group.
+        # Main runs split the build, not just execution: each group compiles
+        # only its own packages. The cli package owns most test binaries, so
+        # its four groups each take a quarter of the sorted test-target list
+        # (see the test step); the other groups take whole packages. Every
+        # workspace package and every cli test target lands in exactly one
+        # group, so combined coverage matches the old four hash partitions.
+        group: ${{ github.event_name == 'pull_request' && fromJSON('["all"]') || fromJSON('["frontend","core","backends","cli1","cli2","cli3","cli4"]') }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -75,11 +77,15 @@ jobs:
         with:
           tool: cargo-nextest@0.9.149
 
-      # Every shard builds the same release test binaries, so one shared key
-      # is correct here. The first shard to save wins; the rest restore it.
+      # Every group builds the same workspace libraries, so one shared key
+      # is correct here. The first group to save wins; the rest restore it.
+      # A group restores only the test binaries its slice built last time,
+      # and cargo rebuilds whatever its slice is missing.
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: host-release
+          # ci-test is the cargo profile for the test suite below; the
+          # release profile now only builds the shipped binaries.
+          shared-key: host-ci-test
 
       - name: Cache global build pools
         uses: actions/cache@v6
@@ -106,7 +112,7 @@ jobs:
           command -v ld.lld >/dev/null || ln -sf /usr/lib/llvm-23/bin/ld.lld /usr/local/bin/ld.lld
 
       - name: Prepare offline probe
-        if: matrix.shard == 1
+        if: matrix.group == 'all' || matrix.group == 'frontend'
         run: |
           # The standard library comes from the repository checkout
           # directly. There is no vendor staging step, no registry
@@ -170,17 +176,65 @@ jobs:
             FILTER="FULL"
           fi
           [ -n "$FILTER" ] || FILTER="FULL"
-          PARTITION="hash:${{ matrix.shard }}/${{ matrix.total }}"
+          GROUP="${{ matrix.group }}"
+          # The build split happens by package/binary selection above this
+          # partition, so every group runs its whole slice in one partition.
+          PARTITION="hash:1/1"
           echo "nextest target list: $FILTER"
+          echo "nextest group: $GROUP"
           echo "nextest partition: $PARTITION"
           run_suite() {
-            if [ "$FILTER" = "FULL" ]; then
-              cargo nextest run --workspace --profile ci --cargo-profile release --no-fail-fast --partition "$PARTITION"
-            else
-              # FILTER is a `-p <pkg>` list produced by affected-tests.sh.
-              # shellcheck disable=SC2086
-              cargo nextest run --profile ci --cargo-profile release --no-fail-fast --partition "$PARTITION" $FILTER
+            if [ "$GROUP" = "all" ]; then
+              if [ "$FILTER" = "FULL" ]; then
+                cargo nextest run --workspace --profile ci --cargo-profile ci-test --no-fail-fast --partition "$PARTITION"
+              else
+                # FILTER is a `-p <pkg>` list produced by affected-tests.sh.
+                # shellcheck disable=SC2086
+                cargo nextest run --profile ci --cargo-profile ci-test --no-fail-fast --partition "$PARTITION" $FILTER
+              fi
+              return $?
             fi
+            case "$GROUP" in
+              frontend) PKGS="-p frontend -p diagnostics" ;;
+              core) PKGS="-p lir -p runtime -p sysroot -p stdlib -p docgen -p wasm_playground" ;;
+              backends) PKGS="-p llvm -p cranelift -p linker" ;;
+              cli1|cli2|cli3|cli4)
+                shard="${GROUP#cli}"
+                # Test-target names come from cargo metadata, not a file
+                # glob, so [[test]] entries and subdir targets are covered.
+                # Sorted order plus modulo assignment puts adjacent names
+                # (the app_* and rust_* binaries) in different groups.
+                names=$(cargo metadata --no-deps --format-version 1 -q | jq -r '.packages[] | select(.name == "cli") | .targets[] | select(.kind | index("test")) | .name' | sort)
+                [ -n "$names" ] || { echo "no cli test targets in cargo metadata"; return 1; }
+                test_args=()
+                i=0
+                for name in $names; do
+                  case "$name" in
+                    # mcp_ui needs the smoke-tests feature and runs in the
+                    # app-smoke job. The hmr binaries run in the hmr job;
+                    # the ci profile default-filter excludes them here.
+                    mcp_ui|rust_dev_hmr|app_dev_hmr_ui) continue ;;
+                  esac
+                  if [ $((i % 4)) -eq $((shard - 1)) ]; then
+                    test_args+=(--test "$name")
+                  fi
+                  i=$((i + 1))
+                done
+                [ "${#test_args[@]}" -gt 0 ] || { echo "no cli test binaries generated for $GROUP"; return 1; }
+                echo "nextest cli binaries ($GROUP): $((${#test_args[@]} / 2)) targets"
+                rc=0
+                cargo nextest run --profile ci --cargo-profile ci-test --no-fail-fast --partition "$PARTITION" -p cli "${test_args[@]}" || rc=$?
+                if [ "$GROUP" = "cli1" ]; then
+                  # The cli lib and bin unit tests run once, in cli1 only.
+                  cargo nextest run --profile ci --cargo-profile ci-test --no-fail-fast --partition "$PARTITION" -p cli --lib --bins || rc=$?
+                fi
+                return $rc
+                ;;
+              *) echo "unknown nextest group: $GROUP"; return 1 ;;
+            esac
+            # PKGS is a fixed group list from the case above.
+            # shellcheck disable=SC2086
+            cargo nextest run --profile ci --cargo-profile ci-test --no-fail-fast --partition "$PARTITION" $PKGS
           }
           run_suite || {
             echo "--- test failure: collecting native backtraces from cores ---"
@@ -207,12 +261,35 @@ jobs:
             exit 1
           }
 
+      # Read-only footprint report for this group's target directory.
+      # The per-package bound is a warning, not a failure, while restored
+      # rust-cache counts on main are still being observed; the same
+      # --check run fails locally (tools/cargo-footprint.sh --check).
+      # Cleanup, when wanted, is `rnx cache prune --cargo` under its own
+      # lock, never deletion from this step.
+      - name: Cargo target footprint
+        if: always()
+        run: |
+          out=$(mktemp)
+          set +e
+          RNX_FOOTPRINT_MAX_PER_PACKAGE=512 bash tools/cargo-footprint.sh --check > "$out" 2>&1
+          rc=$?
+          set -e
+          cat "$out"
+          {
+            echo '## Cargo target footprint'
+            echo '```'
+            cat "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning::Cargo target footprint is over the per-package bound (512 hash dirs for one package in one profile); see the job summary."
+          fi
+
   hmr:
     name: dev hot-reload tests
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    env:
-      CARGO_PROFILE_RELEASE_LTO: off
     steps:
       - uses: actions/checkout@v5
 
@@ -254,7 +331,7 @@ jobs:
         env:
           RNX_VENDOR_DIR: ${{ github.workspace }}/compiler/stdlib/src
         run: |
-          cargo nextest run --profile hmr --cargo-profile release --no-fail-fast \
+          cargo nextest run --profile hmr --cargo-profile ci-test --no-fail-fast \
             -p cli --test rust_dev_hmr --test app_dev_hmr_ui
 
   app-smoke:

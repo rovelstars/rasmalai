@@ -1,6 +1,7 @@
 use crate::ast::*;
 use diagnostics::{decl_file, Code, DeclFiles, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub(super) fn check_w104(class: &str, members: &[Spanned<ClassMember>], diags: &mut Vec<Diagnostic>) {
     for m in members {
@@ -209,7 +210,7 @@ fn stmt_uses_this(s: &Stmt) -> bool {
 fn expr_uses_this(e: &Expr) -> bool {
     match e {
         Expr::This | Expr::Super => true,
-        Expr::Ident(_) | Expr::Bool(_) | Expr::Null | Expr::Int(_) | Expr::Float(_) => false,
+        Expr::Ident(_) | Expr::Bool(_) | Expr::Null | Expr::Int(_) | Expr::UInt(_) | Expr::Float(_) => false,
         Expr::Binary { lhs, rhs, .. } => expr_uses_this(&lhs.node) || expr_uses_this(&rhs.node),
         Expr::Is { base, .. } => expr_uses_this(&base.node),
         Expr::Unary { rhs, .. } => expr_uses_this(&rhs.node),
@@ -289,8 +290,8 @@ pub(super) fn check_w109(class: &str, members: &[Spanned<ClassMember>], diags: &
     let mut allowed: Vec<(&str, Span)> = Vec::new();
     for m in members {
         if let ClassMember::Field(f) = &m.node {
-            if f.attrs.iter().any(|a| a.name == "Allow") {
-                allowed.push((f.name.as_str(), m.span));
+            if f.attrs.iter().any(|a| &*a.name == "Allow") {
+                allowed.push((&*f.name, m.span));
             }
         }
     }
@@ -325,7 +326,7 @@ pub(super) fn check_w109(class: &str, members: &[Spanned<ClassMember>], diags: &
                 }
                 if let Expr::Member { base, field } = &target.node {
                     if matches!(&base.node, Expr::This | Expr::Super) {
-                        allowed.retain(|(n, _)| *n != field.as_str());
+                        allowed.retain(|(n, _)| *n != &**field);
                     }
                 }
             }
@@ -344,15 +345,15 @@ pub(super) fn check_w109(class: &str, members: &[Spanned<ClassMember>], diags: &
 }
 
 pub(super) fn check_w108(module: &Module, diags: &mut Vec<Diagnostic>, files: &DeclFiles) {
-    let mut edges: BTreeMap<String, BTreeMap<String, (Span, Option<std::path::PathBuf>)>> =
+    let mut edges: BTreeMap<Arc<str>, BTreeMap<Arc<str>, (Span, Option<std::path::PathBuf>)>> =
         BTreeMap::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         if let Decl::Class { name, members, .. } = &decl.node {
             let file = decl_file(files, decl.span);
             for m in members {
                 if let ClassMember::Field(f) = &m.node {
                     if let Some(t) = &f.ty {
-                        if t.path.first().map(|s| s.as_str()) == Some("GenRef") {
+                        if t.path.first().map(|s| &**s) == Some("GenRef") {
                             continue;
                         }
                         if !t.args.is_empty() || t.fn_sig.is_some() {
@@ -373,8 +374,8 @@ pub(super) fn check_w108(module: &Module, diags: &mut Vec<Diagnostic>, files: &D
         for (b, (span, file)) in targets {
             let ba = a < b
                 && edges
-                    .get(b)
-                    .map(|m| m.contains_key(a))
+                    .get(&**b)
+                    .map(|m| m.contains_key(&**a))
                     .unwrap_or(false);
             if ba {
                 let (span, file) = (*span, file.clone());
@@ -393,10 +394,10 @@ pub(super) fn check_w108(module: &Module, diags: &mut Vec<Diagnostic>, files: &D
     }
 }
 
-fn default_news_expr(e: &Expr, out: &mut Vec<String>) {
+fn default_news_expr(e: &Expr, out: &mut Vec<Arc<str>>) {
     match e {
         Expr::New { target, args, .. } => {
-            out.push(crate::prelude::short_name(target).to_string());
+            out.push(Arc::from(crate::prelude::short_name(target)));
             for a in args {
                 default_news_expr(&a.value.node, out);
             }
@@ -472,12 +473,13 @@ fn default_news_expr(e: &Expr, out: &mut Vec<String>) {
         | Expr::Bool(_)
         | Expr::Null
         | Expr::Int(_)
+        | Expr::UInt(_)
         | Expr::Float(_)
         | Expr::ImplicitMember(_) => {}
     }
 }
 
-fn default_news_block(b: &Block, out: &mut Vec<String>) {
+fn default_news_block(b: &Block, out: &mut Vec<Arc<str>>) {
     for st in &b.stmts {
         match &st.node {
             Stmt::Var { value, .. } => default_news_expr(&value.node, out),
@@ -493,8 +495,8 @@ fn default_news_block(b: &Block, out: &mut Vec<String>) {
 }
 
 pub(super) fn check_cyclic_defaults(module: &Module, diags: &mut Vec<Diagnostic>, files: &DeclFiles) {
-    let mut known: BTreeSet<String> = BTreeSet::new();
-    for decl in &module.decls {
+    let mut known: BTreeSet<Arc<str>> = BTreeSet::new();
+    for decl in module.decls.iter() {
         match &decl.node {
             Decl::Class { name, .. } | Decl::Struct { name, .. } => {
                 known.insert(name.clone());
@@ -502,9 +504,9 @@ pub(super) fn check_cyclic_defaults(module: &Module, diags: &mut Vec<Diagnostic>
             _ => {}
         }
     }
-    let mut edges: BTreeMap<String, Vec<(String, Span, Option<std::path::PathBuf>)>> =
+    let mut edges: BTreeMap<Arc<str>, Vec<(Arc<str>, Span, Option<std::path::PathBuf>)>> =
         BTreeMap::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         let (name, members) = match &decl.node {
             Decl::Class { name, members, .. } | Decl::Struct { name, members, .. } => (name, members),
             _ => continue,
@@ -528,31 +530,31 @@ pub(super) fn check_cyclic_defaults(module: &Module, diags: &mut Vec<Diagnostic>
         }
     }
     let mut reported: BTreeSet<String> = BTreeSet::new();
-    let mut black: BTreeSet<String> = BTreeSet::new();
+    let mut black: BTreeSet<Arc<str>> = BTreeSet::new();
     for start in edges.keys().cloned().collect::<Vec<_>>() {
         if black.contains(&start) {
             continue;
         }
-        let mut stack: Vec<(String, usize)> = vec![(start.clone(), 0)];
-        let mut gray: BTreeSet<String> = BTreeSet::new();
+        let mut stack: Vec<(Arc<str>, usize)> = vec![(start.clone(), 0)];
+        let mut gray: BTreeSet<Arc<str>> = BTreeSet::new();
         gray.insert(start.clone());
         while let Some((top, idx)) = stack.last().cloned() {
-            let next_item = edges.get(&top).and_then(|nexts| nexts.get(idx)).cloned();
+            let next_item = edges.get(&*top).and_then(|nexts| nexts.get(idx)).cloned();
             if let Some((nxt_owned, span_owned, file_owned)) = next_item {
                 let (nxt, span, file) = (&nxt_owned, &span_owned, &file_owned);
                 stack.last_mut().expect("dfs stack").1 += 1;
                 if gray.contains(nxt) {
                     let pos = stack.iter().position(|(n, _)| n == nxt).unwrap_or(0);
-                    let mut cycle: Vec<String> =
+                    let mut cycle: Vec<Arc<str>> =
                         stack[pos..].iter().map(|(n, _)| n.clone()).collect();
                     cycle.push(nxt.clone());
-                    let key = cycle.join("->");
+                    let key = cycle.iter().map(|n| &**n).collect::<Vec<_>>().join("->");
                     if reported.insert(key) {
                         let mut d = Diagnostic::new(
                             Code::E108,
                             format!(
                                 "cyclic default construction `{}` never terminates",
-                                cycle.join(" -> ")
+                                cycle.iter().map(|n| &**n).collect::<Vec<_>>().join(" -> ")
                             ),
                         )
                         .with_span(*span)

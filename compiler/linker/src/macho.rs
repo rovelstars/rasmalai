@@ -879,7 +879,7 @@ impl Linker {
                 names.push(section.seg.clone());
             }
         }
-        names.sort_by_key(|name| match name.as_str() {
+        names.sort_by_key(|name| match &**name {
             "__TEXT" => 0,
             "__DATA_CONST" => 1,
             "__DATA" => 2,

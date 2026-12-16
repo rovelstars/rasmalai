@@ -18,7 +18,7 @@ pub(super) fn run_run(path: Option<std::path::PathBuf>, entry: String, package: 
                 .iter()
                 .map(|a| match a.parse::<i64>() {
                     Ok(n) => Value::Int(n),
-                    Err(_) => Value::Str(a.clone()),
+                    Err(_) => Value::Str(std::sync::Arc::from(a.clone())),
                 })
                 .collect();
             let mut target = cli::resolve_scope_target(path.as_deref(), package.as_deref())
@@ -34,6 +34,31 @@ pub(super) fn run_run(path: Option<std::path::PathBuf>, entry: String, package: 
                         std::process::exit(1);
                     }
                 }
+            }
+            let entry_anchor = std::path::Path::new(&target.entry)
+                .parent()
+                .map(|parent| parent.to_path_buf())
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let mut entry_roots: Vec<std::path::PathBuf> = Vec::new();
+            if let Some(nearest) = frontend::project::find_project_root(&entry_anchor) {
+                entry_roots.push(nearest);
+            }
+            if let Some(scope) = &target.scope_root
+                && !entry_roots.contains(scope)
+            {
+                entry_roots.push(scope.clone());
+            }
+            if entry_roots.is_empty() {
+                entry_roots.push(entry_anchor);
+            }
+            for root in &entry_roots {
+                frontend::cache::register_project_root(
+                    &frontend::cache::global_cache_dir(),
+                    root,
+                    None,
+                    frontend::cache::unix_now_secs(),
+                );
             }
             if locked {
                 let locked_ok = match &target.scope_root {
@@ -62,6 +87,7 @@ pub(super) fn run_run(path: Option<std::path::PathBuf>, entry: String, package: 
                 jobs: cli::resolve_jobs(jobs),
                 memory_cap: cli::resolve_memory_cap(memory_cap),
                 expand_macros,
+                perf_scan: false,
                 bench_harness: None,
             };
             if verbose {
@@ -71,6 +97,10 @@ pub(super) fn run_run(path: Option<std::path::PathBuf>, entry: String, package: 
             for line in &out.output {
                 print!("{line}");
             }
+            super::cache::auto_gc_at_completion(
+                &frontend::cache::global_cache_dir(),
+                &entry_roots,
+            );
             let theme = diagnostics::theme::AuraTheme::active();
             match out.outcome {
                 RunOutcome::Value(v) => {

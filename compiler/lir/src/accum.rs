@@ -1,12 +1,168 @@
 use crate::bce::{
-    AffineForm, AliasClasses, CountedLoop, all_defs, analyze_counted, external_preds, idx_affine,
-    idx_interval, loop_latches, nest_has_exits,
+    AffineForm, AliasClasses, CountedLoop, DefMap, all_defs, analyze_counted, external_preds,
+    idx_affine, idx_interval_d, loop_latches, nest_has_exits,
 };
 use crate::instr::*;
-use crate::licm::{DominatorTree, NaturalLoop, compute_dominators, find_natural_loops};
+use crate::licm::{BlockSet, DominatorTree, NaturalLoop, compute_dominators, find_natural_loops};
 use crate::opt::{instr_dst, instr_reads, term_reads};
 use diagnostics::Span;
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Default)]
+struct LocalSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+struct LocalSetIter<'a> {
+    words: &'a [u64],
+    word: usize,
+    bits: u64,
+}
+
+impl Iterator for LocalSetIter<'_> {
+    type Item = Local;
+
+    fn next(&mut self) -> Option<Local> {
+        loop {
+            if self.bits != 0 {
+                let bit = self.bits.trailing_zeros() as usize;
+                self.bits &= self.bits - 1;
+                return Some((self.word * 64 + bit) as Local);
+            }
+            self.word += 1;
+            if self.word >= self.words.len() {
+                return None;
+            }
+            self.bits = self.words[self.word];
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a LocalSet {
+    type Item = Local;
+    type IntoIter = LocalSetIter<'a>;
+
+    fn into_iter(self) -> LocalSetIter<'a> {
+        self.iter()
+    }
+}
+
+impl Extend<Local> for LocalSet {
+    fn extend<T: IntoIterator<Item = Local>>(&mut self, iter: T) {
+        for l in iter {
+            self.insert(l);
+        }
+    }
+}
+
+impl FromIterator<Local> for LocalSet {
+    fn from_iter<T: IntoIterator<Item = Local>>(iter: T) -> LocalSet {
+        let mut out = LocalSet::default();
+        out.extend(iter);
+        out
+    }
+}
+
+#[allow(dead_code)]
+impl LocalSet {
+    fn with_capacity(n: usize) -> LocalSet {
+        LocalSet {
+            words: vec![0; n.div_ceil(64)],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, l: Local) -> bool {
+        let idx = l as usize;
+        let w = idx / 64;
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        let bit = 1u64 << (idx % 64);
+        let was = self.words[w] & bit != 0;
+        if !was {
+            self.words[w] |= bit;
+            self.len += 1;
+        }
+        !was
+    }
+
+    fn contains(&self, l: Local) -> bool {
+        let idx = l as usize;
+        match self.words.get(idx / 64) {
+            Some(word) => word & (1u64 << (idx % 64)) != 0,
+            None => false,
+        }
+    }
+
+    fn remove(&mut self, l: Local) -> bool {
+        let idx = l as usize;
+        match self.words.get_mut(idx / 64) {
+            Some(word) => {
+                let bit = 1u64 << (idx % 64);
+                let was = *word & bit != 0;
+                if was {
+                    *word &= !bit;
+                    self.len -= 1;
+                }
+                was
+            }
+            None => false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn iter(&self) -> LocalSetIter<'_> {
+        LocalSetIter {
+            words: &self.words,
+            word: 0,
+            bits: self.words.first().copied().unwrap_or(0),
+        }
+    }
+}
+
+fn vec_get<'a, T>(v: &'a [Option<T>], l: Local) -> Option<&'a T> {
+    v.get(l as usize).and_then(|o| o.as_ref())
+}
+
+fn vec_insert<T>(v: &mut Vec<Option<T>>, l: Local, val: T) {
+    let idx = l as usize;
+    if idx >= v.len() {
+        v.resize_with(idx + 1, || None);
+    }
+    v[idx] = Some(val);
+}
+
+#[allow(dead_code)]
+fn vec_remove<T>(v: &mut Vec<Option<T>>, l: Local) -> Option<T> {
+    match v.get_mut(l as usize) {
+        Some(slot) => slot.take(),
+        None => None,
+    }
+}
+
+fn vec_entry<'a, T: Default>(v: &'a mut Vec<Option<T>>, l: Local) -> &'a mut T {
+    let idx = l as usize;
+    if idx >= v.len() {
+        v.resize_with(idx + 1, || None);
+    }
+    if v[idx].is_none() {
+        v[idx] = Some(T::default());
+    }
+    match v[idx].as_mut() {
+        Some(t) => t,
+        None => unreachable!(),
+    }
+}
+
 use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -70,7 +226,7 @@ pub(crate) struct LoopFacts {
     pub(crate) bound_const: i64,
     pub(crate) pre: BlockId,
     pub(crate) init_instrs: Vec<(BlockId, usize)>,
-    pub(crate) blocks: BTreeSet<BlockId>,
+    pub(crate) blocks: std::sync::Arc<BlockSet>,
     pub(crate) counted: CountedLoop,
 }
 
@@ -169,8 +325,8 @@ fn exit_of(func: &Function, header: BlockId) -> Option<BlockId> {
     }
 }
 
-pub(crate) fn counted_facts(func: &Function, lp: &NaturalLoop) -> Option<LoopFacts> {
-    let counted = analyze_counted(func, lp)?;
+pub(crate) fn counted_facts(func: &Function, lp: NaturalLoop) -> Option<LoopFacts> {
+    let counted = analyze_counted(func, &lp)?;
     let (iv, bound_local, cond, then_bb) = header_cmp(func, lp.header)?;
     if iv != counted.iv || then_bb != counted.then_bb {
         return None;
@@ -243,7 +399,7 @@ pub(crate) fn counted_facts(func: &Function, lp: &NaturalLoop) -> Option<LoopFac
         bound_const: counted.bound,
         pre,
         init_instrs,
-        blocks: lp.blocks.clone(),
+        blocks: lp.blocks,
         counted,
     })
 }
@@ -268,21 +424,21 @@ fn use_count(func: &Function, local: Local) -> usize {
     n
 }
 
-fn use_sites(func: &Function) -> BTreeMap<Local, Vec<(BlockId, usize)>> {
-    let mut out: BTreeMap<Local, Vec<(BlockId, usize)>> = BTreeMap::new();
+fn use_sites(func: &Function) -> Vec<Option<Vec<(BlockId, usize)>>> {
+    let mut out: Vec<Option<Vec<(BlockId, usize)>>> = vec![None; func.locals.len()];
     let mut tmp: Vec<Local> = Vec::new();
     for (bi, block) in func.blocks.iter().enumerate() {
         for (ii, ins) in block.instrs.iter().enumerate() {
             tmp.clear();
             instr_reads(ins, &mut tmp);
             for l in tmp.iter() {
-                out.entry(*l).or_default().push((bi, ii));
+                vec_entry(&mut out, *l).push((bi, ii));
             }
         }
         tmp.clear();
         term_reads(&block.term, &mut tmp);
         for l in tmp.iter() {
-            out.entry(*l).or_default().push((bi, usize::MAX));
+            vec_entry(&mut out, *l).push((bi, usize::MAX));
         }
     }
     out
@@ -296,9 +452,9 @@ fn single_def(func: &Function, local: Local) -> Option<(BlockId, usize)> {
     Some(defs[0])
 }
 
-pub(crate) fn union_banned(func: &Function, union_blocks: &BTreeSet<BlockId>) -> bool {
-    for b in union_blocks {
-        let block = match func.blocks.get(*b) {
+pub(crate) fn union_banned(func: &Function, union_blocks: &BlockSet) -> bool {
+    for b in union_blocks.iter() {
+        let block = match func.blocks.get(b) {
             Some(x) => x,
             None => return true,
         };
@@ -308,7 +464,7 @@ pub(crate) fn union_banned(func: &Function, union_blocks: &BTreeSet<BlockId>) ->
                 return;
             }
             match ins {
-                Instr::Call { .. } | Instr::ArrayPush { .. } | Instr::ArrayPop { .. } => {
+                Instr::Call(_) | Instr::ArrayPush { .. } | Instr::ArrayPop { .. } => {
                     banned = true;
                 }
                 Instr::Arith {
@@ -340,10 +496,11 @@ fn take_incr(func: &Function, lp: &LoopFacts) -> Option<IncrMove> {
     if ci == usize::MAX {
         return None;
     }
-    match func.blocks.get(cb)?.instrs.get(ci)?.clone() {
-        Instr::Copy { dst, src, .. } if dst == lp.iv => {
+    match func.blocks.get(cb)?.instrs.get(ci)? {
+        Instr::Copy { dst, src, .. } if *dst == lp.iv => {
+            let src = *src;
             let (ab, ai) = single_def(func, src)?;
-            let other = match func.blocks.get(ab)?.instrs.get(ai)?.clone() {
+            let other = match func.blocks.get(ab)?.instrs.get(ai)? {
                 Instr::Arith {
                     op: ArithOp::Add,
                     kind: NumKind::Int,
@@ -351,11 +508,11 @@ fn take_incr(func: &Function, lp: &LoopFacts) -> Option<IncrMove> {
                     lhs,
                     rhs,
                     ..
-                } if dst == src && (lhs == lp.iv || rhs == lp.iv) => {
-                    if lhs == lp.iv {
-                        rhs
+                } if *dst == src && (*lhs == lp.iv || *rhs == lp.iv) => {
+                    if *lhs == lp.iv {
+                        *rhs
                     } else {
-                        lhs
+                        *lhs
                     }
                 }
                 _ => return None,
@@ -374,8 +531,8 @@ fn take_incr(func: &Function, lp: &LoopFacts) -> Option<IncrMove> {
             lhs,
             rhs,
             ..
-        } if dst == lp.iv && (lhs == lp.iv || rhs == lp.iv) => {
-            let other = if lhs == lp.iv { rhs } else { lhs };
+        } if *dst == lp.iv && (*lhs == lp.iv || *rhs == lp.iv) => {
+            let other = if *lhs == lp.iv { *rhs } else { *lhs };
             let v = const_eval(func, other)?;
             let konst = incr_const(func, other, v)?;
             Some(IncrMove {
@@ -416,7 +573,7 @@ fn find_candidate_locating(
 ) -> Option<NestMatch> {
     let loops = find_natural_loops(func, dom);
     let mut counted: Vec<LoopFacts> = loops
-        .iter()
+        .into_iter()
         .filter_map(|lp| counted_facts(func, lp))
         .collect();
     counted.sort_by_key(|l| l.header);
@@ -425,13 +582,12 @@ fn find_candidate_locating(
     headers.dedup();
     for inner_header in headers {
         let inner = match counted.iter().find(|l| l.header == inner_header) {
-            Some(v) => v.clone(),
+            Some(v) => v,
             None => continue,
         };
-        let mut nest: Vec<LoopFacts> = counted
+        let mut nest: Vec<&LoopFacts> = counted
             .iter()
             .filter(|o| o.blocks.is_superset(&inner.blocks))
-            .cloned()
             .collect();
         nest.sort_by(|a, b| {
             b.blocks
@@ -453,31 +609,34 @@ fn find_candidate_locating(
         if !strict {
             continue;
         }
-        let union_blocks: BTreeSet<BlockId> =
-            nest.iter().flat_map(|l| l.blocks.iter().copied()).collect();
-        let hdrs: BTreeSet<BlockId> = nest.iter().map(|l| l.header).collect();
+        let union_blocks: BlockSet =
+            nest.iter().flat_map(|l| l.blocks.iter()).collect();
+        let hdrs: BlockSet = nest.iter().map(|l| l.header).collect();
         if nest_has_exits(func, &union_blocks, &hdrs) {
             continue;
         }
         if union_banned(func, &union_blocks) {
             continue;
         }
-        let ivs: BTreeSet<Local> = nest.iter().map(|l| l.iv).collect();
+        let mut ivs: LocalSet = LocalSet::with_capacity(func.locals.len());
+        for l in &nest {
+            ivs.insert(l.iv);
+        }
         if ivs.len() != 3 {
             continue;
         }
         if let [x, y, z] = &nest[..] {
             if let Some(out) = located.as_mut() {
-                out.push([x.clone(), y.clone(), z.clone()]);
+                out.push([(**x).clone(), (**y).clone(), (**z).clone()]);
             }
         }
         let refs: Vec<&CountedLoop> = vec![&nest[0].counted, &nest[1].counted, &nest[2].counted];
         let uses = use_sites(func);
         if let Some(triple) = reduction_shape(func, dom, &refs, &nest, &uses) {
             return Some(NestMatch {
-                x: nest[0].clone(),
-                y: nest[1].clone(),
-                z: nest[2].clone(),
+                x: (*nest[0]).clone(),
+                y: (*nest[1]).clone(),
+                z: (*nest[2]).clone(),
                 triple,
             });
         }
@@ -490,12 +649,12 @@ fn is_array_i64(func: &Function, local: Local) -> bool {
 }
 
 fn form_keys_subset(form: &AffineForm, allowed: &[Local]) -> bool {
-    form.coeffs.keys().all(|k| allowed.contains(k))
+    form.coeffs.iter().all(|(k, _)| allowed.contains(k))
 }
 
-fn mem_sites(func: &Function, union_blocks: &BTreeSet<BlockId>) -> Vec<(BlockId, usize)> {
+fn mem_sites(func: &Function, union_blocks: &BlockSet) -> Vec<(BlockId, usize)> {
     let mut out = Vec::new();
-    let mut ordered: Vec<BlockId> = union_blocks.iter().copied().collect();
+    let mut ordered: Vec<BlockId> = union_blocks.iter().collect();
     ordered.sort();
     for b in ordered {
         if let Some(block) = func.blocks.get(b) {
@@ -513,27 +672,25 @@ fn reduction_shape(
     func: &Function,
     dom: &DominatorTree,
     nest: &[&CountedLoop],
-    facts: &[LoopFacts],
-    uses: &BTreeMap<Local, Vec<(BlockId, usize)>>,
+    facts: &[&LoopFacts],
+    uses: &[Option<Vec<(BlockId, usize)>>],
 ) -> Option<Triple> {
-    let (x, y, z) = (&facts[0], &facts[1], &facts[2]);
-    let union_blocks: BTreeSet<BlockId> = facts
+    let (x, y, z) = (facts[0], facts[1], facts[2]);
+    let union_blocks: BlockSet = facts
         .iter()
-        .flat_map(|l| l.blocks.iter().copied())
+        .flat_map(|l| l.blocks.iter())
         .collect();
-    let z_body: BTreeSet<BlockId> = z
+    let z_body: BlockSet = z
         .blocks
         .iter()
-        .copied()
         .filter(|b| *b != z.header)
         .collect();
-    let y_outer: BTreeSet<BlockId> = y
+    let y_outer: BlockSet = y
         .blocks
         .iter()
-        .copied()
         .filter(|b| !z.blocks.contains(b))
         .collect();
-    let mut ordered_body: Vec<BlockId> = z_body.iter().copied().collect();
+    let mut ordered_body: Vec<BlockId> = z_body.iter().collect();
     ordered_body.sort();
     for ab in ordered_body {
         let count = func.blocks.get(ab).map(|b| b.instrs.len()).unwrap_or(0);
@@ -579,18 +736,18 @@ fn check_update(
     func: &Function,
     dom: &DominatorTree,
     nest: &[&CountedLoop],
-    facts: &[LoopFacts],
-    uses: &BTreeMap<Local, Vec<(BlockId, usize)>>,
-    union_blocks: &BTreeSet<BlockId>,
-    z_body: &BTreeSet<BlockId>,
-    y_outer: &BTreeSet<BlockId>,
+    facts: &[&LoopFacts],
+    uses: &[Option<Vec<(BlockId, usize)>>],
+    union_blocks: &BlockSet,
+    z_body: &BlockSet,
+    y_outer: &BlockSet,
     ab: BlockId,
     ai: usize,
     t: Local,
     s_cand: Local,
     m: Local,
 ) -> Option<Triple> {
-    let (x, y, z) = (&facts[0], &facts[1], &facts[2]);
+    let (x, y, z) = (facts[0], facts[1], facts[2]);
     if !matches!(func.locals.get(s_cand as usize), Some(LirType::I64)) {
         return None;
     }
@@ -613,10 +770,10 @@ fn check_update(
     if ab != mb {
         return None;
     }
-    if uses.get(&m).map(|v| v.len()).unwrap_or(0) != 1 {
+    if vec_get(uses, m).map(|v| v.len()).unwrap_or(0) != 1 {
         return None;
     }
-    if t != s_cand && uses.get(&t).map(|v| v.len()).unwrap_or(0) != 1 {
+    if t != s_cand && vec_get(uses, t).map(|v| v.len()).unwrap_or(0) != 1 {
         return None;
     }
     let (load_a_block, load_a_idx, arr_a, idx_a, avec) = single_use_get(func, uses, p, z_body)?;
@@ -672,7 +829,7 @@ fn check_update(
                     Instr::Const {
                         lit: Lit::Int(0), ..
                     } => {
-                        if uses.get(src).map(|v| v.len()).unwrap_or(0) != 1 {
+                        if vec_get(uses, *src).map(|v| v.len()).unwrap_or(0) != 1 {
                             return None;
                         }
                         if tb != *db {
@@ -700,7 +857,7 @@ fn check_update(
         init_instrs.sort();
     }
     let mut store_site: Option<(BlockId, usize, Span, usize, Local, Local)> = None;
-    let mut ordered_outer: Vec<BlockId> = y_outer.iter().copied().collect();
+    let mut ordered_outer: Vec<BlockId> = y_outer.iter().collect();
     ordered_outer.sort();
     for sb in ordered_outer {
         let count = func.blocks.get(sb).map(|b| b.instrs.len()).unwrap_or(0);
@@ -733,12 +890,9 @@ fn check_update(
     if !dom.dominates(store_block, y.latch) {
         return None;
     }
-    let s_use_sites: BTreeSet<(BlockId, usize)> = uses
-        .get(&s_cand)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let s_use_sites: BTreeSet<(BlockId, usize)> = vec_get(uses, s_cand)
+        .map(|v| v.iter().copied().collect())
+        .unwrap_or_default();
     if s_use_sites.iter().any(|(_, ui)| *ui == usize::MAX) {
         return None;
     }
@@ -830,11 +984,11 @@ fn check_update(
 
 fn single_use_get(
     func: &Function,
-    uses: &BTreeMap<Local, Vec<(BlockId, usize)>>,
+    uses: &[Option<Vec<(BlockId, usize)>>],
     local: Local,
-    z_body: &BTreeSet<BlockId>,
+    z_body: &BlockSet,
 ) -> Option<(BlockId, usize, Local, Local, Local)> {
-    if uses.get(&local).map(|v| v.len()).unwrap_or(0) != 1 {
+    if vec_get(uses, local).map(|v| v.len()).unwrap_or(0) != 1 {
         return None;
     }
     let (db, di) = single_def(func, local)?;
@@ -850,7 +1004,7 @@ fn single_use_get(
 }
 
 fn const_eval(func: &Function, local: Local) -> Option<i64> {
-    let mut seen: BTreeSet<Local> = BTreeSet::new();
+    let mut seen: LocalSet = LocalSet::with_capacity(func.locals.len());
     const_eval_depth(func, local, 0, &mut seen)
 }
 
@@ -858,13 +1012,13 @@ fn const_eval_depth(
     func: &Function,
     local: Local,
     depth: usize,
-    seen: &mut BTreeSet<Local>,
+    seen: &mut LocalSet,
 ) -> Option<i64> {
     if depth > 8 || !seen.insert(local) {
         return None;
     }
     let out = const_eval_inner(func, local, depth, seen);
-    seen.remove(&local);
+    seen.remove(local);
     out
 }
 
@@ -872,7 +1026,7 @@ fn const_eval_inner(
     func: &Function,
     local: Local,
     depth: usize,
-    seen: &mut BTreeSet<Local>,
+    seen: &mut LocalSet,
 ) -> Option<i64> {
     let defs = all_defs(func, local);
     if defs.len() != 1 || defs[0].1 == usize::MAX {
@@ -929,16 +1083,17 @@ fn alias_safe(func: &Function, dom: &DominatorTree, nest: &[&CountedLoop], m: &N
     let classes = AliasClasses::build(func);
     if !classes.same_class(t.arr_a, t.arr_c) {
         let fresh = crate::escape::fresh_array_roots(func);
-        match (fresh.get(&t.arr_a), fresh.get(&t.arr_c)) {
+        match (vec_get(&fresh, t.arr_a), vec_get(&fresh, t.arr_c)) {
             (Some(ra), Some(rb)) => return ra != rb,
             _ => return false,
         }
     }
-    let (alo, ahi) = match idx_interval(func, nest, dom, t.load_a_block, t.load_a_idx, t.idx_a, 0) {
+    let defs = DefMap::build(func);
+    let (alo, ahi) = match idx_interval_d(func, &defs, nest, dom, t.load_a_block, t.load_a_idx, t.idx_a, 0) {
         Some((lo, hi, _)) => (lo, hi),
         None => return false,
     };
-    let (clo, chi) = match idx_interval(func, nest, dom, t.store_block, t.store_idx, t.idx_c, 0) {
+    let (clo, chi) = match idx_interval_d(func, &defs, nest, dom, t.store_block, t.store_idx, t.idx_c, 0) {
         Some((lo, hi, _)) => (lo, hi),
         None => return false,
     };
@@ -1041,7 +1196,9 @@ fn fill_trip(func: &Function, lp: &NaturalLoop) -> Option<i128> {
 
 fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
     let t = &m.triple;
-    let fc = AliasClasses::build(func).aliases(t.arr_c);
+    let classes = AliasClasses::build(func);
+    let fallback = [t.arr_c];
+    let fc: &[Local] = classes.alias_members(t.arr_c).unwrap_or(&fallback);
     let mut defs: Vec<(BlockId, usize)> = Vec::new();
     for local in fc.iter() {
         for d in all_defs(func, *local) {
@@ -1070,8 +1227,9 @@ fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
     }
     let (new_b, _) = new_sites[0];
     let nest_refs: Vec<&CountedLoop> = vec![&m.x.counted, &m.y.counted, &m.z.counted];
-    let (clo, chi) = match idx_interval(
+    let (clo, chi) = match idx_interval_d(
         func,
+        &DefMap::build(func),
         &nest_refs,
         dom,
         t.store_block,
@@ -1089,7 +1247,7 @@ fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
         Some(v) if v > 0 => v,
         _ => return false,
     };
-    let union_blocks: BTreeSet<BlockId> = m.x.blocks.iter().copied().collect();
+    let union_blocks: BlockSet = m.x.blocks.iter().collect();
     let mut loops = find_natural_loops(func, dom);
     loops.sort_by_key(|l| l.header);
     for lp in &loops {
@@ -1103,7 +1261,7 @@ fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
         if loop_latches(func, &lp.blocks, lp.header).len() != 1 {
             continue;
         }
-        let headers: BTreeSet<BlockId> = BTreeSet::from([lp.header]);
+        let headers: BlockSet = [lp.header].into_iter().collect();
         if nest_has_exits(func, &lp.blocks, &headers) {
             continue;
         }
@@ -1111,12 +1269,12 @@ fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
             continue;
         }
         let mut straight = true;
-        for b in &lp.blocks {
-            if *b == lp.header {
+        for b in lp.blocks.iter() {
+            if b == lp.header {
                 continue;
             }
             if !matches!(
-                func.blocks.get(*b).map(|x| &x.term),
+                func.blocks.get(b).map(|x| &x.term),
                 Some(Terminator::Br(_))
             ) {
                 straight = false;
@@ -1128,10 +1286,10 @@ fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
         }
         let mut pushes = 0i128;
         let mut ok = true;
-        for b in &lp.blocks {
-            let count = func.blocks.get(*b).map(|x| x.instrs.len()).unwrap_or(0);
+        for b in lp.blocks.iter() {
+            let count = func.blocks.get(b).map(|x| x.instrs.len()).unwrap_or(0);
             for ii in 0..count {
-                match func.blocks.get(*b).and_then(|x| x.instrs.get(ii)) {
+                match func.blocks.get(b).and_then(|x| x.instrs.get(ii)) {
                     Some(Instr::ArrayPush { arr, value, .. }) if fc.contains(arr) => {
                         if const_eval(func, *value) != Some(0) {
                             ok = false;
@@ -1200,16 +1358,16 @@ fn zero_proven(func: &Function, dom: &DominatorTree, m: &NestMatch) -> bool {
 
 fn cost_gate(m: &NestMatch) -> bool {
     let t = &m.triple;
-    if t.form_b.coeffs.get(&m.y.iv) != Some(&1) {
+    if t.form_b.get(m.y.iv) != Some(1) {
         return false;
     }
-    if t.form_c.coeffs.get(&m.y.iv) != Some(&1) {
+    if t.form_c.get(m.y.iv) != Some(1) {
         return false;
     }
     let z = m.z.iv;
     let strided = [&t.form_a, &t.form_b, &t.form_c]
         .iter()
-        .any(|f| f.coeffs.get(&z).map(|c| c.abs() > 1).unwrap_or(false));
+        .any(|f| f.get(z).map(|c| c.abs() > 1).unwrap_or(false));
     if !strided {
         return false;
     }
@@ -1306,24 +1464,17 @@ pub(crate) fn accumulate_interchange_tracked_with_dom(
     times.zero = start.elapsed();
     let start = stamp();
     let action = if zero_ok {
-        let mut work = func.clone();
         let mut moved: Vec<Local> = Vec::new();
-        if apply_v1(&mut work, &m, &mut moved) && check_v1(&work, &m, &moved) {
-            *func = work;
+        if apply_v1(func, &m, &mut moved) {
             AccumAction::V1
         } else {
             AccumAction::Untouched
         }
     } else if m.z.bound_const - m.z.init_const >= 1 {
-        let mut work = func.clone();
         let mut moved: Vec<Local> = Vec::new();
-        let m2 = apply_peel(&mut work, &m, &mut moved);
-        match m2 {
-            Some(ref rem) if check_peel(&work, &m, rem, &moved) => {
-                *func = work;
-                AccumAction::Peel
-            }
-            _ => AccumAction::Untouched,
+        match apply_peel(func, &m, &mut moved) {
+            Some(_) => AccumAction::Peel,
+            None => AccumAction::Untouched,
         }
     } else {
         AccumAction::Untouched
@@ -1357,7 +1508,9 @@ fn inner_trip(m: &NestMatch) -> i64 {
 }
 
 fn zero_alloc_span(func: &Function, m: &NestMatch) -> Option<Span> {
-    let fc = AliasClasses::build(func).aliases(m.triple.arr_c);
+    let classes = AliasClasses::build(func);
+    let fallback = [m.triple.arr_c];
+    let fc: &[Local] = classes.alias_members(m.triple.arr_c).unwrap_or(&fallback);
     let mut defs: Vec<(BlockId, usize)> = Vec::new();
     for local in fc.iter() {
         for d in all_defs(func, *local) {
@@ -1391,18 +1544,18 @@ fn chain_in_block(
     func: &Function,
     local: Local,
     b: BlockId,
-    ivs: &BTreeSet<Local>,
+    ivs: &LocalSet,
 ) -> Option<Vec<usize>> {
     let mut ordered: Vec<usize> = Vec::new();
     let mut stack = vec![local];
-    let mut seen: BTreeSet<Local> = BTreeSet::new();
+    let mut seen: LocalSet = LocalSet::with_capacity(func.locals.len());
     let mut guard = 0usize;
     while let Some(cur) = stack.pop() {
         guard += 1;
         if guard > 64 {
             return None;
         }
-        if ivs.contains(&cur) || !seen.insert(cur) {
+        if ivs.contains(cur) || !seen.insert(cur) {
             continue;
         }
         let defs = all_defs(func, cur);
@@ -1434,19 +1587,27 @@ fn chain_in_block(
     Some(ordered)
 }
 
-fn incr_sites(mv: &IncrMove) -> Vec<(BlockId, usize)> {
-    let mut out = mv.main.clone();
+fn extend_incr_sites(out: &mut Vec<(BlockId, usize)>, mv: &IncrMove) {
+    out.extend(mv.main.iter().copied());
     if let IncrConst::Move(b, i) = &mv.konst {
         out.push((*b, *i));
     }
-    out
+}
+
+fn insert_incr_blocks(out: &mut BlockSet, mv: &IncrMove) {
+    for (b, _) in &mv.main {
+        out.insert(*b);
+    }
+    if let IncrConst::Move(b, _) = &mv.konst {
+        out.insert(*b);
+    }
 }
 
 fn push_instr(work: &mut Function, at: BlockId, ins: Instr, moved: &mut Vec<Local>) {
     if let Some(dst) = instr_dst(&ins) {
         moved.push(dst);
     }
-    if let Instr::Call { dsts, err, .. } = &ins {
+    if let Instr::Call(call) = &ins { let dsts = &call.dsts; let err = &call.err; 
         for d in dsts {
             moved.push(*d);
         }
@@ -1460,7 +1621,7 @@ fn push_instr(work: &mut Function, at: BlockId, ins: Instr, moved: &mut Vec<Loca
 }
 
 fn emit_incr(
-    taken: &BTreeMap<(BlockId, usize), Instr>,
+    taken: &mut BTreeMap<(BlockId, usize), Instr>,
     work: &mut Function,
     mv: &IncrMove,
     at: BlockId,
@@ -1468,7 +1629,7 @@ fn emit_incr(
 ) -> bool {
     match &mv.konst {
         IncrConst::Move(kb, ki) => {
-            let ins = match taken.get(&(*kb, *ki)).cloned() {
+            let ins = match taken.remove(&(*kb, *ki)) {
                 Some(v) => v,
                 None => return false,
             };
@@ -1493,7 +1654,7 @@ fn emit_incr(
         }
     }
     for site in mv.main.iter() {
-        let ins = match taken.get(site).cloned() {
+        let ins = match taken.remove(site) {
             Some(v) => v,
             None => return false,
         };
@@ -1548,9 +1709,112 @@ fn rewrite_header_cmp(work: &mut Function, header: BlockId, iv: Local, bound: Lo
     done
 }
 
-fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool {
+struct FuncSnapshot {
+    blocks: Vec<(BlockId, Block)>,
+    locals_len: usize,
+    blocks_len: usize,
+}
+
+impl FuncSnapshot {
+    fn take(func: &Function, touched: &BlockSet) -> FuncSnapshot {
+        FuncSnapshot {
+            blocks: touched
+                .iter()
+                .filter_map(|b| func.blocks.get(b).map(|block| (b, block.clone())))
+                .collect(),
+            locals_len: func.locals.len(),
+            blocks_len: func.blocks.len(),
+        }
+    }
+
+    fn restore(self, func: &mut Function) {
+        func.locals.truncate(self.locals_len);
+        func.blocks.truncate(self.blocks_len);
+        for (id, block) in self.blocks {
+            if let Some(slot) = func.blocks.get_mut(id) {
+                *slot = block;
+            }
+        }
+    }
+}
+
+fn touched_blocks_v1(m: &NestMatch) -> BlockSet {
     let t = &m.triple;
-    let ivs: BTreeSet<Local> = BTreeSet::from([m.x.iv, m.y.iv, m.z.iv]);
+    let mut out: BlockSet = BlockSet::default();
+    for (b, _) in m.y.init_instrs.iter() {
+        out.insert(*b);
+    }
+    for (b, _) in m.z.init_instrs.iter() {
+        out.insert(*b);
+    }
+    for (b, _) in t.init_instrs.iter() {
+        out.insert(*b);
+    }
+    out.insert(t.add_block);
+    out.insert(t.load_a_block);
+    if let Some((b, _)) = t.update_copy {
+        out.insert(b);
+    }
+    out.insert(t.mul_block);
+    out.insert(t.store_block);
+    insert_incr_blocks(&mut out, &t.y_incr);
+    insert_incr_blocks(&mut out, &t.z_incr);
+    out.insert(m.y.pre);
+    out.insert(m.z.pre);
+    out.insert(m.y.header);
+    out.insert(m.z.header);
+    out.insert(m.y.latch);
+    out
+}
+
+fn touched_blocks_slab(m: &NestMatch) -> BlockSet {
+    let t = &m.triple;
+    let mut out: BlockSet = BlockSet::default();
+    for (b, _) in t.init_instrs.iter() {
+        out.insert(*b);
+    }
+    out.insert(t.add_block);
+    if let Some((b, _)) = t.update_copy {
+        out.insert(b);
+    }
+    out.insert(t.store_block);
+    insert_incr_blocks(&mut out, &t.y_incr);
+    insert_incr_blocks(&mut out, &t.z_incr);
+    out.insert(m.z.pre);
+    out.insert(m.z.header);
+    out.insert(m.y.latch);
+    out
+}
+
+fn touched_blocks_peel(m: &NestMatch) -> BlockSet {
+    // remap_loopfacts falls back to the original block id for pre and
+    // init_instrs absent from the duplicate map, so existing blocks touched
+    // by apply_v1 on the remapped match are mirrored by touched_blocks_v1(m).
+    // Blocks appended by duplicate_region are dropped by truncation.
+    let mut out = touched_blocks_v1(m);
+    out.extend(touched_blocks_slab(m));
+    out.insert(m.x.header);
+    out
+}
+
+fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool {
+    let snapshot = FuncSnapshot::take(work, &touched_blocks_v1(m));
+    let moved_len = moved.len();
+    if apply_v1_inner(work, m, moved) && check_v1(work, m, moved) {
+        true
+    } else {
+        snapshot.restore(work);
+        moved.truncate(moved_len);
+        false
+    }
+}
+
+fn apply_v1_inner(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool {
+    let t = &m.triple;
+    let mut ivs: LocalSet = LocalSet::with_capacity(work.locals.len());
+    ivs.insert(m.x.iv);
+    ivs.insert(m.y.iv);
+    ivs.insert(m.z.iv);
     let zb = t.add_block;
     let chain_a = match chain_in_block(work, t.idx_a, zb, &ivs) {
         Some(v) => v,
@@ -1573,8 +1837,8 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
     take.push((t.mul_block, t.mul_idx));
     take.extend(chain_c.iter().map(|i| (t.store_block, *i)));
     take.push((t.store_block, t.store_idx));
-    take.extend(incr_sites(&m.triple.y_incr));
-    take.extend(incr_sites(&m.triple.z_incr));
+    extend_incr_sites(&mut take, &m.triple.y_incr);
+    extend_incr_sites(&mut take, &m.triple.z_incr);
     take.sort();
     let raw_len = take.len();
     take.dedup();
@@ -1584,11 +1848,17 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
     }
     let mut taken: BTreeMap<(BlockId, usize), Instr> = BTreeMap::new();
     {
-        let mut by_block: BTreeMap<BlockId, Vec<usize>> = BTreeMap::new();
+        let mut by_block: Vec<Vec<usize>> = vec![Vec::new(); work.blocks.len()];
         for (b, i) in take {
-            by_block.entry(b).or_default().push(i);
+            if b >= by_block.len() {
+                by_block.resize(b + 1, Vec::new());
+            }
+            by_block[b].push(i);
         }
-        for (b, mut idxs) in by_block {
+        for (b, mut idxs) in by_block.into_iter().enumerate() {
+            if idxs.is_empty() {
+                continue;
+            }
             idxs.sort();
             idxs.dedup();
             for i in idxs.into_iter().rev() {
@@ -1603,34 +1873,33 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
     if taken.len() != want {
         return false;
     }
-    let get = |site: &(BlockId, usize)| taken.get(site).cloned();
     let mut y_init: Vec<Instr> = Vec::new();
     for s in m.y.init_instrs.iter() {
-        match get(s) {
+        match taken.remove(s) {
             Some(v) => y_init.push(v),
             None => return false,
         }
     }
     let mut z_init: Vec<Instr> = Vec::new();
     for s in m.z.init_instrs.iter() {
-        match get(s) {
+        match taken.remove(s) {
             Some(v) => z_init.push(v),
             None => return false,
         }
     }
     for s in t.init_instrs.iter() {
-        if get(s).is_none() {
+        if !taken.contains_key(s) {
             return false;
         }
     }
     let mut chain_a_ins: Vec<Instr> = Vec::new();
     for i in chain_a.iter() {
-        match get(&(zb, *i)) {
+        match taken.remove(&(zb, *i)) {
             Some(v) => chain_a_ins.push(v),
             None => return false,
         }
     }
-    let load_a = match get(&(t.load_a_block, t.load_a_idx)) {
+    let load_a = match taken.remove(&(t.load_a_block, t.load_a_idx)) {
         Some(Instr::ArrayGet {
             span,
             dst,
@@ -1650,22 +1919,22 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
     };
     let mut chain_c_ins: Vec<Instr> = Vec::new();
     for i in chain_c.iter() {
-        match get(&(t.store_block, *i)) {
+        match taken.remove(&(t.store_block, *i)) {
             Some(v) => chain_c_ins.push(v),
             None => return false,
         }
     }
-    let (store_span, store_arr, store_idx_l, store_elem) = match get(&(t.store_block, t.store_idx))
-    {
-        Some(Instr::ArraySet {
-            span,
-            arr,
-            index,
-            elem_size,
-            ..
-        }) => (span, arr, index, elem_size),
-        _ => return false,
-    };
+    let (store_span, store_arr, store_idx_l, store_elem) =
+        match taken.remove(&(t.store_block, t.store_idx)) {
+            Some(Instr::ArraySet {
+                span,
+                arr,
+                index,
+                elem_size,
+                ..
+            }) => (span, arr, index, elem_size),
+            _ => return false,
+        };
     for s in m
         .triple
         .y_incr
@@ -1673,17 +1942,17 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
         .iter()
         .chain(m.triple.z_incr.main.iter())
     {
-        if get(s).is_none() {
+        if !taken.contains_key(s) {
             return false;
         }
     }
     if let IncrConst::Move(kb, ki) = &m.triple.y_incr.konst {
-        if get(&(*kb, *ki)).is_none() {
+        if !taken.contains_key(&(*kb, *ki)) {
             return false;
         }
     }
     if let IncrConst::Move(kb, ki) = &m.triple.z_incr.konst {
-        if get(&(*kb, *ki)).is_none() {
+        if !taken.contains_key(&(*kb, *ki)) {
             return false;
         }
     }
@@ -1753,10 +2022,10 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
     push_instr(work, zb, mul, moved);
     push_instr(work, zb, add, moved);
     push_instr(work, zb, set, moved);
-    if !emit_incr(&taken, work, &m.triple.y_incr, zb, moved) {
+    if !emit_incr(&mut taken, work, &m.triple.y_incr, zb, moved) {
         return false;
     }
-    if !emit_incr(&taken, work, &m.triple.z_incr, m.y.latch, moved) {
+    if !emit_incr(&mut taken, work, &m.triple.z_incr, m.y.latch, moved) {
         return false;
     }
     let body_len = work
@@ -1771,6 +2040,7 @@ fn apply_v1(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool 
     true
 }
 
+#[cfg(test)]
 fn exact_pairs(func: &Function) -> BTreeSet<(BlockId, Local)> {
     crate::bce::exact_count_loops(func)
         .iter()
@@ -1791,7 +2061,7 @@ fn exact_pairs_with_facts(
 
 fn check_moved_defs(work: &Function, dom: &DominatorTree, moved: &[Local]) -> bool {
     let uses = use_sites(work);
-    let mut seen: BTreeSet<Local> = BTreeSet::new();
+    let mut seen: LocalSet = LocalSet::with_capacity(work.locals.len());
     for d in moved {
         if !seen.insert(*d) {
             continue;
@@ -1800,7 +2070,7 @@ fn check_moved_defs(work: &Function, dom: &DominatorTree, moved: &[Local]) -> bo
             Some(v) => v,
             None => return false,
         };
-        for (ub, ui) in uses.get(d).cloned().unwrap_or_default() {
+        for (ub, ui) in vec_get(&uses, *d).into_iter().flatten().copied() {
             if ui == usize::MAX {
                 return false;
             }
@@ -1838,19 +2108,19 @@ fn check_v1(work: &Function, m: &NestMatch, moved: &[Local]) -> bool {
         .any(|f| f.ivs.len() == 3 && f.ivs == vec![m.x.iv, m.z.iv, m.y.iv])
 }
 
-fn remap_local(map: &BTreeMap<Local, Local>, l: Local) -> Local {
-    map.get(&l).copied().unwrap_or(l)
+fn remap_local(map: &[Option<Local>], l: Local) -> Local {
+    vec_get(map, l).copied().unwrap_or(l)
 }
 
-fn remap_opt(map: &BTreeMap<Local, Local>, l: Option<Local>) -> Option<Local> {
+fn remap_opt(map: &[Option<Local>], l: Option<Local>) -> Option<Local> {
     l.map(|v| remap_local(map, v))
 }
 
-fn remap_vec(map: &BTreeMap<Local, Local>, v: &[Local]) -> Vec<Local> {
+fn remap_vec(map: &[Option<Local>], v: &[Local]) -> Vec<Local> {
     v.iter().map(|l| remap_local(map, *l)).collect()
 }
 
-fn remap_instr(ins: &Instr, map: &BTreeMap<Local, Local>) -> Instr {
+fn remap_instr(ins: &Instr, map: &[Option<Local>]) -> Instr {
     let r = |l: Local| remap_local(map, l);
     let rv = |v: &[Local]| remap_vec(map, v);
     match ins {
@@ -2097,7 +2367,7 @@ fn remap_instr(ins: &Instr, map: &BTreeMap<Local, Local>) -> Instr {
             dst: r(*dst),
             base: r(*base),
             index: *index,
-            field: field.clone(),
+            field: field.clone().into(),
         },
         Instr::AddrOf { span, dst, src } => Instr::AddrOf {
             span: *span,
@@ -2161,7 +2431,7 @@ fn remap_instr(ins: &Instr, map: &BTreeMap<Local, Local>) -> Instr {
             span: *span,
             dst: r(*dst),
             obj: r(*obj),
-            field: field.clone(),
+            field: field.clone().into(),
         },
         Instr::SetField {
             span,
@@ -2182,7 +2452,7 @@ fn remap_instr(ins: &Instr, map: &BTreeMap<Local, Local>) -> Instr {
         } => Instr::SetFieldByName {
             span: *span,
             obj: r(*obj),
-            field: field.clone(),
+            field: field.clone().into(),
             value: r(*value),
         },
         Instr::ClosureNew {
@@ -2200,28 +2470,22 @@ fn remap_instr(ins: &Instr, map: &BTreeMap<Local, Local>) -> Instr {
             decay: *decay,
             decay_this: *decay_this,
         },
-        Instr::Call {
-            span,
-            dsts,
-            err,
-            target,
-            args,
-        } => {
+        Instr::Call(call) => { let span = &call.span; let dsts = &call.dsts; let err = &call.err; let target = &call.target; let args = &call.args;
             let nt = match target {
                 CallTarget::Dyn { obj, method } => CallTarget::Dyn {
                     obj: r(*obj),
-                    method: method.clone(),
+                    method: method.clone().into(),
                 },
                 CallTarget::Value(l) => CallTarget::Value(r(*l)),
                 other => other.clone(),
             };
-            Instr::Call {
+            Instr::Call(Box::new(CallData {
                 span: *span,
                 dsts: rv(dsts),
                 err: remap_opt(map, *err),
                 target: nt,
                 args: rv(args),
-            }
+            }))
         }
         Instr::GenRefOf { span, dst, obj } => Instr::GenRefOf {
             span: *span,
@@ -2396,27 +2660,31 @@ fn remap_instr(ins: &Instr, map: &BTreeMap<Local, Local>) -> Instr {
             lhs: r(*lhs),
             rhs: r(*rhs),
         },
-        Instr::ReleaseField { span, obj, field } => Instr::ReleaseField {
+        Instr::ReleaseField { span, obj, field, local, } => Instr::ReleaseField {
             span: *span,
             obj: r(*obj),
             field: *field,
+            local: *local,
         },
-        Instr::Retain { span, obj } => Instr::Retain {
+        Instr::Retain { span, obj, local, } => Instr::Retain {
             span: *span,
             obj: r(*obj),
+            local: *local,
         },
-        Instr::Release { span, obj } => Instr::Release {
+        Instr::Release { span, obj, local, } => Instr::Release {
             span: *span,
             obj: r(*obj),
+            local: *local,
         },
-        Instr::ReleaseAs { span, obj, class } => Instr::ReleaseAs {
+        Instr::ReleaseAs { span, obj, class, local, } => Instr::ReleaseAs {
             span: *span,
             obj: r(*obj),
             class: *class,
+            local: *local,
         },
         Instr::Defer { span, body } => Instr::Defer {
             span: *span,
-            body: body.iter().map(|n| remap_instr(n, map)).collect(),
+            body: std::sync::Arc::from(body.iter().map(|n| remap_instr(n, map)).collect::<Vec<_>>()),
         },
         Instr::RunDefers { span, keep } => Instr::RunDefers {
             span: *span,
@@ -2435,14 +2703,24 @@ fn remap_instr(ins: &Instr, map: &BTreeMap<Local, Local>) -> Instr {
             span: *span,
             message: r(*message),
         },
+        Instr::StaticLoad { span, dst, slot } => Instr::StaticLoad {
+            span: *span,
+            dst: r(*dst),
+            slot: *slot,
+        },
+        Instr::StaticStore { span, slot, src } => Instr::StaticStore {
+            span: *span,
+            slot: *slot,
+            src: r(*src),
+        },
     }
 }
 
-fn collect_defs(ins: &Instr, out: &mut BTreeSet<Local>) {
+fn collect_defs(ins: &Instr, out: &mut LocalSet) {
     if let Some(dst) = instr_dst(ins) {
         out.insert(dst);
     }
-    if let Instr::Call { dsts, err, .. } = ins {
+    if let Instr::Call(call) = ins { let dsts = &call.dsts; let err = &call.err; 
         for d in dsts {
             out.insert(*d);
         }
@@ -2451,7 +2729,7 @@ fn collect_defs(ins: &Instr, out: &mut BTreeSet<Local>) {
         }
     }
     if let Instr::Defer { body, .. } = ins {
-        for nested in body {
+        for nested in body.iter() {
             collect_defs(nested, out);
         }
     }
@@ -2459,10 +2737,10 @@ fn collect_defs(ins: &Instr, out: &mut BTreeSet<Local>) {
 
 fn remap_loopfacts(
     lf: &LoopFacts,
-    bmap: &BTreeMap<BlockId, BlockId>,
-    lmap: &BTreeMap<Local, Local>,
+    bmap: &[Option<BlockId>],
+    lmap: &[Option<Local>],
 ) -> Option<LoopFacts> {
-    let rb = |b: BlockId| bmap.get(&b).copied();
+    let rb = |b: BlockId| bmap.get(b).copied().flatten();
     let mut init_instrs: Vec<(BlockId, usize)> = Vec::new();
     for (b, i) in lf.init_instrs.iter() {
         init_instrs.push((rb(*b).unwrap_or(*b), *i));
@@ -2479,23 +2757,23 @@ fn remap_loopfacts(
         bound_const: lf.bound_const,
         pre: rb(lf.pre).unwrap_or(lf.pre),
         init_instrs,
-        blocks: lf.blocks.iter().filter_map(|b| rb(*b)).collect(),
+        blocks: std::sync::Arc::new(lf.blocks.iter().filter_map(|b| rb(b)).collect()),
         counted: lf.counted.clone(),
     })
 }
 
 fn remap_incr(
     mv: &IncrMove,
-    bmap: &BTreeMap<BlockId, BlockId>,
-    lmap: &BTreeMap<Local, Local>,
+    bmap: &[Option<BlockId>],
+    lmap: &[Option<Local>],
 ) -> Option<IncrMove> {
     let _ = lmap;
     let mut main: Vec<(BlockId, usize)> = Vec::new();
     for (b, i) in mv.main.iter() {
-        main.push((bmap.get(b).copied()?, *i));
+        main.push((bmap.get(*b).copied().flatten()?, *i));
     }
     let konst = match &mv.konst {
-        IncrConst::Move(b, i) => IncrConst::Move(bmap.get(b).copied()?, *i),
+        IncrConst::Move(b, i) => IncrConst::Move(bmap.get(*b).copied().flatten()?, *i),
         IncrConst::Fresh(v) => IncrConst::Fresh(*v),
     };
     Some(IncrMove { main, konst })
@@ -2503,23 +2781,29 @@ fn remap_incr(
 
 fn remap_match(
     m: &NestMatch,
-    bmap: &BTreeMap<BlockId, BlockId>,
-    lmap: &BTreeMap<Local, Local>,
+    bmap: &[Option<BlockId>],
+    lmap: &[Option<Local>],
 ) -> Option<NestMatch> {
-    let rb = |b: BlockId| bmap.get(&b).copied();
+    let rb = |b: BlockId| bmap.get(b).copied().flatten();
     let rl = |l: Local| remap_local(lmap, l);
     let t = &m.triple;
-    let mut form_a = t.form_a.clone();
-    let mut form_b = t.form_b.clone();
-    let mut form_c = t.form_c.clone();
-    for form in [&mut form_a, &mut form_b, &mut form_c] {
-        let keys: Vec<Local> = form.coeffs.keys().copied().collect();
-        let mut next: BTreeMap<Local, i128> = BTreeMap::new();
-        for k in keys {
-            next.insert(rl(k), form.coeffs[&k]);
+    let remap_form = |form: &AffineForm| {
+        let mut next: Vec<(Local, i128)> = Vec::new();
+        for &(k, c) in &form.coeffs {
+            let nk = rl(k);
+            match next.binary_search_by_key(&nk, |(l, _)| *l) {
+                Ok(i) => next[i].1 = c,
+                Err(i) => next.insert(i, (nk, c)),
+            }
         }
-        form.coeffs = next;
-    }
+        AffineForm {
+            c0: form.c0,
+            coeffs: next,
+        }
+    };
+    let form_a = remap_form(&t.form_a);
+    let form_b = remap_form(&t.form_b);
+    let form_c = remap_form(&t.form_c);
     let mut init_instrs: Vec<(BlockId, usize)> = Vec::new();
     for (b, i) in t.init_instrs.iter() {
         init_instrs.push((rb(*b)?, *i));
@@ -2569,40 +2853,45 @@ fn remap_match(
 
 fn duplicate_region(
     work: &mut Function,
-    region: &BTreeSet<BlockId>,
-) -> Option<(BTreeMap<BlockId, BlockId>, BTreeMap<Local, Local>)> {
-    for b in region {
-        if work.blocks.get(*b).is_none() {
+    region: &BlockSet,
+) -> Option<(Vec<Option<BlockId>>, Vec<Option<Local>>)> {
+    for b in region.iter() {
+        if work.blocks.get(b).is_none() {
             return None;
         }
     }
-    let mut defs: BTreeSet<Local> = BTreeSet::new();
-    for b in region {
-        for ins in &work.blocks[*b].instrs {
+    let mut defs: LocalSet = LocalSet::with_capacity(work.locals.len());
+    for b in region.iter() {
+        for ins in &work.blocks[b].instrs {
             collect_defs(ins, &mut defs);
         }
-        if let Terminator::BrErr { catch_bind, .. } = work.blocks[*b].term {
+        if let Terminator::BrErr { catch_bind, .. } = work.blocks[b].term {
             defs.insert(catch_bind);
         }
     }
-    let mut lmap: BTreeMap<Local, Local> = BTreeMap::new();
-    for d in defs {
+    let mut lmap: Vec<Option<Local>> = vec![None; work.locals.len()];
+    for d in defs.iter() {
         let ty = work.locals.get(d as usize).cloned().unwrap_or(LirType::Any);
         let f = work.locals.len() as Local;
         work.locals.push(ty);
-        lmap.insert(d, f);
+        vec_insert(&mut lmap, d, f);
     }
-    let ordered: Vec<BlockId> = region.iter().copied().collect();
+    let ordered: Vec<BlockId> = region.iter().collect();
     let base = work.blocks.len();
-    let mut bmap: BTreeMap<BlockId, BlockId> = BTreeMap::new();
+    let mut bmap: Vec<Option<BlockId>> = vec![None; base];
     for (k, b) in ordered.iter().enumerate() {
-        bmap.insert(*b, base + k);
+        if *b >= bmap.len() {
+            bmap.resize(*b + 1, None);
+        }
+        bmap[*b] = Some(base + k);
     }
     for b in ordered {
-        let src_instrs = work.blocks[b].instrs.clone();
-        let src_term = work.blocks[b].term.clone();
-        let instrs: Vec<Instr> = src_instrs.iter().map(|i| remap_instr(i, &lmap)).collect();
-        let term = remap_term(&src_term, &bmap, &lmap);
+        let instrs: Vec<Instr> = work.blocks[b]
+            .instrs
+            .iter()
+            .map(|i| remap_instr(i, &lmap))
+            .collect();
+        let term = remap_term(&work.blocks[b].term, &bmap, &lmap);
         work.blocks.push(Block { instrs, term });
     }
     Some((bmap, lmap))
@@ -2610,10 +2899,10 @@ fn duplicate_region(
 
 fn remap_term(
     term: &Terminator,
-    bmap: &BTreeMap<BlockId, BlockId>,
-    lmap: &BTreeMap<Local, Local>,
+    bmap: &[Option<BlockId>],
+    lmap: &[Option<Local>],
 ) -> Terminator {
-    let b = |id: BlockId| bmap.get(&id).copied().unwrap_or(id);
+    let b = |id: BlockId| bmap.get(id).copied().flatten().unwrap_or(id);
     let l = |v: Local| remap_local(lmap, v);
     match term {
         Terminator::Ret(v) => Terminator::Ret(v.iter().map(|x| l(*x)).collect()),
@@ -2657,7 +2946,7 @@ fn remap_term(
                 .map(|(p, t)| {
                     let np = match p {
                         SwitchPat::Is { tag, source, check } => SwitchPat::Is {
-                            tag: tag.clone(),
+                            tag: tag.clone().into(),
                             source: l(*source),
                             check: *check,
                         },
@@ -2688,9 +2977,12 @@ fn remap_term(
     }
 }
 
-fn apply_slab(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool {
+fn apply_slab_inner(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> bool {
     let t = &m.triple;
-    let ivs: BTreeSet<Local> = BTreeSet::from([m.x.iv, m.y.iv, m.z.iv]);
+    let mut ivs: LocalSet = LocalSet::with_capacity(work.locals.len());
+    ivs.insert(m.x.iv);
+    ivs.insert(m.y.iv);
+    ivs.insert(m.z.iv);
     let zb = t.add_block;
     let chain_c = match chain_in_block(work, t.idx_c, t.store_block, &ivs) {
         Some(v) => v,
@@ -2704,19 +2996,25 @@ fn apply_slab(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> boo
     }
     take.extend(chain_c.iter().map(|i| (t.store_block, *i)));
     take.push((t.store_block, t.store_idx));
-    take.extend(incr_sites(&m.triple.y_incr));
-    take.extend(incr_sites(&m.triple.z_incr));
+    extend_incr_sites(&mut take, &m.triple.y_incr);
+    extend_incr_sites(&mut take, &m.triple.z_incr);
     take.sort();
     let raw_len = take.len();
     take.dedup();
     let want = take.len();
     let mut taken: BTreeMap<(BlockId, usize), Instr> = BTreeMap::new();
     {
-        let mut by_block: BTreeMap<BlockId, Vec<usize>> = BTreeMap::new();
+        let mut by_block: Vec<Vec<usize>> = vec![Vec::new(); work.blocks.len()];
         for (b, i) in take {
-            by_block.entry(b).or_default().push(i);
+            if b >= by_block.len() {
+                by_block.resize(b + 1, Vec::new());
+            }
+            by_block[b].push(i);
         }
-        for (b, mut idxs) in by_block {
+        for (b, mut idxs) in by_block.into_iter().enumerate() {
+            if idxs.is_empty() {
+                continue;
+            }
             idxs.sort();
             idxs.dedup();
             for i in idxs.into_iter().rev() {
@@ -2731,32 +3029,31 @@ fn apply_slab(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> boo
     if taken.len() != want || want != raw_len {
         return false;
     }
-    let get = |site: &(BlockId, usize)| taken.get(site).cloned();
     for s in t.init_instrs.iter() {
-        if get(s).is_none() {
+        if !taken.contains_key(s) {
             return false;
         }
     }
     let mut chain_c_ins: Vec<Instr> = Vec::new();
     for i in chain_c.iter() {
-        match get(&(t.store_block, *i)) {
+        match taken.remove(&(t.store_block, *i)) {
             Some(v) => chain_c_ins.push(v),
             None => return false,
         }
     }
-    let (store_span, store_arr, store_idx_l, store_elem) = match get(&(t.store_block, t.store_idx))
-    {
-        Some(Instr::ArraySet {
-            span,
-            arr,
-            index,
-            elem_size,
-            ..
-        }) => (span, arr, index, elem_size),
-        _ => return false,
-    };
+    let (store_span, store_arr, store_idx_l, store_elem) =
+        match taken.remove(&(t.store_block, t.store_idx)) {
+            Some(Instr::ArraySet {
+                span,
+                arr,
+                index,
+                elem_size,
+                ..
+            }) => (span, arr, index, elem_size),
+            _ => return false,
+        };
     for s in m.triple.y_incr.main.iter() {
-        if get(s).is_none() {
+        if !taken.contains_key(s) {
             return false;
         }
     }
@@ -2772,21 +3069,25 @@ fn apply_slab(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> boo
         push_instr(work, zb, ins, moved);
     }
     push_instr(work, zb, set, moved);
-    if !emit_incr(&taken, work, &m.triple.y_incr, zb, moved) {
+    if !emit_incr(&mut taken, work, &m.triple.y_incr, zb, moved) {
         return false;
     }
-    let zpre_term = work.blocks.get(m.z.pre).map(|b| b.term.clone());
-    match zpre_term {
-        Some(Terminator::Br(_)) => {
-            if let Some(block) = work.blocks.get_mut(m.z.pre) {
-                block.term = Terminator::Br(zb);
-            }
-        }
-        _ => return false,
+    let zpre_is_br = matches!(
+        work.blocks.get(m.z.pre).map(|b| &b.term),
+        Some(Terminator::Br(_))
+    );
+    if !zpre_is_br {
+        return false;
     }
-    let zb_term = work.blocks.get(zb).map(|b| b.term.clone());
-    match zb_term {
-        Some(Terminator::Br(tgt)) if tgt == m.z.header => {
+    if let Some(block) = work.blocks.get_mut(m.z.pre) {
+        block.term = Terminator::Br(zb);
+    }
+    let zb_tgt = match work.blocks.get(zb).map(|b| &b.term) {
+        Some(Terminator::Br(tgt)) => Some(*tgt),
+        _ => None,
+    };
+    match zb_tgt {
+        Some(tgt) if tgt == m.z.header => {
             if let Some(block) = work.blocks.get_mut(zb) {
                 block.term = Terminator::Br(m.y.header);
             }
@@ -2800,8 +3101,8 @@ fn apply_slab(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> boo
     true
 }
 
-fn reachable_from(func: &Function, entry: BlockId) -> BTreeSet<BlockId> {
-    let mut seen: BTreeSet<BlockId> = BTreeSet::new();
+fn reachable_from(func: &Function, entry: BlockId) -> BlockSet {
+    let mut seen: BlockSet = BlockSet::default();
     let mut stack = vec![entry];
     while let Some(b) = stack.pop() {
         if b >= func.blocks.len() || !seen.insert(b) {
@@ -2857,7 +3158,20 @@ fn kill_if_dead(work: &mut Function, blocks: &[BlockId]) -> bool {
 }
 
 fn apply_peel(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> Option<NestMatch> {
-    let region: BTreeSet<BlockId> = m.x.blocks.iter().copied().collect();
+    let snapshot = FuncSnapshot::take(work, &touched_blocks_peel(m));
+    let moved_len = moved.len();
+    let applied = apply_peel_inner(work, m, moved);
+    match applied {
+        Some(ref rem) if check_peel(work, m, rem, moved) => applied,
+        _ => {
+            snapshot.restore(work);
+            moved.truncate(moved_len);
+            None
+        }
+    }
+}
+
+fn apply_peel_inner(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> Option<NestMatch> {
     let mut need: Vec<BlockId> = vec![
         m.x.header,
         m.y.header,
@@ -2874,12 +3188,12 @@ fn apply_peel(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> Opt
     need.sort();
     need.dedup();
     for b in need {
-        if !region.contains(&b) {
+        if !m.x.blocks.contains(&b) {
             return None;
         }
     }
-    let (bmap, lmap) = duplicate_region(work, &region)?;
-    let rem_xh = bmap.get(&m.x.header).copied()?;
+    let (bmap, lmap) = duplicate_region(work, &m.x.blocks)?;
+    let rem_xh = bmap.get(m.x.header).copied().flatten()?;
     let rx_init_tmp = work.locals.len() as Local;
     work.locals.push(LirType::I64);
     moved.push(rx_init_tmp);
@@ -2899,14 +3213,17 @@ fn apply_peel(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> Opt
         ],
         term: Terminator::Br(rem_xh),
     });
-    match work.blocks.get(m.x.header).map(|b| b.term.clone()) {
+    let x_hdr = match work.blocks.get(m.x.header).map(|b| &b.term) {
         Some(Terminator::BrIf {
             span,
             cond,
             then_bb,
             else_bb,
-        }) => {
-            let _ = else_bb;
+        }) => Some((*span, *cond, *then_bb, *else_bb)),
+        _ => None,
+    };
+    match x_hdr {
+        Some((span, cond, then_bb, _else_bb)) => {
             if let Some(block) = work.blocks.get_mut(m.x.header) {
                 block.term = Terminator::BrIf {
                     span,
@@ -2918,37 +3235,38 @@ fn apply_peel(work: &mut Function, m: &NestMatch, moved: &mut Vec<Local>) -> Opt
         }
         _ => return None,
     }
-    if !apply_slab(work, m, moved) {
+    if !apply_slab_inner(work, m, moved) {
         return None;
     }
     let m2 = remap_match(m, &bmap, &lmap)?;
     let mut zinit_is_one = false;
     for (b, i) in m2.z.init_instrs.iter() {
-        match work.blocks.get(*b).and_then(|x| x.instrs.get(*i)).cloned() {
+        let const0 = match work.blocks.get(*b).and_then(|x| x.instrs.get(*i)) {
             Some(Instr::Const {
                 lit: Lit::Int(0),
                 dst,
                 span,
-            }) => {
-                if let Some(block) = work.blocks.get_mut(*b) {
-                    if let Some(ins) = block.instrs.get_mut(*i) {
-                        *ins = Instr::Const {
-                            span,
-                            dst,
-                            lit: Lit::Int(1),
-                        };
-                        zinit_is_one = true;
-                    }
+            }) => Some((*dst, *span)),
+            Some(Instr::Copy { .. }) => None,
+            _ => return None,
+        };
+        if let Some((dst, span)) = const0 {
+            if let Some(block) = work.blocks.get_mut(*b) {
+                if let Some(ins) = block.instrs.get_mut(*i) {
+                    *ins = Instr::Const {
+                        span,
+                        dst,
+                        lit: Lit::Int(1),
+                    };
+                    zinit_is_one = true;
                 }
             }
-            Some(Instr::Copy { .. }) => {}
-            _ => return None,
         }
     }
     if !zinit_is_one {
         return None;
     }
-    if !apply_v1(work, &m2, moved) {
+    if !apply_v1_inner(work, &m2, moved) {
         return None;
     }
     Some(m2)
@@ -2997,10 +3315,9 @@ mod tests {
         let module = crate::lower::lower(&m).expect("lower");
         module
             .functions
-            .iter()
-            .find(|f| f.name == "Main")
+            .into_iter()
+            .find(|f| &*f.name == "Main")
             .expect("Main")
-            .clone()
     }
 
     fn matmul_src() -> String {
@@ -3046,7 +3363,7 @@ mod tests {
     fn fires_on_matmul_256_lir() {
         let f = lower_src(&matmul_src());
         assert!(match_fires(&f));
-        let mut work = f.clone();
+        let mut work = f;
         let (action, _) = accumulate_interchange(&mut work);
         assert_eq!(action, AccumAction::V1);
     }
@@ -3054,7 +3371,7 @@ mod tests {
     #[test]
     fn zero_filled_small_fires_v1_with_accumulation_shape() {
         let f = lower_src(SMALL_ZERO);
-        let mut work = f.clone();
+        let mut work = f;
         let (action, _) = accumulate_interchange(&mut work);
         assert_eq!(action, AccumAction::V1);
         assert!(accumulation_store(&work));
@@ -3065,7 +3382,7 @@ mod tests {
     #[test]
     fn garbage_prefilled_small_fires_peel_not_v1() {
         let f = lower_src(SMALL_GARBAGE);
-        let mut work = f.clone();
+        let mut work = f;
         let (action, _) = accumulate_interchange(&mut work);
         assert_eq!(action, AccumAction::Peel);
         assert!(accumulation_store(&work));
@@ -3078,7 +3395,7 @@ mod tests {
         let f = lower_src(SMALL_ALIASED);
         assert!(!match_fires(&f));
         let before = format!("{:?}", f);
-        let mut work = f.clone();
+        let mut work = f;
         let (action, _) = accumulate_interchange(&mut work);
         assert_eq!(action, AccumAction::Untouched);
         assert_eq!(format!("{:?}", work), before);
@@ -3093,7 +3410,7 @@ mod tests {
         for src in sources {
             let f = lower_src(src);
             let before = format!("{:?}", f);
-            let mut work = f.clone();
+            let mut work = f;
             let (action, _) = accumulate_interchange(&mut work);
             assert_eq!(action, AccumAction::Untouched);
             assert_eq!(format!("{:?}", work), before);
@@ -3153,12 +3470,61 @@ mod tests {
     #[test]
     fn pass_time_stays_within_debug_budget() {
         let f = lower_src(&matmul_src());
-        let mut work = f.clone();
+        let mut work = f;
         let (_, times) = accumulate_interchange(&mut work);
         assert!(
             times.total() < Duration::from_millis(50),
             "accum pass took {:?}",
             times.total()
         );
+    }
+
+    #[test]
+    fn v1_late_failure_restores_function() {
+        let f = lower_src(SMALL_ZERO);
+        let dom = crate::licm::compute_dominators(&f);
+        let mut m = find_candidate(&f, &dom).expect("candidate");
+        assert!(touched_blocks_v1(&m).len() < f.blocks.len());
+        let (zb, _) = m.triple.z_incr.main[0];
+        m.triple.z_incr.main[0].1 = f.blocks[zb].instrs.len();
+        let before = format!("{:?}", f);
+
+        let mut probe = f.clone();
+        let mut probe_moved: Vec<Local> = Vec::new();
+        assert!(!apply_v1_inner(&mut probe, &m, &mut probe_moved));
+        assert_ne!(format!("{:?}", probe), before);
+
+        let mut work = f;
+        let mut moved: Vec<Local> = Vec::new();
+        assert!(!apply_v1(&mut work, &m, &mut moved));
+        assert!(moved.is_empty());
+        assert_eq!(format!("{:?}", work), before);
+    }
+
+    #[test]
+    fn peel_late_failure_restores_function() {
+        let f = lower_src(SMALL_GARBAGE);
+        let dom = crate::licm::compute_dominators(&f);
+        let mut m = find_candidate(&f, &dom).expect("candidate");
+        assert!(touched_blocks_peel(&m).len() < f.blocks.len());
+        let (zb, _) = m.triple.z_incr.main[0];
+        m.triple.z_incr.main[0].1 = f.blocks[zb].instrs.len();
+        let before = format!("{:?}", f);
+        let blocks_before = f.blocks.len();
+        let locals_before = f.locals.len();
+
+        let mut probe = f.clone();
+        let mut probe_moved: Vec<Local> = Vec::new();
+        assert!(apply_peel_inner(&mut probe, &m, &mut probe_moved).is_none());
+        assert_ne!(format!("{:?}", probe), before);
+        assert!(probe.blocks.len() > blocks_before);
+
+        let mut work = f;
+        let mut moved: Vec<Local> = Vec::new();
+        assert!(apply_peel(&mut work, &m, &mut moved).is_none());
+        assert!(moved.is_empty());
+        assert_eq!(work.blocks.len(), blocks_before);
+        assert_eq!(work.locals.len(), locals_before);
+        assert_eq!(format!("{:?}", work), before);
     }
 }

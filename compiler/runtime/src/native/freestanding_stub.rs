@@ -1,0 +1,1980 @@
+// Freestanding skeleton: real common, stub modules return type-default stubs.
+#[allow(unused)]
+
+// QEMU direct kernel boot enters XEN_ELFNOTE_PHYS32_ENTRY in 32-bit protected
+// mode. The trampoline identity-maps the first 1 GiB with a single huge page,
+// switches to long mode, installs a stack, and calls the 64-bit runtime entry.
+// This image is non-PIE at 0x400000, so physical and virtual addresses agree.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+core::arch::global_asm!(
+    r#"
+    .section .note.Xen, "a", @note
+    .balign 4
+    .long 4
+    .long 4
+    .long 18
+    .ascii "Xen\0"
+    .long rnx_pvh_start32
+    .previous
+
+    .section .data.pvh, "aw", @progbits
+    .balign 4096
+    rnx_pvh_pml4:
+    .quad rnx_pvh_pdpt + 3
+    .balign 4096
+    rnx_pvh_pdpt:
+    .quad 0x0000000000000083
+    .zero 4096 - 8
+    .balign 16
+    rnx_pvh_gdt:
+    .quad 0
+    .quad 0x00af9a000000ffff
+    .quad 0x00cf92000000ffff
+    .quad 0x00cf9a000000ffff
+    rnx_pvh_gdt_end:
+    rnx_pvh_gdt_ptr:
+    .word rnx_pvh_gdt_end - rnx_pvh_gdt - 1
+    .long rnx_pvh_gdt
+    .balign 16
+    rnx_pvh_stack:
+    .zero 16384
+    rnx_pvh_stack_top:
+
+    .section .text.pvh, "ax", @progbits
+    .balign 16
+    .global rnx_pvh_start32
+    rnx_pvh_start32:
+    .code32
+    cli
+    cld
+    lgdt [rnx_pvh_gdt_ptr]
+    lea eax, [rnx_pvh_pml4]
+    mov cr3, eax
+    mov ecx, 0xc0000080
+    rdmsr
+    or eax, 0x100
+    wrmsr
+    mov eax, cr4
+    or eax, 0x20
+    mov cr4, eax
+    mov eax, cr0
+    or eax, 0x80000001
+    mov cr0, eax
+    push 0x8
+    lea eax, [rnx_pvh_start64]
+    push eax
+    retf
+    rnx_pvh_start64:
+    .code64
+    lea rsp, [rnx_pvh_stack_top]
+    xor ebp, ebp
+    call _start
+    hlt
+    "#
+);
+
+pub mod bump {
+    pub(crate) use alloc::alloc::{GlobalAlloc, Layout};
+    pub(crate) use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[repr(align(16))]
+    struct BumpArena([core::mem::MaybeUninit<u8>; 256 * 1024]);
+    static mut ARENA: BumpArena = BumpArena([core::mem::MaybeUninit::uninit(); 256 * 1024]);
+    static ARENA_OFF: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn bump_alloc_layout(layout: Layout) -> *mut u8 {
+        if layout.size() == 0 || layout.align() == 0 {
+            return core::ptr::null_mut();
+        }
+        loop {
+            let off = ARENA_OFF.load(Ordering::Relaxed);
+            let start = off.wrapping_add(layout.align() - 1) & !(layout.align() - 1);
+            let end = match start.checked_add(layout.size()) {
+                Some(v) => v,
+                None => return core::ptr::null_mut(),
+            };
+            if end > 256 * 1024 {
+                return core::ptr::null_mut();
+            }
+            if ARENA_OFF
+                .compare_exchange_weak(off, end, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                let base = unsafe { core::ptr::addr_of_mut!(ARENA) as *mut u8 };
+                return unsafe { base.add(start) };
+            }
+        }
+    }
+
+    struct FreestandingAlloc;
+    #[global_allocator]
+    static GLOBAL_ALLOC: FreestandingAlloc = FreestandingAlloc;
+    unsafe impl GlobalAlloc for FreestandingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            crate::common::ALLOC_EVER_DISPATCHED.store(true, Ordering::SeqCst);
+            unsafe { crate::common::alloc_dispatch(crate::common::active_hook(), layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let _ = unsafe {
+                crate::common::free_dispatch(
+                    crate::common::active_hook(),
+                    ptr,
+                    layout.size(),
+                    layout.align(),
+                )
+            };
+        }
+    }
+
+    unsafe extern "C" {
+        fn main(argc: i32, argv: *const *const u8) -> i32;
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    #[inline(always)]
+    fn outb(port: u16, value: u8) {
+        unsafe {
+            core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nostack, preserves_flags));
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    fn serial_puts(bytes: &[u8]) {
+        for &b in bytes {
+            outb(0x3f8, b);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    fn debug_exit(code: u32) {
+        unsafe {
+            core::arch::asm!("out dx, eax", in("dx") 0xf4u16, in("eax") code, options(nostack, preserves_flags));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn _start() -> ! {
+        unsafe {
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            serial_puts(b"rnx-fs: _start\n");
+            crate::io::rnx_init(0, core::ptr::null());
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            serial_puts(b"rnx-fs: init -> main\n");
+            let code = main(0, core::ptr::null());
+            #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+            {
+                serial_puts(b"rnx-fs: main -> ");
+                let mut buf = *b"00000000\n";
+                let mut n = code as u32;
+                for i in (0..8).rev() {
+                    buf[i] = b'0' + (n & 0xf) as u8;
+                    n >>= 4;
+                }
+                serial_puts(&buf);
+                debug_exit(code as u32);
+            }
+        }
+        loop {}
+    }
+
+    #[cfg(target_os = "none")]
+    #[panic_handler]
+    fn freestanding_panic_handler(_info: &core::panic::PanicInfo) -> ! {
+        loop {}
+    }
+}
+
+#[allow(unused)]
+pub mod reactor {
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_register(_closure: u64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_register3(_closure: u64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_signal(_task: i64, _value: u64, _err: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_signal_error(
+    _task: i64,
+    _value: u64,
+    _err: i64,
+    _error: i64,
+) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_after(_task: i64, _ms: i64, _value: u64, _err: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_drain(_max: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_cancel(_id: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_poke() -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_wait_activity(_timeout_ms: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_future_start(
+    _poll_task: i64,
+    _done_task: i64,
+    _ptr: i64,
+    _poll_fn: i64,
+    _drop_fn: i64,
+) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_future_poll(_id: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_future_cancel(_id: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_async_reject(_reason: *const u8, _error: i64) -> i64 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_take_last() -> i64 {
+    super::error::LAST_SYNC_HANDLE_FS.with_mut(|last| {
+        let old = *last;
+        *last = 0;
+        old
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_ingest(record: *const ()) -> i64 {
+    super::error::do_ingest(record as *const super::error::RnxErrorRecord)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_message(handle: i64) -> *mut u8 {
+    let text = super::error::error_message_text(handle);
+    unsafe { super::super::string::rnx_string_from_utf8(text.as_ptr(), text.len()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_location(handle: i64) -> *mut u8 {
+    let text = super::error::error_location_text(handle);
+    unsafe { super::super::string::rnx_string_from_utf8(text.as_ptr(), text.len()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_backtrace(handle: i64) -> *mut u8 {
+    let text = super::error::error_backtrace_text(handle);
+    unsafe { super::super::string::rnx_string_from_utf8(text.as_ptr(), text.len()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_kind(handle: i64) -> i64 {
+    super::error::error_kind(handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_origin(handle: i64) -> i64 {
+    super::error::error_origin(handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_frame_count(handle: i64) -> i64 {
+    super::error::error_frame_count(handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_error_record_release(handle: i64) -> i64 {
+    super::error::do_release(handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_connect(_handle: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_recv(_handle: i64, _max: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_send(_handle: i64, _byte: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_recv_buf(
+    _handle: i64,
+    _buf: i64,
+    _off: i64,
+    _len: i64,
+    _task: i64,
+    _timeout_ms: i64,
+) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_send_buf(
+    _handle: i64,
+    _buf: i64,
+    _off: i64,
+    _len: i64,
+    _task: i64,
+    _timeout_ms: i64,
+) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_cancel_task(_task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_accept(_handle: i64, _task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_dns(_slot: i64, _task: i64) -> i64 {
+    -1
+}
+
+pub fn net_connect_start(_host: &str, _port: i64) -> i64 {
+    -1
+}
+
+static LISTENER_FAILED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub fn net_take_error(_handle: i64) -> i64 {
+    -1
+}
+
+pub fn net_connect_wait(_handle: i64) -> i64 {
+    -1
+}
+
+pub fn net_recv_or_wait(_handle: i64, _max: i64) -> i64 {
+    -1
+}
+
+pub fn net_send_or_wait(_handle: i64, _byte: i64) -> i64 {
+    -1
+}
+
+pub fn net_send_buf(_handle: i64, _data: Vec<u8>) -> i64 {
+    -1
+}
+
+pub fn net_recv_take(_handle: i64, _n: i64) -> Vec<u8> {
+    Vec::new()
+}
+
+pub fn net_recv_get(_handle: i64, _idx: i64) -> i64 {
+    -1
+}
+
+pub fn net_error_text(_handle: i64) -> String {
+    if LISTENER_FAILED.swap(false, core::sync::atomic::Ordering::SeqCst) {
+        return "Server sockets are unsupported in WebAssembly".to_string();
+    }
+    "networking is not supported on this target".to_string()
+}
+
+pub fn net_close(_handle: i64) -> i64 {
+    -1
+}
+
+pub fn net_listener_bind_reuseport(_host: &str, _port: i64) -> i64 {
+    net_listener_bind(_host, _port)
+}
+
+pub fn net_listener_bind(_host: &str, _port: i64) -> i64 {
+    LISTENER_FAILED.store(true, core::sync::atomic::Ordering::SeqCst);
+    -1
+}
+
+pub fn net_listener_port(_handle: i64) -> i64 {
+    -1
+}
+
+pub fn net_listener_accept_start(_handle: i64) -> i64 {
+    -1
+}
+
+pub fn net_listener_accept_wait(_slot: i64) -> i64 {
+    -1
+}
+
+pub fn net_listener_close(_handle: i64) -> i64 {
+    -1
+}
+
+pub fn dns_lookup_start(_host: &str) -> i64 {
+    -1
+}
+
+pub fn dns_lookup_wait(_slot: i64) -> i64 {
+    -1
+}
+
+pub fn dns_lookup_get(_slot: i64) -> String {
+    String::new()
+}
+
+pub fn dns_lookup_error(_slot: i64) -> String {
+    "DNS resolution is unsupported in WebAssembly".to_string()
+}
+
+pub mod tls {
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_reactor_bind_handshake(_handle: i64, _task: i64) -> i64 {
+        -1
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_reactor_bind_tls_recv(_handle: i64, _max: i64, _task: i64) -> i64 {
+        -1
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_reactor_bind_tls_send(_handle: i64, _byte: i64, _task: i64) -> i64 {
+        -1
+    }
+
+    pub fn tls_connect_start(_tcp_handle: i64, _domain: &str) -> i64 {
+        -1
+    }
+
+    pub fn tls_handshake_start(_handle: i64) -> i64 {
+        -1
+    }
+
+    pub fn tls_handshake_wait(_slot: i64) -> i64 {
+        -1
+    }
+
+    pub fn tls_recv_or_wait(_handle: i64, _max: i64) -> i64 {
+        -1
+    }
+
+    pub fn tls_send_or_wait(_handle: i64, _byte: i64) -> i64 {
+        -1
+    }
+
+    pub fn tls_recv_get(_handle: i64, _idx: i64) -> i64 {
+        -1
+    }
+
+    pub fn tls_recv_take(_handle: i64, _n: i64) -> Vec<u8> {
+        Vec::new()
+    }
+
+    pub fn tls_send_buf(_handle: i64, _data: Vec<u8>) -> i64 {
+        -1
+    }
+
+    pub fn flush_all_tls_writes(_inner: &()) {
+    }
+
+    pub fn tls_error_text(_handle: i64) -> String {
+        "TLS is not supported on this target".to_string()
+    }
+
+    pub fn tls_close(_handle: i64) -> i64 {
+        -1
+    }
+}
+
+}
+
+#[allow(unused)]
+pub mod scheduler {}
+#[allow(unused)]
+pub mod json_scanner {}
+#[allow(unused)]
+pub mod json_tape {}
+#[allow(unused)]
+pub mod guard { pub fn guard_install() {} }
+
+#[allow(unused)]
+pub mod futures {
+
+}
+
+#[allow(unused)]
+pub mod error {
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+
+use super::super::collections::SpinMutex;
+
+#[repr(C)]
+pub struct RnxForeignStr {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+pub struct RnxErrorRecord {
+    pub abi: u32,
+    pub kind: u32,
+    pub origin: u32,
+    pub flags: u32,
+    pub message: RnxForeignStr,
+    pub location: RnxForeignStr,
+    pub backtrace: RnxForeignStr,
+    pub frame_count: u32,
+    pub reserved0: u32,
+    pub reserved1: u64,
+}
+
+pub const RNX_ERROR_ABI_MAGIC: u32 = 0x524E_5800;
+pub const RNX_ERROR_ABI_VERSION: u32 = 1;
+pub const RNX_ERROR_ABI: u32 = RNX_ERROR_ABI_MAGIC | RNX_ERROR_ABI_VERSION;
+pub const RNX_ERROR_MAX_MESSAGE: usize = 8192;
+pub const RNX_ERROR_MAX_LOCATION: usize = 512;
+pub const RNX_ERROR_MAX_BACKTRACE: usize = 32768;
+pub const RNX_ERROR_MAX_FRAMES: u32 = 64;
+pub const RNX_ERROR_MAX_RECORDS: usize = 256;
+
+pub(crate) struct StoredError {
+    pub(crate) kind: u32,
+    pub(crate) origin: u32,
+    pub(crate) message: String,
+    pub(crate) location: String,
+    pub(crate) backtrace: String,
+    pub(crate) frame_count: u32,
+}
+
+pub(crate) static TABLE_FS: SpinMutex<BTreeMap<i64, StoredError>> = SpinMutex::new(BTreeMap::new());
+pub(crate) static NEXT_HANDLE_FS: SpinMutex<i64> = SpinMutex::new(1);
+pub(crate) static LAST_HANDLE_FS: SpinMutex<i64> = SpinMutex::new(0);
+pub(crate) static LAST_SYNC_HANDLE_FS: SpinMutex<i64> = SpinMutex::new(0);
+
+pub(crate) fn copy_str(field: &RnxForeignStr, cap: usize) -> Option<(String, bool)> {
+    if field.len == 0 {
+        return Some((String::new(), false));
+    }
+    if field.ptr.is_null() {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(field.ptr, field.len) };
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if text.len() <= cap {
+        return Some((text, false));
+    }
+    let mut end = cap;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    Some((text, true))
+}
+
+pub(crate) fn do_ingest(record: *const RnxErrorRecord) -> i64 {
+    if record.is_null() {
+        return 0;
+    }
+    let record = unsafe { &*record };
+    if record.abi != RNX_ERROR_ABI {
+        return 0;
+    }
+    let (message, _) = match copy_str(&record.message, RNX_ERROR_MAX_MESSAGE) {
+        Some(value) => value,
+        None => return 0,
+    };
+    let (location, _) = match copy_str(&record.location, RNX_ERROR_MAX_LOCATION) {
+        Some(value) => value,
+        None => return 0,
+    };
+    let (backtrace, _) = match copy_str(&record.backtrace, RNX_ERROR_MAX_BACKTRACE) {
+        Some(value) => value,
+        None => return 0,
+    };
+    let stored = StoredError {
+        kind: record.kind,
+        origin: record.origin,
+        message,
+        location,
+        backtrace,
+        frame_count: record.frame_count.min(RNX_ERROR_MAX_FRAMES),
+    };
+    let handle = loop {
+        let id = NEXT_HANDLE_FS.with_mut(|next| {
+            let id = *next;
+            *next = next.wrapping_add(1);
+            id
+        });
+        if id > 0 {
+            break id;
+        }
+    };
+    TABLE_FS.with_mut(|map| {
+        if map.len() >= RNX_ERROR_MAX_RECORDS
+            && let Some(oldest) = map.keys().next().copied()
+        {
+            map.remove(&oldest);
+        }
+        map.insert(handle, stored);
+    });
+    LAST_HANDLE_FS.with_mut(|last| *last = handle);
+    handle
+}
+
+pub(crate) fn with_error<T>(handle: i64, f: impl FnOnce(&StoredError) -> T) -> Option<T> {
+    if handle <= 0 {
+        return None;
+    }
+    TABLE_FS.with(|map| map.get(&handle).map(f))
+}
+
+pub(crate) fn do_release(handle: i64) -> i64 {
+    if handle <= 0 {
+        return 0;
+    }
+    let mut released = false;
+    TABLE_FS.with_mut(|map| {
+        released = map.remove(&handle).is_some();
+    });
+    if released && LAST_HANDLE_FS.with(|last| *last == handle) {
+        LAST_HANDLE_FS.with_mut(|last| *last = 0);
+    }
+    i64::from(released)
+}
+
+pub(crate) fn error_message_text(handle: i64) -> String {
+    with_error(handle, |e| e.message.clone()).unwrap_or_default()
+}
+
+pub(crate) fn error_location_text(handle: i64) -> String {
+    with_error(handle, |e| e.location.clone()).unwrap_or_default()
+}
+
+pub(crate) fn error_backtrace_text(handle: i64) -> String {
+    with_error(handle, |e| e.backtrace.clone()).unwrap_or_default()
+}
+
+pub(crate) fn error_kind(handle: i64) -> i64 {
+    with_error(handle, |e| e.kind as i64).unwrap_or(0)
+}
+
+pub(crate) fn error_origin(handle: i64) -> i64 {
+    with_error(handle, |e| e.origin as i64).unwrap_or(0)
+}
+
+pub(crate) fn error_frame_count(handle: i64) -> i64 {
+    with_error(handle, |e| e.frame_count as i64).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rnx_error_stash_last(handle: i64) {
+    LAST_SYNC_HANDLE_FS.with_mut(|last| *last = handle);
+}
+
+}
+
+#[allow(unused)]
+pub mod string {
+pub(crate) fn str_from_bytes(bytes: &[u8]) -> *mut u8 { let out = crate::common::str_alloc(bytes.len()); if !out.is_null() { unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(crate::common::STR_HEADER), bytes.len()); } } out }
+
+}
+
+#[allow(unused)]
+pub mod sync {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_defer_push(id: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_defer_pop() -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_defer_len() -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_atomic_get(id: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_atomic_set(id: i64, val: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_atomic_fetch_add(id: i64, delta: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_atomic_cas(id: i64, expected: i64, new_val: i64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_channel_send(id: i64, val: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_channel_send_str(id: i64, ptr: *mut u8) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_channel_send_obj(
+    id: i64,
+    ptr: *mut u8,
+    size: usize,
+    dtor: usize,
+) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_channel_send_array(
+    id: i64,
+    ptr: *mut u8,
+    elem_size: usize,
+    elem_dtor: usize,
+) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_channel_recv(id: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_channel_try_recv(id: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_channel_drop(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sync_channel_len(id: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_mutex_lock(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sync_evict(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_mutex_unlock(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_mutex_try_lock(id: i64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_rwlock_read_lock(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_rwlock_read_unlock(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_rwlock_write_lock(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_rwlock_write_unlock(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_rwlock_try_read_lock(id: i64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_rwlock_try_write_lock(id: i64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_condvar_wait(cv_id: i64, mutex_id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_condvar_wait_timeout(cv_id: i64, mutex_id: i64, millis: i64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_condvar_notify_one(cv_id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_condvar_notify_all(cv_id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_barrier_wait(id: i64, threshold: i64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_pool_init(id: i64, num_workers: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_pool_submit(id: i64, entry: usize, arg: i64, has_arg: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_pool_submit_handle(
+    id: i64,
+    entry: usize,
+    arg: i64,
+    has_arg: i64,
+    ret_tag: u32,
+) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_pool_submit_closure(
+    id: i64,
+    bbox: usize,
+    arg: i64,
+    has_arg: i64,
+    ret_tag: u32,
+) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_pool_parallel_closure(
+    id: i64,
+    bbox: usize,
+    start: i64,
+    end: i64,
+    chunk: i64,
+) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_pool_parallel_for(
+    id: i64,
+    entry: usize,
+    start: i64,
+    end: i64,
+    chunk: i64,
+) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_pool_join(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_pool_shutdown(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_spawn(
+    entry_fn: unsafe extern "C" fn(*mut u8) -> *mut u8,
+    _arg: *mut u8,
+) -> i64 { -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_join(handle: i64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_spawn_closure(box_ptr: *mut u8, ret_tag: u32) -> i64 { -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_join_val(handle: i64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_thread_join_err(handle: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_task_await_val(handle: *mut u8) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_task_await_err(handle: *mut u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_task_tag(handle: *mut u8) -> u32 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_pool_new(num_workers: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_stack_check() -> i64 { 0 }
+}
+
+#[allow(unused)]
+pub mod collections {
+}
+
+#[allow(unused)]
+pub mod pretty {
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use super::super::collections::{
+    any_box_addr, arr_len, gmap_live_ptr, gmap_state, heap_kind_of, rnx_any_release, rnx_array_get,
+    rnx_obj_class, type_name_get, ANY_BOX_BOOL, ANY_BOX_FLOAT, ANY_BOX_INT, ANY_BOX_MASK,
+    ANY_BOX_STR, ANY_BOX_UINT, HEAP_ARRAY, HEAP_BOX, HEAP_ENUM, HEAP_OBJ, HEAP_STR, SpinMutex,
+};
+use super::super::common::{
+    alloc_str, fmt_float, fmt_float_into, native_str, str_bytes, TAG_BOOL, TAG_FLOAT, TAG_INT,
+    TAG_STR, TAG_UINT,
+};
+
+pub const PRETTY_MAX_DEPTH: usize = 3;
+
+pub const KIND_INT: u64 = 1;
+pub const KIND_BOOL: u64 = 2;
+pub const KIND_FLOAT: u64 = 3;
+pub const KIND_STR: u64 = 4;
+pub const KIND_ANY: u64 = 5;
+pub const KIND_ARRAY: u64 = 6;
+pub const KIND_OBJ: u64 = 7;
+pub const KIND_ENUM: u64 = 8;
+pub const KIND_UINT: u64 = 10;
+
+static ARRAY_KIND_FS: SpinMutex<BTreeMap<usize, (u64, u64)>> = SpinMutex::new(BTreeMap::new());
+static CLASS_FIELDS_FS: SpinMutex<BTreeMap<u64, Arc<[(String, String)]>>> = SpinMutex::new(BTreeMap::new());
+static ENUM_SCHEMA_FS: SpinMutex<BTreeMap<(u64, u64), Arc<(Arc<str>, Arc<[String]>)>>> = SpinMutex::new(BTreeMap::new());
+static NAMESPACES_FS: SpinMutex<BTreeMap<u64, Arc<(Arc<str>, Arc<[(String, String)]>)>>> = SpinMutex::new(BTreeMap::new());
+
+fn parse_pairs(desc: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for part in desc.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once(':') {
+            Some((name, kind)) => out.push((name.trim().to_string(), kind.trim().to_string())),
+            None => out.push((part.to_string(), String::new())),
+        }
+    }
+    out
+}
+
+fn split_escaped(s: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some(o) => {
+                    cur.push('\\');
+                    cur.push(o);
+                }
+                None => cur.push('\\'),
+            }
+        } else if c == sep {
+            out.push(cur);
+            cur = String::new();
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('p') => out.push('|'),
+                Some('s') => out.push(';'),
+                Some('c') => out.push(':'),
+                Some('m') => out.push(','),
+                Some('e') => out.push('='),
+                Some('\\') => out.push('\\'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_note_array_kind(ptr: *mut u8, kind: u64, aux: u64) {
+    if ptr.is_null() {
+        return;
+    }
+    ARRAY_KIND_FS.with_mut(|m| {
+        m.insert(ptr as usize, (kind, aux));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_note_fields(idx: u64, desc: *const u8) {
+    if desc.is_null() {
+        return;
+    }
+    let fields = parse_pairs(&native_str(desc));
+    CLASS_FIELDS_FS.with_mut(|m| {
+        m.insert(idx, Arc::from(fields));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_note_enum(_ptr: *mut u8, enu: u64, variant: u64, desc: *const u8) {
+    if desc.is_null() {
+        return;
+    }
+    let key = (enu, variant);
+    if ENUM_SCHEMA_FS.with(|m| m.contains_key(&key)) {
+        return;
+    }
+    let text = native_str(desc);
+    let (name, kinds) = match text.split_once(':') {
+        Some((n, rest)) => (n.trim().to_string(), rest.split(',').map(|s| s.trim().to_string()).collect()),
+        None => (text.trim().to_string(), Vec::new()),
+    };
+    ENUM_SCHEMA_FS.with_mut(|m| {
+        m.insert(key, Arc::new((Arc::<str>::from(name.as_str()), Arc::from(kinds))));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_note_namespace(idx: u64, desc: *const u8) {
+    if desc.is_null() {
+        return;
+    }
+    let text = native_str(desc);
+    let Some((alias, rest)) = text.split_once('|') else {
+        return;
+    };
+    let mut exports = Vec::new();
+    for part in split_escaped(rest, ',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((name, kind)) = part.split_once(':') else {
+            continue;
+        };
+        exports.push((unescape(name.trim()), kind.trim().to_string()));
+    }
+    NAMESPACES_FS.with_mut(|m| {
+        m.insert(idx, Arc::new((Arc::<str>::from(unescape(alias.trim()).as_str()), Arc::from(exports))));
+    });
+}
+
+pub(crate) fn pretty_untrack(ptr: usize) {
+    ARRAY_KIND_FS.with_mut(|m| {
+        m.remove(&ptr);
+    });
+}
+
+fn array_kind_of(ptr: usize) -> Option<(u64, u64)> {
+    ARRAY_KIND_FS.with(|m| m.get(&ptr).copied())
+}
+
+fn class_fields_of(idx: u64) -> Option<Arc<[(String, String)]>> {
+    CLASS_FIELDS_FS.with(|m| m.get(&idx).cloned())
+}
+
+fn class_fields_position(idx: u64, field_name: &str) -> Option<usize> {
+    CLASS_FIELDS_FS.with(|m| m.get(&idx).and_then(|fields| fields.iter().position(|(n, _)| n == field_name)))
+}
+
+fn class_fields_present(idx: u64) -> bool {
+    CLASS_FIELDS_FS.with(|m| m.contains_key(&idx))
+}
+
+fn enum_schema_of(enu: u64, variant: u64) -> Option<Arc<(Arc<str>, Arc<[String]>)>> {
+    ENUM_SCHEMA_FS.with(|m| m.get(&(enu, variant)).cloned())
+}
+
+fn enum_inst_of(ptr: usize) -> Option<(u64, u64)> {
+    let word = read_word(ptr as *const u8, 8);
+    if word & (1u64 << 63) == 0 {
+        return None;
+    }
+    Some((word & !(1u64 << 63), read_word(ptr as *const u8, 16)))
+}
+
+fn namespace_of(idx: u64) -> Option<Arc<(Arc<str>, Arc<[(String, String)]>)>> {
+    NAMESPACES_FS.with(|m| m.get(&idx).cloned())
+}
+
+fn short_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+fn box_payload(any: u64) -> Option<(u64, u64)> {
+    let addr = any_box_addr(any)?;
+    let payload = unsafe { ((addr as *const u8).add(8) as *const u64).read_unaligned() };
+    Some((payload, any & ANY_BOX_MASK))
+}
+
+fn read_word(ptr: *const u8, off: usize) -> u64 {
+    unsafe { (ptr.add(off) as *const u64).read_unaligned() }
+}
+
+fn dec_u64_str(mut v: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    if v == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while v > 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+fn dec_i64_str(v: i64, buf: &mut [u8; 20]) -> &str {
+    let neg = v < 0;
+    let mut mag = v.unsigned_abs();
+    let mut i = buf.len();
+    if mag == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while mag > 0 {
+            i -= 1;
+            buf[i] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+struct Walker {
+    color: bool,
+    stack: Vec<usize>,
+}
+
+impl Walker {
+    fn paint(&self, code: &str, text: &str, out: &mut String) {
+        if self.color {
+            out.push_str("\x1b[");
+            out.push_str(code);
+            out.push('m');
+            out.push_str(text);
+            out.push_str("\x1b[0m");
+        } else {
+            out.push_str(text);
+        }
+    }
+
+    fn num(&self, text: &str, out: &mut String) {
+        self.paint("36", text, out);
+    }
+
+    fn num_i64(&self, v: i64, out: &mut String) {
+        let mut buf = [0u8; 20];
+        let text = dec_i64_str(v, &mut buf);
+        self.num(text, out);
+    }
+
+    fn num_u64(&self, v: u64, out: &mut String) {
+        let mut buf = [0u8; 20];
+        let text = dec_u64_str(v, &mut buf);
+        self.num(text, out);
+    }
+
+    fn num_float(&self, v: f64, out: &mut String) {
+        if self.color {
+            out.push_str("\x1b[36m");
+            fmt_float_into(v, out);
+            out.push_str("\x1b[0m");
+        } else {
+            fmt_float_into(v, out);
+        }
+    }
+
+    fn str_tok(&self, text: &str, out: &mut String) {
+        self.paint("32", text, out);
+    }
+
+    fn boolean(&self, text: &str, out: &mut String) {
+        self.paint("35", text, out);
+    }
+
+    fn key<F>(&mut self, render: F, out: &mut String)
+    where
+        F: FnOnce(&mut Walker, &mut String),
+    {
+        if self.color {
+            self.color = false;
+            out.push_str("\x1b[33m");
+            render(self, out);
+            self.color = true;
+            out.push_str("\x1b[0m");
+        } else {
+            render(self, out);
+        }
+    }
+
+    fn fmt_null(&self, out: &mut String) {
+        self.boolean("null", out);
+    }
+
+    fn fmt_scalar_box(&self, payload: u64, marker: u64, out: &mut String) {
+        match marker as u32 {
+            x if x == ANY_BOX_INT as u32 => self.num_i64(payload as i64, out),
+            x if x == ANY_BOX_UINT as u32 => self.num_u64(payload, out),
+            x if x == ANY_BOX_BOOL as u32 => self.boolean(if payload & 1 != 0 { "true" } else { "false" }, out),
+            x if x == ANY_BOX_FLOAT as u32 => self.num_float(f64::from_bits(payload), out),
+            x if x == ANY_BOX_STR as u32 => {
+                if payload == 0 {
+                    self.fmt_null(out);
+                } else {
+                    self.str_tok(&String::from_utf8_lossy(str_bytes(payload as *const u8)), out);
+                }
+            }
+            _ => {
+                if payload == 0 {
+                    self.fmt_null(out);
+                } else {
+                    self.str_tok(&String::from_utf8_lossy(str_bytes(payload as *const u8)), out);
+                }
+            }
+        }
+    }
+
+    fn fmt_any(&mut self, bits: u64, depth: usize, out: &mut String) {
+        if bits == 0 {
+            self.fmt_null(out);
+            return;
+        }
+        if let Some((payload, marker)) = box_payload(bits) {
+            self.fmt_scalar_box(payload, marker, out);
+            return;
+        }
+        if let Some(kind) = heap_kind_of(bits) {
+            let ptr = bits as *mut u8;
+            match kind {
+                HEAP_STR => self.str_tok(&String::from_utf8_lossy(str_bytes(ptr as *const u8)), out),
+                HEAP_ARRAY => self.fmt_array_ptr(ptr, depth, out),
+                HEAP_OBJ => self.fmt_obj_ptr(ptr, depth, out),
+                HEAP_ENUM => self.fmt_enum_ptr(ptr, depth, out),
+                _ => out.push_str("<fn>"),
+            }
+            return;
+        }
+        if let Some((kind, aux)) = array_kind_of(bits as usize) {
+            let _ = (kind, aux);
+            self.fmt_array_ptr(bits as *mut u8, depth, out);
+            return;
+        }
+        if enum_inst_of(bits as usize).is_some() {
+            self.fmt_enum_ptr(bits as *mut u8, depth, out);
+            return;
+        }
+        let idx = unsafe { rnx_obj_class(bits as *const u8) };
+        if idx == 0 {
+            self.str_tok(&String::from_utf8_lossy(str_bytes(bits as *const u8)), out);
+        } else if class_fields_present(idx) {
+            self.fmt_obj_ptr(bits as *mut u8, depth, out);
+        } else {
+            out.push_str("<unknown>");
+        }
+    }
+
+    fn fmt_elem(&mut self, kind: u64, aux: u64, bits: u64, depth: usize, out: &mut String) {
+        match kind {
+            KIND_INT => self.num_i64(bits as i64, out),
+            KIND_UINT => self.num_u64(bits, out),
+            KIND_BOOL => self.boolean(if bits & 1 != 0 { "true" } else { "false" }, out),
+            KIND_FLOAT => self.num_float(f64::from_bits(bits), out),
+            KIND_STR => {
+                if bits == 0 {
+                    self.fmt_null(out);
+                } else {
+                    self.str_tok(&String::from_utf8_lossy(str_bytes(bits as *const u8)), out);
+                }
+            }
+            KIND_ARRAY => {
+                if bits == 0 {
+                    self.fmt_null(out);
+                } else {
+                    self.fmt_array_ptr(bits as *mut u8, depth, out);
+                }
+            }
+            KIND_OBJ => {
+                if bits == 0 {
+                    self.fmt_null(out);
+                } else {
+                    self.fmt_obj_ptr(bits as *mut u8, depth, out);
+                }
+            }
+            KIND_ENUM => {
+                if bits == 0 {
+                    self.fmt_null(out);
+                } else {
+                    self.fmt_enum_noted(bits as *mut u8, aux, depth, out);
+                }
+            }
+            _ => self.fmt_any(bits, depth, out),
+        }
+    }
+
+    fn fmt_array_ptr(&mut self, ptr: *mut u8, depth: usize, out: &mut String) {
+        if depth >= PRETTY_MAX_DEPTH {
+            out.push_str("...");
+            return;
+        }
+        let key = ptr as usize;
+        if self.stack.contains(&key) {
+            out.push_str("<cycle>");
+            return;
+        }
+        let len = arr_len(ptr as *const u8);
+        self.stack.push(key);
+        out.push('[');
+        for i in 0..len {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let bits = unsafe { rnx_array_get(ptr as *const u8, i, 8) };
+            self.fmt_elem(KIND_ANY, 0, bits, depth + 1, out);
+        }
+        out.push(']');
+        self.stack.pop();
+    }
+
+    fn fmt_obj_ptr(&mut self, ptr: *mut u8, depth: usize, out: &mut String) {
+        if depth >= PRETTY_MAX_DEPTH {
+            out.push_str("...");
+            return;
+        }
+        let key = ptr as usize;
+        if self.stack.contains(&key) {
+            out.push_str("<cycle>");
+            return;
+        }
+        let idx = unsafe { rnx_obj_class(ptr as *const u8) };
+        if let Some(ns) = namespace_of(idx) {
+            self.stack.push(key);
+            self.fmt_namespace(&ns.0, &ns.1, depth, out);
+            self.stack.pop();
+            return;
+        }
+        let full = type_name_get(idx);
+        let name = full.as_deref().map(short_name).unwrap_or("Unknown");
+        if name == "Map" {
+            self.stack.push(key);
+            self.fmt_gmap(ptr, depth, out);
+            self.stack.pop();
+            return;
+        }
+        if name == "Set" {
+            self.stack.push(key);
+            self.fmt_set(ptr, depth, out);
+            self.stack.pop();
+            return;
+        }
+        let fields = class_fields_of(idx);
+        match fields {
+            None => {
+                out.push_str(name);
+                out.push_str("{...}");
+            }
+            Some(fields) => {
+                self.stack.push(key);
+                out.push_str(name);
+                out.push('{');
+                for (i, (fname, fkind)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let slot = read_word(ptr as *const u8, 16 + i * 8);
+                    self.key(|_w, o| o.push_str(fname), out);
+                    out.push_str(": ");
+                    self.fmt_field(fkind, slot, depth + 1, out);
+                }
+                out.push('}');
+                self.stack.pop();
+            }
+        }
+    }
+
+    fn fmt_namespace(&mut self, alias: &str, exports: &[(String, String)], depth: usize, out: &mut String) {
+        if depth >= PRETTY_MAX_DEPTH {
+            out.push_str("...");
+            return;
+        }
+        out.push_str("[Module ");
+        out.push_str(alias);
+        if exports.is_empty() {
+            out.push_str("] {}");
+            return;
+        }
+        out.push_str("] { ");
+        for (i, (name, kind)) in exports.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            self.key(|_w, o| o.push_str(name), out);
+            out.push_str(": ");
+            if kind == "fn" {
+                out.push_str("[Function: ");
+                out.push_str(name);
+                out.push_str("]");
+            } else if kind == "class" {
+                out.push_str("[Class: ");
+                out.push_str(name);
+                out.push_str("]");
+            } else if kind == "enum" {
+                out.push_str("[Enum: ");
+                out.push_str(name);
+                out.push_str("]");
+            } else if kind == "null" {
+                self.fmt_null(out);
+            } else if let Some(v) = kind.strip_prefix("int=") {
+                self.num_i64(v.parse::<i64>().unwrap_or(0), out);
+            } else if let Some(v) = kind.strip_prefix("bool=") {
+                self.boolean(if v == "true" { "true" } else { "false" }, out);
+            } else if let Some(v) = kind.strip_prefix("float=") {
+                let bits = v.parse::<u64>().unwrap_or(0);
+                self.num_float(f64::from_bits(bits), out);
+            } else if let Some(v) = kind.strip_prefix("str=") {
+                if v.contains('\\') {
+                    self.str_tok(&unescape(v), out);
+                } else {
+                    self.str_tok(v, out);
+                }
+            } else {
+                out.push_str("<unknown>");
+            }
+        }
+        out.push_str(" }");
+    }
+
+    fn fmt_field(&mut self, fkind: &str, slot: u64, depth: usize, out: &mut String) {
+        let (kind, aux) = field_kind(fkind);
+        self.fmt_elem(kind, aux, slot, depth, out);
+    }
+
+    fn fmt_gmap(&mut self, ptr: *mut u8, depth: usize, out: &mut String) {
+        let inner =
+            class_fields_position(unsafe { rnx_obj_class(ptr as *const u8) }, "handle").map(|i| read_word(ptr as *const u8, 16 + i * 8));
+        let handle = match inner {
+            Some(h) if h != 0 => h as *mut u8,
+            _ => {
+                out.push_str("{}");
+                return;
+            }
+        };
+        let live = gmap_live_ptr(handle);
+        if live.is_null() {
+            out.push_str("{}");
+            return;
+        }
+        let pairs = gmap_state(live).snapshot();
+        out.push('{');
+        for (i, (k, v)) in pairs.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            self.key(|w, o| w.fmt_any(*k, depth + 1, o), out);
+            out.push_str(": ");
+            self.fmt_any(*v, depth + 1, out);
+            unsafe {
+                rnx_any_release(*k);
+                rnx_any_release(*v);
+            }
+        }
+        out.push('}');
+    }
+
+    fn fmt_set(&mut self, ptr: *mut u8, depth: usize, out: &mut String) {
+        let inner =
+            class_fields_position(unsafe { rnx_obj_class(ptr as *const u8) }, "inner").map(|i| read_word(ptr as *const u8, 16 + i * 8));
+        let map_ptr = match inner {
+            Some(p) if p != 0 => p as *mut u8,
+            _ => {
+                out.push_str("Set{...}");
+                return;
+            }
+        };
+        let midx = unsafe { rnx_obj_class(map_ptr as *const u8) };
+        let handle = class_fields_position(midx, "handle").map(|i| read_word(map_ptr as *const u8, 16 + i * 8));
+        let handle = match handle {
+            Some(h) if h != 0 => h as *mut u8,
+            _ => {
+                out.push_str("Set{...}");
+                return;
+            }
+        };
+        let live = gmap_live_ptr(handle);
+        if live.is_null() {
+            out.push_str("Set{...}");
+            return;
+        }
+        let pairs = gmap_state(live).snapshot();
+        out.push('[');
+        for (i, (k, v)) in pairs.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            self.fmt_any(*k, depth + 1, out);
+            unsafe {
+                rnx_any_release(*k);
+                rnx_any_release(*v);
+            }
+        }
+        out.push(']');
+    }
+
+    fn fmt_enum_noted(&mut self, ptr: *mut u8, enu_hint: u64, depth: usize, out: &mut String) {
+        if depth >= PRETTY_MAX_DEPTH {
+            out.push_str("...");
+            return;
+        }
+        let key = ptr as usize;
+        if self.stack.contains(&key) {
+            out.push_str("<cycle>");
+            return;
+        }
+        let variant = read_word(ptr as *const u8, 16);
+        let enu = enum_inst_of(key).map(|(e, _)| e).unwrap_or(enu_hint);
+        self.stack.push(key);
+        self.fmt_enum_parts(ptr, enu, variant, depth, out);
+        self.stack.pop();
+    }
+
+    fn fmt_enum_ptr(&mut self, ptr: *mut u8, depth: usize, out: &mut String) {
+        if depth >= PRETTY_MAX_DEPTH {
+            out.push_str("...");
+            return;
+        }
+        let key = ptr as usize;
+        if self.stack.contains(&key) {
+            out.push_str("<cycle>");
+            return;
+        }
+        let variant = read_word(ptr as *const u8, 16);
+        let enu = enum_inst_of(key).map(|(e, _)| e).unwrap_or(u64::MAX);
+        self.stack.push(key);
+        self.fmt_enum_parts(ptr, enu, variant, depth, out);
+        self.stack.pop();
+    }
+
+    fn fmt_enum_parts(&mut self, ptr: *mut u8, enu: u64, variant: u64, depth: usize, out: &mut String) {
+        match enum_schema_of(enu, variant) {
+            None => {
+                out.push_str("Unknown");
+            }
+            Some(schema) => {
+                out.push_str(short_name(&schema.0));
+                if !schema.1.is_empty() {
+                    out.push('(');
+                    for (i, k) in schema.1.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        let slot = read_word(ptr as *const u8, 24 + i * 8);
+                        let (kind, aux) = field_kind(k);
+                        self.fmt_elem(kind, aux, slot, depth + 1, out);
+                    }
+                    out.push(')');
+                }
+            }
+        }
+    }
+}
+
+fn field_kind(desc: &str) -> (u64, u64) {
+    let desc = desc.trim();
+    if let Some(rest) = desc.strip_prefix("enum:") {
+        return (KIND_ENUM, rest.trim().parse::<u64>().unwrap_or(u64::MAX));
+    }
+    match desc {
+        "int" => (KIND_INT, 0),
+        "bool" => (KIND_BOOL, 0),
+        "float" => (KIND_FLOAT, 0),
+        "str" => (KIND_STR, 0),
+        "array" => (KIND_ARRAY, 0),
+        "obj" => (KIND_OBJ, 0),
+        "any" => (KIND_ANY, 0),
+        _ => (KIND_ANY, 0),
+    }
+}
+
+pub fn pretty_any_plain(bits: u64) -> String {
+    let mut w = Walker { color: false, stack: Vec::new() };
+    let mut out = String::new();
+    w.fmt_any(bits, 0, &mut out);
+    out
+}
+
+pub fn pretty_any_colored(bits: u64, _fd: i64) -> String {
+    let mut w = Walker { color: false, stack: Vec::new() };
+    let mut out = String::new();
+    w.fmt_any(bits, 0, &mut out);
+    out
+}
+
+pub fn pretty_scalar_tagged(bits: u64, tag: u32) -> String {
+    match tag {
+        TAG_INT => (bits as i64).to_string(),
+        TAG_BOOL => (if bits != 0 { "true" } else { "false" }).to_string(),
+        TAG_FLOAT => fmt_float(f64::from_bits(bits)),
+        TAG_STR => {
+            if bits == 0 {
+                "null".to_string()
+            } else {
+                String::from_utf8_lossy(str_bytes(bits as *const u8)).into_owned()
+            }
+        }
+        _ => pretty_any_plain(bits),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_io_pretty(any: u64, fd: i64) -> *mut u8 {
+    alloc_str(&pretty_any_colored(any, fd))
+}
+}
+
+#[allow(unused)]
+pub mod io {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_print_str(ptr: *const u8, len: usize) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn rnx_print_i64(val: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn rnx_io_warn_missing_arg() {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_panic(msg_ptr: *const u8, msg_len: usize) -> ! { loop {} }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_init(argc: i32, argv: *const *const u8) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_clock_monotonic_nanos() -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_sleep_nanos(nanos: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_open(path: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_close(handle: *mut u8) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_io_read_line() -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_read_bytes(fhandle: *mut u8, buf: *mut u8, off: i64, len: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_write_bytes(fhandle: *mut u8, buf: *mut u8, off: i64, len: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_read_text(handle: *mut u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_read_text_err(handle: *mut u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_write_text(handle: *mut u8, text: *const u8) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_flush(handle: *mut u8) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_seek(handle: *mut u8, pos: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_tell(handle: *mut u8) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_io_is_tty(fd: i64) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_io_winsize() -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_io_set_raw(fd: i64, enabled: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_file_from_handle(fd: i64, readable: i64, writable: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_path_exists(path: *const u8) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_path_remove(path: *const u8) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_panic_str(s: *const u8) -> ! { loop {} }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_env_args_count() -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_env_args_get(index: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_env_get(key: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_env_has(key: *const u8) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_env_set(key: *const u8, val: *const u8) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_env_cwd() -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_host_version() -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_env_exit(code: i64) -> ! { loop {} }
+#[unsafe(no_mangle)]
+pub extern "C" fn rnx_set_spawn_allowlist(csv: *const u8, len: usize) {}
+#[unsafe(no_mangle)]
+pub extern "C" fn rnx_clear_spawn_restriction() {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_pid() -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_remove_env(key: *const u8) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_all_env_count() -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_all_env_get(index: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_chdir(path: *const u8) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_os_platform() -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_os_arch() -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_os_hostname() -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_os_tmpdir() -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_os_homedir() -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_os_cpu_count() -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_os_uptime() -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_spawn(
+    cmd: *const u8,
+    args: *const u8,
+    cwd: *const u8,
+    env: *const u8,
+    si: i64,
+    so: i64,
+    se: i64,
+) -> i64 { -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_run(
+    cmd: *const u8,
+    args: *const u8,
+    cwd: *const u8,
+    env: *const u8,
+    si: i64,
+    so: i64,
+    se: i64,
+) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_pid_of(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_write_stdin(handle: i64, buf: *mut u8, off: i64, len: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_read_stdout(handle: i64, buf: *mut u8, off: i64, len: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_read_stderr(handle: i64, buf: *mut u8, off: i64, len: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_close_stdin(handle: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_wait(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_try_wait(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_kill(handle: i64, sig: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_take_stdout(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_take_stderr(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_exit_code(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_process_forget(handle: i64) {}
+}
+
+#[allow(unused)]
+pub mod fs {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_exists(path: *const u8) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_is_file(path: *const u8) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_is_dir(path: *const u8) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_stat_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_stat(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_dir(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_dir_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_glob(pattern: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_glob_err(pattern: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_link(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_link_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_mkdir_err(path: *const u8, recursive: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_remove(path: *const u8) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_remove_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_remove_all(path: *const u8) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_remove_all_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_copy_err(from: *const u8, to: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_rename_err(from: *const u8, to: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_move_err(from: *const u8, to: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_truncate_err(path: *const u8, len: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_chmod_err(path: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_symlink_err(target: *const u8, link: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_fsync_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_text(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_text_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_write_text(path: *const u8, text: *const u8, mode: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_write_text_err(path: *const u8, text: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_bytes(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_read_bytes_err(path: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_write_bytes(path: *const u8, buf: *mut u8, mode: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_write_bytes_err(path: *const u8, buf: *mut u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_pool_depth(delta: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_mmap(path: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_mmap_err(path: *const u8, mode: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_mmap_anon(len: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_mmap_anon_err(len: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_mmap_addr(handle: *mut u8) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_mmap_len(handle: *mut u8) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_mmap_flush(handle: *mut u8) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_fs_mmap_close(handle: *mut u8) {}
+}
+
+#[allow(unused)]
+pub mod net {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_connect_start(host: *const u8, port: i64) -> i64 { -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_take_error(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_connect_wait(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_recv_or_wait(handle: i64, max: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_send_or_wait(handle: i64, byte: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_recv_get(handle: i64, idx: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_send_buf(handle: i64, arr: *const u8) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_recv_array(handle: i64, n: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_error_text(handle: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_close(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_dns_lookup_start(host: *const u8) -> i64 { -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_dns_lookup_wait(slot: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_dns_lookup_get(slot: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_dns_lookup_error(slot: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_listener_bind(host: *const u8, port: i64) -> i64 { 0 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_listener_bind_reuseport(host: *const u8, port: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_listener_port(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_listener_accept_start(handle: i64) -> i64 { -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_listener_accept_wait(slot: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_listener_close(handle: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_tls_connect_start(tcp_handle: i64, domain: *const u8) -> i64 { -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_tls_handshake_start(handle: i64) -> i64 { -1 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_tls_handshake_wait(slot: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_tls_recv_or_wait(handle: i64, max: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_tls_send_or_wait(handle: i64, byte: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_tls_recv_get(handle: i64, idx: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_tls_error_text(handle: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_tls_close(handle: i64) -> i64 { 0 }
+}
+
+#[allow(unused)]
+pub mod math {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_black_box_i64(v: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_math_sqrt(bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_math_sin(bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_math_cos(bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_math_tan(bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_math_atan2(y_bits: u64, x_bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_math_pow(base_bits: u64, exp_bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_math_floor(bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_math_ceil(bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_math_round(bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_math_log(bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_float_nan() -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_float_to_bits(bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_float_from_bits(bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_float_fma(a_bits: u64, b_bits: u64, c_bits: u64) -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_crypto_random_u64() -> u64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_prng_seed(state_out: *mut u8, seed: u64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_prng_next(state_inout: *mut u8) -> u64 { 0 }
+}
+
+#[allow(unused)]
+pub mod regex {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_compile(source: *const u8, flags: i64, size_limit: i64, dfa_size_limit: i64, nest_limit: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_error() -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_fail(message: *const u8) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_free(id: i64) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_escape(text: *const u8) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_is_match(id: i64, text: *const u8) -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_capture_count(id: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_group_names(id: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_group_index(id: i64, name: *const u8) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_captures_spans(id: i64, text: *const u8, from_char: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_capture_texts(id: i64, text: *const u8, from_char: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_replace(id: i64, text: *const u8, replacement: *const u8, limit: i64) -> *mut u8 { core::ptr::null_mut() }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_regex_split(id: i64, text: *const u8, limit: i64) -> *mut u8 { core::ptr::null_mut() }
+}
+
+#[allow(unused)]
+pub mod export {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ensure_init() {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_export_push(buf: *mut u8) {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_export_pop() {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_export_clear() {}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_export_drain() -> bool { false }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_last_error() -> *const u8 { core::ptr::null() }
+pub(crate) fn export_depth() -> usize { 0 }
+pub(crate) fn export_trap(_msg: alloc::string::String) -> ! { loop {} }
+
+}
+
+#[allow(unused)]
+pub mod dev {
+#[unsafe(no_mangle)]
+pub extern "C" fn rnx_dev_tick() -> i64 { 0 }
+}

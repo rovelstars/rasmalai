@@ -5,6 +5,7 @@ use crate::ast::{
 use diagnostics::{Code, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 // Large standard-library modules (the UI core is over a mebibyte) need more
 // than the original 500k. The cap is a safety net, not a size limit.
@@ -34,28 +35,106 @@ impl fmt::Display for CapabilityTier {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Capability {
+    Clock,
+    Random,
     FsRead(String),
     FsWrite(String),
     FsDelegated,
     NetHttp(String),
     NetWs(String),
+    NetConnect(String),
+    NetListen(String),
+    NetResolve,
     NetDelegated,
-    SysExec(String),
     EnvRead(String),
-    EnvDump,
+    ProcessSpawn(String),
     TermWrite,
     TermRead,
     TermRaw,
-    UnsafeFfi,
-    UnsafeRawMemory,
+    Cffi(String),
+    RawPointers,
+    NativeHost,
+}
+
+fn host_part(scope: &str) -> &str {
+    split_host_port(scope).0
+}
+
+fn split_host_port(scope: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = scope.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let after = &rest[end + 1..];
+            if let Some(port) = after.strip_prefix(':') {
+                return (&scope[..end + 2], Some(port));
+            }
+            return (&scope[..end + 2], None);
+        }
+        return (scope, None);
+    }
+    match scope.rsplit_once(':') {
+        Some((host, port))
+            if port == "*"
+                || port.bytes().all(|b| b.is_ascii_digit())
+                || port
+                    .split_once('-')
+                    .is_some_and(|(lo, hi)| {
+                        !lo.is_empty()
+                            && !hi.is_empty()
+                            && lo.bytes().all(|b| b.is_ascii_digit())
+                            && hi.bytes().all(|b| b.is_ascii_digit())
+                    }) =>
+        {
+            (host, Some(port))
+        }
+        _ => (scope, None),
+    }
+}
+
+fn is_wildcard_host(host: &str) -> bool {
+    host == "*" || host.starts_with("*.")
 }
 
 impl Capability {
     pub fn tier(&self) -> CapabilityTier {
         match self {
             Capability::FsDelegated | Capability::NetDelegated => CapabilityTier::Delegated,
-            Capability::UnsafeFfi | Capability::UnsafeRawMemory | Capability::SysExec(_) | Capability::TermRaw => {
+            Capability::Cffi(_) | Capability::RawPointers | Capability::NativeHost => {
                 CapabilityTier::Hazard
+            }
+            Capability::FsRead(s) | Capability::FsWrite(s) => {
+                if s == "*" {
+                    CapabilityTier::Hazard
+                } else {
+                    CapabilityTier::Ambient
+                }
+            }
+            Capability::NetHttp(s) | Capability::NetWs(s) => {
+                if s == "*" {
+                    CapabilityTier::Hazard
+                } else {
+                    CapabilityTier::Ambient
+                }
+            }
+            Capability::NetConnect(s) => {
+                if is_wildcard_host(host_part(s)) {
+                    CapabilityTier::Hazard
+                } else {
+                    CapabilityTier::Ambient
+                }
+            }
+            Capability::NetListen(s) => {
+                if is_wildcard_host(host_part(s)) {
+                    CapabilityTier::Hazard
+                } else {
+                    CapabilityTier::Ambient
+                }
+            }
+            Capability::ProcessSpawn(s) => {
+                if s == "*" {
+                    CapabilityTier::Hazard
+                } else {
+                    CapabilityTier::Ambient
+                }
             }
             _ => CapabilityTier::Ambient,
         }
@@ -66,67 +145,697 @@ impl Capability {
     }
 }
 
+fn port_covers(grant: Option<&str>, req: Option<&str>) -> bool {
+    match grant {
+        None | Some("*") => true,
+        Some(g) => match req {
+            None | Some("*") => false,
+            Some(r) => {
+                let bounds = |p: &str| -> Option<(u32, u32)> {
+                    if let Some((lo, hi)) = p.split_once('-') {
+                        Some((lo.parse().ok()?, hi.parse().ok()?))
+                    } else {
+                        let v: u32 = p.parse().ok()?;
+                        Some((v, v))
+                    }
+                };
+                match (bounds(g), bounds(r)) {
+                    (Some((glo, ghi)), Some((rlo, rhi))) => glo <= rlo && rhi <= ghi,
+                    _ => g == r,
+                }
+            }
+        },
+    }
+}
+
+fn bytes_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+fn host_covers(grant: &str, req: &str) -> bool {
+    if grant == "*" {
+        return true;
+    }
+    if let Some(suffix) = grant.strip_prefix("*.") {
+        let bytes = req.as_bytes();
+        let dot = req.len().checked_sub(suffix.len() + 1);
+        return dot.is_some_and(|d| bytes[d] == b'.')
+            && req.len() > suffix.len() + 1
+            && bytes_eq_ignore_ascii_case(&bytes[req.len() - suffix.len()..], suffix.as_bytes());
+    }
+    grant.eq_ignore_ascii_case(req)
+}
+
+fn host_scope_covers(grant: &str, req: &str) -> bool {
+    let (gh, gp) = split_host_port(grant);
+    let (rh, rp) = split_host_port(req);
+    host_covers(gh, rh) && port_covers(gp, rp)
+}
+
+fn name_pattern_covers(grant: &str, req: &str) -> bool {
+    if grant == "*" {
+        return true;
+    }
+    if let Some(prefix) = grant.strip_suffix('*') {
+        return req.starts_with(prefix);
+    }
+    grant == req
+}
+
+fn fs_scope_covers(grant: &str, req: &str) -> bool {
+    if grant == "*" {
+        return true;
+    }
+    if let Some(dir) = grant.strip_suffix("/**") {
+        let req_path = req.strip_suffix("/**").unwrap_or(req);
+        return req_path == dir
+            || (dir.is_empty() && req_path.starts_with('/'))
+            || (req_path.len() > dir.len()
+                && req_path.starts_with(dir)
+                && req_path.as_bytes()[dir.len()] == b'/');
+    }
+    grant == req
+}
+
+fn url_scope_covers(grant: &str, req: &str) -> bool {
+    if grant == "*" {
+        return true;
+    }
+    if let Some(prefix) = grant.strip_suffix('*') {
+        let trimmed = prefix.trim_end_matches('/');
+        let req_bytes = req.as_bytes();
+        return (req.len() >= prefix.len()
+            && bytes_eq_ignore_ascii_case(&req_bytes[..prefix.len()], prefix.as_bytes()))
+            || (req.len() == trimmed.len()
+                && bytes_eq_ignore_ascii_case(req_bytes, trimmed.as_bytes()));
+    }
+    grant.eq_ignore_ascii_case(req)
+}
+
+pub fn grant_covers(grant: &Capability, requirement: &Capability) -> bool {
+    if grant == requirement {
+        return true;
+    }
+    match (grant, requirement) {
+        (Capability::FsRead(g), Capability::FsRead(r)) => fs_scope_covers(g, r),
+        (Capability::FsWrite(g), Capability::FsWrite(r)) => fs_scope_covers(g, r),
+        (Capability::NetHttp(g), Capability::NetHttp(r)) => url_scope_covers(g, r),
+        (Capability::NetWs(g), Capability::NetWs(r)) => url_scope_covers(g, r),
+        (Capability::NetConnect(g), Capability::NetConnect(r)) => host_scope_covers(g, r),
+        (Capability::NetListen(g), Capability::NetListen(r)) => host_scope_covers(g, r),
+        (Capability::EnvRead(g), Capability::EnvRead(r)) => name_pattern_covers(g, r),
+        (Capability::ProcessSpawn(g), Capability::ProcessSpawn(r)) => {
+            name_pattern_covers(g, r)
+        }
+        (Capability::Cffi(g), Capability::Cffi(r)) => g == "*" || g == r,
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct UrlGrants {
+    any: bool,
+    prefixes: BTreeSet<String>,
+    prefix_lens: BTreeSet<usize>,
+    trimmed: BTreeSet<String>,
+    exact: BTreeSet<String>,
+}
+
+impl UrlGrants {
+    fn add(&mut self, scope: &str) {
+        if scope == "*" {
+            self.any = true;
+        } else if let Some(prefix) = scope.strip_suffix('*') {
+            self.prefix_lens.insert(prefix.len());
+            self.prefixes.insert(prefix.to_ascii_lowercase());
+            self.trimmed.insert(prefix.trim_end_matches('/').to_ascii_lowercase());
+        } else {
+            self.exact.insert(scope.to_ascii_lowercase());
+        }
+    }
+
+    fn covers(&self, req: &str) -> bool {
+        if self.any {
+            return true;
+        }
+        for len in &self.prefix_lens {
+            if let Some(head) = req.get(..*len)
+                && self.prefixes.contains(&head.to_ascii_lowercase())
+            {
+                return true;
+            }
+        }
+        if self.exact.is_empty() && self.trimmed.is_empty() {
+            return false;
+        }
+        let lower = req.to_ascii_lowercase();
+        self.exact.contains(&lower) || self.trimmed.contains(&lower)
+    }
+}
+
+#[derive(Default)]
+struct HostGrants<'a> {
+    any_host_ports: Vec<Option<&'a str>>,
+    suffix: BTreeMap<String, Vec<Option<&'a str>>>,
+    exact: BTreeMap<String, Vec<Option<&'a str>>>,
+}
+
+impl<'a> HostGrants<'a> {
+    fn add(&mut self, scope: &'a str) {
+        let (host, port) = split_host_port(scope);
+        if host == "*" {
+            self.any_host_ports.push(port);
+        } else if let Some(suffix) = host.strip_prefix("*.") {
+            self.suffix.entry(suffix.to_ascii_lowercase()).or_default().push(port);
+        } else {
+            self.exact.entry(host.to_ascii_lowercase()).or_default().push(port);
+        }
+    }
+
+    fn covers(&self, req: &str) -> bool {
+        let (host, port) = split_host_port(req);
+        if self.any_host_ports.iter().any(|g| port_covers(*g, port)) {
+            return true;
+        }
+        let host_lower = host.to_ascii_lowercase();
+        if self
+            .exact
+            .get(&host_lower)
+            .is_some_and(|ports| ports.iter().any(|g| port_covers(*g, port)))
+        {
+            return true;
+        }
+        for (i, b) in host_lower.bytes().enumerate() {
+            if b == b'.'
+                && i > 0
+                && self
+                    .suffix
+                    .get(&host_lower[i + 1..])
+                    .is_some_and(|ports| ports.iter().any(|g| port_covers(*g, port)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub struct GrantIndex<'a> {
+    exact: &'a BTreeSet<Capability>,
+    fs_read_any: bool,
+    fs_read_dirs: BTreeSet<&'a str>,
+    fs_write_any: bool,
+    fs_write_dirs: BTreeSet<&'a str>,
+    env_any: bool,
+    env_prefixes: BTreeSet<&'a str>,
+    env_prefix_lens: BTreeSet<usize>,
+    spawn_any: bool,
+    spawn_prefixes: BTreeSet<&'a str>,
+    spawn_prefix_lens: BTreeSet<usize>,
+    http: UrlGrants,
+    ws: UrlGrants,
+    connect: HostGrants<'a>,
+    listen: HostGrants<'a>,
+    cffi_any: bool,
+}
+
+fn fs_dir_grant<'a>(scope: &'a str, any: &mut bool, dirs: &mut BTreeSet<&'a str>) {
+    if scope == "*" {
+        *any = true;
+    } else if let Some(dir) = scope.strip_suffix("/**") {
+        dirs.insert(dir);
+    }
+}
+
+fn pattern_grant<'a>(
+    scope: &'a str,
+    any: &mut bool,
+    prefixes: &mut BTreeSet<&'a str>,
+    lens: &mut BTreeSet<usize>,
+) {
+    if scope == "*" {
+        *any = true;
+    } else if let Some(prefix) = scope.strip_suffix('*') {
+        lens.insert(prefix.len());
+        prefixes.insert(prefix);
+    }
+}
+
+fn fs_dirs_cover(dirs: &BTreeSet<&str>, req: &str) -> bool {
+    let req_path = req.strip_suffix("/**").unwrap_or(req);
+    if dirs.contains(req_path) {
+        return true;
+    }
+    req_path
+        .bytes()
+        .enumerate()
+        .any(|(i, b)| b == b'/' && dirs.contains(&req_path[..i]))
+}
+
+impl<'a> GrantIndex<'a> {
+    pub fn new(grants: &'a BTreeSet<Capability>) -> GrantIndex<'a> {
+        let mut index = GrantIndex {
+            exact: grants,
+            fs_read_any: false,
+            fs_read_dirs: BTreeSet::new(),
+            fs_write_any: false,
+            fs_write_dirs: BTreeSet::new(),
+            env_any: false,
+            env_prefixes: BTreeSet::new(),
+            env_prefix_lens: BTreeSet::new(),
+            spawn_any: false,
+            spawn_prefixes: BTreeSet::new(),
+            spawn_prefix_lens: BTreeSet::new(),
+            http: UrlGrants::default(),
+            ws: UrlGrants::default(),
+            connect: HostGrants::default(),
+            listen: HostGrants::default(),
+            cffi_any: false,
+        };
+        for grant in grants {
+            match grant {
+                Capability::FsRead(s) => {
+                    fs_dir_grant(s, &mut index.fs_read_any, &mut index.fs_read_dirs)
+                }
+                Capability::FsWrite(s) => {
+                    fs_dir_grant(s, &mut index.fs_write_any, &mut index.fs_write_dirs)
+                }
+                Capability::EnvRead(s) => pattern_grant(
+                    s,
+                    &mut index.env_any,
+                    &mut index.env_prefixes,
+                    &mut index.env_prefix_lens,
+                ),
+                Capability::ProcessSpawn(s) => pattern_grant(
+                    s,
+                    &mut index.spawn_any,
+                    &mut index.spawn_prefixes,
+                    &mut index.spawn_prefix_lens,
+                ),
+                Capability::NetHttp(s) => index.http.add(s),
+                Capability::NetWs(s) => index.ws.add(s),
+                Capability::NetConnect(s) => index.connect.add(s),
+                Capability::NetListen(s) => index.listen.add(s),
+                Capability::Cffi(s) if s == "*" => index.cffi_any = true,
+                _ => {}
+            }
+        }
+        index
+    }
+
+    pub fn covers(&self, requirement: &Capability) -> bool {
+        if self.exact.contains(requirement) {
+            return true;
+        }
+        match requirement {
+            Capability::FsRead(s) => self.fs_read_any || fs_dirs_cover(&self.fs_read_dirs, s),
+            Capability::FsWrite(s) => self.fs_write_any || fs_dirs_cover(&self.fs_write_dirs, s),
+            Capability::EnvRead(s) => {
+                self.env_any
+                    || self
+                        .env_prefix_lens
+                        .iter()
+                        .any(|len| s.get(..*len).is_some_and(|p| self.env_prefixes.contains(p)))
+            }
+            Capability::ProcessSpawn(s) => {
+                self.spawn_any
+                    || self.spawn_prefix_lens.iter().any(|len| {
+                        s.get(..*len).is_some_and(|p| self.spawn_prefixes.contains(p))
+                    })
+            }
+            Capability::NetHttp(s) => self.http.covers(s),
+            Capability::NetWs(s) => self.ws.covers(s),
+            Capability::NetConnect(s) => self.connect.covers(s),
+            Capability::NetListen(s) => self.listen.covers(s),
+            Capability::Cffi(_) => self.cffi_any,
+            _ => false,
+        }
+    }
+}
+
 impl fmt::Display for Capability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Capability::Clock => f.write_str("clock"),
+            Capability::Random => f.write_str("random"),
             Capability::FsRead(p) => write!(f, "fs:read:{p}"),
             Capability::FsWrite(p) => write!(f, "fs:write:{p}"),
             Capability::FsDelegated => f.write_str("fs:delegated"),
             Capability::NetHttp(p) => write!(f, "net:http:{p}"),
             Capability::NetWs(p) => write!(f, "net:ws:{p}"),
+            Capability::NetConnect(p) => write!(f, "net:connect:{p}"),
+            Capability::NetListen(p) => write!(f, "net:listen:{p}"),
+            Capability::NetResolve => f.write_str("net:resolve"),
             Capability::NetDelegated => f.write_str("net:delegated"),
-            Capability::SysExec(b) => write!(f, "sys:exec:{b}"),
             Capability::EnvRead(v) => write!(f, "env:read:{v}"),
-            Capability::EnvDump => f.write_str("env:read:*"),
+            Capability::ProcessSpawn(b) => write!(f, "process:spawn:{b}"),
             Capability::TermWrite => f.write_str("term:write"),
             Capability::TermRead => f.write_str("term:read"),
             Capability::TermRaw => f.write_str("term:raw"),
-            Capability::UnsafeFfi => f.write_str("unsafe:ffi"),
-            Capability::UnsafeRawMemory => f.write_str("unsafe:raw_memory"),
+            Capability::Cffi(lib) => write!(f, "c-ffi:{lib}"),
+            Capability::RawPointers => f.write_str("raw-pointers"),
+            Capability::NativeHost => f.write_str("native-host"),
         }
     }
+}
+
+fn check_fs_scope(s: &str, scope: &str) -> Result<(), String> {
+    if scope.is_empty() {
+        return Err(format!(
+            "bad capability `{s}`: missing path scope, use an exact file path or `<dir>/**`"
+        ));
+    }
+    if scope.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "bad capability `{s}`: `..` is not allowed in a path scope, name the exact file or `<dir>/**`"
+        ));
+    }
+    if scope == "*" {
+        return Ok(());
+    }
+    if let Some(dir) = scope.strip_suffix("/**") {
+        if dir.contains('*') {
+            return Err(format!(
+                "bad capability `{s}`: only a terminal `/**` is allowed, use an exact file path or `<dir>/**`"
+            ));
+        }
+        return Ok(());
+    }
+    if scope.contains('*') {
+        return Err(format!(
+            "bad capability `{s}`: mid-pattern globs are rejected, use an exact file path or `<dir>/**`"
+        ));
+    }
+    Ok(())
+}
+
+fn check_url_scope(s: &str, scope: &str) -> Result<(), String> {
+    if scope.is_empty() {
+        return Err(format!("bad capability `{s}`: missing URL prefix scope"));
+    }
+    if scope == "*" {
+        return Ok(());
+    }
+    if scope.chars().any(char::is_whitespace) {
+        return Err(format!("bad capability `{s}`: URL prefix scope must not contain whitespace"));
+    }
+    let Some((scheme, rest)) = scope.split_once("://") else {
+        return Err(format!(
+            "bad capability `{s}`: not a URL prefix, use `scheme://host` plus an optional path prefix ending in `/*`"
+        ));
+    };
+    let scheme_ok = !scheme.is_empty()
+        && scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !scheme_ok {
+        return Err(format!("bad capability `{s}`: invalid URL scheme"));
+    }
+    let (hostport, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    if hostport.is_empty() {
+        return Err(format!("bad capability `{s}`: missing host in URL prefix"));
+    }
+    if let Some(path) = path {
+        if path.matches('*').count() > 1
+            || (path.contains('*') && path != "*" && !path.ends_with("/*"))
+        {
+            return Err(format!(
+                "bad capability `{s}`: a URL path prefix may only end in `/*`"
+            ));
+        }
+        if path.split('/').any(|seg| seg == "..") {
+            return Err(format!(
+                "bad capability `{s}`: `..` is not allowed in a URL prefix"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_port(s: &str, port: &str) -> Result<(), String> {
+    if port == "*" {
+        return Ok(());
+    }
+    let valid = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u32>().is_ok_and(|v| (1..=65535).contains(&v))
+    };
+    if let Some((lo, hi)) = port.split_once('-') {
+        if valid(lo) && valid(hi) && lo.parse::<u32>().unwrap() <= hi.parse::<u32>().unwrap() {
+            return Ok(());
+        }
+        return Err(format!(
+            "bad capability `{s}`: invalid port range `{port}`, use a port, `*`, or `low-high`"
+        ));
+    }
+    if valid(port) {
+        return Ok(());
+    }
+    Err(format!(
+        "bad capability `{s}`: invalid port `{port}`, use a port, `*`, or `low-high`"
+    ))
+}
+
+fn check_host_scope(s: &str, scope: &str, require_port: &str) -> Result<(), String> {
+    if scope.is_empty() {
+        return Err(format!("bad capability `{s}`: missing host scope"));
+    }
+    if scope.contains('/') {
+        return Err(format!(
+            "bad capability `{s}`: a host scope takes a hostname or IP literal with an optional port, no scheme or path"
+        ));
+    }
+    if scope.chars().any(char::is_whitespace) {
+        return Err(format!("bad capability `{s}`: host scope must not contain whitespace"));
+    }
+    let (host, port) = split_host_port(scope);
+    if host.is_empty() {
+        return Err(format!("bad capability `{s}`: missing host"));
+    }
+    if host == "*" {
+    } else if let Some(suffix) = host.strip_prefix("*.") {
+        if suffix.is_empty()
+            || suffix.contains('*')
+            || !suffix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return Err(format!("bad capability `{s}`: invalid host suffix wildcard"));
+        }
+    } else if host.contains('*') {
+        return Err(format!(
+            "bad capability `{s}`: `*` is only allowed as the whole host or as a `*.` suffix"
+        ));
+    } else if host.starts_with('[') {
+        if !host.ends_with(']') {
+            return Err(format!("bad capability `{s}`: invalid bracketed host"));
+        }
+    } else if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(format!("bad capability `{s}`: invalid host pattern"));
+    }
+    if let Some(port) = port {
+        check_port(s, port)?;
+    } else if !require_port.is_empty() {
+        return Err(format!(
+            "bad capability `{s}`: `{require_port}` requires a host and a port, use `<host>:<port>`"
+        ));
+    }
+    Ok(())
+}
+
+fn check_env_scope(s: &str, scope: &str) -> Result<(), String> {
+    if scope.is_empty() {
+        return Err(format!(
+            "bad capability `{s}`: missing env name scope, use an exact name, a `PREFIX*` pattern, or `*`"
+        ));
+    }
+    let name = scope.strip_suffix('*').unwrap_or(scope);
+    let stars_ok = scope == "*" || !name.contains('*');
+    let name_ok = name.is_empty()
+        && scope == "*"
+        || (!name.is_empty()
+            && name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    if !stars_ok || !name_ok {
+        return Err(format!(
+            "bad capability `{s}`: env names match `[A-Za-z_][A-Za-z0-9_]*`, a `PREFIX*` pattern, or `*`"
+        ));
+    }
+    Ok(())
+}
+
+fn check_process_scope(s: &str, scope: &str) -> Result<(), String> {
+    if scope.is_empty() {
+        return Err(format!(
+            "bad capability `{s}`: missing binary name, use `process:spawn:<binary>`"
+        ));
+    }
+    if scope.contains('/') || scope.contains('\\') {
+        return Err(format!(
+            "bad capability `{s}`: `process:spawn:` takes a binary basename, not a path"
+        ));
+    }
+    if scope.chars().any(char::is_whitespace) {
+        return Err(format!("bad capability `{s}`: binary name must not contain whitespace"));
+    }
+    let name = scope.strip_suffix('*').unwrap_or(scope);
+    if name.contains('*') || scope == ".." {
+        return Err(format!(
+            "bad capability `{s}`: use an exact binary basename, a name prefix ending in `*`, or `*`"
+        ));
+    }
+    Ok(())
+}
+
+fn check_cffi_scope(s: &str, scope: &str) -> Result<(), String> {
+    if scope.is_empty() {
+        return Err(format!(
+            "bad capability `{s}`: `c-ffi:` requires a library name, use `c-ffi:<library>` or `c-ffi:*`"
+        ));
+    }
+    if scope == "*" {
+        return Ok(());
+    }
+    if scope.contains('*')
+        || scope.contains('/')
+        || scope.contains('\\')
+        || scope.contains(':')
+        || scope.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "bad capability `{s}`: `c-ffi:` takes one library name (or `*`), use `c-ffi:<library>`"
+        ));
+    }
+    Ok(())
 }
 
 impl std::str::FromStr for Capability {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s == "fs:delegated" {
-            return Ok(Capability::FsDelegated);
+        if s == "env:dump" {
+            return Err(
+                "`env:dump` is retired: use `env:read:*` (`env:read:<pattern>`)".to_string(),
+            );
         }
-        if s == "net:delegated" {
-            return Ok(Capability::NetDelegated);
+        if s == "unsafe:ffi" || s.starts_with("unsafe:ffi:") {
+            return Err(
+                "`unsafe:ffi` is retired: use `c-ffi:<library>` naming the library, for example `c-ffi:c`"
+                    .to_string(),
+            );
         }
-        if s == "unsafe:ffi" {
-            return Ok(Capability::UnsafeFfi);
+        if s == "unsafe:raw_memory" || s.starts_with("unsafe:raw_memory:") {
+            return Err("`unsafe:raw_memory` is retired: use `raw-pointers`".to_string());
         }
-        if s == "unsafe:raw_memory" {
-            return Ok(Capability::UnsafeRawMemory);
+        if s.starts_with("unsafe:") {
+            return Err(format!(
+                "unknown capability `{s}`: `unsafe:` kinds are retired, use `c-ffi:<library>` or `raw-pointers`"
+            ));
         }
-        if s == "env:dump" || s == "env:read:*" {
-            return Ok(Capability::EnvDump);
+        if s == "sys:exec" {
+            return Err(
+                "`sys:exec` is retired: use `process:spawn:<binary>` naming the binary basename"
+                    .to_string(),
+            );
         }
-        if s == "term:write" {
-            return Ok(Capability::TermWrite);
+        if let Some(scope) = s.strip_prefix("sys:exec:") {
+            return Err(format!(
+                "`sys:exec:{scope}` is retired: use `process:spawn:{scope}`"
+            ));
         }
-        if s == "term:read" {
-            return Ok(Capability::TermRead);
+        if s == "net" {
+            return Err(
+                "bare `net` is not a permission: use `net:http:<url-prefix>` for fetch or `net:connect:<host>` for raw sockets"
+                    .to_string(),
+            );
         }
-        if s == "term:raw" {
-            return Ok(Capability::TermRaw);
+        for bare in [
+            "clock",
+            "random",
+            "raw-pointers",
+            "native-host",
+            "net:resolve",
+            "fs:delegated",
+            "net:delegated",
+            "term:read",
+            "term:write",
+            "term:raw",
+        ] {
+            if s.starts_with(&format!("{bare}:")) {
+                return Err(format!("bad capability `{s}`: `{bare}` takes no scope"));
+            }
+        }
+        match s {
+            "clock" => return Ok(Capability::Clock),
+            "random" => return Ok(Capability::Random),
+            "raw-pointers" => return Ok(Capability::RawPointers),
+            "native-host" => return Ok(Capability::NativeHost),
+            "net:resolve" => return Ok(Capability::NetResolve),
+            "fs:delegated" => return Ok(Capability::FsDelegated),
+            "net:delegated" => return Ok(Capability::NetDelegated),
+            "term:write" => return Ok(Capability::TermWrite),
+            "term:read" => return Ok(Capability::TermRead),
+            "term:raw" => return Ok(Capability::TermRaw),
+            _ => {}
+        }
+        if let Some(lib) = s.strip_prefix("c-ffi:") {
+            check_cffi_scope(s, lib)?;
+            return Ok(Capability::Cffi(lib.to_string()));
         }
         let mut parts = s.splitn(3, ':');
         let (domain, action, scope) = match (parts.next(), parts.next(), parts.next()) {
-            (Some(d), Some(a), Some(s)) => (d, a, s),
+            (Some(d), Some(a), Some(sc)) => (d, a, sc),
             _ => return Err(format!("bad capability `{s}`")),
         };
         match (domain, action) {
-            ("fs", "read") => Ok(Capability::FsRead(scope.to_string())),
-            ("fs", "write") => Ok(Capability::FsWrite(scope.to_string())),
-            ("net", "http") => Ok(Capability::NetHttp(scope.to_string())),
-            ("net", "ws") => Ok(Capability::NetWs(scope.to_string())),
-            ("sys", "exec") => Ok(Capability::SysExec(scope.to_string())),
-            ("env", "read") => Ok(Capability::EnvRead(scope.to_string())),
+            ("fs", "read") => {
+                check_fs_scope(s, scope)?;
+                Ok(Capability::FsRead(scope.to_string()))
+            }
+            ("fs", "write") => {
+                check_fs_scope(s, scope)?;
+                Ok(Capability::FsWrite(scope.to_string()))
+            }
+            ("net", "http") => {
+                check_url_scope(s, scope)?;
+                Ok(Capability::NetHttp(scope.to_string()))
+            }
+            ("net", "ws") => {
+                check_url_scope(s, scope)?;
+                Ok(Capability::NetWs(scope.to_string()))
+            }
+            ("net", "connect") => {
+                check_host_scope(s, scope, "")?;
+                Ok(Capability::NetConnect(scope.to_string()))
+            }
+            ("net", "listen") => {
+                check_host_scope(s, scope, "net:listen:")?;
+                Ok(Capability::NetListen(scope.to_string()))
+            }
+            ("env", "read") => {
+                check_env_scope(s, scope)?;
+                Ok(Capability::EnvRead(scope.to_string()))
+            }
+            ("process", "spawn") => {
+                check_process_scope(s, scope)?;
+                Ok(Capability::ProcessSpawn(scope.to_string()))
+            }
             _ => Err(format!("unknown capability `{s}`")),
         }
     }
@@ -145,6 +854,7 @@ pub struct CallTraceNode {
 pub struct CallChain {
     pub capability: Capability,
     pub is_delegated: bool,
+    pub is_dynamic: bool,
     pub nodes: Vec<CallTraceNode>,
 }
 
@@ -213,7 +923,7 @@ impl fmt::Display for SecurityDiagnostic {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Taint {
     Param,
     Literal(String),
@@ -225,13 +935,23 @@ fn is_delegated_taint(t: &Taint) -> bool {
     matches!(t, Taint::Param | Taint::Derived)
 }
 
+fn is_dynamic_taint(t: &Taint) -> bool {
+    matches!(t, Taint::Ambient | Taint::Derived)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sink {
     FsReadArg(usize),
+    FsReadDirArg(usize),
     FsWriteArg(usize),
     FsOpen,
     NetHttpArg(usize),
     NetWsArg(usize),
+    NetConnectArg(usize, usize),
+    NetListenArg(usize, usize),
+    NetResolveArg(usize),
+    Clock,
+    Random,
     SysExecArg(usize),
     EnvReadArg(usize),
     EnvDump,
@@ -255,9 +975,10 @@ fn sink_for(dotted: &str) -> Option<Sink> {
         "File.read" | "File.readText" | "File.readBytes" | "File.lines" | "File.exists"
         | "File.seek" | "File.tell" | "File.len" | "Path.exists" | "Path.isFile"
         | "Path.isDir" => Sink::FsReadArg(0),
-        "fs.stat" | "fs.exists" | "fs.isFile" | "fs.isDir" | "fs.readDir" | "fs.glob"
+        "fs.readDir" | "fs.glob" | "fs.readDirAsync" | "fs.globAsync" => Sink::FsReadDirArg(0),
+        "fs.stat" | "fs.exists" | "fs.isFile" | "fs.isDir"
         | "fs.readLink" | "fs.readText" | "fs.readBytes" | "fs.readTextAsync"
-        | "fs.readBytesAsync" | "fs.statAsync" | "fs.readDirAsync" | "fs.globAsync" => Sink::FsReadArg(0),
+        | "fs.readBytesAsync" | "fs.statAsync" => Sink::FsReadArg(0),
         "fs.mkdir" | "fs.mkdirAll" | "fs.remove" | "fs.removeAll" | "fs.copy"
         | "fs.move" | "fs.rename" | "fs.truncate" | "fs.chmod" | "fs.symlink"
         | "fs.fsync" | "fs.writeText" | "fs.writeBytes" | "fs.writeTextAsync"
@@ -282,11 +1003,12 @@ fn sink_for(dotted: &str) -> Option<Sink> {
 }
 
 fn is_raw_memory_type(ty: &Type) -> bool {
-    if ty.path.iter().any(|s| s == "Pointer" || s == "Address") {
+    if ty.path.iter().any(|s| &**s == "Pointer" || &**s == "Address") {
         return true;
     }
     ty.args.iter().any(is_raw_memory_type)
         || ty.tuple.iter().any(is_raw_memory_type)
+        || ty.union.iter().any(is_raw_memory_type)
         || ty.fn_sig.as_ref().is_some_and(|s| {
             s.params.iter().any(is_raw_memory_type)
                 || s.ret.as_ref().is_some_and(|r| is_raw_memory_type(r))
@@ -403,33 +1125,41 @@ fn cap_sig(sig: &str) -> String {
     }
 }
 
-fn url_prefix(literal: &str) -> String {
+fn url_exact(literal: &str) -> String {
     let no_frag = literal.split('#').next().unwrap_or(literal);
     let no_query = no_frag.split('?').next().unwrap_or(no_frag);
-    let (origin, path) = match no_query.split_once("://") {
+    match no_query.split_once("://") {
         Some((scheme, rest)) => {
             let lower_scheme = scheme.to_ascii_lowercase();
             let (host, path) = match rest.split_once('/') {
                 Some((host, path)) => (host.to_ascii_lowercase(), format!("/{path}")),
                 None => (rest.to_ascii_lowercase(), String::new()),
             };
-            (format!("{lower_scheme}://{host}"), path)
+            format!("{lower_scheme}://{host}{path}")
         }
-        None => (no_query.to_string(), String::new()),
-    };
-    let mut segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    segs.pop();
-    if segs.is_empty() {
-        format!("{origin}/*")
-    } else {
-        format!("{origin}/{}/{}", segs.join("/"), "*")
+        None => no_query.to_string(),
     }
 }
 
-fn fs_pattern(literal: &str) -> String {
-    match literal.rsplit_once('/') {
-        Some((parent, _)) if !parent.is_empty() => format!("{parent}/**"),
-        _ => "/**".to_string(),
+fn fs_dir_pattern(literal: &str) -> String {
+    let base = literal.split('*').next().unwrap_or(literal);
+    let dir = base.trim_end_matches('/');
+    if dir.is_empty() {
+        if literal.starts_with('/') {
+            "/**".to_string()
+        } else {
+            "*".to_string()
+        }
+    } else {
+        format!("{dir}/**")
+    }
+}
+
+fn fs_exact(literal: &str) -> String {
+    if literal.contains('*') {
+        fs_dir_pattern(literal)
+    } else {
+        literal.to_string()
     }
 }
 
@@ -441,13 +1171,55 @@ fn binary_name(literal: &str) -> String {
         .to_string()
 }
 
+#[derive(Clone)]
 struct FnInfo<'a> {
+    id: u32,
     name: String,
     params: Vec<String>,
     is_entry: bool,
     decl_span: Span,
     body: &'a FnBody,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordKind {
+    Direct,
+    Sink,
+}
+
+enum MemoRecord {
+    Direct(CallTraceNode),
+    Sink {
+        internal: Vec<CallTraceNode>,
+        sink: CallTraceNode,
+    },
+}
+
+struct MemoFinding {
+    capability: Capability,
+    is_delegated: bool,
+    is_dynamic: bool,
+    file: usize,
+    span: Span,
+    record: MemoRecord,
+}
+
+struct MemoSummary {
+    findings: Vec<MemoFinding>,
+    attempted: BTreeSet<(usize, String)>,
+    above: BTreeSet<(usize, String)>,
+    burns: u64,
+}
+
+struct CaptureFrame {
+    nodes_len: usize,
+    trace_len: usize,
+    findings: Vec<MemoFinding>,
+    attempted: BTreeSet<(usize, String)>,
+    valid: bool,
+}
+
+type MemoMap = BTreeMap<(u32, Vec<Taint>), Arc<MemoSummary>>;
 
 #[derive(Debug, Clone)]
 pub(crate) enum ImportTarget {
@@ -458,7 +1230,6 @@ pub(crate) enum ImportTarget {
 }
 
 struct FileCtx<'a> {
-    path: std::path::PathBuf,
     display: String,
     source: &'a str,
     line_starts: Vec<usize>,
@@ -468,19 +1239,77 @@ struct FileCtx<'a> {
 }
 
 struct Analyzer<'a> {
-    files: Vec<FileCtx<'a>>,
-    fns: BTreeMap<(usize, String), FnInfo<'a>>,
+    files: Arc<Vec<FileCtx<'a>>>,
+    fns: Arc<BTreeMap<usize, BTreeMap<String, FnInfo<'a>>>>,
     order: Vec<(usize, String)>,
     caps: BTreeSet<Capability>,
     traces: Vec<CallChain>,
+    trace_keys: Vec<(usize, Capability, u32)>,
     trace: Vec<(usize, String, Span)>,
-    tail_index: BTreeMap<(usize, String), Option<(usize, String)>>,
-    seen_trace: BTreeSet<(usize, String, u32)>,
+    tail_index: Arc<BTreeMap<usize, BTreeMap<String, Option<(usize, String)>>>>,
+    seen_base: Option<Arc<BTreeSet<(usize, Capability, u32)>>>,
+    seen_trace: BTreeSet<(usize, Capability, u32)>,
     fuel: u64,
     fuel_limit: u64,
+    next_fn_id: u32,
+    memo: Arc<Mutex<MemoMap>>,
+    captures: Vec<CaptureFrame>,
+    scratch_pool: Vec<String>,
+}
+
+enum WalkTask {
+    Entry {
+        file: usize,
+        name: String,
+        origin: CallTraceNode,
+        nparams: usize,
+    },
+    Top {
+        file: usize,
+    },
+}
+
+struct WalkOutcome {
+    burns: u64,
+    keys: Vec<(usize, Capability, u32)>,
+    traces: Vec<CallChain>,
+    error: Option<SecurityDiagnostic>,
 }
 
 impl<'a> Analyzer<'a> {
+    fn fns_mut(&mut self) -> &mut BTreeMap<usize, BTreeMap<String, FnInfo<'a>>> {
+        if Arc::get_mut(&mut self.fns).is_none() {
+            let cloned = (*self.fns).clone();
+            self.fns = Arc::new(cloned);
+        }
+        Arc::get_mut(&mut self.fns).expect("sole owner ensured above")
+    }
+
+    fn walk_clone(
+        &self,
+        fuel_cap: u64,
+        seen_base: &Arc<BTreeSet<(usize, Capability, u32)>>,
+    ) -> Analyzer<'a> {
+        Analyzer {
+            files: self.files.clone(),
+            fns: self.fns.clone(),
+            order: Vec::new(),
+            caps: BTreeSet::new(),
+            traces: Vec::new(),
+            trace_keys: Vec::new(),
+            trace: Vec::new(),
+            tail_index: self.tail_index.clone(),
+            seen_base: Some(seen_base.clone()),
+            seen_trace: BTreeSet::new(),
+            fuel: fuel_cap,
+            fuel_limit: fuel_cap,
+            next_fn_id: 0,
+            memo: self.memo.clone(),
+            captures: Vec::new(),
+            scratch_pool: Vec::new(),
+        }
+    }
+
     fn burn(&mut self) -> Result<(), SecurityDiagnostic> {
         if self.fuel == 0 {
             return Err(SecurityDiagnostic::S501 {
@@ -489,6 +1318,10 @@ impl<'a> Analyzer<'a> {
         }
         self.fuel -= 1;
         Ok(())
+    }
+
+    fn fn_info<'b>(&'b self, f: usize, name: &str) -> Option<&'b FnInfo<'a>> {
+        self.fns.get(&f).and_then(|names| names.get(name))
     }
 
     fn node(&self, f: usize, symbol: &str, span: Span) -> CallTraceNode {
@@ -503,18 +1336,20 @@ impl<'a> Analyzer<'a> {
     }
 
     fn build_tail_index(&mut self) {
-        let mut index: BTreeMap<(usize, String), Option<(usize, String)>> = BTreeMap::new();
-        for (file, name) in self.fns.keys() {
-            let tail = name.rsplit('.').next().unwrap_or(name).to_string();
-            let key = (*file, tail);
-            match index.get_mut(&key) {
-                Some(slot) => *slot = None,
-                None => {
-                    index.insert(key, Some((*file, name.clone())));
+        let mut index: BTreeMap<usize, BTreeMap<String, Option<(usize, String)>>> = BTreeMap::new();
+        for (file, names) in self.fns.iter() {
+            let by_tail = index.entry(*file).or_default();
+            for name in names.keys() {
+                let tail = name.rsplit('.').next().unwrap_or(name);
+                match by_tail.get_mut(tail) {
+                    Some(slot) => *slot = None,
+                    None => {
+                        by_tail.insert(tail.to_string(), Some((*file, name.clone())));
+                    }
                 }
             }
         }
-        self.tail_index = index;
+        self.tail_index = Arc::new(index);
     }
 
     fn origin_node(&self, f: usize, symbol: &str, span: Span) -> CallTraceNode {
@@ -533,39 +1368,144 @@ impl<'a> Analyzer<'a> {
         f: usize,
         capability: Capability,
         is_delegated: bool,
+        is_dynamic: bool,
         nodes: Vec<CallTraceNode>,
         span: Span,
+        kind: RecordKind,
     ) {
-        let key = (f, capability.to_string(), span.start);
-        if !self.seen_trace.insert(key) {
+        if let Some(frame) = self.captures.last_mut() {
+            let captured = match kind {
+                RecordKind::Direct => {
+                    if nodes.len() == frame.nodes_len + 1 {
+                        Some(MemoRecord::Direct(nodes[frame.nodes_len].clone()))
+                    } else {
+                        None
+                    }
+                }
+                RecordKind::Sink => {
+                    let start = frame.nodes_len + frame.trace_len;
+                    if nodes.len() > start {
+                        let sink = nodes[nodes.len() - 1].clone();
+                        let internal = nodes[start..nodes.len() - 1].to_vec();
+                        Some(MemoRecord::Sink { internal, sink })
+                    } else {
+                        None
+                    }
+                }
+            };
+            match captured {
+                Some(record) => frame.findings.push(MemoFinding {
+                    capability: capability.clone(),
+                    is_delegated,
+                    is_dynamic,
+                    file: f,
+                    span,
+                    record,
+                }),
+                None => frame.valid = false,
+            }
+        }
+        let key = (f, capability.clone(), span.start);
+        if self.seen_trace.contains(&key)
+            || self.seen_base.as_ref().is_some_and(|base| base.contains(&key))
+        {
             return;
         }
+        self.seen_trace.insert(key.clone());
         self.caps.insert(capability.clone());
+        self.trace_keys.push(key);
         self.traces.push(CallChain {
             capability,
             is_delegated,
+            is_dynamic,
             nodes,
         });
     }
+
+    fn note_attempt(&mut self, file: usize, name: &str) {
+        if let Some(frame) = self.captures.last_mut() {
+            frame.attempted.insert((file, name.to_string()));
+        }
+    }
+
+    fn merge_attempted(&mut self, attempted: &BTreeSet<(usize, String)>) {
+        if let Some(frame) = self.captures.last_mut() {
+            frame.attempted.extend(attempted.iter().cloned());
+        }
+    }
+
+    fn replay_finding(&mut self, finding: &MemoFinding, nodes: &[CallTraceNode]) {
+        match &finding.record {
+            MemoRecord::Direct(node) => {
+                let mut full = nodes.to_vec();
+                full.push(node.clone());
+                self.record(
+                    finding.file,
+                    finding.capability.clone(),
+                    finding.is_delegated,
+                    finding.is_dynamic,
+                    full,
+                    finding.span,
+                    RecordKind::Direct,
+                );
+            }
+            MemoRecord::Sink { internal, sink } => {
+                let mut full = nodes.to_vec();
+                let trace = self.trace.clone();
+                for (tf, sym, span) in &trace {
+                    full.push(self.node(*tf, sym, *span));
+                }
+                full.extend(internal.iter().cloned());
+                full.push(sink.clone());
+                self.record(
+                    finding.file,
+                    finding.capability.clone(),
+                    finding.is_delegated,
+                    finding.is_dynamic,
+                    full,
+                    finding.span,
+                    RecordKind::Sink,
+                );
+            }
+        }
+    }
 }
 
-fn dotted_name(expr: &Expr) -> Option<String> {
+fn dotted_name_into(expr: &Expr, out: &mut String) -> bool {
+    let mark = out.len();
     match expr {
-        Expr::Ident(n) => Some(n.clone()),
-        Expr::This => Some("this".to_string()),
-        Expr::Super => Some("super".to_string()),
-        Expr::Member { base, field } => {
-            let b = dotted_name(&base.node)?;
-            Some(format!("{b}.{field}"))
+        Expr::Ident(n) => {
+            out.push_str(n);
+            true
         }
-        _ => None,
+        Expr::This => {
+            out.push_str("this");
+            true
+        }
+        Expr::Super => {
+            out.push_str("super");
+            true
+        }
+        Expr::Member { base, field } => {
+            if !dotted_name_into(&base.node, out) {
+                out.truncate(mark);
+                return false;
+            }
+            out.push('.');
+            out.push_str(field);
+            true
+        }
+        _ => {
+            out.truncate(mark);
+            false
+        }
     }
 }
 
 fn mode_tail(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Ident(n) => n.rsplit('.').next().map(|s| s.to_string()),
-        Expr::Member { field, .. } => Some(field.clone()),
+        Expr::Member { field, .. } => Some(field.to_string()),
         _ => None,
     }
 }
@@ -613,32 +1553,33 @@ pub fn analyze_file_graph(
         .iter()
         .map(|(p, i)| (p.as_path(), *i))
         .collect();
+    let file_ctxs: Vec<FileCtx> = if files.len() > 1 {
+        use rayon::prelude::*;
+        files
+            .par_iter()
+            .map(|f| make_file_ctx(f, &index_ref))
+            .collect()
+    } else {
+        files.iter().map(|f| make_file_ctx(f, &index_ref)).collect()
+    };
     let mut an = Analyzer {
-        files: files
-            .iter()
-            .map(|f| FileCtx {
-                path: f.path.clone(),
-                display: f.path.to_string_lossy().replace('\\', "/"),
-                source: f.source,
-                line_starts: line_starts(f.source),
-                aliases: BTreeMap::new(),
-                namespaces: BTreeMap::new(),
-                stars: Vec::new(),
-            })
-            .collect(),
-        fns: BTreeMap::new(),
+        files: Arc::new(file_ctxs),
+        fns: Arc::new(BTreeMap::new()),
         order: Vec::new(),
         caps: BTreeSet::new(),
         traces: Vec::new(),
+        trace_keys: Vec::new(),
         trace: Vec::new(),
-        tail_index: BTreeMap::new(),
+        tail_index: Arc::new(BTreeMap::new()),
+        seen_base: None,
         seen_trace: BTreeSet::new(),
         fuel: total_fuel,
         fuel_limit: total_fuel,
+        next_fn_id: 0,
+        memo: Arc::new(Mutex::new(BTreeMap::new())),
+        captures: Vec::new(),
+        scratch_pool: Vec::new(),
     };
-    for (i, input) in files.iter().enumerate() {
-        build_aliases(&mut an, i, input.module, &index_ref);
-    }
     for (i, input) in files.iter().enumerate() {
         collect_fns(&mut an, i, input.module)?;
     }
@@ -646,35 +1587,110 @@ pub fn analyze_file_graph(
     let entries: Vec<(usize, String)> = an
         .order
         .iter()
-        .filter(|(f, n)| an.fns.get(&(*f, n.clone())).is_some_and(|f| f.is_entry))
+        .filter(|(f, n)| an.fn_info(*f, n).is_some_and(|info| info.is_entry))
         .cloned()
         .collect();
+    let mut tasks: Vec<WalkTask> = Vec::new();
     for (f, entry) in entries {
         let (origin, nparams) = {
-            let info = &an.fns[&(f, entry.clone())];
+            let info = an.fn_info(f, &entry).expect("registered entry");
             (an.origin_node(f, &entry, info.decl_span), info.params.len())
         };
-        let mut stack = vec![(f, entry.clone())];
-        enter_fn(
-            &mut an,
-            f,
-            &entry,
-            vec![Taint::Param; nparams],
-            &[origin],
-            &mut stack,
-        )?;
+        tasks.push(WalkTask::Entry {
+            file: f,
+            name: entry,
+            origin,
+            nparams,
+        });
     }
-    let mut top_stack: Vec<(usize, String)> = Vec::new();
     for (f, input) in files.iter().enumerate() {
-        let mut top_env: Vec<(String, Taint)> = Vec::new();
-        top_stack.push((f, "<top-level>".to_string()));
-        for decl in &input.module.decls {
-            if let Decl::Stmt(s) = &decl.node {
-                let origin = an.origin_node(f, "<top-level>", decl.span);
-                walk_stmt(&mut an, f, s, &[], &mut top_env, &[origin], &mut top_stack)?;
+        if input.module.decls.iter().any(|d| matches!(d.node, Decl::Stmt(_))) {
+            tasks.push(WalkTask::Top { file: f });
+        }
+    }
+    let remaining_fuel = an.fuel;
+    let seen_base = Arc::new(an.seen_trace.clone());
+    let run_task = |task: &WalkTask| -> WalkOutcome {
+        let mut task_an = an.walk_clone(remaining_fuel, &seen_base);
+        let result = match task {
+            WalkTask::Entry {
+                file,
+                name,
+                origin,
+                nparams,
+            } => {
+                let mut stack = vec![(*file, name.clone())];
+                enter_fn(
+                    &mut task_an,
+                    *file,
+                    name,
+                    vec![Taint::Param; *nparams],
+                    std::slice::from_ref(origin),
+                    &mut stack,
+                )
+            }
+            WalkTask::Top { file } => {
+                let f = *file;
+                let mut top_stack = vec![(f, "<top-level>".to_string())];
+                let mut top_env: Vec<(String, Taint)> = Vec::new();
+                let mut outcome: Result<(), SecurityDiagnostic> = Ok(());
+                for decl in files[f].module.decls.iter() {
+                    if let Decl::Stmt(s) = &decl.node {
+                        let origin = task_an.origin_node(f, "<top-level>", decl.span);
+                        outcome = walk_stmt(
+                            &mut task_an,
+                            f,
+                            s,
+                            &[],
+                            &mut top_env,
+                            std::slice::from_ref(&origin),
+                            &mut top_stack,
+                        );
+                        if outcome.is_err() {
+                            break;
+                        }
+                    }
+                }
+                outcome
+            }
+        };
+        let burns = match &result {
+            Err(SecurityDiagnostic::S501 { .. }) => remaining_fuel.saturating_add(1),
+            _ => remaining_fuel - task_an.fuel,
+        };
+        let error = result
+            .err()
+            .filter(|e| !matches!(e, SecurityDiagnostic::S501 { .. }));
+        WalkOutcome {
+            burns,
+            keys: task_an.trace_keys,
+            traces: task_an.traces,
+            error,
+        }
+    };
+    let outcomes: Vec<WalkOutcome> = if tasks.len() > 1 {
+        use rayon::prelude::*;
+        tasks.par_iter().map(&run_task).collect()
+    } else {
+        tasks.iter().map(&run_task).collect()
+    };
+    let mut prefix_burns: u64 = 0;
+    for outcome in outcomes {
+        prefix_burns = prefix_burns.saturating_add(outcome.burns);
+        if prefix_burns > remaining_fuel {
+            return Err(SecurityDiagnostic::S501 {
+                fuel_limit: total_fuel,
+            });
+        }
+        if let Some(e) = outcome.error {
+            return Err(e);
+        }
+        for (key, trace) in outcome.keys.into_iter().zip(outcome.traces) {
+            if an.seen_trace.insert(key) {
+                an.caps.insert(trace.capability.clone());
+                an.traces.push(trace);
             }
         }
-        top_stack.pop();
     }
     let tier = an
         .caps
@@ -689,13 +1705,30 @@ pub fn analyze_file_graph(
     })
 }
 
-fn build_aliases(
-    an: &mut Analyzer,
-    f: usize,
+fn make_file_ctx<'b>(
+    f: &GraphInput<'b>,
+    index: &BTreeMap<&std::path::Path, usize>,
+) -> FileCtx<'b> {
+    let (aliases, namespaces, stars) = build_aliases_for(&f.path, f.module, index);
+    FileCtx {
+        display: f.path.to_string_lossy().replace('\\', "/"),
+        source: f.source,
+        line_starts: line_starts(f.source),
+        aliases,
+        namespaces,
+        stars,
+    }
+}
+
+fn build_aliases_for(
+    path: &std::path::Path,
     module: &Module,
     index: &BTreeMap<&std::path::Path, usize>,
-) {
-    for decl in &module.decls {
+) -> (BTreeMap<String, ImportTarget>, BTreeMap<String, usize>, Vec<usize>) {
+    let mut aliases: BTreeMap<String, ImportTarget> = BTreeMap::new();
+    let mut namespaces: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stars: Vec<usize> = Vec::new();
+    for decl in module.decls.iter() {
         let import = match &decl.node {
             Decl::Import(d) => d,
             _ => continue,
@@ -703,10 +1736,7 @@ fn build_aliases(
         match &import.source {
             ImportSource::Native(_) => {
                 for local in crate::modules::native_import_locals(&import.clause) {
-                    an.files[f]
-                        .aliases
-                        .entry(local)
-                        .or_insert(ImportTarget::Native);
+                    aliases.entry(local).or_insert(ImportTarget::Native);
                 }
             }
             ImportSource::Runtime(_) => {
@@ -715,29 +1745,26 @@ fn build_aliases(
                         crate::ast::ImportClause::Named(specs) => specs
                             .iter()
                             .find(|s| crate::modules::import_local_name(s) == local)
-                            .map(|s| s.name.clone())
+                            .map(|s| s.name.to_string())
                             .unwrap_or_else(|| local.clone()),
                         _ => local.clone(),
                     };
-                    an.files[f]
-                        .aliases
+                    aliases
                         .entry(local)
                         .or_insert(ImportTarget::Runtime { sym });
                 }
             }
+            ImportSource::Json(_) | ImportSource::Toml(_) | ImportSource::Rust(_) => {}
             ImportSource::Module(source) => {
-                let target = match crate::modules::resolve_import_target(
-                    &an.files[f].path,
-                    source,
-                ) {
+                let target = match crate::modules::resolve_import_target(path, source) {
                     Some(t) => t,
                     None => {
-                        mark_external(an, f, &import.clause);
+                        mark_external(&mut aliases, &import.clause);
                         continue;
                     }
                 };
                 let Some(&t) = index.get(target.as_path()) else {
-                    mark_external(an, f, &import.clause);
+                    mark_external(&mut aliases, &import.clause);
                     continue;
                 };
                 match &import.clause {
@@ -745,9 +1772,9 @@ fn build_aliases(
                     | crate::ast::ImportClause::DefaultAndNamed(_, specs) => {
                         for spec in specs {
                             let local = crate::modules::import_local_name(spec);
-                            an.files[f].aliases.entry(local).or_insert(ImportTarget::Fn {
+                            aliases.entry(local).or_insert(ImportTarget::Fn {
                                 file: t,
-                                name: spec.name.clone(),
+                                name: spec.name.to_string(),
                             });
                         }
                     }
@@ -755,17 +1782,17 @@ fn build_aliases(
                 }
                 match &import.clause {
                     crate::ast::ImportClause::Default(d) => {
-                        an.files[f].namespaces.entry(d.clone()).or_insert(t);
+                        namespaces.entry(d.to_string()).or_insert(t);
                     }
                     crate::ast::ImportClause::Namespace(ns) => {
-                        an.files[f].namespaces.entry(ns.clone()).or_insert(t);
+                        namespaces.entry(ns.to_string()).or_insert(t);
                     }
                     crate::ast::ImportClause::DefaultAndNamed(d, _) => {
-                        an.files[f].namespaces.entry(d.clone()).or_insert(t);
+                        namespaces.entry(d.to_string()).or_insert(t);
                     }
                     crate::ast::ImportClause::Star => {
-                        if !an.files[f].stars.contains(&t) {
-                            an.files[f].stars.push(t);
+                        if !stars.contains(&t) {
+                            stars.push(t);
                         }
                     }
                     _ => {}
@@ -773,18 +1800,16 @@ fn build_aliases(
             }
         }
     }
+    (aliases, namespaces, stars)
 }
 
-fn mark_external(an: &mut Analyzer, f: usize, clause: &crate::ast::ImportClause) {
+fn mark_external(aliases: &mut BTreeMap<String, ImportTarget>, clause: &crate::ast::ImportClause) {
     match clause {
         crate::ast::ImportClause::Named(specs)
         | crate::ast::ImportClause::DefaultAndNamed(_, specs) => {
             for spec in specs {
                 let local = crate::modules::import_local_name(spec);
-                an.files[f]
-                    .aliases
-                    .entry(local)
-                    .or_insert(ImportTarget::External);
+                aliases.entry(local).or_insert(ImportTarget::External);
             }
         }
         _ => {}
@@ -796,12 +1821,12 @@ fn collect_fns<'a>(
     f: usize,
     module: &'a Module,
 ) -> Result<(), SecurityDiagnostic> {
-    let decls: &'a [Spanned<Decl>] = &module.decls;
+    let decls: &'a [std::sync::Arc<Spanned<Decl>>] = &module.decls;
     for decl in decls {
         an.burn()?;
         match &decl.node {
             Decl::Fn(func) => {
-                register_fn(an, f, func, func.name.clone(), decl.span)?;
+                register_fn(an, f, func, func.name.to_string(), decl.span)?;
             }
             Decl::Class { name, members, .. } => {
                 collect_methods(an, f, name, members)?;
@@ -813,13 +1838,13 @@ fn collect_fns<'a>(
             Decl::Import(d) => {
                 if let ImportSource::Native(lib) = &d.source {
                     let node = an.node(f, &format!("native:{lib}"), decl.span);
-                    an.record(f, Capability::UnsafeFfi, false, vec![node], decl.span);
+                    an.record(f, Capability::Cffi(lib.to_string()), false, false, vec![node], decl.span, RecordKind::Direct);
                 }
             }
             Decl::ExportFrom(d) => {
                 if let ImportSource::Native(lib) = &d.source {
                     let node = an.node(f, &format!("native:{lib}"), decl.span);
-                    an.record(f, Capability::UnsafeFfi, false, vec![node], decl.span);
+                    an.record(f, Capability::Cffi(lib.to_string()), false, false, vec![node], decl.span, RecordKind::Direct);
                 }
             }
             Decl::Const { value, .. } => {
@@ -843,15 +1868,18 @@ fn register_fn<'a>(
     let entry = matches!(func.access, Access::Internal | Access::Export);
     if func.is_unsafe {
         let node = an.node(f, &full, span);
-        an.record(f, Capability::UnsafeRawMemory, false, vec![node], span);
+        an.record(f, Capability::RawPointers, false, false, vec![node], span, RecordKind::Direct);
     }
     check_params(an, f, &full, &func.params)?;
     an.order.push((f, full.clone()));
-    an.fns.insert(
-        (f, full.clone()),
+    let id = an.next_fn_id;
+    an.next_fn_id = an.next_fn_id.saturating_add(1);
+    an.fns_mut().entry(f).or_default().insert(
+        full.clone(),
         FnInfo {
+            id,
             name: full,
-            params: func.params.iter().map(|p| p.name.clone()).collect(),
+            params: func.params.iter().map(|p| p.name.to_string()).collect(),
             is_entry: entry,
             decl_span: span,
             body: &func.body,
@@ -887,7 +1915,7 @@ fn check_params(
             && is_raw_memory_type(ty)
         {
             let node = an.node(f, owner, p.span);
-            an.record(f, Capability::UnsafeRawMemory, false, vec![node], p.span);
+            an.record(f, Capability::RawPointers, false, false, vec![node], p.span, RecordKind::Direct);
         }
     }
     Ok(())
@@ -902,21 +1930,20 @@ pub(crate) enum Callee {
 }
 
 fn resolve_local<'a>(an: &'a Analyzer<'a>, f: usize, dotted: &str) -> Option<(usize, &'a FnInfo<'a>)> {
-    if let Some(info) = an.fns.get(&(f, dotted.to_string())) {
+    if let Some(info) = an.fn_info(f, dotted) {
         return Some((f, info));
     }
     if !dotted.contains('.') {
         return None;
     }
     let tail = dotted.rsplit('.').next().unwrap_or(dotted);
-    let key = (f, tail.to_string());
-    match an.tail_index.get(&key) {
-        Some(Some((ff, name))) => an.fns.get(&(*ff, name.clone())).map(|info| (*ff, info)),
+    match an.tail_index.get(&f).and_then(|by_tail| by_tail.get(tail)) {
+        Some(Some((ff, name))) => an.fn_info(*ff, name).map(|info| (*ff, info)),
         _ => None,
     }
 }
 
-fn resolve_callee(an: &Analyzer, f: usize, dotted: &str) -> Callee {
+fn resolve_callee(an: &Analyzer, f: usize, dotted: &str, scratch: &mut String) -> Callee {
     let (head, rest) = match dotted.split_once('.') {
         Some((h, r)) => (h, Some(r)),
         None => (dotted, None),
@@ -930,19 +1957,22 @@ fn resolve_callee(an: &Analyzer, f: usize, dotted: &str) -> Callee {
                 return Callee::Sink;
             }
             ImportTarget::Fn { file, name } => {
-                let want = match rest {
-                    None => name.clone(),
+                let qualified_hit = match rest {
+                    None => an.fn_info(*file, name).is_some(),
                     Some(r) => {
-                        let qualified = format!("{name}.{r}");
-                        if an.fns.contains_key(&(*file, qualified.clone())) {
-                            qualified
-                        } else {
-                            return Callee::Sink;
-                        }
+                        scratch.clear();
+                        scratch.push_str(name);
+                        scratch.push('.');
+                        scratch.push_str(r);
+                        an.fn_info(*file, scratch.as_str()).is_some()
                     }
                 };
-                if an.fns.contains_key(&(*file, want.clone())) {
-                    return Callee::Local { file: *file, name: want };
+                if qualified_hit {
+                    let owned = match rest {
+                        None => name.clone(),
+                        Some(_) => scratch.clone(),
+                    };
+                    return Callee::Local { file: *file, name: owned };
                 }
                 return Callee::Sink;
             }
@@ -952,7 +1982,7 @@ fn resolve_callee(an: &Analyzer, f: usize, dotted: &str) -> Callee {
     }
     if let Some(&t) = an.files[f].namespaces.get(head) {
         if let Some(r) = rest
-            && an.fns.contains_key(&(t, r.to_string()))
+            && an.fn_info(t, r).is_some()
         {
             return Callee::Local { file: t, name: r.to_string() };
         }
@@ -960,7 +1990,7 @@ fn resolve_callee(an: &Analyzer, f: usize, dotted: &str) -> Callee {
     }
     if rest.is_none() {
         for &t in &an.files[f].stars {
-            if an.fns.contains_key(&(t, dotted.to_string())) {
+            if an.fn_info(t, dotted).is_some() {
                 return Callee::Local { file: t, name: dotted.to_string() };
             }
         }
@@ -977,14 +2007,16 @@ fn taint_of(
     an.burn()?;
     Ok(match &expr.node {
         Expr::Ident(n) => {
-            if let Some((_, t)) = env.iter().rev().find(|(k, _)| k == n) {
+            if let Some((_, t)) = env.iter().rev().find(|(k, _)| k.as_str() == &**n) {
                 t.clone()
-            } else if params.contains(n) {
+            } else if params.iter().any(|p| p.as_str() == &**n) {
                 Taint::Param
             } else {
                 Taint::Ambient
             }
         }
+        Expr::Int(n) => Taint::Literal(n.to_string()),
+        Expr::UInt(n) => Taint::Literal(n.to_string()),
         Expr::Interp(parts) => {
             let mut out = String::new();
             let mut derived = false;
@@ -1051,36 +2083,55 @@ fn classify_sink(
     };
     let delegated = |i: usize| matches!(taints.get(i), Some(Taint::Param));
     let mutated = |i: usize| matches!(taints.get(i), Some(Taint::Derived));
-    let mut chain = |cap: Capability, is_delegated: bool| {
+    let dynamic = |i: usize| taints.get(i).is_some_and(is_dynamic_taint);
+    let port_lit = |i: usize| -> Option<String> {
+        if matches!(args.get(i).map(|a| &a.value.node), Some(Expr::Binary { .. })) {
+            return None;
+        }
+        let v: i64 = lit(i)?.parse().ok()?;
+        (1..=65535).contains(&v).then(|| v.to_string())
+    };
+    let mut chain = |cap: Capability, is_delegated: bool, is_dynamic: bool| {
         let mut full = nodes.to_vec();
         let trace = an.trace.clone();
         for (tf, sym, span) in &trace {
             full.push(an.node(*tf, sym, *span));
         }
         full.push(an.node(f, symbol, call_span));
-        an.record(f, cap, is_delegated, full, call_span);
+        an.record(f, cap, is_delegated, is_dynamic, full, call_span, RecordKind::Sink);
     };
     match sink {
         Sink::FsReadArg(i) => {
             if delegated(i) {
-                chain(Capability::FsDelegated, true);
+                chain(Capability::FsDelegated, true, false);
             } else if mutated(i) {
                 return Err(s201("fs:read", symbol, call_span));
             } else if let Some(s) = lit(i) {
-                chain(Capability::FsRead(fs_pattern(&s)), false);
+                chain(Capability::FsRead(fs_exact(&s)), false, false);
             } else {
-                chain(Capability::FsRead("*".to_string()), false);
+                chain(Capability::FsRead("*".to_string()), false, true);
+            }
+        }
+        Sink::FsReadDirArg(i) => {
+            if delegated(i) {
+                chain(Capability::FsDelegated, true, false);
+            } else if mutated(i) {
+                return Err(s201("fs:read", symbol, call_span));
+            } else if let Some(s) = lit(i) {
+                chain(Capability::FsRead(fs_dir_pattern(&s)), false, false);
+            } else {
+                chain(Capability::FsRead("*".to_string()), false, true);
             }
         }
         Sink::FsWriteArg(i) => {
             if delegated(i) {
-                chain(Capability::FsDelegated, true);
+                chain(Capability::FsDelegated, true, false);
             } else if mutated(i) {
                 return Err(s201("fs:write", symbol, call_span));
             } else if let Some(s) = lit(i) {
-                chain(Capability::FsWrite(fs_pattern(&s)), false);
+                chain(Capability::FsWrite(fs_exact(&s)), false, false);
             } else {
-                chain(Capability::FsWrite("*".to_string()), false);
+                chain(Capability::FsWrite("*".to_string()), false, true);
             }
         }
         Sink::FsOpen => {
@@ -1089,77 +2140,128 @@ fn classify_sink(
             let write = matches!(mode.as_deref(), Some("Write") | Some("Append"));
             let known = read || write;
             if delegated(0) {
-                chain(Capability::FsDelegated, true);
+                chain(Capability::FsDelegated, true, false);
             } else if mutated(0) {
                 return Err(s201("fs", symbol, call_span));
             } else if let Some(s) = lit(0) {
-                let pat = fs_pattern(&s);
+                let pat = fs_exact(&s);
                 if read || !known {
-                    chain(Capability::FsRead(pat.clone()), false);
+                    chain(Capability::FsRead(pat.clone()), false, false);
                 }
                 if write || !known {
-                    chain(Capability::FsWrite(pat), false);
+                    chain(Capability::FsWrite(pat), false, false);
                 }
             } else {
-                chain(Capability::FsRead("*".to_string()), false);
-                chain(Capability::FsWrite("*".to_string()), false);
+                chain(Capability::FsRead("*".to_string()), false, true);
+                chain(Capability::FsWrite("*".to_string()), false, true);
             }
         }
         Sink::NetHttpArg(i) => {
             if delegated(i) {
-                chain(Capability::NetDelegated, true);
+                chain(Capability::NetDelegated, true, false);
             } else if mutated(i) {
                 return Err(s201("net:http", symbol, call_span));
             } else if let Some(s) = lit(i) {
-                chain(Capability::NetHttp(url_prefix(&s)), false);
+                chain(Capability::NetHttp(url_exact(&s)), false, false);
             } else {
-                chain(Capability::NetHttp("*".to_string()), false);
+                chain(Capability::NetHttp("*".to_string()), false, true);
             }
         }
         Sink::NetWsArg(i) => {
             if delegated(i) {
-                chain(Capability::NetDelegated, true);
+                chain(Capability::NetDelegated, true, false);
             } else if mutated(i) {
                 return Err(s201("net:ws", symbol, call_span));
             } else if let Some(s) = lit(i) {
-                chain(Capability::NetWs(url_prefix(&s)), false);
+                chain(Capability::NetWs(url_exact(&s)), false, false);
             } else {
-                chain(Capability::NetWs("*".to_string()), false);
+                chain(Capability::NetWs("*".to_string()), false, true);
             }
+        }
+        Sink::NetConnectArg(h, p) => {
+            if mutated(h) {
+                return Err(s201("net:connect", symbol, call_span));
+            } else if delegated(h) {
+                chain(Capability::NetDelegated, true, false);
+            } else if let Some(host) = lit(h) {
+                let port_dynamic = dynamic(p);
+                let cand = match port_lit(p) {
+                    Some(port) => format!("net:connect:{host}:{port}"),
+                    None => format!("net:connect:{host}"),
+                };
+                match <Capability as std::str::FromStr>::from_str(&cand) {
+                    Ok(cap) => chain(cap, false, port_dynamic),
+                    Err(_) => chain(Capability::NetConnect("*".to_string()), false, port_dynamic),
+                }
+            } else {
+                chain(Capability::NetConnect("*".to_string()), false, true);
+            }
+        }
+        Sink::NetListenArg(h, p) => {
+            if mutated(h) {
+                return Err(s201("net:listen", symbol, call_span));
+            } else if delegated(h) {
+                chain(Capability::NetDelegated, true, false);
+            } else {
+                let host_dynamic = dynamic(h);
+                let port_dynamic = dynamic(p);
+                let host = lit(h).unwrap_or_else(|| "*".to_string());
+                let port = port_lit(p).unwrap_or_else(|| "*".to_string());
+                let cand = format!("net:listen:{host}:{port}");
+                match <Capability as std::str::FromStr>::from_str(&cand) {
+                    Ok(cap) => chain(cap, false, host_dynamic || port_dynamic),
+                    Err(_) => chain(Capability::NetListen("*:*".to_string()), false, host_dynamic || port_dynamic),
+                }
+            }
+        }
+        Sink::NetResolveArg(i) => {
+            if mutated(i) {
+                return Err(s201("net:resolve", symbol, call_span));
+            } else {
+                chain(Capability::NetResolve, false, false);
+            }
+        }
+        Sink::Clock => {
+            chain(Capability::Clock, false, false);
+        }
+        Sink::Random => {
+            chain(Capability::Random, false, false);
         }
         Sink::SysExecArg(i) => {
             if mutated(i) {
-                return Err(s201("sys:exec", symbol, call_span));
+                return Err(s201("process:spawn", symbol, call_span));
+            } else if delegated(i) {
+                chain(Capability::ProcessSpawn("*".to_string()), false, false);
             } else if let Some(s) = lit(i) {
-                chain(Capability::SysExec(binary_name(&s)), false);
+                chain(Capability::ProcessSpawn(binary_name(&s)), false, false);
             } else {
-                chain(Capability::SysExec("*".to_string()), false);
+                chain(Capability::ProcessSpawn("*".to_string()), false, true);
             }
         }
         Sink::EnvReadArg(i) => {
             if mutated(i) {
                 return Err(s201("env:read", symbol, call_span));
             } else if let Some(s) = lit(i) {
-                chain(Capability::EnvRead(s), false);
+                chain(Capability::EnvRead(s), false, false);
             } else {
-                chain(Capability::EnvDump, false);
+                chain(Capability::EnvRead("*".to_string()), false, true);
             }
         }
         Sink::EnvDump => {
-            chain(Capability::EnvDump, false);
+            chain(Capability::EnvRead("*".to_string()), false, false);
         }
         Sink::TermWrite => {
-            chain(Capability::TermWrite, false);
+            chain(Capability::TermWrite, false, false);
         }
         Sink::TermRead => {
-            chain(Capability::TermRead, false);
+            chain(Capability::TermRead, false, false);
         }
         Sink::TermRaw => {
-            chain(Capability::TermRaw, false);
+            chain(Capability::TermRaw, false, false);
         }
         Sink::TermReadWrite => {
-            chain(Capability::TermRead, false);
-            chain(Capability::TermWrite, false);
+            chain(Capability::TermRead, false, false);
+            chain(Capability::TermWrite, false, false);
         }
     }
     Ok(())
@@ -1175,10 +2277,7 @@ fn enter_fn(
 ) -> Result<(), SecurityDiagnostic> {
     an.burn()?;
     let (params, body) = {
-        let info = an
-            .fns
-            .get(&(target_file, name.to_string()))
-            .expect("resolved");
+        let info = an.fn_info(target_file, name).expect("resolved");
         (info.params.clone(), info.body)
     };
     let mut env: Vec<(String, Taint)> = params
@@ -1195,6 +2294,82 @@ fn enter_fn(
         FnBody::Block(b) => walk_block(an, target_file, b, &params, &mut env, nodes, stack),
         FnBody::Expr(e) => walk_expr(an, target_file, e, &params, &mut env, nodes, stack),
     }
+}
+
+fn enter_fn_memoized(
+    an: &mut Analyzer,
+    target_file: usize,
+    name: &str,
+    fn_id: Option<u32>,
+    arg_taints: Vec<Taint>,
+    nodes: &[CallTraceNode],
+    stack: &mut Vec<(usize, String)>,
+) -> Result<(), SecurityDiagnostic> {
+    let Some(fn_id) = fn_id else {
+        return enter_fn(an, target_file, name, arg_taints, nodes, stack);
+    };
+    let above_len = stack.len().saturating_sub(1);
+    let key = (fn_id, arg_taints.clone());
+    let cached = {
+        let memo = an
+            .memo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        memo.get(&key).cloned()
+    };
+    if let Some(summary) = cached {
+        let valid = stack[..above_len]
+            .iter()
+            .all(|item| summary.attempted.contains(item) == summary.above.contains(item))
+            && summary.above.iter().all(|item| {
+                summary.attempted.contains(item) == stack[..above_len].contains(item)
+            });
+        if valid {
+            if summary.burns > an.fuel {
+                an.fuel = 0;
+                return Err(SecurityDiagnostic::S501 {
+                    fuel_limit: an.fuel_limit,
+                });
+            }
+            an.fuel -= summary.burns;
+            if !an.captures.is_empty() {
+                let attempted = summary.attempted.clone();
+                an.merge_attempted(&attempted);
+            }
+            for finding in &summary.findings {
+                an.replay_finding(finding, nodes);
+            }
+            return Ok(());
+        }
+        return enter_fn(an, target_file, name, arg_taints, nodes, stack);
+    }
+    let above: BTreeSet<(usize, String)> = stack[..above_len].iter().cloned().collect();
+    let fuel_before = an.fuel;
+    an.captures.push(CaptureFrame {
+        nodes_len: nodes.len(),
+        trace_len: an.trace.len(),
+        findings: Vec::new(),
+        attempted: BTreeSet::new(),
+        valid: true,
+    });
+    let result = enter_fn(an, target_file, name, arg_taints, nodes, stack);
+    let frame = an.captures.pop().expect("capture frame present");
+    if result.is_ok() && frame.valid {
+        let burns = fuel_before.saturating_sub(an.fuel);
+        let summary = Arc::new(MemoSummary {
+            findings: frame.findings,
+            attempted: frame.attempted.clone(),
+            above,
+            burns,
+        });
+        let mut memo = an
+            .memo
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        memo.insert(key, summary);
+    }
+    an.merge_attempted(&frame.attempted);
+    result
 }
 
 fn walk_block(
@@ -1258,10 +2433,10 @@ fn walk_stmt(
                     Taint::Derived => Taint::Derived,
                     _ => Taint::Ambient,
                 };
-                if let Some(slot) = env.iter_mut().rev().find(|(k, _)| k == n) {
+                if let Some(slot) = env.iter_mut().rev().find(|(k, _)| k.as_str() == &**n) {
                     slot.1 = t;
                 } else {
-                    env.push((n.clone(), t));
+                    env.push((n.to_string(), t));
                 }
             }
         }
@@ -1343,11 +2518,11 @@ fn walk_stmt(
         }
         Stmt::UnsafeBlock(b) => {
             let node = an.node(f, "unsafe", stmt.span);
-            an.record(f, Capability::UnsafeRawMemory, false, {
+            an.record(f, Capability::RawPointers, false, false, {
                 let mut full = nodes.to_vec();
                 full.push(node);
                 full
-            }, stmt.span);
+            }, stmt.span, RecordKind::Direct);
             walk_block(an, f, b, params, env, nodes, stack)?;
         }
         Stmt::Slot { body, .. } => walk_block(an, f, body, params, env, nodes, stack)?,
@@ -1368,19 +2543,22 @@ fn walk_expr(
 ) -> Result<(), SecurityDiagnostic> {
     an.burn()?;
     match &expr.node {
-        Expr::Ident(n) if n == "Pointer" || n == "Address" => {
+        Expr::Ident(n) if &**n == "Pointer" || &**n == "Address" => {
             let mut full = nodes.to_vec();
             full.push(an.node(f, n, expr.span));
-            an.record(f, Capability::UnsafeRawMemory, false, full, expr.span);
+            an.record(f, Capability::RawPointers, false, false, full, expr.span, RecordKind::Direct);
         }
         Expr::Member { base, .. } => {
-            if let Some(b) = dotted_name(&base.node)
-                && (b == "Pointer" || b == "Address")
+            let mut dotted = an.scratch_pool.pop().unwrap_or_default();
+            dotted.clear();
+            if dotted_name_into(&base.node, &mut dotted)
+                && (dotted == "Pointer" || dotted == "Address")
             {
                 let mut full = nodes.to_vec();
-                full.push(an.node(f, &b, base.span));
-                an.record(f, Capability::UnsafeRawMemory, false, full, base.span);
+                full.push(an.node(f, &dotted, base.span));
+                an.record(f, Capability::RawPointers, false, false, full, base.span, RecordKind::Direct);
             }
+            an.scratch_pool.push(dotted);
             walk_expr(an, f, base, params, env, nodes, stack)?;
         }
         Expr::Call { callee, args, .. } => {
@@ -1389,8 +2567,29 @@ fn walk_expr(
                 an.burn()?;
                 walk_expr(an, f, &a.value, params, env, nodes, stack)?;
             }
-            if let Some(dotted) = dotted_name(&callee.node) {
-                visit_call(an, f, &dotted, expr.span, args, params, env, nodes, stack)?;
+            let mut dotted = an.scratch_pool.pop().unwrap_or_default();
+            dotted.clear();
+            let mut scratch = an.scratch_pool.pop().unwrap_or_default();
+            scratch.clear();
+            if dotted_name_into(&callee.node, &mut dotted) {
+                let called = visit_call(
+                    an,
+                    f,
+                    &dotted,
+                    expr.span,
+                    args,
+                    params,
+                    env,
+                    nodes,
+                    stack,
+                    &mut scratch,
+                );
+                an.scratch_pool.push(scratch);
+                an.scratch_pool.push(dotted);
+                called?;
+            } else {
+                an.scratch_pool.push(scratch);
+                an.scratch_pool.push(dotted);
             }
         }
         Expr::New { args, .. } => {
@@ -1441,7 +2640,7 @@ fn walk_expr(
             if matches!(op, UnOp::AddrOf) {
                 let mut full = nodes.to_vec();
                 full.push(an.node(f, "addrof", expr.span));
-                an.record(f, Capability::UnsafeRawMemory, false, full, expr.span);
+                an.record(f, Capability::RawPointers, false, false, full, expr.span, RecordKind::Direct);
             }
             walk_expr(an, f, rhs, params, env, nodes, stack)?;
         }
@@ -1483,7 +2682,7 @@ fn walk_expr(
             if let Some(cap) = macro_sink(name) {
                 let mut full = nodes.to_vec();
                 full.push(an.node(f, name, expr.span));
-                an.record(f, cap, false, full, expr.span);
+                an.record(f, cap, false, false, full, expr.span, RecordKind::Direct);
             }
         }
         Expr::Closure {
@@ -1493,9 +2692,9 @@ fn walk_expr(
         } => {
             let mut cenv: Vec<(String, Taint)> = cparams
                 .iter()
-                .map(|p| (p.name.clone(), Taint::Ambient))
+                .map(|p| (p.name.to_string(), Taint::Ambient))
                 .collect();
-            let cnames: Vec<String> = cparams.iter().map(|p| p.name.clone()).collect();
+            let cnames: Vec<String> = cparams.iter().map(|p| p.name.to_string()).collect();
             match body {
                 FnBody::Block(b) => walk_block(an, f, b, &cnames, &mut cenv, nodes, stack)?,
                 FnBody::Expr(e) => walk_expr(an, f, e, &cnames, &mut cenv, nodes, stack)?,
@@ -1503,11 +2702,11 @@ fn walk_expr(
         }
         Expr::UnsafeBlock(b) => {
             let node = an.node(f, "unsafe", expr.span);
-            an.record(f, Capability::UnsafeRawMemory, false, {
+            an.record(f, Capability::RawPointers, false, false, {
                 let mut full = nodes.to_vec();
                 full.push(node);
                 full
-            }, expr.span);
+            }, expr.span, RecordKind::Direct);
             walk_block(an, f, b, params, env, nodes, stack)?;
         }
         Expr::Await(inner) | Expr::Propagate(inner) => {
@@ -1543,6 +2742,7 @@ fn walk_expr(
         | Expr::Bool(_)
         | Expr::Null
         | Expr::Int(_)
+        | Expr::UInt(_)
         | Expr::Float(_)
         | Expr::ImplicitMember(_) => {}
     }
@@ -1559,9 +2759,10 @@ fn visit_call(
     env: &mut Vec<(String, Taint)>,
     nodes: &[CallTraceNode],
     stack: &mut Vec<(usize, String)>,
+    scratch: &mut String,
 ) -> Result<(), SecurityDiagnostic> {
     an.burn()?;
-    match resolve_callee(an, f, dotted) {
+    match resolve_callee(an, f, dotted, scratch) {
         Callee::Runtime { sym, file } => {
             if let Some(decl) = crate::runtime::lookup(&sym) {
                 let taints = arg_taints(an, args, env, params)?;
@@ -1572,13 +2773,16 @@ fn visit_call(
             return Ok(());
         }
         Callee::Local { file: tf, name: tname } => {
-            if stack.contains(&(tf, tname.clone())) {
+            if stack.iter().any(|(sf, sn)| *sf == tf && sn == &tname) {
+                an.note_attempt(tf, &tname);
                 return Ok(());
             }
+            let fn_id = an.fn_info(tf, &tname).map(|info| info.id);
             let taints = arg_taints(an, args, env, params)?;
+            an.note_attempt(tf, &tname);
             an.trace.push((f, tname.clone(), call_span));
             stack.push((tf, tname.clone()));
-            let r = enter_fn(an, tf, &tname, taints, nodes, stack);
+            let r = enter_fn_memoized(an, tf, &tname, fn_id, taints, nodes, stack);
             stack.pop();
             an.trace.pop();
             return r;
@@ -1590,18 +2794,1080 @@ fn visit_call(
         let taints = arg_taints(an, args, env, params)?;
         return classify_sink(an, f, sink, call_span, args, &taints, nodes, dotted);
     }
-    let target = match resolve_local(an, f, dotted) {
-        Some((tf, info)) => (tf, info.name.clone()),
+    let (target, fn_id) = match resolve_local(an, f, dotted) {
+        Some((tf, info)) => ((tf, info.name.clone()), Some(info.id)),
         None => return Ok(()),
     };
-    if stack.contains(&target) {
+    if stack.iter().any(|(sf, sn)| *sf == target.0 && sn == &target.1) {
+        an.note_attempt(target.0, &target.1);
         return Ok(());
     }
     let taints = arg_taints(an, args, env, params)?;
+    an.note_attempt(target.0, &target.1);
     an.trace.push((f, target.1.clone(), call_span));
     stack.push(target.clone());
-    let r = enter_fn(an, target.0, &target.1, taints, nodes, stack);
+    let r = enter_fn_memoized(an, target.0, &target.1, fn_id, taints, nodes, stack);
     stack.pop();
     an.trace.pop();
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn cap(s: &str) -> Capability {
+        Capability::from_str(s).unwrap_or_else(|e| panic!("parse {s}: {e}"))
+    }
+
+    fn caps(src: &str) -> Vec<String> {
+        let module =
+            crate::parser::Parser::parse_module(src).unwrap_or_else(|e| panic!("parse: {e}"));
+        let report = analyze(&module, src, "pkg.rnx").unwrap_or_else(|e| panic!("analyze: {e}"));
+        let mut out: Vec<String> = report.capabilities.iter().map(|c| c.to_string()).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_fs_read_glob_to_exact_or_dir() {
+        assert_eq!(cap("fs:read:/tmp/chain.txt").to_string(), "fs:read:/tmp/chain.txt");
+        assert_eq!(cap("fs:read:/tmp/**").to_string(), "fs:read:/tmp/**");
+        assert_eq!(cap("fs:read:*").to_string(), "fs:read:*");
+        let err = Capability::from_str("fs:read:/tmp/*.txt").unwrap_err();
+        assert!(err.contains("exact file"), "{err}");
+        assert!(err.contains("/**"), "{err}");
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_fs_write_same_shape() {
+        assert_eq!(cap("fs:write:/var/data/out.txt").to_string(), "fs:write:/var/data/out.txt");
+        assert_eq!(cap("fs:write:/var/data/**").to_string(), "fs:write:/var/data/**");
+        let err = Capability::from_str("fs:write:/var/*/out.txt").unwrap_err();
+        assert!(err.contains("exact file"), "{err}");
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_fs_delegated_unchanged() {
+        assert_eq!(cap("fs:delegated"), Capability::FsDelegated);
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_net_http_ws_unchanged() {
+        assert_eq!(
+            cap("net:http:https://discord.com/api/v10/*").to_string(),
+            "net:http:https://discord.com/api/v10/*"
+        );
+        assert_eq!(
+            cap("net:ws:wss://gateway.discord.gg/*").to_string(),
+            "net:ws:wss://gateway.discord.gg/*"
+        );
+        assert_eq!(cap("net:http:*").to_string(), "net:http:*");
+        let err = Capability::from_str("net:http:example.com").unwrap_err();
+        assert!(err.contains("scheme://host"), "{err}");
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_net_delegated_unchanged() {
+        assert_eq!(cap("net:delegated"), Capability::NetDelegated);
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_bare_net_rejected_with_hint() {
+        let err = Capability::from_str("net").unwrap_err();
+        assert!(err.contains("net:http:"), "{err}");
+        assert!(err.contains("net:connect:"), "{err}");
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_sys_exec_to_process_spawn() {
+        assert_eq!(cap("process:spawn:git").to_string(), "process:spawn:git");
+        assert_eq!(cap("process:spawn:*").to_string(), "process:spawn:*");
+        let err = Capability::from_str("sys:exec:git").unwrap_err();
+        assert!(err.contains("process:spawn:git"), "{err}");
+        let err = Capability::from_str("sys:exec").unwrap_err();
+        assert!(err.contains("process:spawn:<binary>"), "{err}");
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_env_dump_dropped() {
+        assert_eq!(cap("env:read:*"), Capability::EnvRead("*".to_string()));
+        assert_eq!(cap("env:read:DISCORD_TOKEN").to_string(), "env:read:DISCORD_TOKEN");
+        assert_eq!(cap("env:read:RNX_*").to_string(), "env:read:RNX_*");
+        let err = Capability::from_str("env:dump").unwrap_err();
+        assert!(err.contains("env:read:*"), "{err}");
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_term_unchanged() {
+        assert_eq!(cap("term:read"), Capability::TermRead);
+        assert_eq!(cap("term:write"), Capability::TermWrite);
+        assert_eq!(cap("term:raw"), Capability::TermRaw);
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_unsafe_ffi_requires_library() {
+        assert_eq!(cap("c-ffi:c").to_string(), "c-ffi:c");
+        assert_eq!(cap("c-ffi:sqlite3").to_string(), "c-ffi:sqlite3");
+        assert_eq!(cap("c-ffi:*").to_string(), "c-ffi:*");
+        let err = Capability::from_str("unsafe:ffi").unwrap_err();
+        assert!(err.contains("c-ffi:<library>"), "{err}");
+        assert!(Capability::from_str("c-ffi:").is_err());
+    }
+
+    #[test]
+    fn grammar_mapping_12_1_unsafe_raw_memory_to_raw_pointers() {
+        assert_eq!(cap("raw-pointers"), Capability::RawPointers);
+        let err = Capability::from_str("unsafe:raw_memory").unwrap_err();
+        assert!(err.contains("raw-pointers"), "{err}");
+    }
+
+    #[test]
+    fn grammar_mapping_12_2_new_kinds_parse() {
+        assert_eq!(cap("clock"), Capability::Clock);
+        assert_eq!(cap("random"), Capability::Random);
+        assert_eq!(cap("native-host"), Capability::NativeHost);
+        assert_eq!(cap("net:resolve"), Capability::NetResolve);
+        assert_eq!(
+            cap("net:connect:api.example.com:443").to_string(),
+            "net:connect:api.example.com:443"
+        );
+        assert_eq!(cap("net:connect:*.example.com").to_string(), "net:connect:*.example.com");
+        assert_eq!(cap("net:connect:*").to_string(), "net:connect:*");
+        assert_eq!(
+            cap("net:listen:127.0.0.1:8080").to_string(),
+            "net:listen:127.0.0.1:8080"
+        );
+        assert!(Capability::from_str("net:listen:127.0.0.1").is_err());
+        assert!(Capability::from_str("net:connect:https://example.com").is_err());
+        assert!(Capability::from_str("net:connect:example.com:99999").is_err());
+        assert!(Capability::from_str("net:connect:example.com:900-80").is_err());
+    }
+
+    #[test]
+    fn grammar_rejects_mid_pattern_globs_and_dotdot() {
+        for s in [
+            "fs:read:/tmp/*/x.txt",
+            "fs:read:/tmp/*",
+            "fs:read:/t*p/x",
+            "fs:read:/tmp/../etc/passwd",
+            "fs:write:../out.txt",
+        ] {
+            assert!(Capability::from_str(s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn grammar_rejects_bad_scopes() {
+        for s in [
+            "env:read:1BAD",
+            "env:read:FOO*BAR",
+            "env:read:",
+            "process:spawn:/usr/bin/git",
+            "process:spawn:",
+            "clock:now",
+            "random:seed",
+            "raw-pointers:x",
+            "native-host:x",
+            "net:resolve:dns",
+            "fs:delegated:/tmp",
+            "c-ffi:",
+            "c-ffi:a/b",
+            "bogus:cap",
+            "fs:read",
+        ] {
+            assert!(Capability::from_str(s).is_err(), "{s}");
+        }
+        let err = Capability::from_str("process:spawn:/usr/bin/git").unwrap_err();
+        assert!(err.contains("basename"), "{err}");
+    }
+
+    #[test]
+    fn grammar_round_trip_all_kinds() {
+        for s in [
+            "clock",
+            "random",
+            "fs:read:/tmp/chain.txt",
+            "fs:read:/tmp/**",
+            "fs:write:*",
+            "fs:delegated",
+            "net:http:https://discord.com/api/v10/channels",
+            "net:ws:wss://gateway.discord.gg/*",
+            "net:connect:api.example.com:80-443",
+            "net:listen:*:8080",
+            "net:resolve",
+            "net:delegated",
+            "env:read:RNX_*",
+            "process:spawn:git*",
+            "term:read",
+            "term:write",
+            "term:raw",
+            "c-ffi:sqlite3",
+            "raw-pointers",
+            "native-host",
+        ] {
+            assert_eq!(cap(s).to_string(), s, "round trip {s}");
+        }
+    }
+
+    #[test]
+    fn coverage_matrix_fs_exact_and_dir() {
+        let exact = cap("fs:read:/tmp/chain.txt");
+        assert!(grant_covers(&exact, &exact));
+        assert!(!grant_covers(&exact, &cap("fs:read:/tmp/other.txt")));
+        let dir = cap("fs:read:/tmp/**");
+        assert!(grant_covers(&dir, &exact));
+        assert!(grant_covers(&dir, &cap("fs:read:/tmp/sub/deep.txt")));
+        assert!(grant_covers(&dir, &cap("fs:read:/tmp/sub/**")));
+        assert!(grant_covers(&dir, &dir));
+        assert!(!grant_covers(&dir, &cap("fs:read:/var/data.txt")));
+        assert!(!grant_covers(&cap("fs:read:/tmp/other.txt"), &exact));
+        assert!(grant_covers(&cap("fs:read:*"), &exact));
+        assert!(grant_covers(&cap("fs:read:*"), &dir));
+        assert!(!grant_covers(&cap("fs:read:*"), &cap("fs:write:/tmp/chain.txt")));
+        assert!(grant_covers(&cap("fs:write:/var/**"), &cap("fs:write:/var/data/out.txt")));
+    }
+
+    #[test]
+    fn coverage_matrix_delegated_only_covers_delegated() {
+        assert!(grant_covers(&cap("fs:delegated"), &cap("fs:delegated")));
+        assert!(grant_covers(&cap("net:delegated"), &cap("net:delegated")));
+        assert!(!grant_covers(&cap("fs:read:*"), &cap("fs:delegated")));
+        assert!(!grant_covers(&cap("fs:delegated"), &cap("fs:read:/tmp/x.txt")));
+        assert!(!grant_covers(&cap("net:http:*"), &cap("net:delegated")));
+    }
+
+    #[test]
+    fn coverage_matrix_net_http_prefix_by_prefix() {
+        let grant = cap("net:http:https://api.example.com/v1/*");
+        assert!(grant_covers(&grant, &cap("net:http:https://api.example.com/v1/users")));
+        assert!(grant_covers(&grant, &cap("net:http:https://api.example.com/v1/*")));
+        assert!(!grant_covers(
+            &grant,
+            &cap("net:http:https://api.example.com/v2/users")
+        ));
+        let exact = cap("net:http:https://api.example.com/v1/users");
+        assert!(grant_covers(&exact, &exact));
+        assert!(!grant_covers(
+            &exact,
+            &cap("net:http:https://api.example.com/v1/groups")
+        ));
+        assert!(grant_covers(
+            &cap("net:http:*"),
+            &cap("net:http:https://anything.example/x")
+        ));
+        assert!(!grant_covers(&grant, &cap("net:ws:https://api.example.com/v1/users")));
+    }
+
+    #[test]
+    fn coverage_matrix_host_patterns() {
+        let suffix = cap("net:connect:*.example.com:443");
+        assert!(grant_covers(&suffix, &cap("net:connect:sub.example.com:443")));
+        assert!(grant_covers(
+            &suffix,
+            &cap("net:connect:deep.sub.example.com:443")
+        ));
+        assert!(!grant_covers(&suffix, &cap("net:connect:example.com:443")));
+        assert!(!grant_covers(&suffix, &cap("net:connect:sub.example.com:80")));
+        assert!(grant_covers(
+            &cap("net:connect:api.example.com"),
+            &cap("net:connect:api.example.com:8443")
+        ));
+        assert!(grant_covers(
+            &cap("net:connect:api.example.com:8000-9000"),
+            &cap("net:connect:api.example.com:8080")
+        ));
+        assert!(!grant_covers(
+            &cap("net:connect:api.example.com:8000-9000"),
+            &cap("net:connect:api.example.com:80")
+        ));
+        assert!(grant_covers(&cap("net:connect:*"), &cap("net:connect:host.test:22")));
+        assert!(grant_covers(
+            &cap("net:listen:127.0.0.1:8080"),
+            &cap("net:listen:127.0.0.1:8080")
+        ));
+        assert!(!grant_covers(
+            &cap("net:listen:127.0.0.1:8080"),
+            &cap("net:connect:127.0.0.1:8080")
+        ));
+    }
+
+    #[test]
+    fn coverage_matrix_name_and_library_patterns() {
+        assert!(grant_covers(&cap("env:read:RNX_*"), &cap("env:read:RNX_DEV")));
+        assert!(!grant_covers(&cap("env:read:RNX_*"), &cap("env:read:PATH")));
+        assert!(grant_covers(&cap("env:read:*"), &cap("env:read:PATH")));
+        assert!(grant_covers(&cap("process:spawn:git*"), &cap("process:spawn:git-lfs")));
+        assert!(!grant_covers(&cap("process:spawn:git"), &cap("process:spawn:git-lfs")));
+        assert!(grant_covers(&cap("c-ffi:*"), &cap("c-ffi:sqlite3")));
+        assert!(!grant_covers(&cap("c-ffi:c"), &cap("c-ffi:sqlite3")));
+        assert!(grant_covers(&cap("c-ffi:c"), &cap("c-ffi:c")));
+        assert!(grant_covers(&cap("clock"), &cap("clock")));
+        assert!(!grant_covers(&cap("clock"), &cap("random")));
+        assert!(grant_covers(&cap("raw-pointers"), &cap("raw-pointers")));
+        assert!(!grant_covers(&cap("raw-pointers"), &cap("native-host")));
+    }
+
+    #[test]
+    fn tier_matrix_per_design_6_3() {
+        assert_eq!(cap("fs:delegated").tier(), CapabilityTier::Delegated);
+        assert_eq!(cap("net:delegated").tier(), CapabilityTier::Delegated);
+        assert_eq!(cap("fs:read:*").tier(), CapabilityTier::Hazard);
+        assert_eq!(cap("fs:write:*").tier(), CapabilityTier::Hazard);
+        assert_eq!(cap("net:http:*").tier(), CapabilityTier::Hazard);
+        assert_eq!(cap("process:spawn:*").tier(), CapabilityTier::Hazard);
+        assert_eq!(cap("process:spawn:git").tier(), CapabilityTier::Ambient);
+        assert_eq!(cap("c-ffi:c").tier(), CapabilityTier::Hazard);
+        assert_eq!(cap("c-ffi:*").tier(), CapabilityTier::Hazard);
+        assert_eq!(cap("raw-pointers").tier(), CapabilityTier::Hazard);
+        assert_eq!(cap("native-host").tier(), CapabilityTier::Hazard);
+        assert_eq!(cap("net:listen:*:8080").tier(), CapabilityTier::Hazard);
+        assert_eq!(cap("net:listen:127.0.0.1:8080").tier(), CapabilityTier::Ambient);
+        assert_eq!(cap("env:read:*").tier(), CapabilityTier::Ambient);
+        assert_eq!(cap("env:read:PATH").tier(), CapabilityTier::Ambient);
+        assert_eq!(cap("term:raw").tier(), CapabilityTier::Ambient);
+        assert_eq!(cap("clock").tier(), CapabilityTier::Ambient);
+        assert_eq!(cap("fs:read:/tmp/x.txt").tier(), CapabilityTier::Ambient);
+    }
+
+    #[test]
+    fn p3_exact_literal_fs_read_not_widened() {
+        let src = "fn Main(): Int {\n    File.readText(\"/etc/passwd\");\n    return 0;\n}\n";
+        let got = caps(src);
+        assert_eq!(got, vec!["fs:read:/etc/passwd".to_string()], "{got:?}");
+    }
+
+    #[test]
+    fn p3_exact_literal_fs_write_and_open_not_widened() {
+        let src = "fn Main(): Int {\n    File.write(\"/var/data/out.txt\", \"x\");\n    File.open(\"/tmp/chain.txt\", FileMode.Read);\n    return 0;\n}\n";
+        let got = caps(src);
+        assert_eq!(
+            got,
+            vec![
+                "fs:read:/tmp/chain.txt".to_string(),
+                "fs:write:/var/data/out.txt".to_string()
+            ],
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn p3_exact_literal_url_not_widened_to_parent() {
+        let src = "fn Main(): Int {\n    fetch(\"https://discord.com/api/v10/channels\");\n    return 0;\n}\n";
+        assert_eq!(
+            caps(src),
+            vec!["net:http:https://discord.com/api/v10/channels".to_string()]
+        );
+    }
+
+    #[test]
+    fn fs_read_dir_records_directory_scope() {
+        let src = "fn Main(): Int {\n    fs.readDir(\"/var/data\");\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["fs:read:/var/data/**".to_string()]);
+    }
+
+    #[test]
+    fn native_import_records_per_library_ffi() {
+        let src = "import { fn puts(s: String): Int } from native \"c\"\nfn Main(): Int {\n    return puts(\"x\");\n}\n";
+        assert_eq!(caps(src), vec!["c-ffi:c".to_string()]);
+    }
+
+    fn traces(src: &str) -> Vec<CallChain> {
+        let module =
+            crate::parser::Parser::parse_module(src).unwrap_or_else(|e| panic!("parse: {e}"));
+        let report = analyze(&module, src, "pkg.rnx").unwrap_or_else(|e| panic!("analyze: {e}"));
+        report.traces
+    }
+
+    #[test]
+    fn b1_dynamic_fs_arg_records_wildcard_as_dynamic() {
+        let src = "fn Main(): Int {\n    File.readText(unknownPath);\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["fs:read:*".to_string()]);
+        let got = traces(src);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].is_dynamic);
+        assert!(!got[0].is_delegated);
+    }
+
+    #[test]
+    fn b1_literal_fs_arg_is_not_dynamic() {
+        let src = "fn Main(): Int {\n    File.readText(\"/tmp/chain.txt\");\n    return 0;\n}\n";
+        let got = traces(src);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].capability.to_string(), "fs:read:/tmp/chain.txt");
+        assert!(!got[0].is_dynamic);
+    }
+
+    #[test]
+    fn b1_param_fs_arg_is_delegated_not_dynamic() {
+        let src = "fn read(path: String): Int {\n    File.readText(path);\n    return 0;\n}\n";
+        let got = traces(src);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].capability.to_string(), "fs:delegated");
+        assert!(got[0].is_delegated);
+        assert!(!got[0].is_dynamic);
+    }
+
+    #[test]
+    fn b1_mutated_fs_arg_still_reports_s201() {
+        let src = "fn read(path: String): Int {\n    let p = path + \"/x\";\n    File.readText(p);\n    return 0;\n}\n";
+        let module = crate::parser::Parser::parse_module(src).unwrap();
+        let err = analyze(&module, src, "pkg.rnx").unwrap_err();
+        assert!(err.to_string().contains("S201"), "{err}");
+    }
+
+    #[test]
+    fn b1_dynamic_net_connect_host_records_dynamic_wildcard() {
+        let src = "import { fn __rnx_net_connect_start(host: String, port: Int): Int } from runtime \"net\"\nfn Main(): Int {\n    return __rnx_net_connect_start(unknownHost, 443);\n}\n";
+        assert_eq!(caps(src), vec!["net:connect:*".to_string()]);
+        let got = traces(src);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].capability.to_string(), "net:connect:*");
+        assert!(got[0].is_dynamic);
+    }
+
+    #[test]
+    fn b1_dynamic_net_listen_port_records_dynamic_scope() {
+        let src = "import { fn __rnx_net_listener_bind(host: String, port: Int): Int } from runtime \"net\"\nfn Main(): Int {\n    return __rnx_net_listener_bind(\"127.0.0.1\", unknownPort);\n}\n";
+        assert_eq!(caps(src), vec!["net:listen:127.0.0.1:*".to_string()]);
+        let got = traces(src);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].is_dynamic);
+    }
+
+    #[test]
+    fn b1_literal_wildcard_fallback_is_not_dynamic() {
+        let src = "import { fn __rnx_net_connect_start(host: String, port: Int): Int } from runtime \"net\"\nfn Main(): Int {\n    return __rnx_net_connect_start(\"example.com\", 0);\n}\n";
+        assert_eq!(caps(src), vec!["net:connect:example.com".to_string()]);
+        let got = traces(src);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(!got[0].is_dynamic);
+    }
+
+    #[test]
+    fn b1_clock_and_env_dump_are_not_dynamic() {
+        let clock = "import { fn __rnx_clock_mono(): Int } from runtime \"time\"\nfn Main(): Int {\n    return __rnx_clock_mono();\n}\n";
+        assert_eq!(caps(clock), vec!["clock".to_string()]);
+        let got = traces(clock);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(!got[0].is_dynamic);
+        let env = "fn Main(): Int {\n    Env.all();\n    return 0;\n}\n";
+        assert_eq!(caps(env), vec!["env:read:*".to_string()]);
+        let got = traces(env);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(!got[0].is_dynamic);
+    }
+
+    #[test]
+    fn b1_dynamic_env_read_records_dynamic_wildcard() {
+        let src = "fn Main(): Int {\n    Env.get(unknownName);\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["env:read:*".to_string()]);
+        let got = traces(src);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].is_dynamic);
+    }
+
+    fn spanned_expr(node: Expr) -> Spanned<Expr> {
+        crate::ast::sp(node, Span { start: 0, end: 0 })
+    }
+
+    fn member_expr(base: Expr, field: &str) -> Expr {
+        Expr::Member {
+            base: Box::new(spanned_expr(base)),
+            field: std::sync::Arc::<str>::from(field),
+        }
+    }
+
+    #[test]
+    fn dotted_name_into_deep_chain_appends_once_per_level() {
+        let mut expr = Expr::Ident(std::sync::Arc::<str>::from("a"));
+        for f in ["b", "c", "d", "e"] {
+            expr = member_expr(expr, f);
+        }
+        let mut out = String::from("pre:");
+        let mark = out.len();
+        assert!(dotted_name_into(&expr, &mut out));
+        assert_eq!(&out[mark..], "a.b.c.d.e");
+        out.truncate(mark);
+        assert_eq!(out, "pre:");
+        let this_expr = member_expr(Expr::This, "run");
+        assert!(dotted_name_into(&this_expr, &mut out));
+        assert_eq!(&out[mark..], "this.run");
+        out.truncate(mark);
+        let super_expr = member_expr(Expr::Super, "run");
+        assert!(dotted_name_into(&super_expr, &mut out));
+        assert_eq!(&out[mark..], "super.run");
+    }
+
+    #[test]
+    fn dotted_name_into_failure_truncates_to_entry_mark() {
+        let mut out = String::from("pre:");
+        let bad_base = member_expr(Expr::Int(7), "x");
+        assert!(!dotted_name_into(&bad_base, &mut out));
+        assert_eq!(out, "pre:");
+        let call = Expr::Call {
+            callee: Box::new(spanned_expr(Expr::Ident(std::sync::Arc::<str>::from("f")))),
+            type_args: Vec::new(),
+            args: Vec::new(),
+            trailing: None,
+        };
+        let bad_tail = member_expr(member_expr(call, "mid"), "x");
+        assert!(!dotted_name_into(&bad_tail, &mut out));
+        assert_eq!(out, "pre:");
+    }
+
+    fn resolver_analyzer() -> Analyzer<'static> {
+        let body: &'static FnBody = Box::leak(Box::new(FnBody::Block(Block { stmts: Vec::new() })));
+        let mut fns: BTreeMap<usize, BTreeMap<String, FnInfo<'static>>> = BTreeMap::new();
+        for (idx, (file, name)) in [
+            (0, "Holder.run"),
+            (0, "Other.run"),
+            (0, "plain"),
+            (1, "Holder"),
+            (1, "Holder.run"),
+            (1, "direct"),
+            (1, "helper"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let file = *file;
+            fns.entry(file).or_default().insert(
+                name.to_string(),
+                FnInfo {
+                    id: idx as u32,
+                    name: name.to_string(),
+                    params: Vec::new(),
+                    is_entry: false,
+                    decl_span: Span { start: 0, end: 0 },
+                    body,
+                },
+            );
+        }
+        let mut aliases0: BTreeMap<String, ImportTarget> = BTreeMap::new();
+        aliases0.insert(
+            "dep".to_string(),
+            ImportTarget::Fn {
+                file: 1,
+                name: "Holder".to_string(),
+            },
+        );
+        aliases0.insert(
+            "rt".to_string(),
+            ImportTarget::Runtime {
+                sym: "__rnx_clock_mono".to_string(),
+            },
+        );
+        let mut namespaces0: BTreeMap<String, usize> = BTreeMap::new();
+        namespaces0.insert("ns".to_string(), 1);
+        let mut an = Analyzer {
+            files: Arc::new(vec![
+                FileCtx {
+                    display: "main.rnx".to_string(),
+                    source: "",
+                    line_starts: vec![0],
+                    aliases: aliases0,
+                    namespaces: namespaces0,
+                    stars: vec![1],
+                },
+                FileCtx {
+                    display: "dep.rnx".to_string(),
+                    source: "",
+                    line_starts: vec![0],
+                    aliases: BTreeMap::new(),
+                    namespaces: BTreeMap::new(),
+                    stars: Vec::new(),
+                },
+            ]),
+            fns: Arc::new(fns),
+            order: Vec::new(),
+            caps: BTreeSet::new(),
+            traces: Vec::new(),
+            trace_keys: Vec::new(),
+            trace: Vec::new(),
+            tail_index: Arc::new(BTreeMap::new()),
+            seen_base: None,
+            seen_trace: BTreeSet::new(),
+            fuel: 0,
+            fuel_limit: 0,
+            next_fn_id: 7,
+            memo: Arc::new(Mutex::new(BTreeMap::new())),
+            captures: Vec::new(),
+            scratch_pool: Vec::new(),
+        };
+        an.build_tail_index();
+        an
+    }
+
+    #[test]
+    fn resolve_local_borrowed_direct_and_tail_paths() {
+        let an = resolver_analyzer();
+        let (file, info) = resolve_local(&an, 0, "Holder.run").expect("direct");
+        assert_eq!(file, 0);
+        assert_eq!(info.name, "Holder.run");
+        let (file, info) = resolve_local(&an, 0, "plain").expect("plain");
+        assert_eq!(file, 0);
+        assert_eq!(info.name, "plain");
+        let (file, info) = resolve_local(&an, 0, "x.plain").expect("unique tail");
+        assert_eq!(file, 0);
+        assert_eq!(info.name, "plain");
+        assert!(
+            resolve_local(&an, 0, "anything.deep.run").is_none(),
+            "ambiguous tail"
+        );
+        assert!(resolve_local(&an, 0, "missing").is_none());
+        assert!(resolve_local(&an, 7, "plain").is_none());
+    }
+
+    #[test]
+    fn resolve_callee_borrowed_paths_reuse_scratch() {
+        let an = resolver_analyzer();
+        let mut scratch = String::new();
+        match resolve_callee(&an, 0, "dep.run", &mut scratch) {
+            Callee::Local { file: 1, name } => assert_eq!(name, "Holder.run"),
+            other => panic!("dep.run: {other:?}"),
+        }
+        assert_eq!(scratch, "Holder.run");
+        assert!(matches!(
+            resolve_callee(&an, 0, "dep.missing", &mut scratch),
+            Callee::Sink
+        ));
+        assert_eq!(scratch, "Holder.missing");
+        match resolve_callee(&an, 0, "dep", &mut scratch) {
+            Callee::Local { file: 1, name } => assert_eq!(name, "Holder"),
+            other => panic!("dep: {other:?}"),
+        }
+        match resolve_callee(&an, 0, "helper", &mut scratch) {
+            Callee::Local { file: 1, name } => assert_eq!(name, "helper"),
+            other => panic!("helper: {other:?}"),
+        }
+        match resolve_callee(&an, 0, "ns.direct", &mut scratch) {
+            Callee::Local { file: 1, name } => assert_eq!(name, "direct"),
+            other => panic!("ns.direct: {other:?}"),
+        }
+        assert!(matches!(
+            resolve_callee(&an, 0, "ns.missing", &mut scratch),
+            Callee::Sink
+        ));
+        match resolve_callee(&an, 0, "rt", &mut scratch) {
+            Callee::Runtime { sym, file: 0 } => assert_eq!(sym, "__rnx_clock_mono"),
+            other => panic!("rt: {other:?}"),
+        }
+        assert!(matches!(
+            resolve_callee(&an, 0, "rt.extra", &mut scratch),
+            Callee::Sink
+        ));
+        assert!(matches!(
+            resolve_callee(&an, 0, "unknown.thing", &mut scratch),
+            Callee::Sink
+        ));
+    }
+
+    #[test]
+    fn deep_dotted_tail_resolution_still_reaches_sink() {
+        let src = "class Holder {\n    fn run(): Int {\n        File.readText(\"/tmp/tail.txt\");\n        return 0;\n    }\n}\nfn Main(): Int {\n    anything.deep.run();\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["fs:read:/tmp/tail.txt".to_string()]);
+    }
+
+    #[test]
+    fn deep_member_pointer_base_still_records_raw_pointers() {
+        let src = "fn Main(): Int {\n    Pointer.foo.bar();\n    return 0;\n}\n";
+        assert_eq!(caps(src), vec!["raw-pointers".to_string()]);
+    }
+
+    #[test]
+    fn grant_index_matches_linear_grant_covers() {
+        let grant_strs = [
+            "clock",
+            "fs:read:/tmp/**",
+            "fs:read:/tmp/sub/**",
+            "fs:read:/tmp/sub/exact.txt",
+            "fs:read:/var/data.txt",
+            "fs:write:/var/**",
+            "fs:delegated",
+            "net:http:https://api.example.com/v1/*",
+            "net:http:https://exact.example.com/a/b",
+            "net:ws:wss://gateway.example.com/*",
+            "net:connect:*.example.com:443",
+            "net:connect:example.com:80-90",
+            "net:connect:host.test:22",
+            "net:listen:127.0.0.1:8080",
+            "net:listen:*:9000-9010",
+            "net:delegated",
+            "env:read:RNX_*",
+            "env:read:PATH",
+            "process:spawn:git*",
+            "process:spawn:make",
+            "c-ffi:sqlite3",
+            "term:write",
+            "raw-pointers",
+        ];
+        let req_strs = [
+            "clock",
+            "random",
+            "fs:read:/tmp/x.txt",
+            "fs:read:/tmp/sub/deep.txt",
+            "fs:read:/tmp/sub/**",
+            "fs:read:/tmp/sub",
+            "fs:read:/tmp/sub2/x.txt",
+            "fs:read:/var/data.txt",
+            "fs:read:/other.txt",
+            "fs:read:relative.txt",
+            "fs:write:/var/out.txt",
+            "fs:write:/anywhere.txt",
+            "fs:delegated",
+            "net:http:https://api.example.com/v1/users",
+            "net:http:https://API.EXAMPLE.COM/v1/users",
+            "net:http:https://api.example.com/v1",
+            "net:http:https://exact.example.com/a/b",
+            "net:http:https://EXACT.example.com/A/B",
+            "net:http:https://other.example.com/",
+            "net:ws:wss://gateway.example.com/socket",
+            "net:ws:https://gateway.example.com/socket",
+            "net:connect:sub.example.com:443",
+            "net:connect:a.b.example.com:443",
+            "net:connect:example.com:443",
+            "net:connect:example.com:85",
+            "net:connect:example.com:80-90",
+            "net:connect:example.com:9999",
+            "net:connect:HOST.test:22",
+            "net:listen:127.0.0.1:8080",
+            "net:listen:127.0.0.1:8081",
+            "net:listen:0.0.0.0:9005",
+            "net:delegated",
+            "env:read:RNX_DEV",
+            "env:read:RNX_",
+            "env:read:PATH",
+            "env:read:HOME",
+            "process:spawn:git-lfs",
+            "process:spawn:git",
+            "process:spawn:make",
+            "process:spawn:cmake",
+            "c-ffi:sqlite3",
+            "c-ffi:zlib",
+            "term:write",
+            "term:read",
+            "raw-pointers",
+            "native-host",
+        ];
+        let grants: BTreeSet<Capability> = grant_strs.iter().map(|s| cap(s)).collect();
+        let index = GrantIndex::new(&grants);
+        for req_s in req_strs {
+            let req = cap(req_s);
+            let linear = grants.iter().any(|g| grant_covers(g, &req));
+            assert_eq!(index.covers(&req), linear, "req {req_s}");
+        }
+        for universal in [
+            "fs:read:*",
+            "fs:read:/**",
+            "fs:write:*",
+            "net:http:*",
+            "net:ws:*",
+            "net:connect:*",
+            "env:read:*",
+            "process:spawn:*",
+            "c-ffi:*",
+        ] {
+            let grants: BTreeSet<Capability> = BTreeSet::from([cap(universal)]);
+            let index = GrantIndex::new(&grants);
+            for req_s in req_strs {
+                let req = cap(req_s);
+                let linear = grants.iter().any(|g| grant_covers(g, &req));
+                assert_eq!(index.covers(&req), linear, "universal {universal} req {req_s}");
+            }
+        }
+    }
+
+    fn parse_graph(files: &[(&str, &str)]) -> Vec<(std::path::PathBuf, Module, String)> {
+        files
+            .iter()
+            .map(|(path, src)| {
+                let module = crate::parser::Parser::parse_module(src)
+                    .unwrap_or_else(|e| panic!("parse {path}: {e}"));
+                (std::path::PathBuf::from(path), module, src.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn analyze_file_graph_multi_file_deterministic_and_fuel_boundary() {
+        let owned = parse_graph(&[
+            (
+                "pkg/a.rnx",
+                "export fn entryA(): Int {\n    File.readText(\"/tmp/a.txt\");\n    return 0;\n}\n",
+            ),
+            (
+                "pkg/b.rnx",
+                "export fn entryB(): Int {\n    File.readText(\"/tmp/b.txt\");\n    return 0;\n}\nfn helperB(): Int {\n    Env.get(\"HOME\");\n    return 0;\n}\n",
+            ),
+            (
+                "pkg/c.rnx",
+                "File.readText(\"/tmp/top.txt\");\nexport fn entryC(): Int {\n    helperB();\n    return 0;\n}\n",
+            ),
+        ]);
+        let inputs: Vec<GraphInput> = owned
+            .iter()
+            .map(|(path, module, src)| GraphInput {
+                path: path.clone(),
+                module,
+                source: src.as_str(),
+            })
+            .collect();
+        let full = analyze_file_graph(&inputs, DEFAULT_FUEL).unwrap();
+        let again = analyze_file_graph(&inputs, DEFAULT_FUEL).unwrap();
+        assert_eq!(format!("{full:?}"), format!("{again:?}"));
+        let mut cap_strs: Vec<String> = full.capabilities.iter().map(|c| c.to_string()).collect();
+        cap_strs.sort();
+        assert_eq!(
+            cap_strs,
+            vec![
+                "env:read:HOME".to_string(),
+                "fs:read:/tmp/a.txt".to_string(),
+                "fs:read:/tmp/b.txt".to_string(),
+                "fs:read:/tmp/top.txt".to_string(),
+            ]
+        );
+        let mut first_ok = None;
+        for fuel in 1..20000u64 {
+            match analyze_file_graph(&inputs, fuel) {
+                Ok(report) => {
+                    assert_eq!(format!("{report:?}"), format!("{full:?}"), "fuel {fuel}");
+                    first_ok = Some(fuel);
+                    break;
+                }
+                Err(SecurityDiagnostic::S501 { .. }) => {}
+                Err(other) => panic!("fuel {fuel}: unexpected {other}"),
+            }
+        }
+        let first_ok = first_ok.expect("some fuel succeeds");
+        let above = analyze_file_graph(&inputs, first_ok + 7).unwrap();
+        assert_eq!(format!("{above:?}"), format!("{full:?}"));
+    }
+
+    #[test]
+    fn analyze_file_graph_error_precedence_follows_file_order() {
+        let fs_src = "fn readA(path: String): Int {\n    let p = path + \"/x\";\n    File.readText(p);\n    return 0;\n}\n";
+        let env_src = "fn readB(name: String): Int {\n    let n = name + \"x\";\n    Env.get(n);\n    return 0;\n}\n";
+        let owned = parse_graph(&[("pkg/a.rnx", fs_src), ("pkg/b.rnx", env_src)]);
+        let inputs: Vec<GraphInput> = owned
+            .iter()
+            .map(|(path, module, src)| GraphInput {
+                path: path.clone(),
+                module,
+                source: src.as_str(),
+            })
+            .collect();
+        let err = analyze_file_graph(&inputs, DEFAULT_FUEL).unwrap_err();
+        assert!(err.to_string().contains("S201"), "{err}");
+        assert!(err.to_string().contains("fs:read"), "first file wins: {err}");
+
+        let owned_rev = parse_graph(&[("pkg/b.rnx", env_src), ("pkg/a.rnx", fs_src)]);
+        let inputs_rev: Vec<GraphInput> = owned_rev
+            .iter()
+            .map(|(path, module, src)| GraphInput {
+                path: path.clone(),
+                module,
+                source: src.as_str(),
+            })
+            .collect();
+        let err = analyze_file_graph(&inputs_rev, DEFAULT_FUEL).unwrap_err();
+        assert!(err.to_string().contains("env:read"), "reversed order wins: {err}");
+    }
+
+    #[test]
+    fn perf_probe_grant_index_and_multifile_graph() {
+        let mut grant_strs: Vec<String> = Vec::new();
+        for i in 0..120 {
+            grant_strs.push(format!("fs:read:/tmp/d{i}/**"));
+            grant_strs.push(format!("env:read:VAR_{i}_*"));
+            grant_strs.push(format!("net:http:https://h{i}.example.com/v1/*"));
+            grant_strs.push(format!("net:connect:*.h{i}.example.com:443"));
+        }
+        let grants: BTreeSet<Capability> =
+            grant_strs.iter().map(|s| cap(s)).collect();
+        let mut reqs: Vec<Capability> = Vec::new();
+        for i in 0..120 {
+            reqs.push(cap(&format!("fs:read:/tmp/d{i}/deep/file.txt")));
+            reqs.push(cap(&format!("env:read:VAR_{i}_VALUE")));
+            reqs.push(cap(&format!("net:http:https://h{i}.example.com/v1/items")));
+            reqs.push(cap(&format!("net:connect:sub.h{i}.example.com:443")));
+            reqs.push(cap(&format!("fs:read:/nowhere/{i}.txt")));
+        }
+        let index = GrantIndex::new(&grants);
+        for req in &reqs {
+            assert_eq!(
+                index.covers(req),
+                grants.iter().any(|g| grant_covers(g, req)),
+                "req {req}"
+            );
+        }
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..20 {
+            for req in &reqs {
+                if grants.iter().any(|g| grant_covers(g, req)) {
+                    hits += 1;
+                }
+            }
+        }
+        let linear = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut hits_indexed = 0usize;
+        for _ in 0..20 {
+            for req in &reqs {
+                if index.covers(req) {
+                    hits_indexed += 1;
+                }
+            }
+        }
+        let indexed = start.elapsed();
+        assert_eq!(hits, hits_indexed);
+        eprintln!("perf_probe grants: linear {linear:?} indexed {indexed:?} hits {hits}");
+
+        let mut owned: Vec<(std::path::PathBuf, Module, String)> = Vec::new();
+        for i in 0..40 {
+            let mut src = String::new();
+            for j in 0..6 {
+                src.push_str(&format!(
+                    "export fn f{i}_{j}(): Int {{\n    File.readText(\"/tmp/probe/{i}/{j}.txt\");\n    return helper{i}();\n}}\n"
+                ));
+            }
+            src.push_str(&format!(
+                "fn helper{i}(): Int {{\n    Env.get(\"VAR_{i}\");\n    return 0;\n}}\n"
+            ));
+            let module = crate::parser::Parser::parse_module(&src).unwrap();
+            owned.push((
+                std::path::PathBuf::from(format!("pkg/f{i}.rnx")),
+                module,
+                src,
+            ));
+        }
+        let inputs: Vec<GraphInput> = owned
+            .iter()
+            .map(|(path, module, src)| GraphInput {
+                path: path.clone(),
+                module,
+                source: src.as_str(),
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let mut report = None;
+        for _ in 0..5 {
+            report = Some(analyze_file_graph(&inputs, DEFAULT_FUEL).unwrap());
+        }
+        let elapsed = start.elapsed();
+        let report = report.unwrap();
+        assert_eq!(report.capabilities.len(), 280);
+        eprintln!(
+            "perf_probe analyze_file_graph 40 files x5: {elapsed:?} ({}ms/run)",
+            elapsed.as_millis() / 5
+        );
+    }
+
+    #[test]
+    fn memo_repeated_wrapper_calls_keep_literal_and_dynamic_caps() {
+        let src = "private fn read(path: String): Int {\n    File.readText(path);\n    return 0;\n}\nfn Main(): Int {\n    read(\"/tmp/a.txt\");\n    read(\"/tmp/b.txt\");\n    read(\"/tmp/a.txt\");\n    read(unknownPath);\n    return 0;\n}\n";
+        assert_eq!(
+            caps(src),
+            vec![
+                "fs:read:*".to_string(),
+                "fs:read:/tmp/a.txt".to_string(),
+                "fs:read:/tmp/b.txt".to_string()
+            ]
+        );
+        let got = traces(src);
+        let a_traces: Vec<&CallChain> = got
+            .iter()
+            .filter(|t| t.capability.to_string() == "fs:read:/tmp/a.txt")
+            .collect();
+        assert_eq!(a_traces.len(), 1, "{got:?}");
+        let symbols: Vec<&str> = a_traces[0].nodes.iter().map(|n| n.symbol.as_str()).collect();
+        assert_eq!(symbols, vec!["Main", "read", "File.readText"], "{got:?}");
+        let b_traces: Vec<&CallChain> = got
+            .iter()
+            .filter(|t| t.capability.to_string() == "fs:read:/tmp/b.txt")
+            .collect();
+        assert_eq!(b_traces.len(), 1, "{got:?}");
+        let dynamic = got
+            .iter()
+            .find(|t| t.capability.to_string() == "fs:read:*")
+            .expect("dynamic trace");
+        assert!(dynamic.is_dynamic);
+    }
+
+    #[test]
+    fn memo_distinguishes_delegated_param_from_literal() {
+        let delegated_src = "fn read(path: String): Int {\n    File.readText(path);\n    return 0;\n}\n";
+        assert_eq!(caps(delegated_src), vec!["fs:delegated".to_string()]);
+    }
+
+    #[test]
+    fn memo_mutated_param_still_reports_s201_after_literal_call() {
+        let src = "private fn read(path: String): Int {\n    let p = path + \"/x\";\n    File.readText(p);\n    return 0;\n}\nfn Main(p: String): Int {\n    read(\"/tmp/lit.txt\");\n    read(p);\n    return 0;\n}\n";
+        let module =
+            crate::parser::Parser::parse_module(src).unwrap_or_else(|e| panic!("parse: {e}"));
+        let err = analyze(&module, src, "pkg.rnx").unwrap_err();
+        assert!(err.to_string().contains("S201"), "{err}");
+    }
+
+    #[test]
+    fn memo_self_and_mutual_recursion_terminate_with_caps() {
+        let self_src = "private fn f(path: String, n: Int): Int {\n    File.readText(path);\n    return f(path, n);\n}\nfn Main(): Int {\n    f(\"/tmp/one.txt\", 1);\n    f(\"/tmp/two.txt\", 2);\n    f(\"/tmp/one.txt\", 3);\n    return 0;\n}\n";
+        assert_eq!(
+            caps(self_src),
+            vec![
+                "fs:read:/tmp/one.txt".to_string(),
+                "fs:read:/tmp/two.txt".to_string()
+            ]
+        );
+        let mutual_src = "private fn a(): Int {\n    File.readText(\"/tmp/a.txt\");\n    b();\n    return 0;\n}\nprivate fn b(): Int {\n    File.readText(\"/tmp/b.txt\");\n    a();\n    return 0;\n}\nfn Main(): Int {\n    a();\n    b();\n    return 0;\n}\n";
+        assert_eq!(
+            caps(mutual_src),
+            vec![
+                "fs:read:/tmp/a.txt".to_string(),
+                "fs:read:/tmp/b.txt".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn memo_recursion_blocked_summary_not_reused_without_ancestor() {
+        let src = "private fn a(p: String): Int {\n    File.readText(p);\n    b();\n    return 0;\n}\nprivate fn b(): Int {\n    File.readText(\"/tmp/b.txt\");\n    a(\"/tmp/b-a.txt\");\n    return 0;\n}\nfn Main(): Int {\n    a(\"/tmp/main-a.txt\");\n    b();\n    return 0;\n}\n";
+        assert_eq!(
+            caps(src),
+            vec![
+                "fs:read:/tmp/b-a.txt".to_string(),
+                "fs:read:/tmp/b.txt".to_string(),
+                "fs:read:/tmp/main-a.txt".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn memo_member_tail_calls_and_direct_unsafe_records() {
+        let member_src = "class Holder {\n    fn run(): Int {\n        File.readText(\"/tmp/m.txt\");\n        return 0;\n    }\n}\nfn Main(): Int {\n    anything.deep.run();\n    anything.deep.run();\n    return 0;\n}\n";
+        assert_eq!(caps(member_src), vec!["fs:read:/tmp/m.txt".to_string()]);
+        let unsafe_src = "private fn touch(): Int {\n    unsafe {\n        return 1;\n    }\n}\nfn Main(): Int {\n    touch();\n    touch();\n    return 0;\n}\n";
+        assert_eq!(caps(unsafe_src), vec!["raw-pointers".to_string()]);
+        let got = traces(unsafe_src);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].nodes.last().map(|n| n.symbol.as_str()), Some("unsafe"));
+    }
+
+    #[test]
+    fn memo_doubling_chain_stays_complete() {
+        let mut src = String::new();
+        src.push_str("private fn leaf(): Int {\n    File.readText(\"/tmp/leaf.txt\");\n    return 0;\n}\n");
+        for i in 0..10 {
+            src.push_str(&format!(
+                "private fn level{i}(): Int {{\n    level{}();\n    level{}();\n    return 0;\n}}\n",
+                i + 1,
+                i + 1
+            ));
+        }
+        src.push_str("private fn level10(): Int {\n    leaf();\n    leaf();\n    return 0;\n}\n");
+        src.push_str("fn Main(): Int {\n    level0();\n    level0();\n    return 0;\n}\n");
+        assert_eq!(caps(&src), vec!["fs:read:/tmp/leaf.txt".to_string()]);
+    }
 }

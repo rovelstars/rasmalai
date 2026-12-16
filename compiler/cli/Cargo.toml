@@ -4,12 +4,18 @@ version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
 
 [[bin]]
 name = "rnx"
 path = "src/main.rs"
 
 [features]
+default = ["mcp", "repl", "dev", "publish"]
+mcp = ["dep:rmcp", "dep:schemars", "dep:png", "dep:tokio", "repl", "dev"]
+repl = ["dep:rustyline"]
+dev = ["dep:notify", "dep:tokio"]
+publish = ["dep:ureq"]
 smoke-tests = []
 
 # The app-smoke job owns this test; keeping it out of the default test build
@@ -19,13 +25,88 @@ name = "mcp_ui"
 path = "tests/mcp_ui.rs"
 required-features = ["smoke-tests"]
 
+[[test]]
+name = "mcp"
+path = "tests/mcp.rs"
+required-features = ["mcp"]
+
+[[test]]
+name = "mcp_test"
+path = "tests/mcp_test.rs"
+required-features = ["mcp"]
+
+[[test]]
+name = "mcp_tools"
+path = "tests/mcp_tools.rs"
+required-features = ["mcp"]
+
+[[test]]
+name = "mcp_catalog"
+path = "tests/mcp_catalog.rs"
+required-features = ["mcp"]
+
+[[test]]
+name = "repl_test"
+path = "tests/repl_test.rs"
+required-features = ["repl"]
+
+[[test]]
+name = "dev_hot_reload"
+path = "tests/dev_hot_reload.rs"
+required-features = ["dev"]
+
+[[test]]
+name = "dev_web_hmr"
+path = "tests/dev_web_hmr.rs"
+required-features = ["dev"]
+
+[[test]]
+name = "bundled_native"
+path = "tests/bundled_native.rs"
+required-features = ["dev"]
+
+[[test]]
+name = "pack_publish"
+path = "tests/pack_publish.rs"
+required-features = ["publish"]
+
+[[test]]
+name = "guides_publish"
+path = "tests/guides_publish.rs"
+required-features = ["publish"]
+
+[[test]]
+name = "rust_dev_hmr"
+path = "tests/rust_dev_hmr.rs"
+
+[[test]]
+name = "app_dev_hmr_ui"
+path = "tests/app_dev_hmr_ui.rs"
+
+[[test]]
+name = "rust_cli_serial"
+path = "tests/rust_cli_serial.rs"
+
+[[test]]
+name = "cli_parallel_a"
+path = "tests/cli_parallel_a.rs"
+
+[[test]]
+name = "cli_parallel_b"
+path = "tests/cli_parallel_b.rs"
+
+[[test]]
+name = "cli_parallel_c"
+path = "tests/cli_parallel_c.rs"
+
 [dependencies]
 diagnostics = { path = "../diagnostics" }
 docgen = { path = "../docgen" }
 sysroot = { path = "../sysroot" }
 frontend = { path = "../frontend" }
+registry = { path = "../registry" }
 lir = { path = "../lir" }
-runtime = { path = "../runtime" }
+runtime = { path = "../runtime", features = ["panic-backtrace"] }
 stdlib = { path = "../stdlib" }
 llvm = { path = "../llvm" }
 linker = { path = "../linker" }
@@ -33,17 +114,17 @@ cranelift = { path = "../cranelift" }
 clap = { version = "4.5", features = ["derive", "suggestions", "color", "env"] }
 clap_complete = "4.5"
 libc = "0.2"
-ureq = { version = "3.4.2", features = ["rustls", "brotli"] }
-base64 = "0.22"
-png = "0.18"
-rmcp = { version = "3.4.0", features = ["server", "transport-io", "macros", "schemars"] }
-tokio = { version = "1.53.1", features = ["rt", "macros", "io-util", "io-std"] }
+ureq = { version = "3.4.2", features = ["rustls", "brotli"], optional = true }
+base64 = "0.23"
+png = { version = "0.18", optional = true }
+rmcp = { version = "3.4.0", features = ["server", "transport-io", "macros", "schemars"], optional = true }
+tokio = { version = "1.53.1", features = ["rt", "macros", "io-util", "io-std"], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
-schemars = "1.2.2"
-notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+schemars = { version = "1.2.2", optional = true }
+notify = { version = "8", default-features = false, features = ["macos_fsevent"], optional = true }
 rayon = "1.12"
-rustyline = "14"
+rustyline = { version = "14", optional = true }
 
 [dev-dependencies]
 fancy-regex = "0.11"

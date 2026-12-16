@@ -97,6 +97,7 @@ fn role_of(kind: &TokenKind) -> &'static str {
         | TokenKind::Native
         | TokenKind::Runtime => "keyword",
         TokenKind::Int(_)
+        | TokenKind::UInt(_)
         | TokenKind::Float(_)
         | TokenKind::StrText(_)
         | TokenKind::StrOpen
@@ -179,10 +180,10 @@ pub fn tokenize(source: &str) -> String {
     let toks = match frontend::lexer::lex(source) {
         Ok(toks) => toks,
         Err(e) => {
-            return format!(
-                "{{\"error\":\"{}\"}}",
-                diagnostics::escape_json(&e.to_string())
-            );
+            let mut out = String::from("{\"error\":\"");
+            diagnostics::escape_json_into(&mut out, &e.to_string());
+            out.push_str("\"}");
+            return out;
         }
     };
     use std::fmt::Write as _;
@@ -192,14 +193,14 @@ pub fn tokenize(source: &str) -> String {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(
-            out,
-            "{{\"role\":\"{}\",\"text\":\"{}\",\"start\":{},\"end\":{}}}",
-            role_of(&tok.kind),
-            diagnostics::escape_json(token_text(source, tok.span.start, tok.span.end)),
-            tok.span.start,
-            tok.span.end,
+        out.push_str("{\"role\":\"");
+        out.push_str(role_of(&tok.kind));
+        out.push_str("\",\"text\":\"");
+        diagnostics::escape_json_into(
+            &mut out,
+            token_text(source, tok.span.start, tok.span.end),
         );
+        let _ = write!(out, "\",\"start\":{},\"end\":{}}}", tok.span.start, tok.span.end);
     }
     out.push_str("]}");
     out
@@ -243,12 +244,13 @@ pub fn run(source: &str) -> String {
         Ok(l) => l,
         Err(e) => return diag_hook(source, &e),
     };
-    let entry = if lowered.functions.iter().any(|f| f.name == "Main") {
+    let entry = if lowered.functions.iter().any(|f| &*f.name == "Main") {
         "Main"
     } else {
         "main"
     };
     lir::opt::optimize_lir(&mut lowered, 1, entry);
+    runtime::native::reset_allocator();
     let mut machine = Machine::new(&lowered);
     let mut out = String::new();
     match machine.call(entry, Vec::new()) {
@@ -267,17 +269,17 @@ pub fn run(source: &str) -> String {
 }
 
 fn std_ok(name: &str) -> String {
-    format!(
-        "{{\"ok\":true,\"name\":\"{}\"}}",
-        diagnostics::escape_json(name)
-    )
+    let mut out = String::from("{\"ok\":true,\"name\":\"");
+    diagnostics::escape_json_into(&mut out, name);
+    out.push_str("\"}");
+    out
 }
 
 fn std_fail(message: String) -> String {
-    format!(
-        "{{\"ok\":false,\"error\":\"{}\"}}",
-        diagnostics::escape_json(&message)
-    )
+    let mut out = String::from("{\"ok\":false,\"error\":\"");
+    diagnostics::escape_json_into(&mut out, &message);
+    out.push_str("\"}");
+    out
 }
 
 fn std_imports_of(src: &str) -> Result<Vec<String>, String> {
@@ -335,7 +337,10 @@ pub fn std_missing(source: &str) -> String {
     let mut wanted = match std_imports_of(source) {
         Ok(v) => v,
         Err(e) => {
-            return format!("{{\"error\":\"{}\"}}", diagnostics::escape_json(&e));
+            let mut out = String::from("{\"error\":\"");
+            diagnostics::escape_json_into(&mut out, &e);
+            out.push_str("\"}");
+            return out;
         }
     };
     if !wanted.iter().any(|n| n == "prelude") {
@@ -354,7 +359,10 @@ pub fn std_missing(source: &str) -> String {
         let imports = match std_imports_of(&src) {
             Ok(v) => v,
             Err(e) => {
-                return format!("{{\"error\":\"{}\"}}", diagnostics::escape_json(&e));
+                let mut out = String::from("{\"error\":\"");
+                diagnostics::escape_json_into(&mut out, &e);
+                out.push_str("\"}");
+                return out;
             }
         };
         for dep in imports {
@@ -375,7 +383,9 @@ pub fn std_missing(source: &str) -> String {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!("\"{}\"", diagnostics::escape_json(name)));
+        out.push('"');
+        diagnostics::escape_json_into(&mut out, name);
+        out.push('"');
     }
     out.push_str("]}");
     out
@@ -387,26 +397,28 @@ pub fn std_missing(source: &str) -> String {
 // failures as E108, and never panics.
 
 fn ide_err(message: String) -> String {
-    format!(
-        "{{\"error\":\"E108: {}\"}}",
-        diagnostics::escape_json(&message)
-    )
+    let mut out = String::from("{\"error\":\"E108: ");
+    diagnostics::escape_json_into(&mut out, &message);
+    out.push_str("\"}");
+    out
 }
 
 fn ide_fail(message: String) -> String {
-    format!(
-        "{{\"ok\":false,\"error\":\"E108: {}\"}}",
-        diagnostics::escape_json(&message)
-    )
+    let mut out = String::from("{\"ok\":false,\"error\":\"E108: ");
+    diagnostics::escape_json_into(&mut out, &message);
+    out.push_str("\"}");
+    out
 }
 
 #[wasm_bindgen]
 pub fn format_source(source: &str) -> String {
     match frontend::fmt::format_source(source) {
-        Ok(out) => format!(
-            "{{\"ok\":true,\"output\":\"{}\"}}",
-            diagnostics::escape_json(&out)
-        ),
+        Ok(formatted) => {
+            let mut out = String::from("{\"ok\":true,\"output\":\"");
+            diagnostics::escape_json_into(&mut out, &formatted);
+            out.push_str("\"}");
+            out
+        }
         Err(e) => ide_fail(e),
     }
 }
@@ -433,6 +445,7 @@ pub fn complete(source: &str, line: u32, character: u32) -> String {
 
 #[wasm_bindgen]
 pub fn hover(source: &str, line: u32, character: u32) -> String {
+    use std::fmt::Write as _;
     let module = match frontend::parser::Parser::parse_module(source) {
         Ok(m) => m,
         Err(e) => return ide_err(e.to_string()),
@@ -442,13 +455,14 @@ pub fn hover(source: &str, line: u32, character: u32) -> String {
         None => return "{\"empty\":true}".to_string(),
     };
     match frontend::lsp_nav::find_symbol_at(&module, source, offset) {
-        Some(t) => format!(
-            "{{\"signature\":\"{}\",\"docs\":\"{}\",\"start\":{},\"end\":{}}}",
-            diagnostics::escape_json(&t.signature),
-            diagnostics::escape_json(&t.docs),
-            t.span.start,
-            t.span.end,
-        ),
+        Some(t) => {
+            let mut out = String::from("{\"signature\":\"");
+            diagnostics::escape_json_into(&mut out, &t.signature);
+            out.push_str("\",\"docs\":\"");
+            diagnostics::escape_json_into(&mut out, &t.docs);
+            let _ = write!(out, "\",\"start\":{},\"end\":{}}}", t.span.start, t.span.end);
+            out
+        }
         None => "{\"empty\":true}".to_string(),
     }
 }
@@ -471,6 +485,7 @@ fn project_check_single(source: &str) -> Vec<Diagnostic> {
 }
 
 fn diag_list_json(file: &str, source: &str, diags: &[Diagnostic]) -> String {
+    use std::fmt::Write as _;
     let mut out = String::from("[");
     for (i, diag) in diags.iter().enumerate() {
         if i > 0 {
@@ -481,17 +496,23 @@ fn diag_list_json(file: &str, source: &str, diags: &[Diagnostic]) -> String {
             .map(|s| diagnostics::line_col(source, s.start))
             .unwrap_or((1, 1));
         let (start, end) = diag.span.map(|s| (s.start, s.end)).unwrap_or((0, 0));
-        out.push_str(&format!(
-            "{{\"file\":\"{}\",\"line\":{},\"col\":{},\"start\":{},\"end\":{},\"code\":\"{}\",\"severity\":\"{}\",\"message\":\"{}\"}}",
-            diagnostics::escape_json(file),
-            line,
-            col,
-            start,
-            end,
-            diagnostics::escape_json(diag.code.as_str()),
-            if diag.code.is_warning() { "warning" } else { "error" },
-            diagnostics::escape_json(&diag.message),
-        ));
+        out.push_str("{\"file\":\"");
+        diagnostics::escape_json_into(&mut out, file);
+        let _ = write!(
+            out,
+            "\",\"line\":{},\"col\":{},\"start\":{},\"end\":{},\"code\":\"",
+            line, col, start, end
+        );
+        diagnostics::escape_json_into(&mut out, diag.code.as_str());
+        out.push_str("\",\"severity\":\"");
+        out.push_str(if diag.code.is_warning() {
+            "warning"
+        } else {
+            "error"
+        });
+        out.push_str("\",\"message\":\"");
+        diagnostics::escape_json_into(&mut out, &diag.message);
+        out.push_str("\"}");
     }
     out.push(']');
     out
@@ -647,7 +668,7 @@ fn project_merged(
         let mut merged = graph
             .resolve_owned()
             .map_err(|diag| project_hook(files, entry_fallback, &diag))?;
-        let mut diags = merged.warnings.clone();
+        let mut diags = merged.warnings.to_vec();
         diags.extend(expand_macros(&mut merged));
         if diags.iter().all(|d| d.code.is_warning()) {
             diags.extend(frontend::desugar::desugar_with_files(&mut merged, &files_map));
@@ -674,22 +695,23 @@ fn project_entry_src(
 
 #[wasm_bindgen]
 pub fn diagnostics_project(files_json: &str, entry: &str) -> String {
+    use std::fmt::Write as _;
     let files = match project_files(files_json) {
         Ok(f) => f,
         Err(e) => {
-            return format!(
-                "[{{\"file\":\"\",\"line\":1,\"col\":1,\"start\":0,\"end\":0,\"code\":\"E108\",\"severity\":\"error\",\"message\":\"{}\"}}]",
-                diagnostics::escape_json(&e)
-            );
+            let mut out = String::from("[{\"file\":\"\",\"line\":1,\"col\":1,\"start\":0,\"end\":0,\"code\":\"E108\",\"severity\":\"error\",\"message\":\"");
+            diagnostics::escape_json_into(&mut out, &e);
+            out.push_str("\"}]");
+            return out;
         }
     };
     let (_, diags) = match project_merged(&files, entry) {
         Ok(pair) => pair,
         Err(text) => {
-            return format!(
-                "[{{\"file\":\"\",\"line\":1,\"col\":1,\"start\":0,\"end\":0,\"code\":\"E108\",\"severity\":\"error\",\"message\":\"{}\"}}]",
-                diagnostics::escape_json(&text)
-            );
+            let mut out = String::from("[{\"file\":\"\",\"line\":1,\"col\":1,\"start\":0,\"end\":0,\"code\":\"E108\",\"severity\":\"error\",\"message\":\"");
+            diagnostics::escape_json_into(&mut out, &text);
+            out.push_str("\"}]");
+            return out;
         }
     };
     let mut out = String::from("[");
@@ -708,17 +730,23 @@ pub fn diagnostics_project(files_json: &str, entry: &str) -> String {
             .map(|s| diagnostics::line_col(src, s.start))
             .unwrap_or((1, 1));
         let (start, end) = diag.span.map(|s| (s.start, s.end)).unwrap_or((0, 0));
-        out.push_str(&format!(
-            "{{\"file\":\"{}\",\"line\":{},\"col\":{},\"start\":{},\"end\":{},\"code\":\"{}\",\"severity\":\"{}\",\"message\":\"{}\"}}",
-            diagnostics::escape_json(&name),
-            line,
-            col,
-            start,
-            end,
-            diagnostics::escape_json(diag.code.as_str()),
-            if diag.code.is_warning() { "warning" } else { "error" },
-            diagnostics::escape_json(&diag.message),
-        ));
+        out.push_str("{\"file\":\"");
+        diagnostics::escape_json_into(&mut out, &name);
+        let _ = write!(
+            out,
+            "\",\"line\":{},\"col\":{},\"start\":{},\"end\":{},\"code\":\"",
+            line, col, start, end
+        );
+        diagnostics::escape_json_into(&mut out, diag.code.as_str());
+        out.push_str("\",\"severity\":\"");
+        out.push_str(if diag.code.is_warning() {
+            "warning"
+        } else {
+            "error"
+        });
+        out.push_str("\",\"message\":\"");
+        diagnostics::escape_json_into(&mut out, &diag.message);
+        out.push_str("\"}");
     }
     out.push(']');
     out
@@ -754,10 +782,9 @@ pub fn check_project(files_json: &str, entry: &str) -> String {
     out
 }
 
-fn lower_and_run(merged: &frontend::ast::Module, entry_fn: &str) -> Result<(String, Vec<String>), Diagnostic> {
-    let mut lowered = lir::lower::lower(merged)?;
-    lir::opt::optimize_lir(&mut lowered, 1, entry_fn);
-    let mut machine = Machine::new(&lowered);
+fn run_lowered(lowered: &lir::instr::Module, entry_fn: &str) -> Result<(String, Vec<String>), Diagnostic> {
+    runtime::native::reset_allocator();
+    let mut machine = Machine::new(lowered);
     match machine.call(entry_fn, Vec::new()) {
         Ok(v) => Ok((format!("=> {}", v.display()), machine.output.clone())),
         Err(ExecError::Throw(v)) => Err(Diagnostic::new(
@@ -802,13 +829,14 @@ pub fn run_project(files_json: &str, entry: &str) -> String {
         Ok(l) => l,
         Err(e) => return project_hook(&files, &entry_src, &e),
     };
-    let entry_fn = if lowered.functions.iter().any(|f| f.name == "Main") {
+    let entry_fn = if lowered.functions.iter().any(|f| &*f.name == "Main") {
         "Main"
     } else {
         "main"
     };
     let mut owned = lowered;
     lir::opt::optimize_lir(&mut owned, 1, entry_fn);
+    runtime::native::reset_allocator();
     let mut machine = Machine::new(&owned);
     let mut out = String::new();
     match machine.call(entry_fn, Vec::new()) {
@@ -852,11 +880,17 @@ pub fn test_project(files_json: &str, entry: &str) -> String {
     if names.is_empty() {
         return "no tests found".to_string();
     }
+    let mut lowered = match lir::lower::lower(&merged) {
+        Ok(l) => l,
+        Err(e) => return project_hook(&files, &entry_src, &e),
+    };
+    let entries: Vec<&str> = names.iter().map(|n| &**n).collect();
+    lir::opt::optimize_lir_multi(&mut lowered, 1, &entries);
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut out = String::new();
     for name in &names {
-        match lower_and_run(&merged, name) {
+        match run_lowered(&lowered, name) {
             Ok(_) => {
                 passed += 1;
                 out.push_str(&format!("ok {name}\n"));
@@ -920,6 +954,55 @@ fn server_files(files_json: &str) -> Result<std::collections::BTreeMap<String, S
 
 fn server_err(message: impl std::fmt::Display) -> String {
     serde_json::json!({"ok": false, "error": message.to_string()}).to_string()
+}
+
+fn server_err_missing_std(message: String, missing: Vec<String>) -> String {
+    serde_json::json!({"ok": false, "error": message, "missingStd": missing}).to_string()
+}
+
+fn missing_std_modules(
+    parsed: &std::collections::BTreeMap<String, frontend::ast::Module>,
+    files: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut queue: Vec<String> = Vec::new();
+    let mut queued: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let enqueue = |rest: &str, queue: &mut Vec<String>, queued: &mut std::collections::BTreeSet<String>| {
+        if !rest.is_empty() && queued.insert(rest.to_string()) {
+            queue.push(rest.to_string());
+        }
+    };
+    if frontend::stdvfs::get("prelude").is_some() {
+        enqueue("prelude", &mut queue, &mut queued);
+    }
+    for module in parsed.values() {
+        for (spec, _) in frontend::modules::module_sources(&module.decls) {
+            if frontend::modules::is_std_spec(spec) {
+                enqueue(frontend::modules::std_rest(spec), &mut queue, &mut queued);
+            }
+        }
+    }
+    let mut missing: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    while let Some(rest) = queue.pop() {
+        let src = match frontend::stdvfs::get(&rest) {
+            Some(s) => s,
+            None => match files.get(&format!("@std/{rest}")) {
+                Some(s) => s.clone(),
+                None => {
+                    missing.insert(rest);
+                    continue;
+                }
+            },
+        };
+        let Ok(module) = frontend::parser::Parser::parse_module(&src) else {
+            continue;
+        };
+        for (spec, _) in frontend::modules::module_sources(&module.decls) {
+            if frontend::modules::is_std_spec(spec) {
+                enqueue(frontend::modules::std_rest(spec), &mut queue, &mut queued);
+            }
+        }
+    }
+    missing.into_iter().collect()
 }
 
 // One batched canonicalization per publish. `.rnx` files go through the
@@ -1080,7 +1163,13 @@ pub fn analyze_project(files_json: &str, entries_json: &str) -> String {
         Err(mut errs) => {
             let entry_src = files.get(&main_norm).map(|s| s.as_str()).unwrap_or("");
             let diag = errs.remove(0);
-            return server_err(project_hook(&files, entry_src, &diag));
+            let text = project_hook(&files, entry_src, &diag);
+            if diag.message.contains("is not preloaded")
+                || diag.message.contains("unknown standard library module")
+            {
+                return server_err_missing_std(text, missing_std_modules(&parsed, &files));
+            }
+            return server_err(text);
         }
     };
     let reachable: std::collections::BTreeSet<String> = graph
@@ -1090,7 +1179,13 @@ pub fn analyze_project(files_json: &str, entries_json: &str) -> String {
         .collect();
     if let Err(e) = graph.resolve_owned() {
         let entry_src = files.get(&main_norm).map(|s| s.as_str()).unwrap_or("");
-        return server_err(project_hook(&files, entry_src, &e));
+        let text = project_hook(&files, entry_src, &e);
+        if e.message.contains("is not preloaded")
+            || e.message.contains("unknown standard library module")
+        {
+            return server_err_missing_std(text, missing_std_modules(&parsed, &files));
+        }
+        return server_err(text);
     }
     let package_name = entries
         .get("packageName")
@@ -1228,7 +1323,7 @@ pub fn analyze_project(files_json: &str, entries_json: &str) -> String {
         }
         let mut imports = Vec::new();
         if let Some(module) = parsed.get(path) {
-            for decl in &module.decls {
+            for decl in module.decls.iter() {
                 match &decl.node {
                     frontend::ast::Decl::Import(d) => match &d.source {
                         frontend::ast::ImportSource::Module(p) => {
@@ -1239,6 +1334,15 @@ pub fn analyze_project(files_json: &str, entries_json: &str) -> String {
                         }
                         frontend::ast::ImportSource::Runtime(module) => {
                             imports.push(format!("runtime:{module}"));
+                        }
+                        frontend::ast::ImportSource::Json(p) => {
+                            imports.push(format!("json:{p}"));
+                        }
+                        frontend::ast::ImportSource::Toml(p) => {
+                            imports.push(format!("toml:{p}"));
+                        }
+                        frontend::ast::ImportSource::Rust(p) => {
+                            imports.push(format!("rust:{p}"));
                         }
                     },
                     frontend::ast::Decl::ExportFrom(d) => {
@@ -1651,7 +1755,41 @@ mod tests {
         let out: serde_json::Value = serde_json::from_str(&analyze_project(&files, entries)).unwrap();
         assert_eq!(out["ok"], true, "{out}");
         let caps = out["capabilities"].as_array().unwrap();
-        assert!(caps.iter().any(|c| c == "unsafe:ffi"), "{out}");
+        assert!(caps.iter().any(|c| c == "c-ffi:tool"), "{out}");
+    }
+
+    #[test]
+    fn analyze_reports_all_missing_std_modules_at_once() {
+        let _serial = serial();
+        frontend::stdvfs::clear();
+        let files = serde_json::json!({
+            "main.rnx": "import { fa } from \"@std/futurea\";\nimport { ya } from \"@std/futureb\";\nfn Main(): Int { return fa() + ya(); }\n",
+        })
+        .to_string();
+        let entries = "{\"main\": \"main.rnx\", \"bins\": {}}";
+        let out: serde_json::Value = serde_json::from_str(&analyze_project(&files, entries)).unwrap();
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(
+            analyze_err(&out).contains("is not preloaded")
+                || analyze_err(&out).contains("unknown standard library module"),
+            "{out}"
+        );
+        let missing: Vec<String> = out["missingStd"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        assert_eq!(missing, vec!["futurea".to_string(), "futureb".to_string()], "{out}");
+        assert!(std_provide("futurea", "export fn fa(): Int { return 1; }\n").contains("\"ok\":true"));
+        assert!(std_provide("futureb", "export fn ya(): Int { return 2; }\n").contains("\"ok\":true"));
+        #[cfg(target_arch = "wasm32")]
+        {
+            let again: serde_json::Value =
+                serde_json::from_str(&analyze_project(&files, entries)).unwrap();
+            assert_eq!(again["ok"], true, "{again}");
+        }
+        frontend::stdvfs::clear();
     }
 
     #[test]

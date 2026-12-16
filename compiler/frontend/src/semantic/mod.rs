@@ -3,6 +3,7 @@ use diagnostics::{decl_file, tag_new, Code, DeclFiles, Diagnostic, Span};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 mod lints;
 mod walker;
@@ -66,7 +67,7 @@ fn check_with_files_surface_misuse_inner(
     let trace = std::env::var_os("RNX_DEV_TRACE").is_some();
     let mut step = trace.then(std::time::Instant::now);
     let mut diags = Vec::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         if let Decl::Class { name, members, .. } = &decl.node {
             let from = diags.len();
             check_w104(name, members, &mut diags);
@@ -137,47 +138,48 @@ fn canon_ty<'a>(name: &'a str) -> Cow<'a, str> {
 const REMOVED_TYPES: &[(&str, &str)] = &[("Str", "String"), ("Poll", "Promise")];
 
 fn is_removed_poll_base(e: &Expr) -> bool {
-    matches!(e, Expr::Ident(n) if n == "Poll")
+    matches!(e, Expr::Ident(n) if &**n == "Poll")
 }
 
-fn generic_args(ty: &str) -> Option<Vec<String>> {
+fn first_generic_arg(ty: &str) -> Option<String> {
     let start = ty.find('<')?;
     let end = ty.rfind('>')?;
     if end <= start + 1 {
         return None;
     }
-    let mut out = Vec::new();
+    let inner = &ty[start + 1..end];
     let mut depth = 0usize;
-    let mut current = String::new();
-    for c in ty[start + 1..end].chars() {
-        match c {
-            '<' => {
-                depth += 1;
-                current.push(c);
+    let mut seg_start = 0usize;
+    let mut first: Option<&str> = None;
+    for (i, &b) in inner.as_bytes().iter().enumerate() {
+        match b {
+            b'<' => depth += 1,
+            b'>' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let seg = inner[seg_start..i].trim();
+                if seg.is_empty() {
+                    return None;
+                }
+                if first.is_none() {
+                    first = Some(seg);
+                }
+                seg_start = i + 1;
             }
-            '>' => {
-                depth = depth.saturating_sub(1);
-                current.push(c);
-            }
-            ',' if depth == 0 => {
-                out.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(c),
+            _ => {}
         }
     }
-    out.push(current.trim().to_string());
-    if out.iter().any(String::is_empty) {
+    let seg = inner[seg_start..].trim();
+    if seg.is_empty() {
         return None;
     }
-    Some(out)
+    Some(first.unwrap_or(seg).to_string())
 }
 
 pub(crate) fn array_element(ty: &str) -> Option<String> {
     if crate::prelude::short_name(ty) != "Array" {
         return None;
     }
-    generic_args(ty)?.into_iter().next()
+    first_generic_arg(ty)
 }
 
 
@@ -185,36 +187,36 @@ fn result_payload(ty: &str) -> Option<String> {
     if crate::prelude::short_name(ty) != "Result" {
         return None;
     }
-    generic_args(ty)?.into_iter().next()
+    first_generic_arg(ty)
 }
 
-fn builtin_method_sig(base_ty: &str, method: &str) -> Option<(usize, Vec<String>, Option<String>)> {
+fn builtin_method_sig(base_ty: &str, method: &str) -> Option<(usize, Cow<'static, [Cow<'static, str>]>, Option<Cow<'static, str>>)> {
     let base = crate::prelude::short_name(base_ty);
-    let sig = match (base, method) {
-        ("String", "length") => (0, Vec::new(), Some("Int".into())),
-        ("String", "len") => (0, Vec::new(), Some("Int".into())),
-        ("String", "slice") => (2, vec!["Int".into(), "Int".into()], Some("String".into())),
-        ("String", "indexOf") => (1, vec!["String".into()], Some("Int".into())),
-        ("String", "trim") => (0, Vec::new(), Some("String".into())),
-        ("String", "concat") => (1, vec!["String".into()], Some("String".into())),
-        ("String", "charCodeAt") => (1, vec!["Int".into()], Some("Int".into())),
-        ("Int", "toString") => (0, Vec::new(), Some("String".into())),
-        ("Float", "toString") => (0, Vec::new(), Some("String".into())),
-        ("Float", "toBits") => (0, Vec::new(), Some("Int".into())),
-        ("Float", "asFast") => (0, Vec::new(), Some("FastFloat".into())),
-        ("Float", "asStrict") => (0, Vec::new(), Some("Float".into())),
-        ("Bool", "toString") => (0, Vec::new(), Some("String".into())),
-        ("Array", "length") => (0, Vec::new(), Some("Int".into())),
-        ("Array", "len") => (0, Vec::new(), Some("Int".into())),
-        ("Array", "isEmpty") => (0, Vec::new(), Some("Bool".into())),
-        ("Array", "push") => (1, Vec::new(), None),
-        ("Array", "pop") => (0, Vec::new(), None),
-        ("Result", "isOk") => (0, Vec::new(), Some("Bool".into())),
-        ("Result", "isErr") => (0, Vec::new(), Some("Bool".into())),
-        ("Result", "unwrap") => (0, Vec::new(), result_payload(base_ty)),
+    let sig: (usize, Cow<'static, [Cow<'static, str>]>, Option<Cow<'static, str>>) = match (base, method) {
+        ("String", "length") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
+        ("String", "len") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
+        ("String", "slice") => (2, Cow::Borrowed(&[Cow::Borrowed("Int"), Cow::Borrowed("Int")]), Some(Cow::Borrowed("String"))),
+        ("String", "indexOf") => (1, Cow::Borrowed(&[Cow::Borrowed("String")]), Some(Cow::Borrowed("Int"))),
+        ("String", "trim") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("String"))),
+        ("String", "concat") => (1, Cow::Borrowed(&[Cow::Borrowed("String")]), Some(Cow::Borrowed("String"))),
+        ("String", "charCodeAt") => (1, Cow::Borrowed(&[Cow::Borrowed("Int")]), Some(Cow::Borrowed("Int"))),
+        ("Int", "toString") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("String"))),
+        ("Float", "toString") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("String"))),
+        ("Float", "toBits") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
+        ("Float", "asFast") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("FastFloat"))),
+        ("Float", "asStrict") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Float"))),
+        ("Bool", "toString") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("String"))),
+        ("Array", "length") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
+        ("Array", "len") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
+        ("Array", "isEmpty") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Bool"))),
+        ("Array", "push") => (1, Cow::Borrowed(&[]), None),
+        ("Array", "pop") => (0, Cow::Borrowed(&[]), None),
+        ("Result", "isOk") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Bool"))),
+        ("Result", "isErr") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Bool"))),
+        ("Result", "unwrap") => (0, Cow::Borrowed(&[]), result_payload(base_ty).map(Cow::Owned)),
         ("Result", "unwrapOr") => match result_payload(base_ty) {
-            Some(payload) => (1, vec![payload.clone()], Some(payload)),
-            None => (1, Vec::new(), None),
+            Some(payload) => (1, Cow::Owned(vec![Cow::Owned(payload.clone())]), Some(Cow::Owned(payload))),
+            None => (1, Cow::Borrowed(&[]), None),
         },
         _ => return None,
     };
@@ -230,23 +232,44 @@ fn removed_replacement(name: &str) -> Option<&'static str> {
     REMOVED_TYPES.iter().find(|(old, _)| *old == name).map(|(_, new)| *new)
 }
 
-fn ty_name(t: &Type) -> Option<String> {
-    if t.fn_sig.is_some() {
-        return None;
+fn ty_name_into(out: &mut String, t: &Type) -> bool {
+    if !t.union.is_empty() {
+        for (i, m) in t.union.iter().enumerate() {
+            if i > 0 {
+                out.push_str(" | ");
+            }
+            if !ty_name_into(out, m) {
+                return false;
+            }
+        }
+        return true;
     }
-    if !t.tuple.is_empty() {
-        return None;
+    if t.fn_sig.is_some() || !t.tuple.is_empty() {
+        return false;
     }
-    let base = t.path.last().cloned()?;
-    let short = crate::prelude::short_name(&base).to_string();
+    let Some(base) = t.path.last() else {
+        return false;
+    };
+    out.push_str(crate::prelude::short_name(base));
     if t.args.is_empty() {
-        return Some(short);
+        return true;
     }
-    let mut inner = Vec::with_capacity(t.args.len());
-    for a in &t.args {
-        inner.push(ty_name(a)?);
+    out.push('<');
+    for (i, a) in t.args.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if !ty_name_into(out, a) {
+            return false;
+        }
     }
-    Some(format!("{short}<{}>", inner.join(", ")))
+    out.push('>');
+    true
+}
+
+fn ty_name(t: &Type) -> Option<String> {
+    let mut out = String::new();
+    ty_name_into(&mut out, t).then_some(out)
 }
 
 fn array_elem(t: &Type) -> Option<String> {
@@ -281,31 +304,33 @@ struct VarInfo {
 
 struct ScopeCheck<'a> {
     module: &'a Module,
-    globals: BTreeSet<String>,
-    consts: BTreeSet<String>,
-    let_names: BTreeSet<String>,
-    classes: BTreeSet<String>,
-    methods: BTreeMap<String, BTreeMap<String, (usize, usize)>>,
-    statics: BTreeMap<String, BTreeSet<String>>,
-    fields: BTreeMap<String, BTreeSet<String>>,
-    field_types: BTreeMap<String, BTreeMap<String, String>>,
+    globals: BTreeSet<Arc<str>>,
+    consts: BTreeSet<Arc<str>>,
+    let_names: BTreeSet<Arc<str>>,
+    classes: BTreeSet<Arc<str>>,
+    structs: BTreeSet<Arc<str>>,
+    methods: BTreeMap<Arc<str>, BTreeMap<Arc<str>, (usize, usize)>>,
+    statics: BTreeMap<Arc<str>, BTreeSet<Arc<str>>>,
+    fields: BTreeMap<Arc<str>, BTreeSet<Arc<str>>>,
+    field_types: BTreeMap<Arc<str>, BTreeMap<Arc<str>, String>>,
     current_class: Option<String>,
-    known_types: BTreeSet<String>,
-    fn_rets: BTreeMap<String, Option<String>>,
-    runtime_any: BTreeSet<String>,
-    fn_arity: BTreeMap<String, (usize, usize)>,
-    ctors: BTreeMap<String, (usize, usize)>,
-    fn_params: BTreeMap<String, Vec<(String, Option<String>)>>,
-    method_params: BTreeMap<String, BTreeMap<String, Vec<(String, Option<String>)>>>,
-    ctor_params: BTreeMap<String, Vec<(String, Option<String>)>>,
-    ext_params: BTreeMap<String, BTreeMap<String, Vec<(String, Option<String>)>>>,
-    extensions: BTreeMap<String, BTreeMap<String, (usize, usize)>>,
-    conforms: BTreeMap<String, Vec<String>>,
-    variants: BTreeMap<String, String>,
-    async_fns: BTreeSet<String>,
-    async_methods: BTreeMap<String, BTreeSet<String>>,
-    scopes: Vec<BTreeMap<String, VarInfo>>,
-    used_prelude: BTreeSet<String>,
+    known_types: BTreeSet<Arc<str>>,
+    fn_rets: BTreeMap<Arc<str>, Option<String>>,
+    runtime_any: BTreeSet<Arc<str>>,
+    fn_arity: BTreeMap<Arc<str>, (usize, usize)>,
+    ctors: BTreeMap<Arc<str>, (usize, usize)>,
+    fn_params: BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>>,
+    method_params: BTreeMap<Arc<str>, BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>>>,
+    ctor_params: BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>>,
+    ext_params: BTreeMap<Arc<str>, BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>>>,
+    extensions: BTreeMap<Arc<str>, BTreeMap<Arc<str>, (usize, usize)>>,
+    conforms: BTreeMap<Arc<str>, Vec<Arc<str>>>,
+    variants: BTreeMap<Arc<str>, Arc<str>>,
+    union_members: BTreeMap<Arc<str>, Vec<String>>,
+    async_fns: BTreeSet<Arc<str>>,
+    async_methods: BTreeMap<Arc<str>, BTreeSet<Arc<str>>>,
+    scopes: Vec<BTreeMap<Arc<str>, VarInfo>>,
+    used_prelude: BTreeSet<Arc<str>>,
     allow_this: bool,
     expected: Option<String>,
     enum_hint: Option<String>,
@@ -324,7 +349,7 @@ fn check_returns_for_fn(
     checker.walk_fn_body(params, ret, body, allow_this, is_async, sig_span);
 }
 
-fn let_names_decl(decl: &Decl, out: &mut BTreeSet<String>) {
+fn let_names_decl(decl: &Decl, out: &mut BTreeSet<Arc<str>>) {
     match decl {
         Decl::Fn(f) => let_names_body(&f.body, out),
         Decl::Class { members, .. } | Decl::Struct { members, .. } => {
@@ -343,18 +368,18 @@ fn let_names_decl(decl: &Decl, out: &mut BTreeSet<String>) {
     }
 }
 
-fn let_names_block(b: &Block, out: &mut BTreeSet<String>) {
+fn let_names_block(b: &Block, out: &mut BTreeSet<Arc<str>>) {
     for s in &b.stmts {
         let_names_stmt(&s.node, out);
     }
 }
-fn let_names_body(b: &FnBody, out: &mut BTreeSet<String>) {
+fn let_names_body(b: &FnBody, out: &mut BTreeSet<Arc<str>>) {
     match b {
         FnBody::Block(b) => let_names_block(b, out),
         FnBody::Expr(_) => {}
     }
 }
-fn let_names_stmt(s: &Stmt, out: &mut BTreeSet<String>) {
+fn let_names_stmt(s: &Stmt, out: &mut BTreeSet<Arc<str>>) {
     match s {
         Stmt::Var { name, .. } => {
             out.insert(name.clone());
@@ -445,29 +470,31 @@ fn run_scope_check_with<'m>(
     let mut globals = BTreeSet::new();
     let mut consts = BTreeSet::new();
     let mut classes = BTreeSet::new();
-    let mut fn_rets: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut runtime_any: BTreeSet<String> = BTreeSet::new();
-    let mut async_fns: BTreeSet<String> = BTreeSet::new();
-    let mut async_methods: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut conforms: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut structs = BTreeSet::new();
+    let mut fn_rets: BTreeMap<Arc<str>, Option<String>> = BTreeMap::new();
+    let mut runtime_any: BTreeSet<Arc<str>> = BTreeSet::new();
+    let mut async_fns: BTreeSet<Arc<str>> = BTreeSet::new();
+    let mut async_methods: BTreeMap<Arc<str>, BTreeSet<Arc<str>>> = BTreeMap::new();
+    let mut conforms: BTreeMap<Arc<str>, Vec<Arc<str>>> = BTreeMap::new();
     let mut runtime_issues: Vec<Diagnostic> = Vec::new();
-    let mut variants: BTreeMap<String, String> = BTreeMap::new();
-    let mut links: Vec<(String, String)> = Vec::new();
-    let mut fn_arity: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let mut fn_params: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
-    let mut methods: BTreeMap<String, BTreeMap<String, (usize, usize)>> = BTreeMap::new();
-    let mut statics: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut method_params: BTreeMap<String, BTreeMap<String, Vec<(String, Option<String>)>>> =
+    let mut variants: BTreeMap<Arc<str>, Arc<str>> = BTreeMap::new();
+    let mut union_members: BTreeMap<Arc<str>, Vec<String>> = BTreeMap::new();
+    let mut links: Vec<(Arc<str>, Arc<str>)> = Vec::new();
+    let mut fn_arity: BTreeMap<Arc<str>, (usize, usize)> = BTreeMap::new();
+    let mut fn_params: BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>> = BTreeMap::new();
+    let mut methods: BTreeMap<Arc<str>, BTreeMap<Arc<str>, (usize, usize)>> = BTreeMap::new();
+    let mut statics: BTreeMap<Arc<str>, BTreeSet<Arc<str>>> = BTreeMap::new();
+    let mut method_params: BTreeMap<Arc<str>, BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>>> =
         BTreeMap::new();
-    let mut fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut field_types: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut ctors: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let mut ctor_params: BTreeMap<String, Vec<(String, Option<String>)>> = BTreeMap::new();
-    let mut let_names: BTreeSet<String> = BTreeSet::new();
-    let mut extensions: BTreeMap<String, BTreeMap<String, (usize, usize)>> = BTreeMap::new();
-    let mut ext_params: BTreeMap<String, BTreeMap<String, Vec<(String, Option<String>)>>> =
+    let mut fields: BTreeMap<Arc<str>, BTreeSet<Arc<str>>> = BTreeMap::new();
+    let mut field_types: BTreeMap<Arc<str>, BTreeMap<Arc<str>, String>> = BTreeMap::new();
+    let mut ctors: BTreeMap<Arc<str>, (usize, usize)> = BTreeMap::new();
+    let mut ctor_params: BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>> = BTreeMap::new();
+    let mut let_names: BTreeSet<Arc<str>> = BTreeSet::new();
+    let mut extensions: BTreeMap<Arc<str>, BTreeMap<Arc<str>, (usize, usize)>> = BTreeMap::new();
+    let mut ext_params: BTreeMap<Arc<str>, BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>>> =
         BTreeMap::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         match &decl.node {
             Decl::Fn(f) => {
                 globals.insert(f.name.clone());
@@ -493,11 +520,11 @@ fn run_scope_check_with<'m>(
             Decl::Class { name, extends, with, .. } => {
                 globals.insert(name.clone());
                 classes.insert(name.clone());
-                let cshort = crate::prelude::short_name(name).to_string();
+                let cshort: Arc<str> = Arc::from(crate::prelude::short_name(name));
                 for t in with {
                     if let Some(last) = t.path.last() {
-                        let ishort =
-                            last.rsplit('.').next().unwrap_or(last).to_string();
+                        let ishort: Arc<str> =
+                            Arc::from(last.rsplit('.').next().unwrap_or(last));
                         conforms.entry(cshort.clone()).or_default().push(ishort);
                     }
                 }
@@ -505,7 +532,7 @@ fn run_scope_check_with<'m>(
                     if let Some(last) = p.path.last() {
                         links.push((
                             cshort.clone(),
-                            crate::prelude::short_name(last).to_string(),
+                            Arc::from(crate::prelude::short_name(last)),
                         ));
                     }
                 }
@@ -513,21 +540,29 @@ fn run_scope_check_with<'m>(
                     if let Some(last) = t.path.last() {
                         links.push((
                             cshort.clone(),
-                            crate::prelude::short_name(last).to_string(),
+                            Arc::from(crate::prelude::short_name(last)),
                         ));
                     }
                 }
             }
             Decl::Struct { name, .. } => {
                 globals.insert(name.clone());
+                structs.insert(name.clone());
             }
             Decl::Enum { name, members, .. } => {
                 globals.insert(name.clone());
-                let eshort = crate::prelude::short_name(name).to_string();
+                let eshort: Arc<str> = Arc::from(crate::prelude::short_name(name));
+                if eshort.starts_with("__rnx_union_") {
+                    let payloads: Vec<String> = members
+                        .iter()
+                        .filter_map(|m| m.payload.first().and_then(ty_name))
+                        .collect();
+                    union_members.insert(eshort.clone(), payloads);
+                }
                 for m in members {
                     globals.insert(m.name.clone());
                     variants.insert(
-                        crate::prelude::short_name(&m.name).to_string(),
+                        Arc::from(crate::prelude::short_name(&m.name)),
                         eshort.clone(),
                     );
                 }
@@ -543,9 +578,9 @@ fn run_scope_check_with<'m>(
                 match &d.clause {
                     ImportClause::Named(specs) | ImportClause::DefaultAndNamed(_, specs) => {
                         for spec in specs {
-                            globals.insert(crate::modules::import_local_name(spec));
+                            globals.insert(Arc::from(crate::modules::import_local_name(spec).as_str()));
                             if let Some(sig) = &spec.native_fn {
-                                let local = sig.alias.clone().unwrap_or_else(|| sig.name.clone());
+                                let local: Arc<str> = sig.alias.as_ref().map(|a| a.clone()).unwrap_or_else(|| sig.name.clone());
                                 fn_rets.insert(local, sig.ret.as_ref().and_then(ty_name));
                             }
                         }
@@ -563,19 +598,19 @@ fn run_scope_check_with<'m>(
                 }
                 if let ImportSource::Native(_) = &d.source {
                     for local in crate::modules::native_import_locals(&d.clause) {
-                        globals.insert(local);
+                        globals.insert(local.into());
                     }
                 }
                 if let ImportSource::Runtime(module) = &d.source {
                     for local in crate::modules::runtime_import_locals(&d.clause) {
-                        globals.insert(local);
+                        globals.insert(local.into());
                     }
                     match &d.clause {
                         ImportClause::Named(specs) => {
                             for spec in specs {
                                 if let Some(sig) = &spec.native_fn {
-                                    let local =
-                                        sig.alias.clone().unwrap_or_else(|| sig.name.clone());
+                                    let local: Arc<str> =
+                                        sig.alias.as_ref().map(|a| a.clone()).unwrap_or_else(|| sig.name.clone());
                                     fn_rets.insert(local.clone(), sig.ret.as_ref().and_then(ty_name));
                                     fn_arity.insert(
                                         local.clone(),
@@ -618,7 +653,7 @@ fn run_scope_check_with<'m>(
                     && let ExportClause::Native(sigs) = &d.clause
                 {
                     for sig in sigs {
-                        let local = sig.alias.clone().unwrap_or_else(|| sig.name.clone());
+                        let local: Arc<str> = sig.alias.as_ref().map(|a| a.clone()).unwrap_or_else(|| sig.name.clone());
                         globals.insert(local.clone());
                         fn_rets.insert(local, sig.ret.as_ref().and_then(ty_name));
                     }
@@ -638,12 +673,12 @@ fn run_scope_check_with<'m>(
             }
             Decl::ExportList(specs) => {
                 for spec in specs {
-                    globals.insert(spec.alias.clone().unwrap_or_else(|| spec.name.clone()));
+                    globals.insert(spec.alias.as_ref().map(|a| a.clone()).unwrap_or_else(|| spec.name.clone()));
                 }
             }
             Decl::ExportDefault(_) => {
-                globals.insert("__default_export".to_string());
-                consts.insert("__default_export".to_string());
+                globals.insert(Arc::from("__default_export"));
+                consts.insert(Arc::from("__default_export"));
             }
             _ => {}
         }
@@ -652,7 +687,7 @@ fn run_scope_check_with<'m>(
             | Decl::Struct { name, members, .. }
             | Decl::Trait { name, members, .. }
             | Decl::Interface { name, members, .. } => {
-        let cshort = crate::prelude::short_name(name).to_string();
+        let cshort: Arc<str> = Arc::from(crate::prelude::short_name(name));
         for m in members {
             match &m.node {
                 ClassMember::Method(f) => {
@@ -688,7 +723,7 @@ fn run_scope_check_with<'m>(
                 ClassMember::Init { params, .. } => {
                     let total = params.len();
                     let mandatory = params.iter().filter(|p| p.default.is_none()).count();
-                    let tys: Vec<(String, Option<String>)> = params
+                    let tys: Vec<(Arc<str>, Option<String>)> = params
                         .iter()
                         .map(|p| (p.name.clone(), p.ty.as_ref().and_then(ty_name)))
                         .collect();
@@ -705,11 +740,11 @@ fn run_scope_check_with<'m>(
         }
         match &decl.node {
             Decl::Extension { target, members, .. } => {
-            let tname = target
+            let tname: Arc<str> = target
                 .path
                 .last()
-                .map(|s| s.rsplit('.').next().unwrap_or(s).to_string())
-                .unwrap_or_default();
+                .map(|s| Arc::from(s.rsplit('.').next().unwrap_or(s)))
+                .unwrap_or_else(|| Arc::from(""));
             for m in members {
                 if let ClassMember::Method(f) = &m.node {
                     let total = f.params.len();
@@ -734,23 +769,23 @@ fn run_scope_check_with<'m>(
     }
     links.sort();
     links.dedup();
-    let mut children_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut children_of: BTreeMap<Arc<str>, Vec<Arc<str>>> = BTreeMap::new();
     for (child, parent) in &links {
         if child != parent {
             children_of.entry(parent.clone()).or_default().push(child.clone());
         }
     }
-    let mut queue: Vec<(String, String)> =
+    let mut queue: Vec<(Arc<str>, Arc<str>)> =
         links.iter().filter(|(child, parent)| child != parent).cloned().collect();
     let mut head = 0;
     while head < queue.len() {
         let (child, parent) = queue[head].clone();
         head += 1;
         let mut changed = false;
-        let additions: Vec<(String, (usize, usize))> = methods
-            .get(&parent)
+        let additions: Vec<(Arc<str>, (usize, usize))> = methods
+            .get(&*parent)
             .map(|parent_methods| {
-                let child_map = methods.get(&child);
+                let child_map = methods.get(&*child);
                 parent_methods
                     .iter()
                     .filter(|(m, _)| child_map.is_none_or(|c| !c.contains_key(*m)))
@@ -765,10 +800,10 @@ fn run_scope_check_with<'m>(
             }
             changed = true;
         }
-        let field_additions: Vec<String> = fields
-            .get(&parent)
+        let field_additions: Vec<Arc<str>> = fields
+            .get(&*parent)
             .map(|parent_fields| {
-                let child_set = fields.get(&child);
+                let child_set = fields.get(&*child);
                 parent_fields
                     .iter()
                     .filter(|f| child_set.is_none_or(|c| !c.contains(*f)))
@@ -783,10 +818,10 @@ fn run_scope_check_with<'m>(
             }
             changed = true;
         }
-        let field_type_additions: Vec<(String, String)> = field_types
-            .get(&parent)
+        let field_type_additions: Vec<(Arc<str>, String)> = field_types
+            .get(&*parent)
             .map(|parent_fields| {
-                let child_map = field_types.get(&child);
+                let child_map = field_types.get(&*child);
                 parent_fields
                     .iter()
                     .filter(|(f, _)| child_map.is_none_or(|c| !c.contains_key(*f)))
@@ -802,7 +837,7 @@ fn run_scope_check_with<'m>(
             changed = true;
         }
         if changed {
-            if let Some(kids) = children_of.get(&child) {
+            if let Some(kids) = children_of.get(&*child) {
                 for kid in kids {
                     queue.push((kid.clone(), child.clone()));
                 }
@@ -818,6 +853,7 @@ fn run_scope_check_with<'m>(
         consts,
         let_names,
         classes,
+        structs,
         methods,
         statics,
         fields,
@@ -835,6 +871,7 @@ fn run_scope_check_with<'m>(
         extensions,
         conforms,
         variants,
+        union_members,
         async_fns,
         async_methods,
         scopes: Vec::new(),
@@ -848,15 +885,27 @@ fn run_scope_check_with<'m>(
     for diag in runtime_issues {
         checker.diags.push(diag);
     }
-    for decl in &module.decls {
-        let key = scope_decl_key(&decl.node);
+    for decl in module.decls.iter() {
+        let cache_key = if cache.is_some() {
+            scope_cache_key(decl)
+        } else {
+            None
+        };
         if let Some((cache, changed)) = cache.as_mut()
-            && let Some(key) = key.as_deref()
+            && let Some(cache_key) = cache_key.as_ref()
             && let Some(changed) = changed
-            && !changed.iter().any(|c| c == key || c.starts_with(&format!("{key}.")))
-            && let Some(cached) = cache.diags.get(key)
+            && !changed
+                .iter()
+                .any(|c| {
+                    c.as_str() == &*cache_key.0
+                        || c.strip_prefix(&*cache_key.0)
+                            .is_some_and(|rest| rest.starts_with('.'))
+                })
+            && let Some(cached) = cache.diags.get(cache_key)
         {
+            let from = checker.diags.len();
             checker.diags.extend(cached.clone());
+            tag_new(&mut checker.diags, from, decl_file(files, decl.span));
             continue;
         }
         let from = checker.diags.len();
@@ -936,17 +985,20 @@ fn run_scope_check_with<'m>(
             }
             _ => {}
         }
+        let untagged = cache_key
+            .as_ref()
+            .map(|_| checker.diags[from..].to_vec());
         tag_new(&mut checker.diags, from, file);
         if let Some((cache, _)) = cache.as_mut()
-            && let Some(key) = key
+            && let Some(key) = cache_key
         {
-            cache.diags.insert(key, checker.diags[from..].to_vec());
+            cache.diags.insert(key, untagged.unwrap());
         }
     }
     checker
 }
 
-pub fn prelude_uses(module: &Module) -> BTreeSet<String> {
+pub fn prelude_uses(module: &Module) -> BTreeSet<Arc<str>> {
     run_scope_check(module, &DeclFiles::new()).used_prelude
 }
 
@@ -960,6 +1012,13 @@ fn check_export_cabi(
     surface_misuse: bool,
 ) {
     use crate::header::CABI;
+    let vendor_root = std::env::var(crate::fetch::LOCAL_VENDOR_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| {
+            let trimmed = v.trim_end_matches('/');
+            format!("{trimmed}/")
+        });
     let mut seen = BTreeSet::new();
     let mut surface_fns = 0usize;
     // Canonicalize the surface once; decl files are canonicalized lazily
@@ -967,7 +1026,7 @@ fn check_export_cabi(
     let surface_canon = cabi_surface
         .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| s.to_path_buf()));
     let mut surface_cache: BTreeMap<std::path::PathBuf, bool> = BTreeMap::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         let file = decl_file(files, decl.span);
         let in_surface = match (&surface_canon, file.as_deref()) {
             (Some(surface), Some(path)) => {
@@ -1002,11 +1061,23 @@ fn check_export_cabi(
         if f.is_macro {
             continue;
         }
+        // Dependency library decls merged into this module are package API,
+        // never C symbols, whatever surface this build has: @std/app's
+        // renderCpuNative(ByteBuffer, ...) must not trip the gate when the
+        // app library is pulled into an eval or app graph. Merged stdlib
+        // decls carry the `std.` name prefix and virtual `@std/` files;
+        // vendored trees resolve to real paths under the vendor root.
+        if f.name.starts_with("std.") {
+            continue;
+        }
         if in_surface {
             surface_fns += 1;
         }
         if let Some(path) = file.as_deref()
-            && path.to_string_lossy().starts_with("@std/")
+            && (path.to_string_lossy().starts_with("@std/")
+                || vendor_root
+                    .as_ref()
+                    .is_some_and(|root| path.to_string_lossy().starts_with(root.as_str())))
         {
             continue;
         }
@@ -1014,8 +1085,8 @@ fn check_export_cabi(
             continue;
         }
         let from = diags.len();
-        let short = f.name.rsplit('.').next().unwrap_or(&f.name).to_string();
-        if !seen.insert(short.clone()) {
+        let short = f.name.rsplit('.').next().unwrap_or(&f.name);
+        if !seen.insert(short) {
             diags.push(
                 Diagnostic::new(Code::E108, format!("duplicate C export `{short}`"))
                     .with_span(decl.span),
@@ -1089,14 +1160,16 @@ fn check_export_cabi(
                     if !is_ptr {
                         continue;
                     }
-                    let want = format!("{}_len", p.name);
                     let has_len = f.params.iter().any(|q| {
-                        q.name == want
+                        q.name.len() == p.name.len() + 4
+                            && q.name.starts_with(&*p.name)
+                            && q.name.ends_with("_len")
                             && q.ty
                                 .as_ref()
                                 .is_some_and(|t| matches!(CABI::of_ast(t), Some(CABI::Int)))
                     });
                     if !has_len {
+                        let want = format!("{}_len", p.name);
                         diags.push(
                             Diagnostic::new(
                                 Code::E108,
@@ -1153,9 +1226,31 @@ fn check_export_cabi(
     }
 }
 
+struct FnvWriter(u64);
+
+impl std::fmt::Write for FnvWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        for &b in s.as_bytes() {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Ok(())
+    }
+}
+
+fn decl_fingerprint(decl: &Spanned<Decl>) -> u64 {
+    let mut w = FnvWriter(0xcbf2_9ce4_8422_2325);
+    let _ = std::fmt::Write::write_fmt(&mut w, format_args!("{decl:?}"));
+    w.0
+}
+
+fn scope_cache_key(decl: &Spanned<Decl>) -> Option<(Arc<str>, u64)> {
+    scope_decl_key(&decl.node).map(|name| (name, decl_fingerprint(decl)))
+}
+
 #[derive(Default)]
 pub struct ScopeCache {
-    diags: BTreeMap<String, Vec<Diagnostic>>,
+    diags: BTreeMap<(Arc<str>, u64), Vec<Diagnostic>>,
 }
 
 impl ScopeCache {
@@ -1168,7 +1263,7 @@ impl ScopeCache {
     }
 }
 
-fn scope_decl_key(node: &Decl) -> Option<String> {
+fn scope_decl_key(node: &Decl) -> Option<Arc<str>> {
     match node {
         Decl::Fn(f) => Some(f.name.clone()),
         Decl::Class { name, .. }
@@ -1226,5 +1321,130 @@ mod tests {
         )
         .unwrap();
         assert!(check(&module).iter().any(|d| d.code == Code::E304));
+    }
+
+    fn cached_check(
+        module: &Module,
+        files: &DeclFiles,
+        scope: &mut ScopeCache,
+        taint: &mut crate::unsafe_taint::TaintCache,
+        changed: &BTreeSet<String>,
+    ) -> Vec<Diagnostic> {
+        check_with_files_and_surface_cached(module, files, None, taint, scope, Some(changed))
+    }
+
+    #[test]
+    fn duplicate_name_decls_keep_distinct_cached_diags() {
+        let module = crate::parser::Parser::parse_module(
+            "fn f(): Int { return missingOne; }\nfn f(): Int { return missingTwo; }\n",
+        )
+        .unwrap();
+        let mut scope = ScopeCache::new();
+        let mut taint = crate::unsafe_taint::TaintCache::new();
+        let empty = BTreeSet::new();
+        let files = DeclFiles::new();
+        let first = cached_check(&module, &files, &mut scope, &mut taint, &empty);
+        let second = cached_check(&module, &files, &mut scope, &mut taint, &empty);
+        for run in [&first, &second] {
+            assert_eq!(
+                run.iter()
+                    .filter(|d| d.message.contains("missingOne"))
+                    .count(),
+                1,
+                "{run:?}"
+            );
+            assert_eq!(
+                run.iter()
+                    .filter(|d| d.message.contains("missingTwo"))
+                    .count(),
+                1,
+                "{run:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn identical_duplicate_decls_share_cached_diags() {
+        let mut module = crate::parser::Parser::parse_module(
+            "fn f(): Int { return missingSame; }\n",
+        )
+        .unwrap();
+        let mut decls: Vec<Arc<Spanned<Decl>>> = module.decls.to_vec();
+        decls.push(module.decls[0].clone());
+        module.decls = Arc::from(decls);
+        let mut scope = ScopeCache::new();
+        let mut taint = crate::unsafe_taint::TaintCache::new();
+        let empty = BTreeSet::new();
+        let files = DeclFiles::new();
+        let first = cached_check(&module, &files, &mut scope, &mut taint, &empty);
+        let second = cached_check(&module, &files, &mut scope, &mut taint, &empty);
+        for run in [&first, &second] {
+            assert_eq!(
+                run.iter()
+                    .filter(|d| d.message.contains("missingSame"))
+                    .count(),
+                2,
+                "{run:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn span_shifted_decl_misses_scope_cache() {
+        let before =
+            crate::parser::Parser::parse_module("fn f(): Int { return missingShift; }\n")
+                .unwrap();
+        let after =
+            crate::parser::Parser::parse_module("\n\nfn f(): Int { return missingShift; }\n")
+                .unwrap();
+        let mut scope = ScopeCache::new();
+        let mut taint = crate::unsafe_taint::TaintCache::new();
+        let empty = BTreeSet::new();
+        let files = DeclFiles::new();
+        let first = cached_check(&before, &files, &mut scope, &mut taint, &empty);
+        let second = cached_check(&after, &files, &mut scope, &mut taint, &empty);
+        let fresh = check(&after);
+        let spans = |diags: &[Diagnostic]| {
+            let mut v: Vec<Option<Span>> = diags
+                .iter()
+                .filter(|d| d.message.contains("missingShift"))
+                .map(|d| d.span)
+                .collect();
+            v.sort_by_key(|s| s.map(|s| (s.start, s.end)));
+            v
+        };
+        assert_eq!(spans(&first).len(), 1, "{first:?}");
+        assert_eq!(spans(&second), spans(&fresh), "{second:?} vs {fresh:?}");
+        assert_ne!(spans(&second), spans(&first));
+    }
+
+    #[test]
+    fn scope_cache_reuse_retags_with_current_decl_files() {
+        let module = crate::parser::Parser::parse_module(
+            "fn f(): Int { return missingFile; }\n",
+        )
+        .unwrap();
+        let span = module.decls[0].span;
+        let mut first_files = DeclFiles::new();
+        first_files.insert((span.start, span.end), Path::new("first.rnx").to_path_buf());
+        let mut second_files = DeclFiles::new();
+        second_files.insert((span.start, span.end), Path::new("second.rnx").to_path_buf());
+        let mut scope = ScopeCache::new();
+        let mut taint = crate::unsafe_taint::TaintCache::new();
+        let empty = BTreeSet::new();
+        let first = cached_check(&module, &first_files, &mut scope, &mut taint, &empty);
+        let second = cached_check(&module, &second_files, &mut scope, &mut taint, &empty);
+        let file_of = |diags: &[Diagnostic]| {
+            diags
+                .iter()
+                .find(|d| d.message.contains("missingFile"))
+                .and_then(|d| d.file.clone())
+        };
+        assert_eq!(file_of(&first), Some(Path::new("first.rnx").to_path_buf()), "{first:?}");
+        assert_eq!(
+            file_of(&second),
+            Some(Path::new("second.rnx").to_path_buf()),
+            "{second:?}"
+        );
     }
 }

@@ -34,33 +34,42 @@ fn docs(name: String, n: Int): String {
       (variable_declaration
         (identifier)
         (expression
-          (string_literal)))
-      (variable_declaration
-        (identifier)
-        (expression
-          (string_literal)))
-      (variable_declaration
-        (identifier)
-        (expression
-          (string_literal)))
-      (variable_declaration
-        (identifier)
-        (expression
-          (string_literal)))
-      (variable_declaration
-        (identifier)
-        (expression
-          (string_literal)))
+          (string_literal
+            (string_fragment))))
       (variable_declaration
         (identifier)
         (expression
           (string_literal
+            (string_fragment))))
+      (variable_declaration
+        (identifier)
+        (expression
+          (string_literal
+            (string_fragment))))
+      (variable_declaration
+        (identifier)
+        (expression
+          (string_literal
+            (string_fragment))))
+      (variable_declaration
+        (identifier)
+        (expression
+          (string_literal
+            (string_fragment)
+            (string_fragment))))
+      (variable_declaration
+        (identifier)
+        (expression
+          (string_literal
+            (string_fragment)
             (interpolation
               (expression
                 (identifier)))
+            (string_fragment)
             (interpolation
               (expression
-                (identifier))))))
+                (identifier)))
+            (string_fragment))))
       (variable_declaration
         (identifier)
         (type
@@ -92,7 +101,8 @@ fn docs(name: String, n: Int): String {
             (argument_list
               (argument
                 (expression
-                  (string_literal)))))))
+                  (string_literal
+                    (string_fragment))))))))
       (statement
         (return_statement
           (expression

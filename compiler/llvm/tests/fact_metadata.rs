@@ -4,7 +4,7 @@ mod scratch;
 
 use inkwell::context::Context;
 
-use llvm::codegen::Jit;
+use llvm::codegen::{release_ir, Jit};
 
 fn lir_of(src: &str, tag: &str) -> lir::instr::Module {
     let dir = crate::scratch::dir(&format!("factmeta-{tag}"));
@@ -21,6 +21,10 @@ fn opt_lir(src: &str, tag: &str, entry: &str) -> lir::instr::Module {
     let mut lir = lir_of(src, tag);
     lir::opt::optimize_lir(&mut lir, 1, entry);
     lir
+}
+
+fn codegen_ir(lir: &lir::instr::Module, name: &str) -> String {
+    release_ir(lir, name, None).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn fn_ir(ir: &str, name: &str) -> String {
@@ -53,7 +57,7 @@ fn exact_count_loop_emits_all_facts() {
     let lir = opt_lir(FRESH_PAIR, "facts", "Main");
     let jit = Jit::compile(&context, &lir, "facts").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 36);
-    let body = fn_ir(&jit.ir(), "Main");
+    let body = fn_ir(&codegen_ir(&lir, "Main"), "Main");
     let tagged: Vec<&str> = body.lines().filter(|l| l.contains("llvm.access.group")).collect();
     assert!(!tagged.is_empty(), "loads need access groups; got:\n{body}");
     assert!(
@@ -84,7 +88,7 @@ fn aliased_params_get_no_parallel_accesses() {
     let context = Context::create();
     let lir = opt_lir(ALIASED, "aliased", "f");
     let jit = Jit::compile(&context, &lir, "aliased").unwrap_or_else(|e| panic!("{e}"));
-    let body = fn_ir(&jit.ir(), "f");
+    let body = fn_ir(&codegen_ir(&lir, "f"), "f");
     assert!(
         !body.contains("llvm.loop.parallel_accesses"),
         "may-alias params must not get parallel_accesses; got:\n{body}"
@@ -97,7 +101,7 @@ fn unknown_bound_gets_no_nuw_or_trip_count() {
     let context = Context::create();
     let lir = opt_lir(ALIASED, "unknown", "f");
     let jit = Jit::compile(&context, &lir, "unknown").unwrap_or_else(|e| panic!("{e}"));
-    let body = fn_ir(&jit.ir(), "f");
+    let body = fn_ir(&codegen_ir(&lir, "f"), "f");
     assert!(!body.contains(" nuw "), "unknown bound must not get nuw; got:\n{body}");
     assert!(!body.contains(" nsw "), "unknown bound must not get nsw; got:\n{body}");
     assert!(
@@ -115,7 +119,7 @@ fn zero_trip_loop_reports_zero_count() {
     let lir = opt_lir(ZERO_TRIP, "zero", "Main");
     let jit = Jit::compile(&context, &lir, "zero").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 7);
-    let body = fn_ir(&jit.ir(), "Main");
+    let body = fn_ir(&codegen_ir(&lir, "Main"), "Main");
     assert!(
         body.contains("llvm.loop.estimated_trip_count"),
         "zero-trip loop needs trip count; got:\n{body}"
@@ -130,7 +134,7 @@ fn proven_unit_stride_inner_gets_vectorize_hints() {
     let lir = opt_lir(PROVEN_INNER, "proven", "Main");
     let jit = Jit::compile(&context, &lir, "proven").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 272);
-    let body = fn_ir(&jit.ir(), "Main");
+    let body = fn_ir(&codegen_ir(&lir, "Main"), "Main");
     assert!(
         body.contains("llvm.loop.vectorize.enable"),
         "proven inner needs vectorize.enable; got:\n{body}"
@@ -163,7 +167,7 @@ fn vectorized_inner_loses_unroll_count() {
     let lir = opt_lir(VECTOR_PAIR, "vecpair", "Main");
     let jit = Jit::compile(&context, &lir, "vecpair").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 23);
-    let body = fn_ir(&jit.ir(), "Main");
+    let body = fn_ir(&codegen_ir(&lir, "Main"), "Main");
     assert!(
         !body.contains("llvm.loop.unroll.count"),
         "vectorized inner must lose unroll.count; got:\n{body}"
@@ -204,7 +208,7 @@ fn small_trip_pair_keeps_existing_hints() {
     let lir = opt_lir(DIVISIBLE_PAIR, "divpair", "Main");
     let jit = Jit::compile(&context, &lir, "divpair").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 11);
-    let body = fn_ir(&jit.ir(), "Main");
+    let body = fn_ir(&codegen_ir(&lir, "Main"), "Main");
     assert!(
         body.contains("llvm.loop.unroll.count"),
         "small-trip pair keeps its unroll hint; got:\n{body}"
@@ -225,7 +229,7 @@ fn unproven_pair_gets_no_vectorize_hints() {
     let context = Context::create();
     let lir = opt_lir(ALIASED_PAIR, "unproven", "f");
     let jit = Jit::compile(&context, &lir, "unproven").unwrap_or_else(|e| panic!("{e}"));
-    let body = fn_ir(&jit.ir(), "f");
+    let body = fn_ir(&codegen_ir(&lir, "f"), "f");
     assert!(
         !body.contains("llvm.loop.vectorize.enable"),
         "unproven loop gets no vectorize.enable; got:\n{body}"
@@ -252,7 +256,7 @@ fn rewritten_accumulation_inner_gets_vectorize_hints() {
     let lir = opt_lir(ACCUM_MATMUL, "accum", "Main");
     let jit = Jit::compile(&context, &lir, "accum").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(jit.call("Main", &[]).unwrap(), 315392);
-    let body = fn_ir(&jit.ir(), "Main");
+    let body = fn_ir(&codegen_ir(&lir, "Main"), "Main");
     assert!(
         body.contains("llvm.loop.vectorize.enable"),
         "rewritten unit-stride inner needs vectorize.enable; got:\n{body}"

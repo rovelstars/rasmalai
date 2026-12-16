@@ -4,6 +4,7 @@ use diagnostics::{Code, Diagnostic, Span};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const FUEL_STEPS: u64 = 1_000_000;
@@ -150,7 +151,7 @@ pub enum ComptimeValue {
 impl ComptimeValue {
     pub fn to_expr(&self, span: Span) -> A::Expr {
         match self {
-            ComptimeValue::Int(v) => A::Expr::Int(*v as i128),
+            ComptimeValue::Int(v) => A::Expr::Int(*v),
             ComptimeValue::Float(v) => A::Expr::Float(*v),
             ComptimeValue::Bool(v) => A::Expr::Bool(*v),
             ComptimeValue::Str(s) => str_lit(s, span).node,
@@ -208,25 +209,25 @@ fn fn_table(module: &A::Module) -> (BTreeMap<String, FnKind>, BTreeMap<String, S
     let mut fns: BTreeMap<String, FnKind> = BTreeMap::new();
     let mut shorts: BTreeMap<String, String> = BTreeMap::new();
     let mut short_owner: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         let A::Decl::Fn(f) = &decl.node else {
             continue;
         };
         fns.insert(
-            f.name.clone(),
+            f.name.to_string(),
             FnKind {
                 is_macro: f.is_macro,
                 def_span: decl.span,
             },
         );
-        let short = f.name.rsplit('.').next().unwrap_or(&f.name).to_string();
-        if short == f.name {
+        let short = f.name.rsplit('.').next().unwrap_or(&*f.name).to_string();
+        if short.as_str() == &*f.name {
             continue;
         }
         match short_owner.get_mut(&short) {
             Some(owner) => *owner = None,
             None => {
-                short_owner.insert(short.clone(), Some(f.name.clone()));
+                short_owner.insert(short.clone(), Some(f.name.to_string()));
             }
         }
     }
@@ -239,7 +240,7 @@ fn fn_table(module: &A::Module) -> (BTreeMap<String, FnKind>, BTreeMap<String, S
 }
 
 fn macro_attr<'a>(attrs: &'a [A::Attr]) -> Vec<&'a A::Attr> {
-    attrs.iter().filter(|a| a.name == "Macro").collect()
+    attrs.iter().filter(|a| &*a.name == "Macro").collect()
 }
 
 fn macro_attr_misuse(attrs: &[A::Attr], where_: &str, diags: &mut Vec<Diagnostic>) -> bool {
@@ -364,7 +365,7 @@ fn validate_macro_members(
 }
 
 fn validate_macro_decls(module: &A::Module, diags: &mut Vec<Diagnostic>) {
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         match &decl.node {
             A::Decl::Fn(f) => {
                 if f.is_test || f.is_bench {
@@ -484,6 +485,10 @@ fn hash_expr(h: &mut Sha256, e: &A::Expr) {
         Null => hash_tag(h, 4),
         Int(v) => {
             hash_tag(h, 5);
+            h.update(&v.to_le_bytes());
+        }
+        UInt(v) => {
+            hash_tag(h, 35);
             h.update(&v.to_le_bytes());
         }
         Float(v) => {
@@ -794,6 +799,208 @@ pub fn expand_syntax(
         }
         return diags;
     }
+    fn expr_hit_a(
+        e: &A::Spanned<A::Expr>,
+        fns: &BTreeMap<String, FnKind>,
+        shorts: &BTreeMap<String, String>,
+        check_calls: bool,
+    ) -> bool {
+        if check_calls
+            && !(e.span.start == 0 && e.span.end == 0)
+            && let A::Expr::Call { callee, .. } = &e.node
+            && let A::Expr::Ident(name) = &callee.node
+            && let Some(kind) = fns.get(&**name)
+            && kind.is_macro
+        {
+            return true;
+        }
+        let children = match &e.node {
+            A::Expr::Array(items) => items.iter().any(|i| expr_hit_a(&i.expr, fns, shorts, check_calls)),
+            A::Expr::Call { callee, args, trailing, .. } => {
+                expr_hit_a(callee, fns, shorts, check_calls)
+                    || args.iter().any(|a| expr_hit_a(&a.value, fns, shorts, check_calls))
+                    || trailing.as_ref().is_some_and(|b| block_hit_a(b, fns, shorts, check_calls))
+            }
+            A::Expr::Binary { lhs, rhs, .. } => {
+                expr_hit_a(lhs, fns, shorts, check_calls) || expr_hit_a(rhs, fns, shorts, check_calls)
+            }
+            A::Expr::Unary { rhs, .. } | A::Expr::Postfix { expr: rhs, .. } => {
+                expr_hit_a(rhs, fns, shorts, check_calls)
+            }
+            A::Expr::Ternary { cond, then, otherwise } => {
+                expr_hit_a(cond, fns, shorts, check_calls)
+                    || expr_hit_a(then, fns, shorts, check_calls)
+                    || expr_hit_a(otherwise, fns, shorts, check_calls)
+            }
+            A::Expr::Range { lo, hi, .. } => {
+                expr_hit_a(lo, fns, shorts, check_calls) || expr_hit_a(hi, fns, shorts, check_calls)
+            }
+            A::Expr::Index { base, index } => {
+                expr_hit_a(base, fns, shorts, check_calls) || expr_hit_a(index, fns, shorts, check_calls)
+            }
+            A::Expr::Member { base, .. } => expr_hit_a(base, fns, shorts, check_calls),
+            A::Expr::Cast { expr: x, .. } | A::Expr::Is { base: x, .. } => {
+                expr_hit_a(x, fns, shorts, check_calls)
+            }
+            A::Expr::New { args, .. } => {
+                args.iter().any(|a| expr_hit_a(&a.value, fns, shorts, check_calls))
+            }
+            A::Expr::Macro { args, .. } => {
+                args.iter().any(|a| expr_hit_a(a, fns, shorts, check_calls))
+            }
+            A::Expr::Closure { body, .. } => match body {
+                A::FnBody::Block(b) => block_hit_a(b, fns, shorts, check_calls),
+                A::FnBody::Expr(x) => expr_hit_a(x, fns, shorts, check_calls),
+            },
+            A::Expr::Interp(parts) => parts.iter().any(|p| match p {
+                A::InterpPart::Expr(x) => expr_hit_a(x, fns, shorts, check_calls),
+                A::InterpPart::Text(_) => false,
+            }),
+            A::Expr::Record(fields) => {
+                fields.iter().any(|f| expr_hit_a(f.value(), fns, shorts, check_calls))
+            }
+            A::Expr::MapLiteral(entries) => {
+                entries.iter().any(|en| expr_hit_a(en.value(), fns, shorts, check_calls))
+            }
+            A::Expr::Tuple(items) => items.iter().any(|i| expr_hit_a(i, fns, shorts, check_calls)),
+            A::Expr::TupleGet { base, .. } => expr_hit_a(base, fns, shorts, check_calls),
+            A::Expr::Switch { scrutinee, cases, default } => {
+                expr_hit_a(scrutinee, fns, shorts, check_calls)
+                    || cases.iter().any(|c| {
+                        c.guard.as_ref().is_some_and(|g| expr_hit_a(g, fns, shorts, check_calls))
+                            || match &c.body {
+                                A::SwitchExprBody::Expr(x) => expr_hit_a(x, fns, shorts, check_calls),
+                                A::SwitchExprBody::Block(b) => block_hit_a(b, fns, shorts, check_calls),
+                            }
+                    })
+                    || default.as_ref().is_some_and(|d| match d {
+                        A::SwitchExprBody::Expr(x) => expr_hit_a(x, fns, shorts, check_calls),
+                        A::SwitchExprBody::Block(b) => block_hit_a(b, fns, shorts, check_calls),
+                    })
+            }
+            A::Expr::Coalesce { lhs, rhs } => {
+                expr_hit_a(lhs, fns, shorts, check_calls) || expr_hit_a(rhs, fns, shorts, check_calls)
+            }
+            A::Expr::OptChain { base, .. } => expr_hit_a(base, fns, shorts, check_calls),
+            A::Expr::OptCall { base, args, .. } => {
+                expr_hit_a(base, fns, shorts, check_calls)
+                    || args.iter().any(|a| expr_hit_a(&a.value, fns, shorts, check_calls))
+            }
+            A::Expr::Await(x) | A::Expr::Propagate(x) => expr_hit_a(x, fns, shorts, check_calls),
+            A::Expr::UnsafeBlock(b) => block_hit_a(b, fns, shorts, check_calls),
+            _ => false,
+        };
+        if children {
+            return true;
+        }
+        let A::Expr::Macro { name, .. } = &e.node else {
+            return false;
+        };
+        is_syntax_macro(name)
+            || fns.contains_key(&**name)
+            || shorts.get(&**name).is_some_and(|full| fns.contains_key(full.as_str()))
+    }
+    fn block_hit_a(
+        b: &A::Block,
+        fns: &BTreeMap<String, FnKind>,
+        shorts: &BTreeMap<String, String>,
+        check_calls: bool,
+    ) -> bool {
+        b.stmts.iter().any(|s| stmt_hit_a(&s.node, fns, shorts, check_calls))
+    }
+    fn stmt_hit_a(
+        s: &A::Stmt,
+        fns: &BTreeMap<String, FnKind>,
+        shorts: &BTreeMap<String, String>,
+        check_calls: bool,
+    ) -> bool {
+        match s {
+            A::Stmt::Var { value, .. } => expr_hit_a(value, fns, shorts, check_calls),
+            A::Stmt::DestructureTuple { value, .. }
+            | A::Stmt::DestructureRecord { value, .. }
+            | A::Stmt::DestructureArray { value, .. } => expr_hit_a(value, fns, shorts, check_calls),
+            A::Stmt::Assign { target, value, .. } => {
+                expr_hit_a(target, fns, shorts, check_calls) || expr_hit_a(value, fns, shorts, check_calls)
+            }
+            A::Stmt::Expr(x) => expr_hit_a(x, fns, shorts, check_calls),
+            A::Stmt::If { cond, then, otherwise } => {
+                let c = match cond {
+                    A::IfCond::Expr(x) => expr_hit_a(x, fns, shorts, check_calls),
+                    A::IfCond::Let { value, .. } => expr_hit_a(value, fns, shorts, check_calls),
+                };
+                c || block_hit_a(then, fns, shorts, check_calls)
+                    || match otherwise {
+                        Some(A::Else::Block(b)) => block_hit_a(b, fns, shorts, check_calls),
+                        _ => false,
+                    }
+            }
+            A::Stmt::For { iter, body, .. } => {
+                expr_hit_a(iter, fns, shorts, check_calls) || block_hit_a(body, fns, shorts, check_calls)
+            }
+            A::Stmt::While { cond, body } | A::Stmt::DoWhile { cond, body } => {
+                expr_hit_a(cond, fns, shorts, check_calls) || block_hit_a(body, fns, shorts, check_calls)
+            }
+            A::Stmt::Switch { scrutinee, cases, default } => {
+                expr_hit_a(scrutinee, fns, shorts, check_calls)
+                    || cases.iter().any(|c| {
+                        c.guard.as_ref().is_some_and(|g| expr_hit_a(g, fns, shorts, check_calls))
+                            || c.body.iter().any(|st| stmt_hit_a(&st.node, fns, shorts, check_calls))
+                    })
+                    || default.as_ref().is_some_and(|d| {
+                        d.iter().any(|st| stmt_hit_a(&st.node, fns, shorts, check_calls))
+                    })
+            }
+            A::Stmt::Return(x) | A::Stmt::Throw(x) => {
+                x.as_ref().is_some_and(|x| expr_hit_a(x, fns, shorts, check_calls))
+            }
+            A::Stmt::Assert(x) => expr_hit_a(x, fns, shorts, check_calls),
+            A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => block_hit_a(b, fns, shorts, check_calls),
+            A::Stmt::Guard { value, otherwise, .. } => {
+                expr_hit_a(value, fns, shorts, check_calls)
+                    || block_hit_a(otherwise, fns, shorts, check_calls)
+            }
+            A::Stmt::Try { body, catch, finally } => {
+                block_hit_a(body, fns, shorts, check_calls)
+                    || catch.as_ref().is_some_and(|(_, b)| block_hit_a(b, fns, shorts, check_calls))
+                    || finally.as_ref().is_some_and(|b| block_hit_a(b, fns, shorts, check_calls))
+            }
+            A::Stmt::Slot { body, .. } => block_hit_a(body, fns, shorts, check_calls),
+            A::Stmt::Spread { value, .. } => expr_hit_a(value, fns, shorts, check_calls),
+            A::Stmt::Break | A::Stmt::Continue | A::Stmt::Fallthrough | A::Stmt::Pass | A::Stmt::Empty => false,
+        }
+    }
+    fn fn_hit_a(f: &A::FnDecl, fns: &BTreeMap<String, FnKind>, shorts: &BTreeMap<String, String>, check_calls: bool) -> bool {
+        match &f.body {
+            A::FnBody::Block(b) => block_hit_a(b, fns, shorts, check_calls),
+            A::FnBody::Expr(x) => expr_hit_a(x, fns, shorts, check_calls),
+        }
+    }
+    fn member_hit_a(m: &A::ClassMember, fns: &BTreeMap<String, FnKind>, shorts: &BTreeMap<String, String>, check_calls: bool) -> bool {
+        match m {
+            A::ClassMember::Field(f) => {
+                f.value.as_ref().is_some_and(|v| expr_hit_a(v, fns, shorts, check_calls))
+            }
+            A::ClassMember::Method(f) => fn_hit_a(f, fns, shorts, check_calls),
+            A::ClassMember::Init { body, .. }
+            | A::ClassMember::Deinit(body)
+            | A::ClassMember::OnReload { body, .. } => block_hit_a(body, fns, shorts, check_calls),
+        }
+    }
+    fn decl_hit_a(d: &A::Decl, fns: &BTreeMap<String, FnKind>, shorts: &BTreeMap<String, String>, check_calls: bool) -> bool {
+        match d {
+            A::Decl::Class { members, .. }
+            | A::Decl::Struct { members, .. }
+            | A::Decl::Trait { members, .. }
+            | A::Decl::Interface { members, .. }
+            | A::Decl::Extension { members, .. } => {
+                members.iter().any(|m| member_hit_a(&m.node, fns, shorts, check_calls))
+            }
+            A::Decl::Fn(f) => fn_hit_a(f, fns, shorts, check_calls),
+            A::Decl::Const { value, .. } => expr_hit_a(value, fns, shorts, check_calls),
+            A::Decl::Stmt(s) => stmt_hit_a(&s.node, fns, shorts, check_calls),
+            _ => false,
+        }
+    }
     for iter in 0..ITER_CAP {
         let mut ctx = PassCtx {
             opts,
@@ -805,8 +1012,22 @@ pub fn expand_syntax(
             node_count: 0,
             capped: false,
         };
-        for decl in &mut module.decls {
-            rewrite_decl_a(&mut decl.node, &mut ctx);
+        for decl in Arc::make_mut(&mut module.decls).iter_mut() {
+            if matches!(
+                &decl.node,
+                A::Decl::Class { .. }
+                    | A::Decl::Struct { .. }
+                    | A::Decl::Trait { .. }
+                    | A::Decl::Interface { .. }
+                    | A::Decl::Extension { .. }
+                    | A::Decl::Fn(_)
+                    | A::Decl::Const { .. }
+                    | A::Decl::Stmt(_)
+            ) {
+                if Arc::strong_count(decl) == 1 || decl_hit_a(&decl.node, ctx.fns, ctx.shorts, ctx.check_calls) {
+                    rewrite_decl_a(&mut Arc::make_mut(decl).node, &mut ctx);
+                }
+            }
             if ctx.capped {
                 break;
             }
@@ -975,7 +1196,7 @@ fn rewrite_stmt_a(stmt: &mut A::Stmt, ctx: &mut PassCtx) {
 
 fn call_macro_expr(name: &str, args: &[A::Spanned<A::Expr>], span: Span) -> A::Expr {
     A::Expr::Call {
-        callee: Box::new(A::sp(A::Expr::Ident(name.to_string()), span)),
+        callee: Box::new(A::sp(A::Expr::Ident(name.into()), span)),
         type_args: Vec::new(),
         args: vec![A::CallArg {
             name: None,
@@ -993,7 +1214,7 @@ fn rewrite_expr_a(expr: &mut A::Expr, span: Span, ctx: &mut PassCtx) {
         && !(span.start == 0 && span.end == 0)
         && let A::Expr::Call { callee, .. } = expr
         && let A::Expr::Ident(name) = &callee.node
-        && let Some(kind) = ctx.fns.get(name)
+        && let Some(kind) = ctx.fns.get(&**name)
         && kind.is_macro
     {
         let short = name.rsplit('.').next().unwrap_or(name);
@@ -1033,10 +1254,10 @@ fn rewrite_expr_a(expr: &mut A::Expr, span: Span, ctx: &mut PassCtx) {
     }
     let resolved = ctx
         .fns
-        .get_key_value(name.as_str())
+        .get_key_value(&**name)
         .or_else(|| {
             ctx.shorts
-                .get(name.as_str())
+                .get(&**name)
                 .and_then(|full| ctx.fns.get_key_value(full.as_str()))
         });
     let Some((full, kind)) = resolved else {
@@ -1283,7 +1504,7 @@ pub enum ConstVal {
 impl ConstVal {
     pub fn to_expr(&self, span: Span) -> A::Expr {
         match self {
-            ConstVal::Int(v) => A::Expr::Int(*v as i128),
+            ConstVal::Int(v) => A::Expr::Int(*v),
             ConstVal::Float(v) => A::Expr::Float(*v),
             ConstVal::Bool(v) => A::Expr::Bool(*v),
             ConstVal::Str(s) => str_lit(s, span).node,
@@ -1312,7 +1533,8 @@ impl ConstVal {
 pub fn eval_const(expr: &A::Expr) -> Result<ConstVal, ()> {
     match expr {
         A::Expr::Bool(b) => Ok(ConstVal::Bool(*b)),
-        A::Expr::Int(i) => i64::try_from(*i).map(ConstVal::Int).map_err(|_| ()),
+        A::Expr::Int(i) => Ok(ConstVal::Int(*i)),
+        A::Expr::UInt(_) => Err(()),
         A::Expr::Float(f) => Ok(ConstVal::Float(*f)),
         e if as_str_lit(e).is_some() => Ok(ConstVal::Str(as_str_lit(e).unwrap_or_default())),
         A::Expr::Unary { op, rhs } => {
@@ -1386,8 +1608,8 @@ fn type_to_string(ty: &A::Type) -> String {
 }
 
 struct TypeShape {
-    name: String,
-    fields: Vec<(String, String, Span)>,
+    name: Arc<str>,
+    fields: Vec<(Arc<str>, String, Span)>,
 }
 
 fn shape_of(decl: &A::Decl) -> Option<TypeShape> {
@@ -1421,8 +1643,8 @@ fn member_names(decl: &A::Decl) -> Vec<(String, Span)> {
         A::Decl::Class { members, .. } | A::Decl::Struct { members, .. } => members
             .iter()
             .filter_map(|m| match &m.node {
-                A::ClassMember::Field(f) => Some((f.name.clone(), m.span)),
-                A::ClassMember::Method(f) => Some((f.name.clone(), m.span)),
+                A::ClassMember::Field(f) => Some((f.name.to_string(), m.span)),
+                A::ClassMember::Method(f) => Some((f.name.to_string(), m.span)),
                 A::ClassMember::Init { .. } => Some(("init".to_string(), m.span)),
                 A::ClassMember::Deinit(_) => Some(("deinit".to_string(), m.span)),
                 A::ClassMember::OnReload { .. } => Some(("onReload".to_string(), m.span)),
@@ -1436,7 +1658,7 @@ fn derive_names(attr: &A::Attr) -> Vec<(String, Span)> {
     attr.args
         .iter()
         .filter_map(|a| match &a.node {
-            A::Expr::Ident(n) => Some((n.clone(), a.span)),
+            A::Expr::Ident(n) => Some((n.to_string(), a.span)),
             _ => None,
         })
         .collect()
@@ -1461,7 +1683,7 @@ fn debug_method(shape: &TypeShape, use_span: Span) -> A::FnDecl {
     parts.push(A::InterpPart::Text(")".to_string()));
     A::FnDecl {
         access: A::Access::Internal,
-        name: "debug".to_string(),
+        name: "debug".into(),
         type_params: Vec::new(),
         params: Vec::new(),
         ret: Some(A::Type::named("String")),
@@ -1479,7 +1701,7 @@ fn debug_method(shape: &TypeShape, use_span: Span) -> A::FnDecl {
             )],
         }),
         attrs: Vec::new(),
-        docs: String::new(),
+        docs: A::empty_docs(),
     }
 }
 
@@ -1521,7 +1743,7 @@ fn clone_method(shape: &TypeShape, use_span: Span, is_class: bool) -> A::FnDecl 
     };
     A::FnDecl {
         access: A::Access::Internal,
-        name: "clone".to_string(),
+        name: "clone".into(),
         type_params: Vec::new(),
         params: Vec::new(),
         ret: Some(A::Type::named(&shape.name)),
@@ -1539,7 +1761,7 @@ fn clone_method(shape: &TypeShape, use_span: Span, is_class: bool) -> A::FnDecl 
             )],
         }),
         attrs: Vec::new(),
-        docs: String::new(),
+        docs: A::empty_docs(),
     }
 }
 
@@ -1652,14 +1874,14 @@ struct Gensym {
 }
 
 impl Gensym {
-    fn fresh(&mut self, name: &str) -> String {
+    fn fresh(&mut self, name: &str) -> Arc<str> {
         self.counter += 1;
-        format!("__m{}_{}", self.counter, name)
+        format!("__m{}_{}", self.counter, name).into()
     }
 }
 
 fn hygienize_fn(f: &mut A::FnDecl, gensym: &mut Gensym) {
-    let mut scopes: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    let mut scopes: Vec<Vec<(Arc<str>, Arc<str>)>> = vec![Vec::new()];
     for p in &mut f.params {
         let fresh = gensym.fresh(&p.name);
         scopes[0].push((p.name.clone(), fresh.clone()));
@@ -1671,10 +1893,10 @@ fn hygienize_fn(f: &mut A::FnDecl, gensym: &mut Gensym) {
     }
 }
 
-fn lookup(scopes: &[Vec<(String, String)>], name: &str) -> Option<String> {
+fn lookup(scopes: &[Vec<(Arc<str>, Arc<str>)>], name: &str) -> Option<Arc<str>> {
     for scope in scopes.iter().rev() {
         for (old, new) in scope.iter().rev() {
-            if old == name {
+            if &**old == name {
                 return Some(new.clone());
             }
         }
@@ -1684,7 +1906,7 @@ fn lookup(scopes: &[Vec<(String, String)>], name: &str) -> Option<String> {
 
 fn hygienize_block(
     block: &mut A::Block,
-    scopes: &mut Vec<Vec<(String, String)>>,
+    scopes: &mut Vec<Vec<(Arc<str>, Arc<str>)>>,
     gensym: &mut Gensym,
 ) {
     scopes.push(Vec::new());
@@ -1696,7 +1918,7 @@ fn hygienize_block(
 
 fn hygienize_stmt(
     stmt: &mut A::Stmt,
-    scopes: &mut Vec<Vec<(String, String)>>,
+    scopes: &mut Vec<Vec<(Arc<str>, Arc<str>)>>,
     gensym: &mut Gensym,
 ) {
     match stmt {
@@ -1737,9 +1959,9 @@ fn hygienize_stmt(
         }
         A::Stmt::For { binding, iter, body } => {
             hygienize_expr(&mut iter.node, scopes, gensym);
-            let rename = |names: &mut Vec<String>, gensym: &mut Gensym| {
-                let fresh: Vec<String> = names.iter().map(|n| gensym.fresh(n)).collect();
-                let pairs: Vec<(String, String)> =
+            let rename = |names: &mut Vec<Arc<str>>, gensym: &mut Gensym| {
+                let fresh: Vec<Arc<str>> = names.iter().map(|n| gensym.fresh(n)).collect();
+                let pairs: Vec<(Arc<str>, Arc<str>)> =
                     names.iter().cloned().zip(fresh.clone()).collect();
                 *names = fresh;
                 pairs
@@ -1748,7 +1970,7 @@ fn hygienize_stmt(
                 A::ForBinding::One(n) => {
                     let mut v = vec![n.clone()];
                     let p = rename(&mut v, gensym);
-                    *n = v.pop().unwrap_or_default();
+                    *n = v.pop().unwrap_or_else(|| Arc::from(""));
                     p
                 }
                 A::ForBinding::Many(v) => rename(v, gensym),
@@ -1763,7 +1985,7 @@ fn hygienize_stmt(
 
 fn hygienize_expr(
     expr: &mut A::Expr,
-    scopes: &mut Vec<Vec<(String, String)>>,
+    scopes: &mut Vec<Vec<(Arc<str>, Arc<str>)>>,
     gensym: &mut Gensym,
 ) {
     match expr {
@@ -1822,7 +2044,7 @@ fn check_attrs_closed(decl_kind: &str, attrs: &[A::Attr], diags: &mut Vec<Diagno
         if a.inner {
             continue;
         }
-        if !KNOWN_ATTRS.contains(&a.name.as_str()) {
+        if !KNOWN_ATTRS.contains(&&*a.name) {
             diags.push(
                 Diagnostic::new(
                     Code::E108,
@@ -1848,15 +2070,15 @@ fn strip_consumed_derives(node: &mut A::Decl, consumed: &[String]) {
     };
     if let Some(attrs) = attrs {
         for a in attrs.iter_mut() {
-            if a.name != "Derive" {
+            if &*a.name != "Derive" {
                 continue;
             }
             a.args.retain(|x| match &x.node {
-                A::Expr::Ident(n) => !consumed.contains(n),
+                A::Expr::Ident(n) => !consumed.iter().any(|c| c.as_str() == &**n),
                 _ => true,
             });
         }
-        attrs.retain(|a| a.name != "Derive" || !a.args.is_empty());
+        attrs.retain(|a| &*a.name != "Derive" || !a.args.is_empty());
     }
 }
 
@@ -1872,10 +2094,10 @@ pub fn expand_comptime(
     let mut diags = Vec::new();
     let mut comptime_fns: BTreeMap<String, Span> = BTreeMap::new();
     let mut short_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         if let A::Decl::Fn(f) = &decl.node {
-            if f.attrs.iter().any(|a| a.name == "CompTime") {
-                comptime_fns.insert(f.name.clone(), decl.span);
+            if f.attrs.iter().any(|a| &*a.name == "CompTime") {
+                comptime_fns.insert(f.name.to_string(), decl.span);
                 if let Some(short) = f.name.rsplit('.').next() {
                     *short_counts.entry(short.to_string()).or_insert(0) += 1;
                 }
@@ -1889,7 +2111,7 @@ pub fn expand_comptime(
             }
         }
     }
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         match &decl.node {
             A::Decl::Class { attrs, members, .. } => {
                 check_attrs_closed("class", attrs, &mut diags);
@@ -1918,7 +2140,7 @@ pub fn expand_comptime(
                 | A::Decl::Record { attrs, .. }
                 | A::Decl::Enum { attrs, .. } => attrs
                     .iter()
-                    .filter(|a| a.name == "Derive")
+                    .filter(|a| &*a.name == "Derive")
                     .flat_map(derive_names)
                     .collect(),
                 _ => Vec::new(),
@@ -1931,7 +2153,7 @@ pub fn expand_comptime(
                 if dname == "Clone" || dname == "Debug" {
                     let shape = shape_of(&module.decls[idx].node);
                     match apply_builtin_derive(
-                        &mut module.decls[idx].node,
+                        &mut module.decl_at_mut(idx).node,
                         &dname,
                         shape.as_ref(),
                         dspan,
@@ -1984,7 +2206,7 @@ pub fn expand_comptime(
                     continue;
                 };
                 match apply_user_derive(
-                    &mut module.decls[idx].node,
+                    &mut module.decl_at_mut(idx).node,
                     shape,
                     &dname,
                     cspan,
@@ -2002,7 +2224,9 @@ pub fn expand_comptime(
                     Err(d) => diags.push(d),
                 }
             }
-            strip_consumed_derives(&mut module.decls[idx].node, &consumed);
+            if !consumed.is_empty() {
+                strip_consumed_derives(&mut module.decl_at_mut(idx).node, &consumed);
+            }
         }
         if !changed {
             let _ = iter;
@@ -2018,6 +2242,71 @@ pub fn expand_comptime(
             );
         }
     }
+    fn expr_hit_b(e: &A::Spanned<A::Expr>) -> bool {
+        if let A::Expr::Macro { name, .. } = &e.node {
+            if &**name == "StaticAssert" || &**name == "CompTime" {
+                return true;
+            }
+        }
+        match &e.node {
+            A::Expr::Array(items) => items.iter().any(|i| expr_hit_b(&i.expr)),
+            A::Expr::Call { callee, args, .. } => {
+                expr_hit_b(callee) || args.iter().any(|a| expr_hit_b(&a.value))
+            }
+            A::Expr::Binary { lhs, rhs, .. } => expr_hit_b(lhs) || expr_hit_b(rhs),
+            A::Expr::Macro { args, .. } => args.iter().any(expr_hit_b),
+            _ => false,
+        }
+    }
+    fn block_hit_b(b: &A::Block) -> bool {
+        b.stmts.iter().any(|s| {
+            let static_hit = matches!(&s.node, A::Stmt::Var { is_static: true, value, .. } if expr_hit_b(value));
+            static_hit || stmt_hit_b(&s.node)
+        })
+    }
+    fn stmt_hit_b(s: &A::Stmt) -> bool {
+        match s {
+            A::Stmt::Var { value, .. } => expr_hit_b(value),
+            A::Stmt::Expr(x) => expr_hit_b(x),
+            A::Stmt::Return(x) => x.as_ref().is_some_and(expr_hit_b),
+            A::Stmt::If { cond, then, otherwise } => {
+                let c = match cond {
+                    A::IfCond::Expr(x) => expr_hit_b(x),
+                    A::IfCond::Let { value, .. } => expr_hit_b(value),
+                };
+                c || block_hit_b(then)
+                    || matches!(otherwise, Some(A::Else::Block(b)) if block_hit_b(b))
+            }
+            A::Stmt::For { iter, body, .. } => expr_hit_b(iter) || block_hit_b(body),
+            A::Stmt::While { cond, body } | A::Stmt::DoWhile { cond, body } => {
+                expr_hit_b(cond) || block_hit_b(body)
+            }
+            _ => false,
+        }
+    }
+    fn fn_hit_b(f: &A::FnDecl) -> bool {
+        match &f.body {
+            A::FnBody::Block(b) => block_hit_b(b),
+            A::FnBody::Expr(x) => expr_hit_b(x),
+        }
+    }
+    fn decl_hit_b(d: &A::Decl) -> bool {
+        match d {
+            A::Decl::Fn(f) => fn_hit_b(f),
+            A::Decl::Const { value, .. } => expr_hit_b(value),
+            A::Decl::Class { members, .. } | A::Decl::Struct { members, .. } => {
+                members.iter().any(|m| match &m.node {
+                    A::ClassMember::Field(f) => f.value.as_ref().is_some_and(expr_hit_b),
+                    A::ClassMember::Method(f) => fn_hit_b(f),
+                    A::ClassMember::Init { body, .. }
+                    | A::ClassMember::Deinit(body)
+                    | A::ClassMember::OnReload { body, .. } => block_hit_b(body),
+                })
+            }
+            A::Decl::Stmt(s) => stmt_hit_b(&s.node),
+            _ => false,
+        }
+    }
     let mut bctx = PhaseBCtx {
         opts,
         runner,
@@ -2027,8 +2316,20 @@ pub fn expand_comptime(
         node_count: 0,
         capped: false,
     };
-    for decl in &mut module.decls {
-        bctx.rewrite_decl(&mut decl.node, decl.span);
+    for decl in Arc::make_mut(&mut module.decls).iter_mut() {
+        if matches!(
+            &decl.node,
+            A::Decl::Fn(_)
+                | A::Decl::Const { .. }
+                | A::Decl::Class { .. }
+                | A::Decl::Struct { .. }
+                | A::Decl::Stmt(_)
+        ) {
+            if Arc::strong_count(decl) == 1 || decl_hit_b(&decl.node) {
+                let span = decl.span;
+                bctx.rewrite_decl(&mut Arc::make_mut(decl).node, span);
+            }
+        }
         if bctx.capped {
             break;
         }
@@ -2087,7 +2388,7 @@ fn apply_builtin_derive(
             return Err(Diagnostic::new(Code::E108, "unknown builtin derive").with_span(use_span));
         }
     };
-    if let Some((_, prev)) = existing.iter().find(|(n, _)| *n == method.name) {
+    if let Some((_, prev)) = existing.iter().find(|(n, _)| n.as_str() == &*method.name) {
         return Err(Diagnostic::new(
             Code::E121,
             format!(
@@ -2134,7 +2435,7 @@ fn apply_user_derive(
 ) -> Result<bool, Diagnostic> {
     let mut sorted = shape.fields.clone();
     sorted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut info_items = vec![ComptimeValue::Str(shape.name.clone())];
+    let mut info_items = vec![ComptimeValue::Str(shape.name.to_string())];
     for (fname, fty, _) in &sorted {
         info_items.push(ComptimeValue::Str(format!("{fname}:{fty}")));
     }
@@ -2189,10 +2490,11 @@ fn apply_user_derive(
             )
             .with_span(use_span));
         }
-        let first = m.decls.pop().unwrap_or_else(|| unreachable!());
+        let first =
+            Arc::try_unwrap(m.decls[0].clone()).unwrap_or_else(|a| (*a).clone());
         match first.node {
             A::Decl::Fn(mut f) => {
-                if let Some((_, prev)) = existing.iter().find(|(n, _)| *n == f.name) {
+                if let Some((_, prev)) = existing.iter().find(|(n, _)| n.as_str() == &*f.name) {
                     return Err(Diagnostic::new(
                         Code::E121,
                         format!(
@@ -2337,7 +2639,7 @@ impl PhaseBCtx<'_> {
                     return;
                 }
                 if let A::Expr::Macro { name, args, .. } = &e.node {
-                    if name == "StaticAssert" {
+                    if &**name == "StaticAssert" {
                         let owned = args.clone();
                         self.apply_static_assert(&owned, s);
                     }
@@ -2383,8 +2685,8 @@ impl PhaseBCtx<'_> {
         if self.capped {
             return;
         }
-        let is_sa = matches!(expr, A::Expr::Macro { name, .. } if name == "StaticAssert");
-        let is_ct = matches!(expr, A::Expr::Macro { name, .. } if name == "CompTime");
+        let is_sa = matches!(expr, A::Expr::Macro { name, .. } if &**name == "StaticAssert");
+        let is_ct = matches!(expr, A::Expr::Macro { name, .. } if &**name == "CompTime");
         if is_sa {
             if let A::Expr::Macro { args, .. } = expr {
                 for a in args.iter_mut() {
@@ -2482,7 +2784,7 @@ impl PhaseBCtx<'_> {
 
     fn rewrite_comptime_value(&mut self, expr: &mut A::Expr, span: Span) -> bool {
         let inner = match expr {
-            A::Expr::Macro { name, args, .. } if name == "CompTime" => {
+            A::Expr::Macro { name, args, .. } if &**name == "CompTime" => {
                 args.first().cloned()
             }
             _ => None,
@@ -2511,7 +2813,7 @@ impl PhaseBCtx<'_> {
         if let A::Expr::Call { callee, args, .. } = &inner.node {
             if let A::Expr::Ident(fname) = &callee.node {
                 let fname = fname.clone();
-                let Some(cspan) = self.comptime_fns.get(&fname).cloned() else {
+                let Some(cspan) = self.comptime_fns.get(&*fname).cloned() else {
                     self.diags.push(
                         Diagnostic::new(
                             Code::E122,

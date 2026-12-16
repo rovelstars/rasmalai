@@ -1,6 +1,163 @@
 use crate::instr::*;
 use crate::opt::{instr_dst, instr_reads, term_reads};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default)]
+struct LocalSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+struct LocalSetIter<'a> {
+    words: &'a [u64],
+    word: usize,
+    bits: u64,
+}
+
+impl Iterator for LocalSetIter<'_> {
+    type Item = Local;
+
+    fn next(&mut self) -> Option<Local> {
+        loop {
+            if self.bits != 0 {
+                let bit = self.bits.trailing_zeros() as usize;
+                self.bits &= self.bits - 1;
+                return Some((self.word * 64 + bit) as Local);
+            }
+            self.word += 1;
+            if self.word >= self.words.len() {
+                return None;
+            }
+            self.bits = self.words[self.word];
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a LocalSet {
+    type Item = Local;
+    type IntoIter = LocalSetIter<'a>;
+
+    fn into_iter(self) -> LocalSetIter<'a> {
+        self.iter()
+    }
+}
+
+impl Extend<Local> for LocalSet {
+    fn extend<T: IntoIterator<Item = Local>>(&mut self, iter: T) {
+        for l in iter {
+            self.insert(l);
+        }
+    }
+}
+
+impl FromIterator<Local> for LocalSet {
+    fn from_iter<T: IntoIterator<Item = Local>>(iter: T) -> LocalSet {
+        let mut out = LocalSet::default();
+        out.extend(iter);
+        out
+    }
+}
+
+#[allow(dead_code)]
+impl LocalSet {
+    fn with_capacity(n: usize) -> LocalSet {
+        LocalSet {
+            words: vec![0; n.div_ceil(64)],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, l: Local) -> bool {
+        let idx = l as usize;
+        let w = idx / 64;
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        let bit = 1u64 << (idx % 64);
+        let was = self.words[w] & bit != 0;
+        if !was {
+            self.words[w] |= bit;
+            self.len += 1;
+        }
+        !was
+    }
+
+    fn contains(&self, l: Local) -> bool {
+        let idx = l as usize;
+        match self.words.get(idx / 64) {
+            Some(word) => word & (1u64 << (idx % 64)) != 0,
+            None => false,
+        }
+    }
+
+    fn remove(&mut self, l: Local) -> bool {
+        let idx = l as usize;
+        match self.words.get_mut(idx / 64) {
+            Some(word) => {
+                let bit = 1u64 << (idx % 64);
+                let was = *word & bit != 0;
+                if was {
+                    *word &= !bit;
+                    self.len -= 1;
+                }
+                was
+            }
+            None => false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn iter(&self) -> LocalSetIter<'_> {
+        LocalSetIter {
+            words: &self.words,
+            word: 0,
+            bits: self.words.first().copied().unwrap_or(0),
+        }
+    }
+}
+
+fn vec_get<'a, T>(v: &'a [Option<T>], l: Local) -> Option<&'a T> {
+    v.get(l as usize).and_then(|o| o.as_ref())
+}
+
+fn vec_insert<T>(v: &mut Vec<Option<T>>, l: Local, val: T) {
+    let idx = l as usize;
+    if idx >= v.len() {
+        v.resize_with(idx + 1, || None);
+    }
+    v[idx] = Some(val);
+}
+
+#[allow(dead_code)]
+fn vec_remove<T>(v: &mut Vec<Option<T>>, l: Local) -> Option<T> {
+    match v.get_mut(l as usize) {
+        Some(slot) => slot.take(),
+        None => None,
+    }
+}
+
+fn vec_entry<'a, T: Default>(v: &'a mut Vec<Option<T>>, l: Local) -> &'a mut T {
+    let idx = l as usize;
+    if idx >= v.len() {
+        v.resize_with(idx + 1, || None);
+    }
+    if v[idx].is_none() {
+        v[idx] = Some(T::default());
+    }
+    match v[idx].as_mut() {
+        Some(t) => t,
+        None => unreachable!(),
+    }
+}
+
 
 fn is_scalar_field(ty: &LirType) -> bool {
     matches!(
@@ -22,7 +179,7 @@ fn zero_lit(ty: &LirType) -> Option<Lit> {
 
 enum ObjField {
     Index(usize),
-    Name(String),
+    Name(Arc<str>),
 }
 
 fn field_of(classes: &[ClassDesc], class: usize, field: &ObjField) -> Option<usize> {
@@ -35,7 +192,7 @@ fn field_of(classes: &[ClassDesc], class: usize, field: &ObjField) -> Option<usi
                 None
             }
         }
-        ObjField::Name(name) => desc.field_index.get(name.as_str()).copied(),
+        ObjField::Name(name) => desc.field_index.get(&**name).copied(),
     }
 }
 
@@ -49,16 +206,16 @@ fn access_field(ins: &Instr) -> Option<(Local, ObjField)> {
     }
 }
 
-fn union_alias(alias: &mut BTreeMap<Local, Local>, a: Local, b: Local) {
+fn union_alias(alias: &mut Vec<Option<Local>>, a: Local, b: Local) {
     let ra = find_root(alias, a);
     let rb = find_root(alias, b);
     if ra != rb {
-        alias.insert(ra, rb);
+        vec_insert(alias, ra, rb);
     }
 }
 
-fn find_root(alias: &BTreeMap<Local, Local>, mut x: Local) -> Local {
-    while let Some(p) = alias.get(&x) {
+fn find_root(alias: &[Option<Local>], mut x: Local) -> Local {
+    while let Some(p) = vec_get(alias, x) {
         if *p == x {
             break;
         }
@@ -67,8 +224,8 @@ fn find_root(alias: &BTreeMap<Local, Local>, mut x: Local) -> Local {
     x
 }
 
-fn collect_aliases(func: &Function) -> BTreeMap<Local, Local> {
-    let mut alias: BTreeMap<Local, Local> = BTreeMap::new();
+fn collect_aliases(func: &Function) -> Vec<Option<Local>> {
+    let mut alias: Vec<Option<Local>> = vec![None; func.locals.len()];
     let mut copies: Vec<(Local, Local)> = Vec::new();
     for block in &func.blocks {
         for ins in &block.instrs {
@@ -76,7 +233,7 @@ fn collect_aliases(func: &Function) -> BTreeMap<Local, Local> {
                 copies.push((*dst, *src));
             }
             if let Instr::Defer { body, .. } = ins {
-                for nested in body {
+                for nested in body.iter() {
                     if let Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } = nested {
                         copies.push((*dst, *src));
                     }
@@ -97,13 +254,13 @@ fn mentioned(ins: &Instr, out: &mut Vec<Local>) {
     tmp.clear();
     instr_reads(ins, &mut tmp);
     out.extend(tmp.iter().copied());
-    if let Instr::Call { err, .. } = ins {
+    if let Instr::Call(call) = ins { let err = &call.err; 
         if let Some(e) = err {
             out.push(*e);
         }
     }
     if let Instr::Defer { body, .. } = ins {
-        for nested in body {
+        for nested in body.iter() {
             if let Some(dst) = instr_dst(nested) {
                 out.push(dst);
             }
@@ -133,13 +290,13 @@ enum InstrFact {
 }
 
 struct SroaFacts {
-    alias: BTreeMap<Local, Local>,
-    groups: BTreeMap<Local, BTreeSet<Local>>,
-    defs: BTreeMap<Local, Vec<DefKind>>,
+    alias: Vec<Option<Local>>,
+    groups: Vec<Option<LocalSet>>,
+    defs: Vec<Option<Vec<DefKind>>>,
     instr_facts: Vec<Vec<InstrFact>>,
     term_bad: Vec<Vec<Local>>,
-    defer_access_roots: BTreeSet<Local>,
-    affected: BTreeMap<Local, BTreeSet<usize>>,
+    defer_access_roots: LocalSet,
+    affected: Vec<Option<Vec<usize>>>,
 }
 
 fn fact_of(ins: &Instr) -> InstrFact {
@@ -167,13 +324,13 @@ fn fact_of(ins: &Instr) -> InstrFact {
 
 fn record_def_once(
     ins: &Instr,
-    alias: &BTreeMap<Local, Local>,
-    defs: &mut BTreeMap<Local, Vec<DefKind>>,
+    alias: &[Option<Local>],
+    defs: &mut Vec<Option<Vec<DefKind>>>,
     top: bool,
 ) {
     match ins {
         Instr::StackAlloc { dst, .. } => {
-            defs.entry(*dst).or_default().push(DefKind::Alloc);
+            vec_entry(defs, *dst).push(DefKind::Alloc);
         }
         Instr::Copy { dst, src, .. } => {
             let kind = if top && find_root(alias, *dst) == find_root(alias, *src) {
@@ -181,19 +338,19 @@ fn record_def_once(
             } else {
                 DefKind::Other
             };
-            defs.entry(*dst).or_default().push(kind);
+            vec_entry(defs, *dst).push(kind);
         }
-        Instr::Call { dsts, err, .. } => {
+        Instr::Call(call) => { let dsts = &call.dsts; let err = &call.err; 
             for d in dsts {
-                defs.entry(*d).or_default().push(DefKind::Other);
+                vec_entry(defs, *d).push(DefKind::Other);
             }
             if let Some(e) = err {
-                defs.entry(*e).or_default().push(DefKind::Other);
+                vec_entry(defs, *e).push(DefKind::Other);
             }
         }
         _ => {
             if let Some(dst) = instr_dst(ins) {
-                defs.entry(dst).or_default().push(DefKind::Other);
+                vec_entry(defs, dst).push(DefKind::Other);
             }
         }
     }
@@ -201,12 +358,12 @@ fn record_def_once(
 
 fn collect_sroa_facts(func: &Function) -> SroaFacts {
     let alias = collect_aliases(func);
-    let mut groups: BTreeMap<Local, BTreeSet<Local>> = BTreeMap::new();
-    let mut defs: BTreeMap<Local, Vec<DefKind>> = BTreeMap::new();
+    let mut groups: Vec<Option<LocalSet>> = vec![None; func.locals.len()];
+    let mut defs: Vec<Option<Vec<DefKind>>> = vec![None; func.locals.len()];
     let mut instr_facts: Vec<Vec<InstrFact>> = Vec::with_capacity(func.blocks.len());
     let mut term_bad: Vec<Vec<Local>> = Vec::with_capacity(func.blocks.len());
-    let mut defer_access_roots: BTreeSet<Local> = BTreeSet::new();
-    let mut affected: BTreeMap<Local, BTreeSet<usize>> = BTreeMap::new();
+    let mut defer_access_roots: LocalSet = LocalSet::with_capacity(func.locals.len());
+    let mut affected: Vec<Option<Vec<usize>>> = vec![None; func.locals.len()];
     let mut tmp: Vec<Local> = Vec::new();
     for (bi, block) in func.blocks.iter().enumerate() {
         let mut facts: Vec<InstrFact> = Vec::with_capacity(block.instrs.len());
@@ -214,24 +371,24 @@ fn collect_sroa_facts(func: &Function) -> SroaFacts {
             facts.push(fact_of(ins));
             record_def_once(ins, &alias, &mut defs, true);
             if let Instr::StackAlloc { dst, .. } = ins {
-                affected
-                    .entry(find_root(&alias, *dst))
-                    .or_default()
-                    .insert(bi);
+                let v = vec_entry(&mut affected, find_root(&alias, *dst));
+                if !v.contains(&bi) {
+                    v.push(bi);
+                }
             }
             if let Some((obj, _)) = access_field(ins) {
-                affected
-                    .entry(find_root(&alias, obj))
-                    .or_default()
-                    .insert(bi);
+                let v = vec_entry(&mut affected, find_root(&alias, obj));
+                if !v.contains(&bi) {
+                    v.push(bi);
+                }
             }
             tmp.clear();
             mentioned(ins, &mut tmp);
             for l in tmp.drain(..) {
-                groups.entry(find_root(&alias, l)).or_default().insert(l);
+                vec_entry(&mut groups, find_root(&alias, l)).insert(l);
             }
             if let Instr::Defer { body, .. } = ins {
-                for nested in body {
+                for nested in body.iter() {
                     record_def_once(nested, &alias, &mut defs, false);
                     if let Some((obj, _)) = access_field(nested) {
                         defer_access_roots.insert(find_root(&alias, obj));
@@ -243,14 +400,11 @@ fn collect_sroa_facts(func: &Function) -> SroaFacts {
         tmp.clear();
         term_reads(&block.term, &mut tmp);
         for l in tmp.drain(..) {
-            groups.entry(find_root(&alias, l)).or_default().insert(l);
+            vec_entry(&mut groups, find_root(&alias, l)).insert(l);
         }
         if let Terminator::BrErr { catch_bind, .. } = &block.term {
-            groups
-                .entry(find_root(&alias, *catch_bind))
-                .or_default()
-                .insert(*catch_bind);
-            defs.entry(*catch_bind).or_default().push(DefKind::Other);
+            vec_entry(&mut groups, find_root(&alias, *catch_bind)).insert(*catch_bind);
+            vec_entry(&mut defs, *catch_bind).push(DefKind::Other);
         }
         let bad: Vec<Local> = match &block.term {
             Terminator::Ret(v) => v.clone(),
@@ -352,14 +506,14 @@ fn scalar_replace_one(
         )
     };
     let root = find_root(&facts.alias, alloc);
-    let mut group: BTreeSet<Local> = facts.groups.get(&root).cloned().unwrap_or_default();
+    let mut group: LocalSet = vec_get(&facts.groups, root).cloned().unwrap_or_default();
     group.insert(alloc);
     let mut defs_ok = true;
     for member in &group {
-        match facts.defs.get(member).map(|v| v.as_slice()) {
-            Some([DefKind::Alloc]) if *member == alloc => {}
+        match vec_get(&facts.defs, member).map(|v| v.as_slice()) {
+            Some([DefKind::Alloc]) if member == alloc => {}
             Some([DefKind::Alloc, rest @ ..])
-                if *member == alloc && rest.iter().all(|k| *k == DefKind::AliasCopy) => {}
+                if member == alloc && rest.iter().all(|k| *k == DefKind::AliasCopy) => {}
             Some([DefKind::AliasCopy]) => {}
             _ => {
                 defs_ok = false;
@@ -374,17 +528,17 @@ fn scalar_replace_one(
         for fact in block_facts {
             let ok = match fact {
                 InstrFact::AlwaysOk => true,
-                InstrFact::RetainRelease(obj) => !group.contains(obj),
+                InstrFact::RetainRelease(obj) => !group.contains(*obj),
                 InstrFact::Access { obj, field, value } => {
-                    if group.contains(obj) {
+                    if group.contains(*obj) {
                         field_of(classes, class, field).is_some()
                     } else if let Some(v) = value {
-                        !group.contains(v)
+                        !group.contains(*v)
                     } else {
                         true
                     }
                 }
-                InstrFact::Generic(locals) => !locals.iter().any(|l| group.contains(l)),
+                InstrFact::Generic(locals) => !locals.iter().any(|l| group.contains(*l)),
             };
             if !ok {
                 return false;
@@ -392,11 +546,11 @@ fn scalar_replace_one(
         }
     }
     for bad in &facts.term_bad {
-        if bad.iter().any(|l| group.contains(l)) {
+        if bad.iter().any(|l| group.contains(*l)) {
             return false;
         }
     }
-    if facts.defer_access_roots.contains(&root) {
+    if facts.defer_access_roots.contains(root) {
         return false;
     }
     let mut field_locals: Vec<Option<Local>> = Vec::with_capacity(field_types.len());
@@ -409,11 +563,7 @@ fn scalar_replace_one(
             field_locals.push(None);
         }
     }
-    let affected: Vec<usize> = facts
-        .affected
-        .get(&root)
-        .map(|s| s.iter().copied().collect())
-        .unwrap_or_default();
+    let affected: Vec<usize> = vec_get(&facts.affected, root).cloned().unwrap_or_default();
     for bi in affected {
         let block = match func.blocks.get_mut(bi) {
             Some(b) => b,
@@ -451,7 +601,7 @@ fn scalar_replace_one(
                     dst,
                     obj,
                     field,
-                } if group.contains(obj) => match field_locals.get(*field).copied().flatten() {
+                } if group.contains(*obj) => match field_locals.get(*field).copied().flatten() {
                     Some(src) => Act::Replace(Instr::Copy {
                         span: *span,
                         dst: *dst,
@@ -464,7 +614,7 @@ fn scalar_replace_one(
                     dst,
                     obj,
                     field,
-                } if group.contains(obj) => {
+                } if group.contains(*obj) => {
                     let by_name = ObjField::Name(field.clone());
                     match field_of(classes, class, &by_name)
                         .and_then(|idx| field_locals.get(idx).copied().flatten())
@@ -482,7 +632,7 @@ fn scalar_replace_one(
                     obj,
                     field,
                     value,
-                } if group.contains(obj) => match field_locals.get(*field).copied().flatten() {
+                } if group.contains(*obj) => match field_locals.get(*field).copied().flatten() {
                     Some(dst) => Act::Replace(Instr::Copy {
                         span: *span,
                         dst,
@@ -495,7 +645,7 @@ fn scalar_replace_one(
                     obj,
                     field,
                     value,
-                } if group.contains(obj) => {
+                } if group.contains(*obj) => {
                     let by_name = ObjField::Name(field.clone());
                     match field_of(classes, class, &by_name)
                         .and_then(|idx| field_locals.get(idx).copied().flatten())
@@ -534,41 +684,41 @@ mod tests {
     fn test_module() -> Module {
         let mut module = Module::default();
         module.classes.push(ClassDesc {
-            name: "C".to_string(),
+            name: "C".into(),
             type_params: Vec::new(),
             is_struct: false,
             fields: vec![
                 FieldDesc {
-                    name: "x".to_string(),
+                    name: "x".into(),
                     ty: LirType::I64,
                     private: false,
-                    owner: "C".to_string(),
+                    owner: "C".into(),
                 },
                 FieldDesc {
-                    name: "y".to_string(),
+                    name: "y".into(),
                     ty: LirType::I64,
                     private: false,
-                    owner: "C".to_string(),
+                    owner: "C".into(),
                 },
             ],
-            field_index: BTreeMap::from([("x".to_string(), 0), ("y".to_string(), 1)]),
-            methods: BTreeMap::new(),
+            field_index: std::collections::BTreeMap::from([("x".into(), 0), ("y".into(), 1)]),
+            methods: std::collections::BTreeMap::new(),
             deinit: None,
             dtor: None,
             ifaces: Vec::new(),
             parent: None,
         });
         module.functions.push(Function {
-            name: "Main".to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: "Main".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::I64,
             throws: false,
             is_unsafe: false,
             method_self: false,
             is_pub: false,
             is_closure: false,
-            locals: vec![LirType::Obj("C".to_string()), LirType::I64, LirType::I64],
+            locals: vec![LirType::Obj("C".into()), LirType::I64, LirType::I64],
             blocks: vec![Block {
                 instrs: vec![
                     Instr::StackAlloc {
@@ -585,20 +735,20 @@ mod tests {
                     Instr::SetFieldByName {
                         span: UNKNOWN_SPAN,
                         obj: 0,
-                        field: "x".to_string(),
+                        field: "x".into(),
                         value: 1,
                     },
                     Instr::GetFieldByName {
                         span: UNKNOWN_SPAN,
                         dst: 2,
                         obj: 0,
-                        field: "x".to_string(),
+                        field: "x".into(),
                     },
                 ],
                 term: Terminator::Ret(vec![2]),
             }],
         });
-        module.fn_index.insert("Main".to_string(), 0);
+        module.fn_index.insert("Main".into(), 0);
         module
     }
 
@@ -633,13 +783,13 @@ mod tests {
     #[test]
     fn disqualifies_on_call_arg() {
         let mut module = test_module();
-        module.functions[0].blocks[0].instrs.push(Instr::Call {
+        module.functions[0].blocks[0].instrs.push(Instr::Call(Box::new(CallData {
             span: UNKNOWN_SPAN,
             dsts: vec![],
             err: None,
-            target: CallTarget::Builtin("__rnx_io_pretty".to_string()),
+            target: CallTarget::Builtin("__rnx_io_pretty".into()),
             args: vec![0],
-        });
+        })));
         assert!(!scalar_replace_aggregates(&mut module, 0));
         assert!(
             module.functions[0]
@@ -653,8 +803,8 @@ mod tests {
     #[test]
     fn disqualifies_ref_fields() {
         let mut module = test_module();
-        module.classes[0].fields[0].ty = LirType::Obj("D".to_string());
-        module.classes[0].fields[1].ty = LirType::Obj("D".to_string());
+        module.classes[0].fields[0].ty = LirType::Obj("D".into());
+        module.classes[0].fields[1].ty = LirType::Obj("D".into());
         assert!(!scalar_replace_aggregates(&mut module, 0));
     }
 
@@ -681,18 +831,18 @@ mod tests {
         let mut module = test_module();
         module.classes[0].fields[1].ty = LirType::U64;
         module.classes[0].fields.push(FieldDesc {
-            name: "r".to_string(),
-            ty: LirType::Obj("D".to_string()),
+            name: "r".into(),
+            ty: LirType::Obj("D".into()),
             private: false,
-            owner: "C".to_string(),
+            owner: "C".into(),
         });
-        module.classes[0].field_index.insert("r".to_string(), 2);
+        module.classes[0].field_index.insert("r".into(), 2);
         module.functions[0].blocks[0]
             .instrs
             .push(Instr::SetFieldByName {
                 span: UNKNOWN_SPAN,
                 obj: 0,
-                field: "y".to_string(),
+                field: "y".into(),
                 value: 1,
             });
         module.functions[0].blocks[0]
@@ -700,7 +850,7 @@ mod tests {
             .push(Instr::SetFieldByName {
                 span: UNKNOWN_SPAN,
                 obj: 0,
-                field: "r".to_string(),
+                field: "r".into(),
                 value: 1,
             });
         module.functions[0].blocks[0]
@@ -709,7 +859,7 @@ mod tests {
                 span: UNKNOWN_SPAN,
                 dst: 2,
                 obj: 0,
-                field: "r".to_string(),
+                field: "r".into(),
             });
         assert!(scalar_replace_aggregates(&mut module, 0));
         let f = &module.functions[0];
@@ -723,22 +873,22 @@ mod tests {
             f.blocks
                 .iter()
                 .flat_map(|b| b.instrs.iter())
-                .any(|i| { matches!(i, Instr::SetFieldByName { field, ..} if field == "r") })
+                .any(|i| { matches!(i, Instr::SetFieldByName { field, ..} if &**field == "r") })
         );
         assert!(
             f.blocks
                 .iter()
                 .flat_map(|b| b.instrs.iter())
-                .any(|i| { matches!(i, Instr::GetFieldByName { field, ..} if field == "r") })
+                .any(|i| { matches!(i, Instr::GetFieldByName { field, ..} if &**field == "r") })
         );
         assert!(!f.blocks.iter().flat_map(|b| b.instrs.iter()).any(|i| {
-            matches!(i, Instr::SetFieldByName { field, ..} if field == "x" || field == "y")
+            matches!(i, Instr::SetFieldByName { field, ..} if &**field == "x" || &**field == "y")
         }));
         assert!(
             !f.blocks
                 .iter()
                 .flat_map(|b| b.instrs.iter())
-                .any(|i| { matches!(i, Instr::GetFieldByName { field, ..} if field == "x") })
+                .any(|i| { matches!(i, Instr::GetFieldByName { field, ..} if &**field == "x") })
         );
         assert!(
             f.blocks

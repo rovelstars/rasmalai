@@ -17,7 +17,7 @@ impl<'a> Machine<'a> {
                     Lit::UInt(i) => Value::UInt(*i),
                     Lit::Float(f, k) => Value::Float(*f, *k),
                     Lit::Bool(b) => Value::Bool(*b),
-                    Lit::Str(s) => Value::Str(s.clone()),
+                    Lit::Str(s) => Value::Str(self.lit_str(s)),
                     Lit::Null => Value::Null,
                 };
             }
@@ -43,6 +43,22 @@ impl<'a> Machine<'a> {
                     }
                     (LirType::Enum(_), LirType::Enum(_)) => {
                         self.copy_heap(fr, *dst, *src)?;
+                    }
+                    (LirType::Closure, LirType::Closure) => {
+                        if *dst != *src {
+                            let v = fr.locals[*src as usize].clone();
+                            fr.locals[*dst as usize] = if (*dst as usize) < fr.nborrowed {
+                                v
+                            } else {
+                                self.shared(v)
+                            };
+                            self.own(fr, *dst);
+                        }
+                    }
+                    (LirType::Closure, LirType::Null) | (LirType::Null, LirType::Closure) => {
+                        let v = fr.locals[*src as usize].clone();
+                        fr.locals[*dst as usize] = self.shared(v);
+                        self.own(fr, *dst);
                     }
                     (LirType::Enum(_), LirType::Null) | (LirType::Null, LirType::Enum(_)) => {
                         let v = fr.locals[*src as usize].clone();
@@ -126,16 +142,28 @@ impl<'a> Machine<'a> {
                 };
             }
             Instr::Concat { dst, lhs, rhs , ..} => {
-                let a = self.to_pretty(&fr.locals[*lhs as usize]);
-                let b = self.to_pretty(&fr.locals[*rhs as usize]);
-                let mut s = String::with_capacity(a.len() + b.len());
-                s.push_str(&a);
-                s.push_str(&b);
-                fr.locals[*dst as usize] = Value::Str(s);
+                if let (Value::Str(a), Value::Str(b)) =
+                    (&fr.locals[*lhs as usize], &fr.locals[*rhs as usize])
+                {
+                    let mut s = String::with_capacity(a.len() + b.len());
+                    s.push_str(a);
+                    s.push_str(b);
+                    fr.locals[*dst as usize] = Value::Str(std::sync::Arc::from(s));
+                } else {
+                    let mut s = String::with_capacity(64);
+                    self.write_pretty(&fr.locals[*lhs as usize], &mut s);
+                    self.write_pretty(&fr.locals[*rhs as usize], &mut s);
+                    fr.locals[*dst as usize] = Value::Str(std::sync::Arc::from(s));
+                }
             }
             Instr::ToStr { dst, src , ..} => {
-                let v = fr.locals[*src as usize].clone();
-                fr.locals[*dst as usize] = Value::Str(self.to_pretty(&v));
+                if let Value::Str(s) = &fr.locals[*src as usize] {
+                    let v = Value::Str(s.clone());
+                    fr.locals[*dst as usize] = v;
+                } else {
+                    let s = self.to_pretty(&fr.locals[*src as usize]);
+                    fr.locals[*dst as usize] = Value::Str(std::sync::Arc::from(s));
+                }
             }
             Instr::Range { dst, lo, hi, inclusive , ..} => {
                 let (a, b) = match (
@@ -145,7 +173,7 @@ impl<'a> Machine<'a> {
                     (Value::Int(a), Value::Int(b)) => (*a, *b),
                     _ => return Err(ExecError::Fatal("range bounds must be ints".to_string())),
                 };
-                fr.locals[*dst as usize] = Value::Range(Box::new(crate::value::RangeVal {
+                fr.locals[*dst as usize] = Value::Range(std::sync::Arc::new(crate::value::RangeVal {
                     lo: a,
                     hi: b,
                     inclusive: *inclusive,
@@ -166,7 +194,7 @@ impl<'a> Machine<'a> {
                     Value::Int(i) => *i,
                     _ => return Err(ExecError::Fatal("stride step must be int".to_string())),
                 };
-                fr.locals[*dst as usize] = Value::Range(Box::new(crate::value::RangeVal {
+                fr.locals[*dst as usize] = Value::Range(std::sync::Arc::new(crate::value::RangeVal {
                     lo,
                     hi,
                     inclusive: incl,
@@ -195,6 +223,9 @@ impl<'a> Machine<'a> {
                 fr.locals[*dst as usize] = Value::Int(st);
             }
             Instr::ArrayNew { dst, cap, .. } => {
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 let id = self.arrays.alloc(*cap);
                 fr.locals[*dst as usize] = Value::Array { id };
                 self.own(fr, *dst);
@@ -264,7 +295,7 @@ impl<'a> Machine<'a> {
                         match hit {
                             Some(Some(v)) => v,
                             _ => {
-                                return Err(ExecError::Throw(Value::Error(Box::new(ErrorVal {
+                                return Err(ExecError::Throw(Value::Error(std::sync::Arc::new(ErrorVal {
                                     tag: "Panic".to_string(),
                                     message: "index out of bounds".to_string(),
                                 }))));
@@ -275,6 +306,9 @@ impl<'a> Machine<'a> {
                         return Err(ExecError::Fatal(format!("index on {}", o.display())));
                     }
                 };
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 fr.locals[*dst as usize] = self.shared(v);
                 if matches!(self.local_ty(fr, *dst), LirType::Obj(_) | LirType::Array(_)) {
                     self.own(fr, *dst);
@@ -304,7 +338,7 @@ impl<'a> Machine<'a> {
                         match hit {
                             Some(Some(old)) => old,
                             _ => {
-                                return Err(ExecError::Throw(Value::Error(Box::new(ErrorVal {
+                                return Err(ExecError::Throw(Value::Error(std::sync::Arc::new(ErrorVal {
                                     tag: "Panic".to_string(),
                                     message: "index out of bounds".to_string(),
                                 }))));
@@ -327,6 +361,9 @@ impl<'a> Machine<'a> {
                         fields: std::sync::Arc::from(vec![Value::Null; n]),
                     };
                 } else {
+                    if fr.owned.contains(dst) {
+                        self.drop_local(fr, *dst)?;
+                    }
                     let (slot, epoch) = self.arena.alloc(*class, vec![Value::Null; n]);
                     fr.locals[*dst as usize] = Value::Obj { slot, epoch };
                     self.own(fr, *dst);
@@ -359,13 +396,13 @@ impl<'a> Machine<'a> {
                     .enums
                     .get(*enu)
                     .and_then(|e| e.variants.get(*variant))
-                    .map(|v| v.name.clone())
+                    .map(|v| v.name.to_string())
                     .unwrap_or_default();
-                fr.locals[*dst as usize] = Value::Enum(Box::new(crate::value::EnumVal {
+                fr.locals[*dst as usize] = Value::Enum(std::sync::Arc::new(crate::value::EnumVal {
                     enu: *enu,
                     variant: *variant,
                     name,
-                    payload: items,
+                    payload: std::sync::Arc::from(items),
                 }));
                 self.own(fr, *dst);
             }
@@ -418,7 +455,7 @@ impl<'a> Machine<'a> {
                             .module
                             .classes
                             .get(*class)
-                            .and_then(|c| c.field_index.get(field))
+                            .and_then(|c| c.field_index.get(&**field))
                             .ok_or_else(|| {
                                 ExecError::Fatal(format!("no field `{field}` to destructure"))
                             })?;
@@ -507,6 +544,9 @@ impl<'a> Machine<'a> {
                     Value::Obj { slot, epoch } => (*slot, *epoch),
                     Value::Struct { fields, .. } => {
                         let v = fields.get(*field).cloned().unwrap_or(Value::Null);
+                        if fr.owned.contains(dst) {
+                            self.drop_local(fr, *dst)?;
+                        }
                         fr.locals[*dst as usize] = self.shared(v);
                         return Ok(());
                     }
@@ -521,6 +561,9 @@ impl<'a> Machine<'a> {
                     .arena
                     .field(slot, epoch, *field)
                     .unwrap_or(Value::Null);
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 fr.locals[*dst as usize] = self.shared(v);
                 if matches!(self.local_ty(fr, *dst), LirType::Obj(_) | LirType::Array(_)) {
                     self.own(fr, *dst);
@@ -528,33 +571,31 @@ impl<'a> Machine<'a> {
             }
             Instr::SetField { obj, field, value , ..} => {
                 let v = fr.locals[*value as usize].clone();
-                match fr.locals[*obj as usize].clone() {
-                    Value::Obj { slot, epoch } => {
-                        let sv = self.shared(v);
-                        let old = self
-                            .arena
-                            .field(slot, epoch, *field)
-                            .unwrap_or(Value::Null);
-                        if !self.arena.set_field(slot, epoch, *field, sv) {
-                            return Err(ExecError::Fatal("dead object".to_string()));
-                        }
-                        self.drop_value(old)?;
-                    }
-                    Value::Struct { class, fields } => {
-                        if *field < fields.len() {
-                            let mut next: Vec<Value> = fields.to_vec();
-                            next[*field] = self.shared(v);
-                            fr.locals[*obj as usize] = Value::Struct {
-                                class,
-                                fields: std::sync::Arc::from(next),
-                            };
-                        }
-                    }
+                let target = match &fr.locals[*obj as usize] {
+                    Value::Obj { slot, epoch } => Some((*slot, *epoch)),
+                    Value::Struct { .. } => None,
                     o => {
                         return Err(ExecError::Fatal(format!(
                             "field-set on {}",
                             o.display()
                         )));
+                    }
+                };
+                match target {
+                    Some((slot, epoch)) => {
+                        let sv = self.shared(v);
+                        match self.arena.replace_field(slot, epoch, *field, sv) {
+                            Some(old) => self.drop_value(old)?,
+                            None => return Err(ExecError::Fatal("dead object".to_string())),
+                        }
+                    }
+                    None => {
+                        let sv = self.shared(v);
+                        if let Value::Struct { fields, .. } = &mut fr.locals[*obj as usize] {
+                            if *field < fields.len() {
+                                std::sync::Arc::make_mut(fields)[*field] = sv;
+                            }
+                        }
                     }
                 }
             }
@@ -570,7 +611,7 @@ impl<'a> Machine<'a> {
                             .module
                             .classes
                             .get(class)
-                            .and_then(|c| c.field_index.get(field))
+                            .and_then(|c| c.field_index.get(&**field))
                             .ok_or_else(|| {
                                 ExecError::Fatal(format!("unknown field `{field}`"))
                             })?;
@@ -583,7 +624,7 @@ impl<'a> Machine<'a> {
                             .module
                             .classes
                             .get(*class)
-                            .and_then(|c| c.field_index.get(field))
+                            .and_then(|c| c.field_index.get(&**field))
                             .ok_or_else(|| {
                                 ExecError::Fatal(format!("unknown field `{field}`"))
                             })?;
@@ -596,6 +637,9 @@ impl<'a> Machine<'a> {
                         )));
                     }
                 };
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 fr.locals[*dst as usize] = self.shared(v);
                 if matches!(self.local_ty(fr, *dst), LirType::Obj(_) | LirType::Array(_)) {
                     self.own(fr, *dst);
@@ -613,7 +657,7 @@ impl<'a> Machine<'a> {
                             .module
                             .classes
                             .get(class)
-                            .and_then(|c| c.field_index.get(field))
+                            .and_then(|c| c.field_index.get(&**field))
                             .ok_or_else(|| {
                                 ExecError::Fatal(format!("unknown field `{field}`"))
                             })?
@@ -622,7 +666,7 @@ impl<'a> Machine<'a> {
                         .module
                         .classes
                         .get(*class)
-                        .and_then(|c| c.field_index.get(field))
+                        .and_then(|c| c.field_index.get(&**field))
                         .ok_or_else(|| ExecError::Fatal(format!("unknown field `{field}`")))?,
                     o => {
                         return Err(ExecError::Fatal(format!(
@@ -632,29 +676,26 @@ impl<'a> Machine<'a> {
                     }
                 };
                 let v = fr.locals[*value as usize].clone();
-                match fr.locals[*obj as usize].clone() {
-                    Value::Obj { slot, epoch } => {
+                let target = match &fr.locals[*obj as usize] {
+                    Value::Obj { slot, epoch } => Some((*slot, *epoch)),
+                    _ => None,
+                };
+                match target {
+                    Some((slot, epoch)) => {
                         let sv = self.shared(v);
-                        let old = self
-                            .arena
-                            .field(slot, epoch, fi)
-                            .unwrap_or(Value::Null);
-                        if !self.arena.set_field(slot, epoch, fi, sv) {
-                            return Err(ExecError::Fatal("dead object".to_string()));
-                        }
-                        self.drop_value(old)?;
-                    }
-                    Value::Struct { class, fields } => {
-                        if fi < fields.len() {
-                            let mut next: Vec<Value> = fields.to_vec();
-                            next[fi] = self.shared(v);
-                            fr.locals[*obj as usize] = Value::Struct {
-                                class,
-                                fields: std::sync::Arc::from(next),
-                            };
+                        match self.arena.replace_field(slot, epoch, fi, sv) {
+                            Some(old) => self.drop_value(old)?,
+                            None => return Err(ExecError::Fatal("dead object".to_string())),
                         }
                     }
-                    _ => {}
+                    None => {
+                        let sv = self.shared(v);
+                        if let Value::Struct { fields, .. } = &mut fr.locals[*obj as usize] {
+                            if fi < fields.len() {
+                                std::sync::Arc::make_mut(fields)[fi] = sv;
+                            }
+                        }
+                    }
                 }
             }
             Instr::ClosureNew {
@@ -681,15 +722,16 @@ impl<'a> Machine<'a> {
                     }
                     caps.push(v);
                 }
-                fr.locals[*dst as usize] = Value::Closure(Box::new(ClosureVal {
+                fr.locals[*dst as usize] = Value::Closure(std::sync::Arc::new(ClosureVal {
                     func: *func,
                     captures: caps,
                     decay: *decay,
                     decay_this: *decay_this,
                 }));
+                self.own(fr, *dst);
             }
-            Instr::Call { span, dsts, err, target, args , ..} => {
-                self.exec_call(fr, *span, dsts, *err, target, args)?;
+            Instr::Call(call) => {
+                self.exec_call(fr, call.span, &call.dsts, call.err, &call.target, &call.args)?;
             }
             Instr::GenRefOf { dst, obj , ..} => {
                 let g = match &fr.locals[*obj as usize] {
@@ -706,23 +748,26 @@ impl<'a> Machine<'a> {
             }
             Instr::ThreadSpawn { dst, func, closure, ..} => {
                 let token = match closure {
-                    Some(l) => match fr.locals[*l as usize].clone() {
-                        Value::Closure(c) => {
-                            let mut caps = Vec::with_capacity(c.captures.len());
-                            for v in c.captures {
-                                caps.push(self.shared(v));
+                    Some(l) => {
+                        let (cfunc, caps) = match &fr.locals[*l as usize] {
+                            Value::Closure(c) => {
+                                let mut caps = Vec::with_capacity(c.captures.len());
+                                for cap in &c.captures {
+                                    caps.push(self.shared(cap.clone()));
+                                }
+                                (c.func, caps)
                             }
-                            crate::threads::spawn_closure_with(
-                                self.module as *const _,
-                                c.func,
-                                caps,
-                                self.heaps(),
-                            )
-                        }
-                        o => {
-                            return Err(ExecError::Fatal(format!("spawn of {}", o.display())));
-                        }
-                    },
+                            o => {
+                                return Err(ExecError::Fatal(format!("spawn of {}", o.display())));
+                            }
+                        };
+                        crate::threads::spawn_closure_with(
+                            self.module as *const _,
+                            cfunc,
+                            caps,
+                            self.heaps(),
+                        )
+                    }
                     None => crate::threads::spawn_with(self.module as *const _, *func, self.heaps()),
                 };
                 fr.locals[*dst as usize] = Value::Int(token);
@@ -770,7 +815,7 @@ impl<'a> Machine<'a> {
                 };
                 crate::native::pool_set_interp_runner(crate::threads::pool_interp_run);
                 let handle = match closure {
-                    Some(l) => match fr.locals[*l as usize].clone() {
+                    Some(l) => match &fr.locals[*l as usize] {
                         Value::Closure(_) => {
                             let bbox = crate::threads::closure_box_of(&fr.locals[*l as usize])
                                 .map_err(ExecError::Fatal)? as usize;
@@ -837,7 +882,7 @@ impl<'a> Machine<'a> {
                 let c = self.pool_int(fr, *chunk, "chunk")?;
                 crate::native::pool_set_interp_runner(crate::threads::pool_interp_run);
                 let bbox = match closure {
-                    Some(l) => match fr.locals[*l as usize].clone() {
+                    Some(l) => match &fr.locals[*l as usize] {
                         Value::Closure(_) => Some(
                             crate::threads::closure_box_of(&fr.locals[*l as usize])
                                 .map_err(ExecError::Fatal)? as usize,
@@ -949,19 +994,27 @@ impl<'a> Machine<'a> {
                     return Err(ExecError::Fatal(format!("vector lane {lane} out of range")));
                 }
                 let i = *lane as usize;
-                match &fr.locals[*vec as usize].clone() {
-                    Value::Vec4f(v) => {
-                        let mut out = *v;
+                enum VecBase {
+                    F([f32; 4]),
+                    I([i32; 4]),
+                }
+                let base = match &fr.locals[*vec as usize] {
+                    Value::Vec4f(v) => VecBase::F(*v),
+                    Value::Vec4i(v) => VecBase::I(*v),
+                    o => {
+                        return Err(ExecError::Fatal(format!("insert of {}", o.display())));
+                    }
+                };
+                match base {
+                    VecBase::F(v) => {
+                        let mut out = v;
                         out[i] = self.vec_float(fr, *val)? as f32;
                         fr.locals[*dst as usize] = Value::Vec4f(out);
                     }
-                    Value::Vec4i(v) => {
-                        let mut out = *v;
+                    VecBase::I(v) => {
+                        let mut out = v;
                         out[i] = self.pool_int(fr, *val, "lane")? as i32;
                         fr.locals[*dst as usize] = Value::Vec4i(out);
-                    }
-                    o => {
-                        return Err(ExecError::Fatal(format!("insert of {}", o.display())));
                     }
                 }
             }
@@ -1045,11 +1098,21 @@ impl<'a> Machine<'a> {
                 }
             }
             Instr::Retain { obj , ..} => {
-                match &fr.locals[*obj as usize] {
-                    Value::Obj { slot, .. } => self.arena.retain(*slot),
-                    Value::Array { id } => self.arrays.retain(*id),
-                    _ => {}
+                // The local flag only selects plain count ops in native
+                // backends; arena counts here are interpreter-owned.
+                self.retain_value(&fr.locals[*obj as usize]);
+            }
+            Instr::StaticLoad { dst, slot, ..} => {
+                let v = self.statics.get(*slot).cloned().unwrap_or(Value::Null);
+                fr.locals[*dst as usize] = v;
+                self.own(fr, *dst);
+            }
+            Instr::StaticStore { slot, src, ..} => {
+                let v = fr.locals[*src as usize].clone();
+                if *slot >= self.statics.len() {
+                    self.statics.resize_with(*slot + 1, || Value::Null);
                 }
+                self.statics[*slot] = v;
             }
             Instr::Release { obj , ..} => {
                 self.drop_local(fr, *obj)?;
@@ -1075,10 +1138,9 @@ impl<'a> Machine<'a> {
                 self.drain_defers(fr, *keep)?;
             }
             Instr::Assert { cond, message , ..} => {
-                let c = fr.locals[*cond as usize].clone();
-                if !c.truthy() {
+                if !fr.locals[*cond as usize].truthy() {
                     let m = fr.locals[*message as usize].clone();
-                    return Err(ExecError::Throw(Value::Error(Box::new(ErrorVal {
+                    return Err(ExecError::Throw(Value::Error(std::sync::Arc::new(ErrorVal {
                         tag: "Assert".to_string(),
                         message: self.to_pretty(&m),
                     }))));
@@ -1086,7 +1148,7 @@ impl<'a> Machine<'a> {
             }
             Instr::Panic { message , ..} => {
                 let m = fr.locals[*message as usize].clone();
-                return Err(ExecError::Throw(Value::Error(Box::new(ErrorVal {
+                return Err(ExecError::Throw(Value::Error(std::sync::Arc::new(ErrorVal {
                     tag: "Panic".to_string(),
                     message: self.to_pretty(&m),
                 }))));
@@ -1122,7 +1184,7 @@ impl<'a> Machine<'a> {
                 self.return_argv(argv);
                 out
             }
-            CallTarget::Builtin(name) if name == "__rnx_debug_live_count" && argv.is_empty() => {
+            CallTarget::Builtin(name) if &**name == "__rnx_debug_live_count" && argv.is_empty() => {
                 // StackAlloc keeps arena storage but is not a native heap allocation,
                 // so it must not appear in the count the JITs read from rnx_alloc.
                 let live = self.arena.live_count().saturating_sub(self.stack_slots.len())
@@ -1152,7 +1214,7 @@ impl<'a> Machine<'a> {
             Ok(vs) => {
                 for (d, v) in dsts.iter().zip(vs) {
                     fr.locals[*d as usize] = v;
-                    if matches!(self.local_ty(fr, *d), LirType::Obj(_) | LirType::Array(_)) {
+                    if matches!(self.local_ty(fr, *d), LirType::Obj(_) | LirType::Array(_) | LirType::Enum(_) | LirType::Closure) {
                         self.own(fr, *d);
                     }
                 }
@@ -1341,7 +1403,7 @@ impl<'a> Machine<'a> {
                     _ => return Err(ExecError::Fatal("stride step must be int".to_string())),
                 };
                 match base {
-                    Value::Range(r) => Ok(Value::Range(Box::new(crate::value::RangeVal {
+                    Value::Range(r) => Ok(Value::Range(std::sync::Arc::new(crate::value::RangeVal {
                         lo: r.lo,
                         hi: r.hi,
                         inclusive: r.inclusive,
@@ -1384,8 +1446,7 @@ impl<'a> Machine<'a> {
             }),
             Terminator::Br(bb) => Ok(Flow::Goto(*bb)),
             Terminator::BrIf { cond, then_bb, else_bb, .. } => {
-                let c = fr.locals[*cond as usize].clone();
-                Ok(Flow::Goto(if c.truthy() { *then_bb } else { *else_bb }))
+                Ok(Flow::Goto(if fr.locals[*cond as usize].truthy() { *then_bb } else { *else_bb }))
             }
             Terminator::BrErr { err, catch_bb, catch_bind, next_bb, depth, .. } => {
                 self.drain_defers(fr, *depth)?;
@@ -1398,9 +1459,8 @@ impl<'a> Machine<'a> {
                 }
             }
             Terminator::Switch { scrut, cases, default, .. } => {
-                let v = fr.locals[*scrut as usize].clone();
                 for (pat, bb) in cases.iter() {
-                    if pat_matches(self.module, &self.arena, &v, pat) {
+                    if pat_matches(self.module, &self.arena, &fr.locals[*scrut as usize], pat) {
                         return Ok(Flow::Goto(*bb));
                     }
                 }
@@ -1424,11 +1484,148 @@ impl<'a> Machine<'a> {
             Terminator::Rethrow { catch_bb, err, depth, .. } => {
                 let ev = fr.locals[*err as usize].clone();
                 self.drain_defers(fr, *depth)?;
-                fr.locals[*err as usize] = ev.clone();
+                fr.locals[*err as usize] = ev;
                 Ok(Flow::Goto(*catch_bb))
             }
             Terminator::Unreachable { .. } => Err(ExecError::Fatal("unreachable executed".to_string())),
         }
     }
 
+}
+
+#[cfg(test)]
+mod rt003_exec_tests {
+    use super::*;
+    use crate::value::Value;
+    use diagnostics::Span;
+    use lir::instr::*;
+    use std::collections::BTreeMap;
+
+    fn function(name: &str, instrs: Vec<Instr>, term: Terminator) -> Function {
+        Function {
+            name: std::sync::Arc::from(name),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
+            ret: LirType::Void,
+            throws: false,
+            is_unsafe: false,
+            method_self: false,
+            is_pub: false,
+            is_closure: false,
+            locals: Vec::new(),
+            blocks: vec![Block { instrs, term }],
+        }
+    }
+
+    fn class_desc() -> ClassDesc {
+        ClassDesc {
+            name: std::sync::Arc::from("C"),
+            is_struct: false,
+            type_params: Vec::new(),
+            fields: vec![FieldDesc {
+                name: std::sync::Arc::from("x"),
+                ty: LirType::I64,
+                private: false,
+                owner: std::sync::Arc::from("C"),
+            }],
+            field_index: BTreeMap::from([(std::sync::Arc::from("x"), 0)]),
+            methods: BTreeMap::new(),
+            deinit: None,
+            dtor: None,
+            ifaces: Vec::new(),
+            parent: None,
+        }
+    }
+
+    #[test]
+    fn concat_and_tostr_str_paths() {
+        let span = Span { start: 0, end: 0 };
+        let mut f = function(
+            "F",
+            vec![
+                Instr::Const { span, dst: 0, lit: Lit::Str(std::sync::Arc::from("ab")) },
+                Instr::Const { span, dst: 1, lit: Lit::Str(std::sync::Arc::from("cd")) },
+                Instr::Concat { span, dst: 2, lhs: 0, rhs: 1 },
+                Instr::ToStr { span, dst: 3, src: 0 },
+            ],
+            Terminator::Ret(vec![2]),
+        );
+        f.locals = vec![LirType::Str, LirType::Str, LirType::Str, LirType::Str];
+        f.ret = LirType::Str;
+        let mut g = function(
+            "G",
+            vec![
+                Instr::Const { span, dst: 0, lit: Lit::Str(std::sync::Arc::from("ab")) },
+                Instr::ToStr { span, dst: 1, src: 0 },
+            ],
+            Terminator::Ret(vec![1]),
+        );
+        g.locals = vec![LirType::Str, LirType::Str];
+        g.ret = LirType::Str;
+        let mut h = function(
+            "H",
+            vec![
+                Instr::Const { span, dst: 0, lit: Lit::Int(40) },
+                Instr::Const { span, dst: 1, lit: Lit::Str(std::sync::Arc::from("x")) },
+                Instr::Concat { span, dst: 2, lhs: 0, rhs: 1 },
+            ],
+            Terminator::Ret(vec![2]),
+        );
+        h.locals = vec![LirType::I64, LirType::Str, LirType::Str];
+        h.ret = LirType::Str;
+        let leaked: &'static Module = Box::leak(Box::new(Module {
+            functions: vec![f, g, h],
+            fn_index: BTreeMap::from([("F".into(), 0), ("G".into(), 1), ("H".into(), 2)]),
+            ..Module::default()
+        }));
+        let mut machine = Machine::new(leaked);
+        let out = machine.call("F", Vec::new()).expect("call F");
+        assert!(matches!(&out, Value::Str(s) if &**s == "abcd"), "{out:?}");
+        let out = machine.call("G", Vec::new()).expect("call G");
+        assert!(matches!(&out, Value::Str(s) if &**s == "ab"), "{out:?}");
+        let out = machine.call("H", Vec::new()).expect("call H");
+        assert!(matches!(&out, Value::Str(s) if &**s == "40x"), "{out:?}");
+    }
+
+    #[test]
+    fn set_field_replaces_old_value() {
+        let span = Span { start: 0, end: 0 };
+        let mut f = function(
+            "F",
+            vec![
+                Instr::ObjNew { span, dst: 0, class: 0, instance_size: 8 },
+                Instr::Const { span, dst: 1, lit: Lit::Int(7) },
+                Instr::SetField { span, obj: 0, field: 0, value: 1 },
+                Instr::Const { span, dst: 2, lit: Lit::Int(9) },
+                Instr::SetField { span, obj: 0, field: 0, value: 2 },
+                Instr::GetField { span, dst: 1, obj: 0, field: 0 },
+            ],
+            Terminator::Ret(vec![1]),
+        );
+        f.locals = vec![LirType::Obj(std::sync::Arc::from("C")), LirType::I64, LirType::I64];
+        f.ret = LirType::I64;
+        let mut g = function(
+            "G",
+            vec![
+                Instr::ObjNew { span, dst: 0, class: 0, instance_size: 8 },
+                Instr::Const { span, dst: 1, lit: Lit::Int(11) },
+                Instr::SetFieldByName { span, obj: 0, field: std::sync::Arc::from("x"), value: 1 },
+                Instr::GetField { span, dst: 1, obj: 0, field: 0 },
+            ],
+            Terminator::Ret(vec![1]),
+        );
+        g.locals = vec![LirType::Obj(std::sync::Arc::from("C")), LirType::I64];
+        g.ret = LirType::I64;
+        let leaked: &'static Module = Box::leak(Box::new(Module {
+            functions: vec![f, g],
+            fn_index: BTreeMap::from([("F".into(), 0), ("G".into(), 1)]),
+            classes: vec![class_desc()],
+            ..Module::default()
+        }));
+        let mut machine = Machine::new(leaked);
+        let out = machine.call("F", Vec::new()).expect("call F");
+        assert_eq!(out, Value::Int(9), "{out:?}");
+        let out = machine.call("G", Vec::new()).expect("call G");
+        assert_eq!(out, Value::Int(11), "{out:?}");
+    }
 }

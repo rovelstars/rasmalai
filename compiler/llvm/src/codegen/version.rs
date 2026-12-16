@@ -11,11 +11,6 @@ pub fn triple_versions(triple: &str) -> bool {
     triple.starts_with("x86_64")
 }
 
-pub fn candidate(f: &Function) -> bool {
-    let dom = lir::licm::compute_dominators(f);
-    !lir::licm::find_natural_loops(f, &dom).is_empty()
-}
-
 pub fn version_name(base: &str, suffix: &str) -> String {
     let mut out = String::with_capacity(base.len() + suffix.len());
     out.push_str(base);

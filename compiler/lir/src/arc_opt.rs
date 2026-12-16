@@ -1,18 +1,173 @@
 use crate::instr::*;
 use crate::licm::DominatorTree;
 use crate::opt::instr_dst;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-fn union_alias(alias: &mut BTreeMap<Local, Local>, a: Local, b: Local) {
-    let ra = find_root(alias, a);
-    let rb = find_root(alias, b);
-    if ra != rb {
-        alias.insert(ra, rb);
+#[derive(Clone, Debug, Default)]
+struct LocalSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+struct LocalSetIter<'a> {
+    words: &'a [u64],
+    word: usize,
+    bits: u64,
+}
+
+impl Iterator for LocalSetIter<'_> {
+    type Item = Local;
+
+    fn next(&mut self) -> Option<Local> {
+        loop {
+            if self.bits != 0 {
+                let bit = self.bits.trailing_zeros() as usize;
+                self.bits &= self.bits - 1;
+                return Some((self.word * 64 + bit) as Local);
+            }
+            self.word += 1;
+            if self.word >= self.words.len() {
+                return None;
+            }
+            self.bits = self.words[self.word];
+        }
     }
 }
 
-fn find_root(alias: &BTreeMap<Local, Local>, mut x: Local) -> Local {
-    while let Some(p) = alias.get(&x) {
+impl<'a> IntoIterator for &'a LocalSet {
+    type Item = Local;
+    type IntoIter = LocalSetIter<'a>;
+
+    fn into_iter(self) -> LocalSetIter<'a> {
+        self.iter()
+    }
+}
+
+impl Extend<Local> for LocalSet {
+    fn extend<T: IntoIterator<Item = Local>>(&mut self, iter: T) {
+        for l in iter {
+            self.insert(l);
+        }
+    }
+}
+
+impl FromIterator<Local> for LocalSet {
+    fn from_iter<T: IntoIterator<Item = Local>>(iter: T) -> LocalSet {
+        let mut out = LocalSet::default();
+        out.extend(iter);
+        out
+    }
+}
+
+#[allow(dead_code)]
+impl LocalSet {
+    fn with_capacity(n: usize) -> LocalSet {
+        LocalSet {
+            words: vec![0; n.div_ceil(64)],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, l: Local) -> bool {
+        let idx = l as usize;
+        let w = idx / 64;
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        let bit = 1u64 << (idx % 64);
+        let was = self.words[w] & bit != 0;
+        if !was {
+            self.words[w] |= bit;
+            self.len += 1;
+        }
+        !was
+    }
+
+    fn contains(&self, l: Local) -> bool {
+        let idx = l as usize;
+        match self.words.get(idx / 64) {
+            Some(word) => word & (1u64 << (idx % 64)) != 0,
+            None => false,
+        }
+    }
+
+    fn remove(&mut self, l: Local) -> bool {
+        let idx = l as usize;
+        match self.words.get_mut(idx / 64) {
+            Some(word) => {
+                let bit = 1u64 << (idx % 64);
+                let was = *word & bit != 0;
+                if was {
+                    *word &= !bit;
+                    self.len -= 1;
+                }
+                was
+            }
+            None => false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn iter(&self) -> LocalSetIter<'_> {
+        LocalSetIter {
+            words: &self.words,
+            word: 0,
+            bits: self.words.first().copied().unwrap_or(0),
+        }
+    }
+}
+
+fn vec_get<'a, T>(v: &'a [Option<T>], l: Local) -> Option<&'a T> {
+    v.get(l as usize).and_then(|o| o.as_ref())
+}
+
+fn vec_insert<T>(v: &mut Vec<Option<T>>, l: Local, val: T) {
+    let idx = l as usize;
+    if idx >= v.len() {
+        v.resize_with(idx + 1, || None);
+    }
+    v[idx] = Some(val);
+}
+
+#[allow(dead_code)]
+fn vec_remove<T>(v: &mut Vec<Option<T>>, l: Local) -> Option<T> {
+    match v.get_mut(l as usize) {
+        Some(slot) => slot.take(),
+        None => None,
+    }
+}
+
+fn vec_entry<'a, T: Default>(v: &'a mut Vec<Option<T>>, l: Local) -> &'a mut T {
+    let idx = l as usize;
+    if idx >= v.len() {
+        v.resize_with(idx + 1, || None);
+    }
+    if v[idx].is_none() {
+        v[idx] = Some(T::default());
+    }
+    match v[idx].as_mut() {
+        Some(t) => t,
+        None => unreachable!(),
+    }
+}
+
+fn union_alias(alias: &mut Vec<Option<Local>>, a: Local, b: Local) {
+    let ra = find_root(alias, a);
+    let rb = find_root(alias, b);
+    if ra != rb {
+        vec_insert(alias, ra, rb);
+    }
+}
+
+fn find_root(alias: &[Option<Local>], mut x: Local) -> Local {
+    while let Some(p) = vec_get(alias, x) {
         if *p == x {
             break;
         }
@@ -21,8 +176,8 @@ fn find_root(alias: &BTreeMap<Local, Local>, mut x: Local) -> Local {
     x
 }
 
-fn collect_aliases(func: &Function) -> BTreeMap<Local, Local> {
-    let mut alias: BTreeMap<Local, Local> = BTreeMap::new();
+fn collect_aliases(func: &Function) -> Vec<Option<Local>> {
+    let mut alias: Vec<Option<Local>> = vec![None; func.locals.len()];
     for block in &func.blocks {
         for ins in &block.instrs {
             if let Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } = ins {
@@ -35,7 +190,7 @@ fn collect_aliases(func: &Function) -> BTreeMap<Local, Local> {
 
 fn trivial_class(module: &Module, ty: &LirType) -> bool {
     match ty {
-        LirType::Obj(name) => match module.class_index.get(name) {
+        LirType::Obj(name) => match module.class_index.get(&**name) {
             Some(ci) => match module.classes.get(*ci) {
                 Some(c) => {
                     c.deinit.is_none()
@@ -80,12 +235,9 @@ fn local_type(func: &Function, local: Local) -> LirType {
         .unwrap_or(LirType::Any)
 }
 
-fn tainted_roots(
-    func: &Function,
-    alias: &BTreeMap<Local, Local>,
-) -> (BTreeSet<Local>, BTreeSet<Local>) {
-    let mut genref: BTreeSet<Local> = BTreeSet::new();
-    let mut returned: BTreeSet<Local> = BTreeSet::new();
+fn tainted_roots(func: &Function, alias: &[Option<Local>]) -> (LocalSet, LocalSet) {
+    let mut genref: LocalSet = LocalSet::with_capacity(func.locals.len());
+    let mut returned: LocalSet = LocalSet::with_capacity(func.locals.len());
     for block in &func.blocks {
         for ins in &block.instrs {
             if let Instr::GenRefOf { obj, .. } = ins {
@@ -110,83 +262,107 @@ fn tainted_roots(
     (genref, returned)
 }
 
-fn invalidate_barrier(active: &mut BTreeMap<Local, usize>, ins: &Instr) {
+fn invalidate_barrier(active: &mut Vec<Option<usize>>, ins: &Instr) {
     match ins {
-        Instr::Call { .. }
+        Instr::Call(_)
         | Instr::ThreadSpawn { .. }
         | Instr::PoolInit { .. }
         | Instr::PoolSubmit { .. }
         | Instr::PoolParallelFor { .. }
         | Instr::PoolJoin { .. }
         | Instr::PoolShutdown { .. }
-        | Instr::Defer { .. } => active.clear(),
+        | Instr::Defer { .. } => {
+            for slot in active.iter_mut() {
+                *slot = None;
+            }
+        }
         Instr::SetField { obj, value, .. } | Instr::SetFieldByName { obj, value, .. } => {
-            active.remove(obj);
-            active.remove(value);
+            vec_remove(active, *obj);
+            vec_remove(active, *value);
         }
         Instr::ArrayPush { value, .. } => {
-            active.remove(value);
+            vec_remove(active, *value);
         }
         Instr::ArraySet { value, .. } => {
-            active.remove(value);
+            vec_remove(active, *value);
         }
         Instr::ClosureNew { captures, .. } => {
             for c in captures {
-                active.remove(c);
+                vec_remove(active, *c);
             }
+        }
+        Instr::StaticStore { src, .. } => {
+            vec_remove(active, *src);
         }
         _ => {
             if let Some(dst) = instr_dst(ins) {
-                active.remove(&dst);
+                vec_remove(active, dst);
             }
         }
     }
 }
 
-fn eligible_locals(module: &Module, func: &Function) -> BTreeSet<Local> {
-    let mut candidates: BTreeSet<Local> = BTreeSet::new();
+fn eligible_locals(module: &Module, func: &Function) -> LocalSet {
+    let mut candidates: LocalSet = LocalSet::with_capacity(func.locals.len());
+    let mut static_locals: LocalSet = LocalSet::with_capacity(func.locals.len());
     for block in &func.blocks {
         for ins in &block.instrs {
-            if let Instr::Retain { obj, .. } | Instr::Release { obj, .. } = ins {
-                candidates.insert(*obj);
+            match ins {
+                Instr::Retain { obj, .. } | Instr::Release { obj, .. } => {
+                    candidates.insert(*obj);
+                }
+                Instr::StaticLoad { dst, .. } => {
+                    static_locals.insert(*dst);
+                }
+                Instr::StaticStore { src, .. } => {
+                    static_locals.insert(*src);
+                }
+                _ => {}
             }
         }
+    }
+    for l in static_locals.iter() {
+        candidates.remove(l);
     }
     if candidates.is_empty() {
         return candidates;
     }
     let alias = collect_aliases(func);
     let (genref, returned) = tainted_roots(func, &alias);
-    candidates
-        .into_iter()
-        .filter(|l| {
-            let root = find_root(&alias, *l);
-            if genref.contains(&root) {
-                return false;
-            }
-            if returned.contains(&root) {
-                return false;
-            }
-            trivial_class(module, &local_type(func, *l))
-        })
-        .collect()
+    let mut out: LocalSet = LocalSet::with_capacity(func.locals.len());
+    for l in candidates.iter() {
+        let root = find_root(&alias, l);
+        if genref.contains(root) || returned.contains(root) {
+            continue;
+        }
+        if trivial_class(module, &local_type(func, l)) {
+            out.insert(l);
+        }
+    }
+    out
 }
 
-fn elide_intra_block(blocks: &mut [Block], eligible: &BTreeSet<Local>) -> bool {
+fn elide_intra_block(blocks: &mut [Block], eligible: &LocalSet) -> bool {
     let mut changed = false;
     for block in blocks.iter_mut() {
-        let mut active: BTreeMap<Local, usize> = BTreeMap::new();
+        let mut active: Vec<Option<usize>> = Vec::new();
         let mut drop: BTreeSet<usize> = BTreeSet::new();
         for (ii, ins) in block.instrs.iter().enumerate() {
             match ins {
                 Instr::Retain { obj, .. } => {
-                    if eligible.contains(obj) {
-                        active.entry(*obj).or_insert(ii);
+                    if eligible.contains(*obj) {
+                        let idx = *obj as usize;
+                        if idx >= active.len() {
+                            active.resize_with(idx + 1, || None);
+                        }
+                        if active[idx].is_none() {
+                            active[idx] = Some(ii);
+                        }
                     }
                 }
                 Instr::Release { obj, .. } => {
-                    if eligible.contains(obj) {
-                        if let Some(ri) = active.remove(obj) {
+                    if eligible.contains(*obj) {
+                        if let Some(ri) = vec_remove(&mut active, *obj) {
                             drop.insert(ri);
                             drop.insert(ii);
                             changed = true;
@@ -211,38 +387,38 @@ fn elide_intra_block(blocks: &mut [Block], eligible: &BTreeSet<Local>) -> bool {
 }
 
 struct EpilogueFacts {
-    defs: BTreeMap<Local, usize>,
-    escaped: BTreeSet<Local>,
-    releases: BTreeMap<Local, Vec<(usize, usize)>>,
+    defs: Vec<Option<usize>>,
+    escaped: LocalSet,
+    releases: Vec<Option<Vec<(usize, usize)>>>,
 }
 
 impl EpilogueFacts {
     fn collect(func: &Function) -> EpilogueFacts {
         let mut facts = EpilogueFacts {
-            defs: BTreeMap::new(),
-            escaped: BTreeSet::new(),
-            releases: BTreeMap::new(),
+            defs: vec![None; func.locals.len()],
+            escaped: LocalSet::with_capacity(func.locals.len()),
+            releases: vec![None; func.locals.len()],
         };
         for (bi, block) in func.blocks.iter().enumerate() {
             for (ii, ins) in block.instrs.iter().enumerate() {
                 if let Some(dst) = instr_dst(ins) {
-                    *facts.defs.entry(dst).or_insert(0) += 1;
+                    *vec_entry(&mut facts.defs, dst) += 1;
                 }
-                if let Instr::Call { dsts, err, .. } = ins {
+                if let Instr::Call(call) = ins { let dsts = &call.dsts; let err = &call.err; 
                     for (i, d) in dsts.iter().enumerate() {
                         if dsts[..i].contains(d) {
                             continue;
                         }
-                        *facts.defs.entry(*d).or_insert(0) += 1;
+                        *vec_entry(&mut facts.defs, *d) += 1;
                     }
                     if let Some(e) = err {
                         if !dsts.contains(e) {
-                            *facts.defs.entry(*e).or_insert(0) += 1;
+                            *vec_entry(&mut facts.defs, *e) += 1;
                         }
                     }
                 }
                 match ins {
-                    Instr::Call { args, .. } => {
+                    Instr::Call(call) => { let args = &call.args; 
                         for a in args {
                             facts.escaped.insert(*a);
                         }
@@ -273,7 +449,7 @@ impl EpilogueFacts {
                         facts.escaped.insert(*src);
                     }
                     Instr::Release { obj, .. } => {
-                        facts.releases.entry(*obj).or_default().push((bi, ii));
+                        vec_entry(&mut facts.releases, *obj).push((bi, ii));
                     }
                     _ => {}
                 }
@@ -291,7 +467,7 @@ impl EpilogueFacts {
                     facts.escaped.insert(*err);
                 }
                 Terminator::BrErr { catch_bind, .. } => {
-                    *facts.defs.entry(*catch_bind).or_insert(0) += 1;
+                    *vec_entry(&mut facts.defs, *catch_bind) += 1;
                 }
                 _ => {}
             }
@@ -300,7 +476,7 @@ impl EpilogueFacts {
     }
 }
 
-fn elide_epilogue(func: &mut Function, dom: &DominatorTree, eligible: &BTreeSet<Local>) -> bool {
+fn elide_epilogue(func: &mut Function, dom: &DominatorTree, eligible: &LocalSet) -> bool {
     let entry_retains: Vec<(Local, usize)> = func
         .blocks
         .first()
@@ -321,14 +497,14 @@ fn elide_epilogue(func: &mut Function, dom: &DominatorTree, eligible: &BTreeSet<
     let mut changed = false;
     let mut facts: Option<EpilogueFacts> = None;
     for (local, _) in entry_retains {
-        if !eligible.contains(&local) {
+        if !eligible.contains(local) {
             continue;
         }
         if facts.is_none() {
             facts = Some(EpilogueFacts::collect(&func));
         }
         let f = facts.as_ref().unwrap();
-        if f.defs.get(&local).copied().unwrap_or(0) > 0 {
+        if vec_get(&f.defs, local).copied().unwrap_or(0) > 0 {
             continue;
         }
         let entry_count = func.blocks[0]
@@ -339,12 +515,12 @@ fn elide_epilogue(func: &mut Function, dom: &DominatorTree, eligible: &BTreeSet<
         if entry_count != 1 {
             continue;
         }
-        if f.escaped.contains(&local) {
+        if f.escaped.contains(local) {
             continue;
         }
         let mut exits: Vec<(usize, usize)> = Vec::new();
         let mut ok = true;
-        if let Some(rel) = f.releases.get(&local) {
+        if let Some(rel) = vec_get(&f.releases, local) {
             let mut at = 0;
             while at < rel.len() {
                 let (bi, ii) = rel[at];
@@ -384,15 +560,17 @@ fn elide_epilogue(func: &mut Function, dom: &DominatorTree, eligible: &BTreeSet<
 }
 
 pub fn analyze_arc(module: &Module, func: &Function) -> BTreeSet<Local> {
-    eligible_locals(module, func)
+    eligible_locals(module, func).iter().collect()
 }
 
 pub fn apply_arc(func: &mut Function, dom: &DominatorTree, eligible: &BTreeSet<Local>) -> bool {
     if eligible.is_empty() {
         return false;
     }
-    let mut changed = elide_intra_block(&mut func.blocks, eligible);
-    changed |= elide_epilogue(func, dom, eligible);
+    let mut eligible_set: LocalSet = LocalSet::with_capacity(func.locals.len());
+    eligible_set.extend(eligible.iter().copied());
+    let mut changed = elide_intra_block(&mut func.blocks, &eligible_set);
+    changed |= elide_epilogue(func, dom, &eligible_set);
     changed
 }
 
@@ -407,21 +585,21 @@ mod tests {
 
     fn arc_func() -> Function {
         Function {
-            name: "f".to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: "f".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::I64,
             throws: false,
             is_unsafe: false,
             method_self: false,
             is_pub: false,
             is_closure: false,
-            locals: vec![LirType::Obj("C".to_string()), LirType::I64],
+            locals: vec![LirType::Obj("C".into()), LirType::I64],
             blocks: vec![Block {
                 instrs: vec![
                     Instr::Retain {
                         span: UNKNOWN_SPAN,
-                        obj: 0,
+                        obj: 0, local: false,
                     },
                     Instr::GetField {
                         span: UNKNOWN_SPAN,
@@ -431,7 +609,7 @@ mod tests {
                     },
                     Instr::Release {
                         span: UNKNOWN_SPAN,
-                        obj: 0,
+                        obj: 0, local: false,
                     },
                 ],
                 term: Terminator::Ret(vec![1]),
@@ -442,25 +620,25 @@ mod tests {
     fn test_module(func: Function) -> Module {
         let mut module = Module::default();
         module.classes.push(ClassDesc {
-            name: "C".to_string(),
+            name: "C".into(),
             type_params: Vec::new(),
             is_struct: false,
             fields: vec![FieldDesc {
-                name: "x".to_string(),
+                name: "x".into(),
                 ty: LirType::I64,
                 private: false,
-                owner: "C".to_string(),
+                owner: "C".into(),
             }],
-            field_index: BTreeMap::from([("x".to_string(), 0)]),
-            methods: BTreeMap::new(),
+            field_index: std::collections::BTreeMap::from([("x".into(), 0)]),
+            methods: std::collections::BTreeMap::new(),
             deinit: None,
             dtor: None,
             ifaces: Vec::new(),
             parent: None,
         });
         module.functions.push(func);
-        module.fn_index.insert("f".to_string(), 0);
-        module.class_index.insert("C".to_string(), 0);
+        module.fn_index.insert("f".into(), 0);
+        module.class_index.insert("C".into(), 0);
         module
     }
 
@@ -484,16 +662,16 @@ mod tests {
     #[test]
     fn call_barrier_preserves_pair() {
         let mut module = test_module(Function {
-            name: "f".to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: "f".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::I64,
             throws: false,
             is_unsafe: false,
             method_self: false,
             is_pub: false,
             is_closure: false,
-            locals: vec![LirType::Obj("C".to_string()), LirType::I64],
+            locals: vec![LirType::Obj("C".into()), LirType::I64],
             blocks: vec![
                 Block {
                     instrs: Vec::new(),
@@ -503,15 +681,15 @@ mod tests {
                     instrs: vec![
                         Instr::Retain {
                             span: UNKNOWN_SPAN,
-                            obj: 0,
+                            obj: 0, local: false,
                         },
-                        Instr::Call {
+                        Instr::Call(Box::new(CallData {
                             span: UNKNOWN_SPAN,
                             dsts: vec![],
                             err: None,
-                            target: CallTarget::Builtin("__rnx_io_pretty".to_string()),
+                            target: CallTarget::Builtin("__rnx_io_pretty".into()),
                             args: Vec::new(),
-                        },
+                        })),
                         Instr::GetField {
                             span: UNKNOWN_SPAN,
                             dst: 1,
@@ -520,7 +698,7 @@ mod tests {
                         },
                         Instr::Release {
                             span: UNKNOWN_SPAN,
-                            obj: 0,
+                            obj: 0, local: false,
                         },
                     ],
                     term: Terminator::Ret(vec![1]),
@@ -534,21 +712,21 @@ mod tests {
     #[test]
     fn epilogue_pair_removed() {
         let mut module = test_module(Function {
-            name: "f".to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: "f".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::I64,
             throws: false,
             is_unsafe: false,
             method_self: false,
             is_pub: false,
             is_closure: false,
-            locals: vec![LirType::Obj("C".to_string()), LirType::I64],
+            locals: vec![LirType::Obj("C".into()), LirType::I64],
             blocks: vec![
                 Block {
                     instrs: vec![Instr::Retain {
                         span: UNKNOWN_SPAN,
-                        obj: 0,
+                        obj: 0, local: false,
                     }],
                     term: Terminator::Br(1),
                 },
@@ -562,7 +740,7 @@ mod tests {
                         },
                         Instr::Release {
                             span: UNKNOWN_SPAN,
-                            obj: 0,
+                            obj: 0, local: false,
                         },
                     ],
                     term: Terminator::Ret(vec![1]),
@@ -582,9 +760,9 @@ mod tests {
 
     fn mk_func(locals: Vec<LirType>, blocks: Vec<Block>) -> Function {
         Function {
-            name: "f".to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: "f".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::I64,
             throws: false,
             is_unsafe: false,
@@ -597,7 +775,7 @@ mod tests {
     }
 
     fn obj_locals(n: usize, extra: usize) -> Vec<LirType> {
-        let mut v = vec![LirType::Obj("C".to_string()); n];
+        let mut v = vec![LirType::Obj("C".into()); n];
         v.extend(std::iter::repeat(LirType::I64).take(extra));
         v
     }
@@ -605,14 +783,14 @@ mod tests {
     fn retain(obj: Local) -> Instr {
         Instr::Retain {
             span: UNKNOWN_SPAN,
-            obj,
+            obj, local: false,
         }
     }
 
     fn release(obj: Local) -> Instr {
         Instr::Release {
             span: UNKNOWN_SPAN,
-            obj,
+            obj, local: false,
         }
     }
 
@@ -626,13 +804,13 @@ mod tests {
     }
 
     fn builtin_call() -> Instr {
-        Instr::Call {
+        Instr::Call(Box::new(CallData {
             span: UNKNOWN_SPAN,
             dsts: vec![],
             err: None,
-            target: CallTarget::Builtin("__rnx_io_pretty".to_string()),
+            target: CallTarget::Builtin("__rnx_io_pretty".into()),
             args: Vec::new(),
-        }
+        }))
     }
 
     fn count_arc(func: &Function) -> (usize, usize) {
@@ -903,7 +1081,7 @@ mod tests {
                         retain(0),
                         Instr::Defer {
                             span: UNKNOWN_SPAN,
-                            body: vec![],
+                            body: std::sync::Arc::from(vec![]),
                         },
                         release(0),
                     ],
@@ -935,8 +1113,8 @@ mod tests {
             "pool_barriers",
             mk_func(
                 vec![
-                    LirType::Obj("C".to_string()),
-                    LirType::Obj("C".to_string()),
+                    LirType::Obj("C".into()),
+                    LirType::Obj("C".into()),
                     LirType::Pool,
                     LirType::I64,
                     LirType::I64,
@@ -981,7 +1159,7 @@ mod tests {
                         retain(0),
                         Instr::Defer {
                             span: UNKNOWN_SPAN,
-                            body: vec![],
+                            body: std::sync::Arc::from(vec![]),
                         },
                         release(0),
                         retain(0),
@@ -1014,7 +1192,7 @@ mod tests {
         out.push_str(&dump_case(
             "pool_intra",
             mk_func(
-                vec![LirType::Obj("C".to_string()), LirType::Pool, LirType::I64],
+                vec![LirType::Obj("C".into()), LirType::Pool, LirType::I64],
                 vec![Block {
                     instrs: vec![
                         retain(0),
@@ -1052,7 +1230,7 @@ mod tests {
         out.push_str(&dump_case(
             "array_type_ineligible",
             mk_func(
-                vec![LirType::Array(Box::new(LirType::I64)), LirType::I64],
+                vec![LirType::Array(std::sync::Arc::new(LirType::I64)), LirType::I64],
                 vec![Block {
                     instrs: vec![retain(0), release(0)],
                     term: Terminator::Ret(vec![1]),

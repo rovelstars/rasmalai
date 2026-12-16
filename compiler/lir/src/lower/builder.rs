@@ -1,6 +1,6 @@
 use super::*;
 
-impl Lower {
+impl<'x> Lower<'x> {
     pub(super) fn derr(code: Code, msg: impl Into<String>, span: Span) -> Diagnostic {
         Diagnostic::new(code, msg).with_span(span)
     }
@@ -30,11 +30,11 @@ fn term_targets(t: &Terminator) -> Vec<BlockId> {
     }
 }
 
-impl<'a> Builder<'a> {
+impl<'a, 'ast> Builder<'a, 'ast> {
     pub(super) fn new(
         module: &'a Module,
-        defaults: &'a BTreeMap<String, Vec<(String, A::Spanned<A::Expr>)>>,
-        param_info: &'a BTreeMap<String, Vec<(String, Option<A::Spanned<A::Expr>>)>>,
+        defaults: &'a BTreeMap<String, Vec<(String, &'ast A::Spanned<A::Expr>)>>,
+        param_info: &'a BTreeMap<String, Vec<(String, Option<&'ast A::Spanned<A::Expr>>)>>,
         param_tys: &'a BTreeMap<String, Vec<(String, A::Type)>>,
         field_opt: &'a BTreeMap<String, LirType>,
         field_targs: &'a BTreeMap<String, Vec<LirType>>,
@@ -48,9 +48,10 @@ impl<'a> Builder<'a> {
         explicit_std_collections: bool,
         macro_fns: &'a BTreeSet<String>,
         variant_all: &'a BTreeMap<String, Vec<(usize, usize)>>,
+        static_alloc: &'a std::sync::Mutex<StaticAlloc>,
         id: usize,
         prefix: String,
-    ) -> Builder<'a> {
+    ) -> Builder<'a, 'ast> {
         let func = module.functions[id].clone();
         let has_self = func.method_self;
         let enclosing = func.name.rsplit_once('.').and_then(|(head, _)| {
@@ -72,6 +73,7 @@ impl<'a> Builder<'a> {
             nub: BTreeSet::new(),
             precise: BTreeMap::new(),
             precise_err: BTreeMap::new(),
+            payload_chain: BTreeMap::new(),
             local_targs: BTreeMap::new(),
             expected_specialization: None,
             var_targs: BTreeMap::new(),
@@ -85,6 +87,8 @@ impl<'a> Builder<'a> {
             explicit_std_collections,
             macro_fns,
             variant_all,
+            static_alloc,
+            static_backing: BTreeMap::new(),
             func,
             blocks: vec![Vec::new()],
             terms: vec![None],
@@ -133,7 +137,7 @@ impl<'a> Builder<'a> {
     ) -> (
         Function,
         Vec<(BlockId, usize, String)>,
-        Vec<PendingClosure>,
+        Vec<PendingClosure<'ast>>,
         Vec<Diagnostic>,
     ) {
         let mut reachable = vec![false; self.blocks.len()];
@@ -381,6 +385,9 @@ impl<'a> Builder<'a> {
             if let Some(pt) = self.precise_err.get(&src).cloned() {
                 self.precise_err.insert(dst, pt);
             }
+            if let Some(chain) = self.payload_chain.get(&src).cloned() {
+                self.payload_chain.insert(dst, chain);
+            }
             let dto = matches!(
                 self.func.locals.get(dst as usize),
                 Some(LirType::Obj(_))
@@ -437,13 +444,13 @@ impl<'a> Builder<'a> {
             Some(LirType::Obj(_)) | Some(LirType::Array(_)) | Some(LirType::Enum(_))
         );
         if src_is_error && dst_is_obj {
-            self.emit(Instr::Call {
+            self.emit(Instr::Call(Box::new(CallData {
                 span,
                 dsts: vec![dst],
                 err: None,
-                target: CallTarget::Builtin("__rnx_error_unbox".to_string()),
+                target: CallTarget::Builtin("__rnx_error_unbox".into()),
                 args: vec![src],
-            });
+            })));
             return;
         }
         let keep_source =

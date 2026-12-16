@@ -1,0 +1,40 @@
+worker_processes __WORKERS__;
+worker_rlimit_nofile 65536;
+pid __RUNDIR__/nginx.pid;
+error_log __RUNDIR__/error.log warn;
+
+events {
+    worker_connections 65536;
+}
+
+http {
+    client_body_temp_path __RUNDIR__/client-body;
+    proxy_temp_path __RUNDIR__/proxy;
+    fastcgi_temp_path __RUNDIR__/fastcgi;
+    uwsgi_temp_path __RUNDIR__/uwsgi;
+    scgi_temp_path __RUNDIR__/scgi;
+    access_log off;
+    server_tokens off;
+    sendfile on;
+    tcp_nopush on;
+    keepalive_timeout 120s;
+
+    server {
+        listen 127.0.0.1:__PORT__;
+        server_name _;
+
+        location = /plaintext {
+            default_type text/plain;
+            return 200 "Hello, World!";
+        }
+
+        location = /json {
+            default_type application/json;
+            return 200 "{\"message\":\"Hello, World!\"}";
+        }
+
+        location / {
+            return 404 "";
+        }
+    }
+}

@@ -3,7 +3,7 @@
 mod scratch;
 
 pub fn install_registry_transport() {
-    frontend::fetch::install_http2_transport();
+    registry::install_http2_transport();
 }
 
 pub fn ensure_stdlib_seeded() -> Result<bool, diagnostics::Diagnostic> {
@@ -57,14 +57,35 @@ pub fn generate_stdlib_docs_json(
     generate_stdlib_docs_json_local(out_dir)
 }
 
-fn doc_cache() -> &'static std::sync::Mutex<std::collections::BTreeMap<&'static str, (String, frontend::doc::DocModuleDoc)>> {
+fn doc_cache() -> &'static std::sync::Mutex<
+    std::collections::BTreeMap<&'static str, (String, std::sync::Arc<frontend::doc::DocModuleDoc>)>,
+> {
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::BTreeMap<&'static str, (String, frontend::doc::DocModuleDoc)>>,
+        std::sync::Mutex<
+            std::collections::BTreeMap<
+                &'static str,
+                (String, std::sync::Arc<frontend::doc::DocModuleDoc>),
+            >,
+        >,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
-fn collect_stdlib_module(name: &'static str) -> Result<frontend::doc::DocModuleDoc, diagnostics::Diagnostic> {
+pub fn modules_to_json(modules: &[std::sync::Arc<frontend::doc::DocModuleDoc>]) -> String {
+    let mut out = String::from("{\"modules\":[");
+    for (i, m) in modules.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        m.to_json_into(&mut out);
+    }
+    out.push_str("]}");
+    out
+}
+
+fn collect_stdlib_module(
+    name: &'static str,
+) -> Result<std::sync::Arc<frontend::doc::DocModuleDoc>, diagnostics::Diagnostic> {
     // Documentation parses every package and compiles none of them, so
     // the active target's capability gate must not apply: @std/uefi and
     // @std/wasi are documented on a host.
@@ -81,16 +102,21 @@ fn collect_stdlib_module(name: &'static str) -> Result<frontend::doc::DocModuleD
         e.message = format!("@std/{name}: {}", e.message);
         e
     })?;
-    let doc = frontend::doc::collect_module(name, &module, true);
+    let doc = std::sync::Arc::new(frontend::doc::collect_module(name, &module, true));
     let mut cache = doc_cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.insert(name, (src, doc.clone()));
+    cache.insert(name, (src, std::sync::Arc::clone(&doc)));
     Ok(doc)
 }
 
-pub fn collect_stdlib_docs() -> Result<Vec<frontend::doc::DocModuleDoc>, diagnostics::Diagnostic> {
+pub fn collect_stdlib_docs(
+) -> Result<Vec<std::sync::Arc<frontend::doc::DocModuleDoc>>, diagnostics::Diagnostic> {
     use rayon::prelude::*;
-    let results: Vec<Result<frontend::doc::DocModuleDoc, diagnostics::Diagnostic>> =
-        stdlib::MODULES.par_iter().map(|&name| collect_stdlib_module(name)).collect();
+    let results: Vec<
+        Result<std::sync::Arc<frontend::doc::DocModuleDoc>, diagnostics::Diagnostic>,
+    > = stdlib::MODULES
+        .par_iter()
+        .map(|&name| collect_stdlib_module(name))
+        .collect();
     let mut all = Vec::with_capacity(results.len());
     for result in results {
         all.push(result?);
@@ -110,7 +136,7 @@ pub fn generate_stdlib_docs_json_local(
         )
     })?;
     let out_path = out_dir.join("api.json");
-    std::fs::write(&out_path, frontend::doc::modules_to_json(&all)).map_err(|e| {
+    std::fs::write(&out_path, modules_to_json(&all)).map_err(|e| {
         diagnostics::Diagnostic::new(
             diagnostics::Code::E108,
             format!("cannot write {}: {e}", out_path.display()),

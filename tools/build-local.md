@@ -14,8 +14,8 @@ cargo build -p cli             # dev: opt-level 2, line-table debuginfo, lld
 CI gate (unchanged, in `.config/nextest.toml` profile `ci`):
 
 ```sh
-CARGO_PROFILE_RELEASE_LTO=off cargo nextest run --workspace \
-  --profile ci --cargo-profile release --no-fail-fast --partition hash:1/1
+RNX_VENDOR_DIR="$PWD/compiler/stdlib/src" cargo nextest run --workspace \
+  --profile ci --cargo-profile ci-test --no-fail-fast --partition hash:1/1
 ```
 
 `tools/test-local.sh` mirrors the `ci` profile semantics on the dev
@@ -90,6 +90,82 @@ invalidate every fingerprint on this machine for the benefit of
 clean builds, which the warm local target dir already handles.
 Revisit only for cold-machine or CI-like builds, via a per-command
 `RUSTC_WRAPPER=sccache` rather than committed config.
+
+## Cargo target footprint
+
+`target/` is per-checkout by default. Worktrees only share one when
+`CARGO_TARGET_DIR` points them at the same directory, which some agent
+setups do on purpose. Sharing buys warm reuse across branches. The cost
+is accumulation: every distinct source state, profile, and feature set
+mints new unit directories under `build/<pkg>/<hash>/` and
+`incremental/<crate>-<hash>/`, and Cargo never removes the old ones.
+Measured on this tree in Dec 2026: `debug/build` held 2104 hash dirs
+(`frontend` 303, `release/build/cli` 1489 from before the build-script
+git-watch fix), and `debug/incremental` held 5714 dirs at 45 GiB. The
+`ci-test` and `release` profiles have no incremental dirs at all.
+
+Report the footprint without deleting anything:
+
+```sh
+tools/cargo-footprint.sh                    # ./target or $CARGO_TARGET_DIR
+tools/cargo-footprint.sh --target-dir DIR   # another target directory
+tools/cargo-footprint.sh --check            # fail over bounds (below)
+RNX_TEST_LOCAL_FOOTPRINT=1 tools/test-local.sh unit
+```
+
+`--check` fails when a package in one profile exceeds
+`RNX_FOOTPRINT_MAX_PER_PACKAGE` hash dirs (default 256), or when the
+whole target or the incremental total exceeds
+`RNX_FOOTPRINT_MAX_BYTES` / `RNX_FOOTPRINT_MAX_INCREMENTAL_BYTES` when
+those are set. The CI `rust` job runs the same check after the suite
+with a bound of 512 and posts the report to the job summary. There it
+is a warning only, while restored-cache counts on main are observed;
+locally `--check` exits 1.
+
+Clean up with the lock-guarded whole-unit sweep, dry run first:
+
+```sh
+rnx cache prune --cargo --dry-run
+rnx cache prune --cargo
+```
+
+It removes whole `build/<pkg>/<hash>/` and `incremental/<crate>-<hash>/`
+directories, keeping the newest two per package plus anything newer
+than 24 hours, and it skips the whole run when the target lock is held.
+Never delete files inside a hash directory, and never remove parts of
+`target/` while a cargo build is running. See the cache section of
+`website/src/content/manual/16-project-and-toolchain.md`.
+
+Sharing policy: keep short-lived worktrees on the shared target when
+warm reuse matters and prune `--cargo` after branch switches. Give a
+long-lived divergent worktree (or a rust-analyzer session) its own
+`CARGO_TARGET_DIR`; the cost is one cold build per extra target dir.
+Tests already get a separate profile directory (`target/ci-test`, no
+incremental, no debuginfo) inside the shared target, so a separate
+test target directory would only cold-build dependencies a second
+time and is not used.
+
+### Dev profile decision (measured Dec 2026)
+
+Cold `cargo build -p frontend --lib` in isolated target dirs under
+`/tmp/opencode`, current dev profile as baseline:
+
+| Variant | Wall | Target size |
+| --- | --- | --- |
+| dev as-is (opt 2, codegen 16, debug 1, incremental) | 50s | 1.1 GiB |
+| `CARGO_PROFILE_DEV_OPT_LEVEL=0` | 26s | 996 MiB |
+| opt 2, `debug=0`, incremental off | 47s | 169 MiB |
+| codegen-units 256 | 100s | 1.1 GiB |
+| codegen-units 1 | 251s | 782 MiB |
+
+The dev defaults stay. opt 0 halves the cold build but slows the test
+binaries the profile exists to speed up, and its frontend rlib was
+larger (257 MiB vs 197 MiB). Dropping debuginfo and incremental saves
+most of the disk but loses file and line backtraces and the warm
+touch-rebuild (`cargo build -p cli` after touching
+`compiler/frontend/src/lib.rs` took about 5s above). Accumulated units
+are now removable by GC, so disk is handled there instead of by
+stripping the everyday loop.
 
 ## Residual risks
 

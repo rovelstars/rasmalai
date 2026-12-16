@@ -20,11 +20,12 @@ pub(super) fn infer_simple(
 ) -> Option<LirType> {
     match e {
         A::Expr::Int(_) => Some(LirType::I64),
+        A::Expr::UInt(_) => Some(LirType::U64),
         A::Expr::Float(_) => Some(LirType::F64(FloatKind::Strict)),
         A::Expr::Bool(_) => Some(LirType::Bool),
         A::Expr::Interp(_) => Some(LirType::Str),
         A::Expr::Null => None,
-        A::Expr::Array(_) | A::Expr::Bytes(_) => Some(LirType::Array(Box::new(LirType::Any))),
+        A::Expr::Array(_) | A::Expr::Bytes(_) => Some(LirType::Array(Arc::new(LirType::Any))),
         A::Expr::Ident(n) => params
             .iter()
             .position(|p| &p.name == n)
@@ -67,7 +68,7 @@ pub(super) fn infer_simple(
             A::Expr::Member { base, field } => {
                 let base_ty = infer_simple(&base.node, params, hints, resolve)?;
                 if matches!(base_ty, LirType::I64 | LirType::F64(_) | LirType::Bool)
-                    && field.as_str() == "toString"
+                    && &**field == "toString"
                 {
                     return Some(LirType::Str);
                 }
@@ -76,7 +77,7 @@ pub(super) fn infer_simple(
                     LirType::Array(_) => "Array",
                     _ => return None,
                 };
-                match (want, field.as_str()) {
+                match (want, &**field) {
                     ("String", "length")
                     | ("String", "len")
                     | ("String", "indexOf")
@@ -95,36 +96,68 @@ pub(super) fn infer_simple(
 }
 
 pub(super) fn closure_free_vars(body: &A::FnBody, params: &[A::Param]) -> BTreeSet<String> {
-    let mut bound: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
+    let mut bound: BTreeSet<String> = params.iter().map(|p| p.name.to_string()).collect();
     let mut used = BTreeSet::new();
+    let mut journal: Vec<String> = Vec::new();
     for p in params {
         if let Some(d) = p.default.as_ref() {
-            free_expr(&d.node, &bound, &mut used);
+            free_expr(&d.node, &mut bound, &mut journal, &mut used);
         }
     }
     match body {
-        A::FnBody::Block(b) => free_block(b, &mut bound, &mut used),
-        A::FnBody::Expr(e) => free_expr(&e.node, &bound, &mut used),
+        A::FnBody::Block(b) => free_block(b, &mut bound, &mut journal, &mut used),
+        A::FnBody::Expr(e) => free_expr(&e.node, &mut bound, &mut journal, &mut used),
     }
     for p in params {
-        used.remove(&p.name);
+        used.remove(&*p.name);
     }
     used
 }
 
-pub(super) fn free_block(b: &A::Block, bound: &mut BTreeSet<String>, used: &mut BTreeSet<String>) {
-    for s in &b.stmts {
-        free_stmt(&s.node, bound, used);
+fn bind(bound: &mut BTreeSet<String>, journal: &mut Vec<String>, name: String) {
+    if !bound.contains(&name) {
+        bound.insert(name.clone());
+        journal.push(name);
     }
 }
 
-pub(super) fn free_else(e: &A::Else, bound: &mut BTreeSet<String>, used: &mut BTreeSet<String>) {
+fn drain_from(bound: &mut BTreeSet<String>, journal: &mut Vec<String>, mark: usize) {
+    for n in journal.drain(mark..) {
+        bound.remove(&n);
+    }
+}
+
+fn scoped_block(
+    b: &A::Block,
+    bound: &mut BTreeSet<String>,
+    journal: &mut Vec<String>,
+    used: &mut BTreeSet<String>,
+) {
+    let mark = journal.len();
+    free_block(b, bound, journal, used);
+    drain_from(bound, journal, mark);
+}
+
+pub(super) fn free_block(
+    b: &A::Block,
+    bound: &mut BTreeSet<String>,
+    journal: &mut Vec<String>,
+    used: &mut BTreeSet<String>,
+) {
+    for s in &b.stmts {
+        free_stmt(&s.node, bound, journal, used);
+    }
+}
+
+pub(super) fn free_else(
+    e: &A::Else,
+    bound: &mut BTreeSet<String>,
+    journal: &mut Vec<String>,
+    used: &mut BTreeSet<String>,
+) {
     match e {
-        A::Else::Block(b) => {
-            let mut inner = bound.clone();
-            free_block(b, &mut inner, used);
-        }
-        A::Else::If(s) => free_stmt(&s.node, bound, used),
+        A::Else::Block(b) => scoped_block(b, bound, journal, used),
+        A::Else::If(s) => free_stmt(&s.node, bound, journal, used),
     }
 }
 
@@ -132,7 +165,7 @@ pub(super) fn free_pattern_binds(pat: &A::Pattern, out: &mut Vec<String>) {
     match pat {
         A::Pattern::Literal(e) => {
             if let A::Expr::Ident(n) = &e.node {
-                out.push(n.clone());
+                out.push(n.to_string());
             }
         }
         A::Pattern::Range { .. } => {}
@@ -147,38 +180,44 @@ pub(super) fn free_pattern_binds(pat: &A::Pattern, out: &mut Vec<String>) {
 
 pub(super) fn free_pattern_uses(
     pat: &A::Pattern,
-    bound: &BTreeSet<String>,
+    bound: &mut BTreeSet<String>,
+    journal: &mut Vec<String>,
     used: &mut BTreeSet<String>,
 ) {
     match pat {
         A::Pattern::Literal(e) => {
             if !matches!(&e.node, A::Expr::Ident(_)) {
-                free_expr(&e.node, bound, used);
+                free_expr(&e.node, bound, journal, used);
             }
         }
         A::Pattern::Range { lo, hi, .. } => {
-            free_expr(&lo.node, bound, used);
-            free_expr(&hi.node, bound, used);
+            free_expr(&lo.node, bound, journal, used);
+            free_expr(&hi.node, bound, journal, used);
         }
         A::Pattern::Enum { args, .. } => {
             for a in args {
-                free_pattern_uses(a, bound, used);
+                free_pattern_uses(a, bound, journal, used);
             }
         }
         A::Pattern::Is(_) | A::Pattern::Wildcard => {}
     }
 }
 
-pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BTreeSet<String>) {
+pub(super) fn free_stmt(
+    s: &A::Stmt,
+    bound: &mut BTreeSet<String>,
+    journal: &mut Vec<String>,
+    used: &mut BTreeSet<String>,
+) {
     match s {
         A::Stmt::Var { name, value, .. } => {
-            free_expr(&value.node, bound, used);
-            bound.insert(name.clone());
+            free_expr(&value.node, bound, journal, used);
+            bind(bound, journal, name.to_string());
         }
         A::Stmt::DestructureTuple { names, value, .. } => {
-            free_expr(&value.node, bound, used);
+            free_expr(&value.node, bound, journal, used);
             for n in names {
-                bound.insert(n.clone());
+                bind(bound, journal, n.to_string());
             }
         }
         A::Stmt::DestructureRecord {
@@ -187,49 +226,49 @@ pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BT
             value,
             ..
         } => {
-            free_expr(&value.node, bound, used);
+            free_expr(&value.node, bound, journal, used);
             for (_, local) in fields {
-                bound.insert(local.clone());
+                bind(bound, journal, local.to_string());
             }
             if let Some(r) = rest {
-                bound.insert(r.clone());
+                bind(bound, journal, r.to_string());
             }
         }
         A::Stmt::DestructureArray {
             names, rest, value, ..
         } => {
-            free_expr(&value.node, bound, used);
+            free_expr(&value.node, bound, journal, used);
             for n in names.iter().chain(rest.iter()) {
-                bound.insert(n.clone());
+                bind(bound, journal, n.to_string());
             }
         }
         A::Stmt::Assign { target, value, .. } => {
-            free_expr(&target.node, bound, used);
-            free_expr(&value.node, bound, used);
+            free_expr(&target.node, bound, journal, used);
+            free_expr(&value.node, bound, journal, used);
         }
-        A::Stmt::Expr(e) | A::Stmt::Assert(e) => free_expr(&e.node, bound, used),
+        A::Stmt::Expr(e) | A::Stmt::Assert(e) => free_expr(&e.node, bound, journal, used),
         A::Stmt::If {
             cond,
             then,
             otherwise,
         } => {
             match cond {
-                A::IfCond::Expr(e) => free_expr(&e.node, bound, used),
+                A::IfCond::Expr(e) => free_expr(&e.node, bound, journal, used),
                 A::IfCond::Let { name, value } => {
-                    free_expr(&value.node, bound, used);
-                    let mut inner = bound.clone();
-                    inner.insert(name.clone());
-                    free_block(then, &mut inner, used);
+                    free_expr(&value.node, bound, journal, used);
+                    let mark = journal.len();
+                    bind(bound, journal, name.to_string());
+                    free_block(then, bound, journal, used);
+                    drain_from(bound, journal, mark);
                     if let Some(el) = otherwise {
-                        free_else(el, bound, used);
+                        free_else(el, bound, journal, used);
                     }
                     return;
                 }
             }
-            let mut inner = bound.clone();
-            free_block(then, &mut inner, used);
+            scoped_block(then, bound, journal, used);
             if let Some(el) = otherwise {
-                free_else(el, bound, used);
+                free_else(el, bound, journal, used);
             }
         }
         A::Stmt::For {
@@ -237,102 +276,98 @@ pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BT
             iter,
             body,
         } => {
-            free_expr(&iter.node, bound, used);
-            let mut inner = bound.clone();
+            free_expr(&iter.node, bound, journal, used);
+            let mark = journal.len();
             match binding {
-                A::ForBinding::One(n) => {
-                    inner.insert(n.clone());
-                }
+                A::ForBinding::One(n) => bind(bound, journal, n.to_string()),
                 A::ForBinding::Many(ns) => {
                     for n in ns {
-                        inner.insert(n.clone());
+                        bind(bound, journal, n.to_string());
                     }
                 }
             }
-            free_block(body, &mut inner, used);
+            free_block(body, bound, journal, used);
+            drain_from(bound, journal, mark);
         }
         A::Stmt::While { cond, body } => {
-            free_expr(&cond.node, bound, used);
-            let mut inner = bound.clone();
-            free_block(body, &mut inner, used);
+            free_expr(&cond.node, bound, journal, used);
+            scoped_block(body, bound, journal, used);
         }
         A::Stmt::DoWhile { body, cond } => {
-            let mut inner = bound.clone();
-            free_block(body, &mut inner, used);
-            free_expr(&cond.node, bound, used);
+            scoped_block(body, bound, journal, used);
+            free_expr(&cond.node, bound, journal, used);
         }
         A::Stmt::Switch {
             scrutinee,
             cases,
             default,
         } => {
-            free_expr(&scrutinee.node, bound, used);
+            free_expr(&scrutinee.node, bound, journal, used);
             for c in cases {
                 let mut binds = Vec::new();
                 free_pattern_binds(&c.pattern, &mut binds);
-                free_pattern_uses(&c.pattern, bound, used);
-                let mut inner = bound.clone();
+                free_pattern_uses(&c.pattern, bound, journal, used);
+                let mark = journal.len();
                 for b in binds {
-                    inner.insert(b);
+                    bind(bound, journal, b);
                 }
                 if let Some(g) = c.guard.as_ref() {
-                    free_expr(&g.node, &inner, used);
+                    free_expr(&g.node, bound, journal, used);
                 }
                 for st in &c.body {
-                    free_stmt(&st.node, &mut inner, used);
+                    free_stmt(&st.node, bound, journal, used);
                 }
+                drain_from(bound, journal, mark);
             }
             if let Some(stmts) = default {
-                let mut inner = bound.clone();
+                let mark = journal.len();
                 for st in stmts {
-                    free_stmt(&st.node, &mut inner, used);
+                    free_stmt(&st.node, bound, journal, used);
                 }
+                drain_from(bound, journal, mark);
             }
         }
         A::Stmt::Return(e) => {
             if let Some(e) = e {
-                free_expr(&e.node, bound, used);
+                free_expr(&e.node, bound, journal, used);
             }
         }
-        A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => {
-            let mut inner = bound.clone();
-            free_block(b, &mut inner, used);
-        }
+        A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => scoped_block(b, bound, journal, used),
         A::Stmt::Guard {
             name,
             value,
             otherwise,
         } => {
-            free_expr(&value.node, bound, used);
-            let mut inner = bound.clone();
-            inner.insert(name.clone());
-            free_block(otherwise, &mut inner, used);
-            bound.insert(name.clone());
+            free_expr(&value.node, bound, journal, used);
+            let mark = journal.len();
+            bind(bound, journal, name.to_string());
+            free_block(otherwise, bound, journal, used);
+            drain_from(bound, journal, mark);
+            bind(bound, journal, name.to_string());
         }
         A::Stmt::Try {
             body,
             catch,
             finally,
         } => {
-            let mut inner = bound.clone();
-            free_block(body, &mut inner, used);
+            scoped_block(body, bound, journal, used);
             if let Some((name, block)) = catch {
-                let mut inner = bound.clone();
-                inner.insert(name.clone());
-                free_block(block, &mut inner, used);
+                let mark = journal.len();
+                bind(bound, journal, name.to_string());
+                free_block(block, bound, journal, used);
+                drain_from(bound, journal, mark);
             }
             if let Some(b) = finally {
-                let mut inner = bound.clone();
-                free_block(b, &mut inner, used);
+                scoped_block(b, bound, journal, used);
             }
         }
         A::Stmt::Throw(e) => {
             if let Some(e) = e {
-                free_expr(&e.node, bound, used);
+                free_expr(&e.node, bound, journal, used);
             }
         }
-        A::Stmt::Slot { body, .. } => free_block(body, bound, used),
-        A::Stmt::Spread { value, .. } => free_expr(&value.node, bound, used),
+        A::Stmt::Slot { body, .. } => free_block(body, bound, journal, used),
+        A::Stmt::Spread { value, .. } => free_expr(&value.node, bound, journal, used),
         A::Stmt::Break
         | A::Stmt::Continue
         | A::Stmt::Fallthrough
@@ -341,82 +376,81 @@ pub(super) fn free_stmt(s: &A::Stmt, bound: &mut BTreeSet<String>, used: &mut BT
     }
 }
 
-pub(super) fn free_expr(e: &A::Expr, bound: &BTreeSet<String>, used: &mut BTreeSet<String>) {
+pub(super) fn free_expr(
+    e: &A::Expr,
+    bound: &mut BTreeSet<String>,
+    journal: &mut Vec<String>,
+    used: &mut BTreeSet<String>,
+) {
     match e {
         A::Expr::Is { base, .. } => {
-            free_expr(&base.node, bound, used);
+            free_expr(&base.node, bound, journal, used);
             return;
         }
         A::Expr::Ident(n) => {
-            if !bound.contains(n) {
-                used.insert(n.clone());
+            if !bound.contains(&**n) {
+                used.insert(n.to_string());
             }
         }
         A::Expr::This => {}
         A::Expr::Super => {}
-        A::Expr::Bool(_) | A::Expr::Null | A::Expr::Int(_) | A::Expr::Float(_) => {}
+        A::Expr::Bool(_) | A::Expr::Null | A::Expr::Int(_) | A::Expr::UInt(_) | A::Expr::Float(_) => {}
         A::Expr::Interp(parts) => {
             for p in parts {
                 if let A::InterpPart::Expr(inner) = p {
-                    free_expr(&inner.node, bound, used);
+                    free_expr(&inner.node, bound, journal, used);
                 }
             }
         }
         A::Expr::Bytes(_) => {}
         A::Expr::Array(items) => {
             for it in items {
-                free_expr(&it.expr.node, bound, used);
+                free_expr(&it.expr.node, bound, journal, used);
             }
         }
         A::Expr::Record(fields) => {
             for e in fields {
-                free_expr(&e.value().node, bound, used);
+                free_expr(&e.value().node, bound, journal, used);
             }
         }
         A::Expr::MapLiteral(entries) => {
             for e in entries {
-                free_expr(&e.value().node, bound, used);
+                free_expr(&e.value().node, bound, journal, used);
             }
         }
         A::Expr::Binary { lhs, rhs, .. } => {
-            free_expr(&lhs.node, bound, used);
-            free_expr(&rhs.node, bound, used);
+            free_expr(&lhs.node, bound, journal, used);
+            free_expr(&rhs.node, bound, journal, used);
         }
-        A::Expr::Unary { rhs, .. } => free_expr(&rhs.node, bound, used),
-        A::Expr::Postfix { expr, .. } => free_expr(&expr.node, bound, used),
-        A::Expr::Await(inner) => free_expr(&inner.node, bound, used),
-        A::Expr::Propagate(inner) => free_expr(&inner.node, bound, used),
+        A::Expr::Unary { rhs, .. } => free_expr(&rhs.node, bound, journal, used),
+        A::Expr::Postfix { expr, .. } => free_expr(&expr.node, bound, journal, used),
+        A::Expr::Await(inner) => free_expr(&inner.node, bound, journal, used),
+        A::Expr::Propagate(inner) => free_expr(&inner.node, bound, journal, used),
         A::Expr::Tuple(items) => {
             for it in items {
-                free_expr(&it.node, bound, used);
+                free_expr(&it.node, bound, journal, used);
             }
         }
-        A::Expr::TupleGet { base, .. } => free_expr(&base.node, bound, used),
+        A::Expr::TupleGet { base, .. } => free_expr(&base.node, bound, journal, used),
         A::Expr::Switch {
             scrutinee,
             cases,
             default,
         } => {
-            free_expr(&scrutinee.node, bound, used);
+            free_expr(&scrutinee.node, bound, journal, used);
             for c in cases {
                 if let Some(g) = &c.guard {
-                    free_expr(&g.node, bound, used);
+                    free_expr(&g.node, bound, journal, used);
                 }
                 match &c.body {
-                    A::SwitchExprBody::Expr(e) => free_expr(&e.node, bound, used),
-                    A::SwitchExprBody::Block(b) => {
-                        let mut inner = bound.clone();
-                        free_block(b, &mut inner, used);
-                    }
+                    A::SwitchExprBody::Expr(e) => free_expr(&e.node, bound, journal, used),
+                    A::SwitchExprBody::Block(b) => scoped_block(b, bound, journal, used),
                 }
             }
             if let Some(d) = default {
                 match d {
-                    A::SwitchExprBody::Expr(e) => free_expr(&e.node, bound, used),
-                    A::SwitchExprBody::Block(b) => {
-                        let mut inner = bound.clone();
-                        free_block(b, &mut inner, used);
-                    }
+                    A::SwitchExprBody::Expr(e) => free_expr(&e.node, bound, journal, used),
+                    A::SwitchExprBody::Block(b) => scoped_block(b, bound, journal, used),
                 }
             }
         }
@@ -425,13 +459,13 @@ pub(super) fn free_expr(e: &A::Expr, bound: &BTreeSet<String>, used: &mut BTreeS
             then,
             otherwise,
         } => {
-            free_expr(&cond.node, bound, used);
-            free_expr(&then.node, bound, used);
-            free_expr(&otherwise.node, bound, used);
+            free_expr(&cond.node, bound, journal, used);
+            free_expr(&then.node, bound, journal, used);
+            free_expr(&otherwise.node, bound, journal, used);
         }
         A::Expr::Range { lo, hi, .. } => {
-            free_expr(&lo.node, bound, used);
-            free_expr(&hi.node, bound, used);
+            free_expr(&lo.node, bound, journal, used);
+            free_expr(&hi.node, bound, journal, used);
         }
         A::Expr::Call {
             callee,
@@ -439,61 +473,58 @@ pub(super) fn free_expr(e: &A::Expr, bound: &BTreeSet<String>, used: &mut BTreeS
             trailing,
             ..
         } => {
-            free_expr(&callee.node, bound, used);
+            free_expr(&callee.node, bound, journal, used);
             for a in args {
-                free_expr(&a.value.node, bound, used);
+                free_expr(&a.value.node, bound, journal, used);
             }
             if let Some(b) = trailing {
-                let mut inner = bound.clone();
-                free_block(b, &mut inner, used);
+                scoped_block(b, bound, journal, used);
             }
         }
         A::Expr::New { args, .. } => {
             for a in args {
-                free_expr(&a.value.node, bound, used);
+                free_expr(&a.value.node, bound, journal, used);
             }
         }
         A::Expr::Index { base, index } => {
-            free_expr(&base.node, bound, used);
-            free_expr(&index.node, bound, used);
+            free_expr(&base.node, bound, journal, used);
+            free_expr(&index.node, bound, journal, used);
         }
-        A::Expr::Member { base, .. } => free_expr(&base.node, bound, used),
+        A::Expr::Member { base, .. } => free_expr(&base.node, bound, journal, used),
         A::Expr::Coalesce { lhs, rhs } => {
-            free_expr(&lhs.node, bound, used);
-            free_expr(&rhs.node, bound, used);
+            free_expr(&lhs.node, bound, journal, used);
+            free_expr(&rhs.node, bound, journal, used);
         }
-        A::Expr::OptChain { base, .. } => free_expr(&base.node, bound, used),
+        A::Expr::OptChain { base, .. } => free_expr(&base.node, bound, journal, used),
         A::Expr::OptCall { base, args, .. } => {
-            free_expr(&base.node, bound, used);
+            free_expr(&base.node, bound, journal, used);
             for a in args {
-                free_expr(&a.value.node, bound, used);
+                free_expr(&a.value.node, bound, journal, used);
             }
         }
         A::Expr::Macro { args, .. } => {
             for a in args {
-                free_expr(&a.node, bound, used);
+                free_expr(&a.node, bound, journal, used);
             }
         }
         A::Expr::Closure { params, body, .. } => {
-            let mut inner_bound = bound.clone();
+            let mark = journal.len();
             for p in params {
                 if let Some(d) = p.default.as_ref() {
-                    free_expr(&d.node, &inner_bound, used);
+                    free_expr(&d.node, bound, journal, used);
                 }
             }
             for p in params {
-                inner_bound.insert(p.name.clone());
+                bind(bound, journal, p.name.to_string());
             }
             match body {
-                A::FnBody::Block(b) => free_block(b, &mut inner_bound, used),
-                A::FnBody::Expr(x) => free_expr(&x.node, &inner_bound, used),
+                A::FnBody::Block(b) => free_block(b, bound, journal, used),
+                A::FnBody::Expr(x) => free_expr(&x.node, bound, journal, used),
             }
+            drain_from(bound, journal, mark);
         }
-        A::Expr::UnsafeBlock(b) => {
-            let mut inner = bound.clone();
-            free_block(b, &mut inner, used);
-        }
-        A::Expr::Cast { expr, .. } => free_expr(&expr.node, bound, used),
+        A::Expr::UnsafeBlock(b) => scoped_block(b, bound, journal, used),
+        A::Expr::Cast { expr, .. } => free_expr(&expr.node, bound, journal, used),
         A::Expr::ImplicitMember(_) => {}
     }
 }
@@ -549,13 +580,6 @@ pub(super) fn stmt_uses_this(s: &A::Stmt) -> bool {
 
 pub(super) fn block_uses_super(b: &A::Block) -> bool {
     b.stmts.iter().any(|s| stmt_uses_super(&s.node))
-}
-
-pub(super) fn body_uses_super(body: &A::FnBody) -> bool {
-    match body {
-        A::FnBody::Block(b) => block_uses_super(b),
-        A::FnBody::Expr(e) => expr_uses_super(&e.node),
-    }
 }
 
 pub(super) fn stmt_uses_super(s: &A::Stmt) -> bool {

@@ -12,7 +12,7 @@ use std::process::Command;
 pub const BRIDGE_ABI_VERSION: u32 = 9;
 /// Stamps generated-wrapper cache keys. Bump whenever generator output
 /// changes without an ABI change so stale cached wrappers are not reused.
-pub const GENERATION_SEQUENCE: u32 = 12;
+pub const GENERATION_SEQUENCE: u32 = 209;
 pub const RUST_GRAPH_VERSION: u32 = 1;
 pub const BRIDGE_CRATE_NAME: &str = "rnx_rust_bridge";
 
@@ -90,10 +90,39 @@ pub fn decode_opaque_methods(text: &str) -> OpaqueMethods {
     decode_opaque_constructors(text)
 }
 
-pub(crate) fn canonical_lock_digest(key: &str, lock_bytes: &[u8]) -> String {
-    let key_name = bridge::bridge_package_name(key);
-    let lock_text = String::from_utf8_lossy(lock_bytes).replace(&key_name, "rnx_bridge");
-    format!("sha256:{}", Sha256::hexdigest(lock_text.as_bytes()))
+pub(crate) fn canonical_lock_digest(_key: &str, lock_bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(lock_bytes);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_ref();
+    while let Some(at) = rest.find("rnx_bridge_") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + "rnx_bridge_".len()..];
+        let run = rest.bytes().take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)).count();
+        if run >= 16 {
+            out.push_str("rnx_bridge");
+            rest = &rest[run..];
+        } else {
+            out.push_str("rnx_bridge_");
+        }
+    }
+    out.push_str(rest);
+    let text = out;
+    let mut canonical = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("0.0.0-") {
+        let tail = &rest[at + "0.0.0-".len()..];
+        let run = tail.bytes().take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)).count();
+        if run >= 16 {
+            canonical.push_str(&rest[..at]);
+            canonical.push_str("0.0.0");
+            rest = &tail[run..];
+        } else {
+            canonical.push_str(&rest[..at + "0.0.0-".len()]);
+            rest = tail;
+        }
+    }
+    canonical.push_str(rest);
+    format!("sha256:{}", Sha256::hexdigest(canonical.as_bytes()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +219,11 @@ impl RustGraphRequest {
                 s.push_str(&format!(":method[{type_name}.{name}]={signature}"));
             }
         }
+        for key in [BITFLAGS_KEY, EXTERNAL_VALUES_KEY, MONOMORPHS_KEY] {
+            if let Some(value) = self.opaque_paths.get(key) {
+                s.push_str(&format!(":{key}={value}"));
+            }
+        }
         s
     }
 }
@@ -277,7 +311,160 @@ pub fn requests_from_config(config: &ProjectConfig, root: &Path) -> Vec<RustGrap
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
+    if let Some(shim) = crate::rustdep::shim::load_shims_lenient(root, config) {
+        merge_shim_imports(&mut out, &shim);
+    }
     out
+}
+
+fn merge_shim_imports(requests: &mut [RustGraphRequest], shim: &crate::rustdep::shim::ShimFile) {
+    use crate::rustdep::shim::ShimImport;
+    let request_names: Vec<String> = requests
+        .iter()
+        .flat_map(|request| {
+            [
+                request.name.replace('-', "_"),
+                request.cargo_name.replace('-', "_"),
+            ]
+        })
+        .collect();
+    for import in &shim.imports {
+        let owner = import.owner_crate().replace('-', "_");
+        let Some(request) = requests.iter_mut().find(|request| {
+            request.name.replace('-', "_") == owner || request.cargo_name.replace('-', "_") == owner
+        }) else {
+            continue;
+        };
+        match import {
+            ShimImport::Type { path, name, local, .. } => {
+                let trimmed = path.strip_prefix("crate::").unwrap_or(path);
+                let mut segments: Vec<&str> = trimmed.split("::").collect();
+                let defining = if segments.len() > 1
+                    && request_names.contains(&segments[1].replace('-', "_"))
+                {
+                    segments.drain(1..).collect::<Vec<_>>().join("::")
+                } else {
+                    trimmed.to_string()
+                };
+                request
+                    .opaque_paths
+                    .entry(local.clone())
+                    .or_insert_with(|| format!("crate::{defining}::{name}"));
+            }
+            ShimImport::Fn { sig, .. } => {
+                let Some((owner_type, method)) = sig.alias.as_deref().and_then(|a| a.split_once('.')) else {
+                    continue;
+                };
+                if sig.receiver.is_some()
+                    || (sig.template.is_some() && shim_ctor_signature(sig, owner_type).is_none())
+                {
+                    let Some(signature) = shim_method_signature(sig, owner_type) else {
+                        continue;
+                    };
+                    let mut methods = request.opaque_methods();
+                    methods
+                        .entry(owner_type.to_string())
+                        .or_default()
+                        .entry(method.to_string())
+                        .or_insert(signature);
+                    request.opaque_paths.insert(
+                        OPAQUE_METHODS_KEY.to_string(),
+                        encode_opaque_methods(&methods),
+                    );
+                    continue;
+                }
+                let Some(signature) = shim_ctor_signature(sig, owner_type) else {
+                    continue;
+                };
+                let mut constructors = request.opaque_constructors();
+                constructors
+                    .entry(owner_type.to_string())
+                    .or_default()
+                    .entry(method.to_string())
+                    .or_insert(signature);
+                request.opaque_paths.insert(
+                    OPAQUE_CONSTRUCTORS_KEY.to_string(),
+                    encode_opaque_constructors(&constructors),
+                );
+            }
+            ShimImport::ExportAll { .. } => {}
+        }
+    }
+}
+
+fn shim_param_rust(param: &crate::ast::Param) -> Option<String> {
+    let ty = param.ty.as_ref()?;
+    let mapped = crate::rustdep::shim::type_to_rust(ty);
+    let mapped = match mapped.as_str() {
+        "String" => "str".to_string(),
+        "UInt8View" => "&[u8]".to_string(),
+        other => other.to_string(),
+    };
+    if mapped.starts_with('&') || param.by_mut {
+        if param.by_mut && !mapped.starts_with("&mut ") {
+            return Some(format!("&mut {}", mapped.trim_start_matches('&')));
+        }
+        return Some(mapped);
+    }
+    if param.by_ref {
+        return Some(format!("&{mapped}"));
+    }
+    Some(mapped)
+}
+
+fn shim_method_signature(sig: &crate::ast::NativeFnSig, owner_type: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(receiver) = &sig.receiver {
+        parts.push(receiver.to_string());
+    }
+    for param in &sig.params {
+        parts.push(format!("{}: {}", param.name, shim_param_rust(param)?));
+    }
+    let head = format!("fn({})", parts.join(", "));
+    let tail = match &sig.ret {
+        None => String::new(),
+        Some(ty) => {
+            let last = &**ty.path.last()?;
+            let mapped = if !ty.nullable && ty.args.is_empty() && last == owner_type {
+                owner_type.to_string()
+            } else {
+                crate::rustdep::shim::type_to_rust(ty)
+            };
+            if mapped == "()" {
+                String::new()
+            } else {
+                format!(" -> {mapped}")
+            }
+        }
+    };
+    let mut out = format!("{head}{tail}");
+    if let Some(template) = &sig.template {
+        out.push_str(&format!(" = {template}"));
+    }
+    Some(out)
+}
+
+fn shim_ctor_signature(sig: &crate::ast::NativeFnSig, owner_type: &str) -> Option<String> {
+    let mut params = Vec::new();
+    for param in &sig.params {
+        params.push(format!("{}: {}", param.name, shim_param_rust(param)?));
+    }
+    let ret = sig.ret.as_ref()?;
+    let last = &**ret.path.last()?;
+    let result = if !ret.nullable && ret.args.is_empty() && last == owner_type {
+        "Self"
+    } else if ret.nullable && ret.args.is_empty() && last == owner_type {
+        "Option<Self>"
+    } else if last == "Result" && ret.args.first().and_then(|a| a.path.last()).is_some_and(|n| &**n == owner_type) {
+        "Result<Self>"
+    } else {
+        return None;
+    };
+    let mut out = format!("fn({}) -> {result}", params.join(", "));
+    if let Some(template) = &sig.template {
+        out.push_str(&format!(" = {template}"));
+    }
+    Some(out)
 }
 
 fn cargo_args(requests: &[RustGraphRequest], toolchain: &ToolchainInfo) -> BridgeInputs {
@@ -314,6 +501,7 @@ pub fn resolve_rust_graph_with_requests(
     let timing = std::env::var_os("RNX_TIMING").is_some();
     let inputs = cargo_args(&requests, toolchain);
     let key = bridge::bridge_cache_key(&inputs);
+    crate::cache_gc::lease_keys(&[key.clone(), bridge::bridge_package_key(&inputs)]);
     let bridge_started = std::time::Instant::now();
     let files = bridge::generate_bridge(root, &key, &inputs).map_err(|e| {
         Diagnostic::new(Code::E108, format!("cannot generate Rust bridge: {e}"))
@@ -405,7 +593,28 @@ pub fn resolve_rust_graph_with_requests(
     if timing {
         eprintln!("[rnx-timing] lock cargo-metadata-parse: {:.3}s", metadata_parse_started.elapsed().as_secs_f64());
     }
-    let (doc_items, doc_traits, defaults, dropped_by_module) = crate::rustdep::rustdoc::generate_rustdoc_json(root, &key, &inputs, toolchain)?;
+    let (doc_items, doc_traits, defaults, dropped_by_module) = crate::rustdep::rustdoc::generate_rustdoc_json(root, &key, &inputs, &files, toolchain)?;
+    {
+        let mut owners = std::collections::BTreeSet::new();
+        for request in &requests {
+            owners.insert(request.name.replace('-', "_"));
+            owners.insert(request.cargo_name.replace('-', "_"));
+        }
+        let mut roots: Vec<std::path::PathBuf> = Vec::new();
+        for request in &requests {
+            if !roots.contains(&request.root) {
+                roots.push(request.root.clone());
+            }
+        }
+        for req_root in &roots {
+            let Ok(Some(cfg)) = crate::project::ProjectConfig::load_from_dir(req_root) else {
+                continue;
+            };
+            if let Some(shim) = crate::rustdep::shim::load_shims(req_root, &cfg)? {
+                crate::rustdep::shim::validate_against_rustdoc(&shim, &doc_items, &owners)?;
+            }
+        }
+    }
     if timing {
         eprintln!("[rnx-timing] lock rustdoc: {:.3}s", lock_started.elapsed().as_secs_f64());
     }
@@ -420,18 +629,10 @@ pub fn resolve_rust_graph_with_requests(
         eprintln!("[rnx-timing] lock infer_monomorphs: {:.3}s", infer_started.elapsed().as_secs_f64());
     }
     let infer_sources_started = std::time::Instant::now();
-    let monomorphs = crate::rustdep::infer::infer_from_rnx_sources_with_opaques(
-        root,
-        &doc_items,
-        monomorphs,
-        &opaque_paths,
-    );
-    if timing {
-        eprintln!("[rnx-timing] lock infer_from_sources: {:.3}s", infer_sources_started.elapsed().as_secs_f64());
-    }
+    let source_tree = crate::rustdep::infer::parse_rnx_source_tree(root);
     let check_started = std::time::Instant::now();
-    if let Some(diagnostic) = crate::rustdep::infer::check_call_site_bindings_with_opaques(
-        root,
+    if let Some(diagnostic) = crate::rustdep::infer::check_call_site_bindings_with_opaques_tree(
+        &source_tree,
         &doc_items,
         &opaque_paths,
     )
@@ -443,13 +644,57 @@ pub fn resolve_rust_graph_with_requests(
     if timing {
         eprintln!("[rnx-timing] lock check_call_sites: {:.3}s", check_started.elapsed().as_secs_f64());
     }
+    let monomorphs = crate::rustdep::infer::infer_from_rnx_sources_with_opaques_tree(
+        root,
+        source_tree,
+        &doc_items,
+        monomorphs,
+        &opaque_paths,
+    );
+    if timing {
+        eprintln!("[rnx-timing] lock infer_from_sources: {:.3}s", infer_sources_started.elapsed().as_secs_f64());
+    }
     let surfaces_started = std::time::Instant::now();
     let surface_digests = crate::rustdep::surface::generate_surfaces(&key, &doc_items, &doc_traits, &inputs)?;
     if timing {
         eprintln!("[rnx-timing] lock surfaces: {:.3}s", surfaces_started.elapsed().as_secs_f64());
     }
     let layout_started = std::time::Instant::now();
-    crate::rustdep::build_layout::ensure_layout(root, &key, &surface_digests, &monomorphs, &inputs, &doc_items, &doc_traits, &dropped_by_module)?;
+    let externals = inputs.opaque_paths_by_module();
+    let constructors = inputs.opaque_constructors_by_module();
+    let methods = inputs.opaque_methods_by_module();
+    let media_modules = crate::rustdep::rustdoc::declared_media_modules(&inputs.requests);
+    let module_crates: std::collections::BTreeMap<String, String> = inputs
+        .requests
+        .iter()
+        .map(|request| (request.name.clone(), request.cargo_name.replace('-', "_")))
+        .collect();
+    crate::rustdep::build_layout::ensure_layout_with_lowering_fn(
+        root,
+        &key,
+        &surface_digests,
+        &monomorphs,
+        &inputs,
+        &doc_items,
+        &doc_traits,
+        &dropped_by_module,
+        || {
+            crate::rustdep::rustdoc::lower_bridge_workspace(
+                &doc_items,
+                &doc_traits,
+                &monomorphs,
+                inputs.async_promise(),
+                inputs.native_trace_enabled(),
+                inputs.main_class(),
+                &externals,
+                &constructors,
+                &methods,
+                &media_modules,
+                &module_crates,
+                inputs.effective_jobs(),
+            )
+        },
+    )?;
     if timing {
         eprintln!("[rnx-timing] lock layout: {:.3}s", layout_started.elapsed().as_secs_f64());
         eprintln!("[rnx-timing] lock total: {:.3}s", lock_started.elapsed().as_secs_f64());
@@ -702,7 +947,24 @@ pub fn parse_rust_graph(value: &ConfigValue) -> Result<RustGraph, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_lock_digest, parse_monomorphs};
+    use super::{canonical_lock_digest, parse_monomorphs, shim_ctor_signature, shim_method_signature};
+    use crate::ast::{Decl, ImportClause};
+
+    fn spec_from(src: &str) -> crate::ast::NativeFnSig {
+        let module = crate::parser::Parser::parse_module(src).expect("shim src parses");
+        for decl in module.decls.iter() {
+            if let Decl::Import(d) = &decl.node {
+                if let ImportClause::Named(specs) = &d.clause {
+                    if let Some(spec) = specs.first() {
+                        if let Some(sig) = &spec.native_fn {
+                            return sig.clone();
+                        }
+                    }
+                }
+            }
+        }
+        panic!("no fn-spec in {src}");
+    }
 
     #[test]
     fn declared_monomorphs_parse_into_type_tuples() {
@@ -712,12 +974,68 @@ mod tests {
     }
 
     #[test]
+    fn shim_method_signature_encodes_receiver_refs_and_template() {
+        let sig = spec_from(
+            "import { fn renderToTexture(&mut self, device: &Device, view: &TextureView, w: Int): Int as GRenderer.renderToTexture = \"\\{self}.render(\\{0}, \\{1}, \\{2})\" } from rust \"vello\"\n",
+        );
+        assert_eq!(
+            shim_method_signature(&sig, "GRenderer").as_deref(),
+            Some("fn(&mut self, device: &Device, view: &TextureView, w: i64) -> i64 = {self}.render({0}, {1}, {2})")
+        );
+    }
+
+    #[test]
+    fn shim_ctor_signature_encodes_bytes_param_and_template() {
+        let sig = spec_from(
+            "import { fn decodePng(data: UInt8View): GImageData? as GImageData.decodePng = \"decode(\\{0})\" } from rust \"vello::peniko\"\n",
+        );
+        assert_eq!(
+            shim_ctor_signature(&sig, "GImageData").as_deref(),
+            Some("fn(data: &[u8]) -> Option<Self> = decode({0})")
+        );
+    }
+
+    #[test]
+    fn shim_method_signature_without_template_is_signature_only() {
+        let sig = spec_from(
+            "import { fn streams(&self): FFStreamIter as FFInput.streams } from rust \"ffmpeg::format::context\"\n",
+        );
+        assert_eq!(
+            shim_method_signature(&sig, "FFInput").as_deref(),
+            Some("fn(&self) -> FFStreamIter")
+        );
+    }
+
+    #[test]
     fn lock_digest_ignores_the_bridge_cache_key() {
         let lock = b"[[package]]\nname = \"rnx_bridge_aaaaaaaaaaaaaaaa\"\n";
         let other = b"[[package]]\nname = \"rnx_bridge_bbbbbbbbbbbbbbbb\"\n";
         assert_eq!(
             canonical_lock_digest("aaaaaaaaaaaaaaaa", lock),
             canonical_lock_digest("bbbbbbbbbbbbbbbb", other)
+        );
+    }
+
+    #[test]
+    fn lock_digest_matches_for_full_and_package_bridge_names() {
+        let lock = b"[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0\"\n";
+        let other = b"[[package]]\nname = \"rnx_bridge_ffffffffffffffffffff\"\nversion = \"0.0.0\"\n";
+        assert_eq!(
+            canonical_lock_digest("0123456789abcdef0123", lock),
+            canonical_lock_digest("ffffffffffffffffffff", other)
+        );
+        let named = b"[[package]]\nname = \"rnx_bridge_explicit\"\n";
+        assert_ne!(canonical_lock_digest("0123456789abcdef0123", lock), canonical_lock_digest("0123456789abcdef0123", named));
+        let tagged_a = b"[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0-aaaaaaaaaaaaaaaaaaaa\"\n";
+        let tagged_b = b"[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0-bbbbbbbbbbbbbbbbbbbb\"\n";
+        let untagged = b"[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0\"\n";
+        assert_eq!(
+            canonical_lock_digest("0123456789abcdef0123", tagged_a),
+            canonical_lock_digest("0123456789abcdef0123", tagged_b)
+        );
+        assert_eq!(
+            canonical_lock_digest("0123456789abcdef0123", tagged_a),
+            canonical_lock_digest("0123456789abcdef0123", untagged)
         );
     }
 }

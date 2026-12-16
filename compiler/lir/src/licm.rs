@@ -1,6 +1,127 @@
 use crate::instr::*;
 use crate::opt::{instr_dst, instr_reads, term_reads};
-use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default)]
+struct LocalSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+struct LocalSetIter<'a> {
+    words: &'a [u64],
+    word: usize,
+    bits: u64,
+}
+
+impl Iterator for LocalSetIter<'_> {
+    type Item = Local;
+
+    fn next(&mut self) -> Option<Local> {
+        loop {
+            if self.bits != 0 {
+                let bit = self.bits.trailing_zeros() as usize;
+                self.bits &= self.bits - 1;
+                return Some((self.word * 64 + bit) as Local);
+            }
+            self.word += 1;
+            if self.word >= self.words.len() {
+                return None;
+            }
+            self.bits = self.words[self.word];
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a LocalSet {
+    type Item = Local;
+    type IntoIter = LocalSetIter<'a>;
+
+    fn into_iter(self) -> LocalSetIter<'a> {
+        self.iter()
+    }
+}
+
+impl Extend<Local> for LocalSet {
+    fn extend<T: IntoIterator<Item = Local>>(&mut self, iter: T) {
+        for l in iter {
+            self.insert(l);
+        }
+    }
+}
+
+impl FromIterator<Local> for LocalSet {
+    fn from_iter<T: IntoIterator<Item = Local>>(iter: T) -> LocalSet {
+        let mut out = LocalSet::default();
+        out.extend(iter);
+        out
+    }
+}
+
+#[allow(dead_code)]
+impl LocalSet {
+    fn with_capacity(n: usize) -> LocalSet {
+        LocalSet {
+            words: vec![0; n.div_ceil(64)],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, l: Local) -> bool {
+        let idx = l as usize;
+        let w = idx / 64;
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        let bit = 1u64 << (idx % 64);
+        let was = self.words[w] & bit != 0;
+        if !was {
+            self.words[w] |= bit;
+            self.len += 1;
+        }
+        !was
+    }
+
+    fn contains(&self, l: Local) -> bool {
+        let idx = l as usize;
+        match self.words.get(idx / 64) {
+            Some(word) => word & (1u64 << (idx % 64)) != 0,
+            None => false,
+        }
+    }
+
+    fn remove(&mut self, l: Local) -> bool {
+        let idx = l as usize;
+        match self.words.get_mut(idx / 64) {
+            Some(word) => {
+                let bit = 1u64 << (idx % 64);
+                let was = *word & bit != 0;
+                if was {
+                    *word &= !bit;
+                    self.len -= 1;
+                }
+                was
+            }
+            None => false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn iter(&self) -> LocalSetIter<'_> {
+        LocalSetIter {
+            words: &self.words,
+            word: 0,
+            bits: self.words.first().copied().unwrap_or(0),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct DominatorTree {
@@ -25,11 +146,11 @@ pub fn compute_dominators(func: &Function) -> DominatorTree {
     let words = (n + 63) / 64;
     let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for (i, block) in func.blocks.iter().enumerate() {
-        for t in term_targets(&block.term) {
+        for_each_term_target(&block.term, &mut |t| {
             if t < n {
                 preds[t].push(i);
             }
-        }
+        });
     }
     let mut dom: Vec<Vec<u64>> = vec![vec![!0u64; words]; n];
     if n > 0 {
@@ -73,30 +194,47 @@ pub fn compute_dominators(func: &Function) -> DominatorTree {
     DominatorTree { dom, words }
 }
 
-fn term_targets(term: &Terminator) -> Vec<BlockId> {
+fn for_each_term_target<F: FnMut(BlockId)>(term: &Terminator, f: &mut F) {
     match term {
-        Terminator::Ret(_) | Terminator::Unreachable { .. } => Vec::new(),
-        Terminator::Br(t) => vec![*t],
+        Terminator::Ret(_) | Terminator::Unreachable { .. } => {}
+        Terminator::Br(t) => f(*t),
         Terminator::BrIf {
             then_bb, else_bb, ..
-        } => vec![*then_bb, *else_bb],
+        } => {
+            f(*then_bb);
+            f(*else_bb);
+        }
         Terminator::BrErr {
             catch_bb, next_bb, ..
-        } => vec![*catch_bb, *next_bb],
-        Terminator::Switch { cases, default, .. } => {
-            let mut out: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
-            out.push(*default);
-            out
+        } => {
+            f(*catch_bb);
+            f(*next_bb);
         }
-        Terminator::Throw { catch, .. } => catch.map(|(b, _, _)| vec![b]).unwrap_or_default(),
-        Terminator::Rethrow { catch_bb, .. } => vec![*catch_bb],
+        Terminator::Switch { cases, default, .. } => {
+            for (_, b) in cases.iter() {
+                f(*b);
+            }
+            f(*default);
+        }
+        Terminator::Throw { catch, .. } => {
+            if let Some((b, _, _)) = catch {
+                f(*b);
+            }
+        }
+        Terminator::Rethrow { catch_bb, .. } => f(*catch_bb),
     }
+}
+
+pub fn term_targets(term: &Terminator) -> Vec<BlockId> {
+    let mut out: Vec<BlockId> = Vec::new();
+    for_each_term_target(term, &mut |t| out.push(t));
+    out
 }
 
 #[derive(Clone, Debug)]
 pub struct NaturalLoop {
     pub header: BlockId,
-    pub blocks: BTreeSet<BlockId>,
+    pub blocks: Arc<BlockSet>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -153,17 +291,84 @@ impl<'a> IntoIterator for &'a BlockSet {
     }
 }
 
-impl BlockSet {
-    pub fn from_btree(set: &BTreeSet<BlockId>) -> BlockSet {
-        let top = set.iter().next_back().copied().unwrap_or(0);
-        let mut out = BlockSet {
-            words: vec![0; (top + 64) / 64],
-            len: set.len(),
-        };
-        for &b in set {
-            out.words[b / 64] |= 1u64 << (b % 64);
+pub struct BlockSetIntoIter {
+    words: Vec<u64>,
+    word: usize,
+    bits: u64,
+}
+
+impl Iterator for BlockSetIntoIter {
+    type Item = BlockId;
+
+    fn next(&mut self) -> Option<BlockId> {
+        loop {
+            if self.bits != 0 {
+                let bit = self.bits.trailing_zeros() as usize;
+                self.bits &= self.bits - 1;
+                return Some(self.word * 64 + bit);
+            }
+            self.word += 1;
+            if self.word >= self.words.len() {
+                return None;
+            }
+            self.bits = self.words[self.word];
         }
+    }
+}
+
+impl IntoIterator for BlockSet {
+    type Item = BlockId;
+    type IntoIter = BlockSetIntoIter;
+
+    fn into_iter(self) -> BlockSetIntoIter {
+        BlockSetIntoIter {
+            bits: self.words.first().copied().unwrap_or(0),
+            words: self.words,
+            word: 0,
+        }
+    }
+}
+
+impl FromIterator<BlockId> for BlockSet {
+    fn from_iter<T: IntoIterator<Item = BlockId>>(iter: T) -> BlockSet {
+        let mut out = BlockSet::default();
+        out.extend(iter);
         out
+    }
+}
+
+impl Extend<BlockId> for BlockSet {
+    fn extend<T: IntoIterator<Item = BlockId>>(&mut self, iter: T) {
+        for b in iter {
+            self.insert(b);
+        }
+    }
+}
+
+impl BlockSet {
+    pub fn insert(&mut self, b: BlockId) -> bool {
+        let w = b / 64;
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        let bit = 1u64 << (b % 64);
+        let was = self.words[w] & bit != 0;
+        if !was {
+            self.words[w] |= bit;
+            self.len += 1;
+        }
+        !was
+    }
+
+    pub fn union_with(&mut self, other: &BlockSet) {
+        for (i, word) in other.words.iter().enumerate() {
+            if i >= self.words.len() {
+                self.words.resize(i + 1, 0);
+            }
+            let merged = self.words[i] | word;
+            self.len += (merged & !self.words[i]).count_ones() as usize;
+            self.words[i] = merged;
+        }
     }
 
     pub fn contains(&self, b: &BlockId) -> bool {
@@ -211,32 +416,33 @@ impl BlockSet {
         (0..n).all(|i| self.word(i) & other.word(i) == 0)
     }
 
-    pub fn to_btree_set(&self) -> BTreeSet<BlockId> {
-        self.iter().collect()
-    }
 }
 
 pub fn find_natural_loops(func: &Function, dom: &DominatorTree) -> Vec<NaturalLoop> {
     let n = func.blocks.len();
     let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for (i, block) in func.blocks.iter().enumerate() {
-        for t in term_targets(&block.term) {
+        for_each_term_target(&block.term, &mut |t| {
             if t < n {
                 preds[t].push(i);
             }
-        }
+        });
     }
-    let mut by_header: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+    let mut by_header: Vec<Vec<BlockId>> = vec![Vec::new(); n];
     for (latch, block) in func.blocks.iter().enumerate() {
-        for t in term_targets(&block.term) {
+        for_each_term_target(&block.term, &mut |t| {
             if t < n && dom.dominates(t, latch) {
-                by_header.entry(t).or_default().push(latch);
+                by_header[t].push(latch);
             }
-        }
+        });
     }
     let mut loops: Vec<NaturalLoop> = Vec::new();
-    for (header, latches) in by_header {
-        let mut blocks: BTreeSet<BlockId> = BTreeSet::from([header]);
+    for (header, latches) in by_header.into_iter().enumerate() {
+        if latches.is_empty() {
+            continue;
+        }
+        let mut blocks: BlockSet = BlockSet::default();
+        blocks.insert(header);
         let mut stack: Vec<BlockId> = Vec::new();
         for latch in latches {
             if blocks.insert(latch) {
@@ -250,49 +456,66 @@ pub fn find_natural_loops(func: &Function, dom: &DominatorTree) -> Vec<NaturalLo
                 }
             }
         }
-        loops.push(NaturalLoop { header, blocks });
+        loops.push(NaturalLoop {
+            header,
+            blocks: Arc::new(blocks),
+        });
     }
     loops.sort_by_key(|l| l.blocks.len());
     loops
 }
 
-fn loop_defs(func: &Function, blocks: &BTreeSet<BlockId>) -> BTreeMap<Local, usize> {
-    let mut defs: BTreeMap<Local, usize> = BTreeMap::new();
-    for b in blocks {
-        for ins in &func.blocks[*b].instrs {
+fn bump_count(counts: &mut Vec<usize>, local: Local) {
+    if (local as usize) >= counts.len() {
+        counts.resize(local as usize + 1, 0);
+    }
+    counts[local as usize] += 1;
+}
+
+fn push_site(sites: &mut Vec<Vec<(BlockId, usize)>>, local: Local, site: (BlockId, usize)) {
+    if (local as usize) >= sites.len() {
+        sites.resize(local as usize + 1, Vec::new());
+    }
+    sites[local as usize].push(site);
+}
+
+fn loop_defs(func: &Function, blocks: &BlockSet) -> Vec<usize> {
+    let mut defs: Vec<usize> = Vec::new();
+    for b in blocks.iter() {
+        for ins in &func.blocks[b].instrs {
             if let Some(dst) = instr_dst(ins) {
-                *defs.entry(dst).or_default() += 1;
+                bump_count(&mut defs, dst);
             }
-            if let Instr::Call { dsts, err, .. } = ins {
+            if let Instr::Call(call) = ins { let dsts = &call.dsts; let err = &call.err; 
                 for d in dsts {
-                    *defs.entry(*d).or_default() += 1;
+                    bump_count(&mut defs, *d);
                 }
                 if let Some(e) = err {
-                    *defs.entry(*e).or_default() += 1;
+                    bump_count(&mut defs, *e);
                 }
             }
             if let Instr::Defer { body, .. } = ins {
-                for nested in body {
+                for nested in body.iter() {
                     if let Some(dst) = instr_dst(nested) {
-                        *defs.entry(dst).or_default() += 1;
+                        bump_count(&mut defs, dst);
                     }
                 }
             }
         }
-        if let Terminator::BrErr { catch_bind, .. } = &func.blocks[*b].term {
-            *defs.entry(*catch_bind).or_default() += 1;
+        if let Terminator::BrErr { catch_bind, .. } = &func.blocks[b].term {
+            bump_count(&mut defs, *catch_bind);
         }
     }
     defs
 }
 
-fn divisor_nonzero_map(func: &Function, blocks: &BTreeSet<BlockId>) -> BTreeMap<Local, bool> {
-    let mut count: BTreeMap<Local, usize> = BTreeMap::new();
-    let mut nonzero: BTreeSet<Local> = BTreeSet::new();
+fn divisor_nonzero_map(func: &Function, blocks: &BlockSet) -> Vec<bool> {
+    let mut count: Vec<usize> = Vec::new();
+    let mut nonzero: LocalSet = LocalSet::with_capacity(func.locals.len());
     for (bi, block) in func.blocks.iter().enumerate() {
         for ins in &block.instrs {
             if let Some(dst) = instr_dst(ins) {
-                *count.entry(dst).or_default() += 1;
+                bump_count(&mut count, dst);
                 if !blocks.contains(&bi) {
                     if let Instr::Const {
                         lit: Lit::Int(n), ..
@@ -308,61 +531,70 @@ fn divisor_nonzero_map(func: &Function, blocks: &BTreeSet<BlockId>) -> BTreeMap<
     }
     count
         .into_iter()
-        .map(|(local, c)| (local, c == 1 && nonzero.contains(&local)))
+        .enumerate()
+        .map(|(local, c)| c == 1 && nonzero.contains(local as Local))
         .collect()
 }
 
-pub fn proven_nonzero_locals(func: &Function) -> BTreeSet<Local> {
-    divisor_nonzero_map(func, &BTreeSet::new())
-        .into_iter()
-        .filter(|(_, nonzero)| *nonzero)
-        .map(|(local, _)| local)
-        .collect()
+pub fn proven_nonzero_locals(func: &Function) -> Vec<bool> {
+    divisor_nonzero_map(func, &BlockSet::default())
 }
 
 fn invariant_candidates(
     func: &Function,
-    blocks: &BTreeSet<BlockId>,
-    defs: &BTreeMap<Local, usize>,
+    blocks: &BlockSet,
+    defs: &[usize],
 ) -> Vec<(BlockId, usize)> {
     let divisors = divisor_nonzero_map(func, blocks);
-    let mut def_sites: BTreeMap<Local, Vec<(BlockId, usize)>> = BTreeMap::new();
-    let mut users: BTreeMap<Local, Vec<(BlockId, usize)>> = BTreeMap::new();
+    let mut def_sites: Vec<Vec<(BlockId, usize)>> = Vec::new();
+    let mut users: Vec<Vec<(BlockId, usize)>> = Vec::new();
     let mut queue: std::collections::VecDeque<(BlockId, usize)> = std::collections::VecDeque::new();
-    for b in blocks {
-        for (i, ins) in func.blocks[*b].instrs.iter().enumerate() {
-            queue.push_back((*b, i));
+    for b in blocks.iter() {
+        for (i, ins) in func.blocks[b].instrs.iter().enumerate() {
+            queue.push_back((b, i));
             if let Some(dst) = instr_dst(ins) {
-                def_sites.entry(dst).or_default().push((*b, i));
+                push_site(&mut def_sites, dst, (b, i));
             }
             match ins {
                 Instr::Copy { src, .. } => {
-                    users.entry(*src).or_default().push((*b, i));
+                    push_site(&mut users, *src, (b, i));
                 }
                 Instr::Arith { lhs, rhs, .. } => {
-                    users.entry(*lhs).or_default().push((*b, i));
+                    push_site(&mut users, *lhs, (b, i));
                     if *rhs != *lhs {
-                        users.entry(*rhs).or_default().push((*b, i));
+                        push_site(&mut users, *rhs, (b, i));
                     }
                 }
                 _ => {}
             }
         }
     }
-    let mut marked: BTreeSet<(BlockId, usize)> = BTreeSet::new();
-    let mut in_queue: BTreeSet<(BlockId, usize)> = queue.iter().copied().collect();
+    let mut marked: Vec<Vec<bool>> = func
+        .blocks
+        .iter()
+        .map(|b| vec![false; b.instrs.len()])
+        .collect();
+    let mut in_queue: Vec<Vec<bool>> = func
+        .blocks
+        .iter()
+        .map(|b| vec![false; b.instrs.len()])
+        .collect();
+    for &(qb, qi) in queue.iter() {
+        in_queue[qb][qi] = true;
+    }
     while let Some((bi, ii)) = queue.pop_front() {
-        in_queue.remove(&(bi, ii));
-        if marked.contains(&(bi, ii)) {
+        in_queue[bi][ii] = false;
+        if marked[bi][ii] {
             continue;
         }
         let ins = &func.blocks[bi].instrs[ii];
         if is_invariant(func, defs, &def_sites, &marked, &divisors, bi, ii, ins) {
-            marked.insert((bi, ii));
+            marked[bi][ii] = true;
             if let Some(dst) = instr_dst(ins) {
-                if let Some(us) = users.get(&dst).cloned() {
-                    for u in us {
-                        if !marked.contains(&u) && in_queue.insert(u) {
+                if let Some(us) = users.get(dst as usize) {
+                    for &u in us {
+                        if !marked[u.0][u.1] && !in_queue[u.0][u.1] {
+                            in_queue[u.0][u.1] = true;
                             queue.push_back(u);
                         }
                     }
@@ -370,23 +602,36 @@ fn invariant_candidates(
             }
         }
     }
-    marked.into_iter().collect()
+    let mut result: Vec<(BlockId, usize)> = Vec::new();
+    for (bi, row) in marked.iter().enumerate() {
+        for (ii, m) in row.iter().enumerate() {
+            if *m {
+                result.push((bi, ii));
+            }
+        }
+    }
+    result
 }
 
 fn operands_defined_outside(
-    defs: &BTreeMap<Local, usize>,
-    def_sites: &BTreeMap<Local, Vec<(BlockId, usize)>>,
-    marked: &BTreeSet<(BlockId, usize)>,
+    defs: &[usize],
+    def_sites: &[Vec<(BlockId, usize)>],
+    marked: &[Vec<bool>],
     bi: BlockId,
     ii: usize,
     operands: &[Local],
 ) -> bool {
     for o in operands {
-        if defs.get(o).copied().unwrap_or(0) > 0 {
-            let ok = def_sites.get(o).is_some_and(|sites| {
-                sites
-                    .iter()
-                    .any(|site| marked.contains(site) && *site < (bi, ii))
+        if defs.get(*o as usize).copied().unwrap_or(0) > 0 {
+            let ok = def_sites.get(*o as usize).is_some_and(|sites| {
+                sites.iter().any(|site| {
+                    marked
+                        .get(site.0)
+                        .and_then(|row| row.get(site.1))
+                        .copied()
+                        .unwrap_or(false)
+                        && *site < (bi, ii)
+                })
             });
             if !ok {
                 return false;
@@ -398,16 +643,16 @@ fn operands_defined_outside(
 
 fn is_invariant(
     func: &Function,
-    defs: &BTreeMap<Local, usize>,
-    def_sites: &BTreeMap<Local, Vec<(BlockId, usize)>>,
-    marked: &BTreeSet<(BlockId, usize)>,
-    divisors: &BTreeMap<Local, bool>,
+    defs: &[usize],
+    def_sites: &[Vec<(BlockId, usize)>],
+    marked: &[Vec<bool>],
+    divisors: &[bool],
     bi: BlockId,
     ii: usize,
     ins: &Instr,
 ) -> bool {
     match ins {
-        Instr::Const { dst, .. } => defs.get(dst).copied().unwrap_or(0) == 1,
+        Instr::Const { dst, .. } => defs.get(*dst as usize).copied().unwrap_or(0) == 1,
         Instr::Copy { dst, src, .. } => {
             // A copy that moves a heap reference performs a retain (and may
             // release the old value), so hoisting it out of a loop changes
@@ -416,17 +661,17 @@ fn is_invariant(
             if copy_carries_ownership(func, *dst, *src) {
                 return false;
             }
-            defs.get(dst).copied().unwrap_or(0) <= 1
+            defs.get(*dst as usize).copied().unwrap_or(0) <= 1
                 && operands_defined_outside(defs, def_sites, marked, bi, ii, &[*src])
         }
         Instr::Arith {
             op, dst, lhs, rhs, ..
         } => {
-            if defs.get(dst).copied().unwrap_or(0) != 1 {
+            if defs.get(*dst as usize).copied().unwrap_or(0) != 1 {
                 return false;
             }
             if matches!(op, ArithOp::Div | ArithOp::Mod)
-                && !divisors.get(rhs).copied().unwrap_or(false)
+                && !divisors.get(*rhs as usize).copied().unwrap_or(false)
             {
                 return false;
             }
@@ -460,17 +705,15 @@ fn rewrite_target(term: &mut Terminator, from: BlockId, to: BlockId) -> bool {
     crate::opt::rewrite_target(term, from, to)
 }
 
-fn hoist_block(
-    func: &mut Function,
-    preds: &[Vec<BlockId>],
-    header: BlockId,
-    blocks: &BTreeSet<BlockId>,
-) -> Option<BlockId> {
-    let mut external: Vec<BlockId> = preds[header]
-        .iter()
-        .copied()
-        .filter(|p| !blocks.contains(p))
-        .collect();
+fn hoist_block(func: &mut Function, header: BlockId, blocks: &BlockSet) -> Option<BlockId> {
+    let mut external: Vec<BlockId> = Vec::new();
+    for (p, block) in func.blocks.iter().enumerate() {
+        for_each_term_target(&block.term, &mut |t| {
+            if t == header && !blocks.contains(&p) {
+                external.push(p);
+            }
+        });
+    }
     external.sort();
     external.dedup();
     if external.is_empty() {
@@ -500,16 +743,17 @@ fn hoist_block(
     Some(pre)
 }
 
-fn uses_of(
+fn all_uses_dominated(
     func: &Function,
-    blocks: &BTreeSet<BlockId>,
+    blocks: &BlockSet,
     local: Local,
     scratch: &mut Vec<Local>,
-) -> Vec<BlockId> {
-    let mut out: Vec<BlockId> = Vec::new();
-    for b in blocks {
+    dom: &DominatorTree,
+    def_block: BlockId,
+) -> bool {
+    for b in blocks.iter() {
         let mut found = false;
-        for ins in &func.blocks[*b].instrs {
+        for ins in &func.blocks[b].instrs {
             scratch.clear();
             instr_reads(ins, scratch);
             if scratch.contains(&local) {
@@ -519,16 +763,16 @@ fn uses_of(
         }
         if !found {
             scratch.clear();
-            term_reads(&func.blocks[*b].term, scratch);
+            term_reads(&func.blocks[b].term, scratch);
             if scratch.contains(&local) {
                 found = true;
             }
         }
-        if found {
-            out.push(*b);
+        if found && !dom.dominates(def_block, b) {
+            return false;
         }
     }
-    out
+    true
 }
 
 pub struct CfgFacts {
@@ -557,7 +801,23 @@ impl CfgFacts {
     }
 
     pub fn valid_for(&self, func: &Function) -> bool {
-        self.edges == cfg_edges(func)
+        if self.edges.len() != func.blocks.len() {
+            return false;
+        }
+        for (block, expected) in func.blocks.iter().zip(self.edges.iter()) {
+            let mut idx = 0usize;
+            let mut ok = true;
+            for_each_term_target(&block.term, &mut |t| {
+                if ok && (idx >= expected.len() || expected[idx] != t) {
+                    ok = false;
+                }
+                idx += 1;
+            });
+            if !ok || idx != expected.len() {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn ensure<'a>(slot: &'a mut Option<CfgFacts>, func: &Function) -> &'a CfgFacts {
@@ -597,8 +857,8 @@ pub fn loop_invariant_code_motion_with_facts(
     changed
 }
 
-fn defined_outside(func: &Function, blocks: &BTreeSet<BlockId>) -> BTreeSet<Local> {
-    let mut out: BTreeSet<Local> = BTreeSet::new();
+fn defined_outside(func: &Function, blocks: &BlockSet) -> LocalSet {
+    let mut out: LocalSet = LocalSet::with_capacity(func.locals.len());
     for p in 0..func.params.len() {
         out.insert(p as Local);
     }
@@ -610,7 +870,7 @@ fn defined_outside(func: &Function, blocks: &BTreeSet<BlockId>) -> BTreeSet<Loca
             if let Some(dst) = instr_dst(ins) {
                 out.insert(dst);
             }
-            if let Instr::Call { dsts, err, .. } = ins {
+            if let Instr::Call(call) = ins { let dsts = &call.dsts; let err = &call.err; 
                 for d in dsts {
                     out.insert(*d);
                 }
@@ -619,7 +879,7 @@ fn defined_outside(func: &Function, blocks: &BTreeSet<BlockId>) -> BTreeSet<Loca
                 }
             }
             if let Instr::Defer { body, .. } = ins {
-                for nested in body {
+                for nested in body.iter() {
                     if let Some(dst) = instr_dst(nested) {
                         out.insert(dst);
                     }
@@ -634,16 +894,7 @@ fn defined_outside(func: &Function, blocks: &BTreeSet<BlockId>) -> BTreeSet<Loca
 }
 
 fn hoist_loop(func: &mut Function, dom: &DominatorTree, lp: &NaturalLoop) -> bool {
-    let n = func.blocks.len();
-    let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); n];
-    for (i, block) in func.blocks.iter().enumerate() {
-        for t in term_targets(&block.term) {
-            if t < n {
-                preds[t].push(i);
-            }
-        }
-    }
-    let pre = match hoist_block(func, &preds, lp.header, &lp.blocks) {
+    let pre = match hoist_block(func, lp.header, &lp.blocks) {
         Some(p) => p,
         None => return false,
     };
@@ -660,12 +911,11 @@ fn hoist_loop(func: &mut Function, dom: &DominatorTree, lp: &NaturalLoop) -> boo
             Some(d) => d,
             None => continue,
         };
-        if outside.contains(&dst) {
+        if outside.contains(dst) {
             continue;
         }
-        let dominated = uses_of(func, &lp.blocks, dst, &mut scratch)
-            .iter()
-            .all(|u| dom.dominates(bi, *u));
+        let dominated =
+            all_uses_dominated(func, &lp.blocks, dst, &mut scratch, dom, bi);
         if dominated {
             hoisted.push((bi, ii));
         }
@@ -674,14 +924,14 @@ fn hoist_loop(func: &mut Function, dom: &DominatorTree, lp: &NaturalLoop) -> boo
         return false;
     }
     hoisted.sort();
-    let mut moving: BTreeMap<BlockId, Vec<usize>> = BTreeMap::new();
+    let mut moving: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
     for (bi, ii) in hoisted {
-        moving.entry(bi).or_default().push(ii);
+        moving[bi].push(ii);
     }
     let mut stash: Vec<Instr> = Vec::new();
-    for (bi, indices) in moving.iter().rev() {
+    for (bi, indices) in moving.iter().enumerate().rev() {
         for ii in indices.iter().rev() {
-            stash.push(func.blocks[*bi].instrs.remove(*ii));
+            stash.push(func.blocks[bi].instrs.remove(*ii));
         }
     }
     stash.reverse();
@@ -698,9 +948,9 @@ mod tests {
 
     fn loop_func() -> Function {
         Function {
-            name: "Main".to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: "Main".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::I64,
             throws: false,
             is_unsafe: false,
@@ -832,9 +1082,9 @@ mod tests {
         // behind (use-after-free / size-mismatch at runtime). Pure value
         // copies remain hoistable.
         let mut f = Function {
-            name: "Main".to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: "Main".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::I64,
             throws: false,
             is_unsafe: false,
@@ -845,8 +1095,8 @@ mod tests {
                 LirType::I64,
                 LirType::I64,
                 LirType::I64,
-                LirType::Obj("C".to_string()),
-                LirType::Obj("C".to_string()),
+                LirType::Obj("C".into()),
+                LirType::Obj("C".into()),
                 LirType::I64,
                 LirType::I64,
             ],

@@ -209,9 +209,13 @@ fn setup_zed() {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "<checkout>/editors/zed".to_string());
-    println!("zed: dev-extension install (no registry package exists)");
-    println!("  1. Zed > Extensions > Install Dev Extension > select {path}");
-    println!("  2. add to ~/.config/zed/settings.json:");
+    println!("zed: install the dev extension from renhiyama/rasmalai-ext (not in the Zed registry)");
+    println!("  1. git clone https://github.com/renhiyama/rasmalai-ext");
+    println!("  2. Zed > Extensions > Install Dev Extension > select the clone root folder (contains extension.toml);");
+    println!("     if you already have a Rasmalai checkout, {path} is the same extension");
+    println!("     first build needs Rust from rustup; Zed downloads the wasm target and wasi-sdk on its own");
+    println!("  3. add to ~/.config/zed/settings.json:");
     println!("{ZED_SETTINGS_SNIPPET}");
-    println!("  3. ensure `rnx` is on PATH, then restart Zed and open a .rnx file.");
+    println!("  4. optional file icons: run `icon theme selector: toggle` from the command palette and pick `Rasmalai` or `Rasmalai Light`");
+    println!("  5. ensure `rnx` is on PATH, restart Zed, and open a .rnx file or Project.config to confirm.");
 }

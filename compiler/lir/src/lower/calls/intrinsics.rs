@@ -3,17 +3,18 @@ use diagnostics::{Code, Diagnostic, Span};
 use frontend::ast as A;
 use std::collections::BTreeMap;
 
-impl<'a> Builder<'a> {
+impl<'a, 'ast> Builder<'a, 'ast> {
     pub(super) fn closure_ret_seed(
         &self,
         fname: &str,
-        params: &[A::Param],
-        body: &A::FnBody,
+        params: &'ast [A::Param],
+        body: &'ast A::FnBody,
         hints: &[LirType],
         prefix: &[(A::Type, LirType)],
     ) -> BTreeMap<String, LirType> {
         let mut seed = BTreeMap::new();
-        let g = match self.generic_fns.get(fname).cloned() {
+        let gmap: &'a BTreeMap<String, GenericSig> = self.generic_fns;
+        let g = match gmap.get(fname) {
             Some(g) => g,
             None => return seed,
         };
@@ -35,27 +36,28 @@ impl<'a> Builder<'a> {
             && g.ret.args[0].args.is_empty()
             && g.ret.args[0].tuple.is_empty()
             && g.ret.args[0].path.len() == 1
-            && g.tparams.iter().any(|p| p == &g.ret.args[0].path[0])
+            && g.tparams.iter().any(|p| p.as_str() == &*g.ret.args[0].path[0])
             && !matches!(
                 r,
                 LirType::Any | LirType::Array(_) | LirType::Tuple(_) | LirType::Enum(_)
             )
-            && seed.get(&g.ret.args[0].path[0]).is_none()
+            && seed.get(&*g.ret.args[0].path[0]).is_none()
         {
-            seed.insert(g.ret.args[0].path[0].clone(), r);
+            seed.insert(g.ret.args[0].path[0].to_string(), r);
         }
         seed
     }
     pub(super) fn solve_generic(
         &self,
         id: usize,
-        targs: &[A::Type],
+        targs: &'ast [A::Type],
         argv: &[Local],
         seed: &BTreeMap<String, LirType>,
         span: Span,
     ) -> Result<(), Diagnostic> {
         let fname = self.module.functions[id].name.clone();
-        let g = match self.generic_fns.get(&fname).cloned() {
+        let gmap: &'a BTreeMap<String, GenericSig> = self.generic_fns;
+        let g = match gmap.get(&*fname) {
             Some(g) => g,
             None => {
                 if !targs.is_empty() {
@@ -114,13 +116,13 @@ impl<'a> Builder<'a> {
         }
         Ok(())
     }
-    pub(super) fn resolve_explicit(&self, t: &A::Type, span: Span) -> Result<LirType, Diagnostic> {
+    pub(super) fn resolve_explicit(&self, t: &'ast A::Type, span: Span) -> Result<LirType, Diagnostic> {
         if !t.tuple.is_empty() {
             let mut items = Vec::with_capacity(t.tuple.len());
             for it in &t.tuple {
                 items.push(self.resolve_explicit(it, span)?);
             }
-            return Ok(LirType::Tuple(items));
+            return Ok(LirType::Tuple(Arc::from(items)));
         }
         if t.fn_sig.is_some() {
             return Ok(LirType::Closure);
@@ -159,10 +161,10 @@ impl<'a> Builder<'a> {
                     | "Vec4i"
             );
             let known = known_prim
-                || self.module.class_index.contains_key(n)
-                || self.module.enum_index.contains_key(n)
-                || self.module.interface_index.contains_key(n)
-                || self.fn_tparams.iter().any(|p| p == n || p == short);
+                || self.module.class_index.contains_key(&**n)
+                || self.module.enum_index.contains_key(&**n)
+                || self.module.interface_index.contains_key(&**n)
+                || self.fn_tparams.iter().any(|p| *p == **n || p == short);
             if !known && t.args.is_empty() {
                 let mut found = false;
                 for (k, _) in self.module.class_index.iter() {
@@ -181,10 +183,10 @@ impl<'a> Builder<'a> {
             }
         }
         if let Some(first) = t.path.first() {
-            if first == "Array" || first.ends_with(".Array") {
+            if &**first == "Array" || first.ends_with(".Array") {
                 if let Some(a) = t.args.first() {
                     let inner = self.resolve_explicit(a, span)?;
-                    return Ok(LirType::Array(Box::new(inner)));
+                    return Ok(LirType::Array(Arc::new(inner)));
                 }
             }
         }
@@ -193,7 +195,7 @@ impl<'a> Builder<'a> {
     pub(super) fn call_fn(
         &mut self,
         id: usize,
-        targs: &[A::Type],
+        targs: &'ast [A::Type],
         argv: Vec<Local>,
         seed: &BTreeMap<String, LirType>,
         span: Span,
@@ -203,10 +205,11 @@ impl<'a> Builder<'a> {
     pub(super) fn call_foreign(
         &mut self,
         fid: usize,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
-        let f = self.module.foreign[fid].clone();
+        let module: &'a Module = self.module;
+        let f = &module.foreign[fid];
         if args.len() != f.params.len() {
             return self.fail(self.err(
                 Code::E108,
@@ -219,7 +222,7 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        if args.iter().any(|a| a.name.is_some()) {
+        if args.any_named() {
             return self.fail(self.err(
                 Code::E108,
                 "foreign calls take positional arguments only",
@@ -227,9 +230,10 @@ impl<'a> Builder<'a> {
             ));
         }
         let mut argv = Vec::with_capacity(args.len());
-        for (a, want) in args.iter().zip(f.params.iter()) {
-            let (v, _) = self.lower_expr(&a.value.node, a.value.span)?;
-            self.deny_tuple(v, "as a foreign call argument", a.value.span)?;
+        for (ai, want) in f.params.iter().enumerate() {
+            let a = args.view(ai);
+            let (v, _) = a.lower(self)?;
+            self.deny_tuple(v, "as a foreign call argument", a.span())?;
             let vt = self
                 .func
                 .locals
@@ -247,23 +251,23 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(
                         Code::E108,
                         "foreign calls need Int, Float, Byte, Bool, or Pointer arguments, not managed heap objects",
-                        a.value.span,
+                        a.span(),
                     ).with_hint("pass raw addresses or primitives, not managed heap objects"));
                 }
             }
-            argv.push(self.coerce_to_slot(v, want, a.value.span));
+            argv.push(self.coerce_to_slot(v, want, a.span()));
         }
         if f.ret == LirType::Void {
-            self.emit(Instr::Call {
+            self.emit(Instr::Call(Box::new(CallData {
                 span,
                 dsts: vec![],
                 err: None,
                 target: CallTarget::Foreign {
-                    lib: f.lib.clone(),
-                    symbol: f.symbol.clone(),
+                    lib: f.lib.clone().into(),
+                    symbol: f.symbol.clone().into(),
                 },
                 args: argv,
-            });
+            })));
             let dst = self.local(LirType::Null);
             self.emit(Instr::Const {
                 span,
@@ -273,25 +277,25 @@ impl<'a> Builder<'a> {
             return Ok((dst, Simple::Other));
         }
         let dst = self.local(f.ret.clone());
-        self.emit(Instr::Call {
+        self.emit(Instr::Call(Box::new(CallData {
             span,
             dsts: vec![dst],
             err: None,
             target: CallTarget::Foreign {
-                lib: f.lib.clone(),
-                symbol: f.symbol.clone(),
+                lib: f.lib.clone().into(),
+                symbol: f.symbol.clone().into(),
             },
             args: argv,
-        });
+        })));
         Ok((dst, simple_of(&f.ret)))
     }
     pub(super) fn lower_construct(
         &mut self,
         ci: usize,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
-        let obj = self.local(LirType::Obj(self.module.classes[ci].name.clone()));
+        let obj = self.local(LirType::Obj(self.module.classes[ci].name.clone().into()));
         self.emit(Instr::ObjNew {
             span,
             dst: obj,
@@ -302,13 +306,13 @@ impl<'a> Builder<'a> {
         let save_self = self.self_local;
         self.self_local = Some(obj);
         let mut r = Ok(());
-        if self.module.fn_index.contains_key(&format!("{cname}.init")) {
+        if self.module.fn_index.contains_key(format!("{cname}.init").as_str()) {
             r = self.lower_field_defaults(&cname, obj);
         } else {
             let mut parent_call: Option<usize> = None;
             if let Some(pi) = self.module.classes[ci].parent {
                 let pname = self.module.classes[pi].name.clone();
-                if let Some(pid) = self.module.fn_index.get(&format!("{pname}.init")).copied() {
+                if let Some(pid) = self.module.fn_index.get(format!("{pname}.init").as_str()).copied() {
                     let n = self.module.functions[pid]
                         .sig_params
                         .len()
@@ -324,15 +328,16 @@ impl<'a> Builder<'a> {
             if !args.is_empty() {
                 let mut mapped: Vec<Option<usize>> = vec![None; nfields];
                 let mut next_pos = 0usize;
-                for (ai, a) in args.iter().enumerate() {
-                    let fi = match &a.name {
+                for ai in 0..args.len() {
+                    let a = args.view(ai);
+                    let fi = match a.name() {
                         Some(n) => match self.module.classes[ci].field_index.get(n) {
                             Some(i) => *i,
                             None => {
                                 r = Err(self.err(
                                     Code::E108,
                                     format!("`{cname}` has no field `{n}`"),
-                                    a.value.span,
+                                    a.span(),
                                 ));
                                 break;
                             }
@@ -356,7 +361,7 @@ impl<'a> Builder<'a> {
                                 "`{cname}` takes {nfields} arguments but {} were given",
                                 args.len()
                             ),
-                            a.value.span,
+                            a.span(),
                         ));
                         break;
                     }
@@ -367,7 +372,7 @@ impl<'a> Builder<'a> {
                                 "`{cname}` field `{}` is set twice",
                                 self.module.classes[ci].fields[fi].name
                             ),
-                            a.value.span,
+                            a.span(),
                         ));
                         break;
                     }
@@ -392,11 +397,11 @@ impl<'a> Builder<'a> {
                     self.self_local = save_self;
                     for fi in 0..nfields {
                         let ai = mapped[fi].unwrap_or(0);
-                        let a = &args[ai];
+                        let a = args.view(ai);
                         let slot = self.module.classes[ci].fields[fi].ty.clone();
-                        match self.lower_arg_with_slot(&slot, a) {
+                        match a.lower_with_slot(self, &slot) {
                             Ok((v, _)) => {
-                                let v = self.coerce_to_slot(v, &slot, a.value.span);
+                                let v = self.coerce_to_slot(v, &slot, a.span());
                                 self.emit(Instr::SetField {
                                     span,
                                     obj,
@@ -425,9 +430,9 @@ impl<'a> Builder<'a> {
         }
         self.self_local = save_self;
         r?;
-        if let Some(id) = self.module.fn_index.get(&format!("{cname}.init")).copied() {
+        if let Some(id) = self.module.fn_index.get(format!("{cname}.init").as_str()).copied() {
             let mname = format!("{cname}.init");
-            let needs_resolve = args.iter().any(|a| a.name.is_some())
+            let needs_resolve = args.any_named()
                 || self
                     .param_info
                     .get(&mname)
@@ -438,20 +443,23 @@ impl<'a> Builder<'a> {
                 let (rv, _) = self.resolve_call_args(id, args, span)?;
                 argv.extend(rv);
             } else {
-                let ptys = self.param_tys.get(&mname).cloned().unwrap_or_default();
-                for (i, a) in args.iter().enumerate() {
-                    match ptys.get(i) {
-                        Some((_, d)) => argv.push(self.lower_call_arg(Some(d), a)?.0),
-                        None => argv.push(self.lower_expr(&a.value.node, a.value.span)?.0),
+                let pmap: &'a BTreeMap<String, Vec<(String, A::Type)>> = self.param_tys;
+                let ptys = pmap.get(&mname);
+                for i in 0..args.len() {
+            let a = args.view(i);
+                    match ptys.and_then(|v| v.get(i)) {
+                        Some((_, d)) => argv.push(a.lower_declared(self, Some(d))?.0),
+                        None => argv.push(a.lower(self)?.0),
                     }
                 }
             }
-            let slots = self.module.functions[id].params.clone();
+            let module: &'a Module = self.module;
+            let slots: &'a [LirType] = &module.functions[id].params;
             let argv = if argv.len() == self.module.functions[id].sig_params.len() {
                 argv.into_iter()
                     .enumerate()
-                    .map(|(i, a)| match slots.get(i).cloned() {
-                        Some(slot) => self.coerce_to_slot(a, &slot, span),
+                    .map(|(i, a)| match slots.get(i) {
+                        Some(slot) => self.coerce_to_slot(a, slot, span),
                         None => a,
                     })
                     .collect::<Vec<_>>()
@@ -464,8 +472,8 @@ impl<'a> Builder<'a> {
     }
     pub(super) fn lower_json_parse_typed(
         &mut self,
-        args: &[A::CallArg],
-        targs: &[A::Type],
+        args: &impl ArgList<'ast>,
+        targs: &'ast [A::Type],
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         if targs.len() != 1 {
@@ -475,7 +483,7 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+        if args.len() != 1 || args.any_named() {
             return self.fail(self.err(
                 Code::E108,
                 "`JSON.parse<T>` takes exactly 1 argument (the JSON text)",
@@ -495,7 +503,7 @@ impl<'a> Builder<'a> {
         };
         let mut hit = None;
         for (name, id) in self.module.class_index.iter() {
-            if short_name(name) == short.as_str() {
+            if short_name(name) == &*short {
                 if hit.is_some() {
                     return self.fail(self.err(
                         Code::E108,
@@ -516,18 +524,18 @@ impl<'a> Builder<'a> {
                 ));
             }
         };
-        let (cname, fields) = {
-            let class = &self.module.classes[ci];
-            if !class.type_params.is_empty() {
-                return self.fail(self.err(
-                    Code::E108,
-                    "`JSON.parse<T>` needs a concrete Record or Class (no type parameters)",
-                    span,
-                ));
-            }
-            (class.name.clone(), class.fields.clone())
-        };
-        if self.module.fn_index.contains_key(&format!("{cname}.init")) {
+        let module: &'a Module = self.module;
+        let class = &module.classes[ci];
+        if !class.type_params.is_empty() {
+            return self.fail(self.err(
+                Code::E108,
+                "`JSON.parse<T>` needs a concrete Record or Class (no type parameters)",
+                span,
+            ));
+        }
+        let cname = class.name.clone();
+        let fields: &'a [FieldDesc] = &class.fields;
+        if self.module.fn_index.contains_key(format!("{cname}.init").as_str()) {
             return self.fail(self.err(
                 Code::E108,
                 format!("`JSON.parse<{short}>` needs a Record or Class without a custom `init`; decode with `JSON.parse` and construct manually"),
@@ -562,22 +570,22 @@ impl<'a> Builder<'a> {
                 _ => 'v',
             });
         }
-        let (textv, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
+        let (textv, _) = args.view(0).lower(self)?;
         let descv = self.local(LirType::Str);
         self.emit(Instr::Const {
             span,
             dst: descv,
-            lit: Lit::Str(desc),
+            lit: Lit::Str(std::sync::Arc::from(desc)),
         });
-        let arrv = self.local(LirType::Array(Box::new(LirType::Any)));
-        self.emit(Instr::Call {
+        let arrv = self.local(LirType::Array(Arc::new(LirType::Any)));
+        self.emit(Instr::Call(Box::new(CallData {
             span,
             dsts: vec![arrv],
             err: None,
-            target: CallTarget::Builtin("__rnx_json_parse_typed".to_string()),
+            target: CallTarget::Builtin("__rnx_json_parse_typed".into()),
             args: vec![textv, descv],
-        });
-        let obj = self.local(LirType::Obj(cname));
+        })));
+        let obj = self.local(LirType::Obj(cname.clone().into()));
         self.emit(Instr::ObjNew {
             span,
             dst: obj,
@@ -610,17 +618,19 @@ impl<'a> Builder<'a> {
         cname: &str,
         obj: Local,
     ) -> Result<(), Diagnostic> {
-        let defaults = self.defaults.get(cname).cloned().unwrap_or_default();
+        let dmap: &'a BTreeMap<String, Vec<(String, &'ast A::Spanned<A::Expr>)>> = self.defaults;
+        let defaults: &'a [(String, &'ast A::Spanned<A::Expr>)] =
+            dmap.get(cname).map(|v| v.as_slice()).unwrap_or(&[]);
         for (field, expr) in defaults {
             let (v, _) = self.lower_expr(&expr.node, expr.span)?;
             let (fi, slot) = self
                 .module
                 .classes
                 .iter()
-                .find(|c| c.name == cname)
+                .find(|c| &*c.name == cname)
                 .and_then(|c| {
                     c.field_index
-                        .get(&field)
+                        .get(field.as_str())
                         .map(|fi| (*fi, c.fields[*fi].ty.clone()))
                 })
                 .ok_or_else(|| self.err(Code::E108, format!("lost field `{field}`"), expr.span))?;
@@ -637,7 +647,7 @@ impl<'a> Builder<'a> {
     pub(super) fn lower_genref(
         &mut self,
         field: &str,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         match field {
@@ -645,7 +655,7 @@ impl<'a> Builder<'a> {
                 if args.len() != 1 {
                     return self.fail(self.err(Code::E108, "`GenRef.of` takes 1 arg", span));
                 }
-                let (o, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
+                let (o, _) = args.view(0).lower(self)?;
                 let dst = self.local(LirType::GenRef(None));
                 self.emit(Instr::GenRefOf { span, dst, obj: o });
                 Ok((dst, Simple::Other))
@@ -661,7 +671,7 @@ impl<'a> Builder<'a> {
     pub(super) fn lower_vec_new(
         &mut self,
         kind: VecKind,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         let name = if kind == VecKind::F { "Vec4f" } else { "Vec4i" };
@@ -669,8 +679,9 @@ impl<'a> Builder<'a> {
             return self.fail(self.err(Code::E108, format!("`{name}` takes 4 lanes"), span));
         }
         let mut lanes = Vec::with_capacity(4);
-        for a in args {
-            lanes.push(self.lower_expr(&a.value.node, a.value.span)?.0);
+        for i in 0..args.len() {
+            let a = args.view(i);
+            lanes.push(a.lower(self)?.0);
         }
         for (i, l) in lanes.iter().enumerate() {
             let want = if kind == VecKind::F {
@@ -693,7 +704,7 @@ impl<'a> Builder<'a> {
                         lane_ty_name(kind),
                         ty_name(&got)
                     ),
-                    args[i].value.span,
+                    args.view(i).span(),
                 ));
             }
         }
@@ -716,29 +727,29 @@ impl<'a> Builder<'a> {
     pub(super) fn lower_float_static(
         &mut self,
         field: &str,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
-        let float_arg = |this: &mut Self, a: &A::CallArg| -> Result<Local, Diagnostic> {
-            let (v, _) = this.lower_expr(&a.value.node, a.value.span)?;
+        let float_arg = |this: &mut Self, a: ArgView<'ast>| -> Result<Local, Diagnostic> {
+            let (v, _) = a.lower(this)?;
             if !matches!(this.func.locals[v as usize], LirType::F64(_)) {
                 return this.fail(this.err(
                     Code::E108,
                     format!("`Float.{field}` needs a Float argument"),
-                    a.value.span,
+                    a.span(),
                 ));
             }
             Ok(v)
         };
         let builtin = |this: &mut Self, name: &str, argv: Vec<Local>| {
             let dst = this.local(LirType::F64(FloatKind::Strict));
-            this.emit(Instr::Call {
+            this.emit(Instr::Call(Box::new(CallData {
                 span,
                 dsts: vec![dst],
                 err: None,
-                target: CallTarget::Builtin(name.to_string()),
+                target: CallTarget::Builtin(name.into()),
                 args: argv,
-            });
+            })));
             (dst, Simple::Strict)
         };
         match field {
@@ -746,7 +757,7 @@ impl<'a> Builder<'a> {
                 if args.len() != 1 {
                     return self.fail(self.err(Code::E108, "`Float.isNaN` takes 1 arg", span));
                 }
-                let v = float_arg(self, &args[0])?;
+                let v = float_arg(self, args.view(0))?;
                 let dst = self.local(LirType::Bool);
                 self.emit(Instr::Cmp {
                     span,
@@ -769,7 +780,8 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(Code::E108, "`Float.fma` takes 3 args", span));
                 }
                 let mut argv = Vec::with_capacity(3);
-                for a in args {
+                for i in 0..args.len() {
+            let a = args.view(i);
                     argv.push(float_arg(self, a)?);
                 }
                 Ok(builtin(self, "__rnx_float_fma", argv))
@@ -778,12 +790,12 @@ impl<'a> Builder<'a> {
                 if args.len() != 1 {
                     return self.fail(self.err(Code::E108, "`Float.fromBits` takes 1 arg", span));
                 }
-                let (v, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
+                let (v, _) = args.view(0).lower(self)?;
                 if self.func.locals[v as usize] != LirType::I64 {
                     return self.fail(self.err(
                         Code::E108,
                         "`Float.fromBits` needs an Int argument",
-                        args[0].value.span,
+                        args.view(0).span(),
                     ));
                 }
                 Ok(builtin(self, "__rnx_float_from_bits", vec![v]))
@@ -795,7 +807,7 @@ impl<'a> Builder<'a> {
         &mut self,
         kind: VecKind,
         field: &str,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         let name = if kind == VecKind::F { "Vec4f" } else { "Vec4i" };
@@ -805,7 +817,7 @@ impl<'a> Builder<'a> {
         if args.len() != 1 {
             return self.fail(self.err(Code::E108, format!("`{name}.splat` takes 1 arg"), span));
         }
-        let (v, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
+        let (v, _) = args.view(0).lower(self)?;
         let got = self.func.locals[v as usize].clone();
         let ok = match kind {
             VecKind::F => matches!(got, LirType::F64(_)),
@@ -819,7 +831,7 @@ impl<'a> Builder<'a> {
                     lane_ty_name(kind),
                     ty_name(&got)
                 ),
-                args[0].value.span,
+                args.view(0).span(),
             ));
         }
         let dst = self.local(if kind == VecKind::F {
@@ -849,13 +861,13 @@ impl<'a> Builder<'a> {
                        simple: Simple,
                        span: Span| {
             let dst = this.local(ret);
-            this.emit(Instr::Call {
+            this.emit(Instr::Call(Box::new(CallData {
                 span,
                 dsts: vec![dst],
                 err: None,
-                target: CallTarget::Builtin(name.to_string()),
+                target: CallTarget::Builtin(name.into()),
                 args,
-            });
+            })));
             Ok((dst, simple))
         };
         match field {
@@ -996,7 +1008,7 @@ impl<'a> Builder<'a> {
         obj: Local,
         pointee: LirType,
         field: &str,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         if self.unsafe_depth == 0 {
@@ -1006,7 +1018,7 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        let scalar = self.pointer_scalar(&LirType::Pointer(Box::new(pointee)), span)?;
+        let scalar = self.pointer_scalar(&LirType::Pointer(Arc::new(pointee)), span)?;
         match field {
             "read" | "readVolatile" => {
                 if !args.is_empty() {
@@ -1029,9 +1041,9 @@ impl<'a> Builder<'a> {
                 if args.len() != 1 {
                     return self.fail(self.err(Code::E108, format!("`{field}` takes 1 arg"), span));
                 }
-                let (v, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
-                self.deny_tuple(v, "in a pointer write", args[0].value.span)?;
-                let v = self.coerce_to_slot(v, &scalar, args[0].value.span);
+                let (v, _) = args.view(0).lower(self)?;
+                self.deny_tuple(v, "in a pointer write", args.view(0).span())?;
+                let v = self.coerce_to_slot(v, &scalar, args.view(0).span());
                 self.emit(Instr::PtrStore {
                     span,
                     ptr: obj,
@@ -1056,8 +1068,8 @@ impl<'a> Builder<'a> {
     pub(super) fn lower_pointer_from_address(
         &mut self,
         field: &str,
-        targs: &[A::Type],
-        args: &[A::CallArg],
+        targs: &'ast [A::Type],
+        args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         if field != "fromAddress" {
@@ -1077,8 +1089,8 @@ impl<'a> Builder<'a> {
                 span,
             ));
         }
-        let (a, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
-        self.deny_tuple(a, "in `fromAddress`", args[0].value.span)?;
+        let (a, _) = args.view(0).lower(self)?;
+        self.deny_tuple(a, "in `fromAddress`", args.view(0).span())?;
         let at = self
             .func
             .locals
@@ -1087,17 +1099,17 @@ impl<'a> Builder<'a> {
             .unwrap_or(LirType::Any);
         let bits = match at {
             LirType::I64 => a,
-            LirType::Any => self.unbox_to_int(a, args[0].value.span),
+            LirType::Any => self.unbox_to_int(a, args.view(0).span()),
             _ => {
                 return self.fail(self.err(
                     Code::E108,
                     "`fromAddress` takes an Int address",
-                    args[0].value.span,
+                    args.view(0).span(),
                 ));
             }
         };
         let inner = targs.first().map(map_ty).unwrap_or(LirType::Any);
-        let dst = self.local(LirType::Pointer(Box::new(inner)));
+        let dst = self.local(LirType::Pointer(Arc::new(inner)));
         self.emit_copy(dst, bits, span);
         Ok((dst, Simple::Other))
     }
@@ -1117,13 +1129,13 @@ impl<'a> Builder<'a> {
                 return self.fail(self.err(Code::E108, "`toBits` takes no args", span));
             }
             let dst = self.local(LirType::I64);
-            self.emit(Instr::Call {
+            self.emit(Instr::Call(Box::new(CallData {
                 span,
                 dsts: vec![dst],
                 err: None,
-                target: CallTarget::Builtin("__rnx_float_to_bits".to_string()),
+                target: CallTarget::Builtin("__rnx_float_to_bits".into()),
                 args: vec![obj],
-            });
+            })));
             return Ok((dst, Simple::Other));
         }
         if field != "toString" {
@@ -1140,13 +1152,13 @@ impl<'a> Builder<'a> {
             _ => return self.fail(self.err(Code::E108, format!("unknown method `{field}`"), span)),
         };
         let dst = self.local(LirType::Str);
-        self.emit(Instr::Call {
+        self.emit(Instr::Call(Box::new(CallData {
             span,
             dsts: vec![dst],
             err: None,
-            target: CallTarget::Builtin(name.to_string()),
+            target: CallTarget::Builtin(name.into()),
             args: vec![obj],
-        });
+        })));
         Ok((dst, Simple::Other))
     }
     pub(super) fn lower_array_method(
@@ -1154,7 +1166,7 @@ impl<'a> Builder<'a> {
         obj: Local,
         elem: LirType,
         field: &str,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         argv: Vec<Local>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
@@ -1258,13 +1270,13 @@ impl<'a> Builder<'a> {
                     lit: Lit::Int(es as i64),
                 });
                 let got = self.local(LirType::Any);
-                self.emit(Instr::Call {
+                self.emit(Instr::Call(Box::new(CallData {
                     span,
                     dsts: vec![got],
                     err: None,
-                    target: CallTarget::Builtin("__rnx_array_pop".to_string()),
+                    target: CallTarget::Builtin("__rnx_array_pop".into()),
                     args: vec![obj, esc],
-                });
+                })));
                 if let Some(tag) = Self::any_box_tag(&elem) {
                     if matches!(elem, LirType::I64 | LirType::Bool | LirType::F64(_)) {
                         self.emit_any_box(dst, tag, got, span);
@@ -1294,7 +1306,7 @@ impl<'a> Builder<'a> {
                 }
                 let is_map = field == "map";
                 let out_elem = if is_map {
-                    match args.first().map(|a| &a.value.node) {
+                    match args.first_node() {
                         Some(A::Expr::Closure {
                             ret, body, params, ..
                         }) => ret
@@ -1323,7 +1335,7 @@ impl<'a> Builder<'a> {
                     dst: len,
                     arr: obj,
                 });
-                let out = self.local(LirType::Array(Box::new(out_elem.clone())));
+                let out = self.local(LirType::Array(Arc::new(out_elem.clone())));
                 self.emit(Instr::ArrayNew {
                     span,
                     dst: out,
@@ -1381,33 +1393,33 @@ impl<'a> Builder<'a> {
                         LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str
                     ) {
                         let tmp = self.local(LirType::Any);
-                        self.emit(Instr::Call {
+                        self.emit(Instr::Call(Box::new(CallData {
                             span,
                             dsts: vec![tmp],
                             err: None,
                             target: CallTarget::Value(argv[0]),
                             args: vec![item],
-                        });
+                        })));
                         self.emit_any_unbox(res, tmp, span);
                     } else if let Some(st) = self.closure_call_ret(argv[0]) {
                         let tmp = self.local(st);
-                        self.emit(Instr::Call {
+                        self.emit(Instr::Call(Box::new(CallData {
                             span,
                             dsts: vec![tmp],
                             err: None,
                             target: CallTarget::Value(argv[0]),
                             args: vec![item],
-                        });
+                        })));
                         let boxed = self.coerce_to_slot(tmp, &out_elem, span);
                         self.emit_copy(res, boxed, span);
                     } else {
-                        self.emit(Instr::Call {
+                        self.emit(Instr::Call(Box::new(CallData {
                             span,
                             dsts: vec![res],
                             err: None,
                             target: CallTarget::Value(argv[0]),
                             args: vec![item],
-                        });
+                        })));
                     }
                     self.emit(Instr::ArrayPush {
                         span,
@@ -1418,13 +1430,13 @@ impl<'a> Builder<'a> {
                 } else {
                     let keep = self.local(LirType::Bool);
                     let tmp = self.local(LirType::Any);
-                    self.emit(Instr::Call {
+                    self.emit(Instr::Call(Box::new(CallData {
                         span,
                         dsts: vec![tmp],
                         err: None,
                         target: CallTarget::Value(argv[0]),
                         args: vec![item],
-                    });
+                    })));
                     self.emit_any_unbox(keep, tmp, span);
                     let push_bb = self.new_block();
                     let next_bb = self.new_block();
@@ -1466,7 +1478,7 @@ impl<'a> Builder<'a> {
     fn param_payload_type(&self, obj: Local) -> Option<LirType> {
         // Parameters fill consecutive locals: an implicit `this` slot for methods, then one slot
         // per flattened parameter. Rebuild that layout to recover `Result<T, E>` from the signature.
-        let params = self.param_tys.get(&self.func.name)?;
+        let params = self.param_tys.get(&*self.func.name)?;
         let mut idx: Local = if self.self_local.is_some() { 1 } else { 0 };
         for (_, ty) in params {
             let lty = self.resolve_here(ty);
@@ -1487,20 +1499,48 @@ impl<'a> Builder<'a> {
         None
     }
     fn payload_type(&self, obj: Local, fallback: Option<Local>, slot: &LirType) -> LirType {
-        if let Some(t) = self.precise.get(&obj) {
-            if !matches!(t, LirType::Any | LirType::Null) {
-                return t.clone();
-            }
+        if let Some(t) = self
+            .payload_chain
+            .get(&obj)
+            .and_then(|c| c.first())
+            .filter(|t| !matches!(t, LirType::Any | LirType::Null))
+        {
+            return t.clone();
         }
         if let Some(t) = self.param_payload_type(obj) {
             return t;
         }
+        if let Some(t) = self
+            .local_targs
+            .get(&obj)
+            .and_then(|a| a.first())
+            .filter(|t| !matches!(t, LirType::Any | LirType::Null))
+        {
+            return t.clone();
+        }
+        let precise = self
+            .precise
+            .get(&obj)
+            .cloned()
+            .filter(|t| !matches!(t, LirType::Any | LirType::Null));
         if let Some(fb) = fallback {
             if let Some(t) = self.func.locals.get(fb as usize) {
                 if !matches!(t, LirType::Any | LirType::Null) {
+                    if let Some(p) = &precise {
+                        if p == t {
+                            return p.clone();
+                        }
+                        if matches!(self.func.locals.get(obj as usize), Some(o) if o == p) {
+                            return t.clone();
+                        }
+                        return p.clone();
+                    }
                     return t.clone();
                 }
             }
+        }
+        if let Some(p) = precise {
+            return p;
         }
         slot.clone()
     }
@@ -1510,7 +1550,7 @@ impl<'a> Builder<'a> {
         ei: usize,
         ename: &str,
         field: &str,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         argv: Vec<Local>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
@@ -1607,7 +1647,7 @@ impl<'a> Builder<'a> {
                 self.emit(Instr::Const {
                     span,
                     dst: prefix,
-                    lit: Lit::Str("unwrap of Err: ".to_string()),
+                    lit: Lit::Str(std::sync::Arc::from("unwrap of Err: ".to_string())),
                 });
                 let reason_ty = self.module.enums[ei].variants[none_vi]
                     .payload
@@ -1664,7 +1704,8 @@ impl<'a> Builder<'a> {
                     });
                 }
                 self.emit_retain(dst, span);
-                self.precise.insert(dst, inner_ty.clone());
+                let chain = self.shifted_result_chain(obj);
+                self.note_extracted(dst, inner_ty.clone(), chain);
                 Ok((dst, simple_of(&inner_ty)))
             }
             "unwrapOr" => {
@@ -1737,7 +1778,25 @@ impl<'a> Builder<'a> {
                 self.emit_copy(got, fb, span);
                 self.set_term(Terminator::Br(merge));
                 self.set_current(merge);
-                self.precise.insert(got, inner_ty.clone());
+                let mut chain = self
+                    .payload_chain
+                    .get(&argv[0])
+                    .cloned()
+                    .unwrap_or_default();
+                if chain.is_empty() {
+                    chain = self.shifted_result_chain(obj);
+                }
+                if chain.is_empty() {
+                    if let Some(first) = self
+                        .local_targs
+                        .get(&argv[0])
+                        .and_then(|a| a.first().cloned())
+                        .filter(|t| !matches!(t, LirType::Any | LirType::Null))
+                    {
+                        chain = vec![first];
+                    }
+                }
+                self.note_extracted(got, inner_ty.clone(), chain);
                 Ok((got, simple_of(&inner_ty)))
             }
             "map" => {
@@ -1755,7 +1814,7 @@ impl<'a> Builder<'a> {
                         span,
                     ));
                 }
-                let cb = match args.first().map(|a| &a.value.node) {
+                let cb = match args.first_node() {
                     Some(A::Expr::Closure { params, .. }) if params.len() == 1 => argv[0],
                     _ => {
                         return self.fail(self.err(
@@ -1874,7 +1933,7 @@ impl<'a> Builder<'a> {
             .get(ci)
             .map(|c| c.fields.len())
             .unwrap_or(1);
-        let obj = self.local(LirType::Obj(cname));
+        let obj = self.local(LirType::Obj(cname.clone().into()));
         self.emit(Instr::ObjNew {
             span,
             dst: obj,
@@ -1892,7 +1951,7 @@ impl<'a> Builder<'a> {
     pub(super) fn lower_thread(
         &mut self,
         field: &str,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         span: Span,
         wrap: bool,
     ) -> Result<(Local, Simple), Diagnostic> {
@@ -1902,13 +1961,12 @@ impl<'a> Builder<'a> {
         if args.len() != 1 {
             return self.fail(self.err(Code::E108, "`Thread.spawn` takes 1 arg", span));
         }
-        if let A::Expr::Ident(n) = &args[0].value.node {
-            let name = n.clone();
-            let id = self.module.fn_index.get(&name).copied().ok_or_else(|| {
+        if let Some(name) = args.view(0).ident_name() {
+            let id = self.module.fn_index.get(&*name).copied().ok_or_else(|| {
                 self.err(
                     Code::E108,
                     format!("unknown function `{name}`"),
-                    args[0].value.span,
+                    args.view(0).span(),
                 )
             })?;
             let target = &self.module.functions[id];
@@ -1916,14 +1974,14 @@ impl<'a> Builder<'a> {
                 return self.fail(self.err(
                     Code::E108,
                     "`Thread.spawn` needs a zero-arg non-throwing function",
-                    args[0].value.span,
+                    args.view(0).span(),
                 ));
             }
             let ret_tag = result_tag(&target.ret).ok_or_else(|| {
                 self.err(
                     Code::E108,
                     "spawned functions must return Int/Bool/Float/String/Null",
-                    args[0].value.span,
+                    args.view(0).span(),
                 )
             })?;
             let dst = self.local(LirType::I64);
@@ -1940,23 +1998,23 @@ impl<'a> Builder<'a> {
             let (out, s) = self.wrap_thread_handle(dst, span);
             return Ok((out, s));
         }
-        let (cb, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
+        let (cb, _) = args.view(0).lower(self)?;
         if self.func.locals.get(cb as usize) != Some(&LirType::Closure) {
             return self.fail(self.err(
                 Code::E108,
                 "`Thread.spawn` needs a function name or closure",
-                args[0].value.span,
+                args.view(0).span(),
             ));
         }
-        let ret_ty = match &args[0].value.node {
-            A::Expr::Closure {
+        let ret_ty = match args.view(0).node() {
+            Some(A::Expr::Closure {
                 ret, body, params, ..
-            } => {
+            }) => {
                 if !params.is_empty() {
                     return self.fail(self.err(
                         Code::E108,
                         "`Thread.spawn` needs a zero-arg closure",
-                        args[0].value.span,
+                        args.view(0).span(),
                     ));
                 }
                 match ret.as_ref().map(|t| resolve_ty(self.module, t)) {
@@ -1968,7 +2026,7 @@ impl<'a> Builder<'a> {
                                 self.err(
                                     Code::E108,
                                     "annotate the spawned closure return type",
-                                    args[0].value.span,
+                                    args.view(0).span(),
                                 )
                             })?
                     }
@@ -1978,7 +2036,7 @@ impl<'a> Builder<'a> {
                 return self.fail(self.err(
                     Code::E108,
                     "`Thread.spawn` needs a function name or closure literal",
-                    args[0].value.span,
+                    args.view(0).span(),
                 ));
             }
         };
@@ -1986,7 +2044,7 @@ impl<'a> Builder<'a> {
             self.err(
                 Code::E108,
                 "spawned closures must return Int/Bool/Float/String/Null",
-                args[0].value.span,
+                args.view(0).span(),
             )
         })?;
         let dst = self.local(LirType::I64);
@@ -2006,22 +2064,22 @@ impl<'a> Builder<'a> {
     pub(super) fn lower_pool_init(
         &mut self,
         field: &str,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         if field == "new" {
             if args.len() != 1 {
                 return self.fail(self.err(Code::E108, "`ThreadPool.new` takes 1 arg", span));
             }
-            let (workers, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
+            let (workers, _) = args.view(0).lower(self)?;
             let dst = self.local(LirType::Pool);
-            self.emit(Instr::Call {
+            self.emit(Instr::Call(Box::new(CallData {
                 span,
                 dsts: vec![dst],
                 err: None,
-                target: CallTarget::Builtin("__rnx_pool_new".to_string()),
+                target: CallTarget::Builtin("__rnx_pool_new".into()),
                 args: vec![workers],
-            });
+            })));
             return Ok((dst, Simple::Other));
         }
         if field != "byId" {
@@ -2030,8 +2088,8 @@ impl<'a> Builder<'a> {
         if args.len() != 2 {
             return self.fail(self.err(Code::E108, "`ThreadPool.byId` takes 2 args", span));
         }
-        let (id, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
-        let (workers, _) = self.lower_expr(&args[1].value.node, args[1].value.span)?;
+        let (id, _) = args.view(0).lower(self)?;
+        let (workers, _) = args.view(1).lower(self)?;
         let dst = self.local(LirType::Pool);
         self.emit(Instr::PoolInit {
             span,
@@ -2043,18 +2101,17 @@ impl<'a> Builder<'a> {
     }
     pub(super) fn pool_task_target(
         &mut self,
-        arg: &A::CallArg,
+        arg: ArgView<'ast>,
         what: &str,
         need_params: usize,
         need_tag: bool,
     ) -> Result<(usize, Option<Local>, u32), Diagnostic> {
-        if let A::Expr::Ident(n) = &arg.value.node {
-            let name = n.clone();
-            let id = self.module.fn_index.get(&name).copied().ok_or_else(|| {
+        if let Some(name) = arg.ident_name() {
+            let id = self.module.fn_index.get(&*name).copied().ok_or_else(|| {
                 self.err(
                     Code::E108,
                     format!("unknown function `{name}`"),
-                    arg.value.span,
+                    arg.span(),
                 )
             })?;
             let target = &self.module.functions[id];
@@ -2062,21 +2119,21 @@ impl<'a> Builder<'a> {
                 return self.fail(self.err(
                     Code::E108,
                     format!("`{what}` needs a non-throwing function"),
-                    arg.value.span,
+                    arg.span(),
                 ));
             }
             if target.params.len() != need_params {
                 return self.fail(self.err(
                     Code::E108,
                     format!("`{what}` needs a {need_params}-arg function"),
-                    arg.value.span,
+                    arg.span(),
                 ));
             }
             if need_params == 1 && target.params[0] != LirType::I64 {
                 return self.fail(self.err(
                     Code::E108,
                     format!("`{what}` needs a one-Int-arg function"),
-                    arg.value.span,
+                    arg.span(),
                 ));
             }
             let tag = match result_tag(&target.ret) {
@@ -2085,30 +2142,30 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(
                         Code::E108,
                         "tasks must return Int/Bool/Float/String/Null",
-                        arg.value.span,
+                        arg.span(),
                     ));
                 }
                 None => 6,
             };
             return Ok((id, None, tag));
         }
-        let (cb, _) = self.lower_expr(&arg.value.node, arg.value.span)?;
+        let (cb, _) = arg.lower(self)?;
         if self.func.locals.get(cb as usize) != Some(&LirType::Closure) {
             return self.fail(self.err(
                 Code::E108,
                 format!("`{what}` needs a function name or closure literal"),
-                arg.value.span,
+                arg.span(),
             ));
         }
-        let ret_ty = match &arg.value.node {
-            A::Expr::Closure {
+        let ret_ty = match arg.node() {
+            Some(A::Expr::Closure {
                 ret, body, params, ..
-            } => {
+            }) => {
                 if params.len() != need_params {
                     return self.fail(self.err(
                         Code::E108,
                         format!("`{what}` needs a {need_params}-arg closure"),
-                        arg.value.span,
+                        arg.span(),
                     ));
                 }
                 if !need_tag {
@@ -2123,7 +2180,7 @@ impl<'a> Builder<'a> {
                                     self.err(
                                         Code::E108,
                                         "annotate the task closure return type",
-                                        arg.value.span,
+                                        arg.span(),
                                     )
                                 })?
                         }
@@ -2134,7 +2191,7 @@ impl<'a> Builder<'a> {
                 return self.fail(self.err(
                     Code::E108,
                     format!("`{what}` needs a function name or closure literal"),
-                    arg.value.span,
+                    arg.span(),
                 ));
             }
         };
@@ -2144,7 +2201,7 @@ impl<'a> Builder<'a> {
                 return self.fail(self.err(
                     Code::E108,
                     "tasks must return Int/Bool/Float/String/Null",
-                    arg.value.span,
+                    arg.span(),
                 ));
             }
             None => 6,
@@ -2155,7 +2212,7 @@ impl<'a> Builder<'a> {
         &mut self,
         obj: Local,
         field: &str,
-        args: &[A::CallArg],
+        args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         match field {
@@ -2163,8 +2220,8 @@ impl<'a> Builder<'a> {
                 if args.len() != 1 {
                     return self.fail(self.err(Code::E108, "`submit` takes 1 arg", span));
                 }
-                let (func, closure, tag) = self.pool_task_target(&args[0], "submit", 0, true)?;
-                let dst = self.local(LirType::Pointer(Box::new(LirType::Any)));
+                let (func, closure, tag) = self.pool_task_target(args.view(0), "submit", 0, true)?;
+                let dst = self.local(LirType::Pointer(Arc::new(LirType::Any)));
                 self.emit(Instr::PoolSubmit {
                     span,
                     dst,
@@ -2180,9 +2237,9 @@ impl<'a> Builder<'a> {
                 if args.len() != 2 {
                     return self.fail(self.err(Code::E108, "`submitArg` takes 2 args", span));
                 }
-                let (func, closure, tag) = self.pool_task_target(&args[0], "submitArg", 1, true)?;
-                let (av, _) = self.lower_expr(&args[1].value.node, args[1].value.span)?;
-                let dst = self.local(LirType::Pointer(Box::new(LirType::Any)));
+                let (func, closure, tag) = self.pool_task_target(args.view(0), "submitArg", 1, true)?;
+                let (av, _) = args.view(1).lower(self)?;
+                let dst = self.local(LirType::Pointer(Arc::new(LirType::Any)));
                 self.emit(Instr::PoolSubmit {
                     span,
                     dst,
@@ -2199,10 +2256,10 @@ impl<'a> Builder<'a> {
                     return self.fail(self.err(Code::E108, "`parallelFor` takes 4 args", span));
                 }
                 let (func, closure, _) =
-                    self.pool_task_target(&args[3], "parallelFor", 1, false)?;
-                let (start, _) = self.lower_expr(&args[0].value.node, args[0].value.span)?;
-                let (end, _) = self.lower_expr(&args[1].value.node, args[1].value.span)?;
-                let (chunk, _) = self.lower_expr(&args[2].value.node, args[2].value.span)?;
+                    self.pool_task_target(args.view(3), "parallelFor", 1, false)?;
+                let (start, _) = args.view(0).lower(self)?;
+                let (end, _) = args.view(1).lower(self)?;
+                let (chunk, _) = args.view(2).lower(self)?;
                 self.emit(Instr::PoolParallelFor {
                     span,
                     pool: obj,
@@ -2276,7 +2333,7 @@ impl<'a> Builder<'a> {
                 ));
             }
         };
-        let ci = match self.module.class_index.get(&class).copied() {
+        let ci = match self.module.class_index.get(class.as_str()).copied() {
             Some(ci) => ci,
             None => {
                 return self.fail(self.err(Code::E108, format!("unknown class `{class}`"), span));
@@ -2295,13 +2352,13 @@ impl<'a> Builder<'a> {
         } else {
             v
         };
-        self.emit(Instr::Call {
+        self.emit(Instr::Call(Box::new(CallData {
             span,
             dsts: vec![],
             err: None,
-            target: CallTarget::Builtin(builtin.to_string()),
+            target: CallTarget::Builtin(builtin.into()),
             args: vec![idl, v],
-        });
+        })));
         let dst = self.local(LirType::Null);
         self.emit(Instr::Const {
             span,

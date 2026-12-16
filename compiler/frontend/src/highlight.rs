@@ -154,6 +154,7 @@ fn token_color(kind: &TokenKind) -> Option<AuraColor> {
         | TokenKind::Native
         | TokenKind::Runtime => Some(AuraColor::Purple),
         TokenKind::Int(_)
+        | TokenKind::UInt(_)
         | TokenKind::Float(_)
         | TokenKind::StrText(_)
         | TokenKind::StrOpen

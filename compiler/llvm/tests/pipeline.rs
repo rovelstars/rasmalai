@@ -38,7 +38,7 @@ fn both_pipelines_verify_clean() {
     assert!(runtime::lir_pipeline::optimize_for_dev(&mut dev, "Main").is_empty());
     assert!(runtime::lir_pipeline::optimize_for_release(&mut release, "Main").is_empty());
     for module in [&dev, &release] {
-        assert!(module.functions.iter().any(|f| f.name == "Main"));
+        assert!(module.functions.iter().any(|f| &*f.name == "Main"));
     }
 }
 

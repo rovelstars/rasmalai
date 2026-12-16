@@ -36,7 +36,7 @@ fn count_instrs(m: &lir::instr::Module, pred: impl Fn(&lir::instr::Instr) -> boo
 #[test]
 fn arithmetic_fn() {
     let m = compile("fn Add(a: Int, b: Int): Int { return a + b }");
-    let add = m.functions.iter().find(|f| f.name == "Add").expect("Add");
+    let add = m.functions.iter().find(|f| &*f.name == "Add").expect("Add");
     assert_eq!(add.blocks.len(), 1);
 }
 
@@ -65,7 +65,7 @@ fn class_init_fields() {
     let m = compile(
         "class P { let x: Int let y: Int = 7 init(x: Int) { this.x = x } fn get(): Int { return this.x } }",
     );
-    let class = m.classes.iter().find(|c| c.name == "P").expect("P");
+    let class = m.classes.iter().find(|c| &*c.name == "P").expect("P");
     assert_eq!(class.fields.len(), 2);
     assert!(m.fn_index.contains_key("P.init"));
     assert!(m.fn_index.contains_key("P.get"));
@@ -96,7 +96,7 @@ fn lower_err(src: &str) -> diagnostics::Code {
 #[test]
 fn record_value_type() {
     let m = compile("record Point(x: Float, y: Float) fn F(): Int { return 0 }");
-    let point = m.classes.iter().find(|c| c.name == "Point").expect("Point");
+    let point = m.classes.iter().find(|c| &*c.name == "Point").expect("Point");
     assert!(point.is_struct);
     assert_eq!(point.fields.len(), 2);
 }
@@ -104,7 +104,7 @@ fn record_value_type() {
 #[test]
 fn enum_table() {
     let m = compile("enum Option<T> { None, Some(T) } fn F(): Int { return 0 }");
-    let e = m.enums.iter().find(|e| e.name == "Option").unwrap();
+    let e = m.enums.iter().find(|e| &*e.name == "Option").unwrap();
     assert_eq!(e.variants.len(), 2);
     assert_eq!(e.variants[1].payload.len(), 1);
 }
@@ -288,6 +288,67 @@ fn unqualified_variant_construction_uses_expected_enum() {
 }
 
 #[test]
+fn mangled_qualifier_variant_pattern_resolves_to_owning_enum() {
+    let mut m = support::resolve_for_lowering(
+        "enum First { Wait, Other } enum Second { Idle, Wait(Int) } fn F(s: Second): Int { switch s { case Second.Idle: return 0 case Second.Wait(v): return v } }",
+    );
+    let mut mutated = 0;
+    for decl in std::sync::Arc::make_mut(&mut m.decls).iter_mut() {
+        let decl = std::sync::Arc::make_mut(decl);
+        let frontend::ast::Decl::Fn(f) = &mut decl.node else {
+            continue;
+        };
+        let frontend::ast::FnBody::Block(block) = &mut f.body else {
+            continue;
+        };
+        for stmt in &mut block.stmts {
+            let frontend::ast::Stmt::Switch { cases, .. } = &mut stmt.node else {
+                continue;
+            };
+            for case in cases.iter_mut() {
+                if let frontend::ast::Pattern::Enum { path, .. } = &mut case.pattern {
+                    if path.len() > 1 {
+                        path[0] = "/.home.ren..cache.rnx.bridge-builds.deadbeef.bridge.Second".into();
+                        mutated += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(mutated, 2);
+    let out = lower::lower(&m).unwrap_or_else(|e| panic!("{e}"));
+    let v = verify::verify(&out);
+    assert!(v.is_empty(), "{v:?}");
+    let second = out
+        .enums
+        .iter()
+        .position(|e| e.name.rsplit('.').next() == Some("Second"))
+        .expect("Second enum");
+    let wait = out.enums[second]
+        .variant_index
+        .get("Wait")
+        .copied()
+        .expect("Second.Wait");
+    let f = out.functions.iter().find(|f| &*f.name == "F").expect("F");
+    let resolved = f.blocks.iter().any(|b| {
+        matches!(
+            &b.term,
+            lir::instr::Terminator::Switch { cases, .. }
+                if cases.iter().any(|(p, _)| matches!(
+                    p,
+                    lir::instr::SwitchPat::Enum { enu, variant }
+                        if *enu == second && *variant == wait
+                ))
+        )
+    });
+    assert!(resolved, "switch did not resolve to Second.Wait");
+    let payload_is_int = f.blocks.iter().flat_map(|b| b.instrs.iter()).any(|i| {
+        matches!(i, lir::instr::Instr::EnumPayload { dst, .. } if f.locals[*dst as usize] == lir::instr::LirType::I64)
+    });
+    assert!(payload_is_int, "payload did not bind as Int");
+}
+
+#[test]
 fn any_to_string_unbox_retains_payload() {
     let m = compile("fn F(a: Array<Any>): Int { let s = a[0] as String return s.length() }");
     let found = m
@@ -298,10 +359,11 @@ fn any_to_string_unbox_retains_payload() {
         .any(|i| {
             matches!(
                 i,
-                lir::instr::Instr::Call {
-                    target: lir::instr::CallTarget::Builtin(name),
-                    ..
-                } if name == "__rnx_any_unbox_heap"
+                lir::instr::Instr::Call(call)
+                    if matches!(
+                        &call.target,
+                        lir::instr::CallTarget::Builtin(name) if &**name == "__rnx_any_unbox_heap"
+                    )
             )
         });
     assert!(found, "string unbox did not retain the payload");
@@ -629,7 +691,7 @@ fn float_literal_method_base() {
 #[test]
 fn enum_dtor_synthesized_for_owned_payload() {
     let m = compile("enum Msg { Blank, Text(Str) } fn F(): Int { return 0; }");
-    let ei = m.enums.iter().position(|e| e.name == "Msg").unwrap();
+    let ei = m.enums.iter().position(|e| &*e.name == "Msg").unwrap();
     let id = m.enums[ei]
         .dtor
         .expect("enum with Str payload needs a dtor");
@@ -639,7 +701,7 @@ fn enum_dtor_synthesized_for_owned_payload() {
 #[test]
 fn enum_dtor_skipped_for_plain_payload() {
     let m = compile("enum Shape { None, Circle(Int) } fn F(): Int { return 0; }");
-    let ei = m.enums.iter().position(|e| e.name == "Shape").unwrap();
+    let ei = m.enums.iter().position(|e| &*e.name == "Shape").unwrap();
     assert!(m.enums[ei].dtor.is_none());
 }
 
@@ -649,14 +711,14 @@ fn enum_tag_and_payload_lowered() {
     let m = compile(
         "enum Msg { Blank, Text(Str) } fn Len(m: Msg): Int { switch m { case .Blank: return 0; case .Text(t): return 1; } }",
     );
-    let f = m.functions.iter().find(|f| f.name == "Len").unwrap();
+    let f = m.functions.iter().find(|f| &*f.name == "Len").unwrap();
     assert!(
         f.blocks
             .iter()
             .flat_map(|b| b.instrs.iter())
             .any(|i| matches!(i, Instr::EnumPayload { .. }))
     );
-    let ei = m.enums.iter().position(|e| e.name == "Msg").unwrap();
+    let ei = m.enums.iter().position(|e| &*e.name == "Msg").unwrap();
     let dtor = &m.functions[m.enums[ei].dtor.unwrap()];
     assert!(
         dtor.blocks
@@ -670,7 +732,7 @@ fn enum_tag_and_payload_lowered() {
 fn float_field_arith_stays_float() {
     use lir::instr::{ArithOp, Instr, NumKind};
     let m = compile("record Vec2(x: Float, y: Float) fn F(v: Vec2): Float { return v.x + v.y; }");
-    let f = m.functions.iter().find(|f| f.name == "F").unwrap();
+    let f = m.functions.iter().find(|f| &*f.name == "F").unwrap();
     let mut saw_float_add = false;
     for b in &f.blocks {
         for i in &b.instrs {
@@ -698,7 +760,7 @@ fn thread_spawn_join_lower() {
     let d = frontend::desugar::desugar(&mut m);
     assert!(d.is_empty(), "{d:?}");
     let m = lower::lower(&m).unwrap_or_else(|e| panic!("{e}"));
-    let f = m.functions.iter().find(|f| f.name == "Main").unwrap();
+    let f = m.functions.iter().find(|f| &*f.name == "Main").unwrap();
     let mut saw_spawn = false;
     let mut saw_enum = false;
     for b in &f.blocks {
@@ -707,7 +769,7 @@ fn thread_spawn_join_lower() {
                 Instr::ThreadSpawn { func, closure, .. } => {
                     saw_spawn = true;
                     assert!(closure.is_none());
-                    assert_eq!(m.functions[*func].name, "worker");
+                    assert_eq!(&*m.functions[*func].name, "worker");
                 }
                 Instr::EnumNew { .. } => saw_enum = true,
                 _ => {}
@@ -729,22 +791,22 @@ fn lower_graph(src: &str, tag: &str) -> lir::instr::Module {
 }
 
 fn main_dyns(m: &lir::instr::Module) -> Vec<String> {
-    let f = m.functions.iter().find(|f| f.name == "Main").unwrap();
+    let f = m.functions.iter().find(|f| &*f.name == "Main").unwrap();
     f.blocks
         .iter()
         .flat_map(|b| b.instrs.iter())
         .filter_map(|i| match i {
-            lir::instr::Instr::Call {
-                target: lir::instr::CallTarget::Dyn { method, .. },
-                ..
-            } => Some(method.clone()),
+            lir::instr::Instr::Call(call) => match &call.target {
+                lir::instr::CallTarget::Dyn { method, .. } => Some(method.to_string()),
+                _ => None,
+            },
             _ => None,
         })
         .collect()
 }
 
 fn main_array_locals(m: &lir::instr::Module) -> Vec<lir::instr::LirType> {
-    let f = m.functions.iter().find(|f| f.name == "Main").unwrap();
+    let f = m.functions.iter().find(|f| &*f.name == "Main").unwrap();
     f.locals
         .iter()
         .filter(|t| matches!(t, lir::instr::LirType::Array(_)))
@@ -764,7 +826,7 @@ fn pushed_thread_array_element_join_is_static() {
         "array element join must not stay dynamic"
     );
     assert!(
-        main_array_locals(&m).contains(&LirType::Array(Box::new(LirType::I64))),
+        main_array_locals(&m).contains(&LirType::Array(std::sync::Arc::new(LirType::I64))),
         "bare `Thread` names the raw handle: {:?}",
         main_array_locals(&m)
     );
@@ -782,8 +844,8 @@ fn imported_thread_array_element_join_is_static() {
         "imported Thread array element join must not stay dynamic"
     );
     assert!(
-        main_array_locals(&m).contains(&LirType::Array(Box::new(LirType::Obj(
-            "std.sync.Thread".to_string()
+        main_array_locals(&m).contains(&LirType::Array(std::sync::Arc::new(LirType::Obj(
+            "std.sync.Thread".into()
         )))),
         "imported `Thread` names the class: {:?}",
         main_array_locals(&m)
@@ -802,7 +864,7 @@ fn class_array_element_method_is_static() {
         "class array element method must not stay dynamic"
     );
     assert!(
-        main_array_locals(&m).contains(&LirType::Array(Box::new(LirType::Obj("Box".to_string())))),
+        main_array_locals(&m).contains(&LirType::Array(std::sync::Arc::new(LirType::Obj("Box".into())))),
         "{:?}",
         main_array_locals(&m)
     );
@@ -825,7 +887,7 @@ fn untyped_empty_array_element_call_stays_dynamic() {
 fn enum_eq_compares_tags() {
     use lir::instr::{CmpOp, Instr, NumKind};
     let m = compile("enum M { Read, Write } fn F(a: M, b: M): Bool { return a == b; }");
-    let f = m.functions.iter().find(|f| f.name == "F").unwrap();
+    let f = m.functions.iter().find(|f| &*f.name == "F").unwrap();
     let mut saw_tag = 0;
     let mut saw_cmp = false;
     for b in &f.blocks {
@@ -848,7 +910,7 @@ fn enum_eq_compares_tags() {
 #[test]
 fn void_fn_implicit_return_terminates_cleanly() {
     let m = compile("fn Main() { println!(\"hi\") }");
-    let f = m.functions.iter().find(|f| f.name == "Main").unwrap();
+    let f = m.functions.iter().find(|f| &*f.name == "Main").unwrap();
     assert!(!f.blocks.is_empty());
     assert!(
         f.blocks
@@ -865,7 +927,7 @@ fn void_fn_implicit_return_terminates_cleanly() {
 #[test]
 fn throw_terminated_fn_has_no_synthetic_trap() {
     let m = compile("fn Main() { throw 0 }");
-    let f = m.functions.iter().find(|f| f.name == "Main").unwrap();
+    let f = m.functions.iter().find(|f| &*f.name == "Main").unwrap();
     assert!(
         f.blocks
             .iter()
@@ -882,7 +944,7 @@ fn missing_return_on_value_fn_fails_compile() {
 #[test]
 fn value_fn_both_branches_return_compiles() {
     let m = compile("fn F(c: Bool): Int { if c { return 1 } else { return 2 } }");
-    let f = m.functions.iter().find(|f| f.name == "F").unwrap();
+    let f = m.functions.iter().find(|f| &*f.name == "F").unwrap();
     assert!(f.blocks.iter().all(|b| match &b.term {
         lir::instr::Terminator::Unreachable { span } => *span != lir::instr::UNKNOWN_SPAN,
         _ => true,
@@ -893,9 +955,9 @@ fn value_fn_both_branches_return_compiles() {
 fn verify_rejects_spanless_unreachable() {
     use lir::instr::{Block, Function, LirType, Terminator, UNKNOWN_SPAN};
     let f = Function {
-        name: "F".to_string(),
-        params: vec![],
-        sig_params: vec![],
+        name: "F".into(),
+        params: std::sync::Arc::from(vec![]),
+        sig_params: std::sync::Arc::from(vec![]),
         ret: LirType::Void,
         throws: false,
         is_unsafe: false,
@@ -925,7 +987,7 @@ fn nested_submodule_import_lowers_under_mangled_name() {
     let out = lower::lower(&m).unwrap_or_else(|e| panic!("{e}"));
     let v = verify::verify(&out);
     assert!(v.is_empty(), "{v:?}");
-    let names: Vec<&str> = out.functions.iter().map(|f| f.name.as_str()).collect();
+    let names: Vec<&str> = out.functions.iter().map(|f| &*f.name).collect();
     assert!(names.contains(&"std.net.http.statusCode"), "{names:?}");
     assert!(names.contains(&"std.net.http.isSuccess"), "{names:?}");
     assert!(names.contains(&"Main"), "{names:?}");
@@ -1217,13 +1279,13 @@ fn Main(): Int {
 fn constructed_classes(m: &lir::instr::Module, function: &str) -> Vec<String> {
     m.functions
         .iter()
-        .find(|f| f.name == function)
+        .find(|f| &*f.name == function)
         .expect(function)
         .blocks
         .iter()
         .flat_map(|b| b.instrs.iter())
         .filter_map(|instr| match instr {
-            lir::instr::Instr::ObjNew { class, .. } => Some(m.classes[*class].name.clone()),
+            lir::instr::Instr::ObjNew { class, .. } => Some(m.classes[*class].name.to_string()),
             _ => None,
         })
         .collect()
@@ -1294,15 +1356,15 @@ fn annotated_local_uses_the_specialized_class() {
 }}"
     ));
     assert_eq!(constructed_classes(&m, "Main"), ["CountingInt64"]);
-    let main = m.functions.iter().find(|f| f.name == "Main").expect("Main");
+    let main = m.functions.iter().find(|f| &*f.name == "Main").expect("Main");
     let calls: Vec<String> = main
         .blocks
         .iter()
         .flat_map(|b| b.instrs.iter())
         .filter_map(|instr| match instr {
-            lir::instr::Instr::Call { target, .. } => match target {
+            lir::instr::Instr::Call(call) => match &call.target {
                 lir::instr::CallTarget::Fn(index) => {
-                    m.functions.get(*index).map(|f| f.name.clone())
+                    m.functions.get(*index).map(|f| f.name.to_string())
                 }
                 _ => None,
             },
@@ -1327,15 +1389,15 @@ fn Main(): Int {{
   return 0
 }}"
     ));
-    let main = m.functions.iter().find(|f| f.name == "Main").expect("Main");
+    let main = m.functions.iter().find(|f| &*f.name == "Main").expect("Main");
     let calls: Vec<String> = main
         .blocks
         .iter()
         .flat_map(|b| b.instrs.iter())
         .filter_map(|instr| match instr {
-            lir::instr::Instr::Call { target, .. } => match target {
+            lir::instr::Instr::Call(call) => match &call.target {
                 lir::instr::CallTarget::Fn(index) => {
-                    m.functions.get(*index).map(|f| f.name.clone())
+                    m.functions.get(*index).map(|f| f.name.to_string())
                 }
                 _ => None,
             },
@@ -1580,7 +1642,7 @@ fn function_shadows_enum_variant_in_call_position() {
 fn screen(a: Int, b: Int): Int { return a + b }
 fn Main(): Int { return screen(1, 2) }"#,
     );
-    assert!(m.functions.iter().any(|f| f.name == "screen"));
+    assert!(m.functions.iter().any(|f| &*f.name == "screen"));
 }
 
 #[test]
@@ -1589,7 +1651,21 @@ fn bare_enum_variant_still_lowers() {
         r#"enum E { screen, other }
 fn Main(): Int { let e: E = E.screen; return 0 }"#,
     );
-    assert!(m.functions.iter().any(|f| f.name == "Main"));
+    assert!(m.functions.iter().any(|f| &*f.name == "Main"));
+}
+
+#[test]
+fn enum_variant_resolves_when_class_twin_exists() {
+    let m = compile(
+        r#"enum NokhwaBufferSize { Fixed(Int), Other }
+class NokhwaBufferSize {
+    let handle: Int
+    init() { this.handle = 0 }
+    static fn wrap(handle: Int): NokhwaBufferSize { return new NokhwaBufferSize() }
+}
+fn Main(): Int { let size = NokhwaBufferSize.Fixed(3); return 0 }"#,
+    );
+    assert!(m.functions.iter().any(|f| &*f.name == "Main"));
 }
 
 #[test]
@@ -1600,7 +1676,7 @@ fn class_dtor_releases_owned_fields() {
     let dtor = m
         .functions
         .iter()
-        .find(|f| f.name == "__dtor_Outer")
+        .find(|f| &*f.name == "__dtor_Outer")
         .expect("Outer dtor");
     let releases = dtor
         .blocks
@@ -1609,4 +1685,64 @@ fn class_dtor_releases_owned_fields() {
         .filter(|i| matches!(i, lir::instr::Instr::ReleaseField { .. }))
         .count();
     assert_eq!(releases, 1, "Outer dtor must release its Inner field");
+}
+
+#[test]
+fn static_let_lowers_to_persistent_cell() {
+    let m = compile(
+        "fn Counter(): Int { static let n: Int = 10 n = n + 1 return n }",
+    );
+    assert_eq!(m.statics.len(), 2, "value cell plus init flag cell");
+    assert_eq!(m.statics[0], lir::instr::LirType::I64);
+    assert_eq!(m.statics[1], lir::instr::LirType::I64);
+    let f = m
+        .functions
+        .iter()
+        .find(|f| &*f.name == "Counter")
+        .expect("Counter");
+    assert!(f.blocks.len() >= 4, "blocks={}", f.blocks.len());
+    let instrs: Vec<&lir::instr::Instr> = f
+        .blocks
+        .iter()
+        .flat_map(|b| b.instrs.iter())
+        .collect();
+    assert!(
+        instrs
+            .iter()
+            .any(|i| matches!(i, lir::instr::Instr::StaticLoad { slot: 0, .. })),
+        "load branch must read the value cell"
+    );
+    assert!(
+        instrs
+            .iter()
+            .any(|i| matches!(i, lir::instr::Instr::StaticStore { slot: 0, .. })),
+        "initializer must store into the value cell"
+    );
+    assert!(
+        instrs
+            .iter()
+            .any(|i| matches!(i, lir::instr::Instr::StaticStore { slot: 1, .. })),
+        "initializer must set the init flag cell"
+    );
+}
+
+#[test]
+fn plain_let_has_no_static_cells() {
+    let m = compile("fn Plain(): Int { let n: Int = 10 n = n + 1 return n }");
+    assert!(m.statics.is_empty());
+    let f = m
+        .functions
+        .iter()
+        .find(|f| &*f.name == "Plain")
+        .expect("Plain");
+    assert!(!f.blocks.iter().flat_map(|b| b.instrs.iter()).any(|i| matches!(
+        i,
+        lir::instr::Instr::StaticLoad { .. } | lir::instr::Instr::StaticStore { .. }
+    )));
+}
+
+#[test]
+fn static_tuple_let_is_rejected() {
+    let code = lower_err("fn F(): Int { static let p = (1, 2) return 0 }");
+    assert_eq!(code.as_str(), "E108");
 }

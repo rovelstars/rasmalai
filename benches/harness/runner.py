@@ -15,6 +15,13 @@ expected values and against the first configuration that produced each key.
 Floats use a 1e-12 relative and absolute tolerance. Output goes to
 benches/data/benchmarks.json for the website Pareto chart.
 
+Wall time intentionally includes fork/exec/loader startup (see the module
+note in measure.c), so every (language, mode) also gets a no-op program
+timed through the same measure path. Each row publishes that startup
+baseline as `startup_ms` and a startup-corrected figure as
+`runtime_corrected_ms` (raw minus baseline, clamped at zero) alongside the
+unchanged headline `runtime_ms`.
+
 Toolchains with a real dev/release switch are measured in both: rnx, c,
 rust, dart produce two rows each ("rnx dev", "rnx rel"). go, node, and java
 have exactly one honest configuration and produce one row apiece.
@@ -398,6 +405,76 @@ def run_argv(tc, lang, mode, src_path, workdir):
     return [artifact_path(workdir, lang, mode)]
 
 
+NOOP_SRC = {
+    "rnx": ("noop.rnx", "fn Main(): Int { return 0; }\n"),
+    "c": ("noop.c", "int main(void) { return 0; }\n"),
+    "rust": ("noop.rs", "fn main() {}\n"),
+    "go": ("noop.go", "package main\n\nfunc main() {}\n"),
+    "node": ("noop.js", "\n"),
+    "java": ("Noop.java", "public class Noop { public static void main(String[] args) {} }\n"),
+    "dart": ("noop.dart", "void main() {}\n"),
+}
+
+
+def startup_baseline(tc, lang, mode, runs, cache):
+    """Median wall ms of a no-op program for (lang, mode), timed through
+    run_timed exactly like a bench row, so fork/exec/loader/runtime startup
+    is measured on the same path the raw numbers use.
+
+    Built once per (lang, mode) and cached in `cache`; returns None when the
+    no-op cannot be built or run, in which case callers fall back to the raw
+    number for the corrected column.
+    """
+    key = (lang, mode)
+    if key in cache:
+        return cache[key]
+    result = None
+    filename, content = NOOP_SRC[lang]
+    workdir = os.path.join(tc.tmp, "startup", lang, mode)
+    os.makedirs(workdir, exist_ok=True)
+    src = os.path.join(workdir, filename)
+    with open(src, "w") as f:
+        f.write(content)
+    argv = None
+    if lang == "node":
+        argv = ["node", src]
+    else:
+        cfg, _artifact = build_argv(tc, lang, mode, {}, src, workdir)
+        if cfg is not None:
+            rc, out, _ = run_simple(cfg, REPO)
+            if rc == 0:
+                if lang == "rnx":
+                    real = None
+                    for line in out.splitlines():
+                        line = line.strip()
+                        if line.startswith("artifact: "):
+                            real = line[len("artifact: "):].removesuffix(" (fresh)").strip()
+                    if real and os.path.isfile(real):
+                        shutil.copy(real, artifact_path(workdir, lang, mode))
+                        argv = run_argv(tc, lang, mode, src, workdir)
+                else:
+                    argv = run_argv(tc, lang, mode, src, workdir)
+    if argv is not None:
+        walls = []
+        ok = True
+        for i in range(runs + 1):
+            rc, _out, wall, _user, _sys, _peak = run_timed(argv, REPO)
+            if rc != 0:
+                ok = False
+                break
+            if i > 0:
+                walls.append(wall)
+        if ok and walls:
+            result = statistics.median(walls)
+    cache[key] = result
+    tag = f"{lang} {mode}"
+    if result is None:
+        print(f"  startup baseline {tag}: unavailable (corrected column falls back to raw)")
+    else:
+        print(f"  startup baseline {tag}: {result:.1f} ms (no-op, median of {runs})")
+    return result
+
+
 def artifact_ready(lang, mode, src, workdir):
     if lang == "node":
         return True
@@ -500,6 +577,7 @@ def main():
         cpu = platform.processor() or "unknown"
 
     failures = []
+    startup_cache = {}
     data = {
         "system": {
             "cpu": cpu,
@@ -508,6 +586,7 @@ def main():
         },
         "versions": {lang: tc.version_line(lang) for lang in langs},
         "rnx_compiler": "release" if "/release/" in args.rnx else "debug",
+        "startup_baseline_ms": {},
         "benchmarks": {},
     }
 
@@ -566,6 +645,10 @@ def main():
                     "samples": [],
                 })
 
+        for cfg in configs:
+            cfg["startup_ms"] = startup_baseline(
+                tc, cfg["lang"], cfg["mode"], args.runs, startup_cache)
+
         for run in range(args.runs + 1):
             for cfg in configs:
                 if cfg["bad"]:
@@ -597,7 +680,14 @@ def main():
             runtime = statistics.median(walls)
             peak_mb = statistics.median(peaks) / 1024.0
             tag = cfg["tag"]
-            print(f"  {tag}: {runtime:.1f} ms / {peak_mb:.1f} MB / build {cfg['build_ms']:.1f} ms")
+            startup = cfg.get("startup_ms")
+            corrected = runtime if startup is None else max(runtime - startup, 0.0)
+            if startup is None:
+                print(f"  {tag}: {runtime:.1f} ms / {peak_mb:.1f} MB / build {cfg['build_ms']:.1f} ms"
+                      f" (startup baseline unavailable; corrected = raw)")
+            else:
+                print(f"  {tag}: {runtime:.1f} ms (startup-corrected {corrected:.1f} ms,"
+                      f" startup {startup:.1f} ms) / {peak_mb:.1f} MB / build {cfg['build_ms']:.1f} ms")
             desc = BUILD[(cfg["lang"], cfg["mode"])]
             if cfg["lang"] == "c" and b.get("cflags"):
                 desc = desc + " " + " ".join(b["cflags"])
@@ -606,6 +696,8 @@ def main():
                 "mode": cfg["mode"],
                 "label": tag,
                 "runtime_ms": round(runtime, 1),
+                "startup_ms": None if startup is None else round(startup, 1),
+                "runtime_corrected_ms": round(corrected, 1),
                 "user_ms": round(statistics.median(users), 1),
                 "sys_ms": round(statistics.median(syses), 1),
                 "min_ms": round(min(walls), 1),
@@ -623,6 +715,11 @@ def main():
             "description": b["description"],
             "results": results,
         }
+
+    data["startup_baseline_ms"] = {
+        f"{lang} {mode}": (None if v is None else round(v, 1))
+        for (lang, mode), v in sorted(startup_cache.items())
+    }
 
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     with open(args.out, "w") as f:
@@ -646,6 +743,18 @@ def main():
                 ok = False
             if not (r["min_ms"] <= r["runtime_ms"] <= r["max_ms"]):
                 failures.append(f"{tag}: median outside min/max")
+                ok = False
+            startup_v = r.get("startup_ms")
+            if startup_v is not None and (
+                    not isinstance(startup_v, (int, float))
+                    or not math.isfinite(startup_v) or startup_v < 0):
+                failures.append(f"{tag}: invalid startup_ms={startup_v!r}")
+                ok = False
+            corrected_v = r.get("runtime_corrected_ms")
+            if (not isinstance(corrected_v, (int, float))
+                    or not math.isfinite(corrected_v) or corrected_v < 0
+                    or corrected_v > r["runtime_ms"] + 1e-9):
+                failures.append(f"{tag}: invalid runtime_corrected_ms={corrected_v!r}")
                 ok = False
             if r["mode"] not in ("dev", "rel"):
                 failures.append(f"{tag}: mode must be dev or rel")

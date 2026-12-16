@@ -609,7 +609,7 @@ pub fn fs_read_bytes_impl(path: &str) -> Result<Vec<u8>, String> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_fs_read_bytes(path: *const u8) -> *mut u8 {
     match fs_read_bytes_impl(&native_str(path)) {
-        Ok(data) => Box::into_raw(Box::new(ByteBufferState { data })) as *mut u8,
+        Ok(data) => Box::into_raw(Box::new(ByteBufferState::from_owned_vec(data))) as *mut u8,
         Err(_) => std::ptr::null_mut(),
     }
 }

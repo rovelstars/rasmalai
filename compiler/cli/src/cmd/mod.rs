@@ -2,10 +2,15 @@ pub(super) fn activate_target(
     root: &std::path::Path,
     requested: Option<&str>,
 ) -> Result<(sysroot::target::Target, Vec<String>), diagnostics::Diagnostic> {
-    let project_targets = match frontend::project::load_manifest(root) {
+    let loaded = match requested {
+        Some(triple) => frontend::project::load_manifest_for_triple(root, Some(triple))
+            .or_else(|_| frontend::project::load_manifest(root)),
+        None => frontend::project::load_manifest(root),
+    };
+    let project_targets = match loaded {
         Ok(Some(manifest)) => manifest
             .project
-            .map(|cfg| cfg.targets)
+            .map(|cfg| cfg.targets.clone())
             .unwrap_or_default(),
         Ok(None) => Vec::new(),
         Err(e) => return Err(e),
@@ -13,6 +18,7 @@ pub(super) fn activate_target(
     let target = sysroot::target::select_target(requested, &project_targets)
         .map_err(|e| diagnostics::Diagnostic::new(diagnostics::Code::E108, e.to_string()))?;
     sysroot::target::set_active_target(target.clone());
+    frontend::project::set_evaluation_target_for_triple(&target.triple);
     Ok((target, project_targets))
 }
 
@@ -380,13 +386,18 @@ pub(super) fn resolve_target_pack(
         .ok()
         .flatten()
         .and_then(|lock| lock.sysroots.get(&target.triple).cloned());
+    let mut pinned_pack: Option<sysroot::pack::Pack> = None;
     let installed = if let Some(pin) = pin {
-        Some(store.verify_digest(&target.triple, &pin).map_err(|e| {
-            e.with_hint(format!(
-                "run `rnx sysroot add {}`, then `rnx lock` to record the installed digest",
-                target.triple
-            ))
-        })?)
+        let (item, pack) = store
+            .verify_digest_with_pack(&target.triple, &pin)
+            .map_err(|e| {
+                e.with_hint(format!(
+                    "run `rnx sysroot add {}`, then `rnx lock` to record the installed digest",
+                    target.triple
+                ))
+            })?;
+        pinned_pack = Some(pack);
+        Some(item)
     } else if host_target {
         // D23: the embedded archive is the host fast path. An installed but
         // unpinned host pack must not silently replace it.
@@ -395,7 +406,10 @@ pub(super) fn resolve_target_pack(
         store.current(&target.triple)
     };
     if let Some(installed) = installed {
-        let pack = load_pack(&installed.path)?;
+        let pack = match pinned_pack {
+            Some(pack) => pack,
+            None => load_pack(&installed.path)?,
+        };
         return Ok(Some(ResolvedPack {
             path: installed.path,
             digest: Some(installed.digest),
@@ -418,11 +432,10 @@ pub(super) fn resolve_target_pack(
     let bare = frontend::oci::sysroot_oci();
     let tag = frontend::oci::sysroot_tag(env!("CARGO_PKG_VERSION"), &target.triple);
     let download = frontend::oci::download_sysroot(&bare, &tag, &target.triple, None)?;
-    let installed = store.install_from_dir(&download.dir, Some(&download.digest));
+    let installed = store.install_from_dir_with_pack(&download.dir, Some(&download.digest));
     let _ = std::fs::remove_dir_all(&download.dir);
-    let installed = installed
+    let (installed, pack) = installed
         .map_err(|e| e.with_hint(format!("run `rnx sysroot add {}`", target.triple)))?;
-    let pack = load_pack(&installed.path)?;
     Ok(Some(ResolvedPack {
         path: installed.path,
         digest: Some(installed.digest),
@@ -456,6 +469,9 @@ pub(super) fn target_selection_input(
         cli::args::Command::Check { paths, .. } => {
             let path = paths.first().map(std::path::PathBuf::as_path);
             Some((project_root_for_path(path), None))
+        }
+        cli::args::Command::Lock { target: Some(target), .. } => {
+            Some((project_root_for_path(None), Some(target.clone())))
         }
         _ => None,
     }
@@ -558,14 +574,15 @@ fn bus_detail(stage: &str) -> &str {
 
 mod add;
 mod audit;
+mod bridge;
 mod bench;
 mod bindgen;
-mod bridge;
 mod build;
 mod cache;
 mod check;
 mod completions;
 mod cputier;
+#[cfg(feature = "dev")]
 mod dev;
 mod doc;
 mod doctor;
@@ -578,9 +595,15 @@ mod init;
 mod lint;
 mod lock;
 mod lsp;
+#[cfg(feature = "mcp")]
 mod mcp;
 mod pack;
+mod permissions;
+#[cfg(feature = "publish")]
 mod publish;
+#[cfg(feature = "publish")]
+mod publish_bridge;
+#[cfg(feature = "repl")]
 mod repl;
 mod run;
 mod setup;
@@ -589,6 +612,7 @@ mod target;
 mod task;
 mod test;
 mod unpack;
+#[cfg(feature = "publish")]
 mod unpublish;
 mod update;
 mod vendor;
@@ -596,14 +620,15 @@ mod x;
 
 use self::add::run_add;
 use self::audit::run_audit;
+use self::bridge::run_bridge;
 use self::bench::run_bench;
 use self::bindgen::run_bindgen;
-use self::bridge::run_bridge;
 use self::build::run_build;
 use self::cache::{run_cache, run_clean};
 use self::check::run_check;
 use self::completions::run_completions;
 use self::cputier::run_cpu_tier;
+#[cfg(feature = "dev")]
 use self::dev::run_dev;
 use self::doc::run_doc;
 use self::doctor::run_doctor;
@@ -615,9 +640,15 @@ use self::init::run_init;
 use self::lint::run_lint;
 use self::lock::run_lock;
 use self::lsp::run_lsp;
+#[cfg(feature = "mcp")]
 use self::mcp::run_mcp;
 use self::pack::run_pack;
+use self::permissions::run_permissions;
+#[cfg(feature = "publish")]
 use self::publish::run_publish;
+#[cfg(feature = "publish")]
+use self::publish_bridge::run_publish_bridge;
+#[cfg(feature = "repl")]
 use self::repl::run_repl;
 use self::run::run_run;
 use self::setup::run_setup;
@@ -626,10 +657,23 @@ use self::target::run_target;
 use self::task::run_task;
 use self::test::run_test;
 use self::unpack::run_unpack;
+#[cfg(feature = "publish")]
 use self::unpublish::run_unpublish;
 use self::update::run_update;
 use self::vendor::run_vendor;
 use self::x::run_x;
+
+#[cfg(any(
+    not(feature = "repl"),
+    not(feature = "dev"),
+    not(feature = "mcp"),
+    not(feature = "publish")
+))]
+fn unavailable(command: &str, feature: &str) -> ! {
+    eprintln!("error[E108]: `rnx {command}` is not compiled into this build");
+    eprintln!("hint: rebuild rnx with the `{feature}` feature to enable it");
+    std::process::exit(1);
+}
 
 pub(super) fn dispatch(
     command: cli::args::Command,
@@ -640,10 +684,19 @@ pub(super) fn dispatch(
 ) {
     match command {
             cli::args::Command::Repl => {
+                #[cfg(feature = "repl")]
                 run_repl();
+                #[cfg(not(feature = "repl"))]
+                unavailable("repl", "repl");
             }
             cli::args::Command::Dev { path, entry, no_rerun, mcp, screenshot } => {
+                #[cfg(feature = "dev")]
                 run_dev(path, entry, no_rerun, mcp, screenshot, prefer);
+                #[cfg(not(feature = "dev"))]
+                {
+                    let _ = (path, entry, no_rerun, mcp, screenshot);
+                    unavailable("dev", "dev");
+                }
             }
             cli::args::Command::Check {
                 paths,
@@ -727,8 +780,8 @@ pub(super) fn dispatch(
             cli::args::Command::Fmt { paths, check, diff } => {
                 run_fmt(paths, check, diff);
             }
-            cli::args::Command::Lock { package, target } => {
-                run_lock(package, target, prefer, quiet);
+            cli::args::Command::Lock { package, target, pin_bridge } => {
+                run_lock(package, target, pin_bridge, prefer, quiet);
             }
             cli::args::Command::Update { packages, major, package } => {
                 run_update(packages, major, package, prefer, quiet);
@@ -737,7 +790,7 @@ pub(super) fn dispatch(
                 run_fetch(package, quiet);
             }
             cli::args::Command::Install { package } => {
-                run_lock(package.clone(), None, prefer, quiet);
+                run_lock(package.clone(), None, None, prefer, quiet);
                 run_fetch(package, quiet);
             }
             cli::args::Command::X { package, bin, yes, args } => {
@@ -767,14 +820,51 @@ pub(super) fn dispatch(
             } => {
                 run_pack(package, out_dir, gzip);
             }
-            cli::args::Command::Bridge { action } => {
-                run_bridge(action);
-            }
-            cli::args::Command::Publish { registry, token, artifact } => {
-                run_publish(registry, token, artifact);
+            cli::args::Command::Publish { registry, token, artifact, action } => {
+                #[cfg(feature = "publish")]
+                {
+                    match action {
+                        Some(cli::args::PublishAction::Bridge {
+                            target,
+                            stage_only,
+                            verify_only,
+                            pin,
+                            repo,
+                            push_url,
+                            token: bridge_token,
+                            username,
+                            allow_partial,
+                            dry_run,
+                        }) => run_publish_bridge(
+                            target,
+                            stage_only,
+                            verify_only,
+                            pin,
+                            repo,
+                            push_url,
+                            bridge_token,
+                            token,
+                            username,
+                            allow_partial,
+                            dry_run,
+                        ),
+                        None => run_publish(registry, token, artifact),
+                    }
+                }
+                #[cfg(not(feature = "publish"))]
+                {
+                    let _ = (registry, token, artifact, action);
+                    unavailable("publish", "publish");
+                }
             }
             cli::args::Command::Unpublish { target, registry, token } => {
+                #[cfg(feature = "publish")]
                 run_unpublish(target, registry, token);
+                #[cfg(not(feature = "publish"))]
+                {
+                    let _ = (target, registry, token);
+                    unavailable("unpublish", "publish");
+                }
             }
             cli::args::Command::Unpack { archive, out_dir } => {
                 run_unpack(archive, out_dir);
@@ -821,11 +911,20 @@ pub(super) fn dispatch(
             cli::args::Command::Setup { editor } => {
                 run_setup(editor);
             }
+            cli::args::Command::Bridge { action } => {
+                run_bridge(action);
+            }
+            cli::args::Command::Permissions { path, json } => {
+                run_permissions(path, json);
+            }
             cli::args::Command::Completions { shell } => {
                 run_completions(shell);
             }
             cli::args::Command::Mcp => {
+                #[cfg(feature = "mcp")]
                 run_mcp();
+                #[cfg(not(feature = "mcp"))]
+                unavailable("mcp", "mcp");
             }
             cli::args::Command::Bindgen {
                 header,

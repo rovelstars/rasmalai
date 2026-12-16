@@ -515,6 +515,7 @@ module.exports = grammar({
       $.string_literal,
       seq('native', field('native_library', $.string_literal)),
       seq('runtime', field('runtime_library', $.string_literal)),
+      seq('rust', field('rust_path', $.string_literal)),
     ),
 
     import_specifier: $ => choice(
@@ -528,7 +529,7 @@ module.exports = grammar({
         field('name', $.identifier),
         $.parameter_list,
         optional(seq(':', $.type)),
-        optional(seq('as', field('alias', $.identifier))),
+        optional(seq('as', field('alias', seq($.identifier, repeat(seq('.', $.identifier)))))),
       ),
     ),
 
@@ -731,9 +732,11 @@ module.exports = grammar({
 
     string_literal: $ => choice(seq(
       '"',
-      repeat(choice(token(prec(1, /[^"\\${]+/)), '$', /\\u\{[0-9a-fA-F]+\}/, /\\./, $.interpolation)),
+      repeat(choice($.string_fragment, '$', $.interpolation)),
       '"',
     )),
+
+    string_fragment: $ => token(prec(1, /([^"\\${]|\\u\{[0-9a-fA-F]+\}|\\.)+/)),
 
     interpolation: $ => seq(choice('${', '{'), $.expression, '}'),
 

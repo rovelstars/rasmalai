@@ -89,7 +89,6 @@ pub struct NativeStats {
 }
 
 enum Storage<'a> {
-    Heap(Vec<u8>),
     Map(memmap2::Mmap),
     Borrowed(&'a [u8]),
 }
@@ -97,7 +96,6 @@ enum Storage<'a> {
 impl<'a> Storage<'a> {
     fn bytes(&self) -> &[u8] {
         match self {
-            Storage::Heap(v) => v,
             Storage::Map(m) => m,
             Storage::Borrowed(b) => b,
         }
@@ -354,6 +352,7 @@ fn is_shared_object(path: &Path) -> Result<bool, LinkError> {
 
 struct PackLink {
     base: PathBuf,
+    target: String,
     search: Vec<PathBuf>,
     crt: BTreeMap<String, Vec<String>>,
     crt_end: BTreeMap<String, Vec<String>>,
@@ -382,6 +381,7 @@ impl PackLink {
         );
         Some(PackLink {
             base,
+            target: manifest.target.clone(),
             search,
             crt: manifest.link.crt,
             crt_end: manifest.link.crt_end,
@@ -434,6 +434,26 @@ impl PackLink {
     }
 }
 
+fn descriptor_declares_system_defaults(triple: &str) -> bool {
+    sysroot::target_declares_lib(triple, "c")
+}
+
+fn default_lib_enabled(triple: &str, lib: &str, pack: Option<&PackLink>) -> bool {
+    if let Some(link) = pack
+        && link.declared_lib(lib).is_some()
+    {
+        return true;
+    }
+    sysroot::target_declares_lib(triple, lib)
+}
+
+fn default_libs(triple: &str, pack: Option<&PackLink>) -> Vec<&'static str> {
+    ["c", "m"]
+        .into_iter()
+        .filter(|lib| default_lib_enabled(triple, lib, pack))
+        .collect()
+}
+
 fn push_builtins<'a>(
     archives: &mut Vec<ArchiveInput<'a>>,
     sysroot: &Sysroot,
@@ -447,6 +467,9 @@ fn push_builtins<'a>(
     {
         let path = link.resolve(sysroot, triple, file)?;
         archives.extend(load_archive_path_in(sysroot, triple, family, &path)?);
+        return Ok(());
+    }
+    if !descriptor_declares_system_defaults(triple) {
         return Ok(());
     }
     for name in sysroot::compiler_runtime_archives(family, fully_static) {
@@ -501,6 +524,9 @@ fn crt_objects_in(sysroot: &Sysroot, triple: &str, crt: CrtKind) -> Result<Vec<I
         }
         return Ok(out);
     }
+    if !descriptor_declares_system_defaults(triple) {
+        return Ok(Vec::new());
+    }
     let names: &[&str] = match crt {
         CrtKind::Static => &["crt1.o", "crti.o", "crtbeginT.o"],
         CrtKind::DynPie => &["Scrt1.o", "crti.o", "crtbeginS.o"],
@@ -522,6 +548,9 @@ fn crt_end_in(sysroot: &Sysroot, triple: &str, crt: CrtKind) -> Result<Vec<Input
             out.push(mapped_input(&link.resolve(sysroot, triple, name)?)?);
         }
         return Ok(out);
+    }
+    if !descriptor_declares_system_defaults(triple) {
+        return Ok(Vec::new());
     }
     let names: &[&str] = match crt {
         CrtKind::Static => &["crtend.o", "crtn.o"],
@@ -786,12 +815,43 @@ fn static_link_inner(
     cache: Option<&crate::plan::CacheCtx>,
     sysroot: &Sysroot,
 ) -> Result<NativeStats, LinkError> {
-    let family = sysroot::family_of(&opts.target).ok_or_else(|| {
-        LinkError::Native(format!("native backend not yet implemented for target `{}`", opts.target))
-    })?;
+    let freestanding = sysroot::target::Target::parse(&opts.target)
+        .is_ok_and(|descriptor| descriptor.os == sysroot::target::Os::None);
+    let pack = PackLink::load(sysroot);
+    if freestanding && pack.is_none() {
+        return Err(LinkError::Pack(format!(
+            "target pack for `{}` is missing: no freestanding pack with `lib/rustlib/{}/lib` in sysroot `{}`; install a `{}` pack (--sysroot) before linking",
+            opts.target,
+            opts.target,
+            sysroot.display_root(),
+            opts.target
+        )));
+    }
+    if freestanding
+        && let Some(pack) = &pack
+        && pack.target != opts.target
+    {
+        return Err(LinkError::Pack(format!(
+            "target pack `{}` carries target `{}` but the link target is `{}`; install a `{}` pack (--sysroot) before linking",
+            pack.base.display(),
+            pack.target,
+            opts.target,
+            opts.target
+        )));
+    }
+    let family = match sysroot::family_of(&opts.target) {
+        Some(family) => family,
+        None if freestanding => Family::Gnu,
+        None => {
+            return Err(LinkError::Native(format!(
+                "native backend not yet implemented for target `{}`; supported targets start with `x86_64-` or `aarch64-`",
+                opts.target
+            )));
+        }
+    };
     if !opts.target.starts_with("x86_64-") && !opts.target.starts_with("aarch64-") {
         return Err(LinkError::Native(format!(
-            "native backend not yet implemented for target `{}`",
+            "native backend not yet implemented for target `{}`; supported targets start with `x86_64-` or `aarch64-`",
             opts.target
         )));
     }
@@ -820,7 +880,6 @@ fn static_link_inner(
         late: Vec::new(),
         loader: tphase!("link-dynparse", loader_dyn_lib_in(sysroot, &opts.target)),
     };
-    let pack = PackLink::load(sysroot);
     if fully_static {
         push_builtins(
             &mut archives,
@@ -831,7 +890,8 @@ fn static_link_inner(
             pack.as_ref(),
         )?;
         let mut seen_files: BTreeSet<String> = BTreeSet::new();
-        for lib in pending_libs.iter().map(String::as_str).chain(["c", "m"]) {
+        let defaults = default_libs(&opts.target, pack.as_ref());
+        for lib in pending_libs.iter().map(String::as_str).chain(defaults.iter().copied()) {
             push_static_lib(
                 &mut archives,
                 sysroot,
@@ -877,7 +937,8 @@ fn static_link_inner(
             Ok(())
         };
         let mut seen_declared: BTreeSet<String> = BTreeSet::new();
-        for lib in pending_libs.iter().map(String::as_str).chain(["c", "m"]) {
+        let defaults = default_libs(&opts.target, pack.as_ref());
+        for lib in pending_libs.iter().map(String::as_str).chain(defaults.iter().copied()) {
             if let Some(link) = pack.as_ref()
                 && let Some(declared) = link.declared_lib(lib)
             {
@@ -922,6 +983,7 @@ fn static_link_inner(
         // libc_nonshared.a for that reason; a direct libc.so.6 load must do
         // the same or those references fail at link time.
         if family == Family::Gnu
+            && descriptor_declares_system_defaults(&opts.target)
             && let Ok(path) = system_file_in(sysroot, &opts.target, "libc_nonshared.a")
             && seen_files.insert(path.display().to_string())
         {
@@ -946,7 +1008,9 @@ fn static_link_inner(
                     ));
                 }
             }
-        } else if let Some(name) = sysroot::shared_lib_file(family, "gcc_s") {
+        } else if descriptor_declares_system_defaults(&opts.target)
+            && let Some(name) = sysroot::shared_lib_file(family, "gcc_s")
+        {
             push_sys(name, &mut shared)?;
         }
     }
@@ -984,7 +1048,11 @@ fn static_link_inner(
         crt == CrtKind::StaticPie,
         cache,
         &opts_desc,
-        static_interp(&opts.target)?,
+        if freestanding {
+            ""
+        } else {
+            static_interp(&opts.target)?
+        },
         opts.runpath.as_deref(),
     )
 }
@@ -1293,15 +1361,15 @@ fn link_all<'a>(
         let mut prov: BTreeMap<&str, &DynLib> = BTreeMap::new();
         for lib in shared.early.iter().chain(shared.late.iter()) {
             for name in lib.syms.keys() {
-                prov.entry(name.as_str()).or_insert(lib);
+                prov.entry(&**name).or_insert(lib);
             }
         }
         for (name, e) in db.entries() {
             if e.def.is_some() || e.refs.is_empty() {
                 continue;
             }
-            if let Some(lib) = prov.get(name.as_str()) {
-                let func = lib.syms.get(name.as_str()).map(|x| x.func).unwrap_or(false);
+            if let Some(lib) = prov.get(&**name) {
+                let func = lib.syms.get(&**name).map(|x| x.func).unwrap_or(false);
                 dyn_syms_map.insert(name.clone(), DynSym { func, lib: lib.filename.clone() });
             }
         }
@@ -2115,7 +2183,7 @@ pub fn native_link_dynamic_in(
     }
     if opts.target != "x86_64-unknown-linux-gnu" && opts.target != "aarch64-unknown-linux-gnu" {
         return Err(LinkError::Native(format!(
-            "native backend not yet implemented for target `{}`",
+            "native backend not yet implemented for target `{}`; supported targets start with `x86_64-` or `aarch64-`",
             opts.target
         )));
     }
@@ -2156,7 +2224,12 @@ pub fn native_link_dynamic_in(
     }
     let mut sys_libs: Vec<DynLib> = Vec::new();
     let mut sys_paths: Vec<PathBuf> = Vec::new();
-    for candidate in ["libc.so.6", "libm.so.6"] {
+    let sys_candidates: &[&str] = if descriptor_declares_system_defaults(&opts.target) {
+        &["libc.so.6", "libm.so.6"]
+    } else {
+        &[]
+    };
+    for candidate in sys_candidates {
         if let Ok(p) = system_file_in(sysroot, &opts.target, candidate) {
             if !sys_paths.contains(&p) && !lib_files.contains(&p) {
                 sys_paths.push(p);
@@ -2170,7 +2243,7 @@ pub fn native_link_dynamic_in(
     let mut dyn_prov: BTreeMap<&str, &DynLib> = BTreeMap::new();
     for lib in dyn_libs.iter().chain(sys_libs.iter()) {
         for name in lib.syms.keys() {
-            dyn_prov.entry(name.as_str()).or_insert(lib);
+            dyn_prov.entry(&**name).or_insert(lib);
         }
     }
     let mut db = SymDb::new();
@@ -2258,7 +2331,7 @@ pub fn native_link_dynamic_in(
         Ok::<(), LinkError>(())
     })?;
     for (name, objs) in db.unresolved() {
-        if dyn_prov.contains_key(name.as_str()) {
+        if dyn_prov.contains_key(&name.as_str()) {
             continue;
         }
         let mut from: Vec<String> = objs.iter().map(|&o| objects[o].label.clone()).collect();
@@ -2271,8 +2344,8 @@ pub fn native_link_dynamic_in(
         if e.def.is_some() || e.refs.is_empty() {
             continue;
         }
-        if let Some(lib) = dyn_prov.get(name.as_str()) {
-            if let Some(x) = lib.syms.get(name.as_str()) {
+        if let Some(lib) = dyn_prov.get(&**name) {
+            if let Some(x) = lib.syms.get(&**name) {
                 dyn_syms_map.insert(name.clone(), DynSym { func: x.func, lib: lib.filename.clone() });
             }
         }
@@ -2376,7 +2449,7 @@ fn build_dyn_info(
         if e.def.is_some() || e.refs.is_empty() {
             continue;
         }
-        if !g.used_names.contains(name.as_str()) {
+        if !g.used_names.contains(&**name) {
             continue;
         }
         dyn_names.insert(name.clone());
@@ -2698,5 +2771,147 @@ mod pack_link_tests {
     #[test]
     fn host_sysroot_has_no_pack_link_map() {
         assert!(PackLink::load(&Sysroot::host()).is_none());
+    }
+
+    fn empty_pack() -> PackLink {
+        PackLink {
+            base: PathBuf::from("/nonexistent-none-pack"),
+            target: String::new(),
+            search: Vec::new(),
+            crt: BTreeMap::new(),
+            crt_end: BTreeMap::new(),
+            libs: BTreeMap::new(),
+            builtins: None,
+        }
+    }
+
+    #[test]
+    fn freestanding_without_pack_names_missing_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = StaticOpts::default();
+        opts.target = "x86_64-unknown-none".to_string();
+        let err = native_link_fully_static_in(
+            &[],
+            &dir.path().join("out"),
+            &opts,
+            &Sysroot::host(),
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, LinkError::Pack(_)), "{text}");
+        assert!(text.contains("x86_64-unknown-none"), "{text}");
+        assert!(text.contains("target pack"), "{text}");
+        assert!(text.contains("missing"), "{text}");
+        assert!(
+            text.contains("lib/rustlib/x86_64-unknown-none/lib"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn freestanding_pack_for_another_target_is_rejected() {
+        let dir = pack_dir("wrong-arch", "aarch64-unknown-none");
+        let mut opts = StaticOpts::default();
+        opts.target = "x86_64-unknown-none".to_string();
+        let err = native_link_fully_static_in(
+            &[],
+            &dir.path().join("out"),
+            &opts,
+            &Sysroot::custom(dir.path().to_path_buf()),
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(matches!(err, LinkError::Pack(_)), "{text}");
+        assert!(text.contains("aarch64-unknown-none"), "{text}");
+        assert!(text.contains("x86_64-unknown-none"), "{text}");
+    }
+
+    #[test]
+    fn freestanding_defaults_excluded_and_gnu_defaults_preserved() {
+        let host = Sysroot::host();
+        let empty = empty_pack();
+        for triple in ["x86_64-unknown-none", "aarch64-unknown-none"] {
+            assert!(crt_objects_in(&host, triple, CrtKind::Static).unwrap().is_empty());
+            assert!(crt_end_in(&host, triple, CrtKind::Static).unwrap().is_empty());
+            assert!(!descriptor_declares_system_defaults(triple));
+            assert_eq!(default_libs(triple, None), Vec::<&str>::new());
+            assert_eq!(default_libs(triple, Some(&empty)), Vec::<&str>::new());
+            let mut archives: Vec<ArchiveInput<'_>> = Vec::new();
+            push_builtins(&mut archives, &host, triple, Family::Gnu, true, None).unwrap();
+            assert!(archives.is_empty());
+            push_builtins(
+                &mut archives,
+                &host,
+                triple,
+                Family::Gnu,
+                true,
+                Some(&empty),
+            )
+            .unwrap();
+            assert!(archives.is_empty());
+        }
+
+        let mut declared = empty_pack();
+        declared
+            .libs
+            .insert("c".to_string(), Some("libc.a".to_string()));
+        declared.libs.insert("m".to_string(), None);
+        assert_eq!(
+            default_libs("x86_64-unknown-none", Some(&declared)),
+            vec!["c", "m"]
+        );
+
+        assert!(descriptor_declares_system_defaults(
+            "x86_64-unknown-linux-gnu"
+        ));
+        assert_eq!(
+            default_libs("x86_64-unknown-linux-gnu", None),
+            vec!["c", "m"]
+        );
+        assert_eq!(
+            default_libs("x86_64-unknown-linux-gnu", Some(&empty)),
+            vec!["c", "m"]
+        );
+        assert_eq!(
+            default_libs("x86_64-unknown-linux-musl", None),
+            vec!["c", "m"]
+        );
+    }
+
+    #[test]
+    fn freestanding_pack_with_empty_link_map_gets_no_crt() {
+        let triple = "x86_64-unknown-none";
+        let dir = tempfile::Builder::new()
+            .prefix("rnx-link-pack-none-")
+            .tempdir()
+            .unwrap();
+        let lib = dir.path().join("lib").join("rustlib").join(triple).join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("libruntime_native.a"), b"runtime").unwrap();
+        let stripped = manifest(triple)
+            .replace("\"crt\": {\"dynpie\": [\"crt-a.o\"]}", "\"crt\": {}")
+            .replace(
+                "\"crt_end\": {\"dynpie\": [\"crt-b.o\"]}",
+                "\"crt_end\": {}",
+            )
+            .replace(
+                "\"libs\": {\"c\": \"libmyc.a\", \"m\": null}",
+                "\"libs\": {}",
+            )
+            .replace("\"builtins\": \"builtins.a\"", "\"builtins\": null");
+        std::fs::write(dir.path().join("sysroot.json"), &stripped).unwrap();
+        let digest = sysroot::pack::Pack::digest(dir.path()).unwrap();
+        let body = stripped.replace(&"0".repeat(64), &digest[7..]);
+        std::fs::write(dir.path().join("sysroot.json"), body).unwrap();
+
+        let sysroot = Sysroot::custom(dir.path().to_path_buf());
+        let link = PackLink::load(&sysroot).expect("none pack is read");
+        assert_eq!(link.crt_names(CrtKind::DynPie, false).unwrap(), None);
+        assert!(crt_objects_in(&sysroot, triple, CrtKind::DynPie).unwrap().is_empty());
+        assert!(crt_end_in(&sysroot, triple, CrtKind::DynPie).unwrap().is_empty());
+        assert_eq!(default_libs(triple, Some(&link)), Vec::<&str>::new());
+        let mut archives: Vec<ArchiveInput<'_>> = Vec::new();
+        push_builtins(&mut archives, &sysroot, triple, Family::Gnu, true, Some(&link)).unwrap();
+        assert!(archives.is_empty());
     }
 }

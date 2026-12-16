@@ -49,7 +49,7 @@ pub struct JsonDoc {
     pub strings: Vec<u8>,
     pub keys: Vec<u8>,
     pub key_ends: Vec<u32>,
-    pub key_index: IntHashMap<u64, Vec<u32>>,
+    pub(crate) key_index: IntHashMap<u64, Vec<u32>>,
 }
 
 fn key_hash(bytes: &[u8]) -> u64 {
@@ -218,8 +218,8 @@ pub fn key_at<'a>(doc: &'a JsonDoc, idx: usize) -> &'a [u8] {
 pub fn intern_key(doc: &mut JsonDoc, bytes: &[u8]) -> u32 {
     if doc.key_index.is_empty() && !doc.key_ends.is_empty() {
         for i in 0..doc.key_ends.len() {
-            let k = key_slice_from(&doc.keys, &doc.key_ends, i as u32).to_vec();
-            doc.key_index.entry(key_hash(&k)).or_default().push(i as u32);
+            let h = key_hash(key_slice_from(&doc.keys, &doc.key_ends, i as u32));
+            doc.key_index.entry(h).or_default().push(i as u32);
         }
     }
     let h = key_hash(bytes);
@@ -599,30 +599,38 @@ impl<'a> Builder<'a> {
         self.pos += 1;
         let off = self.strings.len();
         let mut simple = true;
-        loop {
-            let c = *self.input.get(self.pos).ok_or_else(|| self.err("unterminated string"))?;
-            if c == b'"' {
+        'scan: loop {
+            let run = self.pos;
+            while self.pos < self.input.len() {
+                let c = self.input[self.pos];
+                if c == b'"' {
+                    self.strings.extend_from_slice(&self.input[run..self.pos]);
+                    self.pos += 1;
+                    break 'scan;
+                }
+                if c == b'\\' {
+                    self.strings.extend_from_slice(&self.input[run..self.pos]);
+                    simple = false;
+                    break 'scan;
+                }
+                if c < 0x20 {
+                    return Err(self.err("unescaped control character"));
+                }
                 self.pos += 1;
-                break;
             }
-            if c == b'\\' {
-                simple = false;
-                break;
-            }
-            if c < 0x20 {
-                return Err(self.err("unescaped control character"));
-            }
-            self.strings.push(c);
-            self.pos += 1;
+            return Err(self.err("unterminated string"));
         }
         if !simple {
+            let mut run = self.pos;
             loop {
                 let c = *self.input.get(self.pos).ok_or_else(|| self.err("unterminated string"))?;
                 if c == b'"' {
+                    self.strings.extend_from_slice(&self.input[run..self.pos]);
                     self.pos += 1;
                     break;
                 }
                 if c == b'\\' {
+                    self.strings.extend_from_slice(&self.input[run..self.pos]);
                     self.pos += 1;
                     let e = *self.input.get(self.pos).ok_or_else(|| self.err("unterminated string"))?;
                     match e {
@@ -658,6 +666,7 @@ impl<'a> Builder<'a> {
                                 Some(ch) => {
                                     let mut buf = [0u8; 4];
                                     self.strings.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                    run = self.pos;
                                     continue;
                                 }
                                 None => return Err(self.err("bad unicode escape")),
@@ -666,11 +675,11 @@ impl<'a> Builder<'a> {
                         _ => return Err(self.err("bad escape")),
                     }
                     self.pos += 1;
+                    run = self.pos;
                 } else {
                     if c < 0x20 {
                         return Err(self.err("unescaped control character"));
                     }
-                    self.strings.push(c);
                     self.pos += 1;
                 }
             }
@@ -774,6 +783,20 @@ impl<'a> Builder<'a> {
         }
         pairs.truncate(w);
         let start = idx + 1;
+        let mut inplace = true;
+        let mut dst = start;
+        for (_, k, _, l) in pairs.iter() {
+            if *k != dst {
+                inplace = false;
+            }
+            dst += 1 + l;
+        }
+        let total = dst - start;
+        if inplace {
+            self.nodes.truncate(start + total);
+            self.nodes[idx] = mk_word(TAPE_OBJECT, w as u32, 0);
+            return Ok(idx);
+        }
         let mut segs: Vec<(usize, usize, usize)> = Vec::with_capacity(pairs.len());
         let mut dst = start;
         for (_, k, _, l) in pairs.iter() {
@@ -781,7 +804,6 @@ impl<'a> Builder<'a> {
             segs.push((*k, len, dst));
             dst += len;
         }
-        let total = dst - start;
         if total > 0 {
             let end = self.nodes.len();
             let mut by_src: Vec<(usize, usize, usize)> = segs.clone();
@@ -870,6 +892,9 @@ pub fn parse_tape(input: &[u8]) -> Result<JsonDoc, JsonError> {
     if b.pos != input.len() || b.feed.get(b.si).is_some() {
         return Err(JsonError::new("trailing characters", b.pos));
     }
+    if b.strings.capacity() > b.strings.len() * 2 + 64 {
+        b.strings.shrink_to_fit();
+    }
     Ok(JsonDoc {
         nodes: b.nodes,
         strings: b.strings,
@@ -890,9 +915,14 @@ struct DocEntry {
     refs: std::sync::atomic::AtomicUsize,
 }
 
-static TAPE_DOCS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::BTreeMap<u32, Arc<DocEntry>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+#[derive(Default)]
+struct TapeDocs {
+    by_id: std::collections::BTreeMap<u32, Arc<DocEntry>>,
+    by_ptr: IntHashMap<usize, u32>,
+}
+
+static TAPE_DOCS: std::sync::LazyLock<std::sync::Mutex<TapeDocs>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(TapeDocs::default()));
 
 static NEXT_DOC_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -910,7 +940,7 @@ std::thread_local! {
 }
 
 pub fn tape_handle_id(handle: u64) -> u32 {
-    (handle >> 32) as u32
+    ((handle >> 32) & 0x00FF_FFFF) as u32
 }
 
 pub fn tape_handle_root(handle: u64) -> u32 {
@@ -918,7 +948,7 @@ pub fn tape_handle_root(handle: u64) -> u32 {
 }
 
 fn tape_pack(id: u32, root: u32) -> u64 {
-    ((id as u64) << 32) | root as u64
+    ((id as u64) << 32) | root as u64 | (0x54u64 << 56)
 }
 
 pub const TAPE_ID_BOUND: u32 = 0x00FF_FFFF;
@@ -944,13 +974,17 @@ fn tls_remember(id: u32, entry: &Arc<DocEntry>) {
 }
 
 pub fn tape_materialize(doc: &Arc<JsonDoc>, root: usize) -> u64 {
+    let ptr = Arc::as_ptr(doc) as usize;
     let mut docs = TAPE_DOCS.lock().unwrap_or_else(|e| e.into_inner());
-    for (id, e) in docs.iter() {
-        if Arc::ptr_eq(&e.doc, doc) {
-            e.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tls_remember(*id, e);
-            return tape_pack(*id, root as u32);
-        }
+    if let Some(&id) = docs.by_ptr.get(&ptr)
+        && let Some(e) = docs.by_id.get(&id)
+        && Arc::ptr_eq(&e.doc, doc)
+    {
+        e.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let e = e.clone();
+        drop(docs);
+        tls_remember(id, &e);
+        return tape_pack(id, root as u32);
     }
     let id = NEXT_DOC_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if !tape_id_ok(id) {
@@ -962,7 +996,9 @@ pub fn tape_materialize(doc: &Arc<JsonDoc>, root: usize) -> u64 {
         doc: doc.clone(),
         refs: std::sync::atomic::AtomicUsize::new(1),
     });
-    docs.insert(id, entry.clone());
+    docs.by_id.insert(id, entry.clone());
+    docs.by_ptr.insert(ptr, id);
+    drop(docs);
     tls_remember(id, &entry);
     tape_pack(id, root as u32)
 }
@@ -995,7 +1031,7 @@ pub fn tape_resolve(handle: u64) -> Option<TapeRef> {
         return None;
     }
     let docs = TAPE_DOCS.lock().unwrap_or_else(|e| e.into_inner());
-    let e = docs.get(&id)?.clone();
+    let e = docs.by_id.get(&id)?.clone();
     tls_remember(id, &e);
     let root = tape_handle_root(handle);
     if root as usize >= e.doc.nodes.len() {
@@ -1037,7 +1073,7 @@ pub fn tape_is_handle(handle: u64) -> bool {
     if !tape_id_ok(id) {
         return false;
     }
-    TAPE_DOCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&id)
+    TAPE_DOCS.lock().unwrap_or_else(|e| e.into_inner()).by_id.contains_key(&id)
 }
 
 pub fn tape_upgrade_get(handle: u64) -> *mut u8 {
@@ -1071,7 +1107,7 @@ pub fn tape_release(handle: u64) -> Option<*mut u8> {
     }
     let entry = {
         let docs = TAPE_DOCS.lock().unwrap_or_else(|e| e.into_inner());
-        docs.get(&id)?.clone()
+        docs.by_id.get(&id)?.clone()
     };
     if entry.refs.fetch_sub(1, std::sync::atomic::Ordering::Release) > 1 {
         return None;
@@ -1081,7 +1117,11 @@ pub fn tape_release(handle: u64) -> Option<*mut u8> {
     if entry.refs.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         return None;
     }
-    docs.remove(&id);
+    docs.by_id.remove(&id);
+    let ptr = Arc::as_ptr(&entry.doc) as usize;
+    if docs.by_ptr.get(&ptr) == Some(&id) {
+        docs.by_ptr.remove(&ptr);
+    }
     Some(
         TAPE_UPGRADED
             .lock()
@@ -1216,13 +1256,16 @@ impl<'a> Cursor<'a> {
         }
         self.pos += 1;
         let mut out = Vec::new();
+        let mut run = self.pos;
         loop {
             let c = *self.input.get(self.pos).ok_or_else(|| self.err("unterminated string"))?;
             if c == b'"' {
+                out.extend_from_slice(&self.input[run..self.pos]);
                 self.pos += 1;
                 return Ok(out);
             }
             if c == b'\\' {
+                out.extend_from_slice(&self.input[run..self.pos]);
                 self.pos += 1;
                 let e = *self.input.get(self.pos).ok_or_else(|| self.err("unterminated string"))?;
                 match e {
@@ -1258,6 +1301,7 @@ impl<'a> Cursor<'a> {
                             Some(ch) => {
                                 let mut buf = [0u8; 4];
                                 out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                run = self.pos;
                                 continue;
                             }
                             None => return Err(self.err("bad unicode escape")),
@@ -1266,11 +1310,11 @@ impl<'a> Cursor<'a> {
                     _ => return Err(self.err("bad escape")),
                 }
                 self.pos += 1;
+                run = self.pos;
             } else {
                 if c < 0x20 {
                     return Err(self.err("unescaped control character"));
                 }
-                out.push(c);
                 self.pos += 1;
             }
         }
@@ -1632,5 +1676,75 @@ mod tests {
     fn write_control_escapes_exact() {
         assert_eq!(write_doc(b"\"\\u0001\\u001f\""), "\"\\u0001\\u001f\"");
         assert_eq!(write_doc(b"\"\\b\\f\""), "\"\\b\\f\"");
+    }
+
+    #[test]
+    fn escaped_then_plain_runs() {
+        let d = parse_tape(br#"{"s":"ab\ncdefghij","u":"x\u00e9yz","q":"a\"bcd"}"#).unwrap();
+        let s = find_key(&d, 0, b"s").unwrap();
+        assert_eq!(str_at(&d, s), b"ab\ncdefghij");
+        let u = find_key(&d, 0, b"u").unwrap();
+        assert_eq!(str_at(&d, u), "x\u{00e9}yz".as_bytes());
+        let q = find_key(&d, 0, b"q").unwrap();
+        assert_eq!(str_at(&d, q), b"a\"bcd");
+        let big = format!("[\"{}\\n{}\"]", "a".repeat(5000), "b".repeat(5000));
+        let d = parse_tape(big.as_bytes()).unwrap();
+        let first = array_iter(&d.nodes, 0).next().unwrap();
+        let text = str_at(&d, first);
+        assert_eq!(text.len(), 10001);
+        assert_eq!(text[5000], b'\n');
+    }
+
+    #[test]
+    fn typed_string_runs() {
+        let fields = vec![(b"k".to_vec(), b's')];
+        let vals = parse_typed(br#"{"k":"ab\ncdef","other":1}"#, &fields).unwrap();
+        assert!(matches!(&vals[0], TypedVal::Str(v) if v == b"ab\ncdef"));
+    }
+
+    #[test]
+    fn numeric_doc_does_not_retain_string_capacity() {
+        let mut input = String::from("[");
+        for i in 0..50_000 {
+            if i > 0 {
+                input.push(',');
+            }
+            input.push_str("12345");
+        }
+        input.push(']');
+        let d = parse_tape(input.as_bytes()).unwrap();
+        assert!(d.strings.is_empty());
+        assert_eq!(d.strings.capacity(), 0);
+    }
+
+    #[test]
+    fn intern_key_rebuilds_index_without_copying_keys() {
+        let mut d = parse_tape(b"{\"alpha\":1}").unwrap();
+        d.key_index.clear();
+        assert_eq!(intern_key(&mut d, b"alpha"), 0);
+        assert_eq!(intern_key(&mut d, b"beta"), 1);
+        assert_eq!(intern_key(&mut d, b"alpha"), 0);
+        assert_eq!(d.key_ends.len(), 2);
+    }
+
+    #[test]
+    fn materialize_same_doc_reuses_id_and_release_removes_it() {
+        let d1 = Arc::new(parse_tape(b"{\"a\":1}").unwrap());
+        let h1 = tape_materialize(&d1, 0);
+        let h2 = tape_materialize(&d1, 0);
+        assert_eq!(h1, h2);
+        assert!(tape_is_handle(h1));
+        assert_eq!(tape_resolve(h1).map(|r| r.root), Some(0));
+        let d2 = Arc::new(parse_tape(b"{\"b\":2}").unwrap());
+        let h_other = tape_materialize(&d2, 0);
+        assert_ne!(tape_handle_id(h_other), tape_handle_id(h1));
+        assert!(tape_release(h1).is_none());
+        assert!(tape_release(h2).is_some());
+        assert!(!tape_is_handle(h1));
+        let h3 = tape_materialize(&d1, 0);
+        assert_ne!(tape_handle_id(h3), tape_handle_id(h1));
+        assert!(tape_resolve(h3).is_some());
+        assert!(tape_release(h3).is_some());
+        assert!(tape_release(h_other).is_some());
     }
 }

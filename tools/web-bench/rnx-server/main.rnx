@@ -1,0 +1,49 @@
+import { Env } from "@std/env";
+import { Server, ServerOptions } from "@std/webserver";
+import { Headers, Request, Response } from "@std/web";
+
+fn parsePort(text: String): Int {
+    let port = 0;
+    let i = 0;
+    while i < text.length() {
+        let code = text.charCodeAt(i);
+        if code >= 48 && code <= 57 {
+            port = port * 10 + (code - 48);
+        }
+        i = i + 1;
+    }
+    if port <= 0 {
+        return 8080;
+    }
+    return port;
+}
+
+let plaintextRes = new Response(200, "OK", Headers.fromPairs([["Content-Type", "text/plain"]]), "Hello, World!");
+let jsonRes = new Response(200, "OK", Headers.fromPairs([["Content-Type", "application/json"]]), "\{\u{22}message\u{22}:\u{22}Hello, World!\u{22}}");
+let notFoundRes = new Response(404, "Not Found", new Headers(), "");
+
+fn parseWorkers(text: String): Int {
+    let n = parsePort(text);
+    if text.length() == 0 || n == 8080 {
+        return 1;
+    }
+    return n;
+}
+
+let opts = new ServerOptions();
+opts.workers = parseWorkers(Env.get("WORKERS"));
+opts.keepAlive = true;
+opts.chunkedResponses = false;
+opts.keepAliveTimeoutMs = 120000;
+opts.maxConnections = 0;
+let server = Server.listen("127.0.0.1", parsePort(Env.get("PORT")), opts);
+let served = server.serve((req: Request): Promise<Response> => {
+    if req.url.pathname() == "/plaintext" {
+        return Promise.resolve<Response>(plaintextRes);
+    }
+    if req.url.pathname() == "/json" {
+        return Promise.resolve<Response>(jsonRes);
+    }
+    return Promise.resolve<Response>(notFoundRes);
+});
+await served;

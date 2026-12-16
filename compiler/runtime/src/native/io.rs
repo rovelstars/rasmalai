@@ -22,44 +22,134 @@ pub extern "C" fn rnx_print_i64(val: i64) {
     let _ = write!(std::io::stdout(), "{val}");
 }
 
+fn dec_u64_str(mut v: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    if v == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while v > 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    unsafe { std::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+fn dec_i64_str(v: i64, buf: &mut [u8; 20]) -> &str {
+    let neg = v < 0;
+    let mut mag = v.unsigned_abs();
+    let mut i = buf.len();
+    if mag == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while mag > 0 {
+            i -= 1;
+            buf[i] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    unsafe { std::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+struct IoFmt<'a, W: std::io::Write + ?Sized> {
+    out: &'a mut W,
+}
+
+impl<W: std::io::Write + ?Sized> core::fmt::Write for IoFmt<'_, W> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        std::io::Write::write_all(self.out, s.as_bytes()).map_err(|_| core::fmt::Error)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_print_val(bits: u64, tag: u32) {
-    let text = match tag {
-        TAG_INT => (bits as i64).to_string(),
-        TAG_UINT => bits.to_string(),
-        TAG_BOOL => (if bits != 0 { "true" } else { "false" }).to_string(),
-        TAG_FLOAT => fmt_float(f64::from_bits(bits)),
+    let mut buf = [0u8; 20];
+    let mut stdout = std::io::stdout();
+    match tag {
+        TAG_INT => {
+            let text = dec_i64_str(bits as i64, &mut buf);
+            let _ = write!(stdout, "{text}");
+        }
+        TAG_UINT => {
+            let text = dec_u64_str(bits, &mut buf);
+            let _ = write!(stdout, "{text}");
+        }
+        TAG_BOOL => {
+            let _ = write!(stdout, "{}", if bits != 0 { "true" } else { "false" });
+        }
+        TAG_FLOAT => {
+            let mut w = IoFmt { out: &mut stdout };
+            fmt_float_into(f64::from_bits(bits), &mut w);
+        }
         TAG_STR => {
             if bits == 0 {
-                "null".to_string()
+                let _ = write!(stdout, "null");
             } else {
-                String::from_utf8_lossy(str_bytes(bits as *const u8)).into_owned()
+                let text = String::from_utf8_lossy(str_bytes(bits as *const u8));
+                let _ = write!(stdout, "{text}");
             }
         }
         _ => {
             if bits == 0 {
-                "null".to_string()
+                let _ = write!(stdout, "null");
             } else if let Some(inner) = any_box_tag(bits) {
                 let payload = unsafe { rnx_any_unbox(bits) };
                 match inner {
-                    TAG_INT => (payload as i64).to_string(),
-                    TAG_UINT => payload.to_string(),
-                    TAG_BOOL => (if payload != 0 { "true" } else { "false" }).to_string(),
+                    TAG_INT => {
+                        let text = dec_i64_str(payload as i64, &mut buf);
+                        let _ = write!(stdout, "{text}");
+                    }
+                    TAG_UINT => {
+                        let text = dec_u64_str(payload, &mut buf);
+                        let _ = write!(stdout, "{text}");
+                    }
+                    TAG_BOOL => {
+                        let _ = write!(stdout, "{}", if payload != 0 { "true" } else { "false" });
+                    }
                     TAG_STR => {
                         if payload == 0 {
-                            "null".to_string()
+                            let _ = write!(stdout, "null");
                         } else {
-                            String::from_utf8_lossy(str_bytes(payload as *const u8)).into_owned()
+                            let text = String::from_utf8_lossy(str_bytes(payload as *const u8));
+                            let _ = write!(stdout, "{text}");
                         }
                     }
-                    _ => fmt_float(f64::from_bits(payload)),
+                    _ => {
+                        let mut w = IoFmt { out: &mut stdout };
+                        fmt_float_into(f64::from_bits(payload), &mut w);
+                    }
                 }
             } else {
-                super::pretty::pretty_any_colored(bits, 1)
+                let text = super::pretty::pretty_any_colored(bits, 1);
+                let _ = write!(stdout, "{text}");
             }
         }
-    };
-    let _ = write!(std::io::stdout(), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod print_val_tests {
+    use super::*;
+
+    #[test]
+    fn dec_helpers_match_to_string() {
+        let mut buf = [0u8; 20];
+        for v in [0i64, 1, -1, 42, -5, 100, -100, i64::MAX, i64::MIN, i64::MIN + 1] {
+            assert_eq!(dec_i64_str(v, &mut buf), v.to_string().as_str());
+        }
+        for v in [0u64, 1, 7, 42, 100, u64::MAX, u64::MAX - 1] {
+            assert_eq!(dec_u64_str(v, &mut buf), v.to_string().as_str());
+        }
+        assert_eq!(dec_i64_str(i64::MIN, &mut buf), "-9223372036854775808");
+        assert_eq!(dec_u64_str(u64::MAX, &mut buf), "18446744073709551615");
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -71,6 +161,23 @@ pub extern "C" fn rnx_io_warn_missing_arg() {
         std::io::stderr(),
         "rnx: format string has more `{{}}` placeholders than arguments"
     );
+}
+
+#[cfg(any(debug_assertions, rnx_panic_backtrace, test))]
+fn parse_panic_backtrace_env(env: Option<&str>) -> bool {
+    match env {
+        Some("1") | Some("true") => true,
+        Some(_) => false,
+        None => cfg!(any(debug_assertions, rnx_panic_backtrace)),
+    }
+}
+
+#[cfg(any(debug_assertions, rnx_panic_backtrace))]
+pub(crate) fn panic_backtrace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_panic_backtrace_env(std::env::var("RNX_PANIC_BACKTRACE").ok().as_deref())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -87,13 +194,8 @@ pub unsafe extern "C" fn rnx_panic(msg_ptr: *const u8, msg_len: usize) -> ! {
         super::export::export_trap(msg);
     }
     let _ = writeln!(std::io::stderr(), "rnx panic: {msg}");
-    let env_trace = std::env::var("RNX_PANIC_BACKTRACE").ok();
-    let trace_enabled = match env_trace.as_deref() {
-        Some("1") | Some("true") => true,
-        Some(_) => false,
-        None => cfg!(debug_assertions),
-    };
-    if trace_enabled {
+    #[cfg(any(debug_assertions, rnx_panic_backtrace))]
+    if panic_backtrace_enabled() {
         let trace = std::backtrace::Backtrace::capture();
         if matches!(trace.status(), std::backtrace::BacktraceStatus::Captured) {
             let _ = writeln!(std::io::stderr(), "{trace}");
@@ -202,23 +304,155 @@ pub(crate) fn file_of(handle: *mut u8) -> Option<&'static mut std::fs::File> {
     Some(unsafe { &mut *(handle as *mut std::fs::File) })
 }
 
-pub(crate) static FILE_LIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<usize>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+const FILE_SHARDS: usize = 64;
 
-fn file_is_live(handle: *mut u8) -> bool {
-    FILE_LIVE.lock().unwrap_or_else(|e| e.into_inner()).contains(&(handle as usize))
+fn file_hash(addr: usize) -> u64 {
+    let mut x = ((addr >> 4) as u64).wrapping_add(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
+    x ^ (x >> 31)
 }
 
-pub(crate) static FILE_READABLE: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<usize>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+static FILES: std::sync::LazyLock<Vec<std::sync::RwLock<IntHashMap<usize, bool>>>> =
+    std::sync::LazyLock::new(|| {
+        (0..FILE_SHARDS).map(|_| std::sync::RwLock::new(IntHashMap::default())).collect()
+    });
+
+fn file_shard(addr: usize) -> &'static std::sync::RwLock<IntHashMap<usize, bool>> {
+    &FILES[(file_hash(addr) as usize) & (FILE_SHARDS - 1)]
+}
+
+fn file_register(handle: *mut u8, readable: bool) {
+    let mut g = file_shard(handle as usize).write().unwrap_or_else(|e| e.into_inner());
+    match g.entry(handle as usize) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(readable);
+        }
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            if readable {
+                *e.get_mut() = true;
+            }
+        }
+    }
+}
+
+fn file_unregister(handle: *mut u8) -> bool {
+    file_shard(handle as usize)
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(handle as usize))
+        .is_some()
+}
+
+fn file_is_live(handle: *mut u8) -> bool {
+    file_shard(handle as usize)
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&(handle as usize))
+}
+
+fn file_is_readable(handle: *mut u8) -> bool {
+    file_shard(handle as usize)
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(handle as usize))
+        == Some(&true)
+}
 
 // Cached stdio handles (fd 0/1/2): every File.fromHandle on a standard
 // stream reuses one dup'd File with a reference count, so per-print
 // stdout()/close() pairs stop paying dup+close syscalls. The count is
 // decremented by rnx_file_close; the fd is really closed only at zero.
-pub(crate) static STDIO_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::BTreeMap<(i64, bool), (usize, usize)>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+// by_handle is the reverse of by_key so close is a direct lookup, not
+// a scan. Both maps stay in sync under the one STDIO_CACHE lock: the
+// refcount increments on dup and the removal at the final close happen
+// under that lock, so a dup racing the final close either increments a
+// live entry or misses and dups a fresh handle - it cannot resurrect
+// the handle being closed.
+#[derive(Default)]
+struct StdioCache {
+    by_key: std::collections::BTreeMap<(i64, bool), (usize, usize)>,
+    by_handle: std::collections::BTreeMap<usize, (i64, bool)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StdioCacheClose {
+    NotCached,
+    Decremented,
+    Final,
+}
+
+impl StdioCache {
+    fn dup_existing(&mut self, fd: i64, readable: bool) -> Option<usize> {
+        let entry = self.by_key.get_mut(&(fd, readable))?;
+        entry.1 += 1;
+        Some(entry.0)
+    }
+
+    fn insert_handle(&mut self, fd: i64, readable: bool, handle: usize) {
+        let key = (fd, readable);
+        if let Some((old_handle, _)) = self.by_key.get(&key)
+            && *old_handle != handle
+            && self.by_handle.get(old_handle) == Some(&key)
+        {
+            self.by_handle.remove(old_handle);
+        }
+        if let Some(old_key) = self.by_handle.get(&handle).copied()
+            && old_key != key
+            && self.by_key.get(&old_key).map(|(h, _)| *h) == Some(handle)
+        {
+            self.by_key.remove(&old_key);
+        }
+        self.by_key.insert(key, (handle, 1));
+        self.by_handle.insert(handle, key);
+    }
+
+    fn close_handle(&mut self, handle: usize) -> StdioCacheClose {
+        let Some(key) = self.by_handle.get(&handle).copied() else {
+            return StdioCacheClose::NotCached;
+        };
+        match self.by_key.get_mut(&key) {
+            Some((h, count)) if *h == handle => {
+                if *count > 1 {
+                    *count -= 1;
+                    return StdioCacheClose::Decremented;
+                }
+                self.by_key.remove(&key);
+                self.by_handle.remove(&handle);
+                StdioCacheClose::Final
+            }
+            _ => {
+                self.by_handle.remove(&handle);
+                StdioCacheClose::NotCached
+            }
+        }
+    }
+}
+
+pub(crate) static STDIO_CACHE: std::sync::LazyLock<std::sync::Mutex<StdioCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(StdioCache::default()));
+
+fn stdio_cache_dup_existing(fd: i64, readable: bool) -> Option<*mut u8> {
+    STDIO_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .dup_existing(fd, readable)
+        .map(|h| h as *mut u8)
+}
+
+fn stdio_cache_insert(fd: i64, readable: bool, handle: *mut u8) {
+    STDIO_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert_handle(fd, readable, handle as usize);
+}
+
+fn stdio_cache_close(handle: *mut u8) -> StdioCacheClose {
+    STDIO_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .close_handle(handle as usize)
+}
 
 pub fn file_open_impl(path: &str, mode: u64) -> *mut u8 {
     if matches!(mode, 1 | 2 | 3 | 4 | 5) {
@@ -235,10 +469,7 @@ pub fn file_open_impl(path: &str, mode: u64) -> *mut u8 {
     match file {
         Ok(f) => {
             let handle = Box::into_raw(Box::new(f)) as *mut u8;
-            FILE_LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(handle as usize);
-            if !matches!(mode, 1 | 2 | 4 | 5) {
-                FILE_READABLE.lock().unwrap_or_else(|e| e.into_inner()).insert(handle as usize);
-            }
+            file_register(handle, !matches!(mode, 1 | 2 | 4 | 5));
             handle
         }
         Err(_) => std::ptr::null_mut(),
@@ -255,22 +486,13 @@ pub unsafe extern "C" fn rnx_file_close(handle: *mut u8) {
     if handle.is_null() {
         return;
     }
-    {
-        let mut cache = STDIO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let hit = cache.iter_mut().find(|(_, (h, _))| *h == handle as usize).map(|(k, v)| (k.clone(), v.1));
-        if let Some((key, count)) = hit {
-            if count > 1 {
-                cache.get_mut(&key).unwrap().1 -= 1;
-                return;
-            }
-            cache.remove(&key);
-        }
-    }
-    if !FILE_LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(handle as usize)) {
+    if stdio_cache_close(handle) == StdioCacheClose::Decremented {
         return;
     }
-    FILE_READABLE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(handle as usize));
-    stdio_lock().remove(&(handle as usize));
+    if !file_unregister(handle) {
+        return;
+    }
+    stdio_write().remove(&(handle as usize));
     #[cfg(target_arch = "wasm32")]
     if is_stdio_sentinel(handle) {
         return;
@@ -296,10 +518,15 @@ pub fn file_read_impl(handle: *mut u8) -> Result<String, String> {
         Some(f) => f,
         None => return Err("readText failed: closed handle".to_string()),
     };
+    let _serial = if is_stdin_handle(handle) {
+        Some(stdin_read_serial_lock())
+    } else {
+        None
+    };
     let mut text = String::new();
     match std::io::Read::read_to_string(file, &mut text) {
         Ok(_) => {
-            if is_stdin_handle(handle) && stdin_leftover_len() > 0 {
+            if _serial.is_some() && stdin_leftover_len() > 0 {
                 let mut all = take_stdin_leftover();
                 all.extend_from_slice(text.as_bytes());
                 return Ok(String::from_utf8_lossy(&all).into_owned());
@@ -314,7 +541,7 @@ pub fn file_read_text_err_impl(handle: *mut u8) -> String {
     if handle.is_null() {
         return "readText failed: closed handle".to_string();
     }
-    if !FILE_READABLE.lock().unwrap_or_else(|e| e.into_inner()).contains(&(handle as usize)) {
+    if !file_is_readable(handle) {
         return "readText failed: handle not open for reading".to_string();
     }
     String::new()
@@ -322,30 +549,72 @@ pub fn file_read_text_err_impl(handle: *mut u8) -> String {
 
 static STDIN_LEFTOVER: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
-pub fn read_line_impl() -> String {
-    let mut left = STDIN_LEFTOVER.lock().unwrap_or_else(|e| e.into_inner());
+// Lock order is STDIN_READ_SERIAL before STDIN_LEFTOVER, never the reverse.
+// The serial lock is held across blocking fd reads; the buffer lock guards
+// only Vec operations and is released before every chunk read.
+static STDIN_READ_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn stdin_read_serial_lock() -> std::sync::MutexGuard<'static, ()> {
+    STDIN_READ_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn prefixed_line(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => {
+            let mut out = String::with_capacity(s.len() + 1);
+            out.push('L');
+            out.push_str(s);
+            out
+        }
+        Err(_) => {
+            let mut out = String::with_capacity(bytes.len() + 1);
+            out.push('L');
+            out.push_str(&String::from_utf8_lossy(bytes));
+            out
+        }
+    }
+}
+
+fn read_line_with<F>(serial: &std::sync::Mutex<()>, leftover: &std::sync::Mutex<Vec<u8>>, mut next_chunk: F) -> String
+where
+    F: FnMut(&mut [u8]) -> i64,
+{
+    let _serial = serial.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(at) = left.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = left.drain(..=at).collect();
-            let text = String::from_utf8_lossy(&line[..line.len() - 1]).into_owned();
-            return format!("L{text}");
+        {
+            let mut left = leftover.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = left.iter().position(|b| *b == b'\n') {
+                let text = prefixed_line(&left[..at]);
+                left.drain(..=at);
+                return text;
+            }
         }
         let mut chunk = [0u8; 4096];
-        let n = read_stdin_chunk(&mut chunk);
+        let n = next_chunk(&mut chunk);
         match n {
             0 => {
+                let mut left = leftover.lock().unwrap_or_else(|e| e.into_inner());
                 if left.is_empty() {
                     return "E".to_string();
                 }
-                let text = String::from_utf8_lossy(&left).into_owned();
+                let text = prefixed_line(&left);
                 left.clear();
-                return format!("L{text}");
+                return text;
             }
             -2 => continue,
             -1 => return "R".to_string(),
-            n => left.extend_from_slice(&chunk[..n as usize]),
+            n => {
+                leftover
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(&chunk[..n as usize]);
+            }
         }
     }
+}
+
+pub fn read_line_impl() -> String {
+    read_line_with(&STDIN_READ_SERIAL, &STDIN_LEFTOVER, read_stdin_chunk)
 }
 
 #[cfg(unix)]
@@ -372,16 +641,32 @@ fn read_stdin_chunk(chunk: &mut [u8]) -> i64 {
     }
 }
 
+fn take_stdin_leftover_from(leftover: &std::sync::Mutex<Vec<u8>>) -> Vec<u8> {
+    leftover.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+}
+
+fn stdin_leftover_len_in(leftover: &std::sync::Mutex<Vec<u8>>) -> usize {
+    leftover.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+fn splice_stdin_leftover_front_in(leftover: &std::sync::Mutex<Vec<u8>>, rest: Vec<u8>) {
+    leftover.lock().unwrap_or_else(|e| e.into_inner()).splice(0..0, rest);
+}
+
 fn take_stdin_leftover() -> Vec<u8> {
-    STDIN_LEFTOVER.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+    take_stdin_leftover_from(&STDIN_LEFTOVER)
 }
 
 fn stdin_leftover_len() -> usize {
-    STDIN_LEFTOVER.lock().unwrap_or_else(|e| e.into_inner()).len()
+    stdin_leftover_len_in(&STDIN_LEFTOVER)
+}
+
+fn splice_stdin_leftover_front(rest: Vec<u8>) {
+    splice_stdin_leftover_front_in(&STDIN_LEFTOVER, rest)
 }
 
 fn is_stdin_handle(handle: *mut u8) -> bool {
-    stdio_lock().get(&(handle as usize)) == Some(&0)
+    stdio_fd_of(handle) == Some(0)
 }
 
 #[unsafe(no_mangle)]
@@ -411,17 +696,19 @@ pub fn file_read_bytes_impl(fhandle: *mut u8, buf: *mut u8, off: i64, len: i64) 
     }
     let st = bytes_state(buf);
     let dst = &mut st.data[off as usize..(off + want) as usize];
-    if is_stdin_handle(fhandle) && stdin_leftover_len() > 0 {
+    let _serial = if is_stdin_handle(fhandle) {
+        Some(stdin_read_serial_lock())
+    } else {
+        None
+    };
+    if _serial.is_some() && stdin_leftover_len() > 0 {
         let left = take_stdin_leftover();
         let from_left = left.len().min(dst.len());
         dst[..from_left].copy_from_slice(&left[..from_left]);
         if from_left == dst.len() {
             let mut rest = left;
             rest.drain(..from_left);
-            STDIN_LEFTOVER
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .splice(0..0, rest);
+            splice_stdin_leftover_front(rest);
             return from_left as i64;
         }
         return match std::io::Read::read(file, &mut dst[from_left..]) {
@@ -540,18 +827,23 @@ pub unsafe extern "C" fn rnx_file_tell(handle: *mut u8) -> i64 {
     file_tell_impl(handle)
 }
 
-pub(crate) static STDIO_HANDLES: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<usize, i64>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+pub(crate) static STDIO_HANDLES: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::BTreeMap<usize, i64>>,
+> = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::BTreeMap::new()));
 
-fn stdio_lock() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<usize, i64>> {
-    STDIO_HANDLES.lock().unwrap_or_else(|e| e.into_inner())
+fn stdio_write() -> std::sync::RwLockWriteGuard<'static, std::collections::BTreeMap<usize, i64>> {
+    STDIO_HANDLES.write().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn stdio_fd_of(handle: *mut u8) -> Option<i64> {
     if handle.is_null() {
         return None;
     }
-    stdio_lock().get(&(handle as usize)).copied()
+    STDIO_HANDLES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(handle as usize))
+        .copied()
 }
 
 pub fn io_is_tty_impl(fd: i64) -> bool {
@@ -627,13 +919,8 @@ static SAVED_TERMIOS: std::sync::LazyLock<std::sync::Mutex<std::collections::BTr
 
 #[cfg(unix)]
 fn restore_all_raw_modes() {
-    let saved: Vec<(i32, libc::termios)> = match SAVED_TERMIOS.lock() {
-        Ok(mut g) => {
-            let out: Vec<(i32, libc::termios)> =
-                g.iter().map(|(fd, tio)| (*fd, tio.clone())).collect();
-            g.clear();
-            out
-        }
+    let saved = match SAVED_TERMIOS.lock() {
+        Ok(mut g) => std::mem::take(&mut *g),
         Err(_) => return,
     };
     for (fd, tio) in saved {
@@ -847,12 +1134,10 @@ pub fn file_from_handle_impl(fd: i64, readable: bool, _writable: bool) -> *mut u
     }
     #[cfg(unix)]
     {
-        if fd <= 2 {
-            let mut cache = STDIO_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.get_mut(&(fd, readable)) {
-                entry.1 += 1;
-                return entry.0 as *mut u8;
-            }
+        if fd <= 2
+            && let Some(handle) = stdio_cache_dup_existing(fd, readable)
+        {
+            return handle;
         }
         use std::os::fd::FromRawFd;
         let duped = unsafe { libc::dup(fd as libc::c_int) };
@@ -861,13 +1146,10 @@ pub fn file_from_handle_impl(fd: i64, readable: bool, _writable: bool) -> *mut u
         }
         let file = unsafe { std::fs::File::from_raw_fd(duped) };
         let handle = Box::into_raw(Box::new(file)) as *mut u8;
-        FILE_LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(handle as usize);
-        if readable {
-            FILE_READABLE.lock().unwrap_or_else(|e| e.into_inner()).insert(handle as usize);
-        }
-        stdio_lock().insert(handle as usize, fd);
+        file_register(handle, readable);
+        stdio_write().insert(handle as usize, fd);
         if fd <= 2 {
-            STDIO_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert((fd, readable), (handle as usize, 1));
+            stdio_cache_insert(fd, readable, handle);
         }
         handle
     }
@@ -884,11 +1166,8 @@ pub fn file_from_handle_impl(fd: i64, readable: bool, _writable: bool) -> *mut u
         }
         let file = unsafe { std::fs::File::from_raw_handle(os_handle as *mut std::ffi::c_void) };
         let handle = Box::into_raw(Box::new(file)) as *mut u8;
-        FILE_LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(handle as usize);
-        if readable {
-            FILE_READABLE.lock().unwrap_or_else(|e| e.into_inner()).insert(handle as usize);
-        }
-        stdio_lock().insert(handle as usize, fd);
+        file_register(handle, readable);
+        stdio_write().insert(handle as usize, fd);
         handle
     }
     #[cfg(target_arch = "wasm32")]
@@ -898,11 +1177,8 @@ pub fn file_from_handle_impl(fd: i64, readable: bool, _writable: bool) -> *mut u
             return std::ptr::null_mut();
         }
         let handle = stdio_sentinel(fd);
-        FILE_LIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(handle as usize);
-        if readable {
-            FILE_READABLE.lock().unwrap_or_else(|e| e.into_inner()).insert(handle as usize);
-        }
-        stdio_lock().insert(handle as usize, fd);
+        file_register(handle, readable);
+        stdio_write().insert(handle as usize, fd);
         return handle;
     }
     #[cfg(not(any(unix, windows, target_arch = "wasm32")))]
@@ -1017,15 +1293,24 @@ pub(crate) fn is_protected_path(path: &str) -> bool {
             return true;
         }
     }
-    let comps: Vec<String> = abs
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    let has = |n: &str| comps.iter().any(|c| c.eq_ignore_ascii_case(n));
-    if has(".git") || has(".rnx") {
+    let mut has_git = false;
+    let mut has_rnx = false;
+    let mut has_target = false;
+    for c in abs.components() {
+        if let Some(s) = c.as_os_str().to_str() {
+            if s.eq_ignore_ascii_case(".git") {
+                has_git = true;
+            } else if s.eq_ignore_ascii_case(".rnx") {
+                has_rnx = true;
+            } else if s.eq_ignore_ascii_case("target") {
+                has_target = true;
+            }
+        }
+    }
+    if has_git || has_rnx {
         return true;
     }
-    if has("target") {
+    if has_target {
         let parent = abs.parent().unwrap_or(abs.as_path());
         if has_manifest_above(parent) {
             return true;
@@ -1137,7 +1422,8 @@ pub(crate) fn child_lock(
     }
 }
 
-pub(crate) struct ChildEntry {
+pub(crate) struct ChildEntryInner {
+    pid: u32,
     child: Option<ChildShared>,
     stdin: Option<std::process::ChildStdin>,
     stdout: Option<std::process::ChildStdout>,
@@ -1149,16 +1435,22 @@ pub(crate) struct ChildEntry {
     err_taken: bool,
 }
 
+pub(crate) struct ChildEntry {
+    inner: std::sync::Mutex<ChildEntryInner>,
+}
+
+pub(crate) type ChildEntryShared = std::sync::Arc<ChildEntry>;
+
 pub(crate) struct ChildTable {
     next: i64,
-    map: std::collections::HashMap<i64, ChildEntry>,
+    map: IntHashMap<i64, ChildEntryShared>,
 }
 
 pub(crate) static CHILD_TABLE: std::sync::OnceLock<std::sync::Mutex<ChildTable>> = std::sync::OnceLock::new();
 
 pub(crate) fn child_table() -> &'static std::sync::Mutex<ChildTable> {
     CHILD_TABLE.get_or_init(|| {
-        std::sync::Mutex::new(ChildTable { next: 1, map: std::collections::HashMap::new() })
+        std::sync::Mutex::new(ChildTable { next: 1, map: IntHashMap::default() })
     })
 }
 
@@ -1167,6 +1459,20 @@ pub(crate) fn child_table_lock() -> std::sync::MutexGuard<'static, ChildTable> {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     }
+}
+
+pub(crate) fn child_entry_lock(
+    entry: &ChildEntry,
+) -> std::sync::MutexGuard<'_, ChildEntryInner> {
+    match entry.inner.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+pub(crate) fn child_entry_snapshot(handle: i64) -> Option<ChildEntryShared> {
+    let table = child_table_lock();
+    table.map.get(&handle).cloned()
 }
 
 pub(crate) fn process_panic(msg: &str) -> ! {
@@ -1259,7 +1565,7 @@ pub(crate) fn spawn_allowed(cmd: &str) -> bool {
 
 pub(crate) fn s401_trap(cmd: &str) -> ! {
     let msg = format!(
-        "panic [S401]: Unapproved Child Process\n  Attempted to spawn `{cmd}` without a covering `sys:exec` grant.\n  Approve the binary in Project.deplock or run without `--locked`."
+        "panic [S401]: Unapproved Child Process\n  Attempted to spawn `{cmd}` without a covering `process:spawn` grant.\n  Approve the binary in Project.deplock or run without `--locked`."
     );
     if super::export::export_depth() > 0 {
         super::export::export_trap(msg);
@@ -1303,17 +1609,21 @@ pub fn process_spawn_impl(
         Ok(c) => c,
         Err(e) => process_panic(&format!("process spawn failed for `{cmd}`: {e}")),
     };
-    let entry = ChildEntry {
-        stdin: child.stdin.take(),
-        stdout: child.stdout.take(),
-        stderr: child.stderr.take(),
-        child: Some(std::sync::Arc::new(std::sync::Mutex::new(child))),
-        code: None,
-        out: Vec::new(),
-        err: Vec::new(),
-        out_taken: false,
-        err_taken: false,
-    };
+    let pid = child.id();
+    let entry = std::sync::Arc::new(ChildEntry {
+        inner: std::sync::Mutex::new(ChildEntryInner {
+            pid,
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            child: Some(std::sync::Arc::new(std::sync::Mutex::new(child))),
+            code: None,
+            out: Vec::new(),
+            err: Vec::new(),
+            out_taken: false,
+            err_taken: false,
+        }),
+    });
     let mut table = child_table_lock();
     let handle = table.next;
     table.next += 1;
@@ -1335,62 +1645,64 @@ pub(crate) fn exit_code_of(status: &std::process::ExitStatus) -> i64 {
     -1
 }
 
-pub(crate) fn reap_locked(table: &mut ChildTable, handle: i64, status: std::process::ExitStatus) -> i64 {
+pub(crate) fn reap_entry(entry: &ChildEntry, status: std::process::ExitStatus) -> i64 {
     let code = exit_code_of(&status);
-    if let Some(entry) = table.map.get_mut(&handle) {
-        entry.child = None;
-        entry.code = Some(code);
-    }
+    let mut inner = child_entry_lock(entry);
+    inner.child = None;
+    inner.code = Some(code);
     code
 }
 
 pub fn process_wait_impl(handle: i64) -> i64 {
-    let child_arc = {
-        let mut table = child_table_lock();
-        let Some(entry) = table.map.get_mut(&handle) else {
-            return -1;
-        };
-        if let Some(code) = entry.code {
+    let Some(entry) = child_entry_snapshot(handle) else {
+        return -1;
+    };
+    let (child_arc, stdin) = {
+        let mut inner = child_entry_lock(&entry);
+        if let Some(code) = inner.code {
             return code;
         }
-        let Some(child) = entry.child.clone() else {
+        let Some(child) = inner.child.clone() else {
             return -1;
         };
-        drop(entry.stdin.take());
-        child
+        let stdin = inner.stdin.take();
+        (child, stdin)
     };
+    drop(stdin);
     let result = child_lock(&child_arc).wait();
     match result {
         Ok(status) => {
-            let mut table = child_table_lock();
-            if let Some(entry) = table.map.get_mut(&handle) {
-                drop(entry.stdout.take());
-                drop(entry.stderr.take());
-            }
-            reap_locked(&mut table, handle, status)
+            let (stdout, stderr) = {
+                let mut inner = child_entry_lock(&entry);
+                (inner.stdout.take(), inner.stderr.take())
+            };
+            drop(stdout);
+            drop(stderr);
+            reap_entry(&entry, status)
         }
         Err(_) => -1,
     }
 }
 
 pub fn process_try_wait_impl(handle: i64) -> i64 {
-    let mut table = child_table_lock();
-    let entry = match table.map.get_mut(&handle) {
-        Some(e) => e,
-        None => return -1,
+    let Some(entry) = child_entry_snapshot(handle) else {
+        return -1;
     };
-    if let Some(code) = entry.code {
-        return code;
+    let child_arc = {
+        let inner = child_entry_lock(&entry);
+        if let Some(code) = inner.code {
+            return code;
+        }
+        let Some(child) = inner.child.clone() else {
+            return -1;
+        };
+        child
+    };
+    match child_lock(&child_arc).try_wait() {
+        Ok(Some(s)) => reap_entry(&entry, s),
+        Ok(None) => -1,
+        Err(_) => -1,
     }
-    let status = match entry.child.as_ref() {
-        Some(child) => match child_lock(child).try_wait() {
-            Ok(Some(s)) => s,
-            Ok(None) => return -1,
-            Err(_) => return -1,
-        },
-        None => return -1,
-    };
-    reap_locked(&mut table, handle, status)
 }
 
 #[cfg(unix)]
@@ -1399,13 +1711,18 @@ unsafe extern "C" {
 }
 
 pub fn process_kill_impl(handle: i64, sig: i64) -> i64 {
-    let pid: Option<u32> = child_table_lock().map.get(&handle).and_then(|e| e.child.as_ref()).map(|c| child_lock(c).id());
-    let pid = match pid {
-        Some(p) => p,
-        None => return 0,
+    let Some(entry) = child_entry_snapshot(handle) else {
+        return 0;
     };
     #[cfg(unix)]
     {
+        let pid = {
+            let inner = child_entry_lock(&entry);
+            if inner.code.is_some() || inner.child.is_none() {
+                return 0;
+            }
+            inner.pid
+        };
         if unsafe { kill(pid as i32, sig as i32) } == 0 {
             return 1;
         }
@@ -1414,30 +1731,48 @@ pub fn process_kill_impl(handle: i64, sig: i64) -> i64 {
     #[cfg(not(unix))]
     {
         let _ = sig;
-        let mut table = child_table_lock();
-        match table.map.get(&handle).and_then(|e| e.child.as_ref()) {
-            Some(child) => match child_lock(child).kill() {
-                Ok(()) => 1,
-                Err(_) => 0,
-            },
-            None => 0,
+        let child_arc = {
+            let inner = child_entry_lock(&entry);
+            if inner.code.is_some() {
+                return 0;
+            }
+            let Some(child) = inner.child.clone() else {
+                return 0;
+            };
+            child
+        };
+        match child_lock(&child_arc).kill() {
+            Ok(()) => 1,
+            Err(_) => 0,
         }
     }
 }
 
 pub fn process_forget_impl(handle: i64) {
-    child_table_lock().map.remove(&handle);
+    let removed = {
+        let mut table = child_table_lock();
+        table.map.remove(&handle)
+    };
+    drop(removed);
 }
 
 pub fn process_pid_of_impl(handle: i64) -> i64 {
-    match child_table_lock().map.get(&handle).and_then(|e| e.child.as_ref()) {
-        Some(child) => child_lock(child).id() as i64,
-        None => 0,
+    let Some(entry) = child_entry_snapshot(handle) else {
+        return 0;
+    };
+    let inner = child_entry_lock(&entry);
+    if inner.child.is_none() {
+        0
+    } else {
+        inner.pid as i64
     }
 }
 
 pub fn process_exit_code_impl(handle: i64) -> i64 {
-    match child_table_lock().map.get(&handle).and_then(|e| e.code) {
+    let Some(entry) = child_entry_snapshot(handle) else {
+        return -1;
+    };
+    match child_entry_lock(&entry).code {
         Some(code) => code,
         None => -1,
     }
@@ -1460,18 +1795,30 @@ pub fn process_write_stdin_impl(handle: i64, buf: *mut u8, off: i64, len: i64) -
     if want == 0 {
         return 0;
     }
-    let data = bytes_state(buf).data[start..start + want].to_vec();
-    let mut stdin = match child_table_lock().map.get_mut(&handle).and_then(|e| e.stdin.take()) {
-        Some(s) => s,
-        None => return -1,
+    let Some(entry) = child_entry_snapshot(handle) else {
+        return -1;
     };
-    let result = match std::io::Write::write(&mut stdin, &data) {
+    let mut stdin = {
+        let mut inner = child_entry_lock(&entry);
+        match inner.stdin.take() {
+            Some(s) => s,
+            None => return -1,
+        }
+    };
+    let result = match std::io::Write::write(&mut stdin, &bytes_state(buf).data[start..start + want]) {
         Ok(n) => n as i64,
         Err(_) => -1,
     };
-    child_table_lock().map.get_mut(&handle).map(|e| {
-        e.stdin = Some(stdin);
-    });
+    let leftover = {
+        let mut inner = child_entry_lock(&entry);
+        if inner.stdin.is_none() {
+            inner.stdin = Some(stdin);
+            None
+        } else {
+            Some(stdin)
+        }
+    };
+    drop(leftover);
     result
 }
 
@@ -1484,18 +1831,17 @@ pub fn process_read_pipe_impl(handle: i64, stream: i64, buf: *mut u8, off: i64, 
         Out(std::process::ChildStdout),
         Err(std::process::ChildStderr),
     }
-    let mut table = child_table_lock();
-    let taken = match table.map.get_mut(&handle) {
-        Some(entry) => {
-            if stream == 2 {
-                entry.stderr.take().map(Taken::Err)
-            } else {
-                entry.stdout.take().map(Taken::Out)
-            }
-        }
-        None => None,
+    let Some(entry) = child_entry_snapshot(handle) else {
+        return -1;
     };
-    drop(table);
+    let taken = {
+        let mut inner = child_entry_lock(&entry);
+        if stream == 2 {
+            inner.stderr.take().map(Taken::Err)
+        } else {
+            inner.stdout.take().map(Taken::Out)
+        }
+    };
     let mut taken = match taken {
         Some(t) => t,
         None => return -1,
@@ -1509,39 +1855,66 @@ pub fn process_read_pipe_impl(handle: i64, stream: i64, buf: *mut u8, off: i64, 
         Ok(n) => n as i64,
         Err(_) => -1,
     };
-    let mut table = child_table_lock();
-    if let Some(entry) = table.map.get_mut(&handle) {
+    let leftover = {
+        let mut inner = child_entry_lock(&entry);
         match taken {
-            Taken::Out(p) => entry.stdout = Some(p),
-            Taken::Err(p) => entry.stderr = Some(p),
+            Taken::Out(p) => {
+                if inner.stdout.is_none() {
+                    inner.stdout = Some(p);
+                    None
+                } else {
+                    Some(Taken::Out(p))
+                }
+            }
+            Taken::Err(p) => {
+                if inner.stderr.is_none() {
+                    inner.stderr = Some(p);
+                    None
+                } else {
+                    Some(Taken::Err(p))
+                }
+            }
         }
-    }
+    };
+    drop(leftover);
     result
 }
 
 pub fn process_close_stdin_impl(handle: i64) {
-    let mut table = child_table_lock();
-    if let Some(entry) = table.map.get_mut(&handle) {
-        drop(entry.stdin.take());
-    }
+    let Some(entry) = child_entry_snapshot(handle) else {
+        return;
+    };
+    let stdin = {
+        let mut inner = child_entry_lock(&entry);
+        inner.stdin.take()
+    };
+    drop(stdin);
 }
 
 pub fn process_take_pipe_impl(handle: i64, stream: i64) -> i64 {
-    let mut table = child_table_lock();
-    let entry = match table.map.get_mut(&handle) {
-        Some(e) => e,
-        None => return 0,
+    let Some(entry) = child_entry_snapshot(handle) else {
+        return 0;
     };
-    let (taken, bytes) = if stream == 2 {
-        (&mut entry.err_taken, std::mem::take(&mut entry.err))
+    let mut inner = child_entry_lock(&entry);
+    let already_taken = if stream == 2 {
+        inner.err_taken
     } else {
-        (&mut entry.out_taken, std::mem::take(&mut entry.out))
+        inner.out_taken
     };
-    if *taken {
+    if already_taken {
         return 0;
     }
-    *taken = true;
-    let boxed = Box::new(ByteBufferState { data: bytes });
+    if stream == 2 {
+        inner.err_taken = true;
+    } else {
+        inner.out_taken = true;
+    }
+    let bytes = if stream == 2 {
+        std::mem::take(&mut inner.err)
+    } else {
+        std::mem::take(&mut inner.out)
+    };
+    let boxed = Box::new(ByteBufferState::from_owned_vec(bytes));
     Box::into_raw(boxed) as usize as i64
 }
 
@@ -1557,14 +1930,13 @@ pub fn process_run_impl(
     let handle = process_spawn_impl(cmd, args, cwd, env_pairs, si, so, se);
     process_close_stdin_impl(handle);
     {
-        let mut table = child_table_lock();
-        let entry = match table.map.get_mut(&handle) {
-            Some(e) => e,
-            None => return handle,
+        let Some(entry) = child_entry_snapshot(handle) else {
+            return handle;
         };
-        let mut out_pipe = entry.stdout.take();
-        let mut err_pipe = entry.stderr.take();
-        drop(table);
+        let (mut out_pipe, mut err_pipe) = {
+            let mut inner = child_entry_lock(&entry);
+            (inner.stdout.take(), inner.stderr.take())
+        };
         std::thread::scope(|scope| {
             let out_thread = scope.spawn(move || {
                 let mut buf = Vec::new();
@@ -1578,11 +1950,9 @@ pub fn process_run_impl(
                 let _ = std::io::Read::read_to_end(pipe, &mut err_buf);
             }
             let out_buf = out_thread.join().unwrap_or_default();
-            let mut table = child_table_lock();
-            if let Some(entry) = table.map.get_mut(&handle) {
-                entry.out = out_buf;
-                entry.err = err_buf;
-            }
+            let mut inner = child_entry_lock(&entry);
+            inner.out = out_buf;
+            inner.err = err_buf;
         });
     }
     process_wait_impl(handle);
@@ -1641,9 +2011,9 @@ pub unsafe extern "C" fn rnx_os_hostname() -> *mut u8 {
         return alloc_str(&host);
     }
     if let Ok(text) = std::fs::read_to_string("/etc/hostname") {
-        let trimmed = text.trim().to_string();
+        let trimmed = text.trim();
         if !trimmed.is_empty() {
-            return alloc_str(&trimmed);
+            return alloc_str(trimmed);
         }
     }
     let win = os_string("COMPUTERNAME");
@@ -1813,6 +2183,17 @@ mod io_tests {
     }
 
     #[test]
+    fn panic_backtrace_env_parsing() {
+        assert!(parse_panic_backtrace_env(Some("1")));
+        assert!(parse_panic_backtrace_env(Some("true")));
+        assert!(!parse_panic_backtrace_env(Some("0")));
+        assert!(!parse_panic_backtrace_env(Some("false")));
+        assert!(!parse_panic_backtrace_env(Some("yes")));
+        assert!(!parse_panic_backtrace_env(Some("")));
+        assert_eq!(parse_panic_backtrace_env(None), cfg!(any(debug_assertions, rnx_panic_backtrace)));
+    }
+
+    #[test]
     fn file_write_read_remove_roundtrip() {
         let dir = scratch_dir("test");
         let path = dir.join("t.txt");
@@ -1914,6 +2295,526 @@ mod io_tests {
             rnx_file_close(w);
             rnx_file_close(w);
         }
+    }
+
+    #[test]
+    fn sharded_files_parallel_balance() {
+        const THREADS: usize = 8;
+        const ITERS: usize = 400;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                s.spawn(move || {
+                    for i in 0..ITERS {
+                        let addr = 0x7300_0000_0000usize + t * 0x10_0000 + i * 16;
+                        let handle = addr as *mut u8;
+                        assert!(std::ptr::eq(file_shard(addr), &FILES[(file_hash(addr) as usize) & (FILE_SHARDS - 1)]));
+                        file_register(handle, false);
+                        assert!(file_is_live(handle));
+                        assert!(!file_is_readable(handle));
+                        file_register(handle, true);
+                        assert!(file_is_readable(handle));
+                        file_register(handle, false);
+                        assert!(file_is_readable(handle));
+                        assert!(file_unregister(handle));
+                        assert!(!file_is_live(handle));
+                        assert!(!file_is_readable(handle));
+                        assert!(!file_unregister(handle));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn stdio_handles_parallel_balance() {
+        const THREADS: usize = 8;
+        const ITERS: usize = 400;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                s.spawn(move || {
+                    for i in 0..ITERS {
+                        let addr = 0x7400_0000_0000usize + t * 0x10_0000 + i * 16;
+                        let handle = addr as *mut u8;
+                        let fd = (i % 3) as i64;
+                        stdio_write().insert(addr, fd);
+                        assert_eq!(stdio_fd_of(handle), Some(fd));
+                        assert_eq!(is_stdin_handle(handle), fd == 0);
+                        stdio_write().remove(&addr);
+                        assert_eq!(stdio_fd_of(handle), None);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn stdio_cache_refcount_lifecycle() {
+        let mut cache = StdioCache::default();
+        let handle = 0x7700_0000_0001usize;
+        let other = 0x7700_0000_0002usize;
+        assert_eq!(cache.dup_existing(1, false), None);
+        assert_eq!(cache.close_handle(handle), StdioCacheClose::NotCached);
+        cache.insert_handle(1, false, handle);
+        cache.insert_handle(2, false, other);
+        assert_eq!(cache.dup_existing(1, false), Some(handle));
+        assert_eq!(cache.close_handle(handle), StdioCacheClose::Decremented);
+        assert_eq!(cache.dup_existing(1, false), Some(handle));
+        assert_eq!(cache.close_handle(handle), StdioCacheClose::Decremented);
+        assert_eq!(cache.close_handle(handle), StdioCacheClose::Final);
+        assert_eq!(cache.close_handle(handle), StdioCacheClose::NotCached);
+        assert_eq!(cache.dup_existing(1, false), None);
+        assert_eq!(cache.dup_existing(2, false), Some(other));
+        assert_eq!(cache.close_handle(other), StdioCacheClose::Decremented);
+        assert_eq!(cache.close_handle(other), StdioCacheClose::Final);
+    }
+
+    #[test]
+    fn stdio_cache_overwrite_drops_reverse_index() {
+        let mut cache = StdioCache::default();
+        let first = 0x7700_0000_0011usize;
+        let second = 0x7700_0000_0012usize;
+        cache.insert_handle(1, false, first);
+        cache.insert_handle(1, false, second);
+        assert_eq!(cache.close_handle(first), StdioCacheClose::NotCached);
+        assert_eq!(cache.dup_existing(1, false), Some(second));
+        assert_eq!(cache.close_handle(second), StdioCacheClose::Decremented);
+        assert_eq!(cache.close_handle(second), StdioCacheClose::Final);
+        cache.insert_handle(1, false, first);
+        cache.insert_handle(2, false, first);
+        assert_eq!(cache.dup_existing(1, false), None);
+        assert_eq!(cache.dup_existing(2, false), Some(first));
+        assert_eq!(cache.close_handle(first), StdioCacheClose::Decremented);
+        assert_eq!(cache.close_handle(first), StdioCacheClose::Final);
+    }
+
+    #[test]
+    fn stdio_cache_global_helpers_parallel_balance() {
+        const THREADS: usize = 8;
+        const ITERS: usize = 400;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                s.spawn(move || {
+                    let fd = 100 + t as i64;
+                    for i in 0..ITERS {
+                        let handle = (0x7800_0000_0000usize + t * 0x10_0000 + i * 16) as *mut u8;
+                        stdio_cache_insert(fd, false, handle);
+                        assert_eq!(stdio_cache_dup_existing(fd, false), Some(handle));
+                        assert_eq!(stdio_cache_close(handle), StdioCacheClose::Decremented);
+                        assert_eq!(stdio_cache_close(handle), StdioCacheClose::Final);
+                        assert_eq!(stdio_cache_close(handle), StdioCacheClose::NotCached);
+                        assert_eq!(stdio_cache_dup_existing(fd, false), None);
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    struct ChildCleanup(i64);
+
+    #[cfg(unix)]
+    impl Drop for ChildCleanup {
+        fn drop(&mut self) {
+            process_kill_impl(self.0, 9);
+            process_wait_impl(self.0);
+            process_forget_impl(self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_try_wait_wait_cache_and_forget() {
+        let h = process_spawn_impl("echo", &["child_cache".to_string()], "", &[], 2, 1, 2);
+        let _cleanup = ChildCleanup(h);
+        assert!(h > 0);
+        assert!(process_pid_of_impl(h) > 0);
+        let mut code = -1;
+        for _ in 0..5000 {
+            code = process_try_wait_impl(h);
+            if code != -1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(code, 0);
+        assert_eq!(process_try_wait_impl(h), 0);
+        assert_eq!(process_wait_impl(h), 0);
+        assert_eq!(process_exit_code_impl(h), 0);
+        assert_eq!(process_pid_of_impl(h), 0);
+        assert_eq!(process_kill_impl(h, 9), 0);
+        process_forget_impl(h);
+        assert_eq!(process_pid_of_impl(h), 0);
+        assert_eq!(process_exit_code_impl(h), -1);
+        assert_eq!(process_wait_impl(h), -1);
+        assert_eq!(process_try_wait_impl(h), -1);
+        assert_eq!(process_kill_impl(h, 9), 0);
+        process_forget_impl(h);
+        let h2 = process_spawn_impl("echo", &["child_next".to_string()], "", &[], 2, 2, 2);
+        let _cleanup2 = ChildCleanup(h2);
+        assert!(h2 > h);
+        assert_eq!(process_wait_impl(h2), 0);
+        process_forget_impl(h2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_kill_sleep_then_cached_wait() {
+        let h = process_spawn_impl("sleep", &["5".to_string()], "", &[], 2, 2, 2);
+        let _cleanup = ChildCleanup(h);
+        assert!(h > 0);
+        assert!(process_pid_of_impl(h) > 0);
+        assert_eq!(process_try_wait_impl(h), -1);
+        assert_eq!(process_exit_code_impl(h), -1);
+        assert_eq!(process_kill_impl(h, 9), 1);
+        assert_eq!(process_wait_impl(h), 137);
+        assert_eq!(process_try_wait_impl(h), 137);
+        assert_eq!(process_wait_impl(h), 137);
+        assert_eq!(process_exit_code_impl(h), 137);
+        assert_eq!(process_pid_of_impl(h), 0);
+        assert_eq!(process_kill_impl(h, 9), 0);
+        process_forget_impl(h);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_wait_does_not_block_other_children() {
+        let a = process_spawn_impl("sleep", &["5".to_string()], "", &[], 2, 2, 2);
+        let _cleanup_a = ChildCleanup(a);
+        let (tx, rx) = std::sync::mpsc::channel::<i64>();
+        std::thread::spawn(move || {
+            let code = process_wait_impl(a);
+            let _ = tx.send(code);
+        });
+        let b = process_spawn_impl("echo", &["other_child".to_string()], "", &[], 2, 2, 2);
+        let _cleanup_b = ChildCleanup(b);
+        assert_eq!(process_wait_impl(b), 0);
+        process_forget_impl(b);
+        let c = process_spawn_impl("sleep", &["5".to_string()], "", &[], 2, 2, 2);
+        let _cleanup_c = ChildCleanup(c);
+        assert_eq!(process_kill_impl(c, 9), 1);
+        assert_eq!(process_wait_impl(c), 137);
+        process_forget_impl(c);
+        assert_eq!(process_kill_impl(a, 9), 1);
+        let code = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("wait thread did not finish");
+        assert_eq!(code, 137);
+        assert_eq!(process_exit_code_impl(a), 137);
+        process_forget_impl(a);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_same_child_wait_kill_try_wait_race() {
+        let h = process_spawn_impl("sleep", &["5".to_string()], "", &[], 2, 2, 2);
+        let _cleanup = ChildCleanup(h);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(move || process_wait_impl(h));
+            let killer = s.spawn(move || {
+                let mut results = Vec::new();
+                for _ in 0..100 {
+                    results.push(process_kill_impl(h, 9));
+                    std::thread::yield_now();
+                }
+                results
+            });
+            let tryer = s.spawn(move || {
+                let mut results = Vec::new();
+                for _ in 0..100 {
+                    results.push(process_try_wait_impl(h));
+                    std::thread::yield_now();
+                }
+                results
+            });
+            let code = waiter.join().expect("waiter panicked");
+            let kills = killer.join().expect("killer panicked");
+            let tries = tryer.join().expect("try_wait panicked");
+            assert_eq!(code, 137);
+            assert!(kills.iter().any(|r| *r == 1));
+            assert!(kills.iter().all(|r| *r == 0 || *r == 1));
+            assert!(tries.iter().all(|r| *r == -1 || *r == 137));
+        });
+        assert_eq!(process_exit_code_impl(h), 137);
+        assert_eq!(process_try_wait_impl(h), 137);
+        assert_eq!(process_wait_impl(h), 137);
+        process_forget_impl(h);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_distinct_children_concurrent_kill_wait() {
+        const N: usize = 8;
+        let mut handles = Vec::new();
+        let mut cleanups = Vec::new();
+        for _ in 0..N {
+            let h = process_spawn_impl("sleep", &["5".to_string()], "", &[], 2, 2, 2);
+            assert!(h > 0);
+            handles.push(h);
+            cleanups.push(ChildCleanup(h));
+        }
+        std::thread::scope(|s| {
+            for h in &handles {
+                let h = *h;
+                s.spawn(move || {
+                    assert_eq!(process_kill_impl(h, 9), 1);
+                    assert_eq!(process_wait_impl(h), 137);
+                    assert_eq!(process_exit_code_impl(h), 137);
+                });
+            }
+        });
+        for h in &handles {
+            process_forget_impl(*h);
+        }
+        drop(cleanups);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_pipe_write_read_close() {
+        use crate::native::collections::{bytes_alloc_impl, bytes_free_impl, bytes_state};
+        let h = process_spawn_impl("cat", &[], "", &[], 1, 1, 2);
+        let _cleanup = ChildCleanup(h);
+        let wbuf = bytes_alloc_impl(5);
+        bytes_state(wbuf).data.copy_from_slice(b"ping\n");
+        assert_eq!(process_write_stdin_impl(h, wbuf, 0, 5), 5);
+        bytes_free_impl(wbuf);
+        process_close_stdin_impl(h);
+        process_close_stdin_impl(h);
+        let rbuf = bytes_alloc_impl(64);
+        let mut collected = Vec::new();
+        for _ in 0..100 {
+            let n = process_read_pipe_impl(h, 1, rbuf, 0, 64);
+            assert!(n >= 0, "{n}");
+            if n == 0 {
+                break;
+            }
+            collected.extend_from_slice(&bytes_state(rbuf).data[..n as usize]);
+        }
+        assert_eq!(collected, b"ping\n");
+        assert_eq!(process_wait_impl(h), 0);
+        assert_eq!(process_read_pipe_impl(h, 1, rbuf, 0, 64), -1);
+        bytes_free_impl(rbuf);
+        process_forget_impl(h);
+    }
+
+    enum ChunkStep {
+        Bytes(Vec<u8>),
+        Retry,
+        Error,
+    }
+
+    struct ScriptedChunks {
+        steps: std::collections::VecDeque<ChunkStep>,
+        rest: Vec<u8>,
+        max_step: usize,
+    }
+
+    impl ScriptedChunks {
+        fn new(steps: Vec<ChunkStep>, max_step: usize) -> Self {
+            ScriptedChunks { steps: steps.into(), rest: Vec::new(), max_step }
+        }
+
+        fn next_chunk(&mut self, buf: &mut [u8]) -> i64 {
+            if self.rest.is_empty() {
+                match self.steps.pop_front() {
+                    None => return 0,
+                    Some(ChunkStep::Retry) => return -2,
+                    Some(ChunkStep::Error) => return -1,
+                    Some(ChunkStep::Bytes(bytes)) => self.rest = bytes,
+                }
+            }
+            let n = self.rest.len().min(buf.len()).min(self.max_step.max(1));
+            buf[..n].copy_from_slice(&self.rest[..n]);
+            self.rest.drain(..n);
+            n as i64
+        }
+    }
+
+    fn scripted_reader(
+        script: &std::sync::Mutex<ScriptedChunks>,
+    ) -> impl FnMut(&mut [u8]) -> i64 + '_ {
+        move |buf: &mut [u8]| script.lock().unwrap_or_else(|e| e.into_inner()).next_chunk(buf)
+    }
+
+    #[test]
+    fn read_line_splits_chunks_mid_line_and_eof_without_newline() {
+        let serial = std::sync::Mutex::new(());
+        let leftover = std::sync::Mutex::new(Vec::new());
+        let script = std::sync::Mutex::new(ScriptedChunks::new(
+            vec![
+                ChunkStep::Bytes(b"hel".to_vec()),
+                ChunkStep::Bytes(b"lo\nwor".to_vec()),
+                ChunkStep::Bytes(b"ld\npartial".to_vec()),
+            ],
+            4096,
+        ));
+        assert_eq!(read_line_with(&serial, &leftover, scripted_reader(&script)), "Lhello");
+        assert_eq!(stdin_leftover_len_in(&leftover), 3);
+        assert_eq!(read_line_with(&serial, &leftover, scripted_reader(&script)), "Lworld");
+        assert_eq!(read_line_with(&serial, &leftover, scripted_reader(&script)), "Lpartial");
+        assert_eq!(stdin_leftover_len_in(&leftover), 0);
+        assert_eq!(read_line_with(&serial, &leftover, scripted_reader(&script)), "E");
+    }
+
+    #[test]
+    fn read_line_retry_error_nul_and_long_line() {
+        let serial = std::sync::Mutex::new(());
+        let leftover = std::sync::Mutex::new(Vec::new());
+        let long = vec![b'a'; 10_000];
+        let mut first = b"a\x00b\n".to_vec();
+        first.extend_from_slice(&long);
+        first.push(b'\n');
+        let script = std::sync::Mutex::new(ScriptedChunks::new(
+            vec![ChunkStep::Retry, ChunkStep::Bytes(first)],
+            4096,
+        ));
+        let nul = read_line_with(&serial, &leftover, scripted_reader(&script));
+        assert_eq!(nul.as_bytes(), b"La\x00b");
+        let got_long = read_line_with(&serial, &leftover, scripted_reader(&script));
+        assert_eq!(got_long.len(), 10_001);
+        assert!(got_long[1..].bytes().all(|b| b == b'a'));
+
+        let err_script = std::sync::Mutex::new(ScriptedChunks::new(
+            vec![ChunkStep::Bytes(b"abc".to_vec()), ChunkStep::Error],
+            4096,
+        ));
+        assert_eq!(read_line_with(&serial, &leftover, scripted_reader(&err_script)), "R");
+        assert_eq!(take_stdin_leftover_from(&leftover), b"abc".to_vec());
+        let eof_script = std::sync::Mutex::new(ScriptedChunks::new(vec![], 4096));
+        assert_eq!(read_line_with(&serial, &leftover, scripted_reader(&eof_script)), "E");
+    }
+
+    #[test]
+    fn stdin_leftover_splice_roundtrip() {
+        let leftover = std::sync::Mutex::new(b"leftover".to_vec());
+        let taken = take_stdin_leftover_from(&leftover);
+        assert_eq!(taken, b"leftover".to_vec());
+        assert_eq!(stdin_leftover_len_in(&leftover), 0);
+        splice_stdin_leftover_front_in(&leftover, taken[2..].to_vec());
+        assert_eq!(stdin_leftover_len_in(&leftover), 6);
+        assert_eq!(take_stdin_leftover_from(&leftover), b"ftover".to_vec());
+    }
+
+    #[test]
+    fn read_line_concurrent_readers_preserve_lines() {
+        let stream: Vec<u8> = (0..10).map(|i| format!("l{i}\n")).collect::<String>().into_bytes();
+        let serial = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let leftover = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let script = std::sync::Arc::new(std::sync::Mutex::new(ScriptedChunks::new(
+            vec![ChunkStep::Bytes(stream)],
+            3,
+        )));
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let serial = serial.clone();
+                let leftover = leftover.clone();
+                let script = script.clone();
+                let tx = tx.clone();
+                s.spawn(move || {
+                    let mut lines = Vec::new();
+                    for _ in 0..5 {
+                        lines.push(read_line_with(&serial, &leftover, scripted_reader(&script)));
+                    }
+                    let _ = tx.send(lines);
+                });
+            }
+            drop(tx);
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let part = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("read_line worker did not finish");
+                got.extend(part);
+            }
+            got.sort();
+            let want: Vec<String> = (0..10).map(|i| format!("Ll{i}")).collect();
+            assert_eq!(got, want);
+        });
+    }
+
+    #[test]
+    fn prefixed_line_valid_and_invalid_utf8() {
+        assert_eq!(prefixed_line(b"hello"), "Lhello");
+        assert_eq!(prefixed_line(b""), "L");
+        assert_eq!(prefixed_line(&[0xff, b'a']), "L\u{fffd}a");
+    }
+
+    #[test]
+    fn protected_path_git_component_case_insensitive() {
+        let dir = scratch_dir("protected");
+        let base = dir.join("proj").to_string_lossy().into_owned();
+        assert!(is_protected_path(&format!("{base}/.git/config")));
+        assert!(is_protected_path(&format!("{base}/.GIT/config")));
+        assert!(is_protected_path(&format!("{base}/sub/Project.config")));
+        assert!(!is_protected_path(&format!("{base}/src/main.rs")));
+        assert!(!is_protected_path(&format!("{base}/gitignore")));
+    }
+
+    #[test]
+    fn read_line_recovers_poisoned_serial_and_buffer() {
+        let serial = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let leftover = std::sync::Arc::new(std::sync::Mutex::new(b"x".to_vec()));
+        let s1 = serial.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = s1.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("poison serial for test");
+        })
+        .join();
+        let l1 = leftover.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = l1.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("poison leftover for test");
+        })
+        .join();
+        let script = std::sync::Mutex::new(ScriptedChunks::new(vec![], 4096));
+        assert_eq!(read_line_with(&serial, &leftover, scripted_reader(&script)), "Lx");
+        assert_eq!(read_line_with(&serial, &leftover, scripted_reader(&script)), "E");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod foreign_tests {
+    use super::*;
+
+    #[test]
+    fn foreign_cache_hit_miss_overwrite() {
+        assert_eq!(foreign_cache_get("rnx-x4-no-lib", "rnx-x4-no-sym"), None);
+        foreign_cache_put("rnx-x4-no-lib", "rnx-x4-sym", 0x1234);
+        assert_eq!(foreign_cache_get("rnx-x4-no-lib", "rnx-x4-sym"), Some(0x1234));
+        assert_eq!(foreign_cache_get("rnx-x4-no-lib", "rnx-x4-other"), None);
+        foreign_cache_put("rnx-x4-no-lib", "rnx-x4-sym", 0x5678);
+        assert_eq!(foreign_cache_get("rnx-x4-no-lib", "rnx-x4-sym"), Some(0x5678));
+    }
+
+    #[test]
+    fn foreign_cache_parallel_balance() {
+        const THREADS: usize = 8;
+        const ITERS: usize = 400;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                s.spawn(move || {
+                    let lib = format!("rnx-x4-lib-{t}");
+                    for i in 0..ITERS {
+                        let sym = format!("sym-{i}");
+                        let addr = 0x7500_0000usize + t * 0x10_0000 + i;
+                        foreign_cache_put(&lib, &sym, addr);
+                        assert_eq!(foreign_cache_get(&lib, &sym), Some(addr));
+                        assert_eq!(foreign_cache_get(&lib, &format!("sym-{i}-miss")), None);
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_foreign_hits_cache() {
+        let first = resolve_foreign("c", "malloc").expect("malloc in libc");
+        assert!(!first.is_null());
+        let second = resolve_foreign("c", "malloc").expect("malloc cached");
+        assert_eq!(first, second);
+        assert!(resolve_foreign("c", "rnx_x4_no_such_symbol").is_none());
     }
 }
 
@@ -2045,8 +2946,8 @@ mod env_tests {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) static DL_HANDLES: LazyLock<Mutex<HashMap<String, usize>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+pub(crate) static DL_HANDLES: LazyLock<Mutex<IntHashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(IntHashMap::default()));
 
 #[cfg(not(target_arch = "wasm32"))]
 static NATIVE_SEARCH_PATHS: LazyLock<Mutex<Vec<std::path::PathBuf>>> =
@@ -2060,33 +2961,41 @@ pub fn set_native_search_paths(paths: Vec<std::path::PathBuf>) {
     if let Ok(mut handles) = DL_HANDLES.lock() {
         handles.clear();
     }
-    if let Ok(mut symbols) = foreign_symbols().lock() {
+    if let Ok(mut symbols) = foreign_symbols().write() {
         symbols.clear();
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-static FOREIGN_SYMBOLS: std::sync::OnceLock<std::sync::Mutex<HashMap<(String, String), usize>>> =
-    std::sync::OnceLock::new();
+static FOREIGN_SYMBOLS: std::sync::OnceLock<
+    std::sync::RwLock<IntHashMap<String, IntHashMap<String, usize>>>,
+> = std::sync::OnceLock::new();
 
 #[cfg(not(target_arch = "wasm32"))]
-fn foreign_symbols() -> &'static std::sync::Mutex<HashMap<(String, String), usize>> {
-    FOREIGN_SYMBOLS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn foreign_symbols() -> &'static std::sync::RwLock<IntHashMap<String, IntHashMap<String, usize>>> {
+    FOREIGN_SYMBOLS.get_or_init(|| std::sync::RwLock::new(IntHashMap::default()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn foreign_cache_get(lib: &str, symbol: &str) -> Option<usize> {
     foreign_symbols()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&(lib.to_string(), symbol.to_string())).copied())
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(lib)
+        .and_then(|m| m.get(symbol))
+        .copied()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn foreign_cache_put(lib: &str, symbol: &str, addr: usize) {
-    if let Ok(mut m) = foreign_symbols().lock() {
-        m.insert((lib.to_string(), symbol.to_string()), addr);
+    let mut guard = foreign_symbols().write().unwrap_or_else(|e| e.into_inner());
+    if let Some(symbols) = guard.get_mut(lib) {
+        symbols.insert(symbol.to_string(), addr);
+        return;
     }
+    let mut symbols = IntHashMap::default();
+    symbols.insert(symbol.to_string(), addr);
+    guard.insert(lib.to_string(), symbols);
 }
 
 #[cfg(all(unix, not(target_arch = "wasm32")))]

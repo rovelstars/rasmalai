@@ -35,6 +35,11 @@ tree, and `panic = "abort"` keeps unwinding tables out of the image.
   `rnx_panic_str`, `rnx_fatal_span`, `rnx_error_take`, `rnx_report_fatal`,
   `rnx_report_uncaught`, `rnx_genref_invalidate`
 - console: `rnx_uefi_println`, `rnx_uefi_write`
+- time and randomness: `rnx_clock_monotonic_nanos` (BootServices
+  `GetNextMonotonicCount`), `rnx_sleep_nanos` (BootServices `Stall`, so
+  sub-microsecond sleeps round to zero), `rnx_crypto_random_u64`
+  (`EFI_RNG_PROTOCOL.GetRNG` via `LocateProtocol`, with a CPUID-checked
+  RDRAND fallback; the call aborts the image when neither source exists)
 - memory primitives this target's libc would have provided: `memcpy`,
   `memmove`, `memset`, `memcmp`, `bcmp`
 

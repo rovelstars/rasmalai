@@ -889,7 +889,7 @@ fn testAccessibilityAndDriver(failed: Int): Int {
     let builtTree = new A11yTreeBuilder().buildTree(records)
     failed = check(builtTree != null, "a11y builder returns a tree", failed)
     if builtTree != null {
-        failed = check(builtTree.nodes.handle() != 0, "a11y builder carries every node", failed)
+        failed = check(builtTree.nodes.length() == 3, "a11y builder carries every node", failed)
     }
     let emptyRecords: Array<A11yNode> = []
     let emptyTree = new A11yTreeBuilder().buildTree(emptyRecords)

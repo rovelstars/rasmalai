@@ -41,6 +41,7 @@ pub enum Code {
     E122,
     E123,
     E124,
+    E125,
     E201,
     E202,
     E203,
@@ -99,6 +100,7 @@ impl Code {
             Code::E122 => "E122",
             Code::E123 => "E123",
             Code::E124 => "E124",
+            Code::E125 => "E125",
             Code::E201 => "E201",
             Code::E202 => "E202",
             Code::E203 => "E203",
@@ -169,6 +171,7 @@ impl Code {
             Code::E122 => "comptime sandbox or file-input violation",
             Code::E123 => "static assertion failed",
             Code::E124 => "target pack unavailable or corrupt",
+            Code::E125 => "invalid regex",
             Code::E201 => "call to unsafe function outside unsafe block",
             Code::E202 => "raw pointer use outside unsafe block",
             Code::E203 => "private member accessed outside its class",
@@ -227,6 +230,7 @@ impl Code {
             "E122" => Code::E122,
             "E123" => Code::E123,
             "E124" => Code::E124,
+            "E125" => Code::E125,
             "E201" => Code::E201,
             "E202" => Code::E202,
             "E203" => Code::E203,
@@ -292,6 +296,7 @@ pub const ALL: &[Code] = &[
     Code::E122,
     Code::E123,
     Code::E124,
+    Code::E125,
     Code::E201,
     Code::E202,
     Code::E203,
@@ -443,21 +448,46 @@ pub fn tag_new(diags: &mut Vec<Diagnostic>, from: usize, file: Option<std::path:
     }
 }
 
+pub fn escape_json_into(out: &mut impl fmt::Write, text: &str) {
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        let escaped = matches!(c, '"' | '\\' | '\n' | '\r' | '\t') || (c as u32) < 0x20;
+        if !escaped {
+            continue;
+        }
+        if start < i {
+            let _ = out.write_str(&text[start..i]);
+        }
+        match c {
+            '"' => {
+                let _ = out.write_str("\\\"");
+            }
+            '\\' => {
+                let _ = out.write_str("\\\\");
+            }
+            '\n' => {
+                let _ = out.write_str("\\n");
+            }
+            '\r' => {
+                let _ = out.write_str("\\r");
+            }
+            '\t' => {
+                let _ = out.write_str("\\t");
+            }
+            _ => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+        }
+        start = i + c.len_utf8();
+    }
+    if start < text.len() {
+        let _ = out.write_str(&text[start..]);
+    }
+}
+
 pub fn escape_json(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            _ => out.push(c),
-        }
-    }
+    escape_json_into(&mut out, text);
     out
 }
 
@@ -472,15 +502,20 @@ pub struct JsonDiagnostic {
 
 impl JsonDiagnostic {
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"file\":\"{}\",\"line\":{},\"col\":{},\"code\":\"{}\",\"severity\":\"{}\",\"message\":\"{}\"}}",
-            escape_json(&self.file),
-            self.line,
-            self.col,
-            escape_json(&self.code),
-            escape_json(&self.severity),
-            escape_json(&self.message),
-        )
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(
+            self.file.len() + self.code.len() + self.severity.len() + self.message.len() + 96,
+        );
+        out.push_str("{\"file\":\"");
+        escape_json_into(&mut out, &self.file);
+        let _ = write!(out, "\",\"line\":{},\"col\":{},\"code\":\"", self.line, self.col);
+        escape_json_into(&mut out, &self.code);
+        out.push_str("\",\"severity\":\"");
+        escape_json_into(&mut out, &self.severity);
+        out.push_str("\",\"message\":\"");
+        escape_json_into(&mut out, &self.message);
+        out.push_str("\"}");
+        out
     }
 }
 
@@ -498,14 +533,37 @@ pub fn diagnostics_to_json(items: &[JsonDiagnostic]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::line_col;
+    use super::{escape_json, escape_json_into, line_col, JsonDiagnostic};
 
     #[test]
     fn line_col_clamps_to_a_char_boundary() {
-        let src = "a×b";
+        let src = "a\u{d7}b";
         let (line, col) = line_col(src, 2);
         assert_eq!(line, 1);
         assert_eq!(col, 2);
+    }
+
+    #[test]
+    fn escape_json_into_matches_escape_json() {
+        let corpus = [
+            "",
+            "plain text",
+            "\"",
+            "\\",
+            "\"\\",
+            "\n\r\t\u{8}\u{c}",
+            "\u{0}\u{1}\u{1f}\u{7f}",
+            "\"\\\n\r\t\u{0}\u{1f}",
+            "h\u{e9}llo \u{d7} \u{1f980} \u{10ffff}",
+            "a\"b\\c\nd\u{2}e",
+        ];
+        for text in corpus {
+            let mut out = String::from("[");
+            escape_json_into(&mut out, text);
+            out.push(']');
+            assert_eq!(out, format!("[{}]", escape_json(text)), "{text:?}");
+        }
+        assert_eq!(escape_json("\u{8}\u{c}\u{7f}"), "\\u0008\\u000c\u{7f}");
     }
 
     #[test]
@@ -514,5 +572,21 @@ mod tests {
         let (line, col) = line_col(src, 6);
         assert_eq!(line, 2);
         assert_eq!(col, 3);
+    }
+
+    #[test]
+    fn to_json_escapes_hostile_fields() {
+        let diag = JsonDiagnostic {
+            file: "a\"b\\c\nd.rnx".to_string(),
+            line: 12,
+            col: 3,
+            code: "E\"\\1".to_string(),
+            severity: "wa\r\t\u{2}rn".to_string(),
+            message: "msg \"quoted\" \\path\nline2\u{1f}".to_string(),
+        };
+        assert_eq!(
+            diag.to_json(),
+            r#"{"file":"a\"b\\c\nd.rnx","line":12,"col":3,"code":"E\"\\1","severity":"wa\r\t\u0002rn","message":"msg \"quoted\" \\path\nline2\u001f"}"#
+        );
     }
 }

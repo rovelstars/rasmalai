@@ -1,19 +1,19 @@
 use super::*;
 
-impl<'a> Builder<'a> {
+impl<'a, 'ast> Builder<'a, 'ast> {
     pub(super) fn lower_closure(
         &mut self,
         decay: bool,
-        params: &[A::Param],
-        ret: Option<A::Type>,
+        params: &'ast [A::Param],
+        ret: Option<&'ast A::Type>,
         throws: bool,
-        body: &A::FnBody,
+        body: &'ast A::FnBody,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         let seq = self.closure_seq;
         self.closure_seq += 1;
         let fname = format!("{}closure#{seq}", self.closure_prefix);
-        let own: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        let own: Vec<String> = params.iter().map(|p| p.name.to_string()).collect();
         let free = closure_free_vars(body, params);
         let mut caps: Vec<Capture> = Vec::new();
         for scope in &self.scopes {
@@ -75,12 +75,12 @@ impl<'a> Builder<'a> {
         self.patches.push((self.current, ix, fname.clone()));
         self.pending.push(PendingClosure {
             name: fname,
-            params: params.to_vec(),
+            params,
             param_hints: self.closure_hints.last().cloned().unwrap_or_default(),
-            ret: ret.clone(),
+            ret,
             erase_ret,
             throws,
-            body: body.clone(),
+            body,
             captures: caps,
             decay_this,
             prefix: format!("{}closure#{seq}::", self.closure_prefix),
@@ -95,12 +95,12 @@ impl<'a> Builder<'a> {
             return None;
         }
         if let LirType::Obj(name) = ty {
-            if let Some(ci) = self.module.class_index.get(name)
+            if let Some(ci) = self.module.class_index.get(&**name)
                 && self.module.classes[*ci].methods.contains_key(field)
             {
                 return None;
             }
-            if self.module.interface_index.contains_key(name) {
+            if self.module.interface_index.contains_key(&**name) {
                 return None;
             }
             let short = name.rsplit('.').next().unwrap_or(name);
@@ -113,7 +113,7 @@ impl<'a> Builder<'a> {
                 .module
                 .enums
                 .get(*ei)
-                .map(|d| d.name.as_str())
+                .map(|d| &*d.name)
                 .unwrap_or("");
             if ename == "std.prelude.Result" {
                 match field {
@@ -129,10 +129,10 @@ impl<'a> Builder<'a> {
         }
         let eid = self.find_extension(ty, field)?;
         let mname = self.module.functions[eid].name.clone();
-        if !self.ext_self.contains_key(&mname) {
+        if !self.ext_self.contains_key(&*mname) {
             return None;
         }
-        Some((mname, eid))
+        Some((mname.to_string(), eid))
     }
 
     pub(super) fn ext_closure_hint(
@@ -156,8 +156,8 @@ impl<'a> Builder<'a> {
                     && a.path.len() == 1
                 {
                     let n = &a.path[0];
-                    if !tparams.iter().any(|p| p == n) {
-                        tparams.push(n.clone());
+                    if !tparams.iter().any(|p| p.as_str() == &**n) {
+                        tparams.push(n.to_string());
                     }
                 }
             }
@@ -172,7 +172,7 @@ impl<'a> Builder<'a> {
                 && pt.args.is_empty()
                 && pt.tuple.is_empty()
                 && pt.path.len() == 1
-                && let Some(s) = subst.get(&pt.path[0])
+                && let Some(s) = subst.get(&*pt.path[0])
             {
                 out.push(s.clone());
                 continue;
@@ -196,7 +196,7 @@ impl<'a> Builder<'a> {
         let name = &ret.path[0];
         self.generic_fns
             .get(fname)
-            .is_some_and(|g| g.tparams.iter().any(|p| p == name))
+            .is_some_and(|g| g.tparams.iter().any(|p| *p == **name))
     }
 
     pub(super) fn closure_hint_for(
@@ -221,7 +221,7 @@ impl<'a> Builder<'a> {
                 && pt.tuple.is_empty()
                 && pt.path.len() == 1
             {
-                if let Some(s) = subst.get(&pt.path[0]) {
+                if let Some(s) = subst.get(&*pt.path[0]) {
                     out.push(s.clone());
                     continue;
                 }
@@ -231,7 +231,7 @@ impl<'a> Builder<'a> {
         Some(out)
     }
 
-    pub(super) fn lower_closure_body(&mut self, p: PendingClosure) -> Result<(), Diagnostic> {
+    pub(super) fn lower_closure_body(&mut self, p: PendingClosure<'ast>) -> Result<(), Diagnostic> {
         self.deny_tuple_sig()?;
         self.throws_fn = p.throws;
         for (i, param) in p.params.iter().enumerate() {
@@ -242,7 +242,7 @@ impl<'a> Builder<'a> {
                 .map(|t| self.resolve_here(t))
                 .filter(|t| *t != LirType::Any)
                 .unwrap_or(hint);
-            self.def(param.name.clone(), i as Local, simple_of(&ty), ty.clone());
+            self.def(param.name.to_string(), i as Local, simple_of(&ty), ty.clone());
             if let Some(sig) = param.ty.as_ref().and_then(|t| t.fn_sig.as_ref()) {
                 if let Some(r) = sig.ret.as_ref().map(|r| self.resolve_here(r)) {
                     if Self::any_box_tag(&r).is_some() {
@@ -256,7 +256,7 @@ impl<'a> Builder<'a> {
             ) {
                 let tmp = self.local(ty.clone());
                 self.emit_any_unbox(tmp, i as Local, crate::instr::UNKNOWN_SPAN);
-                self.def(param.name.clone(), tmp, simple_of(&ty), ty);
+                self.def(param.name.to_string(), tmp, simple_of(&ty), ty);
             }
         }
         for (j, cap) in p.captures.iter().enumerate() {
@@ -296,7 +296,7 @@ impl<'a> Builder<'a> {
                 if v == raw && self.closure_captures.contains(&raw) && heap_type(&rvt) {
                     self.emit(Instr::Retain {
                         span: e.span,
-                        obj: raw,
+                        obj: raw, local: false,
                     });
                 }
                 self.emit_run_defers(0);

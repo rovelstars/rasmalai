@@ -1,6 +1,6 @@
 import { ByteBuffer, UInt8View, UInt32View } from "@std/bytes"
 import { Instance, Adapter, Device, Queue, RequestAdapterOptionsRefSurface, PowerPreference,
-         DeviceDescriptorOptionRefStr, Features, Limits, ExperimentalFeatures, RequestDeviceResult,
+         DeviceDescriptorOptionRefStr, Features, LimitsWgpu as Limits, ExperimentalFeatures, RequestDeviceResult,
          MemoryHints, Trace, BufferDescriptorOptionRefStr, BufferUsages,
          TextureDescriptorOptionRefStrRefSliceTextureFormat, TextureViewDescriptorOptionRefStr,
          TextureAspect, Texture, TextureView, RequestAdapterError, RequestDeviceError, Extent3d, TextureDimension, TextureFormat, TextureUsages,
@@ -8,7 +8,7 @@ import { Instance, Adapter, Device, Queue, RequestAdapterOptionsRefSurface, Powe
          CompositeAlphaMode, PresentMode, SurfaceColorSpace,
          CommandEncoderDescriptorOptionRefStr, TexelCopyBufferInfoRefBuffer,
          TexelCopyBufferLayout, RangeU64, MapMode, PollType, BufferView, Backends, SurfaceTargetUnsafe } from "wgpu"
-import { renderList as sceneRenderList, registerFont } from "scene"
+import { renderListScene, registerFontScene, sharedSceneState } from "./scene"
 import { ActiveEventLoop, Window } from "winit"
 import { HostState, HostSlot, HostTable, GpuCore, hostFor } from "./state"
 
@@ -17,7 +17,7 @@ fn hostAbiVersion(): Int {
 }
 
 fn hostRegisterFont(id: Int, name: String, data: UInt8View): Int {
-    return registerFont(id, name, data)
+    return registerFontScene(sharedSceneState(), id, name, data)
 }
 
 fn gpuLimits(): Limits {
@@ -159,7 +159,7 @@ fn configureSlot(slot: HostSlot, width: Int, height: Int): Bool {
 }
 
 fn renderList(core: GpuCore, list: UInt8View, view: TextureView, width: Int, height: Int): Int {
-    return sceneRenderList(list, core.device, core.queue, view, width, height)
+    return renderListScene(sharedSceneState(), list, core.device, core.queue, view, width, height)
 }
 
 fn readback(core: GpuCore, texture: Texture, width: Int, height: Int, out: UInt8View): Int {

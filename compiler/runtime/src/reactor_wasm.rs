@@ -39,6 +39,16 @@ pub unsafe extern "C" fn __rnx_sched_cancel(_id: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_poke() -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sched_wait_activity(_timeout_ms: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_future_start(
     _poll_task: i64,
     _done_task: i64,
@@ -125,6 +135,35 @@ pub unsafe extern "C" fn __rnx_reactor_bind_send(_handle: i64, _byte: i64, _task
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_recv_buf(
+    _handle: i64,
+    _buf: i64,
+    _off: i64,
+    _len: i64,
+    _task: i64,
+    _timeout_ms: i64,
+) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_bind_send_buf(
+    _handle: i64,
+    _buf: i64,
+    _off: i64,
+    _len: i64,
+    _task: i64,
+    _timeout_ms: i64,
+) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_reactor_cancel_task(_task: i64) -> i64 {
+    -1
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_reactor_bind_accept(_handle: i64, _task: i64) -> i64 {
     -1
 }
@@ -178,6 +217,10 @@ pub fn net_error_text(_handle: i64) -> String {
 
 pub fn net_close(_handle: i64) -> i64 {
     -1
+}
+
+pub fn net_listener_bind_reuseport(_host: &str, _port: i64) -> i64 {
+    net_listener_bind(_host, _port)
 }
 
 pub fn net_listener_bind(_host: &str, _port: i64) -> i64 {

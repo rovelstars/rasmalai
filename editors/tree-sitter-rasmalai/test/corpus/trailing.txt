@@ -40,7 +40,8 @@ fn pick(c: Bool): Int {
                       (argument_list
                         (argument
                           (expression
-                            (string_literal))))))))))))))
+                            (string_literal
+                              (string_fragment)))))))))))))))
   (function_declaration
     (identifier)
     (parameter_list
@@ -109,7 +110,8 @@ fn screen(state: Tasks): View {
                   (argument
                     (identifier)
                     (expression
-                      (string_literal)))))
+                      (string_literal
+                        (string_fragment))))))
               (block
                 (expression_statement
                   (expression
@@ -123,7 +125,8 @@ fn screen(state: Tasks): View {
                               (argument_list
                                 (argument
                                   (expression
-                                    (string_literal)))
+                                    (string_literal
+                                      (string_fragment))))
                                 (argument
                                   (expression
                                     (arrow_function

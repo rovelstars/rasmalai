@@ -5,6 +5,80 @@ mod scratch;
 mod cmd;
 use clap::{CommandFactory, FromArgMatches};
 
+fn version_fast_path(raw: &[String]) -> Option<String> {
+    if raw.len() != 2 {
+        return None;
+    }
+    match raw[1].as_str() {
+        "--version" => Some(format!("rnx {}\n", cli::version::long_version())),
+        "-V" => Some(format!("{}\n", cli::version::short_line())),
+        _ => None,
+    }
+}
+
+fn parse_worker_config(
+    fingerprint: &str,
+) -> Option<frontend::config::resolve::ResolvedConfig> {
+    use frontend::config::resolve::{CliOverrides, resolve_defaults};
+    use frontend::native::NativePrefer;
+    use frontend::project::BacktraceMode;
+    use frontend::rustdep::bridge::LtoMode;
+
+    let mut profile: Option<String> = None;
+    let mut overrides = CliOverrides::default();
+    let mut seen = 0usize;
+    for line in fingerprint.lines() {
+        let (key, value) = line.split_once('=')?;
+        seen += 1;
+        match key {
+            "profile" => profile = Some(value.to_string()),
+            "lto" => match value {
+                "Off" => overrides.lto_disable = Some(true),
+                "Thin" => overrides.lto_mode = Some(LtoMode::Thin),
+                "Fat" => overrides.lto_mode = Some(LtoMode::Fat),
+                _ => return None,
+            },
+            "opt_level" => overrides.opt_level = Some(value.parse().ok()?),
+            "debug" => overrides.debug = Some(value.parse().ok()?),
+            "jobs" => {
+                overrides.jobs = if value == "none" {
+                    None
+                } else {
+                    Some(value.parse().ok()?)
+                }
+            }
+            "memory_cap" => {
+                overrides.memory_cap = if value == "none" {
+                    None
+                } else {
+                    Some(value.parse().ok()?)
+                }
+            }
+            "native_prefer" => {
+                overrides.native_prefer = Some(match value {
+                    "None" => NativePrefer::None,
+                    "System" => NativePrefer::System,
+                    "Bundled" => NativePrefer::Bundled,
+                    _ => return None,
+                })
+            }
+            "backtrace" => overrides.backtrace = Some(BacktraceMode::from_str(value)?),
+            "max_frames" => overrides.max_frames = Some(value.parse().ok()?),
+            "max_frames_full" => overrides.max_frames_full = Some(value.parse().ok()?),
+            _ => return None,
+        }
+    }
+    if seen == 0 {
+        return None;
+    }
+    let resolved = resolve_defaults(&profile?, &overrides);
+    if resolved.fingerprint() == fingerprint {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
 fn profile_config_root(command: &cli::args::Command) -> std::path::PathBuf {
     let context = match command {
         cli::args::Command::Build { context, .. }
@@ -165,6 +239,7 @@ fn install_resolved_config(
 }
 
 fn main() {
+    registry::install_transports();
     let raw: Vec<String> = std::env::args().collect();
     let color_mode = cli::term::detect_color_mode(&raw);
     diagnostics::theme::set_color_mode(color_mode);
@@ -178,6 +253,10 @@ fn main() {
             && (std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
                 || std::env::var("TERM").map(|t| t == "dumb").unwrap_or(false)
                 || std::env::var("CLICOLOR").map(|v| v == "0").unwrap_or(false));
+    if let Some(version) = version_fast_path(&raw) {
+        print!("{version}");
+        return;
+    }
     let cmd = cli::args::Cli::command()
         .long_version(Box::leak(cli::version::long_version().into_boxed_str()) as &str)
         .color(match color_mode {
@@ -219,7 +298,8 @@ fn main() {
         eprintln!("error: unsupported --print {what}; expected `sysroot`");
         std::process::exit(2);
     }
-    if !sysroot.is_host() {
+    let worker = cli::test_runner::worker_requested();
+    if !worker && !sysroot.is_host() {
         if let Err(e) = sysroot.validate() {
             eprintln!("error: invalid sysroot: {e}");
             std::process::exit(1);
@@ -242,19 +322,120 @@ fn main() {
             }
         }
     };
-    if let Some((root, requested)) = cmd::target_selection_input(&command)
-        && let Err(e) = cmd::activate_target(&root, requested.as_deref())
-    {
-        eprintln!("{e}");
-        std::process::exit(1);
+    let worker_config = if worker {
+        std::env::var(cli::test_runner::CHILD_WORKER_CONFIG_ENV)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .and_then(|value| parse_worker_config(&value))
+    } else {
+        None
+    };
+    if let Some(resolved) = worker_config {
+        frontend::config::resolve::install(resolved);
+    } else {
+        if let Some((root, requested)) = cmd::target_selection_input(&command)
+            && let Err(e) = cmd::activate_target(&root, requested.as_deref())
+        {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        install_resolved_config(
+            &command,
+            &matches,
+            args.backtrace.as_deref(),
+            args.prefer_system,
+            args.prefer_bundled,
+        );
     }
-    install_resolved_config(
-        &command,
-        &matches,
-        args.backtrace.as_deref(),
-        args.prefer_system,
-        args.prefer_bundled,
-    );
     let prefer = frontend::config::resolve::current().native_prefer();
     cmd::dispatch(command, verbose, quiet, no_color, prefer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn clap_version_output(flag: &str) -> String {
+        let cmd = cli::args::Cli::command()
+            .long_version(Box::leak(cli::version::long_version().into_boxed_str()) as &str)
+            .color(clap::ColorChoice::Never);
+        let err = cmd
+            .try_get_matches_from(["rnx", flag])
+            .expect_err("version flag exits through clap");
+        let rendered = err.render().to_string();
+        cli::term::strip_ansi(&rendered)
+    }
+
+    #[test]
+    fn version_fast_path_matches_clap_output() {
+        for flag in ["--version", "-V"] {
+            let raw = vec!["rnx".to_string(), flag.to_string()];
+            let fast = version_fast_path(&raw).expect("exact version invocation");
+            assert_eq!(fast, clap_version_output(flag), "{flag}");
+        }
+        let short = version_fast_path(&["rnx".to_string(), "-V".to_string()]).unwrap();
+        assert_eq!(short, format!("{}\n", cli::version::short_line()));
+        let long = version_fast_path(&["rnx".to_string(), "--version".to_string()]).unwrap();
+        assert!(
+            long.starts_with(&format!("rnx {}\n", cli::version::SHORT)),
+            "{long}"
+        );
+    }
+
+    #[test]
+    fn version_fast_path_is_exact_only() {
+        for raw in [
+            vec!["rnx"],
+            vec!["rnx", "version"],
+            vec!["rnx", "--version", "extra"],
+            vec!["rnx", "--no-color", "--version"],
+            vec!["rnx", "build", "--version"],
+            vec!["rnx", "-V", "-V"],
+        ] {
+            let raw: Vec<String> = raw.into_iter().map(str::to_string).collect();
+            assert!(version_fast_path(&raw).is_none(), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn worker_config_roundtrip_preserves_fingerprint() {
+        use frontend::config::resolve::{CliOverrides, resolve_defaults};
+        use frontend::native::NativePrefer;
+        use frontend::project::BacktraceMode;
+        use frontend::rustdep::bridge::LtoMode;
+
+        let overrides = CliOverrides {
+            lto_mode: Some(LtoMode::Fat),
+            opt_level: Some(0),
+            debug: Some(true),
+            jobs: Some(3),
+            memory_cap: Some(1024),
+            native_prefer: Some(NativePrefer::Bundled),
+            backtrace: Some(BacktraceMode::Full),
+            max_frames: Some(2),
+            max_frames_full: Some(9),
+            ..CliOverrides::default()
+        };
+        let resolved = resolve_defaults("test", &overrides);
+        let fingerprint = resolved.fingerprint();
+        let restored = parse_worker_config(&fingerprint).expect("worker config parses");
+        assert_eq!(restored.profile(), "test");
+        assert_eq!(restored.fingerprint(), fingerprint);
+        assert_eq!(restored.jobs(), Some(3));
+        assert_eq!(restored.memory_cap(), Some(1024));
+        assert_eq!(restored.lto(), LtoMode::Fat);
+        assert_eq!(restored.native_prefer(), NativePrefer::Bundled);
+        assert_eq!(restored.backtrace(), BacktraceMode::Full);
+        assert_eq!(restored.max_frames(), 2);
+        assert_eq!(restored.max_frames_full(), 9);
+    }
+
+    #[test]
+    fn worker_config_rejects_malformed_fingerprints() {
+        assert!(parse_worker_config("").is_none());
+        assert!(parse_worker_config("nonsense\n").is_none());
+        assert!(parse_worker_config("profile=test\njobs=many\n").is_none());
+        assert!(parse_worker_config("profile=test\nunknown=1\n").is_none());
+    }
 }

@@ -240,8 +240,11 @@ fn stdlib_sources_mtime() -> Option<std::time::SystemTime> {
     let cwd = std::env::current_dir().ok()?;
     let anchor = frontend::fetch::cache_anchor(&cwd);
     let mut newest = None;
+    let mut tops: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for name in stdlib::MODULES {
-        let top = name.split('/').next().unwrap_or(name);
+        tops.insert(name.split('/').next().unwrap_or(name));
+    }
+    for top in tops {
         let pkg = format!("@std/{top}");
         let Some(dir) = frontend::fetch::local_override_dir(&pkg, &anchor) else {
             continue;
@@ -280,7 +283,7 @@ fn generate_stdlib_catalog(path: &Path) -> Result<serde_json::Value, String> {
         )
     })?;
     docs.sort_by(|a, b| a.name.cmp(&b.name));
-    let text = frontend::doc::modules_to_json(&docs);
+    let text = docgen::modules_to_json(&docs);
     let api: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("cannot parse generated stdlib catalog: {e}"))?;
     let documented = stdlib_module_names(&api);
@@ -331,6 +334,111 @@ struct SymbolHit<'a> {
     docs: &'a serde_json::Value,
 }
 
+fn ascii_ci_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+fn ci_contains(hay: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle_lower.len()).any(|w| ascii_ci_eq(w, needle_lower))
+}
+
+fn name_score(name: &str, q: &str) -> u8 {
+    if name.is_ascii() {
+        let n = name.as_bytes();
+        let qb = q.as_bytes();
+        if ascii_ci_eq(n, qb) {
+            3
+        } else if qb.len() <= n.len() && ascii_ci_eq(&n[..qb.len()], qb) {
+            2
+        } else if ci_contains(n, qb) {
+            1
+        } else {
+            0
+        }
+    } else {
+        let n = name.to_lowercase();
+        if n == q {
+            3
+        } else if n.starts_with(q) {
+            2
+        } else if n.contains(q) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+fn concat_prefix(ab: &[u8], bb: &[u8], qb: &[u8]) -> bool {
+    if qb.len() <= ab.len() {
+        return ascii_ci_eq(&ab[..qb.len()], qb);
+    }
+    if !ascii_ci_eq(ab, &qb[..ab.len()]) {
+        return false;
+    }
+    if qb.len() == ab.len() + 1 {
+        return qb[ab.len()] == b'.';
+    }
+    let rem = qb.len() - ab.len() - 1;
+    qb[ab.len()] == b'.' && rem <= bb.len() && ascii_ci_eq(&bb[..rem], &qb[ab.len() + 1..])
+}
+
+fn crosses_dot(ab: &[u8], bb: &[u8], qb: &[u8]) -> bool {
+    for i in 0..qb.len() {
+        if qb[i] != b'.' {
+            continue;
+        }
+        let head = &qb[..i];
+        let tail = &qb[i + 1..];
+        let head_ok = head.is_empty()
+            || (ab.len() >= head.len() && ascii_ci_eq(&ab[ab.len() - head.len()..], head));
+        let tail_ok = tail.is_empty()
+            || (bb.len() >= tail.len() && ascii_ci_eq(&bb[..tail.len()], tail));
+        if head_ok && tail_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn dotted_score(a: &str, b: &str, q: &str) -> u8 {
+    if !(a.is_ascii() && b.is_ascii() && q.is_ascii()) {
+        return name_score(&format!("{a}.{b}"), q);
+    }
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let qb = q.as_bytes();
+    let total = ab.len() + 1 + bb.len();
+    if total == qb.len() && concat_prefix(ab, bb, qb) {
+        3
+    } else if qb.len() <= total && concat_prefix(ab, bb, qb) {
+        2
+    } else if ci_contains(ab, qb) || ci_contains(bb, qb) || crosses_dot(ab, bb, qb) {
+        1
+    } else {
+        0
+    }
+}
+
+fn doc_text_of(docs: &serde_json::Value) -> &str {
+    docs.get("description").and_then(|d| d.as_str()).unwrap_or("")
+}
+
+fn doc_matches(docs: &serde_json::Value, q: &str) -> bool {
+    let text = docs.get("description").and_then(|d| d.as_str()).unwrap_or("");
+    if text.is_ascii() && q.is_ascii() {
+        ci_contains(text.as_bytes(), q.as_bytes())
+    } else {
+        text.to_lowercase().contains(q)
+    }
+}
+
 fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, limit: usize) -> String {
     let q = query.to_lowercase();
     let want_module = module.map(|m| {
@@ -360,13 +468,6 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
             });
         }
     }
-    let name_score = |name: &str| -> u8 {
-        let n = name.to_lowercase();
-        if n == q { 3 } else if n.starts_with(&q) { 2 } else if n.contains(&q) { 1 } else { 0 }
-    };
-    let doc_text = |docs: &serde_json::Value| -> String {
-        docs.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string()
-    };
     let example_block = |docs: &serde_json::Value| -> String {
         docs.get("tags")
             .and_then(|t| t.as_array())
@@ -385,7 +486,7 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
         if !sig.is_empty() {
             out.push_str(&format!("`{sig}`\n"));
         }
-        let desc = doc_text(docs);
+        let desc = doc_text_of(docs);
         if !desc.is_empty() {
             out.push_str(&format!("{desc}\n"));
         }
@@ -407,8 +508,8 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
             let cls = c.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let docs = c.get("docs").unwrap_or(&serde_json::Value::Null);
             let fqn = cls.to_string();
-            let mut score = name_score(cls).max(name_score(&format!("{mod_name}.{cls}")));
-            if doc_text(docs).to_lowercase().contains(&q) {
+            let mut score = name_score(cls, &q).max(dotted_score(mod_name, cls, &q));
+            if doc_matches(docs, &q) {
                 score = score.max(1);
             }
             if score > 0 {
@@ -417,7 +518,7 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
             }
             for f in c.get("fields").and_then(|f| f.as_array()).unwrap_or(&empty) {
                 let fname = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let score = name_score(fname).max(name_score(&format!("{cls}.{fname}")));
+                let score = name_score(fname, &q).max(dotted_score(cls, fname, &q));
                 if score > 0 {
                     let ty = f.get("ty").and_then(|t| t.as_str()).unwrap_or("");
                     let fdocs = f.get("docs").unwrap_or(&serde_json::Value::Null);
@@ -427,8 +528,8 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
             for meth in c.get("methods").and_then(|x| x.as_array()).unwrap_or(&empty) {
                 let mname = meth.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let mdocs = meth.get("docs").unwrap_or(&serde_json::Value::Null);
-                let mut score = name_score(mname).max(name_score(&format!("{cls}.{mname}")));
-                if doc_text(mdocs).to_lowercase().contains(&q) {
+                let mut score = name_score(mname, &q).max(dotted_score(cls, mname, &q));
+                if doc_matches(mdocs, &q) {
                     score = score.max(1);
                 }
                 if score > 0 {
@@ -440,8 +541,8 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
         for f in m.get("functions").and_then(|f| f.as_array()).unwrap_or(&empty) {
             let fname = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let fdocs = f.get("docs").unwrap_or(&serde_json::Value::Null);
-            let mut score = name_score(fname);
-            if doc_text(fdocs).to_lowercase().contains(&q) {
+            let mut score = name_score(fname, &q);
+            if doc_matches(fdocs, &q) {
                 score = score.max(1);
             }
             if score > 0 {
@@ -452,12 +553,13 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
         for e in m.get("enums").and_then(|e| e.as_array()).unwrap_or(&empty) {
             let ename = e.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let edocs = e.get("docs").unwrap_or(&serde_json::Value::Null);
-            if name_score(ename) > 0 {
-                push(&mut hits, name_score(ename), ename.to_string(), "enum", &module_path, "", edocs);
+            let escore = name_score(ename, &q);
+            if escore > 0 {
+                push(&mut hits, escore, ename.to_string(), "enum", &module_path, "", edocs);
             }
             for v in e.get("variants").and_then(|v| v.as_array()).unwrap_or(&empty) {
                 let vname = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let score = name_score(vname).max(name_score(&format!("{ename}.{vname}")));
+                let score = name_score(vname, &q).max(dotted_score(ename, vname, &q));
                 if score > 0 {
                     let vdocs = v.get("docs").unwrap_or(&serde_json::Value::Null);
                     push(&mut hits, score, format!("{ename}.{vname}"), "enum variant", &module_path, "", vdocs);
@@ -466,10 +568,11 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
         }
         for k in m.get("constants").and_then(|c| c.as_array()).unwrap_or(&empty) {
             let kname = k.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            if name_score(kname) > 0 {
+            let kscore = name_score(kname, &q);
+            if kscore > 0 {
                 let kdocs = k.get("docs").unwrap_or(&serde_json::Value::Null);
                 let sig = k.get("sig").and_then(|s| s.as_str()).unwrap_or("");
-                push(&mut hits, name_score(kname), kname.to_string(), "constant", &module_path, sig, kdocs);
+                push(&mut hits, kscore, kname.to_string(), "constant", &module_path, sig, kdocs);
             }
         }
     }
@@ -501,6 +604,55 @@ fn lookup_symbol(api: &serde_json::Value, query: &str, module: Option<&str>, lim
     out
 }
 
+fn cache_status_payload(global: &Path, project: &Path, reconcile: bool, now_secs: u64) -> String {
+    let policy = frontend::cache::CachePolicy::from_env_for_dir(global);
+    let (usage, source, generated) = frontend::cache::global_cache_usage_cached(
+        global,
+        reconcile,
+        policy.snapshot_ttl_secs,
+        now_secs,
+    );
+    let products = usage
+        .buckets
+        .get(frontend::products::PRODUCTS_DIR)
+        .cloned()
+        .unwrap_or_default();
+    let store = global.join("store");
+    let store_bytes = usage
+        .buckets
+        .get("store")
+        .map(|bucket| bucket.all_bytes)
+        .unwrap_or(0);
+    let project_cache = frontend::cache::project_cache_dir(project);
+    serde_json::json!({
+        "status": "ok",
+        "global": {
+            "path": global.display().to_string(),
+            "bytes": usage.bin_bytes,
+        },
+        "store": {
+            "path": store.display().to_string(),
+            "bytes": store_bytes,
+        },
+        "products": { "files": products.product_files, "bytes": products.product_bytes },
+        "project": {
+            "root": project.display().to_string(),
+            "cache": project_cache.display().to_string(),
+            "bytes": frontend::cache::cache_usage_bytes(&project_cache),
+        },
+        "snapshot": {
+            "source": match source {
+                frontend::cache::SnapshotSource::Snapshot => "snapshot",
+                frontend::cache::SnapshotSource::Scan => "scan",
+            },
+            "generated_at_secs": generated,
+            "age_secs": now_secs.saturating_sub(generated),
+            "reconcile": reconcile,
+        },
+    })
+    .to_string()
+}
+
 fn truncate_text(text: &str, cap: usize) -> (String, bool) {
     if text.len() <= cap {
         return (text.to_string(), false);
@@ -512,15 +664,18 @@ fn truncate_text(text: &str, cap: usize) -> (String, bool) {
     (format!("{}... [truncated {} of {} bytes]", &text[..end], text.len() - end, text.len()), true)
 }
 
-fn span_view(src: &str, span: Option<diagnostics::Span>) -> (usize, usize, usize, usize, String) {
+fn span_view(
+    index: &diagnostics::LineIndex,
+    src: &str,
+    span: Option<diagnostics::Span>,
+) -> (usize, usize, usize, usize, String) {
     let Some(span) = span else {
         return (0, 0, 0, 0, String::new());
     };
-    let (line, col) = diagnostics::line_col(src, span.start);
-    let (end_line, end_col) = diagnostics::line_col(src, span.end);
-    let excerpt = src
-        .lines()
-        .nth(line.saturating_sub(1))
+    let (line, col) = index.line_col(src, span.start);
+    let (end_line, end_col) = index.line_col(src, span.end);
+    let excerpt = index
+        .line_at(src, line)
         .unwrap_or("")
         .chars()
         .take(240)
@@ -528,8 +683,13 @@ fn span_view(src: &str, span: Option<diagnostics::Span>) -> (usize, usize, usize
     (line, col, end_line, end_col, excerpt)
 }
 
-fn snippet_diag(src: &str, d: &diagnostics::Diagnostic, severity: &str) -> serde_json::Value {
-    let (line, col, end_line, end_col, excerpt) = span_view(src, d.span);
+fn snippet_diag(
+    index: &diagnostics::LineIndex,
+    src: &str,
+    d: &diagnostics::Diagnostic,
+    severity: &str,
+) -> serde_json::Value {
+    let (line, col, end_line, end_col, excerpt) = span_view(index, src, d.span);
     let mut item = serde_json::json!({
         "code": d.code.as_str(),
         "severity": severity,
@@ -556,15 +716,16 @@ fn cap_items(mut items: Vec<serde_json::Value>) -> (Vec<serde_json::Value>, usiz
 }
 
 fn snippet_envelope(src: &str, report: &crate::CheckReport) -> String {
+    let line_index = diagnostics::LineIndex::new(src);
     let errors: Vec<serde_json::Value> = report
         .errors
         .iter()
-        .map(|d| snippet_diag(src, d, "error"))
+        .map(|d| snippet_diag(&line_index, src, d, "error"))
         .collect();
     let warnings: Vec<serde_json::Value> = report
         .warnings
         .iter()
-        .map(|d| snippet_diag(src, d, "warning"))
+        .map(|d| snippet_diag(&line_index, src, d, "warning"))
         .collect();
     let (errors, dropped_errors) = cap_items(errors);
     let (warnings, dropped_warnings) = cap_items(warnings);
@@ -884,6 +1045,8 @@ struct DoctorInput {
 struct CacheInput {
     /// Path used to locate the enclosing project cache. Defaults to the server working directory.
     path: Option<String>,
+    /// Force a fresh disk scan instead of the cached snapshot. Defaults to false.
+    reconcile: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1682,8 +1845,11 @@ impl RnxMcp {
             return Ok(crate::audit::export_manifest(&report));
         }
         let report = crate::audit::audit_path(&dir).map_err(|e| format!("{e}"))?;
-        let capabilities: serde_json::Value = serde_json::from_str(&crate::audit::report_json(&report))
-            .unwrap_or(serde_json::Value::String(crate::audit::report_json(&report)));
+        let report_text = crate::audit::report_json(&report);
+        let capabilities: serde_json::Value = match serde_json::from_str(&report_text) {
+            Ok(value) => value,
+            Err(_) => serde_json::Value::String(report_text),
+        };
         let drift = crate::audit::lockfile_drift(&dir);
         let denied = crate::audit::parse_deny_licenses(
             &params.0.deny_licenses.unwrap_or_default(),
@@ -1693,24 +1859,20 @@ impl RnxMcp {
                 return Err(format!("unknown license `{license}` in deny list (expected a known SPDX id)"));
             }
         }
-        let (licenses_text, conflicts) = if params.0.licenses.unwrap_or(false) || !denied.is_empty() {
+        let want_licenses = params.0.licenses.unwrap_or(false) || !denied.is_empty();
+        let (licenses_text, conflicts, denied_hits) = if want_licenses {
             match crate::audit::license_report_for_dir(&dir) {
                 Ok(license_report) => {
                     let text = crate::audit::render_license_text(&license_report, &denied);
+                    let denied_hits = crate::audit::denied_hits(&license_report, &denied);
                     let conflicts = license_report.conflicts.clone();
                     let (capped, _) = truncate_text(&text, TEXT_CAP);
-                    (Some(capped), conflicts)
+                    (Some(capped), conflicts, denied_hits)
                 }
                 Err(e) => return Err(format!("{e}")),
             }
         } else {
-            (None, Vec::new())
-        };
-        let denied_hits: Vec<String> = match crate::audit::license_report_for_dir(&dir) {
-            Ok(r) if params.0.licenses.unwrap_or(false) || !denied.is_empty() => {
-                crate::audit::denied_hits(&r, &denied)
-            }
-            _ => Vec::new(),
+            (None, Vec::new(), Vec::new())
         };
         let advisories = if params.0.include_advisories.unwrap_or(true) {
             let base = crate::audit::advisory_registry(params.0.registry.as_deref());
@@ -1807,11 +1969,12 @@ impl RnxMcp {
             })
             .to_string()),
             Err((errs, file)) => {
+                let line_index = diagnostics::LineIndex::new(&src);
                 let items: Vec<serde_json::Value> = errs
                     .iter()
                     .map(|d| {
                         if file.is_none() && !src.is_empty() {
-                            snippet_diag(&src, d, "error")
+                            snippet_diag(&line_index, &src, d, "error")
                         } else {
                             let mut item = serde_json::json!({
                                 "code": d.code.as_str(),
@@ -1978,12 +2141,12 @@ impl RnxMcp {
             .map_err(|e| format!("cannot read {}: {e}", out_path.display()))?;
         let parsed: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-        let modules = parsed
+        let modules: &[serde_json::Value] = parsed
             .get("modules")
             .and_then(|m| m.as_array())
-            .cloned()
-            .or_else(|| parsed.as_array().cloned())
-            .unwrap_or_default();
+            .or_else(|| parsed.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
         let names: Vec<serde_json::Value> = modules
             .iter()
             .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
@@ -2076,7 +2239,7 @@ impl RnxMcp {
 
     #[tool(
         name = "cache_status",
-        description = "Report cache pool sizes (global cache, content-addressed store, products, project cache) without pruning anything. Read-only; pruning stays on the `rnx cache prune` CLI."
+        description = "Report cache pool sizes (global cache, content-addressed store, products, project cache) without pruning anything. Reads the cached snapshot by default; pass `reconcile: true` to rescan disk. Read-only; pruning stays on the `rnx cache prune` CLI."
     )]
     async fn cache_status(&self, params: Parameters<CacheInput>) -> Result<String, String> {
         let cwd = match &params.0.path {
@@ -2084,28 +2247,13 @@ impl RnxMcp {
             None => std::env::current_dir().map_err(|e| format!("cannot read cwd: {e}"))?,
         };
         let global = frontend::cache::global_cache_dir();
-        let store = frontend::fetch::store_root();
-        let (product_files, product_bytes) = frontend::products::products_usage();
         let project = frontend::project::find_project_root(&cwd).unwrap_or_else(|| cwd.clone());
-        let project_cache = frontend::cache::project_cache_dir(&project);
-        Ok(serde_json::json!({
-            "status": "ok",
-            "global": {
-                "path": global.display().to_string(),
-                "bytes": frontend::cache::cache_usage_bytes(&global),
-            },
-            "store": {
-                "path": store.display().to_string(),
-                "bytes": frontend::fetch::store_usage_bytes(),
-            },
-            "products": { "files": product_files, "bytes": product_bytes },
-            "project": {
-                "root": project.display().to_string(),
-                "cache": project_cache.display().to_string(),
-                "bytes": frontend::cache::cache_usage_bytes(&project_cache),
-            },
-        })
-        .to_string())
+        Ok(cache_status_payload(
+            &global,
+            &project,
+            params.0.reconcile.unwrap_or(false),
+            frontend::cache::unix_now_secs(),
+        ))
     }
 
     #[tool(
@@ -2472,5 +2620,158 @@ mod shot_tests {
         std::fs::write(&path, b"not a png").unwrap();
         assert!(read_shot_image(path.to_str().unwrap()).is_none());
         std::fs::remove_file(&path).ok();
+    }
+}
+
+#[cfg(test)]
+mod cache_status_tests {
+    use super::cache_status_payload;
+
+    #[test]
+    fn cache_status_uses_snapshot_until_reconcile() {
+        let global = crate::scratch::dir("mcp-cache-global");
+        let project = crate::scratch::dir("mcp-cache-project");
+        let store = global.join("store");
+        let products = global.join(frontend::products::PRODUCTS_DIR);
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&products).unwrap();
+        std::fs::write(store.join("blob.bin"), b"12345").unwrap();
+        std::fs::write(store.join("notes.txt"), b"abc").unwrap();
+        std::fs::write(products.join("product-a.bin"), b"1234567").unwrap();
+        let project_cache = frontend::cache::project_cache_dir(&project);
+        std::fs::create_dir_all(project_cache.join("objects")).unwrap();
+        std::fs::write(project_cache.join("objects").join("x.bin"), b"1234").unwrap();
+
+        let first: serde_json::Value =
+            serde_json::from_str(&cache_status_payload(&global, &project, false, 1000)).unwrap();
+        assert_eq!(first["status"], "ok", "{first:?}");
+        assert_eq!(first["global"]["bytes"], 5 + 7, "{first:?}");
+        assert_eq!(first["store"]["bytes"], 8, "{first:?}");
+        assert_eq!(first["products"]["files"], 1, "{first:?}");
+        assert_eq!(first["products"]["bytes"], 7, "{first:?}");
+        assert_eq!(first["project"]["bytes"], 4, "{first:?}");
+        assert_eq!(first["snapshot"]["source"], "scan", "{first:?}");
+        assert_eq!(first["snapshot"]["generated_at_secs"], 1000, "{first:?}");
+        assert_eq!(first["snapshot"]["reconcile"], false, "{first:?}");
+
+        std::fs::write(products.join("product-b.bin"), vec![b'x'; 100]).unwrap();
+        let second: serde_json::Value =
+            serde_json::from_str(&cache_status_payload(&global, &project, false, 1100)).unwrap();
+        assert_eq!(second["snapshot"]["source"], "snapshot", "{second:?}");
+        assert_eq!(second["snapshot"]["age_secs"], 100, "{second:?}");
+        assert_eq!(second["products"]["bytes"], 7, "{second:?}");
+
+        let third: serde_json::Value =
+            serde_json::from_str(&cache_status_payload(&global, &project, true, 1200)).unwrap();
+        assert_eq!(third["snapshot"]["source"], "scan", "{third:?}");
+        assert_eq!(third["snapshot"]["reconcile"], true, "{third:?}");
+        assert_eq!(third["products"]["bytes"], 107, "{third:?}");
+        assert_eq!(third["products"]["files"], 2, "{third:?}");
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::{doc_matches, dotted_score, lookup_symbol, name_score};
+
+    fn old_score(text: &str, q: &str) -> u8 {
+        let n = text.to_lowercase();
+        if n == q {
+            3
+        } else if n.starts_with(q) {
+            2
+        } else if n.contains(q) {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[test]
+    fn scores_match_lowercase_reference() {
+        let names = ["ByteBuffer", "readBytes", "", "x", "Caf\u{e9}", "bytes", "a.b", "UPPER"];
+        let queries = ["", "bytebuffer", "byte", "s.byte", "bytes.", ".bytebuffer", "read", "caf\u{e9}", "caf", "x", ".", "a.b", "upper", "UP"];
+        for name in names {
+            for q in queries {
+                let ql = q.to_lowercase();
+                assert_eq!(name_score(name, &ql), old_score(name, &ql), "name={name:?} q={q:?}");
+            }
+        }
+        let pairs = [("bytes", "ByteBuffer"), ("ByteBuffer", "readBytes"), ("", "x"), ("Caf\u{e9}", "Menu"), ("a", "b.c")];
+        for (a, b) in pairs {
+            for q in queries {
+                let ql = q.to_lowercase();
+                assert_eq!(
+                    dotted_score(a, b, &ql),
+                    old_score(&format!("{a}.{b}"), &ql),
+                    "pair={a:?}.{b:?} q={q:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn doc_match_ignores_ascii_case() {
+        let docs = serde_json::json!({ "description": "Fast Reader for UPPER data" });
+        assert!(doc_matches(&docs, "fast reader"));
+        assert!(doc_matches(&docs, "upper"));
+        assert!(!doc_matches(&docs, "slow"));
+        assert!(doc_matches(&docs, ""));
+    }
+
+    fn fixture_api() -> serde_json::Value {
+        serde_json::json!({
+            "modules": [{
+                "name": "bytes",
+                "classes": [{
+                    "name": "ByteBuffer",
+                    "docs": { "description": "A growable buffer" },
+                    "init": "init(cap: Int)",
+                    "fields": [{ "name": "cap", "ty": "Int", "docs": {} }],
+                    "methods": [{ "name": "readBytes", "sig": "fn readBytes(n: Int): Array", "docs": { "description": "Fast reader" } }]
+                }],
+                "functions": [{ "name": "abs", "sig": "fn abs(x: Int): Int", "docs": { "description": "Absolute value" } }],
+                "enums": [{ "name": "Color", "docs": {}, "variants": [{ "name": "Red", "docs": {} }] }],
+                "constants": [{ "name": "LIMIT", "sig": "const LIMIT: Int", "docs": {} }]
+            }]
+        })
+    }
+
+    #[test]
+    fn lookup_covers_exact_prefix_crossing_and_doc_hits() {
+        let api = fixture_api();
+        let exact = lookup_symbol(&api, "bytebuffer", None, 8);
+        assert!(exact.starts_with("3 match(es)"), "{exact}");
+        assert!(exact.contains("## `ByteBuffer` (class, @std/bytes)"), "{exact}");
+        let crossing = lookup_symbol(&api, "s.byte", None, 8);
+        assert!(crossing.contains("`ByteBuffer`"), "{crossing}");
+        let doc_hit = lookup_symbol(&api, "fast", None, 8);
+        assert!(doc_hit.contains("`ByteBuffer.readBytes`"), "{doc_hit}");
+        let variant = lookup_symbol(&api, "color.red", None, 8);
+        assert!(variant.contains("`Color.Red`"), "{variant}");
+        let constant = lookup_symbol(&api, "limit", None, 8);
+        assert!(constant.contains("`LIMIT`"), "{constant}");
+        let miss = lookup_symbol(&api, "zzzz", None, 8);
+        assert!(miss.contains("no symbols matching `zzzz`"), "{miss}");
+        let filtered = lookup_symbol(&api, "bytebuffer", Some("@std/math"), 8);
+        assert!(filtered.contains("in `@std/math`"), "{filtered}");
+    }
+
+    #[test]
+    fn snippet_envelope_reuses_one_line_index() {
+        let src = "fn a(): Int { return 1; }\nfn b(): Int { return unknown; }\n";
+        let span = diagnostics::Span { start: 41, end: 48 };
+        let mut diag = diagnostics::Diagnostic::new(diagnostics::Code::E108, "boom");
+        diag.span = Some(span);
+        let report = crate::CheckReport {
+            errors: vec![diag],
+            warnings: vec![],
+            snapshot: None,
+        };
+        let text = super::snippet_envelope(src, &report);
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["status"], "error");
+        assert_eq!(parsed["errors"][0]["line"], 2);
+        assert_eq!(parsed["errors"][0]["excerpt"], "fn b(): Int { return unknown; }");
     }
 }

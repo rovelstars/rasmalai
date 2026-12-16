@@ -11,6 +11,12 @@
  *
  * Output: one JSON line on stdout:
  *   {"elapsed_ns":N,"max_rss_bytes":N,"user_time_ns":N,"sys_time_ns":N,"exit_code":N}
+ *
+ * t0 is taken before fork() on purpose: elapsed_ns is external wall time
+ * including process startup, which is the comparable quantity across
+ * languages. Callers that need work-only time subtract a no-op baseline
+ * they timed through this same helper (runner.py does, per language/mode)
+ * instead of moving t0, which would change the headline definition.
  */
 #define _GNU_SOURCE
 #include <stdio.h>

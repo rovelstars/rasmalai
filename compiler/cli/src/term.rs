@@ -6,7 +6,9 @@
 //! not change shape just because a TTY happens to be attached.
 
 use diagnostics::theme::{AuraColor, AuraTheme, ColorMode};
+use std::borrow::Cow;
 use std::io::{IsTerminal, Write};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Pick the color mode from raw arguments before clap parses them, so help
@@ -168,26 +170,26 @@ fn visible_width_capped(text: &str, max: usize) -> usize {
 }
 
 /// Truncate to `max` visible columns, closing any SGR state that was open.
-pub fn truncate(text: &str, max: usize) -> String {
-    if visible_width_capped(text, max) <= max {
-        return text.to_string();
-    }
+/// Returns a borrowed slice when the line already fits, so the common
+/// redraw path allocates nothing per line.
+pub fn truncate_cow<'a>(text: &'a str, max: usize) -> Cow<'a, str> {
     if max == 0 {
-        return String::new();
+        if visible_width_capped(text, 0) == 0 {
+            return Cow::Borrowed(text);
+        }
+        return Cow::Owned(String::new());
     }
-    let limit = max.saturating_sub(1);
-    let mut out = String::new();
-    let mut visible = 0;
+    let limit = max - 1;
+    let mut visible = 0usize;
     let mut saw_escape = false;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut cut: Option<(usize, bool)> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
         if c == '\x1b' {
             saw_escape = true;
-            out.push(c);
-            if chars.peek() == Some(&'[') {
-                out.push(chars.next().unwrap());
-                for c in chars.by_ref() {
-                    out.push(c);
+            if matches!(chars.peek(), Some((_, '['))) {
+                chars.next();
+                for (_, c) in chars.by_ref() {
                     if ('@'..='~').contains(&c) {
                         break;
                     }
@@ -195,17 +197,28 @@ pub fn truncate(text: &str, max: usize) -> String {
             }
             continue;
         }
-        if visible == limit {
-            break;
+        if visible == limit && cut.is_none() {
+            cut = Some((idx, saw_escape));
         }
-        out.push(c);
         visible += 1;
+        if visible > max {
+            let (cut_idx, saw_escape) = cut.unwrap_or((idx, saw_escape));
+            let reset = if saw_escape { 4 } else { 0 };
+            let mut out = String::with_capacity(cut_idx + '…'.len_utf8() + reset);
+            out.push_str(&text[..cut_idx]);
+            out.push('…');
+            if saw_escape {
+                out.push_str("\x1b[0m");
+            }
+            return Cow::Owned(out);
+        }
     }
-    out.push('…');
-    if saw_escape {
-        out.push_str("\x1b[0m");
-    }
-    out
+    Cow::Borrowed(text)
+}
+
+/// Truncate to `max` visible columns, closing any SGR state that was open.
+pub fn truncate(text: &str, max: usize) -> String {
+    truncate_cow(text, max).into_owned()
 }
 
 /// Remove SGR and cursor escape sequences so a line can be classified.
@@ -269,6 +282,9 @@ pub struct Live {
     drawn: usize,
     last: Instant,
     interval: Duration,
+    cached_body: String,
+    generation: u64,
+    rendered_generation: u64,
 }
 
 impl Live {
@@ -286,6 +302,9 @@ impl Live {
             drawn: 0,
             last: Instant::now() - interval,
             interval,
+            cached_body: String::new(),
+            generation: 0,
+            rendered_generation: 0,
         }
     }
 
@@ -299,6 +318,9 @@ impl Live {
             drawn: 0,
             last: Instant::now(),
             interval: Duration::ZERO,
+            cached_body: String::new(),
+            generation: 0,
+            rendered_generation: 0,
         }
     }
 
@@ -314,7 +336,10 @@ impl Live {
         if !self.enabled {
             return;
         }
-        self.lines = lines;
+        if lines != self.lines {
+            self.lines = lines;
+            self.generation += 1;
+        }
         self.draw(false);
     }
 
@@ -358,18 +383,24 @@ impl Live {
         if self.lines.is_empty() {
             return;
         }
-        let mut buf = String::new();
+        if self.rendered_generation != self.generation {
+            let mut body = String::new();
+            for line in &self.lines {
+                body.push_str(&truncate_cow(line, self.width));
+                body.push('\n');
+            }
+            self.cached_body = body;
+            self.rendered_generation = self.generation;
+        }
+        let mut prefix = String::new();
         if self.drawn > 0 {
-            buf.push_str(&format!("\r\x1b[{}A", self.drawn));
+            prefix.push_str(&format!("\r\x1b[{}A", self.drawn));
         }
-        buf.push_str("\r\x1b[J");
-        for line in &self.lines {
-            buf.push_str(&truncate(line, self.width));
-            buf.push('\n');
-        }
+        prefix.push_str("\r\x1b[J");
         self.drawn = self.lines.len();
         self.last = Instant::now();
-        let _ = self.out.write_all(buf.as_bytes());
+        let _ = self.out.write_all(prefix.as_bytes());
+        let _ = self.out.write_all(self.cached_body.as_bytes());
         let _ = self.out.flush();
     }
 }
@@ -380,34 +411,60 @@ impl Drop for Live {
     }
 }
 
+type TickerStop = (Mutex<bool>, Condvar);
+
+fn new_ticker_stop() -> Arc<TickerStop> {
+    Arc::new((Mutex::new(false), Condvar::new()))
+}
+
+fn ticker_stopped(stop: &TickerStop) -> bool {
+    *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wait_or_stop(stop: &TickerStop, duration: Duration) -> bool {
+    let (lock, cvar) = stop;
+    let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + duration;
+    while !*stopped {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let (guard, result) = cvar
+            .wait_timeout(stopped, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        stopped = guard;
+        if result.timed_out() {
+            break;
+        }
+    }
+    *stopped
+}
+
 /// Drives a redraw from a background thread while the main thread blocks.
 /// Stopping joins the ticker, so no frame can land after the caller prints.
 pub struct Ticker {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<TickerStop>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Ticker {
     pub fn start(mut frame: impl FnMut(usize) + Send + 'static) -> Ticker {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = new_ticker_stop();
         let flag = stop.clone();
         let handle = std::thread::spawn(move || {
             // Give the first phase (dependency resolution, cache probes) a
             // moment to emit any warnings before the block takes the line.
-            let mut waited = 0u64;
-            while waited < 120 {
-                if flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-                waited += 10;
+            if wait_or_stop(&flag, Duration::from_millis(120)) {
+                return;
             }
             let mut n = 0usize;
-            while !flag.load(Ordering::Relaxed) {
+            while !ticker_stopped(&flag) {
                 frame(n);
                 n = n.wrapping_add(1);
-                std::thread::sleep(Duration::from_millis(80));
+                if wait_or_stop(&flag, Duration::from_millis(80)) {
+                    break;
+                }
             }
         });
         Ticker {
@@ -419,8 +476,12 @@ impl Ticker {
 
 impl Drop for Ticker {
     fn drop(&mut self) {
-        use std::sync::atomic::Ordering;
-        self.stop.store(true, Ordering::Relaxed);
+        {
+            let (lock, cvar) = &*self.stop;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cvar.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -467,6 +528,58 @@ mod tests {
     }
 
     #[test]
+    fn truncate_fitting_line_is_borrowed() {
+        for (text, max) in [("plain", 5), ("plain", 80), ("", 0), ("\x1b[0m", 0), ("a", 1)] {
+            match truncate_cow(text, max) {
+                Cow::Borrowed(b) => assert_eq!(b, text),
+                Cow::Owned(o) => panic!("fitting line allocated: {o:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_overlong_line_is_owned() {
+        assert!(matches!(truncate_cow("abcdef", 4), Cow::Owned(_)));
+        assert_eq!(truncate_cow("abcdef", 4).into_owned(), "abc…");
+        assert_eq!(truncate_cow("ab", 1).into_owned(), "…");
+        assert_eq!(truncate_cow("a", 0).into_owned(), "");
+        assert_eq!(truncate_cow("abc\x1b[0mdef", 4).into_owned(), "abc\x1b[0m…\x1b[0m");
+        assert_eq!(
+            truncate("\x1b[38;5;122mabcdef\x1b[0m", 4),
+            "\x1b[38;5;122mabc…\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn ticker_stop_wakes_long_wait() {
+        let stop = new_ticker_stop();
+        let waiting = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(wait_or_stop(&waiting, Duration::from_secs(60)));
+        });
+        {
+            let (lock, cvar) = &*stop;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), true);
+        handle.join().unwrap();
+        assert!(!wait_or_stop(&new_ticker_stop(), Duration::ZERO));
+    }
+
+    #[test]
+    fn ticker_drop_before_first_frame_emits_nothing() {
+        let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = frames.clone();
+        let ticker = Ticker::start(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        drop(ticker);
+        assert_eq!(frames.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn rows_right_align_detail() {
         let theme = AuraTheme::plain();
         let line = row(&theme, Mark::Done, "parse", "12 ms", 40);
@@ -490,6 +603,28 @@ mod tests {
     }
 
     #[test]
+    fn live_throttles_before_drawing_and_reuses_unchanged_frame() {
+        let (out, bytes) = sink();
+        let mut live = Live::forced(30, Box::new(out));
+        live.interval = Duration::from_millis(80);
+        live.last = Instant::now();
+        live.set(vec!["first".to_string()]);
+        live.set(vec!["second".to_string()]);
+        assert_eq!(text(&bytes), "");
+        live.resume();
+        let drawn = text(&bytes);
+        assert!(drawn.contains("second"), "{drawn:?}");
+        assert!(!drawn.contains("first"), "{drawn:?}");
+        assert_eq!(live.rendered_generation, live.generation);
+        let generation = live.generation;
+        live.set(vec!["second".to_string()]);
+        assert_eq!(live.generation, generation);
+        live.suspend();
+        live.resume();
+        assert_eq!(text(&bytes).matches("second").count(), 2);
+    }
+
+    #[test]
     fn plain_live_writes_only_said_lines() {
         let (out, bytes) = sink();
         let mut live = Live {
@@ -500,6 +635,9 @@ mod tests {
             drawn: 0,
             last: Instant::now(),
             interval: Duration::ZERO,
+            cached_body: String::new(),
+            generation: 0,
+            rendered_generation: 0,
         };
         live.set(vec!["hidden".to_string()]);
         live.finish();

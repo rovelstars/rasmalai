@@ -21,7 +21,7 @@ impl<M: Module> FnLower<'_, M> {
                 for i in 0..fields {
                     b.ins().store(MemFlagsData::trusted(), zero64, ptr, (HEADER_SIZE + i * SLOT_SIZE) as i32);
                 }
-                self.set(b, *dst, ptr);
+                self.set(b, *dst, ptr)?;
                 self.own(*dst);
                 let cname = self.lir.classes.get(*class).map(|c| c.name.rsplit('.').next().unwrap_or(&c.name).to_string()).unwrap_or_default();
                 let name_ptr = self.str_addr(b, &cname)?;
@@ -60,7 +60,7 @@ impl<M: Module> FnLower<'_, M> {
                 for i in 0..fields {
                     b.ins().store(MemFlagsData::trusted(), zero64, ptr, (HEADER_SIZE + i * SLOT_SIZE) as i32);
                 }
-                self.set(b, *dst, ptr);
+                self.set(b, *dst, ptr)?;
                 let cname = self.lir.classes.get(*class).map(|c| c.name.rsplit('.').next().unwrap_or(&c.name).to_string()).unwrap_or_default();
                 let name_ptr = self.str_addr(b, &cname)?;
                 let callee = self.module.declare_func_in_func(self.note_type, &mut b.func);
@@ -105,7 +105,7 @@ impl<M: Module> FnLower<'_, M> {
                 for (i, (l, ty)) in payload.iter().zip(ptys.iter()).enumerate() {
                     let v = self.val(b, *l);
                     let declared_heap = match ty {
-                        LirType::Obj(name) => self.lir.class_index.contains_key(name),
+                        LirType::Obj(name) => self.lir.class_index.contains_key(&**name),
                         LirType::Str | LirType::Array(_) | LirType::Enum(_) => true,
                         _ => false,
                     };
@@ -132,7 +132,7 @@ impl<M: Module> FnLower<'_, M> {
                 for i in payload.len()..max {
                     b.ins().store(MemFlagsData::trusted(), zero64, ptr, (24 + i * SLOT_SIZE) as i32);
                 }
-                self.set(b, *dst, ptr);
+                self.set(b, *dst, ptr)?;
                 self.own(*dst);
                 if let Some(LirType::Enum(ei)) = self.ftypes.get(*dst as usize).cloned() {
                     if let Some(d) = self.lir.enums.get(ei) {
@@ -170,7 +170,7 @@ impl<M: Module> FnLower<'_, M> {
                 }
                 let ptr = self.val(b, *scrut);
                 let v = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, (24 + index * SLOT_SIZE) as i32);
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
                 if matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)) {
                     if self.erased_obj(*dst) {
                         self.any_retain_val(b, v);
@@ -198,7 +198,7 @@ impl<M: Module> FnLower<'_, M> {
                 }
                 let ptr = self.val(b, *scrut);
                 let v = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, 16);
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -210,7 +210,7 @@ impl<M: Module> FnLower<'_, M> {
                 self.trap_if_null(b, *span, "field of null", recv)?;
                 let (ptr, off) = self.indexed_field(b, *obj, *field)?;
                 let v = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, off as i32);
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
                 if matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)) {
                     if self.erased_obj(*dst) {
                         self.any_retain_val(b, v);
@@ -263,7 +263,7 @@ impl<M: Module> FnLower<'_, M> {
                     let callee = self.module.declare_func_in_func(self.closure_release, &mut b.func);
                     b.ins().call(callee, &[old]);
                 } else if let LirType::Obj(name) = &fty {
-                    if self.lir.interface_index.contains_key(name) {
+                    if self.lir.interface_index.contains_key(&**name) {
                         // The concrete class behind an interface field varies,
                         // so ask the heap registry for its size and dtor.
                         self.any_release_val(b, old);
@@ -298,7 +298,7 @@ impl<M: Module> FnLower<'_, M> {
                 self.trap_if_null(b, *span, "field of null", recv)?;
                 let (ptr, off) = self.field_addr(b, *obj, field)?;
                 let v = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, off as i32);
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
                 if matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)) {
                     if self.erased_obj(*dst) {
                         self.any_retain_val(b, v);
@@ -340,8 +340,8 @@ impl<M: Module> FnLower<'_, M> {
                     Some(LirType::Obj(name)) => name.clone(),
                     _ => return Err("field of non-object".to_string()),
                 };
-                let ci = self.lir.class_index.get(&name).copied().ok_or("unknown class".to_string())?;
-                let fi = self.lir.classes[ci].field_index.get(field).copied().ok_or("unknown field".to_string())?;
+                let ci = self.lir.class_index.get(&*name).copied().ok_or("unknown class".to_string())?;
+                let fi = self.lir.classes[ci].field_index.get(&**field).copied().ok_or("unknown field".to_string())?;
                 let fty = self.lir.classes[ci].fields[fi].ty.clone();
                 if matches!(fty, LirType::Any) {
                     self.any_release_val(b, old);
@@ -368,10 +368,10 @@ impl<M: Module> FnLower<'_, M> {
                     let callee = self.module.declare_func_in_func(self.closure_release, &mut b.func);
                     b.ins().call(callee, &[old]);
                 } else if let LirType::Obj(name) = &fty {
-                    if self.lir.interface_index.contains_key(name) {
+                    if self.lir.interface_index.contains_key(&**name) {
                         self.any_release_val(b, old);
                     } else {
-                        let fci = self.lir.class_index.get(name).copied().ok_or("unknown field class".to_string())?;
+                        let fci = self.lir.class_index.get(&**name).copied().ok_or("unknown field class".to_string())?;
                         let size = instance_size(self.lir.classes[fci].fields.len());
                         let dtor = self.dtor_for_class(b, fci)?;
                         let n = b.ins().iconst(types::I64, size as i64);
@@ -390,7 +390,7 @@ impl<M: Module> FnLower<'_, M> {
                 let ptr = self.val(b, *obj);
                 let inst = b.ins().call(callee, &[ptr]);
                 let v = b.inst_results(inst)[0];
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -399,7 +399,7 @@ impl<M: Module> FnLower<'_, M> {
             return Err("unreachable".to_string());
         };
                 let z = b.ins().iconst(types::I64, 0);
-                self.set(b, *dst, z);
+                self.set(b, *dst, z)?;
         Ok(())
     }
 
@@ -411,7 +411,7 @@ impl<M: Module> FnLower<'_, M> {
                 let packed = self.val(b, *gref);
                 let inst = b.ins().call(callee, &[packed]);
                 let v = b.inst_results(inst)[0];
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
                 if matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)) {
                     self.own(*dst);
                 }
@@ -429,13 +429,88 @@ impl<M: Module> FnLower<'_, M> {
     }
 
     pub(super) fn lower_retain(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
-        let Instr::Retain { obj , ..} = ins else {
+        let Instr::Retain { obj, local, ..} = ins else {
             return Err("unreachable".to_string());
         };
-                let callee = self.module.declare_func_in_func(self.retain, &mut b.func);
                 let ptr = self.val(b, *obj);
+                if matches!(self.ftypes.get(*obj as usize), Some(LirType::Any)) || self.erased_obj(*obj) {
+                    self.any_retain_val(b, ptr);
+                    return Ok(());
+                }
+                if !*local {
+                    let callee = self.module.declare_func_in_func(self.retain, &mut b.func);
+                    b.ins().call(callee, &[ptr]);
+                    return Ok(());
+                }
+                use cranelift_codegen::ir::condcodes::IntCC;
+                let check_bb = b.create_block();
+                let notimm_bb = b.create_block();
+                let fast_bb = b.create_block();
+                let call_bb = b.create_block();
+                let merge_bb = b.create_block();
+                let isnull = b.ins().icmp_imm_s(IntCC::Equal, ptr, 0);
+                b.ins().brif(isnull, merge_bb, &[], check_bb, &[]);
+                b.switch_to_block(check_bb);
+                let count = b.ins().load(types::I32, MemFlagsData::trusted(), ptr, 0);
+                let isimm = b.ins().icmp_imm_s(IntCC::Equal, count, -1);
+                b.ins().brif(isimm, merge_bb, &[], notimm_bb, &[]);
+                b.switch_to_block(notimm_bb);
+                let iszero = b.ins().icmp_imm_s(IntCC::Equal, count, 0);
+                b.ins().brif(iszero, call_bb, &[], fast_bb, &[]);
+                b.switch_to_block(fast_bb);
+                let next = b.ins().iadd_imm_s(count, 1);
+                b.ins().store(MemFlagsData::trusted(), next, ptr, 0);
+                b.ins().jump(merge_bb, &[]);
+                b.switch_to_block(call_bb);
+                let callee = self.module.declare_func_in_func(self.retain, &mut b.func);
                 b.ins().call(callee, &[ptr]);
+                b.ins().jump(merge_bb, &[]);
+                b.switch_to_block(merge_bb);
+                b.seal_block(check_bb);
+                b.seal_block(notimm_bb);
+                b.seal_block(fast_bb);
+                b.seal_block(call_bb);
+                b.seal_block(merge_bb);
         Ok(())
+    }
+
+    pub(super) fn release_obj_local(&mut self, b: &mut FunctionBuilder<'_>, ptr: cranelift_codegen::ir::Value, size: i64, dtor: cranelift_codegen::ir::Value) {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let check_bb = b.create_block();
+        let dec_bb = b.create_block();
+        let dec2_bb = b.create_block();
+        let destroy_bb = b.create_block();
+        let zero_bb = b.create_block();
+        let merge_bb = b.create_block();
+        let isnull = b.ins().icmp_imm_s(IntCC::Equal, ptr, 0);
+        b.ins().brif(isnull, merge_bb, &[], check_bb, &[]);
+        b.switch_to_block(check_bb);
+        let count = b.ins().load(types::I32, MemFlagsData::trusted(), ptr, 0);
+        let isimm = b.ins().icmp_imm_s(IntCC::Equal, count, -1);
+        b.ins().brif(isimm, merge_bb, &[], dec_bb, &[]);
+        b.switch_to_block(dec_bb);
+        let next = b.ins().iadd_imm_s(count, -1);
+        b.ins().store(MemFlagsData::trusted(), next, ptr, 0);
+        let isone = b.ins().icmp_imm_s(IntCC::Equal, count, 1);
+        b.ins().brif(isone, destroy_bb, &[], dec2_bb, &[]);
+        b.switch_to_block(dec2_bb);
+        let iszero = b.ins().icmp_imm_s(IntCC::Equal, count, 0);
+        b.ins().brif(iszero, zero_bb, &[], merge_bb, &[]);
+        for bb in [destroy_bb, zero_bb] {
+            b.switch_to_block(bb);
+            b.ins().store(MemFlagsData::trusted(), count, ptr, 0);
+            let callee = self.module.declare_func_in_func(self.release, &mut b.func);
+            let n = b.ins().iconst(types::I64, size);
+            b.ins().call(callee, &[ptr, n, dtor]);
+            b.ins().jump(merge_bb, &[]);
+        }
+        b.switch_to_block(merge_bb);
+        b.seal_block(check_bb);
+        b.seal_block(dec_bb);
+        b.seal_block(dec2_bb);
+        b.seal_block(destroy_bb);
+        b.seal_block(zero_bb);
+        b.seal_block(merge_bb);
     }
 
     pub(super) fn lower_closure_new(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
@@ -482,7 +557,7 @@ impl<M: Module> FnLower<'_, M> {
                     let (size_v, dtor_v, esize_v, edtor_v) =
                         match cty.as_ref() {
                             Some(LirType::Obj(name)) => {
-                                match self.lir.class_index.get(name) {
+                                match self.lir.class_index.get(&**name) {
                                     Some(ci) => {
                                         let size = b.ins().iconst(
                                             types::I64,
@@ -523,7 +598,7 @@ impl<M: Module> FnLower<'_, M> {
                         &[bx, ii, tt, v, size_v, dtor_v, esize_v, edtor_v],
                     );
                 }
-                self.set(b, *dst, bx);
+                self.set(b, *dst, bx)?;
                 self.own(*dst);
                 let zero = b.ins().iconst(types::I64, 0);
                 self.track_heap(b, bx, runtime::native::HEAP_BOX, zero, zero);
@@ -539,7 +614,7 @@ impl<M: Module> FnLower<'_, M> {
                 let e = b.ins().iconst(types::I64, *elem_size as i64);
                 let inst = b.ins().call(callee, &[c, e]);
                 let v = b.inst_results(inst)[0];
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
                 self.own(*dst);
                 if let Some(LirType::Array(inner)) = self.ftypes.get(*dst as usize).cloned() {
                     self.track_array(b, v, &inner)?;
@@ -616,7 +691,7 @@ impl<M: Module> FnLower<'_, M> {
                 let e = b.ins().iconst(types::I64, *elem_size as i64);
                 let inst = b.ins().call(callee, &[a, i, e]);
                 let v = b.inst_results(inst)[0];
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
                 if matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)) {
                     if self.erased_obj(*dst) {
                         self.any_retain_val(b, v);
@@ -672,7 +747,7 @@ impl<M: Module> FnLower<'_, M> {
                 let a = self.val(b, *arr);
                 let inst = b.ins().call(callee, &[a]);
                 let v = b.inst_results(inst)[0];
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -689,7 +764,7 @@ impl<M: Module> FnLower<'_, M> {
                     }
                     _ => b.ins().load(types::I64, flags, p, 0),
                 };
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -712,26 +787,69 @@ impl<M: Module> FnLower<'_, M> {
         Ok(())
     }
 
-    pub(super) fn lower_release(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
-        let Instr::Release { obj , ..} = ins else {
+    pub(super) fn lower_static_load(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
+        let Instr::StaticLoad { dst, slot, .. } = ins else {
             return Err("unreachable".to_string());
         };
+        let id = self.cells.get(*slot).copied().ok_or("static slot out of range".to_string())?;
+        let gv = self.module.declare_data_in_func(id, &mut b.func);
+        let addr = b.ins().symbol_value(types::I64, gv);
+        let flags = MemFlagsData::new();
+        let raw = b.ins().load(types::I64, flags, addr, 0);
+        self.set(b, *dst, raw)?;
+        Ok(())
+    }
+
+    pub(super) fn lower_static_store(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
+        let Instr::StaticStore { slot, src, .. } = ins else {
+            return Err("unreachable".to_string());
+        };
+        let id = self.cells.get(*slot).copied().ok_or("static slot out of range".to_string())?;
+        let gv = self.module.declare_data_in_func(id, &mut b.func);
+        let addr = b.ins().symbol_value(types::I64, gv);
+        let flags = MemFlagsData::new();
+        let raw = self.val(b, *src);
+        b.ins().store(flags, raw, addr, 0);
+        Ok(())
+    }
+
+    pub(super) fn lower_release(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
+        let Instr::Release { obj, local, ..} = ins else {
+            return Err("unreachable".to_string());
+        };
+                if *local && matches!(self.ftypes.get(*obj as usize), Some(LirType::Obj(name)) if self.lir.class_index.contains_key(&**name)) {
+                    let size = self.obj_size(*obj)? as i64;
+                    let ptr = self.val(b, *obj);
+                    let dtor = self.dtor_addr(b, *obj)?;
+                    self.release_obj_local(b, ptr, size, dtor);
+                    self.owned.remove(obj);
+                    let z = b.ins().iconst(types::I64, 0);
+                    b.def_var(self.vars[*obj as usize], z);
+                    return Ok(());
+                }
                 self.release_any(b, *obj, None)?;
+                let z = b.ins().iconst(types::I64, 0);
+                b.def_var(self.vars[*obj as usize], z);
         Ok(())
     }
 
     pub(super) fn lower_release_as(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
-        let Instr::ReleaseAs { obj, class, .. } = ins else {
+        let Instr::ReleaseAs { obj, class, local, .. } = ins else {
             return Err("unreachable".to_string());
         };
                 let size = instance_size(self.lir.classes[*class].fields.len()) as i64;
                 let ptr = self.val(b, *obj);
                 let dtor = self.dtor_for_class(b, *class)?;
-                let callee = self.module.declare_func_in_func(self.release, &mut b.func);
-                let n = b.ins().iconst(types::I64, size);
-                b.ins().call(callee, &[ptr, n, dtor]);
+                if *local {
+                    self.release_obj_local(b, ptr, size, dtor);
+                } else {
+                    let callee = self.module.declare_func_in_func(self.release, &mut b.func);
+                    let n = b.ins().iconst(types::I64, size);
+                    b.ins().call(callee, &[ptr, n, dtor]);
+                }
                 self.owned.remove(obj);
-                self.ever_owned.remove(obj);
+                let z = b.ins().iconst(types::I64, 0);
+                b.def_var(self.vars[*obj as usize], z);
         Ok(())
     }
 
@@ -767,7 +885,7 @@ impl<M: Module> FnLower<'_, M> {
                 } else if matches!(fty, LirType::Closure) {
                     let callee = self.module.declare_func_in_func(self.closure_release, &mut b.func);
                     b.ins().call(callee, &[v]);
-                } else if matches!(&fty, LirType::Obj(name) if self.lir.interface_index.contains_key(name)) {
+                } else if matches!(&fty, LirType::Obj(name) if self.lir.interface_index.contains_key(&**name)) {
                     self.any_release_val(b, v);
                 } else {
                     let size = self.field_obj_size(*obj, *field)?;

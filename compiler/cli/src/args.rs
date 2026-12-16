@@ -51,7 +51,6 @@ impl Mode {
             | Command::Doc { .. }
             | Command::Pack { .. }
             | Command::Unpack { .. }
-            | Command::Bridge { .. }
             | Command::Publish { .. }
             | Command::Unpublish { .. }
             | Command::Vendor { .. }
@@ -62,7 +61,9 @@ impl Mode {
             | Command::Cache { .. }
             | Command::Clean { .. }
             | Command::Bindgen { .. }
+            | Command::Bridge { .. }
             | Command::Task { .. }
+            | Command::Permissions { .. }
             | Command::Completions { .. }
             | Command::Mcp => Mode::Run,
         }
@@ -215,8 +216,8 @@ pub enum Command {
         /// Promote performance warnings to hard errors: bare flag denies all (P201-P203); or comma list, repeatable, e.g. --deny-perf-lints=P201,P203 (or RNX_DENY_PERF_LINTS when the flag is absent; the flag overrides the env)
         #[arg(long = "deny-perf-lints", num_args = 0..=1, default_missing_value = "ALL", require_equals = true, value_delimiter = ',')]
         deny_perf_lints: Vec<String>,
-        /// Show Tier-1 performance notes (P101/P102); hidden by default (or RNX_SHOW_PERF_NOTES=1 when the flag is absent; the flag overrides the env)
-        #[arg(long = "show-perf-notes")]
+        /// Run the performance scan and show Tier-1 performance notes (P101/P102); the scan and its P202/P203 warnings are off by default (or RNX_SHOW_PERF_NOTES=1 when the flag is absent; the flag overrides the env)
+        #[arg(long = "show-perf-notes", alias = "perf-notes")]
         show_perf_notes: bool,
         /// Apply the P201 ZeroInit autofix: preview a unified diff, rewrite sources in place with .bak backups, then verify (re-parse, rebuild, receipt, checksum)
         #[arg(long = "fix")]
@@ -347,6 +348,9 @@ pub enum Command {
         /// Record the installed target pack for this triple in `sysroots`
         #[arg(long)]
         target: Option<String>,
+        /// Record a published bridge index digest (`sha256:<64 hex>`) as `rust.artifactDigest` in Project.deplock instead of resolving
+        #[arg(long = "pin-bridge", value_name = "DIGEST")]
+        pin_bridge: Option<String>,
     },
     /// Re-resolve registry ranges and rewrite Project.deplock with new digests
     Update {
@@ -448,11 +452,6 @@ pub enum Command {
         #[arg(long)]
         out_dir: Option<String>,
     },
-    /// Publish or verify prebuilt Rust bridge artifacts
-    Bridge {
-        #[command(subcommand)]
-        action: BridgeAction,
-    },
     /// Publish the current project to the Rasmalai registry
     Publish {
         /// Registry base URL
@@ -464,6 +463,8 @@ pub enum Command {
         /// Author-asserted OCI index digest for the `artifacts` image (one digest for the one image)
         #[arg(long)]
         artifact: Option<String>,
+        #[command(subcommand)]
+        action: Option<PublishAction>,
     },
     /// Remove a version published in the last 72 hours (`name@version`)
     Unpublish {
@@ -643,6 +644,20 @@ pub enum Command {
         #[arg(long)]
         watch: bool,
     },
+    /// Generate and check Rust bridge shims (generation only; publishing lives under `publish bridge`)
+    Bridge {
+        #[command(subcommand)]
+        action: BridgeAction,
+    },
+    /// Print derived permission requirements, grants, and coverage for a project (runs the analyzer per package; report only, always exits 0 unless the project cannot be read)
+    Permissions {
+        /// Project directory (defaults to the current directory)
+        #[arg(value_name = "PROJECT_DIR")]
+        path: Option<PathBuf>,
+        /// Emit machine-readable JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate shell completion scripts
     Completions {
         /// Target shell
@@ -778,20 +793,21 @@ fn parse_tier(value: &str) -> Result<u8, String> {
 }
 
 #[derive(Subcommand, Debug, Clone)]
-pub enum BridgeAction {
-    /// Record a published bridge index digest in Project.deplock
-    Pin {
-        /// Index digest printed by `rnx bridge publish` (`sha256:<64 hex>`)
-        digest: String,
-    },
-    /// Stage a locally built bridge for publication
-    Stage {
-        /// Target triple (defaults to the host triple)
+pub enum PublishAction {
+    /// Stage, verify, and publish prebuilt Rust bridge artifacts as one digest-pinned OCI index
+    Bridge {
+        /// Target triple to stage and publish (defaults to the host triple for --stage-only, or every v1 target otherwise)
         #[arg(long)]
         target: Option<String>,
-    },
-    /// Publish staged rust-bridge layers as one digest-pinned OCI index
-    Publish {
+        /// Stage the bridge for this target without publishing (for parallel build jobs)
+        #[arg(long = "stage-only")]
+        stage_only: bool,
+        /// Verify a built rust-bridge index directory offline and exit
+        #[arg(long = "verify-only", value_name = "DIR")]
+        verify_only: Option<PathBuf>,
+        /// Record the published index digest in this project's Project.deplock
+        #[arg(long)]
+        pin: bool,
         /// Bare OCI repo ref (defaults to `rustBridgeArtifacts` in Project.config)
         #[arg(long, env = "RNX_RUST_BRIDGE_OCI")]
         repo: Option<String>,
@@ -811,25 +827,111 @@ pub enum BridgeAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Verify a built rust-bridge index without contacting a registry
-    Verify {
-        /// Directory containing index.json, digest.txt, manifests/ and blobs/
-        dir: PathBuf,
-        /// Check one target instead of the full v1 target list
-        #[arg(long)]
-        target: Option<String>,
+}
+
+/// Rust bridge generation commands
+#[derive(Subcommand, Debug, Clone)]
+pub enum BridgeAction {
+    /// Work with the project's shim file (`shims` in Project.config)
+    Shim {
+        #[command(subcommand)]
+        action: ShimAction,
     },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum ShimAction {
+    /// Validate every `from rust` import in the shim file against rustdoc
+    Check,
+    /// Append candidate imports for unsupported bridge items (matching the given crate paths, or all) to the shim file
+    Draft {
+        /// Crate paths or item names to match (empty means all)
+        items: Vec<String>,
+    },
+    /// Print candidate imports for unsupported bridge items without writing files
+    Suggest,
 }
 
 /// Build cache management
 #[derive(Subcommand, Debug, Clone)]
 pub enum CacheAction {
-    /// Prune least-recently-used global cache entries over the byte cap (also removes the old registry/ tree left by previous versions; the content-addressed store/ is retained)
+    /// Prune least-recently-used entries to the shared cache budget (also removes the old registry/ tree left by previous versions; the content-addressed store/ is retained)
     Prune {
-        /// Keep at most this many bytes (default 2 GiB)
+        /// Total budget in bytes across the global cache pools (default RNX_CACHE_MAX_BYTES or 16 GiB)
         #[arg(long)]
         max_bytes: Option<u64>,
+        /// Report what would be pruned without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Also sweep registered project caches unseen past the orphan grace period
+        #[arg(long)]
+        projects: bool,
+        /// Also GC Cargo target directories whole-hash-dir at a time under the Cargo target lock (bridge target plan in dry-runs, workspace target for real)
+        #[arg(long)]
+        cargo: bool,
+        /// Cargo target directory for `--cargo` (defaults to CARGO_TARGET_DIR or the Cargo workspace `target/` directory)
+        #[arg(long = "cargo-target-dir", value_name = "DIR", requires = "cargo")]
+        cargo_target_dir: Option<PathBuf>,
     },
-    /// Show global and project cache usage (global store/ plus project cache)
-    Status,
+    /// Show global and project cache usage from the cached snapshot unless --reconcile is given
+    Status {
+        /// Print machine-readable JSON instead of the human table
+        #[arg(long)]
+        json: bool,
+        /// Rescan the cache tree, rewrite the snapshot, and drop stale activity entries
+        #[arg(long)]
+        reconcile: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CacheAction, Cli, Command};
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    fn prune_action(args: &[&str]) -> CacheAction {
+        let cli = Cli::try_parse_from(args).unwrap();
+        match cli.command {
+            Some(Command::Cache { action }) => action,
+            other => panic!("expected cache command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cache_prune_cargo_flags_parse_and_default_off() {
+        match prune_action(&["rnx", "cache", "prune"]) {
+            CacheAction::Prune {
+                cargo,
+                cargo_target_dir,
+                ..
+            } => {
+                assert!(!cargo);
+                assert_eq!(cargo_target_dir, None);
+            }
+            other => panic!("expected prune, got {other:?}"),
+        }
+        match prune_action(&[
+            "rnx",
+            "cache",
+            "prune",
+            "--cargo",
+            "--dry-run",
+            "--cargo-target-dir",
+            "/tmp/example-target",
+        ]) {
+            CacheAction::Prune {
+                cargo,
+                cargo_target_dir,
+                dry_run,
+                ..
+            } => {
+                assert!(cargo);
+                assert!(dry_run);
+                assert_eq!(cargo_target_dir, Some(PathBuf::from("/tmp/example-target")));
+            }
+            other => panic!("expected prune, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["rnx", "cache", "prune", "--cargo-target-dir", "/tmp/x"]).is_err());
+    }
 }

@@ -5,11 +5,12 @@ use crate::rustdep::bridge::LtoMode;
 use diagnostics::{Code, Diagnostic};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const MANIFEST_FILE: &str = "Project.config";
 
-fn config_cache() -> &'static std::sync::Mutex<std::collections::BTreeMap<(PathBuf, Option<std::time::SystemTime>, u64), ProjectConfig>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<(PathBuf, Option<std::time::SystemTime>, u64), ProjectConfig>>> = std::sync::OnceLock::new();
+fn config_cache() -> &'static std::sync::Mutex<std::collections::BTreeMap<(PathBuf, Option<std::time::SystemTime>, u64, String, String, String), Arc<ProjectConfig>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<(PathBuf, Option<std::time::SystemTime>, u64, String, String, String), Arc<ProjectConfig>>>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
@@ -306,6 +307,7 @@ pub struct ProjectConfig {
     pub keywords: Vec<String>,
     pub artifacts: Option<String>,
     pub rust_bridge_artifacts: Option<String>,
+    pub shims: Option<String>,
     pub license: Option<String>,
     pub native_pins: BTreeMap<String, NativePin>,
     pub patch: Option<PatchConfig>,
@@ -315,7 +317,14 @@ pub struct ProjectConfig {
 }
 
 impl ProjectConfig {
-    pub fn load_from_dir(dir: &Path) -> Result<Option<ProjectConfig>, Diagnostic> {
+    pub fn load_from_dir(dir: &Path) -> Result<Option<Arc<ProjectConfig>>, Diagnostic> {
+        Self::load_from_dir_with_target(dir, crate::config::evaluation_target())
+    }
+
+    pub fn load_from_dir_with_target(
+        dir: &Path,
+        target: crate::config::ConfigTarget,
+    ) -> Result<Option<Arc<ProjectConfig>>, Diagnostic> {
         let path = dir.join(MANIFEST_FILE);
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
@@ -331,6 +340,9 @@ impl ProjectConfig {
             std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()),
             meta.modified().ok(),
             meta.len(),
+            target.os.clone(),
+            target.arch.clone(),
+            target.env.clone(),
         );
         if let Some(cached) = config_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Ok(Some(cached.clone()));
@@ -338,14 +350,15 @@ impl ProjectConfig {
         let text = std::fs::read_to_string(&path).map_err(|e| {
             Diagnostic::new(Code::E108, format!("cannot read {}: {e}", path.display()))
         })?;
-        match parse_config(&text) {
+        match parse_config_with(&text, target) {
             Ok(c) => {
+                let cached = Arc::new(c);
                 let mut cache = config_cache().lock().unwrap_or_else(|e| e.into_inner());
                 if cache.len() >= 256 {
                     cache.clear();
                 }
-                cache.insert(key, c.clone());
-                Ok(Some(c))
+                cache.insert(key, cached.clone());
+                Ok(Some(cached))
             }
             Err(msg) => {
                 let mut diagnostic = Diagnostic::new(
@@ -373,6 +386,10 @@ impl ProjectConfig {
         self.entries.cabi.as_ref().map(|c| root.join(c))
     }
 
+    pub fn shims_path(&self, root: &Path) -> Option<PathBuf> {
+        self.shims.as_ref().map(|s| root.join(s))
+    }
+
     pub fn bin_path(&self, root: &Path, name: &str) -> Option<PathBuf> {
         self.entries.bins.get(name).map(|b| root.join(b))
     }
@@ -385,11 +402,43 @@ pub struct WorkspaceConfig {
 
 #[derive(Debug, Clone)]
 pub struct Manifest {
-    pub project: Option<ProjectConfig>,
+    pub project: Option<Arc<ProjectConfig>>,
     pub workspace: Option<WorkspaceConfig>,
 }
 
+pub fn set_evaluation_target_for_triple(triple: &str) -> bool {
+    match crate::config::ConfigTarget::from_triple(triple) {
+        Some(target) => {
+            crate::config::set_evaluation_target(target);
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn load_manifest(dir: &Path) -> Result<Option<Manifest>, Diagnostic> {
+    load_manifest_with_target(dir, crate::config::evaluation_target())
+}
+
+pub fn load_manifest_for_triple(
+    dir: &Path,
+    triple: Option<&str>,
+) -> Result<Option<Manifest>, Diagnostic> {
+    match triple {
+        Some(triple) => {
+            let target = crate::config::ConfigTarget::from_triple(triple).ok_or_else(|| {
+                Diagnostic::new(Code::E108, format!("unsupported target `{triple}`"))
+            })?;
+            load_manifest_with_target(dir, target)
+        }
+        None => load_manifest(dir),
+    }
+}
+
+pub fn load_manifest_with_target(
+    dir: &Path,
+    target: crate::config::ConfigTarget,
+) -> Result<Option<Manifest>, Diagnostic> {
     let path = dir.join(MANIFEST_FILE);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
@@ -401,8 +450,8 @@ pub fn load_manifest(dir: &Path) -> Result<Option<Manifest>, Diagnostic> {
             ));
         }
     };
-    match parse_manifest(&text) {
-        Ok((project, workspace)) => Ok(Some(Manifest { project, workspace })),
+    match parse_manifest_with(&text, target) {
+        Ok((project, workspace)) => Ok(Some(Manifest { project: project.map(Arc::new), workspace })),
         Err(msg) => {
             let mut diagnostic = Diagnostic::new(
                 Code::E108,
@@ -451,8 +500,16 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
 pub fn resolve_workspace_members(
     ws_root: &Path,
     ws: &WorkspaceConfig,
-) -> Result<BTreeMap<String, (PathBuf, ProjectConfig)>, Diagnostic> {
-    let mut members: BTreeMap<String, (PathBuf, ProjectConfig)> = BTreeMap::new();
+) -> Result<BTreeMap<String, (PathBuf, std::sync::Arc<ProjectConfig>)>, Diagnostic> {
+    resolve_workspace_members_with_target(ws_root, ws, crate::config::evaluation_target())
+}
+
+pub fn resolve_workspace_members_with_target(
+    ws_root: &Path,
+    ws: &WorkspaceConfig,
+    target: crate::config::ConfigTarget,
+) -> Result<BTreeMap<String, (PathBuf, std::sync::Arc<ProjectConfig>)>, Diagnostic> {
+    let mut members: BTreeMap<String, (PathBuf, std::sync::Arc<ProjectConfig>)> = BTreeMap::new();
     for pattern in &ws.members {
         let mut roots: Vec<PathBuf> = Vec::new();
         if let Some(prefix) = pattern.strip_suffix("/*") {
@@ -479,7 +536,7 @@ pub fn resolve_workspace_members(
             roots.push(ws_root.join(pattern));
         }
         for root in roots {
-            let cfg = ProjectConfig::load_from_dir(&root)?.ok_or_else(|| {
+            let cfg = ProjectConfig::load_from_dir_with_target(&root, target.clone())?.ok_or_else(|| {
                 Diagnostic::new(
                     Code::E108,
                     format!("workspace member `{pattern}` has no Project.config"),
@@ -542,23 +599,50 @@ fn obj_get<'a>(v: &'a ConfigValue, key: &str) -> Option<&'a ConfigValue> {
     v.get(key)
 }
 
-fn req_str(obj: &ConfigValue, key: &str) -> Result<String, String> {
-    match obj_get(obj, key) {
-        Some(ConfigValue::String(s)) => Ok(s.clone()),
+fn peek_field<'a>(fields: &'a [(String, ConfigValue)], key: &str) -> Option<&'a ConfigValue> {
+    fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn take_field(fields: &mut Vec<(String, ConfigValue)>, key: &str) -> Option<ConfigValue> {
+    let pos = fields.iter().position(|(k, _)| k == key)?;
+    Some(fields.remove(pos).1)
+}
+
+fn take_field_value(val: ConfigValue, key: &str) -> Option<ConfigValue> {
+    match val {
+        ConfigValue::Object(mut fields) => take_field(&mut fields, key),
+        _ => None,
+    }
+}
+
+fn has_field(fields: &[(String, ConfigValue)], key: &str) -> bool {
+    peek_field(fields, key).is_some()
+}
+
+fn take_string_value(val: Option<ConfigValue>) -> Option<String> {
+    match val {
+        Some(ConfigValue::String(s)) => Some(s),
+        _ => None,
+    }
+}
+
+fn req_str(fields: &mut Vec<(String, ConfigValue)>, key: &str) -> Result<String, String> {
+    match take_field(fields, key) {
+        Some(ConfigValue::String(s)) => Ok(s),
         Some(_) => Err(format!("field `{key}` must be a string")),
         None => Err(format!("missing required field `{key}`")),
     }
 }
 
-fn opt_str(obj: &ConfigValue, key: &str, default: &str) -> Result<String, String> {
-    match obj_get(obj, key) {
-        Some(ConfigValue::String(s)) => Ok(s.clone()),
+fn opt_str(fields: &mut Vec<(String, ConfigValue)>, key: &str, default: &str) -> Result<String, String> {
+    match take_field(fields, key) {
+        Some(ConfigValue::String(s)) => Ok(s),
         Some(_) => Err(format!("field `{key}` must be a string")),
         None => Ok(default.to_string()),
     }
 }
 
-pub fn validate_artifact_ref(value: &str) -> Result<String, String> {
+pub fn check_artifact_ref(value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err("field `artifacts` must be a bare OCI repo ref string (e.g. `artifacts: \"ghcr.io/org/sqlite3\"`); digest-bearing or keyed `artifacts` tables are rejected".to_string());
     }
@@ -602,7 +686,19 @@ pub fn validate_artifact_ref(value: &str) -> Result<String, String> {
     {
         return Err("field `artifacts` must be a bare OCI repo ref string (e.g. `artifacts: \"ghcr.io/org/sqlite3\"`); digest-bearing or keyed `artifacts` tables are rejected".to_string());
     }
+    Ok(())
+}
+
+pub fn validate_artifact_ref(value: &str) -> Result<String, String> {
+    check_artifact_ref(value)?;
     Ok(value.to_string())
+}
+
+fn check_artifact_decl(val: &ConfigValue) -> Result<(), String> {
+    match val {
+        ConfigValue::String(s) => check_artifact_ref(s),
+        _ => Err("field `artifacts` must be a bare OCI repo ref string (e.g. `artifacts: \"ghcr.io/org/sqlite3\"`); digest-bearing or keyed `artifacts` tables are rejected".to_string()),
+    }
 }
 
 pub fn parse_artifact_decl(val: &ConfigValue) -> Result<Option<String>, String> {
@@ -621,17 +717,25 @@ fn parse_link_value(name: &str, val: &ConfigValue) -> Result<crate::license::Lin
     }
 }
 
+fn parse_link_value_take(name: &str, fields: &[(String, ConfigValue)]) -> Result<crate::license::LinkPreference, String> {
+    match peek_field(fields, "link") {
+        None => Ok(crate::license::LinkPreference::Auto),
+        Some(ConfigValue::String(s)) => crate::license::LinkPreference::parse(s)
+            .map_err(|e| format!("dependency `{name}`: {e}")),
+        Some(_) => Err(format!("dependency `{name}`: `link` must be a string")),
+    }
+}
+
 fn is_rust_ident(name: &str) -> bool {
     let Some(first) = name.as_bytes().first() else { return false };
     (first.is_ascii_alphabetic() || *first == b'_')
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-fn parse_opaque_constructors(name: &str, val: &ConfigValue) -> Result<OpaqueConstructors, String> {
+fn check_opaque_constructors(name: &str, val: &ConfigValue) -> Result<(), String> {
     let ConfigValue::Object(entries) = val else {
         return Err(format!("dependency `{name}`: rust `opaqueConstructors` must be an object"));
     };
-    let mut out = BTreeMap::new();
     for (type_name, constructors) in entries {
         if !is_rust_ident(type_name) {
             return Err(format!("dependency `{name}`: rust `opaqueConstructors` key `{type_name}` is not a Rust type name"));
@@ -642,7 +746,6 @@ fn parse_opaque_constructors(name: &str, val: &ConfigValue) -> Result<OpaqueCons
         if constructors.is_empty() {
             return Err(format!("dependency `{name}`: rust `opaqueConstructors.{type_name}` needs at least one constructor"));
         }
-        let mut methods = BTreeMap::new();
         for (ctor_name, signature) in constructors {
             if !is_rust_ident(ctor_name) {
                 return Err(format!("dependency `{name}`: rust `opaqueConstructors.{type_name}` key `{ctor_name}` is not a Rust function name"));
@@ -653,18 +756,15 @@ fn parse_opaque_constructors(name: &str, val: &ConfigValue) -> Result<OpaqueCons
             crate::rustdep::abi::parse_constructor_signature(signature).map_err(|reason| {
                 format!("dependency `{name}`: rust `opaqueConstructors.{type_name}.{ctor_name}` {reason}")
             })?;
-            methods.insert(ctor_name.clone(), signature.clone());
         }
-        out.insert(type_name.clone(), methods);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn parse_opaque_methods(name: &str, val: &ConfigValue) -> Result<OpaqueMethods, String> {
+fn check_opaque_methods(name: &str, val: &ConfigValue) -> Result<(), String> {
     let ConfigValue::Object(entries) = val else {
         return Err(format!("dependency `{name}`: rust `opaqueMethods` must be an object"));
     };
-    let mut out = BTreeMap::new();
     for (type_name, methods) in entries {
         if !is_rust_ident(type_name) {
             return Err(format!("dependency `{name}`: rust `opaqueMethods` key `{type_name}` is not a Rust type name"));
@@ -675,7 +775,6 @@ fn parse_opaque_methods(name: &str, val: &ConfigValue) -> Result<OpaqueMethods, 
         if methods.is_empty() {
             return Err(format!("dependency `{name}`: rust `opaqueMethods.{type_name}` needs at least one method"));
         }
-        let mut entries = BTreeMap::new();
         for (method_name, signature) in methods {
             if !is_rust_ident(method_name) {
                 return Err(format!("dependency `{name}`: rust `opaqueMethods.{type_name}` key `{method_name}` is not a Rust function name"));
@@ -686,30 +785,97 @@ fn parse_opaque_methods(name: &str, val: &ConfigValue) -> Result<OpaqueMethods, 
             crate::rustdep::abi::parse_method_signature(signature).map_err(|reason| {
                 format!("dependency `{name}`: rust `opaqueMethods.{type_name}.{method_name}` {reason}")
             })?;
-            entries.insert(method_name.clone(), signature.clone());
         }
-        out.insert(type_name.clone(), entries);
+    }
+    Ok(())
+}
+
+fn parse_opaque_constructors_take(name: &str, val: ConfigValue) -> Result<OpaqueConstructors, String> {
+    let ConfigValue::Object(entries) = val else {
+        return Err(format!("dependency `{name}`: rust `opaqueConstructors` must be an object"));
+    };
+    let mut out = BTreeMap::new();
+    for (type_name, constructors) in entries {
+        if !is_rust_ident(&type_name) {
+            return Err(format!("dependency `{name}`: rust `opaqueConstructors` key `{type_name}` is not a Rust type name"));
+        }
+        let ConfigValue::Object(constructors) = constructors else {
+            return Err(format!("dependency `{name}`: rust `opaqueConstructors.{type_name}` must be an object"));
+        };
+        if constructors.is_empty() {
+            return Err(format!("dependency `{name}`: rust `opaqueConstructors.{type_name}` needs at least one constructor"));
+        }
+        let mut methods = BTreeMap::new();
+        for (ctor_name, signature) in constructors {
+            if !is_rust_ident(&ctor_name) {
+                return Err(format!("dependency `{name}`: rust `opaqueConstructors.{type_name}` key `{ctor_name}` is not a Rust function name"));
+            }
+            let ConfigValue::String(signature) = signature else {
+                return Err(format!("dependency `{name}`: rust `opaqueConstructors.{type_name}.{ctor_name}` must be a string"));
+            };
+            crate::rustdep::abi::parse_constructor_signature(&signature).map_err(|reason| {
+                format!("dependency `{name}`: rust `opaqueConstructors.{type_name}.{ctor_name}` {reason}")
+            })?;
+            methods.insert(ctor_name, signature);
+        }
+        out.insert(type_name, methods);
     }
     Ok(out)
 }
 
-fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, String> {
+fn parse_opaque_methods_take(name: &str, val: ConfigValue) -> Result<OpaqueMethods, String> {
+    let ConfigValue::Object(entries) = val else {
+        return Err(format!("dependency `{name}`: rust `opaqueMethods` must be an object"));
+    };
+    let mut out = BTreeMap::new();
+    for (type_name, methods) in entries {
+        if !is_rust_ident(&type_name) {
+            return Err(format!("dependency `{name}`: rust `opaqueMethods` key `{type_name}` is not a Rust type name"));
+        }
+        let ConfigValue::Object(methods) = methods else {
+            return Err(format!("dependency `{name}`: rust `opaqueMethods.{type_name}` must be an object"));
+        };
+        if methods.is_empty() {
+            return Err(format!("dependency `{name}`: rust `opaqueMethods.{type_name}` needs at least one method"));
+        }
+        let mut entries = BTreeMap::new();
+        for (method_name, signature) in methods {
+            if !is_rust_ident(&method_name) {
+                return Err(format!("dependency `{name}`: rust `opaqueMethods.{type_name}` key `{method_name}` is not a Rust function name"));
+            }
+            let ConfigValue::String(signature) = signature else {
+                return Err(format!("dependency `{name}`: rust `opaqueMethods.{type_name}.{method_name}` must be a string"));
+            };
+            crate::rustdep::abi::parse_method_signature(&signature).map_err(|reason| {
+                format!("dependency `{name}`: rust `opaqueMethods.{type_name}.{method_name}` {reason}")
+            })?;
+            entries.insert(method_name, signature);
+        }
+        out.insert(type_name, entries);
+    }
+    Ok(out)
+}
+
+enum DepProbe<'a> {
+    Path(&'a str),
+    NativeFrom(&'a str),
+    Other,
+}
+
+fn check_dependency<'a>(name: &str, val: &'a ConfigValue) -> Result<DepProbe<'a>, String> {
     match val {
         ConfigValue::String(s) => {
             if s.starts_with('.') || s.contains('/') {
-                return Ok(DependencySpec::Path {
-                    path: PathBuf::from(s),
-                    link: crate::license::LinkPreference::Auto,
-                });
+                return Ok(DepProbe::Path(s));
             }
             if s.is_empty() {
                 return Err(format!("dependency `{name}`: version must not be empty"));
             }
-            Ok(DependencySpec::Semver { version: s.clone(), link: crate::license::LinkPreference::Auto })
+            Ok(DepProbe::Other)
         }
         ConfigValue::Object(fields) => {
             let get_str = |key: &str| match obj_get(val, key) {
-                Some(ConfigValue::String(s)) => Some(s.clone()),
+                Some(ConfigValue::String(s)) => Some(s.as_str()),
                 _ => None,
             };
             let has = |key: &str| obj_get(val, key).is_some();
@@ -722,29 +888,28 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                     }
                 }
                 let package = match obj_get(val, "alias") {
-                    Some(ConfigValue::String(s)) if !s.is_empty() => s.clone(),
+                    Some(ConfigValue::String(s)) if !s.is_empty() => s.as_str(),
                     Some(ConfigValue::String(_)) => {
                         return Err(format!("dependency `{name}`: `alias` must not be empty"));
                     }
                     Some(_) => return Err(format!("dependency `{name}`: `alias` must be a string")),
                     None => return Err(format!("dependency `{name}`: missing field `alias`")),
                 };
-                if !is_package_name(&package) {
+                if !is_package_name(package) {
                     return Err(format!(
                         "dependency `{name}`: `alias` `{package}` is not a valid package name (expected `name` or `@scope/name`, lowercase letters, digits, hyphens)"
                     ));
                 }
-                let version = match obj_get(val, "version") {
+                match obj_get(val, "version") {
                     Some(ConfigValue::String(s)) => {
                         if !crate::fetch::is_valid_range(s) {
                             return Err(format!("dependency `{name}`: `version` `{s}` is not a valid range (expected `*`, `^1.2.0`, `~1.2.0`, `>=1.2.0`, or an exact `1.2.0`)"));
                         }
-                        Some(s.clone())
                     }
                     Some(_) => return Err(format!("dependency `{name}`: `version` must be a string")),
-                    None => None,
-                };
-                return Ok(DependencySpec::Alias { package, version });
+                    None => {}
+                }
+                return Ok(DepProbe::Other);
             }
             let has_path = has("path");
             let has_git = has("git");
@@ -768,54 +933,54 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                 if has_path || has_url || has_version || has_native {
                     return Err(format!("dependency `{name}`: `rust` cannot mix with `path`, `url`, `version`, or `native`"));
                 }
-                let package = match obj_get(val, "package") {
+                match obj_get(val, "package") {
                     Some(ConfigValue::String(s)) if !s.is_empty()
-                        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') => Some(s.clone()),
+                        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') => {}
                     Some(_) => return Err(format!("dependency `{name}`: rust `package` must be a non-empty crate name")),
-                    None => None,
-                };
-                let read_version = |v: Option<&ConfigValue>| -> Result<Option<String>, String> {
+                    None => {}
+                }
+                let read_version = |v: Option<&'a ConfigValue>| -> Result<Option<&'a str>, String> {
                     match v {
                         None => Ok(None),
-                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
-                        Some(_) => return Err(format!("dependency `{name}`: rust `version` must be a non-empty string")),
+                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+                        Some(_) => Err(format!("dependency `{name}`: rust `version` must be a non-empty string")),
                     }
                 };
-                let read_registry = |v: Option<&ConfigValue>| -> Result<Option<String>, String> {
+                let read_registry = |v: Option<&'a ConfigValue>| -> Result<Option<&'a str>, String> {
                     match v {
                         None => Ok(None),
-                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
-                        Some(_) => return Err(format!("dependency `{name}`: rust `registry` must be a non-empty string")),
+                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+                        Some(_) => Err(format!("dependency `{name}`: rust `registry` must be a non-empty string")),
                     }
                 };
-                let read_git = |v: Option<&ConfigValue>| -> Result<Option<String>, String> {
+                let read_git = |v: Option<&'a ConfigValue>| -> Result<Option<&'a str>, String> {
                     match v {
                         None => Ok(None),
-                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
-                        Some(_) => return Err(format!("dependency `{name}`: rust `git` must be a non-empty URL")),
+                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+                        Some(_) => Err(format!("dependency `{name}`: rust `git` must be a non-empty URL")),
                     }
                 };
-                let read_rev = |v: Option<&ConfigValue>| -> Result<Option<String>, String> {
+                let read_rev = |v: Option<&'a ConfigValue>| -> Result<Option<&'a str>, String> {
                     match v {
                         None => Ok(None),
-                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
-                        Some(_) => return Err(format!("dependency `{name}`: rust `rev` must be a non-empty string")),
+                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+                        Some(_) => Err(format!("dependency `{name}`: rust `rev` must be a non-empty string")),
                     }
                 };
-                let read_path = |v: Option<&ConfigValue>| -> Result<Option<PathBuf>, String> {
+                let read_path = |v: Option<&'a ConfigValue>| -> Result<Option<&'a str>, String> {
                     match v {
                         None => Ok(None),
                         Some(ConfigValue::String(s)) if !s.is_empty() => {
-                            let path = PathBuf::from(s);
+                            let path = Path::new(s);
                             if path.is_absolute() {
                                 return Err(format!("dependency `{name}`: rust `path` must be relative to the package root"));
                             }
                             if path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
                                 return Err(format!("dependency `{name}`: rust `path` must stay inside the package root"));
                             }
-                            Ok(Some(path))
+                            Ok(Some(s.as_str()))
                         }
-                        Some(_) => return Err(format!("dependency `{name}`: rust `path` must be a non-empty relative string")),
+                        Some(_) => Err(format!("dependency `{name}`: rust `path` must be a non-empty relative string")),
                     }
                 };
                 let (version, registry, git, rev, path) = match obj_get(val, "rust") {
@@ -824,7 +989,7 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                             return Err(format!("dependency `{name}`: rust version must not be empty"));
                         }
                         (
-                            Some(s.clone()),
+                            Some(s.as_str()),
                             read_registry(obj_get(val, "registry"))?,
                             read_git(obj_get(val, "git"))?,
                             read_rev(obj_get(val, "rev"))?,
@@ -867,103 +1032,87 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                 if version.is_none() && git.is_none() && path.is_none() {
                     return Err(format!("dependency `{name}`: rust dependency needs a version, a git source, or a path"));
                 }
-                let source = match path {
-                    Some(path) => RustSource::Path { path },
-                    None => match git {
-                        Some(url) => RustSource::Git { url, rev },
-                        None => match registry {
-                            Some(name) => RustSource::Registry(name),
-                            None => RustSource::CratesIo,
-                        },
-                    },
-                };
-                let features = match obj_get(val, "features") {
+                match obj_get(val, "features") {
                     Some(ConfigValue::Array(items)) => {
-                        let mut out = Vec::with_capacity(items.len());
                         for item in items {
                             match item {
-                                ConfigValue::String(s) if !s.is_empty() => out.push(s.clone()),
+                                ConfigValue::String(s) if !s.is_empty() => {}
                                 _ => return Err(format!("dependency `{name}`: rust `features` must hold non-empty strings")),
                             }
                         }
-                        out
                     }
                     Some(_) => return Err(format!("dependency `{name}`: rust `features` must be an array")),
-                    None => Vec::new(),
-                };
-                let default_features = match (obj_get(val, "default_features"), obj_get(val, "default-features")) {
+                    None => {}
+                }
+                match (obj_get(val, "default_features"), obj_get(val, "default-features")) {
                     (Some(_), Some(_)) => {
                         return Err(format!("dependency `{name}`: use `default_features`, not both spellings"));
                     }
-                    (Some(ConfigValue::Bool(b)), None) | (None, Some(ConfigValue::Bool(b))) => *b,
+                    (Some(ConfigValue::Bool(_)), None) | (None, Some(ConfigValue::Bool(_))) => {}
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(format!("dependency `{name}`: rust `default_features` must be a boolean"));
                     }
-                    (None, None) => true,
-                };
-                let async_promise = match obj_get(val, "async") {
-                    Some(ConfigValue::String(value)) if value == "promise" => true,
-                    Some(ConfigValue::String(value)) if value == "block" => false,
+                    (None, None) => {}
+                }
+                match obj_get(val, "async") {
+                    Some(ConfigValue::String(value)) if value == "promise" || value == "block" => {}
                     Some(_) => {
                         return Err(format!(
                             "dependency `{name}`: rust `async` must be \"promise\" or \"block\""
                         ));
                     }
-                    None => true,
-                };
+                    None => {}
+                }
                 if obj_get(val, "monomorphs").is_some() {
                     return Err(format!(
                         "dependency `{name}`: `monomorphs` is no longer supported.\nRemove the `monomorphs` key from this dependency; Rust monomorphs are inferred from rustdoc JSON."
                     ));
                 }
-                let main_class = match obj_get(val, "main_class") {
-                    Some(ConfigValue::String(value)) if !value.is_empty() => Some(value.clone()),
+                match obj_get(val, "main_class") {
+                    Some(ConfigValue::String(value)) if !value.is_empty() => {}
                     Some(_) => return Err(format!("dependency `{name}`: rust `main_class` must be a non-empty string")),
-                    None => None,
-                };
-                let opaque_paths = match obj_get(val, "opaquePaths") {
-                    None => BTreeMap::new(),
+                    None => {}
+                }
+                match obj_get(val, "opaquePaths") {
+                    None => {}
                     Some(ConfigValue::Object(entries)) => {
-                        let mut out = BTreeMap::new();
                         for (key, value) in entries {
-                            let ConfigValue::String(path) = value else {
+                            let ConfigValue::String(_) = value else {
                                 return Err(format!("dependency `{name}`: rust `opaquePaths.{key}` must be a string"));
                             };
-                            out.insert(key.clone(), path.clone());
                         }
-                        out
                     }
                     Some(_) => return Err(format!("dependency `{name}`: rust `opaquePaths` must be an object")),
-                };
-                let opaque_constructors = match obj_get(val, "opaqueConstructors") {
-                    None => BTreeMap::new(),
-                    Some(value) => parse_opaque_constructors(name, value)?,
-                };
-                let opaque_methods = match obj_get(val, "opaqueMethods") {
-                    None => BTreeMap::new(),
-                    Some(value) => parse_opaque_methods(name, value)?,
-                };
+                }
+                match obj_get(val, "opaqueConstructors") {
+                    None => {}
+                    Some(value) => check_opaque_constructors(name, value)?,
+                }
+                match obj_get(val, "opaqueMethods") {
+                    None => {}
+                    Some(value) => check_opaque_methods(name, value)?,
+                }
                 let link = parse_link_value(name, val)?;
                 if link == crate::license::LinkPreference::Dynamic {
                     return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (rust dependencies link statically)"));
                 }
-                return Ok(DependencySpec::Rust { package, source, version, features, default_features, async_promise, main_class, opaque_paths, opaque_constructors, opaque_methods, link });
+                return Ok(DepProbe::Other);
             }
             if has_native {
                 if has_git || has_url {
                     return Err(format!("dependency `{name}`: `native` must not mix with `git` or `url`"));
                 }
-                let lib = match obj_get(val, "native") {
-                    Some(ConfigValue::String(s)) if !s.is_empty() => s.clone(),
+                match obj_get(val, "native") {
+                    Some(ConfigValue::String(s)) if !s.is_empty() => {}
                     _ => return Err(format!("dependency `{name}`: `native` must be a non-empty string")),
-                };
+                }
                 let system = match obj_get(val, "system") {
                     Some(ConfigValue::Bool(b)) => *b,
                     Some(_) => return Err(format!("dependency `{name}`: `system` must be a boolean")),
                     None => false,
                 };
                 let path = match obj_get(val, "path") {
-                    Some(ConfigValue::String(s)) => Some(PathBuf::from(s)),
+                    Some(ConfigValue::String(s)) => Some(s.as_str()),
                     Some(_) => return Err(format!("dependency `{name}`: `path` must be a string")),
                     None => None,
                 };
@@ -972,13 +1121,13 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                         if !crate::fetch::is_valid_range(s) {
                             return Err(format!("dependency `{name}`: `version` `{s}` is not a valid range (expected `*`, `^1.2.0`, `~1.2.0`, `>=1.2.0`, or an exact `1.2.0`)"));
                         }
-                        Some(s.clone())
+                        Some(s.as_str())
                     }
                     Some(_) => return Err(format!("dependency `{name}`: `version` must be a string")),
                     None => None,
                 };
                 let from = match obj_get(val, "from") {
-                    Some(ConfigValue::String(s)) if !s.is_empty() => Some(s.clone()),
+                    Some(ConfigValue::String(s)) if !s.is_empty() => Some(s.as_str()),
                     Some(_) => return Err(format!("dependency `{name}`: `from` must be a non-empty string")),
                     None => None,
                 };
@@ -994,8 +1143,11 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                 if path.is_some() && from.is_some() {
                     return Err(format!("dependency `{name}`: vendored `path` and `from` cannot combine (titles live in the declared `artifacts` image, not in a checkout)"));
                 }
-                let link = parse_link_value(name, val)?;
-                return Ok(DependencySpec::Native { lib, system, path, version, from, link });
+                let _link = parse_link_value(name, val)?;
+                return Ok(match from {
+                    Some(title) => DepProbe::NativeFrom(title),
+                    None => DepProbe::Other,
+                });
             }
             let kinds = [has_path, has_git, has_url || (has_version && !has_git && !has_path)].iter().filter(|&&b| b).count();
             if kinds > 1 {
@@ -1010,18 +1162,15 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                     return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (path dependencies link statically)"));
                 }
                 return match obj_get(val, "path") {
-                    Some(ConfigValue::String(s)) => Ok(DependencySpec::Path {
-                        path: PathBuf::from(s),
-                        link,
-                    }),
+                    Some(ConfigValue::String(s)) => Ok(DepProbe::Path(s)),
                     _ => Err(format!("dependency `{name}`: `path` must be a string")),
                 };
             }
             if has_git {
-                let git = match obj_get(val, "git") {
-                    Some(ConfigValue::String(s)) => s.clone(),
+                match obj_get(val, "git") {
+                    Some(ConfigValue::String(_)) => {}
                     _ => return Err(format!("dependency `{name}`: `git` must be a string")),
-                };
+                }
                 let rev = get_str("rev")
                     .or_else(|| get_str("tag"))
                     .or_else(|| get_str("branch"));
@@ -1033,7 +1182,7 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                         ))
                     }
                 };
-                if obj_get(val, "rev").is_some() && matches!(rev.as_str(), "main" | "master" | "HEAD") {
+                if obj_get(val, "rev").is_some() && matches!(rev, "main" | "master" | "HEAD") {
                     return Err(format!(
                         "dependency `{name}`: pin a tag or commit in `rev`, not branch `{rev}` (use `branch = \"{rev}\"` for a moving target)"
                     ));
@@ -1042,29 +1191,27 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
                 if link == crate::license::LinkPreference::Dynamic {
                     return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (git dependencies link statically)"));
                 }
-                return Ok(DependencySpec::Git { git, rev, link });
+                return Ok(DepProbe::Other);
             }
             if has_url {
-                let url = match obj_get(val, "url") {
-                    Some(ConfigValue::String(s)) => s.clone(),
+                match obj_get(val, "url") {
+                    Some(ConfigValue::String(_)) => {}
                     _ => return Err(format!("dependency `{name}`: `url` must be a string")),
-                };
-                let version = get_str("version").unwrap_or_default();
-                let checksum = get_str("checksum");
+                }
                 let link = parse_link_value(name, val)?;
                 if link == crate::license::LinkPreference::Dynamic {
                     return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (tarball dependencies link statically)"));
                 }
-                return Ok(DependencySpec::Url { version, url, checksum, link });
+                return Ok(DepProbe::Other);
             }
             if has_version {
                 return match obj_get(val, "version") {
-                    Some(ConfigValue::String(s)) => {
+                    Some(ConfigValue::String(_)) => {
                         let link = parse_link_value(name, val)?;
                         if link == crate::license::LinkPreference::Dynamic {
                             return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (registry sources link statically)"));
                         }
-                        Ok(DependencySpec::Semver { version: s.clone(), link })
+                        Ok(DepProbe::Other)
                     }
                     _ => Err(format!("dependency `{name}`: `version` must be a string")),
                 };
@@ -1079,7 +1226,393 @@ fn parse_dependency(name: &str, val: &ConfigValue) -> Result<DependencySpec, Str
     }
 }
 
-fn parse_patch(val: &ConfigValue) -> Result<PatchConfig, String> {
+fn parse_dependency_take(name: &str, val: ConfigValue) -> Result<DependencySpec, String> {
+    match val {
+        ConfigValue::String(s) => {
+            if s.starts_with('.') || s.contains('/') {
+                return Ok(DependencySpec::Path {
+                    path: PathBuf::from(s),
+                    link: crate::license::LinkPreference::Auto,
+                });
+            }
+            if s.is_empty() {
+                return Err(format!("dependency `{name}`: version must not be empty"));
+            }
+            Ok(DependencySpec::Semver { version: s, link: crate::license::LinkPreference::Auto })
+        }
+        ConfigValue::Object(mut fields) => {
+            if has_field(&fields, "alias") {
+                for (key, _) in &fields {
+                    if key != "alias" && key != "version" {
+                        return Err(format!(
+                            "dependency `{name}`: `alias` cannot combine with `{key}`"
+                        ));
+                    }
+                }
+                let package = match take_field(&mut fields, "alias") {
+                    Some(ConfigValue::String(s)) if !s.is_empty() => s,
+                    Some(ConfigValue::String(_)) => {
+                        return Err(format!("dependency `{name}`: `alias` must not be empty"));
+                    }
+                    Some(_) => return Err(format!("dependency `{name}`: `alias` must be a string")),
+                    None => return Err(format!("dependency `{name}`: missing field `alias`")),
+                };
+                if !is_package_name(&package) {
+                    return Err(format!(
+                        "dependency `{name}`: `alias` `{package}` is not a valid package name (expected `name` or `@scope/name`, lowercase letters, digits, hyphens)"
+                    ));
+                }
+                let version = match take_field(&mut fields, "version") {
+                    Some(ConfigValue::String(s)) => {
+                        if !crate::fetch::is_valid_range(&s) {
+                            return Err(format!("dependency `{name}`: `version` `{s}` is not a valid range (expected `*`, `^1.2.0`, `~1.2.0`, `>=1.2.0`, or an exact `1.2.0`)"));
+                        }
+                        Some(s)
+                    }
+                    Some(_) => return Err(format!("dependency `{name}`: `version` must be a string")),
+                    None => None,
+                };
+                return Ok(DependencySpec::Alias { package, version });
+            }
+            let has_path = has_field(&fields, "path");
+            let has_git = has_field(&fields, "git");
+            let has_url = has_field(&fields, "url");
+            let has_version = has_field(&fields, "version");
+            let has_native = has_field(&fields, "native");
+            let has_rust = has_field(&fields, "rust");
+            if has_field(&fields, "async") && !has_rust {
+                return Err(format!("dependency `{name}`: `async` is only valid on a rust dependency"));
+            }
+            if has_field(&fields, "opaquePaths") && !has_rust {
+                return Err(format!("dependency `{name}`: `opaquePaths` is only valid on a rust dependency"));
+            }
+            if has_field(&fields, "opaqueConstructors") && !has_rust {
+                return Err(format!("dependency `{name}`: `opaqueConstructors` is only valid on a rust dependency"));
+            }
+            if has_field(&fields, "opaqueMethods") && !has_rust {
+                return Err(format!("dependency `{name}`: `opaqueMethods` is only valid on a rust dependency"));
+            }
+            if has_rust {
+                if has_path || has_url || has_version || has_native {
+                    return Err(format!("dependency `{name}`: `rust` cannot mix with `path`, `url`, `version`, or `native`"));
+                }
+                let package = match take_field(&mut fields, "package") {
+                    Some(ConfigValue::String(s)) if !s.is_empty()
+                        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') => Some(s),
+                    Some(_) => return Err(format!("dependency `{name}`: rust `package` must be a non-empty crate name")),
+                    None => None,
+                };
+                let read_version = |v: Option<ConfigValue>| -> Result<Option<String>, String> {
+                    match v {
+                        None => Ok(None),
+                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s)),
+                        Some(_) => return Err(format!("dependency `{name}`: rust `version` must be a non-empty string")),
+                    }
+                };
+                let read_registry = |v: Option<ConfigValue>| -> Result<Option<String>, String> {
+                    match v {
+                        None => Ok(None),
+                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s)),
+                        Some(_) => return Err(format!("dependency `{name}`: rust `registry` must be a non-empty string")),
+                    }
+                };
+                let read_git = |v: Option<ConfigValue>| -> Result<Option<String>, String> {
+                    match v {
+                        None => Ok(None),
+                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s)),
+                        Some(_) => return Err(format!("dependency `{name}`: rust `git` must be a non-empty URL")),
+                    }
+                };
+                let read_rev = |v: Option<ConfigValue>| -> Result<Option<String>, String> {
+                    match v {
+                        None => Ok(None),
+                        Some(ConfigValue::String(s)) if !s.is_empty() => Ok(Some(s)),
+                        Some(_) => return Err(format!("dependency `{name}`: rust `rev` must be a non-empty string")),
+                    }
+                };
+                let read_path = |v: Option<ConfigValue>| -> Result<Option<PathBuf>, String> {
+                    match v {
+                        None => Ok(None),
+                        Some(ConfigValue::String(s)) if !s.is_empty() => {
+                            let path = PathBuf::from(s);
+                            if path.is_absolute() {
+                                return Err(format!("dependency `{name}`: rust `path` must be relative to the package root"));
+                            }
+                            if path.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+                                return Err(format!("dependency `{name}`: rust `path` must stay inside the package root"));
+                            }
+                            Ok(Some(path))
+                        }
+                        Some(_) => return Err(format!("dependency `{name}`: rust `path` must be a non-empty relative string")),
+                    }
+                };
+                let (version, registry, git, rev, path) = match take_field(&mut fields, "rust") {
+                    Some(ConfigValue::String(s)) => {
+                        if s.is_empty() {
+                            return Err(format!("dependency `{name}`: rust version must not be empty"));
+                        }
+                        (
+                            Some(s),
+                            read_registry(take_field(&mut fields, "registry"))?,
+                            read_git(take_field(&mut fields, "git"))?,
+                            read_rev(take_field(&mut fields, "rev"))?,
+                            read_path(take_field(&mut fields, "path"))?,
+                        )
+                    }
+                    Some(ConfigValue::Object(mut inner_fields)) => {
+                        for (key, _) in &inner_fields {
+                            if !["version", "registry", "git", "rev", "path"].contains(&key.as_str()) {
+                                return Err(format!("dependency `{name}`: unknown rust field `{key}` (expected `version`, `registry`, `git`, `rev`, or `path`)"));
+                            }
+                        }
+                        for key in ["registry", "git", "rev", "path"] {
+                            if peek_field(&fields, key).is_some() {
+                                return Err(format!("dependency `{name}`: declare rust `{key}` inside the `rust` table, not next to it"));
+                            }
+                        }
+                        (
+                            read_version(take_field(&mut inner_fields, "version"))?,
+                            read_registry(take_field(&mut inner_fields, "registry"))?,
+                            read_git(take_field(&mut inner_fields, "git"))?,
+                            read_rev(take_field(&mut inner_fields, "rev"))?,
+                            read_path(take_field(&mut inner_fields, "path"))?,
+                        )
+                    }
+                    Some(_) => {
+                        return Err(format!("dependency `{name}`: `rust` must be a version string or an inline table"));
+                    }
+                    None => return Err(format!("dependency `{name}`: missing `rust` field")),
+                };
+                if git.is_some() && registry.is_some() {
+                    return Err(format!("dependency `{name}`: rust `git` and `registry` cannot combine"));
+                }
+                if path.is_some() && (git.is_some() || registry.is_some() || version.is_some()) {
+                    return Err(format!("dependency `{name}`: rust `path` cannot combine with `git`, `registry`, or `version`"));
+                }
+                if rev.is_some() && git.is_none() {
+                    return Err(format!("dependency `{name}`: rust `rev` requires a `git` source"));
+                }
+                if version.is_none() && git.is_none() && path.is_none() {
+                    return Err(format!("dependency `{name}`: rust dependency needs a version, a git source, or a path"));
+                }
+                let source = match path {
+                    Some(path) => RustSource::Path { path },
+                    None => match git {
+                        Some(url) => RustSource::Git { url, rev },
+                        None => match registry {
+                            Some(name) => RustSource::Registry(name),
+                            None => RustSource::CratesIo,
+                        },
+                    },
+                };
+                let features = match take_field(&mut fields, "features") {
+                    Some(ConfigValue::Array(items)) => {
+                        let mut out = Vec::with_capacity(items.len());
+                        for item in items {
+                            match item {
+                                ConfigValue::String(s) if !s.is_empty() => out.push(s),
+                                _ => return Err(format!("dependency `{name}`: rust `features` must hold non-empty strings")),
+                            }
+                        }
+                        out
+                    }
+                    Some(_) => return Err(format!("dependency `{name}`: rust `features` must be an array")),
+                    None => Vec::new(),
+                };
+                let default_features = match (peek_field(&fields, "default_features"), peek_field(&fields, "default-features")) {
+                    (Some(_), Some(_)) => {
+                        return Err(format!("dependency `{name}`: use `default_features`, not both spellings"));
+                    }
+                    (Some(ConfigValue::Bool(b)), None) | (None, Some(ConfigValue::Bool(b))) => *b,
+                    (Some(_), None) | (None, Some(_)) => {
+                        return Err(format!("dependency `{name}`: rust `default_features` must be a boolean"));
+                    }
+                    (None, None) => true,
+                };
+                let async_promise = match peek_field(&fields, "async") {
+                    Some(ConfigValue::String(value)) if value == "promise" => true,
+                    Some(ConfigValue::String(value)) if value == "block" => false,
+                    Some(_) => {
+                        return Err(format!(
+                            "dependency `{name}`: rust `async` must be \"promise\" or \"block\""
+                        ));
+                    }
+                    None => true,
+                };
+                if peek_field(&fields, "monomorphs").is_some() {
+                    return Err(format!(
+                        "dependency `{name}`: `monomorphs` is no longer supported.\nRemove the `monomorphs` key from this dependency; Rust monomorphs are inferred from rustdoc JSON."
+                    ));
+                }
+                let main_class = match take_field(&mut fields, "main_class") {
+                    Some(ConfigValue::String(s)) if !s.is_empty() => Some(s),
+                    Some(_) => return Err(format!("dependency `{name}`: rust `main_class` must be a non-empty string")),
+                    None => None,
+                };
+                let opaque_paths = match take_field(&mut fields, "opaquePaths") {
+                    None => BTreeMap::new(),
+                    Some(ConfigValue::Object(entries)) => {
+                        let mut out = BTreeMap::new();
+                        for (key, value) in entries {
+                            let ConfigValue::String(path) = value else {
+                                return Err(format!("dependency `{name}`: rust `opaquePaths.{key}` must be a string"));
+                            };
+                            out.insert(key, path);
+                        }
+                        out
+                    }
+                    Some(_) => return Err(format!("dependency `{name}`: rust `opaquePaths` must be an object")),
+                };
+                let opaque_constructors = match take_field(&mut fields, "opaqueConstructors") {
+                    None => BTreeMap::new(),
+                    Some(value) => parse_opaque_constructors_take(name, value)?,
+                };
+                let opaque_methods = match take_field(&mut fields, "opaqueMethods") {
+                    None => BTreeMap::new(),
+                    Some(value) => parse_opaque_methods_take(name, value)?,
+                };
+                let link = parse_link_value_take(name, &fields)?;
+                if link == crate::license::LinkPreference::Dynamic {
+                    return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (rust dependencies link statically)"));
+                }
+                return Ok(DependencySpec::Rust { package, source, version, features, default_features, async_promise, main_class, opaque_paths, opaque_constructors, opaque_methods, link });
+            }
+            if has_native {
+                if has_git || has_url {
+                    return Err(format!("dependency `{name}`: `native` must not mix with `git` or `url`"));
+                }
+                let lib = match take_field(&mut fields, "native") {
+                    Some(ConfigValue::String(s)) if !s.is_empty() => s,
+                    _ => return Err(format!("dependency `{name}`: `native` must be a non-empty string")),
+                };
+                let system = match take_field(&mut fields, "system") {
+                    Some(ConfigValue::Bool(b)) => b,
+                    Some(_) => return Err(format!("dependency `{name}`: `system` must be a boolean")),
+                    None => false,
+                };
+                let path = match take_field(&mut fields, "path") {
+                    Some(ConfigValue::String(s)) => Some(PathBuf::from(s)),
+                    Some(_) => return Err(format!("dependency `{name}`: `path` must be a string")),
+                    None => None,
+                };
+                let version = match take_field(&mut fields, "version") {
+                    Some(ConfigValue::String(s)) => {
+                        if !crate::fetch::is_valid_range(&s) {
+                            return Err(format!("dependency `{name}`: `version` `{s}` is not a valid range (expected `*`, `^1.2.0`, `~1.2.0`, `>=1.2.0`, or an exact `1.2.0`)"));
+                        }
+                        Some(s)
+                    }
+                    Some(_) => return Err(format!("dependency `{name}`: `version` must be a string")),
+                    None => None,
+                };
+                let from = match take_field(&mut fields, "from") {
+                    Some(ConfigValue::String(s)) if !s.is_empty() => Some(s),
+                    Some(_) => return Err(format!("dependency `{name}`: `from` must be a non-empty string")),
+                    None => None,
+                };
+                if system && from.is_some() {
+                    return Err(format!("dependency `{name}`: `system: true` and `from` cannot combine (host libraries have no image titles)"));
+                }
+                if path.is_some() && system {
+                    return Err(format!("dependency `{name}`: vendored `path` and `system: true` cannot combine (pick one source)"));
+                }
+                if path.is_some() && version.is_some() {
+                    return Err(format!("dependency `{name}`: vendored `path` and `version` cannot combine (a local checkout carries no version to check)"));
+                }
+                if path.is_some() && from.is_some() {
+                    return Err(format!("dependency `{name}`: vendored `path` and `from` cannot combine (titles live in the declared `artifacts` image, not in a checkout)"));
+                }
+                let link = parse_link_value_take(name, &fields)?;
+                return Ok(DependencySpec::Native { lib, system, path, version, from, link });
+            }
+            let kinds = [has_path, has_git, has_url || (has_version && !has_git && !has_path)].iter().filter(|&&b| b).count();
+            if kinds > 1 {
+                return Err(format!("dependency `{name}`: specify only one of `path`, `git`, `url`, or `version`"));
+            }
+            if has_path {
+                if has_git || has_url || has_version {
+                    return Err(format!("dependency `{name}`: specify either `path`, `git`, or `version`/`url`, not a mix"));
+                }
+                let link = parse_link_value_take(name, &fields)?;
+                if link == crate::license::LinkPreference::Dynamic {
+                    return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (path dependencies link statically)"));
+                }
+                return match take_field(&mut fields, "path") {
+                    Some(ConfigValue::String(s)) => Ok(DependencySpec::Path {
+                        path: PathBuf::from(s),
+                        link,
+                    }),
+                    _ => Err(format!("dependency `{name}`: `path` must be a string")),
+                };
+            }
+            if has_git {
+                let git = match take_field(&mut fields, "git") {
+                    Some(ConfigValue::String(s)) => s,
+                    _ => return Err(format!("dependency `{name}`: `git` must be a string")),
+                };
+                let has_rev = has_field(&fields, "rev");
+                let mut rev = take_string_value(take_field(&mut fields, "rev"));
+                if rev.is_none() {
+                    rev = take_string_value(take_field(&mut fields, "tag"));
+                }
+                if rev.is_none() {
+                    rev = take_string_value(take_field(&mut fields, "branch"));
+                }
+                let rev = match rev {
+                    Some(r) if !r.is_empty() => r,
+                    _ => {
+                        return Err(format!(
+                            "dependency `{name}`: git dependencies require one of `rev`, `tag`, or `branch`"
+                        ))
+                    }
+                };
+                if has_rev && matches!(rev.as_str(), "main" | "master" | "HEAD") {
+                    return Err(format!(
+                        "dependency `{name}`: pin a tag or commit in `rev`, not branch `{rev}` (use `branch = \"{rev}\"` for a moving target)"
+                    ));
+                }
+                let link = parse_link_value_take(name, &fields)?;
+                if link == crate::license::LinkPreference::Dynamic {
+                    return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (git dependencies link statically)"));
+                }
+                return Ok(DependencySpec::Git { git, rev, link });
+            }
+            if has_url {
+                let url = match take_field(&mut fields, "url") {
+                    Some(ConfigValue::String(s)) => s,
+                    _ => return Err(format!("dependency `{name}`: `url` must be a string")),
+                };
+                let version = take_string_value(take_field(&mut fields, "version")).unwrap_or_default();
+                let checksum = take_string_value(take_field(&mut fields, "checksum"));
+                let link = parse_link_value_take(name, &fields)?;
+                if link == crate::license::LinkPreference::Dynamic {
+                    return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (tarball dependencies link statically)"));
+                }
+                return Ok(DependencySpec::Url { version, url, checksum, link });
+            }
+            if has_version {
+                return match take_field(&mut fields, "version") {
+                    Some(ConfigValue::String(s)) => {
+                        let link = parse_link_value_take(name, &fields)?;
+                        if link == crate::license::LinkPreference::Dynamic {
+                            return Err(format!("dependency `{name}`: `link: \"dynamic\"` needs a native dependency (registry sources link statically)"));
+                        }
+                        Ok(DependencySpec::Semver { version: s, link })
+                    }
+                    _ => Err(format!("dependency `{name}`: `version` must be a string")),
+                };
+            }
+            Err(format!(
+                "dependency `{name}`: expected a version string, `{{ path = ... }}`, `{{ git = ..., rev/tag/branch = ... }}`, `{{ version = ..., url = ... }}`, `{{ native = ... }}`, or `{{ alias = ... }}`"
+            ))
+        }
+        _ => Err(format!(
+            "dependency `{name}`: expected a version string, path string, or inline object"
+        )),
+    }
+}
+
+fn parse_patch(val: ConfigValue) -> Result<PatchConfig, String> {
     let ConfigValue::Object(entries) = val else {
         return Err("field `patch` must be an object".to_string());
     };
@@ -1090,7 +1623,7 @@ fn parse_patch(val: &ConfigValue) -> Result<PatchConfig, String> {
                 "field `patch.{name}` is not a patch target (expected `vendor` or `wrappers`)"
             ));
         }
-        let source = parse_patch_source(name, source)?;
+        let source = parse_patch_source(&name, source)?;
         match name.as_str() {
             "vendor" => patch.vendor = Some(source),
             "wrappers" => patch.wrappers = Some(source),
@@ -1100,59 +1633,58 @@ fn parse_patch(val: &ConfigValue) -> Result<PatchConfig, String> {
     Ok(patch)
 }
 
-fn parse_patch_source(name: &str, val: &ConfigValue) -> Result<PatchSource, String> {
-    let ConfigValue::Object(fields) = val else {
+fn parse_patch_source(name: &str, val: ConfigValue) -> Result<PatchSource, String> {
+    let ConfigValue::Object(mut fields) = val else {
         return Err(format!("field `patch.{name}` must be an object"));
     };
-    for (key, _) in fields {
+    for (key, _) in &fields {
         if !["path", "git", "rev", "tag", "branch", "oci", "subdir"].contains(&key.as_str()) {
             return Err(format!(
                 "field `patch.{name}.{key}` is not a patch field (expected `path`, `git`, `rev`, `tag`, `branch`, `oci`, or `subdir`)"
             ));
         }
     }
-    let get = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-    let subdir = match get("subdir") {
+    let subdir = match take_field(&mut fields, "subdir") {
         Some(ConfigValue::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
         Some(_) => return Err(format!("field `patch.{name}.subdir` must be a non-empty string")),
         None => None,
     };
-    let has_path = get("path").is_some();
-    let has_git = get("git").is_some();
-    let has_oci = get("oci").is_some();
+    let has_path = has_field(&fields, "path");
+    let has_git = has_field(&fields, "git");
+    let has_oci = has_field(&fields, "oci");
     if usize::from(has_path) + usize::from(has_git) + usize::from(has_oci) != 1 {
         return Err(format!(
             "field `patch.{name}` needs exactly one of `path`, `git`, or `oci`"
         ));
     }
     if has_path {
-        let path = match get("path") {
+        let path = match take_field(&mut fields, "path") {
             Some(ConfigValue::String(s)) if !s.trim().is_empty() => PathBuf::from(s),
             _ => return Err(format!("field `patch.{name}.path` must be a non-empty string")),
         };
         return Ok(PatchSource::Path { path, subdir });
     }
     if has_oci {
-        let oci = match get("oci") {
-            Some(ConfigValue::String(s)) if !s.trim().is_empty() && !s.chars().any(char::is_whitespace) => s.clone(),
+        let oci = match take_field(&mut fields, "oci") {
+            Some(ConfigValue::String(s)) if !s.trim().is_empty() && !s.chars().any(char::is_whitespace) => s,
             _ => return Err(format!("field `patch.{name}.oci` must be a non-empty OCI reference")),
         };
         return Ok(PatchSource::Oci { oci, subdir });
     }
-    let git = match get("git") {
-        Some(ConfigValue::String(s)) if !s.trim().is_empty() => s.clone(),
+    let git = match take_field(&mut fields, "git") {
+        Some(ConfigValue::String(s)) if !s.trim().is_empty() => s,
         _ => return Err(format!("field `patch.{name}.git` must be a non-empty URL")),
     };
     let mut rev = None;
     for key in ["rev", "tag", "branch"] {
-        if let Some(v) = get(key) {
+        if peek_field(&fields, key).is_some() {
             if rev.is_some() {
                 return Err(format!(
                     "field `patch.{name}` needs exactly one of `rev`, `tag`, or `branch`"
                 ));
             }
-            match v {
-                ConfigValue::String(s) if !s.trim().is_empty() => rev = Some(s.clone()),
+            match take_field(&mut fields, key) {
+                Some(ConfigValue::String(s)) if !s.trim().is_empty() => rev = Some(s),
                 _ => return Err(format!("field `patch.{name}.{key}` must be a non-empty string")),
             }
         }
@@ -1163,7 +1695,7 @@ fn parse_patch_source(name: &str, val: &ConfigValue) -> Result<PatchSource, Stri
     Ok(PatchSource::Git { git, rev, subdir })
 }
 
-fn parse_native_pin(name: &str, val: &ConfigValue) -> Result<NativePin, String> {
+fn check_native_pin(name: &str, val: &ConfigValue) -> Result<(), String> {
     let obj = match val {
         ConfigValue::Object(_) => val,
         _ => return Err(format!("field `native.{name}` must be an object (`{{ system = ... }}`)")),
@@ -1178,18 +1710,52 @@ fn parse_native_pin(name: &str, val: &ConfigValue) -> Result<NativePin, String> 
         Some(_) => return Err(format!("field `native.{name}.system` must be a boolean")),
         None => return Err(format!("field `native.{name}` is missing required field `system`")),
     };
-    let version = match obj_get(obj, "version") {
+    match obj_get(obj, "version") {
         Some(ConfigValue::String(s)) => {
             if !crate::fetch::is_valid_range(s) {
                 return Err(format!("field `native.{name}.version` `{s}` is not a valid range (expected `*`, `^1.2.0`, `~1.2.0`, `>=1.2.0`, or an exact `1.2.0`)"));
             }
-            Some(s.clone())
+        }
+        Some(_) => return Err(format!("field `native.{name}.version` must be a string")),
+        None => {}
+    }
+    let from = match obj_get(obj, "from") {
+        Some(ConfigValue::String(s)) if !s.is_empty() => true,
+        Some(_) => return Err(format!("field `native.{name}.from` must be a non-empty string")),
+        None => false,
+    };
+    if system && from {
+        return Err(format!("field `native.{name}`: `system: true` and `from` cannot combine (host libraries have no image titles)"));
+    }
+    Ok(())
+}
+
+fn parse_native_pin_take(name: &str, val: ConfigValue) -> Result<NativePin, String> {
+    let ConfigValue::Object(mut fields) = val else {
+        return Err(format!("field `native.{name}` must be an object (`{{ system = ... }}`)"));
+    };
+    for (key, _) in &fields {
+        if !["system", "version", "from"].contains(&key.as_str()) {
+            return Err(format!("field `native.{name}.{key}` is not a pin field (expected `system`, `version`, or `from`)"));
+        }
+    }
+    let system = match take_field(&mut fields, "system") {
+        Some(ConfigValue::Bool(b)) => b,
+        Some(_) => return Err(format!("field `native.{name}.system` must be a boolean")),
+        None => return Err(format!("field `native.{name}` is missing required field `system`")),
+    };
+    let version = match take_field(&mut fields, "version") {
+        Some(ConfigValue::String(s)) => {
+            if !crate::fetch::is_valid_range(&s) {
+                return Err(format!("field `native.{name}.version` `{s}` is not a valid range (expected `*`, `^1.2.0`, `~1.2.0`, `>=1.2.0`, or an exact `1.2.0`)"));
+            }
+            Some(s)
         }
         Some(_) => return Err(format!("field `native.{name}.version` must be a string")),
         None => None,
     };
-    let from = match obj_get(obj, "from") {
-        Some(ConfigValue::String(s)) if !s.is_empty() => Some(s.clone()),
+    let from = match take_field(&mut fields, "from") {
+        Some(ConfigValue::String(s)) if !s.is_empty() => Some(s),
         Some(_) => return Err(format!("field `native.{name}.from` must be a non-empty string")),
         None => None,
     };
@@ -1199,16 +1765,15 @@ fn parse_native_pin(name: &str, val: &ConfigValue) -> Result<NativePin, String> 
     Ok(NativePin { system, version, from })
 }
 
-fn parse_glob_list(name: &str, field: &str, val: Option<&ConfigValue>) -> Result<Vec<String>, String> {
+fn check_glob_list(name: &str, field: &str, val: Option<&ConfigValue>) -> Result<(), String> {
     let items = match val {
-        None => return Ok(Vec::new()),
+        None => return Ok(()),
         Some(ConfigValue::Array(items)) => items,
         Some(_) => return Err(format!("task `{name}`: `{field}` must be an array of relative globs")),
     };
-    let mut out = Vec::with_capacity(items.len());
     for item in items {
         let glob = match item {
-            ConfigValue::String(s) if !s.is_empty() => s,
+            ConfigValue::String(s) if !s.is_empty() => s.as_str(),
             _ => return Err(format!("task `{name}`: `{field}` entries must be non-empty strings")),
         };
         if glob.starts_with('/') || glob.contains("..") || glob.contains('\\') {
@@ -1216,46 +1781,63 @@ fn parse_glob_list(name: &str, field: &str, val: Option<&ConfigValue>) -> Result
                 "task `{name}`: `{field}` entry `{glob}` must be relative and may not contain `..`"
             ));
         }
-        out.push(glob.clone());
     }
-    Ok(out)
+    Ok(())
 }
 
-fn parse_task_meta(name: &str, val: &ConfigValue) -> Result<TaskMeta, String> {
+fn check_task_meta(name: &str, val: &ConfigValue) -> Result<(), String> {
     let export = match obj_get(val, "export") {
         Some(ConfigValue::Bool(b)) => *b,
         Some(_) => return Err(format!("task `{name}`: `export` must be a bool")),
         None => false,
     };
-    let description = match obj_get(val, "description") {
-        Some(ConfigValue::String(s)) if !s.is_empty() => Some(s.clone()),
+    let has_description = match obj_get(val, "description") {
+        Some(ConfigValue::String(s)) if !s.is_empty() => true,
         Some(_) => return Err(format!("task `{name}`: `description` must be a non-empty string")),
-        None => None,
+        None => false,
     };
-    if export && description.is_none() {
+    if export && !has_description {
         return Err(format!("task `{name}`: an exported task needs a `description`"));
     }
-    let runs_in = match obj_get(val, "runs_in") {
-        Some(ConfigValue::String(s)) if s == "package" => RunsIn::Package,
-        Some(ConfigValue::String(s)) if s == "project" => RunsIn::Project,
+    match obj_get(val, "runs_in") {
+        Some(ConfigValue::String(s)) if s == "package" || s == "project" => {}
         Some(_) => return Err(format!("task `{name}`: `runs_in` must be `package` or `project`")),
-        None => RunsIn::Package,
-    };
-    let inputs = parse_glob_list(name, "inputs", obj_get(val, "inputs"))?;
-    let outputs = parse_glob_list(name, "outputs", obj_get(val, "outputs"))?;
-    Ok(TaskMeta { export, runs_in, description, inputs, outputs })
+        None => {}
+    }
+    check_glob_list(name, "inputs", obj_get(val, "inputs"))?;
+    check_glob_list(name, "outputs", obj_get(val, "outputs"))?;
+    Ok(())
 }
 
-fn parse_task_ref(name: &str, raw: &ConfigValue) -> Result<TaskRef, String> {
+fn check_task_ref(name: &str, raw: &ConfigValue) -> Result<(), String> {
     match raw {
         ConfigValue::String(s) if !s.is_empty() => {
-            TaskRef::parse(s).map_err(|e| format!("task `{name}`: {e}"))
+            match s.split_once('#') {
+                None => validate_task_name(s).map_err(|e| format!("task `{name}`: {e}"))?,
+                Some((package, task)) => {
+                    if package.is_empty() || task.is_empty() || task.contains('#') {
+                        return Err(format!(
+                            "task `{name}`: `{s}` is not a task reference (expected `<package>#<task>` or a local name)"
+                        ));
+                    }
+                    if package == "self" {
+                        return Err(format!(
+                            "task `{name}`: use the bare name for a local task; `self#` is not a package"
+                        ));
+                    }
+                    if !is_package_name(package) {
+                        return Err(format!("task `{name}`: `{package}` is not a package name"));
+                    }
+                    validate_task_name(task).map_err(|e| format!("task `{name}`: {e}"))?;
+                }
+            }
+            Ok(())
         }
         _ => Err(format!("task `{name}`: task references must be non-empty strings")),
     }
 }
 
-fn parse_task_step(name: &str, index: usize, val: &ConfigValue) -> Result<TaskStep, String> {
+fn check_task_step(name: &str, index: usize, val: &ConfigValue) -> Result<(), String> {
     let obj = match val {
         ConfigValue::Object(_) => val,
         ConfigValue::String(_) => {
@@ -1277,15 +1859,113 @@ fn parse_task_step(name: &str, index: usize, val: &ConfigValue) -> Result<TaskSt
         }
     }
     match (obj_get(obj, "shell"), obj_get(obj, "task")) {
-        (Some(ConfigValue::String(s)), None) if !s.is_empty() => Ok(TaskStep::Shell(s.clone())),
+        (Some(ConfigValue::String(s)), None) if !s.is_empty() => Ok(()),
         (Some(_), None) => Err(format!("task `{name}` step {index}: `shell` must be a non-empty string")),
-        (None, Some(raw)) => Ok(TaskStep::Invoke(parse_task_ref(name, raw)?)),
+        (None, Some(raw)) => check_task_ref(name, raw),
         (None, None) => Err(format!("task `{name}` step {index}: specify `shell` or `task`")),
         (Some(_), Some(_)) => Err(format!("task `{name}` step {index}: specify only one of `shell` or `task`")),
     }
 }
 
-fn parse_task_def(name: &str, val: &ConfigValue) -> Result<TaskDef, String> {
+fn parse_glob_list_take(name: &str, field: &str, val: Option<ConfigValue>) -> Result<Vec<String>, String> {
+    let items = match val {
+        None => return Ok(Vec::new()),
+        Some(ConfigValue::Array(items)) => items,
+        Some(_) => return Err(format!("task `{name}`: `{field}` must be an array of relative globs")),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let glob = match item {
+            ConfigValue::String(s) if !s.is_empty() => s,
+            _ => return Err(format!("task `{name}`: `{field}` entries must be non-empty strings")),
+        };
+        if glob.starts_with('/') || glob.contains("..") || glob.contains('\\') {
+            return Err(format!(
+                "task `{name}`: `{field}` entry `{glob}` must be relative and may not contain `..`"
+            ));
+        }
+        out.push(glob);
+    }
+    Ok(out)
+}
+
+fn parse_task_meta_take(name: &str, fields: &mut Vec<(String, ConfigValue)>) -> Result<TaskMeta, String> {
+    let export = match take_field(fields, "export") {
+        Some(ConfigValue::Bool(b)) => b,
+        Some(_) => return Err(format!("task `{name}`: `export` must be a bool")),
+        None => false,
+    };
+    let description = match take_field(fields, "description") {
+        Some(ConfigValue::String(s)) if !s.is_empty() => Some(s),
+        Some(_) => return Err(format!("task `{name}`: `description` must be a non-empty string")),
+        None => None,
+    };
+    if export && description.is_none() {
+        return Err(format!("task `{name}`: an exported task needs a `description`"));
+    }
+    let runs_in = match take_field(fields, "runs_in") {
+        Some(ConfigValue::String(s)) if s == "package" => RunsIn::Package,
+        Some(ConfigValue::String(s)) if s == "project" => RunsIn::Project,
+        Some(_) => return Err(format!("task `{name}`: `runs_in` must be `package` or `project`")),
+        None => RunsIn::Package,
+    };
+    let inputs = parse_glob_list_take(name, "inputs", take_field(fields, "inputs"))?;
+    let outputs = parse_glob_list_take(name, "outputs", take_field(fields, "outputs"))?;
+    Ok(TaskMeta { export, runs_in, description, inputs, outputs })
+}
+
+fn parse_task_ref_take(name: &str, raw: ConfigValue) -> Result<TaskRef, String> {
+    match raw {
+        ConfigValue::String(s) if !s.is_empty() => {
+            if !s.contains('#') {
+                validate_task_name(&s).map_err(|e| format!("task `{name}`: {e}"))?;
+                Ok(TaskRef::Local(s))
+            } else {
+                TaskRef::parse(&s).map_err(|e| format!("task `{name}`: {e}"))
+            }
+        }
+        _ => Err(format!("task `{name}`: task references must be non-empty strings")),
+    }
+}
+
+fn parse_task_step_take(name: &str, index: usize, val: ConfigValue) -> Result<TaskStep, String> {
+    let mut fields = match val {
+        ConfigValue::Object(fields) => fields,
+        ConfigValue::String(_) => {
+            return Err(format!(
+                "task `{name}` step {index}: a command must be `{{ shell: \"...\" }}`; a bare string is a task reference only in a `tasks` list"
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "task `{name}` step {index}: expected `{{ shell: ... }}` or `{{ task: ... }}`"
+            ));
+        }
+    };
+    for (key, _) in &fields {
+        if !["shell", "task"].contains(&key.as_str()) {
+            return Err(format!(
+                "task `{name}` step {index}: unknown field `{key}` (expected `shell` or `task`)"
+            ));
+        }
+    }
+    let has_shell = has_field(&fields, "shell");
+    let has_task = has_field(&fields, "task");
+    match (has_shell, has_task) {
+        (true, false) => match take_field(&mut fields, "shell") {
+            Some(ConfigValue::String(s)) if !s.is_empty() => Ok(TaskStep::Shell(s)),
+            _ => Err(format!("task `{name}` step {index}: `shell` must be a non-empty string")),
+        },
+        (false, true) => match take_field(&mut fields, "task") {
+            Some(raw) => Ok(TaskStep::Invoke(parse_task_ref_take(name, raw)?)),
+            None => Err(format!("task `{name}` step {index}: specify `shell` or `task`")),
+        },
+        (false, false) => Err(format!("task `{name}` step {index}: specify `shell` or `task`")),
+        (true, true) => Err(format!("task `{name}` step {index}: specify only one of `shell` or `task`")),
+    }
+}
+
+fn parse_task_def_take(name: &str, val: ConfigValue) -> Result<TaskDef, String> {
     match val {
         ConfigValue::Array(items) => {
             if items.is_empty() {
@@ -1293,7 +1973,7 @@ fn parse_task_def(name: &str, val: &ConfigValue) -> Result<TaskDef, String> {
             }
             let mut refs = Vec::with_capacity(items.len());
             for item in items {
-                refs.push(parse_task_ref(name, item)?);
+                refs.push(parse_task_ref_take(name, item)?);
             }
             Ok(TaskDef::Group {
                 meta: TaskMeta::default(),
@@ -1302,22 +1982,22 @@ fn parse_task_def(name: &str, val: &ConfigValue) -> Result<TaskDef, String> {
                 on_failure: TaskOnFailure::Stop,
             })
         }
-        ConfigValue::Object(_) => {
+        ConfigValue::Object(mut fields) => {
             const KEYS: &[&str] = &[
                 "file", "steps", "tasks", "matrix", "export", "runs_in", "description",
                 "inputs", "outputs", "strategy", "on_failure", "on-failure",
             ];
-            for (key, _) in object_fields(val) {
+            for (key, _) in &fields {
                 if !KEYS.contains(&key.as_str()) {
                     return Err(format!(
                         "task `{name}.{key}` is not a task field (expected file, steps, tasks, matrix, export, runs_in, description, inputs, outputs, strategy, or on_failure)"
                     ));
                 }
             }
-            let meta = parse_task_meta(name, val)?;
-            let has_file = obj_get(val, "file").is_some();
-            let has_steps = obj_get(val, "steps").is_some();
-            let has_tasks = obj_get(val, "tasks").is_some();
+            let meta = parse_task_meta_take(name, &mut fields)?;
+            let has_file = has_field(&fields, "file");
+            let has_steps = has_field(&fields, "steps");
+            let has_tasks = has_field(&fields, "tasks");
             let bodies = has_file as u8 + has_steps as u8 + has_tasks as u8;
             if bodies != 1 {
                 return Err(format!(
@@ -1325,17 +2005,17 @@ fn parse_task_def(name: &str, val: &ConfigValue) -> Result<TaskDef, String> {
                 ));
             }
             if has_file {
-                if obj_get(val, "matrix").is_some()
-                    || obj_get(val, "strategy").is_some()
-                    || obj_get(val, "on_failure").is_some()
-                    || obj_get(val, "on-failure").is_some()
+                if has_field(&fields, "matrix")
+                    || has_field(&fields, "strategy")
+                    || has_field(&fields, "on_failure")
+                    || has_field(&fields, "on-failure")
                 {
                     return Err(format!(
                         "task `{name}`: a file task takes no `matrix` or group fields"
                     ));
                 }
-                let path = match obj_get(val, "file") {
-                    Some(ConfigValue::String(s)) if !s.is_empty() => s.clone(),
+                let path = match take_field(&mut fields, "file") {
+                    Some(ConfigValue::String(s)) if !s.is_empty() => s,
                     _ => return Err(format!("task `{name}`: `file` must be a non-empty string")),
                 };
                 if path.starts_with('/') || path.contains("..") || path.contains('\\') {
@@ -1346,15 +2026,15 @@ fn parse_task_def(name: &str, val: &ConfigValue) -> Result<TaskDef, String> {
                 return Ok(TaskDef::File { meta, path });
             }
             if has_steps {
-                if obj_get(val, "strategy").is_some()
-                    || obj_get(val, "on_failure").is_some()
-                    || obj_get(val, "on-failure").is_some()
+                if has_field(&fields, "strategy")
+                    || has_field(&fields, "on_failure")
+                    || has_field(&fields, "on-failure")
                 {
                     return Err(format!(
                         "task `{name}`: `steps` takes no `strategy` or `on_failure`"
                     ));
                 }
-                let items = match obj_get(val, "steps") {
+                let items = match take_field(&mut fields, "steps") {
                     Some(ConfigValue::Array(items)) if !items.is_empty() => items,
                     Some(ConfigValue::Array(_)) => {
                         return Err(format!("task `{name}`: `steps` must not be empty"))
@@ -1362,16 +2042,16 @@ fn parse_task_def(name: &str, val: &ConfigValue) -> Result<TaskDef, String> {
                     _ => return Err(format!("task `{name}`: `steps` must be an array")),
                 };
                 let mut steps = Vec::with_capacity(items.len());
-                for (i, item) in items.iter().enumerate() {
-                    steps.push(parse_task_step(name, i, item)?);
+                for (i, item) in items.into_iter().enumerate() {
+                    steps.push(parse_task_step_take(name, i, item)?);
                 }
-                let matrix = match obj_get(val, "matrix") {
+                let matrix = match take_field(&mut fields, "matrix") {
                     Some(ConfigValue::Array(targets)) => {
                         let mut out = Vec::with_capacity(targets.len());
                         for t in targets {
                             match t {
-                                ConfigValue::String(triple) if crate::oci::valid_target(triple) => {
-                                    out.push(triple.clone())
+                                ConfigValue::String(triple) if crate::oci::valid_target(&triple) => {
+                                    out.push(triple)
                                 }
                                 _ => {
                                     return Err(format!(
@@ -1391,10 +2071,10 @@ fn parse_task_def(name: &str, val: &ConfigValue) -> Result<TaskDef, String> {
                 };
                 return Ok(TaskDef::Steps { meta, steps, matrix });
             }
-            if obj_get(val, "matrix").is_some() {
+            if has_field(&fields, "matrix") {
                 return Err(format!("task `{name}`: `matrix` applies to a `steps` task only"));
             }
-            let items = match obj_get(val, "tasks") {
+            let items = match take_field(&mut fields, "tasks") {
                 Some(ConfigValue::Array(items)) if !items.is_empty() => items,
                 Some(ConfigValue::Array(_)) => {
                     return Err(format!("task `{name}`: `tasks` must not be empty"))
@@ -1403,9 +2083,9 @@ fn parse_task_def(name: &str, val: &ConfigValue) -> Result<TaskDef, String> {
             };
             let mut refs = Vec::with_capacity(items.len());
             for item in items {
-                refs.push(parse_task_ref(name, item)?);
+                refs.push(parse_task_ref_take(name, item)?);
             }
-            let strategy = match obj_get(val, "strategy") {
+            let strategy = match take_field(&mut fields, "strategy") {
                 Some(ConfigValue::String(s)) if s == "serial" => TaskStrategy::Serial,
                 Some(ConfigValue::String(s)) if s == "parallel" => TaskStrategy::Parallel,
                 Some(_) => {
@@ -1413,7 +2093,7 @@ fn parse_task_def(name: &str, val: &ConfigValue) -> Result<TaskDef, String> {
                 }
                 None => TaskStrategy::Serial,
             };
-            let on_failure = match (obj_get(val, "on_failure"), obj_get(val, "on-failure")) {
+            let on_failure = match (peek_field(&fields, "on_failure"), peek_field(&fields, "on-failure")) {
                 (Some(_), Some(_)) => {
                     return Err(format!(
                         "task `{name}`: use `on_failure`, not both `on_failure` and `on-failure`"
@@ -1439,23 +2119,161 @@ fn parse_task_def(name: &str, val: &ConfigValue) -> Result<TaskDef, String> {
     }
 }
 
-fn parse_string_list(field: &str, val: &ConfigValue) -> Result<Vec<String>, String> {
+fn check_task_def(name: &str, val: &ConfigValue) -> Result<(), String> {
     match val {
         ConfigValue::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
+            if items.is_empty() {
+                return Err(format!("task `{name}`: a task list must not be empty"));
+            }
+            for item in items {
+                check_task_ref(name, item)?;
+            }
+            Ok(())
+        }
+        ConfigValue::Object(_) => {
+            const KEYS: &[&str] = &[
+                "file", "steps", "tasks", "matrix", "export", "runs_in", "description",
+                "inputs", "outputs", "strategy", "on_failure", "on-failure",
+            ];
+            for (key, _) in object_fields(val) {
+                if !KEYS.contains(&key.as_str()) {
+                    return Err(format!(
+                        "task `{name}.{key}` is not a task field (expected file, steps, tasks, matrix, export, runs_in, description, inputs, outputs, strategy, or on_failure)"
+                    ));
+                }
+            }
+            check_task_meta(name, val)?;
+            let has_file = obj_get(val, "file").is_some();
+            let has_steps = obj_get(val, "steps").is_some();
+            let has_tasks = obj_get(val, "tasks").is_some();
+            let bodies = has_file as u8 + has_steps as u8 + has_tasks as u8;
+            if bodies != 1 {
+                return Err(format!(
+                    "task `{name}`: specify exactly one of `file`, `steps`, or `tasks`"
+                ));
+            }
+            if has_file {
+                if obj_get(val, "matrix").is_some()
+                    || obj_get(val, "strategy").is_some()
+                    || obj_get(val, "on_failure").is_some()
+                    || obj_get(val, "on-failure").is_some()
+                {
+                    return Err(format!(
+                        "task `{name}`: a file task takes no `matrix` or group fields"
+                    ));
+                }
+                let path = match obj_get(val, "file") {
+                    Some(ConfigValue::String(s)) if !s.is_empty() => s.as_str(),
+                    _ => return Err(format!("task `{name}`: `file` must be a non-empty string")),
+                };
+                if path.starts_with('/') || path.contains("..") || path.contains('\\') {
+                    return Err(format!(
+                        "task `{name}`: `file` path `{path}` must be relative to the package and may not contain `..`"
+                    ));
+                }
+                return Ok(());
+            }
+            if has_steps {
+                if obj_get(val, "strategy").is_some()
+                    || obj_get(val, "on_failure").is_some()
+                    || obj_get(val, "on-failure").is_some()
+                {
+                    return Err(format!(
+                        "task `{name}`: `steps` takes no `strategy` or `on_failure`"
+                    ));
+                }
+                let items = match obj_get(val, "steps") {
+                    Some(ConfigValue::Array(items)) if !items.is_empty() => items,
+                    Some(ConfigValue::Array(_)) => {
+                        return Err(format!("task `{name}`: `steps` must not be empty"))
+                    }
+                    _ => return Err(format!("task `{name}`: `steps` must be an array")),
+                };
+                for (i, item) in items.iter().enumerate() {
+                    check_task_step(name, i, item)?;
+                }
+                match obj_get(val, "matrix") {
+                    Some(ConfigValue::Array(targets)) => {
+                        for t in targets {
+                            match t {
+                                ConfigValue::String(triple) if crate::oci::valid_target(triple) => {}
+                                _ => {
+                                    return Err(format!(
+                                        "task `{name}`: `matrix` entries must be arch-vendor-os-env triples"
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        return Err(format!(
+                            "task `{name}`: `matrix` must be an array of target triples"
+                        ))
+                    }
+                    None => {}
+                }
+                return Ok(());
+            }
+            if obj_get(val, "matrix").is_some() {
+                return Err(format!("task `{name}`: `matrix` applies to a `steps` task only"));
+            }
+            let items = match obj_get(val, "tasks") {
+                Some(ConfigValue::Array(items)) if !items.is_empty() => items,
+                Some(ConfigValue::Array(_)) => {
+                    return Err(format!("task `{name}`: `tasks` must not be empty"))
+                }
+                _ => return Err(format!("task `{name}`: `tasks` must be an array of task references")),
+            };
+            for item in items {
+                check_task_ref(name, item)?;
+            }
+            match obj_get(val, "strategy") {
+                Some(ConfigValue::String(s)) if s == "serial" || s == "parallel" => {}
+                Some(_) => {
+                    return Err(format!("task `{name}`: `strategy` must be `serial` or `parallel`"))
+                }
+                None => {}
+            }
+            match (obj_get(val, "on_failure"), obj_get(val, "on-failure")) {
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "task `{name}`: use `on_failure`, not both `on_failure` and `on-failure`"
+                    ))
+                }
+                (Some(ConfigValue::String(s)), None) if s == "stop" || s == "continue" => {}
+                (Some(_), None) => {
+                    return Err(format!("task `{name}`: `on_failure` must be `stop` or `continue`"))
+                }
+                (None, Some(ConfigValue::String(s))) if s == "stop" || s == "continue" => {}
+                (None, Some(_)) => {
+                    return Err(format!("task `{name}`: `on-failure` must be `stop` or `continue`"))
+                }
+                (None, None) => {}
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "task `{name}`: expected a task list or a table with `file`, `steps`, or `tasks`"
+        )),
+    }
+}
+
+fn check_string_list(field: &str, val: &ConfigValue) -> Result<(), String> {
+    match val {
+        ConfigValue::Array(items) => {
             for item in items {
                 match item {
-                    ConfigValue::String(s) if !s.is_empty() => out.push(s.clone()),
+                    ConfigValue::String(s) if !s.is_empty() => {}
                     _ => return Err(format!("field `{field}` must hold non-empty strings")),
                 }
             }
-            Ok(out)
+            Ok(())
         }
         _ => Err(format!("field `{field}` must be an array of strings")),
     }
 }
 
-fn parse_bindgen_driver(val: &ConfigValue) -> Result<BindgenDriver, String> {
+fn check_bindgen_driver(val: &ConfigValue) -> Result<(), String> {
     let obj = match val {
         ConfigValue::Object(_) => val,
         _ => return Err("field `bindgen` must be an object".to_string()),
@@ -1465,67 +2283,65 @@ fn parse_bindgen_driver(val: &ConfigValue) -> Result<BindgenDriver, String> {
             return Err(format!("field `bindgen.{key}` is not a driver field (expected `headers`, `include`, `prefix`, `skip`, `case`, `rename`, `native_lib`, `upstream`, or `outputs`)"));
         }
     }
-    let headers = match obj_get(obj, "headers") {
-        Some(v) => parse_string_list("bindgen.headers", v)?,
+    match obj_get(obj, "headers") {
+        Some(v) => {
+            check_string_list("bindgen.headers", v)?;
+            if let ConfigValue::Array(items) = v
+                && items.is_empty()
+            {
+                return Err("field `bindgen.headers` must hold at least one header".to_string());
+            }
+        }
         None => return Err("field `bindgen` is missing required field `headers`".to_string()),
-    };
-    if headers.is_empty() {
-        return Err("field `bindgen.headers` must hold at least one header".to_string());
     }
-    let include = match obj_get(obj, "include") {
-        Some(v) => parse_string_list("bindgen.include", v)?,
-        None => Vec::new(),
-    };
-    let prefix = match obj_get(obj, "prefix") {
-        Some(v) => parse_string_list("bindgen.prefix", v)?,
-        None => Vec::new(),
-    };
-    let skip = match obj_get(obj, "skip") {
-        Some(v) => parse_string_list("bindgen.skip", v)?,
-        None => Vec::new(),
-    };
-    let case = match obj_get(obj, "case") {
+    if let Some(v) = obj_get(obj, "include") {
+        check_string_list("bindgen.include", v)?;
+    }
+    if let Some(v) = obj_get(obj, "prefix") {
+        check_string_list("bindgen.prefix", v)?;
+    }
+    if let Some(v) = obj_get(obj, "skip") {
+        check_string_list("bindgen.skip", v)?;
+    }
+    match obj_get(obj, "case") {
         Some(ConfigValue::String(s)) => {
             crate::bindgen::CaseMode::parse(s)
                 .map_err(|e| format!("field `bindgen.case`: {e}"))?;
-            Some(s.clone())
         }
         Some(_) => return Err("field `bindgen.case` must be a string".to_string()),
-        None => None,
-    };
-    let rename = match obj_get(obj, "rename") {
-        Some(v) => {
-            let items = parse_string_list("bindgen.rename", v)?;
-            for item in &items {
-                crate::bindgen::parse_rename(item)
-                    .map_err(|e| format!("field `bindgen.rename`: {e}"))?;
+        None => {}
+    }
+    if let Some(v) = obj_get(obj, "rename") {
+        check_string_list("bindgen.rename", v)?;
+        if let ConfigValue::Array(items) = v {
+            for item in items {
+                if let ConfigValue::String(item) = item {
+                    crate::bindgen::parse_rename(item)
+                        .map_err(|e| format!("field `bindgen.rename`: {e}"))?;
+                }
             }
-            items
         }
-        None => Vec::new(),
-    };
-    let native_lib = match obj_get(obj, "native_lib") {
-        Some(ConfigValue::String(s)) if !s.is_empty() => Some(s.clone()),
+    }
+    match obj_get(obj, "native_lib") {
+        Some(ConfigValue::String(s)) if !s.is_empty() => {}
         Some(_) => return Err("field `bindgen.native_lib` must be a non-empty string".to_string()),
-        None => None,
-    };
-    let upstream = match obj_get(obj, "upstream") {
+        None => {}
+    }
+    match obj_get(obj, "upstream") {
         Some(ConfigValue::String(s)) => {
             if !crate::oci::valid_name(s) {
                 return Err(format!("field `bindgen.upstream` `{s}` must match `[A-Za-z0-9._-]+`"));
             }
-            Some(s.clone())
         }
         Some(_) => return Err("field `bindgen.upstream` must be a string".to_string()),
-        None => None,
-    };
+        None => {}
+    }
     let entries = match obj_get(obj, "outputs") {
         Some(ConfigValue::Object(entries)) if !entries.is_empty() => entries,
         Some(ConfigValue::Object(_)) => return Err("field `bindgen.outputs` must hold at least one output".to_string()),
         Some(_) => return Err("field `bindgen.outputs` must be an object".to_string()),
         None => return Err("field `bindgen` is missing required field `outputs`".to_string()),
     };
-    let mut outputs = BTreeMap::new();
     for (dir, decl) in entries {
         if dir.is_empty() {
             return Err("field `bindgen.outputs` holds an empty output directory".to_string());
@@ -1539,16 +2355,127 @@ fn parse_bindgen_driver(val: &ConfigValue) -> Result<BindgenDriver, String> {
                 return Err(format!("field `bindgen.outputs.{dir}.{key}` is not an output field (expected `title` or `target`)"));
             }
         }
-        let title = match obj_get(table, "title") {
-            Some(ConfigValue::String(s)) if crate::oci::valid_title(s) => s.clone(),
+        match obj_get(table, "title") {
+            Some(ConfigValue::String(s)) if crate::oci::valid_title(s) => {}
+            _ => return Err(format!("field `bindgen.outputs.{dir}.title` must be a plain filename")),
+        }
+        match obj_get(table, "target") {
+            Some(ConfigValue::String(s)) if crate::oci::valid_target(s) => {}
+            Some(_) => return Err(format!("field `bindgen.outputs.{dir}.target` must be an arch-vendor-os-env triple")),
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn parse_string_list_take(field: &str, val: ConfigValue) -> Result<Vec<String>, String> {
+    match val {
+        ConfigValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    ConfigValue::String(s) if !s.is_empty() => out.push(s),
+                    _ => return Err(format!("field `{field}` must hold non-empty strings")),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(format!("field `{field}` must be an array of strings")),
+    }
+}
+
+fn parse_bindgen_driver_take(val: ConfigValue) -> Result<BindgenDriver, String> {
+    let ConfigValue::Object(mut fields) = val else {
+        return Err("field `bindgen` must be an object".to_string());
+    };
+    for (key, _) in &fields {
+        if !["headers", "include", "prefix", "skip", "case", "rename", "native_lib", "upstream", "outputs"].contains(&key.as_str()) {
+            return Err(format!("field `bindgen.{key}` is not a driver field (expected `headers`, `include`, `prefix`, `skip`, `case`, `rename`, `native_lib`, `upstream`, or `outputs`)"));
+        }
+    }
+    let headers = match take_field(&mut fields, "headers") {
+        Some(v) => parse_string_list_take("bindgen.headers", v)?,
+        None => return Err("field `bindgen` is missing required field `headers`".to_string()),
+    };
+    if headers.is_empty() {
+        return Err("field `bindgen.headers` must hold at least one header".to_string());
+    }
+    let include = match take_field(&mut fields, "include") {
+        Some(v) => parse_string_list_take("bindgen.include", v)?,
+        None => Vec::new(),
+    };
+    let prefix = match take_field(&mut fields, "prefix") {
+        Some(v) => parse_string_list_take("bindgen.prefix", v)?,
+        None => Vec::new(),
+    };
+    let skip = match take_field(&mut fields, "skip") {
+        Some(v) => parse_string_list_take("bindgen.skip", v)?,
+        None => Vec::new(),
+    };
+    let case = match take_field(&mut fields, "case") {
+        Some(ConfigValue::String(s)) => {
+            crate::bindgen::CaseMode::parse(&s)
+                .map_err(|e| format!("field `bindgen.case`: {e}"))?;
+            Some(s)
+        }
+        Some(_) => return Err("field `bindgen.case` must be a string".to_string()),
+        None => None,
+    };
+    let rename = match take_field(&mut fields, "rename") {
+        Some(v) => {
+            let items = parse_string_list_take("bindgen.rename", v)?;
+            for item in &items {
+                crate::bindgen::parse_rename(item)
+                    .map_err(|e| format!("field `bindgen.rename`: {e}"))?;
+            }
+            items
+        }
+        None => Vec::new(),
+    };
+    let native_lib = match take_field(&mut fields, "native_lib") {
+        Some(ConfigValue::String(s)) if !s.is_empty() => Some(s),
+        Some(_) => return Err("field `bindgen.native_lib` must be a non-empty string".to_string()),
+        None => None,
+    };
+    let upstream = match take_field(&mut fields, "upstream") {
+        Some(ConfigValue::String(s)) => {
+            if !crate::oci::valid_name(&s) {
+                return Err(format!("field `bindgen.upstream` `{s}` must match `[A-Za-z0-9._-]+`"));
+            }
+            Some(s)
+        }
+        Some(_) => return Err("field `bindgen.upstream` must be a string".to_string()),
+        None => None,
+    };
+    let entries = match take_field(&mut fields, "outputs") {
+        Some(ConfigValue::Object(entries)) if !entries.is_empty() => entries,
+        Some(ConfigValue::Object(_)) => return Err("field `bindgen.outputs` must hold at least one output".to_string()),
+        Some(_) => return Err("field `bindgen.outputs` must be an object".to_string()),
+        None => return Err("field `bindgen` is missing required field `outputs`".to_string()),
+    };
+    let mut outputs = BTreeMap::new();
+    for (dir, decl) in entries {
+        if dir.is_empty() {
+            return Err("field `bindgen.outputs` holds an empty output directory".to_string());
+        }
+        let ConfigValue::Object(mut table) = decl else {
+            return Err(format!("field `bindgen.outputs.{dir}` must be an object (`{{ title = ... }}`)"));
+        };
+        for (key, _) in &table {
+            if !["title", "target"].contains(&key.as_str()) {
+                return Err(format!("field `bindgen.outputs.{dir}.{key}` is not an output field (expected `title` or `target`)"));
+            }
+        }
+        let title = match take_field(&mut table, "title") {
+            Some(ConfigValue::String(s)) if crate::oci::valid_title(&s) => s,
             _ => return Err(format!("field `bindgen.outputs.{dir}.title` must be a plain filename")),
         };
-        let target = match obj_get(table, "target") {
-            Some(ConfigValue::String(s)) if crate::oci::valid_target(s) => Some(s.clone()),
+        let target = match take_field(&mut table, "target") {
+            Some(ConfigValue::String(s)) if crate::oci::valid_target(&s) => Some(s),
             Some(_) => return Err(format!("field `bindgen.outputs.{dir}.target` must be an arch-vendor-os-env triple")),
             None => None,
         };
-        outputs.insert(dir.clone(), BindgenOutputDecl { title, target });
+        outputs.insert(dir, BindgenOutputDecl { title, target });
     }
     Ok(BindgenDriver { headers, include, prefix, skip, case, rename, native_lib, upstream, outputs })
 }
@@ -1563,21 +2490,21 @@ fn check_permission_perm(s: &str) -> Result<(), String> {
         .map_err(|e| format!("invalid permission `{s}`: {e}"))
 }
 
-fn parse_permission_item(item: &ConfigValue) -> Result<PermissionDecl, String> {
+fn parse_permission_item(item: ConfigValue) -> Result<PermissionDecl, String> {
     match item {
         ConfigValue::String(s) => {
-            check_permission_perm(s)?;
-            Ok(PermissionDecl { perm: s.clone(), reason: None })
+            check_permission_perm(&s)?;
+            Ok(PermissionDecl { perm: s, reason: None })
         }
-        ConfigValue::Object(_) => {
-            let perm = match obj_get(item, "perm") {
-                Some(ConfigValue::String(s)) => s.clone(),
+        ConfigValue::Object(mut fields) => {
+            let perm = match take_field(&mut fields, "perm") {
+                Some(ConfigValue::String(s)) => s,
                 Some(_) => return Err("field `permissions[].perm` must be a string".to_string()),
                 None => return Err("permission entry is missing required field `perm`".to_string()),
             };
             check_permission_perm(&perm)?;
-            let reason = match obj_get(item, "reason") {
-                Some(ConfigValue::String(s)) => Some(s.clone()),
+            let reason = match take_field(&mut fields, "reason") {
+                Some(ConfigValue::String(s)) => Some(s),
                 Some(_) => return Err("field `permissions[].reason` must be a string".to_string()),
                 None => None,
             };
@@ -1587,11 +2514,11 @@ fn parse_permission_item(item: &ConfigValue) -> Result<PermissionDecl, String> {
     }
 }
 
-fn parse_allowed_item(item: &ConfigValue) -> Result<PermissionDecl, String> {
+fn parse_allowed_item(item: ConfigValue) -> Result<PermissionDecl, String> {
     match item {
         ConfigValue::String(s) => {
-            check_permission_perm(s)?;
-            Ok(PermissionDecl { perm: s.clone(), reason: None })
+            check_permission_perm(&s)?;
+            Ok(PermissionDecl { perm: s, reason: None })
         }
         _ => Err("field `permissions.allowed` must be strings".to_string()),
     }
@@ -1615,13 +2542,13 @@ fn check_keyword(word: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_members(val: &ConfigValue) -> Result<Vec<String>, String> {
+fn parse_members(val: ConfigValue) -> Result<Vec<String>, String> {
     match val {
         ConfigValue::Array(items) => {
             let mut members = Vec::new();
             for item in items {
                 match item {
-                    ConfigValue::String(s) => members.push(s.clone()),
+                    ConfigValue::String(s) => members.push(s),
                     _ => return Err("workspace `members` must be strings".to_string()),
                 }
             }
@@ -1631,54 +2558,73 @@ fn parse_members(val: &ConfigValue) -> Result<Vec<String>, String> {
     }
 }
 
-fn parse_registry_table(val: &ConfigValue) -> Result<RegistryConfig, String> {
+fn check_registry_table(val: &ConfigValue) -> Result<(), String> {
     let obj = match val {
         ConfigValue::Object(_) => val,
         _ => return Err("registry must be an object".to_string()),
     };
-    let url = match obj_get(obj, "url") {
-        Some(ConfigValue::String(s)) => s.clone(),
+    match obj_get(obj, "url") {
+        Some(ConfigValue::String(_)) => {}
+        Some(_) => return Err("registry field `url` must be a string".to_string()),
+        None => return Err("registry is missing required field `url`".to_string()),
+    }
+    match obj_get(obj, "token_env") {
+        Some(ConfigValue::String(_)) | None => {}
+        Some(_) => return Err("registry field `token_env` must be a string".to_string()),
+    }
+    match obj_get(obj, "ca_cert") {
+        Some(ConfigValue::String(_)) | None => {}
+        Some(_) => return Err("registry field `ca_cert` must be a string".to_string()),
+    }
+    Ok(())
+}
+
+fn parse_registry_table_take(val: ConfigValue) -> Result<RegistryConfig, String> {
+    let ConfigValue::Object(mut fields) = val else {
+        return Err("registry must be an object".to_string());
+    };
+    let url = match take_field(&mut fields, "url") {
+        Some(ConfigValue::String(s)) => s,
         Some(_) => return Err("registry field `url` must be a string".to_string()),
         None => return Err("registry is missing required field `url`".to_string()),
     };
-    let token_env = match obj_get(obj, "token_env") {
-        Some(ConfigValue::String(s)) => Some(s.clone()),
+    let token_env = match take_field(&mut fields, "token_env") {
+        Some(ConfigValue::String(s)) => Some(s),
         Some(_) => return Err("registry field `token_env` must be a string".to_string()),
         None => None,
     };
-    let ca_cert = match obj_get(obj, "ca_cert") {
-        Some(ConfigValue::String(s)) => Some(s.clone()),
+    let ca_cert = match take_field(&mut fields, "ca_cert") {
+        Some(ConfigValue::String(s)) => Some(s),
         Some(_) => return Err("registry field `ca_cert` must be a string".to_string()),
         None => None,
     };
     Ok(RegistryConfig { url, token_env, ca_cert })
 }
 
-fn parse_entries(val: &ConfigValue) -> Result<Entries, String> {
-    let obj = match val {
-        ConfigValue::Object(_) => val,
-        _ => return Err("field `entries` must be an object".to_string()),
+fn parse_entries(val: ConfigValue) -> Result<Entries, String> {
+    let ConfigValue::Object(mut fields) = val else {
+        return Err("field `entries` must be an object".to_string());
     };
-    let main = match obj_get(obj, "main") {
-        Some(ConfigValue::String(s)) => s.clone(),
+    let main = match take_field(&mut fields, "main") {
+        Some(ConfigValue::String(s)) => s,
         Some(_) => return Err("field `entries.main` must be a string".to_string()),
         None => DEFAULT_ENTRY.to_string(),
     };
-    let opt_entry = |key: &str| match obj_get(obj, key) {
-        Some(ConfigValue::String(s)) => Ok(Some(s.clone())),
+    let opt_entry = |fields: &mut Vec<(String, ConfigValue)>, key: &str| match take_field(fields, key) {
+        Some(ConfigValue::String(s)) => Ok(Some(s)),
         Some(_) => Err(format!("field `entries.{key}` must be a string")),
         None => Ok(None),
     };
-    let lib = opt_entry("lib")?;
-    let cabi = opt_entry("cabi")?;
-    let docs = opt_entry("docs")?;
+    let lib = opt_entry(&mut fields, "lib")?;
+    let cabi = opt_entry(&mut fields, "cabi")?;
+    let docs = opt_entry(&mut fields, "docs")?;
     let mut bins = BTreeMap::new();
-    match obj_get(obj, "bins") {
+    match take_field(&mut fields, "bins") {
         Some(ConfigValue::Object(items)) => {
             for (k, v) in items {
                 match v {
                     ConfigValue::String(s) => {
-                        bins.insert(k.clone(), s.clone());
+                        bins.insert(k, s);
                     }
                     _ => return Err(format!("field `entries.bins.{k}` must be a string")),
                 }
@@ -1866,9 +2812,9 @@ fn parse_profile_settings(value: &ConfigValue) -> Result<ProfileSettings, String
     })
 }
 
-fn parse_profiles(value: &ConfigValue) -> Result<Profiles, String> {
-    if let Some(msg) = diagnose_profiles(value).first() {
-        return Err(msg.clone());
+fn parse_profiles(value: ConfigValue) -> Result<Profiles, String> {
+    if let Some(msg) = diagnose_profiles(&value).into_iter().next() {
+        return Err(msg);
     }
     let fields = match value {
         ConfigValue::Object(fields) => fields,
@@ -1876,11 +2822,11 @@ fn parse_profiles(value: &ConfigValue) -> Result<Profiles, String> {
     };
     let mut profiles = Profiles::default();
     for (name, body) in fields {
-        let settings = parse_profile_settings(body)?;
+        let settings = parse_profile_settings(&body)?;
         if name == "default" {
             profiles.default = settings;
         } else {
-            profiles.modes.insert(name.clone(), settings);
+            profiles.modes.insert(name, settings);
         }
     }
     Ok(profiles)
@@ -1889,11 +2835,32 @@ fn parse_profiles(value: &ConfigValue) -> Result<Profiles, String> {
 pub fn parse_manifest_for_publish(
     text: &str,
 ) -> Result<(Option<ProjectConfig>, Option<WorkspaceConfig>), String> {
-    parse_manifest(text)
+    parse_manifest_with(text, ConfigTarget::host())
+}
+
+pub fn parse_manifest_for_triple(
+    text: &str,
+    triple: Option<&str>,
+) -> Result<(Option<ProjectConfig>, Option<WorkspaceConfig>), String> {
+    match triple {
+        Some(triple) => {
+            let target = ConfigTarget::from_triple(triple)
+                .ok_or_else(|| format!("unsupported target `{triple}`"))?;
+            parse_manifest_with(text, target)
+        }
+        None => parse_manifest(text),
+    }
+}
+
+pub fn parse_manifest_with_target(
+    text: &str,
+    target: ConfigTarget,
+) -> Result<(Option<ProjectConfig>, Option<WorkspaceConfig>), String> {
+    parse_manifest_with(text, target)
 }
 
 pub(crate) fn parse_manifest(text: &str) -> Result<(Option<ProjectConfig>, Option<WorkspaceConfig>), String> {
-    parse_manifest_with(text, ConfigTarget::host())
+    parse_manifest_with(text, crate::config::evaluation_target())
 }
 
 pub fn parse_tasks_for_target(
@@ -1909,36 +2876,36 @@ pub(crate) fn parse_manifest_with(
     target: ConfigTarget,
 ) -> Result<(Option<ProjectConfig>, Option<WorkspaceConfig>), String> {
     let root = eval_config_text_with(text, target)?;
-    let top = match &root {
-        ConfigValue::Object(_) => &root,
+    let mut top_fields = match root {
+        ConfigValue::Object(fields) => fields,
         _ => return Err("configuration `export default` must be an object".to_string()),
     };
-    let project = match obj_get(top, "project") {
+    let project = match take_field(&mut top_fields, "project") {
         Some(p) => {
-            let obj = match p {
-                ConfigValue::Object(_) => p,
+            let mut obj = match p {
+                ConfigValue::Object(fields) => fields,
                 _ => return Err("field `project` must be an object".to_string()),
             };
-            let name = req_str(obj, "name")?;
-            let version = req_str(obj, "version")?;
-            if obj_get(obj, "entry").is_some() {
+            let name = req_str(&mut obj, "name")?;
+            let version = req_str(&mut obj, "version")?;
+            if peek_field(&obj, "entry").is_some() {
                 return Err("`entry` was removed, use `entries.main`".to_string());
             }
-            if obj_get(obj, "edition").is_some() {
+            if peek_field(&obj, "edition").is_some() {
                 return Err("`edition` was removed, engine range only".to_string());
             }
-            let engine = opt_str(obj, "engine", "")?;
-            let description = opt_str(obj, "description", "")?;
-            let targets = match obj_get(obj, "targets") {
+            let engine = opt_str(&mut obj, "engine", "")?;
+            let description = opt_str(&mut obj, "description", "")?;
+            let targets = match take_field(&mut obj, "targets") {
                 Some(ConfigValue::Array(items)) => {
                     let mut targets = Vec::with_capacity(items.len());
                     for item in items {
                         match item {
                             ConfigValue::String(triple) => {
-                                sysroot::target::Target::parse(triple).map_err(|e| {
+                                sysroot::target::Target::parse(&triple).map_err(|e| {
                                     format!("field `project.targets`: {e}")
                                 })?;
-                                targets.push(triple.clone());
+                                targets.push(triple);
                             }
                             _ => {
                                 return Err(
@@ -1955,7 +2922,7 @@ pub(crate) fn parse_manifest_with(
                 }
                 None => Vec::new(),
             };
-            let capabilities = match obj_get(top, "capabilities") {
+            let capabilities = match take_field(&mut top_fields, "capabilities") {
                 Some(ConfigValue::Array(items)) => {
                     let mut capabilities = Vec::with_capacity(items.len());
                     for item in items {
@@ -1963,7 +2930,7 @@ pub(crate) fn parse_manifest_with(
                             ConfigValue::String(name) => {
                                 name.parse::<sysroot::target::Capability>()
                                     .map_err(|e| format!("field `capabilities`: {e}"))?;
-                                capabilities.push(name.clone());
+                                capabilities.push(name);
                             }
                             _ => {
                                 return Err(
@@ -1979,28 +2946,29 @@ pub(crate) fn parse_manifest_with(
                 }
                 None => Vec::new(),
             };
-            if obj_get(top, "entry").is_some() {
+            if peek_field(&top_fields, "entry").is_some() {
                 return Err("`entry` was removed, use `entries.main`".to_string());
             }
-            if obj_get(top, "edition").is_some() {
+            if peek_field(&top_fields, "edition").is_some() {
                 return Err("`edition` was removed, engine range only".to_string());
             }
-            let entries = match obj_get(top, "entries") {
+            let entries = match take_field(&mut top_fields, "entries") {
                 None => Entries::default(),
                 Some(v) => parse_entries(v)?,
             };
             let mut dependencies = BTreeMap::new();
-            if let Some(deps) = obj_get(top, "dependencies") {
+            if let Some(deps) = take_field(&mut top_fields, "dependencies") {
                 match deps {
                     ConfigValue::Object(entries) => {
                         for (k, v) in entries {
-                            dependencies.insert(k.clone(), parse_dependency(k, v)?);
+                            let spec = parse_dependency_take(&k, v)?;
+                            dependencies.insert(k, spec);
                         }
                     }
                     _ => return Err("field `dependencies` must be an object".to_string()),
                 }
             }
-            let permissions = match obj_get(top, "permissions") {
+            let permissions = match take_field(&mut top_fields, "permissions") {
                 Some(ConfigValue::Array(items)) => {
                     let mut allowed = Vec::new();
                     for item in items {
@@ -2008,7 +2976,7 @@ pub(crate) fn parse_manifest_with(
                     }
                     Some(allowed)
                 }
-                Some(p) => match obj_get(p, "allowed") {
+                Some(p) => match take_field_value(p, "allowed") {
                     Some(ConfigValue::Array(items)) => {
                         let mut allowed = Vec::new();
                         for item in items {
@@ -2023,14 +2991,14 @@ pub(crate) fn parse_manifest_with(
                 },
                 None => None,
             };
-            let keywords = match obj_get(top, "keywords") {
+            let keywords = match take_field(&mut top_fields, "keywords") {
                 Some(ConfigValue::Array(items)) => {
                     let mut words = Vec::new();
                     for item in items {
                         match item {
                             ConfigValue::String(s) => {
-                                check_keyword(s).map_err(|m| format!("field `keywords`: {m}"))?;
-                                words.push(s.clone());
+                                check_keyword(&s).map_err(|m| format!("field `keywords`: {m}"))?;
+                                words.push(s);
                             }
                             _ => return Err("field `keywords` must be strings".to_string()),
                         }
@@ -2046,31 +3014,44 @@ pub(crate) fn parse_manifest_with(
                 Some(_) => return Err("field `keywords` must be an array".to_string()),
                 None => Vec::new(),
             };
-            let registry = match obj_get(top, "registry") {
-                Some(r) => Some(parse_registry_table(r)?),
+            let registry = match take_field(&mut top_fields, "registry") {
+                Some(r) => Some(parse_registry_table_take(r)?),
                 None => None,
             };
             let mut registries: BTreeMap<String, RegistryConfig> = BTreeMap::new();
-            if let Some(ConfigValue::Object(entries)) = obj_get(top, "registries") {
-                for (scope, table) in entries {
-                    if scope.is_empty() {
-                        return Err("empty scope in `registries`".to_string());
+            match take_field(&mut top_fields, "registries") {
+                Some(ConfigValue::Object(entries)) => {
+                    for (scope, table) in entries {
+                        if scope.is_empty() {
+                            return Err("empty scope in `registries`".to_string());
+                        }
+                        if registries.contains_key(&scope) {
+                            return Err(format!("duplicate registry scope `{scope}`"));
+                        }
+                        let cfg = parse_registry_table_take(table)?;
+                        registries.insert(scope, cfg);
                     }
-                    if registries.contains_key(scope) {
-                        return Err(format!("duplicate registry scope `{scope}`"));
-                    }
-                    registries.insert(scope.clone(), parse_registry_table(table)?);
                 }
-            } else if obj_get(top, "registries").is_some() {
-                return Err("field `registries` must be an object".to_string());
+                Some(_) => return Err("field `registries` must be an object".to_string()),
+                None => {}
             }
-            let artifacts = match obj_get(top, "artifacts") {
-                Some(v) => parse_artifact_decl(v)?,
+            let artifacts = match take_field(&mut top_fields, "artifacts") {
+                Some(v) => parse_artifact_decl(&v)?,
                 None => None,
             };
-            let rust_bridge_artifacts = match obj_get(top, "rustBridgeArtifacts") {
-                Some(v) => parse_artifact_decl(v)
+            let rust_bridge_artifacts = match take_field(&mut top_fields, "rustBridgeArtifacts") {
+                Some(v) => parse_artifact_decl(&v)
                     .map_err(|e| format!("field `rustBridgeArtifacts`: {e}"))?,
+                None => None,
+            };
+            let shims = match take_field(&mut top_fields, "shims") {
+                Some(ConfigValue::String(s)) => {
+                    if s.is_empty() {
+                        return Err("field `shims` must not be empty".to_string());
+                    }
+                    Some(s)
+                }
+                Some(_) => return Err("field `shims` must be a string".to_string()),
                 None => None,
             };
             for (dep_name, spec) in &dependencies {
@@ -2081,46 +3062,52 @@ pub(crate) fn parse_manifest_with(
                 }
             }
             let mut native_pins = BTreeMap::new();
-            if let Some(ConfigValue::Object(entries)) = obj_get(top, "native") {
-                for (k, v) in entries {
-                    native_pins.insert(k.clone(), parse_native_pin(k, v)?);
+            match take_field(&mut top_fields, "native") {
+                Some(ConfigValue::Object(entries)) => {
+                    for (k, v) in entries {
+                        let pin = parse_native_pin_take(&k, v)?;
+                        native_pins.insert(k, pin);
+                    }
                 }
-            } else if obj_get(top, "native").is_some() {
-                return Err("field `native` must be an object".to_string());
+                Some(_) => return Err("field `native` must be an object".to_string()),
+                None => {}
             }
-            let patch = match obj_get(top, "patch") {
+            let patch = match take_field(&mut top_fields, "patch") {
                 Some(v) => Some(parse_patch(v)?),
                 None => None,
             };
             let mut tasks = BTreeMap::new();
-            if let Some(ConfigValue::Object(entries)) = obj_get(top, "tasks") {
-                for (k, v) in entries {
-                    if k == "bindgen" {
-                        return Err("task `bindgen` is reserved for the bindgen driver (declare `bindgen: { ... }` instead)".to_string());
+            match take_field(&mut top_fields, "tasks") {
+                Some(ConfigValue::Object(entries)) => {
+                    for (k, v) in entries {
+                        if k == "bindgen" {
+                            return Err("task `bindgen` is reserved for the bindgen driver (declare `bindgen: { ... }` instead)".to_string());
+                        }
+                        let def = parse_task_def_take(&k, v)?;
+                        tasks.insert(k, def);
                     }
-                    tasks.insert(k.clone(), parse_task_def(k, v)?);
                 }
-            } else if obj_get(top, "tasks").is_some() {
-                return Err("field `tasks` must be an object".to_string());
+                Some(_) => return Err("field `tasks` must be an object".to_string()),
+                None => {}
             }
-            let bindgen = match obj_get(top, "bindgen") {
-                Some(v) => Some(parse_bindgen_driver(v)?),
+            let bindgen = match take_field(&mut top_fields, "bindgen") {
+                Some(v) => Some(parse_bindgen_driver_take(v)?),
                 None => None,
             };
-            let license = match obj_get(top, "license") {
+            let license = match take_field(&mut top_fields, "license") {
                 Some(ConfigValue::String(s)) => {
-                    if !crate::license::is_known_spdx(s) {
+                    if !crate::license::is_known_spdx(&s) {
                         return Err(format!(
                             "field `license` `{s}` is not a known SPDX id (expected one of {})",
                             crate::license::KNOWN_SPDX.join(", ")
                         ));
                     }
-                    Some(s.clone())
+                    Some(s)
                 }
                 Some(_) => return Err("field `license` must be a string".to_string()),
                 None => None,
             };
-            let profiles = match obj_get(top, "profiles") {
+            let profiles = match take_field(&mut top_fields, "profiles") {
                 Some(v) => parse_profiles(v)?,
                 None => Profiles::default(),
             };
@@ -2139,6 +3126,7 @@ pub(crate) fn parse_manifest_with(
                 keywords,
                 artifacts,
                 rust_bridge_artifacts,
+                shims,
                 license,
                 native_pins,
                 patch,
@@ -2149,9 +3137,9 @@ pub(crate) fn parse_manifest_with(
         }
         None => None,
     };
-    let workspace = match obj_get(top, "workspace") {
+    let workspace = match take_field(&mut top_fields, "workspace") {
         Some(w) => {
-            let members = match obj_get(w, "members") {
+            let members = match take_field_value(w, "members") {
                 Some(m) => parse_members(m)?,
                 None => Vec::new(),
             };
@@ -2162,8 +3150,13 @@ pub(crate) fn parse_manifest_with(
     Ok((project, workspace))
 }
 
+#[cfg(test)]
 fn parse_config(text: &str) -> Result<ProjectConfig, String> {
-    match parse_manifest(text)? {
+    parse_config_with(text, crate::config::evaluation_target())
+}
+
+fn parse_config_with(text: &str, target: ConfigTarget) -> Result<ProjectConfig, String> {
+    match parse_manifest_with(text, target)? {
         (Some(config), _) => Ok(config),
         (None, _) => Err("missing `project` object".to_string()),
     }
@@ -2181,7 +3174,7 @@ const ENTRIES_KEYS: &[&str] = &["main", "lib", "cabi", "docs", "bins"];
 const REGISTRY_KEYS: &[&str] = &["url", "token_env", "ca_cert"];
 const WORKSPACE_KEYS: &[&str] = &["members"];
 const DEP_KEYS: &[&str] = &["path", "git", "rev", "tag", "branch", "version", "url", "checksum", "native", "system", "from", "link", "alias", "rust", "registry", "features", "default_features", "default-features", "package", "monomorphs", "async", "main_class", "opaquePaths", "opaqueConstructors", "opaqueMethods"];
-const TOP_LEVEL_KEYS: &[&str] = &["project", "entries", "dependencies", "permissions", "keywords", "registry", "registries", "workspace", "artifacts", "rustBridgeArtifacts", "native", "patch", "tasks", "bindgen", "license", "capabilities", "profiles"];
+const TOP_LEVEL_KEYS: &[&str] = &["project", "entries", "dependencies", "permissions", "keywords", "registry", "registries", "workspace", "artifacts", "rustBridgeArtifacts", "shims", "native", "patch", "tasks", "bindgen", "license", "capabilities", "profiles"];
 pub(crate) const PROFILE_NAMES: &[&str] = &["default", "dev", "debug", "release", "bench", "test", "run", "check", "repl"];
 const PROFILE_KEYS: &[&str] = &["lto", "opt_level", "debug", "jobs", "memory_cap", "native_prefer", "diagnostics"];
 const DIAGNOSTICS_KEYS: &[&str] = &["backtrace", "max_frames", "max_frames_full"];
@@ -2258,10 +3251,10 @@ fn manifest_to_rnx_inner(manifest: &Manifest, strip_aux: bool) -> String {
             let inner: Vec<String> = names
                 .iter()
                 .map(|k| {
-                    let key = if is_ident_key(k) {
-                        (*k).clone()
+                    let key: std::borrow::Cow<'_, str> = if is_ident_key(k) {
+                        std::borrow::Cow::Borrowed(k.as_str())
                     } else {
-                        crate::deplock::rnx_string(k)
+                        std::borrow::Cow::Owned(crate::deplock::rnx_string(k))
                     };
                     format!("{key}: {}", crate::deplock::rnx_string(&e.bins[*k]))
                 })
@@ -2298,10 +3291,10 @@ fn manifest_to_rnx_inner(manifest: &Manifest, strip_aux: bool) -> String {
             deps.sort_by(|a, b| a.0.cmp(b.0));
             let quote_all = deps.iter().any(|(k, _)| !is_ident_key(k));
             for (i, (k, v)) in deps.iter().enumerate() {
-                let key = if quote_all || !is_ident_key(k) {
-                    crate::deplock::rnx_string(k)
+                let key: std::borrow::Cow<'_, str> = if quote_all || !is_ident_key(k) {
+                    std::borrow::Cow::Owned(crate::deplock::rnx_string(k))
                 } else {
-                    k.to_string()
+                    std::borrow::Cow::Borrowed(k.as_str())
                 };
                 out.push_str(&format!("        {key}: {}", dep_to_rnx(v)));
                 if i + 1 < deps.len() {
@@ -2399,6 +3392,9 @@ fn manifest_to_rnx_inner(manifest: &Manifest, strip_aux: bool) -> String {
                 crate::deplock::rnx_string(a)
             ));
         }
+        if let Some(s) = &p.shims {
+            out.push_str(&format!("    shims: {},\n", crate::deplock::rnx_string(s)));
+        }
         if let Some(l) = &p.license {
             out.push_str(&format!("    license: {},\n", crate::deplock::rnx_string(l)));
         }
@@ -2407,10 +3403,10 @@ fn manifest_to_rnx_inner(manifest: &Manifest, strip_aux: bool) -> String {
             let mut names: Vec<&String> = p.native_pins.keys().collect();
             names.sort();
             for (i, name) in names.iter().enumerate() {
-                let key = if is_ident_key(name) {
-                    (*name).clone()
+                let key: std::borrow::Cow<'_, str> = if is_ident_key(name) {
+                    std::borrow::Cow::Borrowed(name.as_str())
                 } else {
-                    crate::deplock::rnx_string(name)
+                    std::borrow::Cow::Owned(crate::deplock::rnx_string(name))
                 };
                 out.push_str(&format!("        {key}: {}", native_pin_to_rnx(&p.native_pins[*name])));
                 if i + 1 < names.len() {
@@ -2429,10 +3425,10 @@ fn manifest_to_rnx_inner(manifest: &Manifest, strip_aux: bool) -> String {
         if !tasks.is_empty() {
             out.push_str("    tasks: {\n");
             for (i, (name, def)) in tasks.iter().enumerate() {
-                let key = if is_ident_key(name) {
-                    (*name).clone()
+                let key: std::borrow::Cow<'_, str> = if is_ident_key(name) {
+                    std::borrow::Cow::Borrowed(name.as_str())
                 } else {
-                    crate::deplock::rnx_string(name)
+                    std::borrow::Cow::Owned(crate::deplock::rnx_string(name))
                 };
                 out.push_str(&format!("        {key}: {}", task_def_to_rnx(def)));
                 if i + 1 < tasks.len() {
@@ -2455,10 +3451,10 @@ fn manifest_to_rnx_inner(manifest: &Manifest, strip_aux: bool) -> String {
             ));
         }
         for (name, settings) in &p.profiles.modes {
-            let key = if name == "default" {
-                crate::deplock::rnx_string(name)
+            let key: std::borrow::Cow<'_, str> = if name == "default" {
+                std::borrow::Cow::Owned(crate::deplock::rnx_string(name))
             } else {
-                name.clone()
+                std::borrow::Cow::Borrowed(name.as_str())
             };
             profile_lines.push_str(&format!(
                 "        {key}: {},\n",
@@ -2488,6 +3484,427 @@ fn manifest_to_rnx_inner(manifest: &Manifest, strip_aux: bool) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+fn edit_err(message: String) -> Diagnostic {
+    Diagnostic::new(Code::E108, message)
+}
+
+fn source_object_entries(
+    expr: &crate::ast::Spanned<crate::ast::Expr>,
+) -> Option<Vec<SourceEntry<'_>>> {
+    match &expr.node {
+        crate::ast::Expr::Record(fields) => Some(
+            fields
+                .iter()
+                .map(|f| match f {
+                    crate::ast::RecordEntry::Field(k, v) => SourceEntry::Field(&*k, v),
+                    crate::ast::RecordEntry::Spread(_) => SourceEntry::Spread,
+                })
+                .collect(),
+        ),
+        crate::ast::Expr::MapLiteral(entries) => Some(
+            entries
+                .iter()
+                .map(|f| match f {
+                    crate::ast::MapEntry::Field(k, v) => SourceEntry::Field(&*k, v),
+                    crate::ast::MapEntry::Spread(_) => SourceEntry::Spread,
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+enum SourceEntry<'a> {
+    Field(&'a str, &'a crate::ast::Spanned<crate::ast::Expr>),
+    Spread,
+}
+
+fn export_default_source<'a>(
+    module: &'a crate::ast::Module,
+) -> Result<&'a crate::ast::Spanned<crate::ast::Expr>, Diagnostic> {
+    for decl in module.decls.iter() {
+        if let crate::ast::Decl::ExportDefault(d) = &decl.node {
+            return Ok(&d.expr);
+        }
+    }
+    Err(edit_err(
+        "cannot edit Project.config: no `export default` object found".to_string(),
+    ))
+}
+
+fn skip_ws_and_comments(text: &str, mut i: usize) -> usize {
+    let bytes = text.as_bytes();
+    loop {
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        return i;
+    }
+}
+
+fn object_close_brace(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = skip_ws_and_comments(text, i);
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn significant_tail(text: &str) -> Option<char> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut last = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                last = Some('"');
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') || bytes.get(i + 1) == Some(&b'*') => {
+                i = skip_ws_and_comments(text, i);
+            }
+            c if (c as char).is_whitespace() => i += 1,
+            _ => {
+                match text[i..].chars().next() {
+                    Some(ch) => {
+                        last = Some(ch);
+                        i += ch.len_utf8();
+                    }
+                    None => i += 1,
+                }
+            }
+        }
+    }
+    last
+}
+
+fn insert_into_object(
+    text: &str,
+    object: &crate::ast::Spanned<crate::ast::Expr>,
+    field: &str,
+) -> Result<String, Diagnostic> {
+    let close = object_close_brace(text, object.span.start as usize).ok_or_else(|| {
+        edit_err("cannot edit Project.config: unterminated object literal".to_string())
+    })?;
+    let insertion = match significant_tail(&text[..close]) {
+        Some('{') => format!(" {field} "),
+        Some(',') => format!(" {field}"),
+        _ => format!(", {field}"),
+    };
+    let mut out = String::with_capacity(text.len() + insertion.len());
+    out.push_str(&text[..close]);
+    out.push_str(&insertion);
+    out.push_str(&text[close..]);
+    Ok(out)
+}
+
+fn value_end(text: &str, end: u32) -> usize {
+    let mut e = (end as usize).min(text.len());
+    while e > 0 && text.as_bytes()[e - 1].is_ascii_whitespace() {
+        e -= 1;
+    }
+    e
+}
+
+fn field_removal_range(
+    text: &str,
+    object_start: usize,
+    value: &crate::ast::Spanned<crate::ast::Expr>,
+) -> (usize, usize) {
+    let value_start = value.span.start as usize;
+    let colon = text[object_start..value_start]
+        .rfind(':')
+        .map(|i| object_start + i)
+        .unwrap_or(value_start);
+    let mut key_start = colon;
+    let bytes = text.as_bytes();
+    while key_start > object_start && bytes[key_start - 1].is_ascii_whitespace() {
+        key_start -= 1;
+    }
+    if key_start > object_start && bytes[key_start - 1] == b'"' {
+        let mut i = key_start - 1;
+        while i > object_start + 1 {
+            i -= 1;
+            if bytes[i] == b'"' && bytes[i - 1] != b'\\' {
+                break;
+            }
+        }
+        key_start = i;
+    } else {
+        while key_start > object_start
+            && (bytes[key_start - 1].is_ascii_alphanumeric() || bytes[key_start - 1] == b'_')
+        {
+            key_start -= 1;
+        }
+    }
+    let vend = value_end(text, value.span.end);
+    let after = skip_ws_and_comments(text, vend);
+    let end = if text.as_bytes().get(after) == Some(&b',') {
+        after + 1
+    } else {
+        vend
+    };
+    (key_start, end)
+}
+
+fn is_plain_literal(expr: &crate::ast::Spanned<crate::ast::Expr>) -> bool {
+    match &expr.node {
+        crate::ast::Expr::Bool(_) | crate::ast::Expr::Int(_) | crate::ast::Expr::UInt(_) | crate::ast::Expr::Bytes(_) => true,
+        crate::ast::Expr::Interp(parts) => parts
+            .iter()
+            .all(|p| matches!(p, crate::ast::InterpPart::Text(_))),
+        crate::ast::Expr::Array(elems) => {
+            elems.iter().all(|e| !e.spread && is_plain_literal(&e.expr))
+        }
+        crate::ast::Expr::Record(fields) => fields.iter().all(|f| match f {
+            crate::ast::RecordEntry::Field(_, v) => is_plain_literal(v),
+            crate::ast::RecordEntry::Spread(_) => false,
+        }),
+        crate::ast::Expr::MapLiteral(entries) => entries.iter().all(|f| match f {
+            crate::ast::MapEntry::Field(_, v) => is_plain_literal(v),
+            crate::ast::MapEntry::Spread(_) => false,
+        }),
+        crate::ast::Expr::Unary { op: crate::ast::UnOp::Neg, rhs } => is_plain_literal(rhs),
+        _ => false,
+    }
+}
+
+pub fn upsert_dependency_source(
+    text: &str,
+    name: &str,
+    spec: &DependencySpec,
+) -> Result<String, Diagnostic> {
+    let module = Parser::parse_module(text).map_err(|d| {
+        edit_err(format!("cannot edit Project.config: {}", d.message))
+    })?;
+    let top = export_default_source(&module)?;
+    let top_entries = source_object_entries(top).ok_or_else(|| {
+        edit_err(format!(
+            "cannot add dependency `{name}`: `export default` is not an object literal in Project.config; edit it manually"
+        ))
+    })?;
+    if top_entries.iter().any(|e| matches!(e, SourceEntry::Spread)) {
+        return Err(edit_err(format!(
+            "cannot add dependency `{name}`: Project.config spreads the top-level object, so a written dependency could be shadowed; edit Project.config manually"
+        )));
+    }
+    let key: std::borrow::Cow<'_, str> = if is_ident_key(name) {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(crate::deplock::rnx_string(name))
+    };
+    let value = dep_to_rnx(spec);
+    let mut dependencies = None;
+    for entry in &top_entries {
+        if let SourceEntry::Field(k, v) = entry
+            && *k == "dependencies"
+        {
+            dependencies = Some(*v);
+        }
+    }
+    let Some(deps_expr) = dependencies else {
+        let field = format!("dependencies: {{ {key}: {value} }}");
+        return insert_into_object(text, top, &field);
+    };
+    let deps_entries = source_object_entries(deps_expr).ok_or_else(|| {
+        edit_err(format!(
+            "cannot add dependency `{name}`: `dependencies` is computed in Project.config (not an object literal); edit Project.config manually"
+        ))
+    })?;
+    for entry in &deps_entries {
+        if let SourceEntry::Field(k, v) = entry
+            && *k == name
+        {
+            if !is_plain_literal(v) {
+                return Err(edit_err(format!(
+                    "cannot rewrite dependency `{name}`: it is computed in Project.config; edit Project.config manually"
+                )));
+            }
+            let start = v.span.start as usize;
+            let end = value_end(text, v.span.end);
+            let mut out = String::with_capacity(text.len());
+            out.push_str(&text[..start]);
+            out.push_str(&value);
+            out.push_str(&text[end..]);
+            return Ok(out);
+        }
+    }
+    insert_into_object(text, deps_expr, &format!("{key}: {value}"))
+}
+
+pub fn manifest_source_for_publish(
+    text: &str,
+    manifest: &Manifest,
+) -> Result<String, Diagnostic> {
+    let Some(project) = &manifest.project else {
+        return Ok(text.to_string());
+    };
+    let hidden_tasks: Vec<&String> = project
+        .tasks
+        .iter()
+        .filter(|(_, def)| !def.is_exported())
+        .map(|(name, _)| name)
+        .collect();
+    let has_bindgen = project.bindgen.is_some();
+    if hidden_tasks.is_empty() && !has_bindgen {
+        return Ok(text.to_string());
+    }
+    let module = Parser::parse_module(text).map_err(|d| {
+        edit_err(format!("cannot prepare Project.config for publish: {}", d.message))
+    })?;
+    let top = export_default_source(&module)?;
+    let top_entries = source_object_entries(top).ok_or_else(|| {
+        edit_err(
+            "cannot prepare Project.config for publish: `export default` is not an object literal; edit it manually"
+                .to_string(),
+        )
+    })?;
+    if top_entries.iter().any(|e| matches!(e, SourceEntry::Spread)) {
+        return Err(edit_err(
+            "cannot prepare Project.config for publish: the top-level object is spread in Project.config, so generated `tasks`/`bindgen` keys cannot be stripped without rewriting it; edit Project.config manually"
+                .to_string(),
+        ));
+    }
+    let top_start = top.span.start as usize;
+    let mut removals: Vec<(usize, usize)> = Vec::new();
+    let mut handled_tasks = false;
+    let mut handled_bindgen = false;
+    for entry in &top_entries {
+        let SourceEntry::Field(k, v) = entry else {
+            continue;
+        };
+        if *k == "bindgen" && has_bindgen {
+            handled_bindgen = true;
+            removals.push(field_removal_range(text, top_start, v));
+        }
+        if *k == "tasks" && !hidden_tasks.is_empty() {
+            handled_tasks = true;
+            if !project.tasks.values().any(|def| def.is_exported()) {
+                removals.push(field_removal_range(text, top_start, v));
+            } else {
+                let task_entries = source_object_entries(v).ok_or_else(|| {
+                    edit_err(
+                        "cannot prepare Project.config for publish: `tasks` is computed in Project.config (not an object literal); edit Project.config manually"
+                            .to_string(),
+                    )
+                })?;
+                if task_entries
+                    .iter()
+                    .any(|e| matches!(e, SourceEntry::Spread))
+                {
+                    return Err(edit_err(
+                        "cannot prepare Project.config for publish: `tasks` spreads another object in Project.config; edit Project.config manually".to_string(),
+                    ));
+                }
+                let task_start = v.span.start as usize;
+                for task_entry in &task_entries {
+                    if let SourceEntry::Field(task_name, task_value) = task_entry
+                        && hidden_tasks.iter().any(|h| h.as_str() == *task_name)
+                    {
+                        removals.push(field_removal_range(text, task_start, task_value));
+                    }
+                }
+                for hidden in &hidden_tasks {
+                    let found = task_entries.iter().any(|e| {
+                        matches!(e, SourceEntry::Field(k, _) if k == *hidden)
+                    });
+                    if !found {
+                        return Err(edit_err(format!(
+                            "cannot prepare Project.config for publish: generated task `{hidden}` comes from a computed source in Project.config; edit Project.config manually"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    if !hidden_tasks.is_empty() && !handled_tasks {
+        return Err(edit_err(
+            "cannot prepare Project.config for publish: generated `tasks` come from a computed source in Project.config; edit Project.config manually"
+                .to_string(),
+        ));
+    }
+    if has_bindgen && !handled_bindgen {
+        return Err(edit_err(
+            "cannot prepare Project.config for publish: generated `bindgen` comes from a computed source in Project.config; edit Project.config manually"
+                .to_string(),
+        ));
+    }
+    removals.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut out = text.to_string();
+    for (start, end) in removals {
+        out.replace_range(start..end, "");
+    }
+    Parser::parse_module(&out).map_err(|d| {
+        edit_err(format!(
+            "cannot prepare Project.config for publish: rewrite does not parse: {}",
+            d.message
+        ))
+    })?;
+    Ok(out)
 }
 
 fn profile_settings_to_rnx(settings: &ProfileSettings, indent: usize) -> String {
@@ -2592,7 +4009,16 @@ fn task_meta_fields(meta: &TaskMeta) -> Vec<String> {
 fn task_step_to_rnx(step: &TaskStep) -> String {
     match step {
         TaskStep::Shell(cmd) => format!("{{ shell: {} }}", crate::deplock::rnx_string(cmd)),
-        TaskStep::Invoke(task) => format!("{{ task: {} }}", crate::deplock::rnx_string(&task.display())),
+        TaskStep::Invoke(task) => format!("{{ task: {} }}", task_ref_to_rnx(task)),
+    }
+}
+
+fn task_ref_to_rnx(task: &TaskRef) -> String {
+    match task {
+        TaskRef::Local(name) => crate::deplock::rnx_string(name),
+        TaskRef::Imported { package, task } => {
+            crate::deplock::rnx_string(&format!("{package}#{task}"))
+        }
     }
 }
 
@@ -2611,10 +4037,7 @@ fn task_def_to_rnx(def: &TaskDef) -> String {
             }
         }
         TaskDef::Group { tasks, strategy, on_failure, .. } => {
-            let refs: Vec<String> = tasks
-                .iter()
-                .map(|t| crate::deplock::rnx_string(&t.display()))
-                .collect();
+            let refs: Vec<String> = tasks.iter().map(|t| task_ref_to_rnx(t)).collect();
             fields.insert(0, format!("tasks: [{}]", refs.join(", ")));
             if *strategy != TaskStrategy::Serial {
                 fields.push("strategy: \"parallel\"".to_string());
@@ -2755,10 +4178,10 @@ fn dep_to_rnx(spec: &DependencySpec) -> String {
                 let entries: Vec<String> = opaque_paths
                     .iter()
                     .map(|(name, path)| {
-                        let key = if is_ident_key(name) {
-                            name.clone()
+                        let key: std::borrow::Cow<'_, str> = if is_ident_key(name) {
+                            std::borrow::Cow::Borrowed(name.as_str())
                         } else {
-                            crate::deplock::rnx_string(name)
+                            std::borrow::Cow::Owned(crate::deplock::rnx_string(name))
                         };
                         format!("{key}: {}", crate::deplock::rnx_string(path))
                     })
@@ -2769,18 +4192,18 @@ fn dep_to_rnx(spec: &DependencySpec) -> String {
                 let entries: Vec<String> = opaque_constructors
                     .iter()
                     .map(|(type_name, constructors)| {
-                        let key = if is_ident_key(type_name) {
-                            type_name.clone()
+                        let key: std::borrow::Cow<'_, str> = if is_ident_key(type_name) {
+                            std::borrow::Cow::Borrowed(type_name.as_str())
                         } else {
-                            crate::deplock::rnx_string(type_name)
+                            std::borrow::Cow::Owned(crate::deplock::rnx_string(type_name))
                         };
                         let methods: Vec<String> = constructors
                             .iter()
                             .map(|(name, signature)| {
-                                let key = if is_ident_key(name) {
-                                    name.clone()
+                                let key: std::borrow::Cow<'_, str> = if is_ident_key(name) {
+                                    std::borrow::Cow::Borrowed(name.as_str())
                                 } else {
-                                    crate::deplock::rnx_string(name)
+                                    std::borrow::Cow::Owned(crate::deplock::rnx_string(name))
                                 };
                                 format!("{key}: {}", crate::deplock::rnx_string(signature))
                             })
@@ -2794,18 +4217,18 @@ fn dep_to_rnx(spec: &DependencySpec) -> String {
                 let entries: Vec<String> = opaque_methods
                     .iter()
                     .map(|(type_name, methods)| {
-                        let key = if is_ident_key(type_name) {
-                            type_name.clone()
+                        let key: std::borrow::Cow<'_, str> = if is_ident_key(type_name) {
+                            std::borrow::Cow::Borrowed(type_name.as_str())
                         } else {
-                            crate::deplock::rnx_string(type_name)
+                            std::borrow::Cow::Owned(crate::deplock::rnx_string(type_name))
                         };
                         let items: Vec<String> = methods
                             .iter()
                             .map(|(name, signature)| {
-                                let key = if is_ident_key(name) {
-                                    name.clone()
+                                let key: std::borrow::Cow<'_, str> = if is_ident_key(name) {
+                                    std::borrow::Cow::Borrowed(name.as_str())
                                 } else {
-                                    crate::deplock::rnx_string(name)
+                                    std::borrow::Cow::Owned(crate::deplock::rnx_string(name))
                                 };
                                 format!("{key}: {}", crate::deplock::rnx_string(signature))
                             })
@@ -2902,7 +4325,7 @@ fn dep_to_rnx(spec: &DependencySpec) -> String {
 }
 
 pub fn manifest_sections() -> &'static [&'static str] {
-    &["project", "entries", "registry", "dependencies", "workspace", "permissions", "keywords", "registries", "artifacts", "rustBridgeArtifacts", "license", "native", "tasks", "bindgen", "profiles"]
+    &["project", "entries", "registry", "dependencies", "workspace", "permissions", "keywords", "registries", "artifacts", "rustBridgeArtifacts", "shims", "license", "native", "tasks", "bindgen", "profiles"]
 }
 
 pub fn manifest_keys(section: &str) -> &'static [&'static str] {
@@ -2927,6 +4350,7 @@ pub fn manifest_section_doc(section: &str) -> Option<&'static str> {
         "registries" => Some("Scoped registry overrides keyed by scope, e.g. `registries: { \"@acme\": { url = \"...\" } }`."),
         "artifacts" => Some("One bare OCI repo ref for the version's artifact image, e.g. `artifacts: \"ghcr.io/org/sqlite3\"`. No tags, no digests; the digest is asserted out-of-band at publish time."),
         "rustBridgeArtifacts" => Some("One bare OCI repo ref for prebuilt Rust bridge images, e.g. `rustBridgeArtifacts: \"ghcr.io/org/rust-bridge\"`. The index digest is pinned in `Project.deplock` under `rust.artifactDigest`. Without a matching artifact rnx builds the bridge locally with Cargo."),
+        "shims" => Some("Path to the project's shim file, e.g. `shims: \"src/shims.rnx\"`. The file may import Rust types and functions with `from rust \"crate::path\"`; those imports are harvested into the Rust bridge at `rnx lock` and validated against rustdoc."),
         "license" => Some("SPDX license id for the package, e.g. `license: \"MIT\"`. Must match the LICENSE file at the package root."),
         "native" => Some("Final-consumer re-pin of transitive native sources: `native: { zlib: { system: true } }` overrides the author's declaration. Root only; member and dependency tables are ignored."),
         "tasks" => Some("Author-local task runner: `tasks: { check: [\"rnx check\", \"rnx lint\"] }`. Metatasks run other tasks with `strategy: serial | parallel` and `on-failure: stop | continue`. Never ships, never runs on consumers."),
@@ -2944,6 +4368,7 @@ pub fn manifest_field_doc(section: &str, key: &str) -> Option<&'static str> {
         ("project", "description") => Some("One-line package summary shown by `rnx doc`."),
         ("project", "engine") => Some("Minimum toolchain requirement, e.g. `>=0.4.0`."),
         ("project", "targets") => Some("Built-in target triples the package supports; `--target` must be one of them."),
+        (_, "shims") => Some("Shim file path relative to the project root; its `from rust` imports feed the Rust bridge harvest."),
         ("entries", "main") => Some("Main entry file, defaults to `src/main.rnx`."),
         ("entries", "lib") => Some("Library entry file for `import \"pkg\"` consumers."),
         ("entries", "cabi") => Some("C surface file: only its `export fn` declarations become C symbols in `rnx build --lib`."),
@@ -2978,21 +4403,56 @@ pub fn manifest_field_doc(section: &str, key: &str) -> Option<&'static str> {
 }
 
 pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIssue> {
-    let mut out = Vec::new();
     let module = match Parser::parse_module(text) {
         Ok(m) => m,
         Err(d) => {
-            out.push(ManifestIssue {
+            return vec![ManifestIssue {
                 line: d.span.map(|s| span_line(text, s.start)).unwrap_or(0),
                 error: true,
                 code: d.code,
                 message: d.message,
-            });
-            return out;
+            }];
         }
     };
-    let target = ConfigTarget::host();
-    let value = match eval_module(&module, target) {
+    let host = ConfigTarget::host();
+    let mut merged = validate_manifest_for_target(text, root, &module, host.clone());
+    let host_len = merged.len();
+    let mut seen_targets = vec![(host.os.clone(), host.arch.clone(), host.env.clone())];
+    for descriptor in sysroot::target::Target::all() {
+        let Some(target) = crate::native::triple_target(&descriptor.triple) else {
+            continue;
+        };
+        let target_key = (target.os.clone(), target.arch.clone(), target.env.clone());
+        if seen_targets.contains(&target_key) {
+            continue;
+        }
+        seen_targets.push(target_key);
+        for issue in validate_manifest_for_target(text, root, &module, target) {
+            if merged[..host_len].iter().any(|h| {
+                h.line == issue.line
+                    && h.error == issue.error
+                    && h.code.as_str() == issue.code.as_str()
+                    && h.message == issue.message
+            }) {
+                continue;
+            }
+            merged.push(ManifestIssue {
+                message: format!("[target {}] {}", descriptor.triple, issue.message),
+                ..issue
+            });
+        }
+    }
+    merged
+}
+
+fn validate_manifest_for_target(
+    text: &str,
+    root: Option<&Path>,
+    module: &crate::ast::Module,
+    target: ConfigTarget,
+) -> Vec<ManifestIssue> {
+    let mut out = Vec::new();
+    let value = match eval_module(module, target) {
         Ok(v) => v,
         Err(d) => {
             out.push(ManifestIssue {
@@ -3195,11 +4655,11 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
             }
             if let Some(root) = root {
                 let entries_val = obj_get(top, "entries");
-                let main = match entries_val.and_then(|e| obj_get(e, "main")) {
-                    Some(ConfigValue::String(s)) => s.clone(),
-                    _ => DEFAULT_ENTRY.to_string(),
+                let main: &str = match entries_val.and_then(|e| obj_get(e, "main")) {
+                    Some(ConfigValue::String(s)) => s,
+                    _ => DEFAULT_ENTRY,
                 };
-                if !root.join(&main).is_file() {
+                if !root.join(main).is_file() {
                     let lib_ok = matches!(
                         entries_val.and_then(|e| obj_get(e, "lib")),
                         Some(ConfigValue::String(l)) if root.join(l).is_file()
@@ -3336,12 +4796,14 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
             }),
         }
     }
+    let mut native_froms: Vec<(&str, &str)> = Vec::new();
     if let Some(ConfigValue::Object(deps)) = obj_get(top, "dependencies") {
         for (key, val) in deps {
-            match parse_dependency(key, val) {
-                Ok(DependencySpec::Path { path, .. }) => {
+            match check_dependency(key, val) {
+                Ok(DepProbe::NativeFrom(title)) => native_froms.push((key, title)),
+                Ok(DepProbe::Path(path)) => {
                     if let Some(root) = root {
-                        let dir = root.join(&path);
+                        let dir = root.join(path);
                         if !dir.join(MANIFEST_FILE).is_file() {
                             out.push(ManifestIssue {
                                 line: 0,
@@ -3355,12 +4817,7 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
                         }
                     }
                 }
-                Ok(DependencySpec::Git { .. }) => {}
-                Ok(DependencySpec::Semver { .. }) => {}
-                Ok(DependencySpec::Url { .. }) => {}
-                Ok(DependencySpec::Native { .. }) => {}
-                Ok(DependencySpec::Rust { .. }) => {}
-                Ok(DependencySpec::Alias { .. }) => {}
+                Ok(DepProbe::Other) => {}
                 Err(msg) => out.push(ManifestIssue {
                     line: 0,
                     error: true,
@@ -3472,7 +4929,7 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
         }
     }
     if let Some(reg) = obj_get(top, "registry") {
-        if let Err(msg) = parse_registry_table(reg) {
+        if let Err(msg) = check_registry_table(reg) {
             out.push(ManifestIssue { line: 0, error: true, code: Code::E108, message: format!("registry: {msg}") });
         }
         if let ConfigValue::Object(fields) = reg {
@@ -3490,7 +4947,7 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
     }
     if let Some(ConfigValue::Object(entries)) = obj_get(top, "registries") {
         for (scope, table) in entries {
-            if let Err(msg) = parse_registry_table(table) {
+            if let Err(msg) = check_registry_table(table) {
                 out.push(ManifestIssue { line: 0, error: true, code: Code::E108, message: format!("registries.{scope}: {msg}") });
             }
             if let ConfigValue::Object(fields) = table {
@@ -3515,12 +4972,12 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
         });
     }
     if let Some(a) = obj_get(top, "artifacts")
-        && let Err(msg) = parse_artifact_decl(a)
+        && let Err(msg) = check_artifact_decl(a)
     {
         out.push(ManifestIssue { line: 0, error: true, code: Code::E108, message: msg });
     }
     if let Some(a) = obj_get(top, "rustBridgeArtifacts")
-        && let Err(msg) = parse_artifact_decl(a)
+        && let Err(msg) = check_artifact_decl(a)
     {
         out.push(ManifestIssue {
             line: 0,
@@ -3553,7 +5010,7 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
         match n {
             ConfigValue::Object(entries) => {
                 for (k, v) in entries {
-                    if let Err(msg) = parse_native_pin(k, v) {
+                    if let Err(msg) = check_native_pin(k, v) {
                         out.push(ManifestIssue { line: 0, error: true, code: Code::E108, message: msg });
                     }
                 }
@@ -3577,7 +5034,7 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
                             code: Code::E108,
                             message: "task `bindgen` is reserved for the bindgen driver (declare `bindgen: { ... }` instead)".to_string(),
                         });
-                    } else if let Err(msg) = parse_task_def(k, v) {
+                    } else if let Err(msg) = check_task_def(k, v) {
                         out.push(ManifestIssue { line: 0, error: true, code: Code::E108, message: msg });
                     }
                 }
@@ -3591,22 +5048,18 @@ pub fn validate_manifest_text(text: &str, root: Option<&Path>) -> Vec<ManifestIs
         }
     }
     if let Some(b) = obj_get(top, "bindgen")
-        && let Err(msg) = parse_bindgen_driver(b)
+        && let Err(msg) = check_bindgen_driver(b)
     {
         out.push(ManifestIssue { line: 0, error: true, code: Code::E108, message: msg });
     }
-    if obj_get(top, "artifacts").is_none()
-        && let Some(ConfigValue::Object(deps)) = obj_get(top, "dependencies")
-    {
-        for (key, val) in deps {
-            if let Ok(DependencySpec::Native { from: Some(title), .. }) = parse_dependency(key, val) {
-                out.push(ManifestIssue {
-                    line: 0,
-                    error: true,
-                    code: Code::E108,
-                    message: format!("dependency `{key}`: `from: \"{title}\"` names a title in the package's own `artifacts` image (declare `artifacts: \"host/org/repo\"` first)"),
-                });
-            }
+    if obj_get(top, "artifacts").is_none() {
+        for (key, title) in native_froms {
+            out.push(ManifestIssue {
+                line: 0,
+                error: true,
+                code: Code::E108,
+                message: format!("dependency `{key}`: `from: \"{title}\"` names a title in the package's own `artifacts` image (declare `artifacts: \"host/org/repo\"` first)"),
+            });
         }
     }
     out
@@ -3648,7 +5101,7 @@ fn field_line(
     path: &[&str],
     key: &str,
 ) -> usize {
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         if let crate::ast::Decl::ExportDefault(d) = &decl.node {
             if let Some(line) = find_key_line(&d.expr, path, key) {
                 return span_line(text, line);
@@ -3664,14 +5117,14 @@ fn find_key_line(e: &crate::ast::Spanned<crate::ast::Expr>, path: &[&str], key: 
         Expr::Record(fields) => fields
             .iter()
             .filter_map(|f| match f {
-                RecordEntry::Field(k, v) => Some((k.as_str(), v)),
+                RecordEntry::Field(k, v) => Some((&**k, v)),
                 RecordEntry::Spread(_) => None,
             })
             .collect(),
         Expr::MapLiteral(entries) => entries
             .iter()
             .filter_map(|f| match f {
-                MapEntry::Field(k, v) => Some((k.as_str(), v)),
+                MapEntry::Field(k, v) => Some((&**k, v)),
                 MapEntry::Spread(_) => None,
             })
             .collect(),
@@ -3710,6 +5163,20 @@ mod tests {
 
     fn parse(text: &str) -> ProjectConfig {
         parse_config(text).unwrap_or_else(|e| panic!("parse failed: {e}\n---\n{text}"))
+    }
+
+    #[test]
+    fn load_from_dir_cache_hit_shares_allocation() {
+        let dir = crate::scratch::dir("pcfg-cache-arc");
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            "export default {\n    project: { name: \"demo\", version: \"0.1.0\" }\n}\n",
+        )
+        .unwrap();
+        let first = ProjectConfig::load_from_dir(&dir).unwrap().unwrap();
+        let second = ProjectConfig::load_from_dir(&dir).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.name, "demo");
     }
 
     #[test]
@@ -3829,7 +5296,7 @@ mod tests {
             Some(Path::new("/root/src/cabi.rnx").to_path_buf())
         );
         let text = manifest_to_rnx(&Manifest {
-            project: Some(c.clone()),
+            project: Some(Arc::new(c.clone())),
             workspace: None,
         });
         assert!(text.contains("cabi: \"src/cabi.rnx\""), "{text}");
@@ -3973,7 +5440,7 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let out = manifest_to_rnx(&Manifest { project: m.0.clone(), workspace: m.1.clone() });
+        let out = manifest_to_rnx(&Manifest { project: m.0.clone().map(Arc::new), workspace: m.1.clone() });
         assert!(out.contains("from:"), "{out}");
         let again = parse_manifest(&out).unwrap().0.unwrap();
         assert_eq!(again.dependencies, m.0.unwrap().dependencies);
@@ -4130,7 +5597,7 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let out = manifest_to_rnx(&Manifest { project: m.0.clone(), workspace: m.1.clone() });
+        let out = manifest_to_rnx(&Manifest { project: m.0.clone().map(Arc::new), workspace: m.1.clone() });
         assert!(out.contains("tasks:"), "{out}");
         let again = parse_manifest(&out).unwrap().0.unwrap();
         assert_eq!(again.tasks, m.0.unwrap().tasks);
@@ -4289,7 +5756,7 @@ mod tests {
                      zlib: target.os == \"windows\" ? { native: \"zlibstatic\", system: true } : { native: \"z\", system: true },\n\
                      gui: switch (target.arch) { case \"aarch64\": { native: \"gui_arm\" } default: { native: \"gui_x86\" } }\n\
                  },\n\
-                 permissions: [{ perm: \"fs:read:/data\", reason: \"fixtures\" }, \"net:http:example.com\"]\n\
+                 permissions: [{ perm: \"fs:read:/data\", reason: \"fixtures\" }, \"net:http:https://example.com\"]\n\
              }\n",
         )
         .unwrap();
@@ -4303,7 +5770,7 @@ mod tests {
                      zlib: target.os == \"windows\" ? { native: \"zlibstatic\", system: true } : { native: \"z\", system: true },\n\
                      gui: switch (target.arch) { case \"aarch64\": { native: \"gui_arm\" } default: { native: \"gui_x86\" } }\n\
                  },\n\
-                 permissions: [{ perm: \"fs:read:/data\", reason: \"fixtures\" }, \"net:http:example.com\"]\n\
+                 permissions: [{ perm: \"fs:read:/data\", reason: \"fixtures\" }, \"net:http:https://example.com\"]\n\
              }\n",
         )
         .unwrap()
@@ -4322,7 +5789,7 @@ mod tests {
             c.dependencies["gui"],
             DependencySpec::Native { lib: "gui_x86".to_string(), system: false, path: None, version: None, from: None, link: crate::license::LinkPreference::Auto }
         );
-        assert_eq!(c.permissions, Some(vec![PermissionDecl { perm: "fs:read:/data".to_string(), reason: Some("fixtures".to_string()) }, PermissionDecl { perm: "net:http:example.com".to_string(), reason: None }]));
+        assert_eq!(c.permissions, Some(vec![PermissionDecl { perm: "fs:read:/data".to_string(), reason: Some("fixtures".to_string()) }, PermissionDecl { perm: "net:http:https://example.com".to_string(), reason: None }]));
     }
 
     #[test]
@@ -4334,7 +5801,7 @@ mod tests {
              permissions: [{ perm: \"fs:read:/data\", reason: \"seed data\" }, \"term:write\"]\n\
          }\n";
         let m = parse_manifest(text).unwrap();
-        let out = manifest_to_rnx(&Manifest { project: m.0.clone(), workspace: m.1.clone() });
+        let out = manifest_to_rnx(&Manifest { project: m.0.clone().map(Arc::new), workspace: m.1.clone() });
         assert!(!out.contains("entry:"), "{out}");
         assert!(!out.contains("edition"), "{out}");
         let again = parse_manifest(&out).unwrap();
@@ -4383,7 +5850,7 @@ mod tests {
          }\n",
         )
         .unwrap();
-        let out = manifest_to_rnx_for_publish(&Manifest { project: m.0, workspace: m.1 });
+        let out = manifest_to_rnx_for_publish(&Manifest { project: m.0.map(Arc::new), workspace: m.1 });
         assert!(out.contains("token_env"), "{out}");
         assert!(out.contains("registries"), "{out}");
         let again = parse_manifest(&out).unwrap().0.expect("publish output reparses");
@@ -4455,6 +5922,24 @@ mod tests {
     }
 
     #[test]
+    fn permissions_reject_retired_spellings_with_migration_hint() {
+        for (old, hint) in [
+            ("sys:exec:git", "process:spawn:git"),
+            ("unsafe:ffi", "c-ffi:<library>"),
+            ("unsafe:raw_memory", "raw-pointers"),
+            ("env:dump", "env:read:*"),
+            ("fs:read:/tmp/*.txt", "<dir>/**"),
+        ] {
+            let text = format!(
+                "export default {{\n    project: {{ name: \"demo\", version: \"0.1.0\" }},\n    permissions: [\"{old}\"]\n}}\n"
+            );
+            let e = parse_config(&text).unwrap_err();
+            assert!(e.contains("invalid permission"), "{e}");
+            assert!(e.contains(hint), "{e} for {old}");
+        }
+    }
+
+    #[test]
     fn keywords_parse_and_round_trip() {
         let c = parse(
             "export default {\n\
@@ -4470,7 +5955,7 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let out = manifest_to_rnx(&Manifest { project: m.0.clone(), workspace: m.1.clone() });
+        let out = manifest_to_rnx(&Manifest { project: m.0.clone().map(Arc::new), workspace: m.1.clone() });
         assert!(out.contains("keywords:"), "{out}");
         let again = parse_manifest(&out).unwrap().0.unwrap();
         assert_eq!(again.keywords, vec!["http".to_string(), "cli-2".to_string()]);
@@ -4556,7 +6041,7 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let out = manifest_to_rnx(&Manifest { project: m.0.clone(), workspace: m.1.clone() });
+        let out = manifest_to_rnx(&Manifest { project: m.0.clone().map(Arc::new), workspace: m.1.clone() });
         assert!(out.contains("artifacts:"), "{out}");
         let again = parse_manifest(&out).unwrap().0.unwrap();
         assert_eq!(again.artifacts.as_deref(), Some("ghcr.io/org/sqlite3"));
@@ -4575,7 +6060,7 @@ mod tests {
         );
         let manifest = parse_manifest(text).unwrap();
         let out = manifest_to_rnx(&Manifest {
-            project: manifest.0.clone(),
+            project: manifest.0.clone().map(Arc::new),
             workspace: manifest.1.clone(),
         });
         assert!(out.contains("rustBridgeArtifacts:"), "{out}");
@@ -4672,7 +6157,7 @@ mod tests {
              }\n",
         )
         .unwrap();
-        let out = manifest_to_rnx(&Manifest { project: m.0.clone(), workspace: m.1.clone() });
+        let out = manifest_to_rnx(&Manifest { project: m.0.clone().map(Arc::new), workspace: m.1.clone() });
         assert!(out.contains("link:"), "{out}");
         let again = parse_manifest(&out).unwrap().0.unwrap();
         assert_eq!(again.dependencies, m.0.unwrap().dependencies);
@@ -4718,7 +6203,7 @@ mod tests {
             "export default {\n    project: { name: \"demo\", version: \"0.1.0\" },\n    license: \"MIT\"\n}\n",
         )
         .unwrap();
-        let out = manifest_to_rnx(&Manifest { project: m.0.clone(), workspace: m.1.clone() });
+        let out = manifest_to_rnx(&Manifest { project: m.0.clone().map(Arc::new), workspace: m.1.clone() });
         assert!(out.contains("license:"), "{out}");
         let again = parse_manifest(&out).unwrap().0.unwrap();
         assert_eq!(again.license.as_deref(), Some("MIT"));
@@ -4787,7 +6272,7 @@ mod tests {
         let text = manifest_with_profiles("        release: { native_prefer: \"auto\" }");
         let c = parse(&text);
         assert_eq!(c.profiles.modes["release"].native_prefer, Some(NativePrefer::None));
-        let out = manifest_to_rnx(&Manifest { project: Some(c.clone()), workspace: None });
+        let out = manifest_to_rnx(&Manifest { project: Some(Arc::new(c.clone())), workspace: None });
         assert!(out.contains("native_prefer: \"none\""), "{out}");
         assert!(!out.contains("native_prefer: \"auto\""), "{out}");
         let back = parse_config(&out).unwrap();
@@ -4867,7 +6352,7 @@ mod tests {
             "        dev: { opt_level: 0, debug: true }"
         ));
         let c = parse(&text);
-        let out = manifest_to_rnx(&Manifest { project: Some(c.clone()), workspace: None });
+        let out = manifest_to_rnx(&Manifest { project: Some(Arc::new(c.clone())), workspace: None });
         let default_pos = out.find("\"default\":").unwrap();
         let dev_pos = out.find("dev:").unwrap();
         let release_pos = out.find("release:").unwrap();
@@ -4947,7 +6432,7 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(opaque_paths, &expected);
-        let out = manifest_to_rnx(&Manifest { project: Some(c.clone()), workspace: None });
+        let out = manifest_to_rnx(&Manifest { project: Some(Arc::new(c.clone())), workspace: None });
         assert!(
             out.contains("opaquePaths: { BlendMode: \"crate::vello_cpu::BlendMode\", Rect: \"crate::vello_cpu::Rect\" }"),
             "{out}"
@@ -4988,7 +6473,7 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(opaque_constructors, &expected);
-        let out = manifest_to_rnx(&Manifest { project: Some(c.clone()), workspace: None });
+        let out = manifest_to_rnx(&Manifest { project: Some(Arc::new(c.clone())), workspace: None });
         assert!(
             out.contains("opaqueConstructors: { Rect: { new: \"fn(x0: f64, y0: f64, x1: f64, y1: f64) -> Self\" } }"),
             "{out}"

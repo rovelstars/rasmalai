@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::token::{Token, TokenKind};
 use diagnostics::{Code, Diagnostic, Span};
+use std::sync::Arc;
 
 pub struct Parser {
     toks: Vec<Token>,
@@ -114,7 +115,7 @@ impl Parser {
         let mut p = Parser::new(toks);
         match p.module() {
             Ok(mut m) => {
-                m.warnings = p.take_warnings();
+                m.warnings = Arc::from(p.take_warnings());
                 match p.errors.into_iter().next() {
                     Some(e) => Err(e),
                     None => Ok(m),
@@ -132,7 +133,7 @@ impl Parser {
         let mut p = Parser::new(toks);
         match p.module() {
             Ok(mut m) => {
-                m.warnings = p.take_warnings();
+                m.warnings = Arc::from(p.take_warnings());
                 if p.errors.is_empty() {
                     Ok(m)
                 } else {
@@ -371,7 +372,7 @@ impl Parser {
         Ok(EnumMember {
             name: n,
             payload,
-            docs: pending,
+            docs: if pending.is_empty() { empty_docs() } else { Arc::from(pending) },
         })
     }
 
@@ -467,7 +468,7 @@ impl Parser {
         }
     }
 
-    fn record_key(&mut self) -> PR<String> {
+    fn record_key(&mut self) -> PR<Arc<str>> {
         if let TokenKind::Ident(s) = self.peek() {
             let s = s.clone();
             self.bump();
@@ -476,7 +477,7 @@ impl Parser {
         self.member_name()
     }
 
-    fn member_name(&mut self) -> PR<String> {
+    fn member_name(&mut self) -> PR<Arc<str>> {
         if let TokenKind::Ident(s) = self.peek() {
             let s = s.clone();
             self.bump();
@@ -516,10 +517,10 @@ impl Parser {
             }
         };
         self.bump();
-        Ok(w.to_string())
+        Ok(Arc::from(w))
     }
 
-    fn ident(&mut self) -> PR<(String, Span)> {
+    fn ident(&mut self) -> PR<(Arc<str>, Span)> {
         match self.peek() {
             TokenKind::Ident(s) => {
                 let sp = self.peek_span();
@@ -530,22 +531,22 @@ impl Parser {
             TokenKind::This => {
                 let sp = self.peek_span();
                 self.bump();
-                Ok(("this".to_string(), sp))
+                Ok((Arc::from("this"), sp))
             }
             TokenKind::OnReload => {
                 let sp = self.peek_span();
                 self.bump();
-                Ok(("onReload".to_string(), sp))
+                Ok((Arc::from("onReload"), sp))
             }
             TokenKind::Init => {
                 let sp = self.peek_span();
                 self.bump();
-                Ok(("init".to_string(), sp))
+                Ok((Arc::from("init"), sp))
             }
             TokenKind::Deinit => {
                 let sp = self.peek_span();
                 self.bump();
-                Ok(("deinit".to_string(), sp))
+                Ok((Arc::from("deinit"), sp))
             }
             _ => Err(Diagnostic::new(
                 Code::E108,
@@ -610,7 +611,7 @@ impl Parser {
                 Ok(mut d) => {
                     Self::attach_docs(&mut d, &docs);
                     let e = self.peek_span().start;
-                    decls.push(sp(d, Span { start: s, end: e }));
+                    decls.push(std::sync::Arc::new(sp(d, Span { start: s, end: e })));
                 }
                 Err(e) => {
                     self.errors.push(e);
@@ -621,7 +622,7 @@ impl Parser {
                 }
             }
         }
-        Ok(Module { inner_attrs, decls, docs: module_docs, warnings: Vec::new(), explicit_std_collections: false })
+        Ok(Module { inner_attrs: Arc::from(inner_attrs), decls: Arc::from(decls), docs: Arc::from(module_docs), warnings: Arc::from(Vec::new()), explicit_std_collections: false })
     }
 
     fn take_warnings(&mut self) -> Vec<Diagnostic> {
@@ -638,8 +639,9 @@ impl Parser {
     }
 
 fn attach_docs(d: &mut Decl, docs: &str) {
+    let docs = if docs.is_empty() { empty_docs() } else { Arc::from(docs) };
     match d {
-        Decl::Fn(f) => f.docs = docs.to_string(),
+        Decl::Fn(f) => f.docs = docs.clone(),
         Decl::Class { docs: d, .. }
         | Decl::Struct { docs: d, .. }
         | Decl::Trait { docs: d, .. }
@@ -647,15 +649,16 @@ fn attach_docs(d: &mut Decl, docs: &str) {
         | Decl::Extension { docs: d, .. }
         | Decl::Enum { docs: d, .. }
         | Decl::Record { docs: d, .. }
-        | Decl::Const { docs: d, .. } => *d = docs.to_string(),
+        | Decl::Const { docs: d, .. } => *d = docs.clone(),
         _ => {}
     }
 }
 
 fn attach_member_docs(m: &mut ClassMember, docs: &str) {
+    let docs = if docs.is_empty() { empty_docs() } else { Arc::from(docs) };
     match m {
-        ClassMember::Method(f) => f.docs = docs.to_string(),
-        ClassMember::Field(f) => f.docs = docs.to_string(),
+        ClassMember::Method(f) => f.docs = docs.clone(),
+        ClassMember::Field(f) => f.docs = docs.clone(),
         _ => {}
     }
 }
@@ -822,7 +825,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 }
                 self.expect(&TokenKind::RBrace, "`}`")?;
                 Ok(Decl::Class {
-                    docs: String::new(),
+                    docs: empty_docs(),
                     access,
                     name,
                     type_params,
@@ -863,7 +866,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 }
                 self.expect(&TokenKind::RBrace, "`}`")?;
                 Ok(Decl::Struct {
-                    docs: String::new(),
+                    docs: empty_docs(),
                     access,
                     name,
                     type_params,
@@ -892,7 +895,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 }
                 self.expect(&TokenKind::RParen, "`)`")?;
                 Ok(Decl::Record {
-                    docs: String::new(),
+                    docs: empty_docs(),
                     access,
                     name,
                     type_params,
@@ -945,7 +948,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 self.expect(&TokenKind::RBrace, "`}`")?;
                 let _ = attrs;
                 Ok(Decl::Extension {
-                    docs: String::new(),
+                    docs: empty_docs(),
                     access,
                     target,
                     members,
@@ -979,7 +982,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                             let e = self.peek_span().start;
                             members.push(sp(
                                 ClassMember::Method(FnDecl {
-                                    docs: pending,
+                                    docs: if pending.is_empty() { empty_docs() } else { Arc::from(pending) },
                                     access: Visibility::Internal,
                                     name: mname,
                                     type_params: mtype_params,
@@ -1014,7 +1017,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 self.expect(&TokenKind::RBrace, "`}`")?;
                 let _ = attrs;
                 Ok(Decl::Interface {
-                    docs: String::new(),
+                    docs: empty_docs(),
                     access,
                     name,
                     type_params: itype_params,
@@ -1052,7 +1055,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 self.expect(&TokenKind::RBrace, "`}`")?;
                 let _ = attrs;
                 Ok(Decl::Trait {
-                    docs: String::new(),
+                    docs: empty_docs(),
                     access,
                     name,
                     members,
@@ -1083,7 +1086,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 }
                 self.expect(&TokenKind::RBrace, "`}`")?;
                 Ok(Decl::Enum {
-                    docs: String::new(),
+                    docs: empty_docs(),
                     access,
                     name,
                     type_params,
@@ -1095,7 +1098,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 let f = self.fn_decl(access, attrs)?;
                 Ok(Decl::Fn(f))
             }
-            TokenKind::Ident(s) if s == "test" => {
+            TokenKind::Ident(s) if &**s == "test" => {
                 self.bump();
                 if !self.at(&TokenKind::Fn) {
                     return Err(Diagnostic::new(Code::E108, "expected `fn` after `test`")
@@ -1105,7 +1108,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 f.is_test = true;
                 Ok(Decl::Fn(f))
             }
-            TokenKind::Ident(s) if s == "bench" => {
+            TokenKind::Ident(s) if &**s == "bench" => {
                 self.bump();
                 let raw = self.plain_string()?;
                 let san: String = raw
@@ -1118,9 +1121,9 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 }
                 let body = FnBody::Block(self.block()?);
                 Ok(Decl::Fn(FnDecl {
-                    docs: String::new(),
+                    docs: empty_docs(),
                     access: Visibility::Internal,
-                    name: format!("__rnx_bench_{san}"),
+                    name: format!("__rnx_bench_{san}").into(),
                     type_params: Vec::new(),
                     params: Vec::new(),
                     ret: None,
@@ -1195,7 +1198,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 let ve = self.peek_span().start;
                 self.eat_semi();
                 Ok(Decl::Const {
-                    docs: String::new(),
+                    docs: empty_docs(),
                     access,
                     name,
                     ty,
@@ -1264,13 +1267,29 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             let span = Span { start: str_start, end: self.peek_span().start };
             return Ok((ImportSource::Runtime(module), span));
         }
+        if let TokenKind::Ident(word) = self.peek()
+            && (&**word == "json" || &**word == "toml" || &**word == "rust")
+        {
+            let kind = word.to_string();
+            self.bump();
+            let path = self.plain_string()?;
+            let span = Span { start: str_start, end: self.peek_span().start };
+            return Ok((
+                match kind.as_str() {
+                    "json" => ImportSource::Json(path),
+                    "toml" => ImportSource::Toml(path),
+                    _ => ImportSource::Rust(path),
+                },
+                span,
+            ));
+        }
         match self.peek() {
             TokenKind::StrOpen => {
                 let path = self.plain_string()?;
                 let span = Span { start: str_start, end: self.peek_span().start };
                 Ok((ImportSource::Module(path), span))
             }
-            _ => Err(Diagnostic::new(Code::E108, "expected module string, `native \"lib\"`, or `runtime \"mod\"`")
+            _ => Err(Diagnostic::new(Code::E108, "expected module string, `native \"lib\"`, `runtime \"mod\"`, `json \"file\"`, `toml \"file\"`, or `rust \"crate::path\"`")
                 .with_span(self.peek_span())),
         }
     }
@@ -1331,6 +1350,25 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         self.expect(&TokenKind::From, "`from`")?;
         let (source, source_span) = self.import_source()?;
         let clause = clause.unwrap_or(ImportClause::SideEffect);
+        if matches!(source, ImportSource::Json(_) | ImportSource::Toml(_)) {
+            let kind = if matches!(source, ImportSource::Json(_)) { "json" } else { "toml" };
+            let path = match &source {
+                ImportSource::Json(p) | ImportSource::Toml(p) => p.clone(),
+                _ => String::new(),
+            };
+            return match clause {
+                ImportClause::Default(name) => {
+                    self.eat_semi();
+                    Ok(Decl::Import(ImportDecl { clause: ImportClause::Default(name), source, source_span }))
+                }
+                _ => Err(Diagnostic::new(
+                    Code::E108,
+                    format!("`{kind}` imports bind exactly one default name"),
+                )
+                .with_span(source_span)
+                .with_hint(format!("use `import settings from {kind} \"{path}\"`"))),
+            };
+        }
         if matches!(source, ImportSource::Native(_)) {
             match clause {
                 ImportClause::Named(specs) => {
@@ -1411,6 +1449,28 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 }
             }
         }
+        if let ImportSource::Rust(path) = &source {
+            match clause {
+                ImportClause::Named(specs) => {
+                    self.eat_semi();
+                    return Ok(Decl::Import(ImportDecl {
+                        clause: ImportClause::Named(specs),
+                        source,
+                        source_span,
+                    }));
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "rust imports take `{ ... }` specifiers (type names or `fn name(params): Ret as Alias`)",
+                    )
+                    .with_span(source_span)
+                    .with_hint(format!(
+                        "use `import {{ Rect }} from rust \"{path}\"` or `import {{ fn name(params): Ret }} from rust \"{path}\"`"
+                    )));
+                }
+            }
+        }
         match &clause {
             ImportClause::Named(specs) | ImportClause::DefaultAndNamed(_, specs)
                 if specs.iter().any(|s| s.native_fn.is_some()) =>
@@ -1443,6 +1503,38 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         .with_span(*source_span))
     }
 
+    fn fn_sig_name(&mut self) -> PR<Arc<str>> {
+        if self.eat(&TokenKind::New) {
+            return Ok(Arc::from("new"));
+        }
+        Ok(self.ident()?.0)
+    }
+
+    fn dotted_ident(&mut self) -> PR<Arc<str>> {
+        let (first, _) = self.ident()?;
+        let mut out = String::from(&*first);
+        while self.eat(&TokenKind::Dot) {
+            let seg = match self.peek() {
+                TokenKind::Ident(s) => {
+                    let s = s.clone();
+                    self.bump();
+                    s
+                }
+                TokenKind::New => {
+                    self.bump();
+                    Arc::from("new")
+                }
+                _ => {
+                    let (s, _) = self.ident()?;
+                    s
+                }
+            };
+            out.push('.');
+            out.push_str(&seg);
+        }
+        Ok(Arc::from(out))
+    }
+
     fn import_named_list(&mut self, _native: bool) -> PR<Vec<ImportSpecifier>> {
         let mut out = Vec::new();
         while !self.at(&TokenKind::RBrace) {
@@ -1453,16 +1545,20 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             let is_export = self.eat(&TokenKind::Export);
             if self.at(&TokenKind::Fn) {
                 self.bump();
-                let (name, _) = self.ident()?;
-                let params = self.params()?;
+                let name = self.fn_sig_name()?;
+                let (receiver, params) = self.fn_spec_params()?;
                 let ret = if self.eat(&TokenKind::Colon) {
                     Some(self.ty()?)
                 } else {
                     None
                 };
                 let alias = if self.eat(&TokenKind::As) {
-                    let (a, _) = self.ident()?;
-                    Some(a)
+                    Some(self.dotted_ident()?)
+                } else {
+                    None
+                };
+                let template = if self.eat(&TokenKind::Eq) {
+                    Some(self.plain_string()?)
                 } else {
                     None
                 };
@@ -1470,7 +1566,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     name: name.clone(),
                     alias: None,
                     is_export,
-                    native_fn: Some(NativeFnSig { name, params, ret, alias }),
+                    native_fn: Some(NativeFnSig { name, params, ret, alias, receiver, template }),
                 });
             } else {
                 let (n, _) = self.ident()?;
@@ -1520,6 +1616,14 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 .with_span(source_span)
                 .with_hint("use `import { fn name(params): Ret } from runtime \"mod\"`"));
             }
+            if matches!(source, ImportSource::Json(_) | ImportSource::Toml(_)) {
+                return Err(Diagnostic::new(
+                    Code::E108,
+                    "`export *` cannot re-export a data file; import it where it is used",
+                )
+                .with_span(source_span)
+                .with_hint("use `import settings from json \"./settings.json\"`"));
+            }
             self.eat_semi();
             return Ok(Decl::ExportFrom(ExportFromDecl {
                 clause: ExportClause::All { alias },
@@ -1540,20 +1644,24 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 if self.at(&TokenKind::Fn) {
                     self.bump();
                     saw_fn = true;
-                    let (name, _) = self.ident()?;
-                    let params = self.params()?;
+                    let name = self.fn_sig_name()?;
+                    let (receiver, params) = self.fn_spec_params()?;
                     let ret = if self.eat(&TokenKind::Colon) {
                         Some(self.ty()?)
                     } else {
                         None
                     };
                     let alias = if self.eat(&TokenKind::As) {
-                        let (a, _) = self.ident()?;
-                        Some(a)
+                        Some(self.dotted_ident()?)
                     } else {
                         None
                     };
-                    native_specs.push(NativeFnSig { name, params, ret, alias });
+                    let template = if self.eat(&TokenKind::Eq) {
+                        Some(self.plain_string()?)
+                    } else {
+                        None
+                    };
+                    native_specs.push(NativeFnSig { name, params, ret, alias, receiver, template });
                 } else {
                     saw_plain = true;
                     let (n, _) = self.ident()?;
@@ -1587,6 +1695,25 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         source_span,
                     }));
                 }
+                if matches!(source, ImportSource::Rust(_)) {
+                    if saw_fn && saw_plain {
+                        return Err(Diagnostic::new(
+                            Code::E108,
+                            "rust re-export specifiers must be all type names or all `fn` declarations",
+                        )
+                        .with_span(source_span));
+                    }
+                    self.eat_semi();
+                    return Ok(Decl::ExportFrom(ExportFromDecl {
+                        clause: if saw_fn {
+                            ExportClause::Native(native_specs)
+                        } else {
+                            ExportClause::Named(specs)
+                        },
+                        source,
+                        source_span,
+                    }));
+                }
                 if matches!(source, ImportSource::Runtime(_)) {
                     return Err(Diagnostic::new(
                         Code::E108,
@@ -1594,6 +1721,14 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     )
                     .with_span(source_span)
                     .with_hint("use `import { fn name(params): Ret } from runtime \"mod\"`"));
+                }
+                if matches!(source, ImportSource::Json(_) | ImportSource::Toml(_)) {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "data files cannot be re-exported; import them where they are used",
+                    )
+                    .with_span(source_span)
+                    .with_hint("use `import settings from json \"./settings.json\"`"));
                 }
                 if saw_fn {
                     return Err(Diagnostic::new(
@@ -1764,7 +1899,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             }
             TokenKind::Ident(_) => {
                 let (name, name_span) = self.ident()?;
-                if name == "constructor"
+                if &*name == "constructor"
                     && self.kind_at_offset(0) == Some(&TokenKind::LParen)
                 {
                     return Err(Diagnostic::new(
@@ -1795,7 +1930,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         .with_span(self.peek_span()));
                 };
                 Ok(ClassMember::Method(FnDecl {
-                    docs: String::new(),
+                    docs: empty_docs(),
                     access,
                     name,
                     type_params: mtype_params,
@@ -1845,7 +1980,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         };
         self.eat_semi();
         Ok(FieldDecl {
-            docs: String::new(),
+            docs: empty_docs(),
             access: Visibility::Internal,
             mutable,
             name,
@@ -1879,7 +2014,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 .with_span(self.peek_span()));
         };
         Ok(FnDecl {
-            docs: String::new(),
+            docs: empty_docs(),
             access,
             name,
             type_params,
@@ -1891,13 +2026,13 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     is_static: false,
             is_test: false,
             is_bench: false,
-            is_macro: attrs.iter().any(|a| a.name == "Macro"),
+            is_macro: attrs.iter().any(|a| &*a.name == "Macro"),
             body,
             attrs,
         })
     }
 
-    fn type_params(&mut self) -> PR<Vec<String>> {
+    fn type_params(&mut self) -> PR<Vec<Arc<str>>> {
         let mut out = Vec::new();
         if !self.eat(&TokenKind::Lt) {
             return Ok(out);
@@ -1914,12 +2049,54 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
     }
 
     fn params(&mut self) -> PR<Vec<Param>> {
+        Ok(self.param_list(false)?.1)
+    }
+
+    fn fn_spec_params(&mut self) -> PR<(Option<Arc<str>>, Vec<Param>)> {
+        self.param_list(true)
+    }
+
+    fn param_list(&mut self, spec: bool) -> PR<(Option<Arc<str>>, Vec<Param>)> {
         self.expect(&TokenKind::LParen, "`(`")?;
+        let mut receiver: Option<Arc<str>> = None;
+        if spec && self.at(&TokenKind::Amp) {
+            self.bump();
+            let mut text = String::from("&");
+            if matches!(self.peek(), TokenKind::Ident(s) if &**s == "mut") {
+                self.bump();
+                text = String::from("&mut ");
+            }
+            let (word, _) = self.ident()?;
+            if &*word != "self" {
+                return Err(Diagnostic::new(Code::E108, "expected `self` after `&` in a fn-spec receiver")
+                    .with_span(self.peek_span())
+                    .with_hint("write `fn name(&self, ...)` or `fn name(&mut self, ...)`"));
+            }
+            receiver = Some(format!("{text}self").into());
+            self.eat(&TokenKind::Comma);
+        } else if spec
+            && matches!(self.peek(), TokenKind::Ident(s) if &**s == "self")
+            && matches!(self.kind_at_offset(1), Some(TokenKind::Comma) | Some(TokenKind::RParen))
+        {
+            self.bump();
+            receiver = Some(Arc::from("self"));
+            self.eat(&TokenKind::Comma);
+        }
         let mut out = Vec::new();
         while !self.at(&TokenKind::RParen) {
             if self.at(&TokenKind::Eof) {
                 return Err(Diagnostic::new(Code::E108, "unterminated params")
                     .with_span(self.peek_span()));
+            }
+            let mut by_ref = false;
+            let mut by_mut = false;
+            if spec && self.at(&TokenKind::Amp) {
+                self.bump();
+                by_ref = true;
+                if matches!(self.peek(), TokenKind::Ident(s) if &**s == "mut") {
+                    self.bump();
+                    by_mut = true;
+                }
             }
             let promote = self.at(&TokenKind::Public) || self.at(&TokenKind::Private);
             if promote {
@@ -1927,6 +2104,14 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             }
             let (name, span) = self.ident()?;
             let ty = if self.eat(&TokenKind::Colon) {
+                if spec && self.at(&TokenKind::Amp) {
+                    self.bump();
+                    by_ref = true;
+                    if matches!(self.peek(), TokenKind::Ident(s) if &**s == "mut") {
+                        self.bump();
+                        by_mut = true;
+                    }
+                }
                 Some(self.ty()?)
             } else {
                 None
@@ -1945,13 +2130,15 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 ty,
                 default,
                 promote,
+                by_ref,
+                by_mut,
             });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect(&TokenKind::RParen, "`)`")?;
-        Ok(out)
+        Ok((receiver, out))
     }
 
     fn ty(&mut self) -> PR<Type> {
@@ -1966,6 +2153,25 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
     }
 
     fn ty_inner(&mut self) -> PR<Type> {
+        let first = self.ty_primary()?;
+        if !self.at(&TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let mut members = vec![first];
+        while self.eat(&TokenKind::Pipe) {
+            members.push(self.ty_primary()?);
+        }
+        Ok(Type {
+            path: Vec::new(),
+            args: Vec::new(),
+            nullable: false,
+            fn_sig: None,
+            tuple: Vec::new(),
+            union: members,
+        })
+    }
+
+    fn ty_primary(&mut self) -> PR<Type> {
         if self.at(&TokenKind::LParen) {
             self.bump();
             if self.at(&TokenKind::RParen) {
@@ -1991,6 +2197,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 nullable: false,
                 fn_sig: None,
                 tuple: items,
+                union: Vec::new(),
             });
         }
         if self.eat(&TokenKind::Fn) {
@@ -2009,11 +2216,12 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 None
             };
             return Ok(Type {
-                path: vec!["fn".to_string()],
+                path: vec!["fn".into()],
                 args: Vec::new(),
                 nullable: false,
                 fn_sig: Some(FnType { params, ret }),
                 tuple: Vec::new(),
+                union: Vec::new(),
             });
         }
         let (first, _) = self.ident()?;
@@ -2042,6 +2250,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             nullable,
             fn_sig: None,
             tuple: Vec::new(),
+            union: Vec::new(),
         })
     }
 
@@ -3275,10 +3484,14 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 self.bump();
                 e = Expr::Propagate(Box::new(sp(e, Span { start: es, end: ee })));
             } else if self.at(&TokenKind::Dot) {
-                if matches!(self.kind_at_offset(1), Some(TokenKind::Int(_))) {
+                if matches!(
+                    self.kind_at_offset(1),
+                    Some(TokenKind::Int(_)) | Some(TokenKind::UInt(_))
+                ) {
                     self.bump();
                     let idx = match self.peek() {
                         TokenKind::Int(v) => *v as usize,
+                        TokenKind::UInt(v) => *v as usize,
                         _ => {
                             return Err(Diagnostic::new(Code::E108, "expected tuple index")
                                 .with_span(self.peek_span()));
@@ -3467,7 +3680,8 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
 
     fn new_expr(&mut self) -> PR<Expr> {
         self.expect(&TokenKind::New, "`new`")?;
-        let (mut target, _) = self.ident()?;
+        let (first, _) = self.ident()?;
+        let mut target = String::from(&*first);
         while self.eat(&TokenKind::Dot) {
             let seg = self.member_name()?;
             target.push('.');
@@ -3497,7 +3711,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             }
         }
         self.expect(&TokenKind::RParen, "`)`")?;
-        Ok(Expr::New { target, type_args, args })
+        Ok(Expr::New { target: Arc::from(target), type_args, args })
     }
 
     fn call_tail(&mut self, callee: Expr, callee_span: Span) -> PR<Expr> {        self.expect(&TokenKind::LParen, "`(`")?;
@@ -3598,14 +3812,14 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         false
     }
 
-    fn map_key(&mut self) -> PR<String> {
+    fn map_key(&mut self) -> PR<Arc<str>> {
         match self.peek() {
             TokenKind::Ident(n) => {
                 let n = n.clone();
                 self.bump();
                 Ok(n)
             }
-            TokenKind::StrOpen => self.plain_string(),
+            TokenKind::StrOpen => Ok(Arc::from(self.plain_string()?)),
             _ => Err(Diagnostic::new(Code::E108, "expected string key or identifier")
                 .with_span(self.peek_span())),
         }
@@ -3857,6 +4071,8 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                             ty: None,
                             default: None,
                             promote: false,
+                            by_ref: false,
+                            by_mut: false,
                         }],
                         ret: None,
                         throws: false,
@@ -3904,7 +4120,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 while self.at(&TokenKind::Dot)
                     && !matches!(
                         self.kind_at_offset(1),
-                        Some(TokenKind::Int(_))
+                        Some(TokenKind::Int(_)) | Some(TokenKind::UInt(_))
                     )
                 {
                     self.bump();
@@ -3939,6 +4155,11 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                 let v = *v;
                 self.bump();
                 Ok(Expr::Int(v))
+            }
+            TokenKind::UInt(v) => {
+                let v = *v;
+                self.bump();
+                Ok(Expr::UInt(v))
             }
             TokenKind::Float(v) => {
                 let v = *v;
@@ -4058,11 +4279,11 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                         .with_span(fn_span)
                         .with_hint("arrow expressions do not use `fn`. Use `(x) => x * 2` or declare a named function `fn mul(x) { ... }`."));
                 }
-                let decay = if matches!(self.peek(), TokenKind::Ident(n) if n == "decay") {
+                let decay = if matches!(self.peek(), TokenKind::Ident(n) if &**n == "decay") {
                     self.bump();
                     self.expect(&TokenKind::LParen, "`(`")?;
                     match self.ident()? {
-                        (n, _) if n == "this" => {}
+                        (n, _) if &*n == "this" => {}
                         _ => {
                             return Err(Diagnostic::new(
                                 Code::E108,
@@ -4145,6 +4366,8 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                                 ty: None,
                                 default: None,
                                 promote: false,
+                                by_ref: false,
+                                by_mut: false,
                             }],
                             ret: None,
                             throws: false,
@@ -4164,9 +4387,9 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
     }
 }
 
-fn path_to_expr(path: Vec<(String, Span)>) -> Expr {
+fn path_to_expr(path: Vec<(Arc<str>, Span)>) -> Expr {
     let mut it = path.into_iter();
-    let (first, first_span) = it.next().unwrap_or((String::new(), Span { start: 0, end: 0 }));
+    let (first, first_span) = it.next().unwrap_or((Arc::from(""), Span { start: 0, end: 0 }));
     let mut e = Expr::Ident(first);
     let mut chain_span = first_span;
     for (p, seg) in it {
@@ -4220,6 +4443,7 @@ pub fn describe(k: &TokenKind) -> String {
         TokenKind::Eof => "end of file".to_string(),
         TokenKind::Ident(s) => format!("identifier `{s}`"),
         TokenKind::Int(v) => format!("integer `{v}`"),
+        TokenKind::UInt(v) => format!("integer `{v}`"),
         TokenKind::Float(v) => format!("float `{v}`"),
         TokenKind::StrText(_) => "string text".to_string(),
         _ => format!("{k:?}"),

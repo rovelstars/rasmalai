@@ -1,105 +1,119 @@
 // Project.deplock - GENERATED AUTOMATICALLY BY RNX LOCK - DO NOT EDIT
 export default {
-    version: 3,
+    version: 4,
+    grants: ["c-ffi:asound", "c-ffi:avcodec", "c-ffi:avformat", "c-ffi:avutil", "c-ffi:fontconfig", "c-ffi:swresample", "c-ffi:swscale", "env:read:RNX_AUDIO", "env:read:RNX_CAMERA", "env:read:RNX_DEV", "env:read:RNX_DEV_SHOT", "env:read:RNX_HEADLESS", "env:read:RNX_INSPECT", "env:read:RNX_PICK_FILE", "env:read:RNX_TEST_VIDEO", "env:read:RNX_UI_SCRIPT", "fs:delegated", "native-host", "raw-pointers", "term:write"],
+    grantsHash: "sha256:0cf87d35fc91ac61bcbd81e033e0bcf4c56f445e48ca4e4c2f0653ce706769d7",
     packages: [
         {
             name: "@std/app",
             version: "0.4.0",
             source: "path:app",
-            checksum: "25f7b2fbf86142a487b28e4a41d0b4fe109ddaa15d7ad6b7ef2a5cf8f371f270",
+            checksum: "bb5e636ea2f60848a82f10a7296e2248033402ffe93c5ccfe1f51a2b22949c05",
             license: "unknown",
             link: "static",
             dependencies: ["asound", "avcodec", "avformat", "avutil", "fontconfig", "swresample", "swscale"],
             tier: "hazard",
-            capabilities: ["env:read:*", "env:read:RNX_CAMERA", "env:read:RNX_DEV_SHOT", "env:read:RNX_HEADLESS", "env:read:RNX_INSPECT", "env:read:RNX_PICK_FILE", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "net:http:*", "term:write", "unsafe:ffi", "unsafe:raw_memory"]
+            requires: ["clock", "env:read:*", "env:read:RNX_CAMERA", "env:read:RNX_DEV_SHOT", "env:read:RNX_HEADLESS", "env:read:RNX_INSPECT", "env:read:RNX_PICK_FILE", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "native-host", "net:http:*", "raw-pointers", "term:write"],
+            effectiveRequires: ["clock", "env:read:*", "env:read:RNX_CAMERA", "env:read:RNX_DEV_SHOT", "env:read:RNX_HEADLESS", "env:read:RNX_INSPECT", "env:read:RNX_PICK_FILE", "env:read:RNX_UI_SCRIPT", "fs:delegated", "fs:read:*", "fs:write:*", "native-host", "net:http:*", "raw-pointers", "term:write"],
+            dynamicRequires: ["env:read:*", "fs:read:*", "fs:write:*", "net:http:*"]
         },
         {
             name: "@std/async",
             version: "0.4.0",
             source: "path:async",
-            checksum: "2760c4b606ff55af4dcb2ecdaeffcf235fa79f49ea8122bd2fa15e67c9767d85",
+            checksum: "8a67c1efaa410f760d94865b902b598c05fdfd7ef322771103b91cf942d052a4",
             license: "unknown",
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/bytes",
             version: "0.4.0",
             source: "path:bytes",
-            checksum: "e32fd7455d508366e0d425d9cdc92343e7cafddb834dc0ccdee912d5f3cf44d6",
+            checksum: "69b6b88076ab7044f5506bc418175b39d85a250dd16502360163df48cf0a4849",
             license: "unknown",
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/collections",
             version: "0.4.0",
             source: "path:collections",
-            checksum: "081f774ad41df3ea4fc0c9e84a2d5159bafd719be20dfd2daa9d2195469de84c",
+            checksum: "ef30a34925a993be46aa51227fb2a466453468c260c3b21c3109309eef23f51f",
             license: "unknown",
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/config",
             version: "0.4.0",
             source: "path:config",
-            checksum: "c69236a46acb5774846a463743bb4828befb0a85dd6e231c7e88c7044b51ff26",
+            checksum: "fe5ccd6c628d8c661474fc08dca436b7287d14dde3264468b2fd5297456b8313",
             license: "unknown",
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/env",
             version: "0.4.0",
             source: "path:env",
-            checksum: "b53a0673bd6e31381e7ad7c0e069d35fcce6f3effef04275d497bdcb7c361dc2",
+            checksum: "dfff82a3bc88562a24109c0c927590aacae5c01737a437535e0a41a16c4b532b",
             license: "unknown",
             link: "static",
             dependencies: [],
             tier: "ambient",
-            capabilities: ["env:read:*"]
+            requires: ["env:read:*"],
+            effectiveRequires: ["env:read:*"],
+            dynamicRequires: ["env:read:*"]
         },
         {
             name: "@std/foundation",
             version: "0.4.0",
             source: "path:foundation",
-            checksum: "2471b2b63f33a3c1a39c62a6dfa94da5814ed76e685c4719884086a8a11178c1",
+            checksum: "04ee9d14c546b4c643e891979b43cab7a8af51ac0d7d208e83cac000b8fb2197",
             license: "unknown",
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/fs",
             version: "0.4.0",
             source: "path:fs",
-            checksum: "5ea841ce790980457334be4cd897ff0ae1f420976f1927f281cf83d7ae22ed56",
+            checksum: "5841ccbd4a1b4b5a140636980e2608fed7f7a412ea53d08698ac42a028da4cf8",
             license: "unknown",
             link: "static",
             dependencies: [],
             tier: "hazard",
-            capabilities: ["fs:delegated", "fs:read:*", "fs:write:*", "term:read", "term:write", "unsafe:raw_memory"]
+            requires: ["fs:delegated", "fs:read:*", "fs:write:*", "raw-pointers", "term:read", "term:write"],
+            effectiveRequires: ["fs:delegated", "fs:read:*", "fs:write:*", "raw-pointers", "term:read", "term:write"],
+            dynamicRequires: ["fs:read:*", "fs:write:*"]
         },
         {
             name: "@std/io",
             version: "0.4.0",
             source: "path:io",
-            checksum: "9003a5af9d4ed0fd4b05b47f9d943cc76987ad519d4d73cf9fd1309a078c8de1",
+            checksum: "9619c190489397052c5d5717ee0abd1a479106328dac33ea0683118852e326f8",
             license: "unknown",
             link: "static",
             dependencies: [],
-            tier: "hazard",
-            capabilities: ["env:read:COLORTERM", "env:read:NO_COLOR", "env:read:TERM", "term:raw", "term:read", "term:write"]
+            tier: "ambient",
+            requires: ["env:read:COLORTERM", "env:read:NO_COLOR", "env:read:TERM", "term:raw", "term:read", "term:write"],
+            effectiveRequires: ["env:read:COLORTERM", "env:read:NO_COLOR", "env:read:TERM", "term:raw", "term:read", "term:write"]
         },
         {
             name: "@std/json",
@@ -110,7 +124,8 @@ export default {
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/log",
@@ -120,8 +135,9 @@ export default {
             license: "unknown",
             link: "static",
             dependencies: ["@std/env 0.4.0", "@std/io 0.4.0"],
-            tier: "hazard",
-            capabilities: ["env:read:*", "env:read:COLORTERM", "env:read:NO_COLOR", "env:read:RNX_LOG", "env:read:TERM", "term:raw", "term:read", "term:write"]
+            tier: "ambient",
+            requires: ["env:read:RNX_LOG", "term:read", "term:write"],
+            effectiveRequires: ["env:read:*", "env:read:COLORTERM", "env:read:NO_COLOR", "env:read:RNX_LOG", "env:read:TERM", "term:raw", "term:read", "term:write"]
         },
         {
             name: "@std/math",
@@ -132,18 +148,20 @@ export default {
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/net",
             version: "0.4.0",
             source: "path:net",
-            checksum: "11b3639fa6b24bf122bb00b16ac9904001b506e2edda93849c458542fb8e472e",
+            checksum: "3ac856943452c9067654af0ef48f1f72f1fae55fd1f84ae43c812658bb73cc5a",
             license: "unknown",
             link: "static",
             dependencies: [],
-            tier: "pure",
-            capabilities: []
+            tier: "ambient",
+            requires: ["net:delegated", "net:resolve"],
+            effectiveRequires: ["net:delegated", "net:resolve"]
         },
         {
             name: "@std/os",
@@ -154,7 +172,8 @@ export default {
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/prelude",
@@ -164,19 +183,22 @@ export default {
             license: "unknown",
             link: "static",
             dependencies: ["@std/async 0.4.0", "@std/env 0.4.0", "@std/foundation 0.4.0", "@std/io 0.4.0", "@std/log 0.4.0", "@std/time 0.4.0"],
-            tier: "hazard",
-            capabilities: ["env:read:*", "env:read:COLORTERM", "env:read:NO_COLOR", "env:read:RNX_LOG", "env:read:TERM", "term:raw", "term:read", "term:write"]
+            tier: "ambient",
+            requires: [],
+            effectiveRequires: ["clock", "env:read:*", "env:read:COLORTERM", "env:read:NO_COLOR", "env:read:RNX_LOG", "env:read:TERM", "term:raw", "term:read", "term:write"]
         },
         {
             name: "@std/process",
             version: "0.4.0",
             source: "path:process",
-            checksum: "ad8868385f6a1411130fb35b52ad4a5a2dcc016d78f7eeb03c6c79fd064dd29d",
+            checksum: "d40e2573c56de4a4d7747d23951c8907f7b5a5d88be7cb80dc14a9c31bf26dc8",
             license: "unknown",
             link: "static",
             dependencies: [],
             tier: "hazard",
-            capabilities: ["env:read:*", "sys:exec:*"]
+            requires: ["env:read:*", "process:spawn:*"],
+            effectiveRequires: ["env:read:*", "process:spawn:*"],
+            dynamicRequires: ["env:read:*"]
         },
         {
             name: "@std/random",
@@ -186,8 +208,21 @@ export default {
             license: "unknown",
             link: "static",
             dependencies: [],
+            tier: "ambient",
+            requires: ["random"],
+            effectiveRequires: ["random"]
+        },
+        {
+            name: "@std/regex",
+            version: "0.4.0",
+            source: "path:regex",
+            checksum: "ca113f728f21f0c58d282aaea1fcdef9542e87b7c8563e85a7fd4a1447057882",
+            license: "unknown",
+            link: "static",
+            dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/simd",
@@ -198,7 +233,8 @@ export default {
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/sync",
@@ -209,7 +245,8 @@ export default {
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/testing",
@@ -220,7 +257,8 @@ export default {
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/time",
@@ -230,8 +268,9 @@ export default {
             license: "unknown",
             link: "static",
             dependencies: [],
-            tier: "pure",
-            capabilities: []
+            tier: "ambient",
+            requires: ["clock"],
+            effectiveRequires: ["clock"]
         },
         {
             name: "@std/ui",
@@ -242,18 +281,21 @@ export default {
             link: "static",
             dependencies: [],
             tier: "pure",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "@std/web",
             version: "0.4.0",
             source: "path:web",
-            checksum: "bf4fbd4773daff096d409e1bacce218a6abeaa503104292aeb7d54c95f174db7",
+            checksum: "a0c02efa866248dbd7e88b574048cd6f5adf15e050eb930a97b09b1b8c3f37f6",
             license: "unknown",
             link: "static",
             dependencies: [],
-            tier: "pure",
-            capabilities: []
+            tier: "hazard",
+            requires: ["net:connect:*", "net:delegated"],
+            effectiveRequires: ["net:connect:*", "net:delegated"],
+            dynamicRequires: ["net:connect:*"]
         },
         {
             name: "asound",
@@ -264,7 +306,8 @@ export default {
             link: "dynamic",
             dependencies: [],
             tier: "system",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "avcodec",
@@ -275,7 +318,8 @@ export default {
             link: "dynamic",
             dependencies: [],
             tier: "system",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "avformat",
@@ -286,7 +330,8 @@ export default {
             link: "dynamic",
             dependencies: [],
             tier: "system",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "avutil",
@@ -297,7 +342,8 @@ export default {
             link: "dynamic",
             dependencies: [],
             tier: "system",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "fontconfig",
@@ -308,7 +354,8 @@ export default {
             link: "dynamic",
             dependencies: [],
             tier: "system",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "swresample",
@@ -319,7 +366,8 @@ export default {
             link: "dynamic",
             dependencies: [],
             tier: "system",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         },
         {
             name: "swscale",
@@ -330,12 +378,25 @@ export default {
             link: "dynamic",
             dependencies: [],
             tier: "system",
-            capabilities: []
+            requires: [],
+            effectiveRequires: []
         }
     ],
     rust: {
         version: 1,
         packages: [
+            {
+                name: "ab_glyph",
+                version: "0.2.33",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "gvar-alloc", "std", "variable-fonts"]
+            },
+            {
+                name: "ab_glyph_rasterizer",
+                version: "0.1.10",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
             {
                 name: "accesskit",
                 version: "0.25.2",
@@ -392,7 +453,7 @@ export default {
             },
             {
                 name: "ahash",
-                version: "0.8.16",
+                version: "0.8.17",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "getrandom", "no-rng", "runtime-rng", "std"]
             },
@@ -650,7 +711,7 @@ export default {
             },
             {
                 name: "cc",
-                version: "1.13.0",
+                version: "1.14.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["parallel"]
             },
@@ -688,7 +749,7 @@ export default {
                 name: "codespan-reporting",
                 version: "0.13.1",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: []
+                features: ["std", "termcolor"]
             },
             {
                 name: "color",
@@ -698,7 +759,7 @@ export default {
             },
             {
                 name: "combine",
-                version: "4.6.9",
+                version: "4.6.10",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["alloc", "bytes", "default", "std"]
             },
@@ -752,7 +813,7 @@ export default {
             },
             {
                 name: "cpufeatures",
-                version: "0.3.1",
+                version: "0.3.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -944,7 +1005,7 @@ export default {
             },
             {
                 name: "find-msvc-tools",
-                version: "0.1.17",
+                version: "0.1.18",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -1069,6 +1130,12 @@ export default {
                 features: ["std", "sys_rng", "wasm_js"]
             },
             {
+                name: "gl_generator",
+                version: "0.14.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
                 name: "glifo",
                 version: "0.5.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
@@ -1081,10 +1148,22 @@ export default {
                 features: []
             },
             {
+                name: "glow",
+                version: "0.17.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "glutin_wgl_sys",
+                version: "0.6.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
                 name: "gpu-allocator",
                 version: "0.28.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["hashbrown", "vulkan"]
+                features: ["d3d12", "hashbrown", "vulkan"]
             },
             {
                 name: "guillotiere",
@@ -1132,12 +1211,6 @@ export default {
                 name: "home",
                 version: "0.5.12",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: []
-            },
-            {
-                name: "host-rust",
-                version: "0.1.0",
-                source: "path:wrappers/host_rust",
                 features: []
             },
             {
@@ -1226,7 +1299,7 @@ export default {
             },
             {
                 name: "indexmap",
-                version: "2.14.2",
+                version: "2.15.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "std"]
             },
@@ -1271,6 +1344,18 @@ export default {
                 version: "0.3.107",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "std", "unsafe-eval"]
+            },
+            {
+                name: "khronos-egl",
+                version: "6.0.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["1_0", "1_1", "1_2", "1_3", "1_4", "1_5", "default", "dynamic", "libloading", "no-pkg-config", "pkg-config", "static"]
+            },
+            {
+                name: "khronos_api",
+                version: "3.1.0",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
             },
             {
                 name: "kurbo",
@@ -1400,7 +1485,7 @@ export default {
             },
             {
                 name: "moxcms",
-                version: "0.8.1",
+                version: "0.8.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["avx", "avx_luts", "avx_shaper_fixed_point_paths", "avx_shaper_paths", "default", "lut", "neon", "neon_luts", "neon_shaper_fixed_point_paths", "neon_shaper_paths", "sse", "sse_luts", "sse_shaper_fixed_point_paths", "sse_shaper_paths"]
             },
@@ -1426,7 +1511,7 @@ export default {
                 name: "naga",
                 version: "30.0.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["default", "spv-out", "wgsl-in"]
+                features: ["default", "glsl-out", "hlsl-out", "msl-out", "spv-out", "termcolor", "wgsl-in", "wgsl-out"]
             },
             {
                 name: "naga-types",
@@ -1615,6 +1700,12 @@ export default {
                 features: ["CFArray", "CFAttributedString", "CFAvailability", "CFBag", "CFBase", "CFBinaryHeap", "CFBitVector", "CFBundle", "CFByteOrder", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDateFormatter", "CFDictionary", "CFError", "CFFileDescriptor", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFNotificationCenter", "CFNumber", "CFNumberFormatter", "CFPlugIn", "CFPlugInCOM", "CFPreferences", "CFPropertyList", "CFRunLoop", "CFSet", "CFSocket", "CFStream", "CFString", "CFStringEncodingExt", "CFStringTokenizer", "CFTimeZone", "CFTree", "CFURL", "CFURLAccess", "CFURLEnumerator", "CFUUID", "CFUserNotification", "CFUtilities", "CFXMLNode", "CFXMLParser", "alloc", "bitflags", "block2", "default", "dispatch2", "libc", "objc2", "std"]
             },
             {
+                name: "objc2-core-graphics",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["CGColor", "CGColorSpace", "CGContext", "CGPath", "alloc", "objc2", "std"]
+            },
+            {
                 name: "objc2-core-image",
                 version: "0.2.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
@@ -1651,6 +1742,12 @@ export default {
                 features: ["FoundationErrors", "FoundationLegacySwiftCompatibility", "NSAffineTransform", "NSAppleEventDescriptor", "NSAppleEventManager", "NSAppleScript", "NSArchiver", "NSArray", "NSAttributedString", "NSAutoreleasePool", "NSBackgroundActivityScheduler", "NSBundle", "NSByteCountFormatter", "NSByteOrder", "NSCache", "NSCalendar", "NSCalendarDate", "NSCharacterSet", "NSClassDescription", "NSCoder", "NSComparisonPredicate", "NSCompoundPredicate", "NSConnection", "NSData", "NSDate", "NSDateComponentsFormatter", "NSDateFormatter", "NSDateInterval", "NSDateIntervalFormatter", "NSDebug", "NSDecimal", "NSDecimalNumber", "NSDictionary", "NSDistantObject", "NSDistributedLock", "NSDistributedNotificationCenter", "NSEnergyFormatter", "NSEnumerator", "NSError", "NSException", "NSExpression", "NSExtensionContext", "NSExtensionItem", "NSExtensionRequestHandling", "NSFileCoordinator", "NSFileHandle", "NSFileManager", "NSFilePresenter", "NSFileVersion", "NSFileWrapper", "NSFormatter", "NSGarbageCollector", "NSGeometry", "NSHFSFileTypes", "NSHTTPCookie", "NSHTTPCookieStorage", "NSHashTable", "NSHost", "NSISO8601DateFormatter", "NSIndexPath", "NSIndexSet", "NSInflectionRule", "NSInvocation", "NSItemProvider", "NSJSONSerialization", "NSKeyValueCoding", "NSKeyValueObserving", "NSKeyValueSharedObservers", "NSKeyedArchiver", "NSLengthFormatter", "NSLinguisticTagger", "NSListFormatter", "NSLocale", "NSLocalizedNumberFormatRule", "NSLock", "NSMapTable", "NSMassFormatter", "NSMeasurement", "NSMeasurementFormatter", "NSMetadata", "NSMetadataAttributes", "NSMethodSignature", "NSMorphology", "NSNetServices", "NSNotification", "NSNotificationQueue", "NSNull", "NSNumberFormatter", "NSObjCRuntime", "NSObject", "NSObjectScripting", "NSOperation", "NSOrderedCollectionChange", "NSOrderedCollectionDifference", "NSOrderedSet", "NSOrthography", "NSPathUtilities", "NSPersonNameComponents", "NSPersonNameComponentsFormatter", "NSPointerArray", "NSPointerFunctions", "NSPort", "NSPortCoder", "NSPortMessage", "NSPortNameServer", "NSPredicate", "NSProcessInfo", "NSProgress", "NSPropertyList", "NSProtocolChecker", "NSProxy", "NSRange", "NSRegularExpression", "NSRelativeDateTimeFormatter", "NSRunLoop", "NSScanner", "NSScriptClassDescription", "NSScriptCoercionHandler", "NSScriptCommand", "NSScriptCommandDescription", "NSScriptExecutionContext", "NSScriptKeyValueCoding", "NSScriptObjectSpecifiers", "NSScriptStandardSuiteCommands", "NSScriptSuiteRegistry", "NSScriptWhoseTests", "NSSet", "NSSortDescriptor", "NSSpellServer", "NSStream", "NSString", "NSTask", "NSTermOfAddress", "NSTextCheckingResult", "NSThread", "NSTimeZone", "NSTimer", "NSURL", "NSURLAuthenticationChallenge", "NSURLCache", "NSURLConnection", "NSURLCredential", "NSURLCredentialStorage", "NSURLDownload", "NSURLError", "NSURLHandle", "NSURLProtectionSpace", "NSURLProtocol", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSUbiquitousKeyValueStore", "NSUndoManager", "NSUnit", "NSUserActivity", "NSUserDefaults", "NSUserNotification", "NSUserScriptTask", "NSValue", "NSValueTransformer", "NSXMLDTD", "NSXMLDTDNode", "NSXMLDocument", "NSXMLElement", "NSXMLNode", "NSXMLNodeOptions", "NSXMLParser", "NSXPCConnection", "NSZone", "alloc", "bitflags", "block2", "default", "libc", "objc2-core-foundation", "std"]
             },
             {
+                name: "objc2-io-surface",
+                version: "0.3.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["IOSurfaceRef", "bitflags", "objc2"]
+            },
+            {
                 name: "objc2-link-presentation",
                 version: "0.2.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
@@ -1666,7 +1763,7 @@ export default {
                 name: "objc2-metal",
                 version: "0.3.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["MTLAllocation", "MTLDevice", "MTLDrawable", "MTLGPUAddress", "MTLLibrary", "MTLPixelFormat", "MTLResidencySet", "MTLResource", "MTLTexture", "bitflags"]
+                features: ["MTLAccelerationStructure", "MTLAccelerationStructureCommandEncoder", "MTLAccelerationStructureTypes", "MTLAllocation", "MTLArgument", "MTLBlitCommandEncoder", "MTLBlitPass", "MTLBuffer", "MTLCaptureManager", "MTLCaptureScope", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDataType", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLEvent", "MTLGPUAddress", "MTLLibrary", "MTLPipeline", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResidencySet", "MTLResource", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor", "alloc", "bitflags", "block2", "std"]
             },
             {
                 name: "objc2-quartz-core",
@@ -1678,7 +1775,7 @@ export default {
                 name: "objc2-quartz-core",
                 version: "0.3.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["CALayer", "CAMetalLayer", "bitflags", "objc2-core-foundation", "objc2-metal"]
+                features: ["CALayer", "CAMetalLayer", "alloc", "bitflags", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "std"]
             },
             {
                 name: "objc2-symbols",
@@ -1733,6 +1830,12 @@ export default {
                 version: "0.2.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
+            },
+            {
+                name: "owned_ttf_parser",
+                version: "0.25.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["apple-layout", "default", "glyph-names", "gvar-alloc", "opentype-layout", "std", "variable-fonts"]
             },
             {
                 name: "parking",
@@ -1886,12 +1989,6 @@ export default {
             },
             {
                 name: "pollster",
-                version: "0.4.0",
-                source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: []
-            },
-            {
-                name: "pollster",
                 version: "1.0.3",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
@@ -1952,9 +2049,9 @@ export default {
             },
             {
                 name: "pxfm",
-                version: "0.1.30",
+                version: "0.2.1",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: []
+                features: ["default"]
             },
             {
                 name: "quick-error",
@@ -1982,7 +2079,7 @@ export default {
             },
             {
                 name: "rand",
-                version: "0.10.4",
+                version: "0.10.5",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["alloc", "default", "std", "std_rng", "sys_rng", "thread_rng"]
             },
@@ -1997,6 +2094,12 @@ export default {
                 version: "0.6.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["alloc", "default", "std"]
+            },
+            {
+                name: "range-alloc",
+                version: "0.1.5",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
             },
             {
                 name: "raw-window-handle",
@@ -2090,7 +2193,7 @@ export default {
             },
             {
                 name: "roxmltree",
-                version: "0.21.2",
+                version: "0.21.3",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "positions", "std"]
             },
@@ -2143,12 +2246,6 @@ export default {
                 features: []
             },
             {
-                name: "scene",
-                version: "0.1.0",
-                source: "path",
-                features: []
-            },
-            {
                 name: "scoped-tls",
                 version: "1.0.1",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
@@ -2161,6 +2258,12 @@ export default {
                 features: []
             },
             {
+                name: "sctk-adwaita",
+                version: "0.10.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["ab_glyph", "memmap2"]
+            },
+            {
                 name: "semver",
                 version: "1.0.28",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
@@ -2168,19 +2271,19 @@ export default {
             },
             {
                 name: "serde",
-                version: "1.0.229",
+                version: "1.0.230",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["alloc", "default", "derive", "serde_derive", "std"]
             },
             {
                 name: "serde_core",
-                version: "1.0.229",
+                version: "1.0.230",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["alloc", "result", "std"]
             },
             {
                 name: "serde_derive",
-                version: "1.0.229",
+                version: "1.0.230",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default"]
             },
@@ -2216,7 +2319,7 @@ export default {
             },
             {
                 name: "simd_cesu8",
-                version: "1.2.0",
+                version: "1.2.1",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "std"]
             },
@@ -2234,7 +2337,7 @@ export default {
             },
             {
                 name: "siphasher",
-                version: "1.0.4",
+                version: "1.0.5",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "std"]
             },
@@ -2253,6 +2356,12 @@ export default {
             {
                 name: "slab",
                 version: "0.4.12",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["default", "std"]
+            },
+            {
+                name: "slotmap",
+                version: "1.1.1",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "std"]
             },
@@ -2413,6 +2522,12 @@ export default {
                 features: ["default", "getrandom"]
             },
             {
+                name: "termcolor",
+                version: "1.4.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
                 name: "thiserror",
                 version: "1.0.69",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
@@ -2438,9 +2553,21 @@ export default {
             },
             {
                 name: "tiny-skia",
+                version: "0.11.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["simd", "std"]
+            },
+            {
+                name: "tiny-skia",
                 version: "0.12.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "png-format", "simd", "std"]
+            },
+            {
+                name: "tiny-skia-path",
+                version: "0.11.4",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["std"]
             },
             {
                 name: "tiny-skia-path",
@@ -2456,7 +2583,7 @@ export default {
             },
             {
                 name: "tokio",
-                version: "1.54.1",
+                version: "1.54.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["rt", "time"]
             },
@@ -2486,15 +2613,21 @@ export default {
             },
             {
                 name: "tracing-attributes",
-                version: "0.1.31",
+                version: "0.1.32",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
             {
                 name: "tracing-core",
-                version: "0.1.36",
+                version: "0.1.37",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["once_cell", "std"]
+                features: ["std"]
+            },
+            {
+                name: "ttf-parser",
+                version: "0.25.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["apple-layout", "glyph-names", "gvar-alloc", "opentype-layout", "std", "variable-fonts"]
             },
             {
                 name: "uds_windows",
@@ -2510,7 +2643,7 @@ export default {
             },
             {
                 name: "unicode-segmentation",
-                version: "1.13.3",
+                version: "1.14.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -2692,13 +2825,13 @@ export default {
                 name: "wayland-sys",
                 version: "0.31.11",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["client", "dlopen", "once_cell"]
+                features: ["client", "dlopen", "egl", "once_cell"]
             },
             {
                 name: "web-sys",
                 version: "0.3.107",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["AbortController", "AbortSignal", "AudioBuffer", "AudioBufferSourceNode", "AudioContext", "AudioContextOptions", "AudioContextState", "AudioDestinationNode", "AudioNode", "AudioScheduledSourceNode", "BaseAudioContext", "Blob", "BlobPropertyBag", "CssStyleDeclaration", "Document", "DomException", "DomRect", "DomRectReadOnly", "Element", "Event", "EventTarget", "File", "FileList", "FileReader", "FocusEvent", "HtmlAnchorElement", "HtmlButtonElement", "HtmlCanvasElement", "HtmlElement", "HtmlImageElement", "HtmlInputElement", "HtmlMediaElement", "HtmlVideoElement", "ImageBitmap", "ImageBitmapOptions", "ImageBitmapRenderingContext", "ImageData", "IntersectionObserver", "IntersectionObserverEntry", "KeyboardEvent", "MediaQueryList", "MessageChannel", "MessagePort", "MouseEvent", "Navigator", "Node", "OffscreenCanvas", "OrientationLockType", "OrientationType", "PageTransitionEvent", "PermissionState", "PermissionStatus", "Permissions", "PointerEvent", "PremultiplyAlpha", "ResizeObserver", "ResizeObserverBoxOptions", "ResizeObserverEntry", "ResizeObserverOptions", "ResizeObserverSize", "Screen", "ScreenOrientation", "UiEvent", "Url", "UserActivation", "VideoFrame", "VisibilityState", "WheelEvent", "Window", "Worker", "console", "default", "std"]
+                features: ["AbortController", "AbortSignal", "AngleInstancedArrays", "AudioBuffer", "AudioBufferSourceNode", "AudioContext", "AudioContextOptions", "AudioContextState", "AudioDestinationNode", "AudioNode", "AudioScheduledSourceNode", "BaseAudioContext", "Blob", "BlobPropertyBag", "CssStyleDeclaration", "Document", "DomException", "DomRect", "DomRectReadOnly", "Element", "Event", "EventTarget", "ExtBlendMinmax", "ExtColorBufferFloat", "ExtColorBufferHalfFloat", "ExtDisjointTimerQuery", "ExtFragDepth", "ExtSRgb", "ExtShaderTextureLod", "ExtTextureFilterAnisotropic", "File", "FileList", "FileReader", "FocusEvent", "HtmlAnchorElement", "HtmlButtonElement", "HtmlCanvasElement", "HtmlElement", "HtmlImageElement", "HtmlInputElement", "HtmlMediaElement", "HtmlVideoElement", "ImageBitmap", "ImageBitmapOptions", "ImageBitmapRenderingContext", "ImageData", "IntersectionObserver", "IntersectionObserverEntry", "KeyboardEvent", "MediaQueryList", "MessageChannel", "MessagePort", "MouseEvent", "Navigator", "Node", "NodeList", "OesElementIndexUint", "OesStandardDerivatives", "OesTextureFloat", "OesTextureFloatLinear", "OesTextureHalfFloat", "OesTextureHalfFloatLinear", "OesVertexArrayObject", "OffscreenCanvas", "OrientationLockType", "OrientationType", "OvrMultiview2", "PageTransitionEvent", "PermissionState", "PermissionStatus", "Permissions", "PointerEvent", "PremultiplyAlpha", "ResizeObserver", "ResizeObserverBoxOptions", "ResizeObserverEntry", "ResizeObserverOptions", "ResizeObserverSize", "Screen", "ScreenOrientation", "UiEvent", "Url", "UserActivation", "VideoFrame", "VisibilityState", "WebGl2RenderingContext", "WebGlActiveInfo", "WebGlBuffer", "WebGlFramebuffer", "WebGlProgram", "WebGlQuery", "WebGlRenderbuffer", "WebGlRenderingContext", "WebGlSampler", "WebGlShader", "WebGlShaderPrecisionFormat", "WebGlSync", "WebGlTexture", "WebGlTransformFeedback", "WebGlUniformLocation", "WebGlVertexArrayObject", "WebglColorBufferFloat", "WebglCompressedTextureAstc", "WebglCompressedTextureEtc", "WebglCompressedTextureEtc1", "WebglCompressedTexturePvrtc", "WebglCompressedTextureS3tc", "WebglCompressedTextureS3tcSrgb", "WebglDebugRendererInfo", "WebglDebugShaders", "WebglDepthTexture", "WebglDrawBuffers", "WebglLoseContext", "WheelEvent", "Window", "Worker", "WorkerGlobalScope", "WorkerNavigator", "console", "default", "std"]
             },
             {
                 name: "web-time",
@@ -2710,25 +2843,37 @@ export default {
                 name: "wgpu",
                 version: "30.0.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["std", "vulkan", "wgsl"]
+                features: ["default", "dx12", "gles", "metal", "parking_lot", "std", "vulkan", "web", "webgpu", "wgsl"]
             },
             {
                 name: "wgpu-core",
                 version: "30.0.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["default", "portable-atomic", "renderdoc", "std", "vulkan", "wgpu-core-deps-windows-linux-android", "wgsl"]
+                features: ["default", "dx12", "gles", "metal", "portable-atomic", "renderdoc", "std", "vulkan", "wgpu-core-deps-apple", "wgpu-core-deps-emscripten", "wgpu-core-deps-windows-linux-android", "wgsl"]
+            },
+            {
+                name: "wgpu-core-deps-apple",
+                version: "30.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["metal"]
+            },
+            {
+                name: "wgpu-core-deps-emscripten",
+                version: "30.0.2",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: ["gles"]
             },
             {
                 name: "wgpu-core-deps-windows-linux-android",
                 version: "30.0.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["renderdoc", "vulkan"]
+                features: ["dx12", "gles", "renderdoc", "vulkan"]
             },
             {
                 name: "wgpu-hal",
                 version: "30.0.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["portable-atomic", "renderdoc", "vulkan"]
+                features: ["dx12", "gles", "metal", "portable-atomic", "renderdoc", "vulkan"]
             },
             {
                 name: "wgpu-naga-bridge",
@@ -2740,7 +2885,7 @@ export default {
                 name: "wgpu-types",
                 version: "30.0.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["std"]
+                features: ["std", "web"]
             },
             {
                 name: "which",
@@ -2758,7 +2903,7 @@ export default {
                 name: "windows",
                 version: "0.62.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["Win32", "Win32_Devices", "Win32_Devices_Display", "Win32_Devices_Properties", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_Security", "Win32_System", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI", "Win32_UI_Accessibility", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "default", "std"]
+                features: ["Win32", "Win32_Devices", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Display", "Win32_Devices_Properties", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_Media", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_Security", "Win32_System", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI", "Win32_UI_Accessibility", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "default", "std"]
             },
             {
                 name: "windows-collections",
@@ -2908,7 +3053,7 @@ export default {
                 name: "winit",
                 version: "0.30.13",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["ahash", "bytemuck", "memmap2", "percent-encoding", "rwh_06", "sctk", "wayland", "wayland-backend", "wayland-client", "wayland-dlopen", "wayland-protocols", "wayland-protocols-plasma", "x11", "x11-dl", "x11rb"]
+                features: ["ahash", "bytemuck", "default", "memmap2", "percent-encoding", "rwh_06", "sctk", "sctk-adwaita", "wayland", "wayland-backend", "wayland-client", "wayland-csd-adwaita", "wayland-dlopen", "wayland-protocols", "wayland-protocols-plasma", "x11", "x11-dl", "x11rb"]
             },
             {
                 name: "winnow",
@@ -2955,6 +3100,12 @@ export default {
             {
                 name: "xkeysym",
                 version: "0.2.1",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "xml-rs",
+                version: "0.8.29",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -3097,18 +3248,27 @@ export default {
                 features: ["default"]
             }
         ],
-        cargoLockDigest: "sha256:3c2765f827368d5fb387ce919cac1be78f8fc0216e86bcbcba069419cbacf2f3",
+        cargoLockDigest: "sha256:3a847e9c0d42243d642a2cdc9e8c257e1af56be639c2415a59f97cfa98a0aebb",
         rustcVersion: "1.100.1",
         llvmVersion: "23.1",
-        bridgeAbi: 7,
+        bridgeAbi: 9,
         surfaceDigests: {
-            "ffmpeg": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
-            "host_rust": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
-            "nokhwa": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
-            "parley": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
-            "rfd": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
-            "rodio": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
-            "vello_cpu": "501326abef12f839ed233889c23fdf800baeb6790b9987936a22c52992e5df56",
+            "accesskit": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "accesskit_winit": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "ffmpeg": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "image_webp": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "nokhwa": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "parley": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "png": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "raw_window_handle": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "resvg": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "rfd": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "rodio": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "vello": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "vello_cpu": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "wgpu": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "winit": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "zune_jpeg": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
         },
     },
     sysroots: {}

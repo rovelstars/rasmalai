@@ -374,21 +374,29 @@ extension Array<T> {
         }
         let parts: Array<String> = [];
         let i = 0;
+        let maxPartChars = 0;
         while i < n {
-            parts.push("" + this[i]);
+            let part = "" + this[i];
+            parts.push(part);
+            if part.length() > maxPartChars {
+                maxPartChars = part.length();
+            }
             i = i + 1;
         }
         let sepChars = separator.length();
-        let totalChars = 0;
+        let scratchChars = maxPartChars;
+        if sepChars > scratchChars {
+            scratchChars = sepChars;
+        }
+        let scratch = __rnx_bytes_alloc(scratchChars * 4);
+        let totalBytes = __rnx_bytes_write_string(scratch, 0, separator) * (n - 1);
         i = 0;
         while i < n {
-            totalChars = totalChars + parts[i].length();
+            totalBytes = totalBytes + __rnx_bytes_write_string(scratch, 0, parts[i]);
             i = i + 1;
         }
-        if sepChars > 0 {
-            totalChars = totalChars + sepChars * (n - 1);
-        }
-        let buf = __rnx_bytes_alloc(totalChars * 4);
+        __rnx_bytes_free(scratch);
+        let buf = __rnx_bytes_alloc(totalBytes);
         let pos = 0;
         i = 0;
         while i < n {

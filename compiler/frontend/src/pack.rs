@@ -373,6 +373,7 @@ fn guide_slug_for_segment(stem: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn guide_slug_for_stem(stem: &str) -> Option<String> {
     guide_slug_for_segment(stem)
 }
@@ -876,13 +877,14 @@ mod tests {
             keywords: Vec::new(),
             artifacts: None,
             rust_bridge_artifacts: None,
+            shims: None,
             license: None,
             native_pins: Default::default(),
             patch: None,
             tasks: Default::default(),
             bindgen: None,
         };
-        let manifest = Manifest { project: Some(project), workspace: None };
+        let manifest = Manifest { project: Some(std::sync::Arc::new(project)), workspace: None };
         let guides = package_guides(&std_bytes, &manifest).unwrap();
         let slugs: Vec<&str> = guides.iter().map(|g| g.slug.as_str()).collect();
         assert_eq!(

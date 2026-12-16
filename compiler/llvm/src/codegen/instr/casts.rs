@@ -37,17 +37,28 @@ pub(super) fn lower_casts(
                     | Some(LirType::Error)
             );
             if dst_hold && *dst != *src {
-                let keep = Some(load(cx, *src)?);
-                if cx.owned.contains(dst) && (cx.stack.contains(dst) || write_dominates(cx, *dst)) {
-                    release_any(cx, lir, *dst, keep)?;
-                }
                 let v = load(cx, *src)?;
                 store(cx, *dst, v.into())?;
-                if !cx.stack.contains(src) {
+                let retained = cx
+                    .copy_retain_ok
+                    .get(&(cx.cur_block, cx.cur_instr))
+                    .copied();
+                if retained == Some(false) && !cx.stack.contains(src) {
+                    cx.owned.remove(src);
+                    cx.builder
+                        .build_store(
+                            cx.locals[*src as usize],
+                            cx.context.i64_type().const_zero(),
+                        )
+                        .map_err(err)?;
+                } else if retained.is_none() && !cx.stack.contains(src) {
                     cx.owned.remove(src);
                     cx.ever_owned.remove(src);
                 }
                 if !cx.stack.contains(dst) {
+                    if retained == Some(true) {
+                        retain_val(cx, lir, *src, v)?;
+                    }
                     own(cx, *dst);
                 }
             } else {
@@ -77,25 +88,48 @@ pub(super) fn lower_casts(
             let dst_any = matches!(cx.ftypes.get(*dst as usize), Some(LirType::Any));
             if dst_any && *dst != *src {
                 let v = load(cx, *src)?;
-                any_retain_val(cx, v)?;
-                if cx.owned.contains(dst) && (cx.stack.contains(dst) || write_dominates(cx, *dst)) {
-                    release_any(cx, lir, *dst, None)?;
+                let slot_move = cx
+                    .copy_retain_ok
+                    .get(&(cx.cur_block, cx.cur_instr))
+                    .copied()
+                    == Some(false);
+                if slot_move {
+                    store(cx, *dst, v.into())?;
+                    cx.owned.remove(src);
+                    cx.builder
+                        .build_store(
+                            cx.locals[*src as usize],
+                            cx.context.i64_type().const_zero(),
+                        )
+                        .map_err(err)?;
+                } else {
+                    any_retain_val(cx, v)?;
+                    store(cx, *dst, v.into())?;
                 }
-                store(cx, *dst, v.into())?;
                 if !cx.stack.contains(dst) {
                     own(cx, *dst);
                 }
             } else if dst_hold && *dst != *src {
-                let keep = Some(load(cx, *src)?);
-                if cx.owned.contains(dst) && (cx.stack.contains(dst) || write_dominates(cx, *dst)) {
-                    release_any(cx, lir, *dst, keep)?;
-                }
                 let v = load(cx, *src)?;
                 store(cx, *dst, v.into())?;
                 if src_hold && !cx.stack.contains(src) {
-                    let borrowed = !cx.owned.contains(src);
-                    cx.owned.remove(src);
-                    cx.ever_owned.remove(src);
+                    let retained = cx
+                        .copy_retain_ok
+                        .get(&(cx.cur_block, cx.cur_instr))
+                        .copied();
+                    let borrowed = retained.unwrap_or_else(|| !cx.owned.contains(src));
+                    if retained == Some(false) {
+                        cx.owned.remove(src);
+                        cx.builder
+                            .build_store(
+                                cx.locals[*src as usize],
+                                cx.context.i64_type().const_zero(),
+                            )
+                            .map_err(err)?;
+                    } else if retained.is_none() {
+                        cx.owned.remove(src);
+                        cx.ever_owned.remove(src);
+                    }
                     if borrowed && !cx.stack.contains(dst) {
                         // Borrow: src is a borrowed parameter, literal, or
                         // another unowned alias, so dst cannot inherit a

@@ -202,6 +202,28 @@ fn F(): Int {
 }
 
 #[test]
+fn closure_call_releases_captured_object_once() {
+    let src = r#"class Inner {
+    let n: Int = 1
+    deinit { println!("inner") }
+}
+fn make(x: Inner): fn(): Int { return (): Int => { return x.n } }
+fn dropit(): Int {
+    let c = make(new Inner())
+    let a = c()
+    let b = c()
+    return a + b
+}
+fn Main(): Int { let r = dropit() println!("done {r}") return 0 }"#;
+    let (r, out) = run(src, "Main", vec![]);
+    assert_eq!(r, Ok(Value::Int(0)));
+    assert_eq!(out, vec!["inner\n".to_string(), "done 2\n".to_string()]);
+    let (r, live) = live_slots(src, "Main");
+    assert_eq!(r, Ok(Value::Int(0)));
+    assert_eq!(live, 0);
+}
+
+#[test]
 fn strings_arrays() {
     let src = r#"fn F(): String {
   let xs = [1, 2, 3]
@@ -209,7 +231,7 @@ fn strings_arrays() {
   let s = "n={xs.len()}"
   return s + "!"
 }"#;
-    assert_eq!(ok(src, "F"), Value::Str("n=4!".to_string()));
+    assert_eq!(ok(src, "F"), Value::Str(std::sync::Arc::from("n=4!".to_string())));
 }
 
 #[test]
@@ -244,9 +266,9 @@ fn F(o: Maybe): Int {
     case .Some(v): return v * 2
   }
 }"#;
-    let (none, _) = run(src, "F", vec![Value::Enum(Box::new(runtime::value::EnumVal { enu: 0, variant: 0, name: "None".to_string(), payload: vec![] }))]);
+    let (none, _) = run(src, "F", vec![Value::Enum(std::sync::Arc::new(runtime::value::EnumVal { enu: 0, variant: 0, name: "None".to_string(), payload: std::sync::Arc::from(Vec::<Value>::new()) }))]);
     assert_eq!(none, Ok(Value::Int(-1)));
-    let (some, _) = run(src, "F", vec![Value::Enum(Box::new(runtime::value::EnumVal { enu: 0, variant: 1, name: "Some".to_string(), payload: vec![Value::Int(21)] }))]);
+    let (some, _) = run(src, "F", vec![Value::Enum(std::sync::Arc::new(runtime::value::EnumVal { enu: 0, variant: 1, name: "Some".to_string(), payload: std::sync::Arc::from(vec![Value::Int(21)]) }))]);
     assert_eq!(some, Ok(Value::Int(42)));
 }
 

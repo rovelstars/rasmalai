@@ -28,7 +28,7 @@ impl Heaps {
             Value::Obj { slot, .. } => self.objs.retain(*slot),
             Value::Array { id } => self.arrs.retain(*id),
             Value::Enum(ev) => {
-                for p in &ev.payload {
+                for p in ev.payload.iter() {
                     self.retain_value(p);
                 }
             }
@@ -45,7 +45,7 @@ impl Heaps {
                 self.arrs.release(*id);
             }
             Value::Enum(ev) => {
-                for p in &ev.payload {
+                for p in ev.payload.iter() {
                     self.release_shallow(p);
                 }
             }

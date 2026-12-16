@@ -1,5 +1,5 @@
 use crate::checksum::Sha256;
-use crate::rustdep::build_layout::{publish_dir, staging_path};
+use crate::rustdep::build_layout::{parallel_map_weighted, publish_dir, staging_path};
 use crate::rustdep::docs::{RustItem, TraitDef};
 use crate::rustdep::rustdoc;
 use diagnostics::{Code, Diagnostic};
@@ -34,14 +34,13 @@ fn surface_digest(
     traits: &BTreeMap<String, Vec<TraitDef>>,
     config_material: &str,
 ) -> String {
-    let mut material = format!(
-        "abi:{}|gen:{}\nconfig:{config_material}\n",
-        crate::rustdep::graph::BRIDGE_ABI_VERSION,
-        crate::rustdep::graph::GENERATION_SEQUENCE,
-    );
-    for (module, module_items) in items {
-        material.push_str(&format!("module:{module}\n"));
-        for item in module_items {
+    let parallel = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) > 1;
+    surface_digest_with(items, traits, config_material, parallel)
+}
+
+fn module_material(module: &str, module_items: &[RustItem]) -> String {
+    let mut material = format!("module:{module}\n");
+    for item in module_items {
             let sig = item.typed_signature.as_ref();
             let params: Vec<String> = sig
                 .map(|sig| sig.params.iter().map(|(name, ty)| format!("{name}:{}", ty.ty_text())).collect())
@@ -67,10 +66,13 @@ fn surface_digest(
                 item.trait_bounds,
                 item.trait_bound_args,
             ));
-        }
     }
-    for (module, module_traits) in traits {
-        for def in module_traits {
+    material
+}
+
+fn trait_material(module: &str, module_traits: &[TraitDef]) -> String {
+    let mut material = String::new();
+    for def in module_traits {
             let defaults: Vec<String> = def.type_param_defaults
                 .iter()
                 .map(|default| default.as_ref().map(|ty| ty.ty_text()).unwrap_or_default())
@@ -89,7 +91,7 @@ fn surface_digest(
                 })
                 .collect();
             material.push_str(&format!(
-                "trait:{module}:{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}\n",
+                "trait:{module}:{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|assoc:{:?}\n",
                 def.name,
                 def.path.join("::"),
                 def.rust_path,
@@ -98,22 +100,66 @@ fn surface_digest(
                 def.lifetimes,
                 methods,
                 def.supertraits,
+                def.assoc_types,
             ));
-        }
+    }
+    material
+}
+
+fn surface_digest_with(
+    items: &BTreeMap<String, Vec<RustItem>>,
+    traits: &BTreeMap<String, Vec<TraitDef>>,
+    config_material: &str,
+    parallel: bool,
+) -> String {
+    let mut material = format!(
+        "abi:{}|gen:{}\nconfig:{config_material}\n",
+        crate::rustdep::graph::BRIDGE_ABI_VERSION,
+        crate::rustdep::graph::GENERATION_SEQUENCE,
+    );
+    let module_entries: Vec<(&String, &Vec<RustItem>)> = items.iter().collect();
+    for part in parallel_map_weighted(&module_entries, |(_, module_items)| module_items.len(), 1024, parallel, |(module, module_items)| {
+        module_material(module, module_items)
+    }) {
+        material.push_str(&part);
+    }
+    let trait_entries: Vec<(&String, &Vec<TraitDef>)> = traits.iter().collect();
+    for part in parallel_map_weighted(&trait_entries, |(_, module_traits)| module_traits.len(), 1024, parallel, |(module, module_traits)| {
+        trait_material(module, module_traits)
+    }) {
+        material.push_str(&part);
     }
     Sha256::hexdigest(material.as_bytes())
 }
 
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
+fn collect_tree_files(from: &Path, to: &Path, dirs: &mut Vec<PathBuf>, files: &mut Vec<(PathBuf, PathBuf)>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if entry.path().is_dir() {
-            copy_tree(&entry.path(), &target)?;
+            dirs.push(target.clone());
+            collect_tree_files(&entry.path(), &target, dirs, files)?;
         } else {
-            std::fs::copy(entry.path(), target)?;
+            files.push((entry.path(), target));
         }
+    }
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    collect_tree_files(from, to, &mut dirs, &mut files)?;
+    for dir in &dirs {
+        std::fs::create_dir_all(dir)?;
+    }
+    let parallel = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) > 1;
+    let results = parallel_map_weighted(&files, |_| 1usize, 8, parallel, |(source, target)| {
+        std::fs::copy(source, target).map(|_| ())
+    });
+    for result in results {
+        result?;
     }
     Ok(())
 }
@@ -133,6 +179,7 @@ pub fn generate_surfaces(
         return Ok(BTreeMap::new());
     }
     let digest = surface_digest(items, traits, &config_material(inputs));
+    crate::cache_gc::lease_keys(std::slice::from_ref(&digest));
     let root = surfaces_root();
     let dir = root.join(&digest);
     if dir.is_dir() {
@@ -212,5 +259,56 @@ mod tests {
             fields.push(("extra".to_string(), RnxTy::Bool));
         }
         assert_ne!(base, surface_digest(&shape_changed, &BTreeMap::new(), "cfg-a"));
+    }
+
+    #[test]
+    fn surface_digest_parallel_matches_serial() {
+        use crate::rustdep::docs::{FnSig, RnxTy, TraitDef, TraitMethodDef};
+        let mut items: BTreeMap<String, Vec<RustItem>> = BTreeMap::new();
+        let mut traits: BTreeMap<String, Vec<TraitDef>> = BTreeMap::new();
+        for module in 0..16 {
+            let mut module_items = Vec::new();
+            for index in 0..200 {
+                module_items.push(RustItem {
+                    name: format!("Item{index}"),
+                    path: vec![format!("mod{module}"), format!("Item{index}")],
+                    typed_signature: Some(FnSig {
+                        params: vec![
+                            ("value".to_string(), RnxTy::U64),
+                            ("mode".to_string(), RnxTy::Bool),
+                        ],
+                        result: Some(RnxTy::I32),
+                    }),
+                    ..Default::default()
+                });
+            }
+            items.insert(format!("mod{module}"), module_items);
+            traits.insert(
+                format!("mod{module}"),
+                vec![TraitDef { assoc_types: Vec::new(),
+                    name: "ProbeTrait".to_string(),
+                    path: vec![format!("mod{module}"), "ProbeTrait".to_string()],
+                    methods: vec![TraitMethodDef {
+                        name: "run".to_string(),
+                        sig: FnSig {
+                            params: vec![("self".to_string(), RnxTy::U32)],
+                            result: Some(RnxTy::Bool),
+                        },
+                        doc: String::new(),
+                        callback_params: BTreeMap::new(),
+                        has_body: false,
+                    }],
+                    ..Default::default()
+                }],
+            );
+        }
+        assert_eq!(
+            surface_digest_with(&items, &traits, "cfg-a", true),
+            surface_digest_with(&items, &traits, "cfg-a", false)
+        );
+        assert_eq!(
+            surface_digest(&probe_items(), &BTreeMap::new(), "cfg-a"),
+            surface_digest_with(&probe_items(), &BTreeMap::new(), "cfg-a", false)
+        );
     }
 }

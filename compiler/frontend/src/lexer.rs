@@ -1,12 +1,21 @@
 use crate::token::{Token, TokenKind, keyword};
 use diagnostics::{Code, Diagnostic, Span};
 use std::borrow::Cow;
+use std::sync::Arc;
 
 fn clean_digits(s: &str) -> Cow<'_, str> {
     if s.contains('_') {
         Cow::Owned(s.bytes().filter(|&b| b != b'_').map(|b| b as char).collect())
     } else {
         Cow::Borrowed(s)
+    }
+}
+
+fn int_token(v: u64) -> TokenKind {
+    if v <= i64::MAX as u64 {
+        TokenKind::Int(v as i64)
+    } else {
+        TokenKind::UInt(v)
     }
 }
 
@@ -23,6 +32,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
     let mut i = 0usize;
     let mut text = String::new();
     let mut text_start = 0usize;
+    let mut interned: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
 
     let span = |s: usize, e: usize| Span {
         start: s as u32,
@@ -498,8 +508,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     if v > u64::MAX as u128 {
                         return Err(Diagnostic::new(Code::E306, "hex literal exceeds 64 bits").with_span(span(s, i)));
                     }
-                    let v = v as i128;
-                    push(&mut toks, TokenKind::Int(v), s, i);
+                    push(&mut toks, int_token(v as u64), s, i);
                     continue;
                 }
                 if c == '0' && matches!(bytes.get(i + 1), Some(b'b') | Some(b'B')) {
@@ -520,8 +529,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     if v > u64::MAX as u128 {
                         return Err(Diagnostic::new(Code::E306, "binary literal exceeds 64 bits").with_span(span(s, i)));
                     }
-                    let v = v as i128;
-                    push(&mut toks, TokenKind::Int(v), s, i);
+                    push(&mut toks, int_token(v as u64), s, i);
                     continue;
                 }
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
@@ -562,13 +570,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     push(&mut toks, TokenKind::Float(v), s, i);
                 } else {
                     let raw = clean_digits(&src[s..i]);
+                    // i128 parse keeps the E108/E306 split at the old i128/u64 thresholds.
                     let v: i128 = raw.parse().map_err(|_| {
                         Diagnostic::new(Code::E108, "bad int literal").with_span(span(s, i))
                     })?;
                     if v > u64::MAX as i128 {
                         return Err(Diagnostic::new(Code::E306, "integer literal exceeds 64 bits").with_span(span(s, i)));
                     }
-                    push(&mut toks, TokenKind::Int(v), s, i);
+                    push(&mut toks, int_token(v as u64), s, i);
                 }
             }
             'A'..='Z' | 'a'..='z' | '_' => {
@@ -581,7 +590,17 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 let word = &src[s..i];
                 match keyword(word) {
                     Some(k) => push(&mut toks, k, s, i),
-                    None => push(&mut toks, TokenKind::Ident(word.to_string()), s, i),
+                    None => {
+                        let ident: Arc<str> = match interned.get(word) {
+                            Some(existing) => existing.clone(),
+                            None => {
+                                let fresh: Arc<str> = Arc::from(word);
+                                interned.insert(fresh.clone());
+                                fresh
+                            }
+                        };
+                        push(&mut toks, TokenKind::Ident(ident), s, i);
+                    }
                 }
             }
             _ => {
@@ -613,4 +632,27 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
     }
     push(&mut toks, TokenKind::Eof, src.len(), src.len());
     Ok(toks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ident_at(toks: &[Token], index: usize) -> Arc<str> {
+        match &toks[index].kind {
+            TokenKind::Ident(s) => s.clone(),
+            other => panic!("expected ident at {index}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repeated_idents_share_one_allocation() {
+        let toks = lex("alpha beta alpha gamma beta alpha").unwrap();
+        assert!(Arc::ptr_eq(&ident_at(&toks, 0), &ident_at(&toks, 2)));
+        assert!(Arc::ptr_eq(&ident_at(&toks, 0), &ident_at(&toks, 5)));
+        assert!(Arc::ptr_eq(&ident_at(&toks, 1), &ident_at(&toks, 4)));
+        assert!(!Arc::ptr_eq(&ident_at(&toks, 0), &ident_at(&toks, 1)));
+        assert_eq!(toks[3].span.start, 17);
+        assert_eq!(toks[3].span.end, 22);
+    }
 }

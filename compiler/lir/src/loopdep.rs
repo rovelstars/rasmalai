@@ -1,10 +1,10 @@
 use crate::bce::{
-    AffineForm, AliasClasses, CleanCache, CountedLoop, analyze_counted, external_preds, idx_affine,
-    iv_range, loop_latches, nest_has_exits,
+    AffineForm, AliasClasses, CleanCache, CountedLoop, DefMap, analyze_counted_with_defmap,
+    external_pred_single, idx_affine_with_defmap, iv_range, loop_latches_count,
+    nest_has_exits_slice,
 };
 use crate::instr::*;
 use crate::licm::{BlockSet, DominatorTree, compute_dominators, find_natural_loops};
-use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_NEST_DEPTH: usize = 3;
 pub const MAX_ACCESS_PAIRS: usize = 16;
@@ -39,7 +39,7 @@ pub struct NestFacts {
     pub innermost_header: BlockId,
     pub ivs: Vec<Local>,
     pub headers: Vec<BlockId>,
-    pub blocks: Vec<BlockSet>,
+    pub blocks: Vec<std::sync::Arc<BlockSet>>,
     pub bounds: Vec<(i128, i128)>,
     pub accesses: Vec<AccessFact>,
     pub dependences: Vec<Dependence>,
@@ -104,9 +104,9 @@ fn range_scale(r: Range, k: i128) -> Option<Range> {
     }
 }
 
-fn range_of_iv(bounds: &[Option<Range>], ivs: &[Local], iv: Local) -> Option<Range> {
+fn range_of_iv(bounds: &[(i128, i128)], ivs: &[Local], iv: Local) -> Option<Range> {
     let pos = ivs.iter().position(|v| *v == iv)?;
-    bounds.get(pos).copied().flatten()
+    bounds.get(pos).map(|(lo, hi)| Range { lo: *lo, hi: *hi })
 }
 
 enum PairVerdict {
@@ -124,7 +124,7 @@ fn solve_pair(
     src: &AffineForm,
     dst: &AffineForm,
     ivs: &[Local],
-    bounds: &[Option<Range>],
+    bounds: &[(i128, i128)],
 ) -> PairVerdict {
     if src.coeffs.is_empty() && dst.coeffs.is_empty() {
         if src.c0 == dst.c0 {
@@ -138,28 +138,28 @@ fn solve_pair(
     };
     let mut g: i128 = 0;
     for v in ivs {
-        g = gcd_i128(g, src.coeffs.get(v).copied().unwrap_or(0));
-        g = gcd_i128(g, dst.coeffs.get(v).copied().unwrap_or(0));
+        g = gcd_i128(g, src.get(*v).unwrap_or(0));
+        g = gcd_i128(g, dst.get(*v).unwrap_or(0));
     }
     if g != 0 && rhs % g != 0 {
         return PairVerdict::Independent;
     }
-    let mut eq: BTreeSet<usize> = BTreeSet::new();
+    let mut eq = [false; MAX_NEST_DEPTH];
     for (k, v) in ivs.iter().enumerate() {
-        let a = src.coeffs.get(v).copied().unwrap_or(0);
-        let b = dst.coeffs.get(v).copied().unwrap_or(0);
+        let a = src.get(*v).unwrap_or(0);
+        let b = dst.get(*v).unwrap_or(0);
         if a == 0 && b == 0 {
-            eq.insert(k);
+            eq[k] = true;
         }
     }
     loop {
         let mut grown = false;
         for (k, v) in ivs.iter().enumerate() {
-            if eq.contains(&k) {
+            if eq[k] {
                 continue;
             }
-            let a = src.coeffs.get(v).copied().unwrap_or(0);
-            let b = dst.coeffs.get(v).copied().unwrap_or(0);
+            let a = src.get(*v).unwrap_or(0);
+            let b = dst.get(*v).unwrap_or(0);
             if a != b || a == 0 {
                 continue;
             }
@@ -167,7 +167,7 @@ fn solve_pair(
                 level_diff(src, dst, ivs, bounds, k, &eq, rhs),
                 LevelOutcome::Diff(0, 0)
             ) {
-                eq.insert(k);
+                eq[k] = true;
                 grown = true;
             }
         }
@@ -177,12 +177,12 @@ fn solve_pair(
     }
     let mut dirs = Vec::with_capacity(ivs.len());
     for (k, v) in ivs.iter().enumerate() {
-        if eq.contains(&k) {
+        if eq[k] {
             dirs.push(Dir::Eq);
             continue;
         }
-        let a = src.coeffs.get(v).copied().unwrap_or(0);
-        let b = dst.coeffs.get(v).copied().unwrap_or(0);
+        let a = src.get(*v).unwrap_or(0);
+        let b = dst.get(*v).unwrap_or(0);
         if a != b {
             dirs.push(Dir::Star);
             continue;
@@ -203,12 +203,12 @@ fn level_diff(
     src: &AffineForm,
     dst: &AffineForm,
     ivs: &[Local],
-    bounds: &[Option<Range>],
+    bounds: &[(i128, i128)],
     k: usize,
-    eq: &BTreeSet<usize>,
+    eq: &[bool],
     rhs: i128,
 ) -> LevelOutcome {
-    let c = src.coeffs.get(&ivs[k]).copied().unwrap_or(0);
+    let c = src.get(ivs[k]).unwrap_or(0);
     if c == 0 {
         return LevelOutcome::Unknown;
     }
@@ -217,8 +217,8 @@ fn level_diff(
         if j == k {
             continue;
         }
-        let a = src.coeffs.get(v).copied().unwrap_or(0);
-        let b = dst.coeffs.get(v).copied().unwrap_or(0);
+        let a = src.get(*v).unwrap_or(0);
+        let b = dst.get(*v).unwrap_or(0);
         if a == 0 && b == 0 {
             continue;
         }
@@ -226,7 +226,7 @@ fn level_diff(
             Some(r) => r,
             None => return LevelOutcome::Unknown,
         };
-        let part = if eq.contains(&j) {
+        let part = if eq[j] {
             match range_scale(r, a.checked_sub(b).unwrap_or(0)) {
                 Some(p) => p,
                 None => return LevelOutcome::Unknown,
@@ -282,9 +282,9 @@ fn level_diff(
     LevelOutcome::Diff(lo, hi)
 }
 
-fn union_has_banned(func: &Function, union_blocks: &BTreeSet<BlockId>) -> bool {
-    for b in union_blocks {
-        let block = match func.blocks.get(*b) {
+fn union_has_banned(func: &Function, union_blocks: &BlockSet) -> bool {
+    for b in union_blocks.iter() {
+        let block = match func.blocks.get(b) {
             Some(x) => x,
             None => return true,
         };
@@ -294,7 +294,7 @@ fn union_has_banned(func: &Function, union_blocks: &BTreeSet<BlockId>) -> bool {
                 return;
             }
             match ins {
-                Instr::Call { .. } | Instr::ArrayPush { .. } | Instr::ArrayPop { .. } => {
+                Instr::Call(_) | Instr::ArrayPush { .. } | Instr::ArrayPop { .. } => {
                     banned = true;
                 }
                 Instr::Arith {
@@ -315,43 +315,51 @@ fn union_has_banned(func: &Function, union_blocks: &BTreeSet<BlockId>) -> bool {
 }
 
 fn single_br_pred(func: &Function, header: BlockId, blocks: &BlockSet) -> bool {
-    let externals = external_preds(func, header, &blocks.to_btree_set());
-    if externals.len() != 1 {
+    let Some(pred) = external_pred_single(func, header, blocks) else {
         return false;
-    }
-    matches!(func.blocks.get(externals[0]).map(|b| &b.term), Some(Terminator::Br(t)) if *t == header)
+    };
+    matches!(func.blocks.get(pred).map(|b| &b.term), Some(Terminator::Br(t)) if *t == header)
 }
 
 fn analyze_nest(
     func: &Function,
     dom: &DominatorTree,
     nest: &[&CountedLoop],
-    fresh: &BTreeMap<Local, Local>,
+    fresh: &[Option<Local>],
+    defs: &DefMap,
+    classes: &AliasClasses,
+    clean_cache: &mut CleanCache,
 ) -> Option<NestFacts> {
     if nest.is_empty() || nest.len() > MAX_NEST_DEPTH {
         return None;
     }
-    let defs = crate::bce::DefMap::build(func);
-    let classes = AliasClasses::build(func);
-    let mut clean_cache = CleanCache::new();
-    let mut sizes: Vec<usize> = nest.iter().map(|l| l.blocks.len()).collect();
-    sizes.sort_by(|a, b| b.cmp(a));
-    for w in sizes.windows(2) {
+    let mut sizes = [0usize; MAX_NEST_DEPTH];
+    for (i, l) in nest.iter().enumerate() {
+        sizes[i] = l.blocks.len();
+    }
+    sizes[..nest.len()].sort_by(|a, b| b.cmp(a));
+    for w in sizes[..nest.len()].windows(2) {
         if w[0] <= w[1] {
             return None;
         }
     }
-    let union_blocks: BTreeSet<BlockId> =
-        nest.iter().flat_map(|l| l.blocks.iter()).collect();
-    let headers: BTreeSet<BlockId> = nest.iter().map(|l| l.header).collect();
-    if nest_has_exits(func, &union_blocks, &headers) {
+    let mut union_blocks: BlockSet = (*nest[0].blocks).clone();
+    for l in &nest[1..] {
+        union_blocks.union_with(&l.blocks);
+    }
+    let mut header_ids = [0; MAX_NEST_DEPTH];
+    for (i, l) in nest.iter().enumerate() {
+        header_ids[i] = l.header;
+    }
+    let header_ids = &header_ids[..nest.len()];
+    if nest_has_exits_slice(func, &union_blocks, header_ids) {
         return None;
     }
     if union_has_banned(func, &union_blocks) {
         return None;
     }
     for l in nest {
-        if loop_latches(func, &l.blocks.to_btree_set(), l.header).len() != 1 {
+        if loop_latches_count(func, &l.blocks, l.header) != 1 {
             return None;
         }
     }
@@ -364,15 +372,9 @@ fn analyze_nest(
         .iter()
         .map(|v| iv_range(nest, *v))
         .collect::<Option<Vec<_>>>()?;
-    let opt_bounds: Vec<Option<Range>> = exact_bounds
-        .iter()
-        .map(|(lo, hi)| Some(Range { lo: *lo, hi: *hi }))
-        .collect();
-    let mut ordered_blocks: Vec<BlockId> = union_blocks.iter().copied().collect();
-    ordered_blocks.sort();
     let mut accesses: Vec<AccessFact> = Vec::new();
-    for b in ordered_blocks {
-        if headers.contains(&b) {
+    for b in union_blocks.iter() {
+        if header_ids.contains(&b) {
             let block = match func.blocks.get(b) {
                 Some(x) => x,
                 None => return None,
@@ -401,14 +403,14 @@ fn analyze_nest(
             {
                 return None;
             }
-            let form = idx_affine(func, nest, dom, b, ii, idx, 0)?;
-            for v in form.coeffs.keys() {
+            let form = idx_affine_with_defmap(func, defs, nest, dom, b, ii, idx, 0)?;
+            for (v, _) in &form.coeffs {
                 if !ivs.contains(v) {
                     return None;
                 }
             }
             for l in nest.iter() {
-                if form.coeffs.contains_key(&l.iv)
+                if form.get(l.iv).is_some()
                     && !clean_cache.reachable(func, l.header, l.then_bb, l.iv, b, ii)
                 {
                     return None;
@@ -425,35 +427,44 @@ fn analyze_nest(
             });
         }
     }
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let alias_pair = |i: usize, j: usize| {
+        classes.same_class(accesses[i].arr, accesses[j].arr)
+            || match (fresh.get(accesses[i].arr as usize).copied().flatten(), fresh.get(accesses[j].arr as usize).copied().flatten()) {
+                (Some(ra), Some(rb)) => ra == rb,
+                _ => true,
+            }
+    };
+    let mut pair_count = 0usize;
     for i in 0..accesses.len() {
         for j in i..accesses.len() {
             if !accesses[i].is_write && !accesses[j].is_write {
                 continue;
             }
-            let alias = classes.same_class(accesses[i].arr, accesses[j].arr)
-                || match (fresh.get(&accesses[i].arr), fresh.get(&accesses[j].arr)) {
-                    (Some(ra), Some(rb)) => ra == rb,
-                    _ => true,
-                };
-            if !alias {
-                continue;
+            if alias_pair(i, j) {
+                pair_count += 1;
             }
-            pairs.push((i, j));
         }
     }
-    if pairs.len() > MAX_ACCESS_PAIRS {
+    if pair_count > MAX_ACCESS_PAIRS {
         return None;
     }
     let mut dependences: Vec<Dependence> = Vec::new();
-    for (i, j) in pairs {
-        match solve_pair(&accesses[i].form, &accesses[j].form, &ivs, &opt_bounds) {
-            PairVerdict::Independent => {}
-            PairVerdict::Dependent(dirs) => dependences.push(Dependence {
-                src: i,
-                dst: j,
-                dirs,
-            }),
+    for i in 0..accesses.len() {
+        for j in i..accesses.len() {
+            if !accesses[i].is_write && !accesses[j].is_write {
+                continue;
+            }
+            if !alias_pair(i, j) {
+                continue;
+            }
+            match solve_pair(&accesses[i].form, &accesses[j].form, &ivs, &exact_bounds) {
+                PairVerdict::Independent => {}
+                PairVerdict::Dependent(dirs) => dependences.push(Dependence {
+                    src: i,
+                    dst: j,
+                    dirs,
+                }),
+            }
         }
     }
     Some(NestFacts {
@@ -478,29 +489,53 @@ pub fn analyze_function_with_facts(
     dom: &DominatorTree,
     loops: &[crate::licm::NaturalLoop],
 ) -> Vec<NestFacts> {
+    if loops.is_empty() {
+        return Vec::new();
+    }
+    let defs = DefMap::build(func);
     let mut counted: Vec<CountedLoop> = loops
         .iter()
-        .filter_map(|lp| analyze_counted(func, lp))
+        .filter_map(|lp| analyze_counted_with_defmap(func, &defs, lp))
         .collect();
     counted.sort_by_key(|l| l.header);
     let fresh = crate::escape::fresh_array_roots(func);
     let mut out: Vec<NestFacts> = Vec::new();
-    for inner in &counted {
-        let mut nest: Vec<&CountedLoop> = counted
-            .iter()
-            .filter(|o| o.blocks.is_superset(&inner.blocks))
-            .collect();
-        nest.sort_by(|a, b| {
-            b.blocks
-                .len()
-                .cmp(&a.blocks.len())
-                .then(a.header.cmp(&b.header))
-        });
-        if nest.last().map(|l| l.header) != Some(inner.header) {
-            continue;
-        }
-        if let Some(facts) = analyze_nest(func, dom, &nest, &fresh) {
-            out.push(facts);
+    if !counted.is_empty() {
+        let classes = AliasClasses::build(func);
+        let mut clean_cache = CleanCache::new();
+        for inner in &counted {
+            let mut nest_buf: [&CountedLoop; MAX_NEST_DEPTH] = [inner; MAX_NEST_DEPTH];
+            let mut nest_len = 0usize;
+            let mut overflow = false;
+            for o in &counted {
+                if !o.blocks.is_superset(&inner.blocks) {
+                    continue;
+                }
+                if nest_len == MAX_NEST_DEPTH {
+                    overflow = true;
+                    break;
+                }
+                nest_buf[nest_len] = o;
+                nest_len += 1;
+            }
+            if overflow {
+                continue;
+            }
+            let nest = &mut nest_buf[..nest_len];
+            nest.sort_by(|a, b| {
+                b.blocks
+                    .len()
+                    .cmp(&a.blocks.len())
+                    .then(a.header.cmp(&b.header))
+            });
+            if nest.last().map(|l| l.header) != Some(inner.header) {
+                continue;
+            }
+            if let Some(facts) =
+                analyze_nest(func, dom, nest, &fresh, &defs, &classes, &mut clean_cache)
+            {
+                out.push(facts);
+            }
         }
     }
     out.sort_by_key(|f| f.innermost_header);
@@ -515,9 +550,11 @@ pub fn permutation_valid(facts: &NestFacts, perm: &[usize]) -> bool {
     if perm.len() != facts.ivs.len() {
         return false;
     }
-    let mut seen: Vec<usize> = perm.to_vec();
-    seen.sort();
-    if seen != (0..facts.ivs.len()).collect::<Vec<_>>() {
+    if perm
+        .iter()
+        .enumerate()
+        .any(|(i, &p)| p >= perm.len() || perm[..i].contains(&p))
+    {
         return false;
     }
     for dep in &facts.dependences {
@@ -537,6 +574,14 @@ pub fn interchange_valid(facts: &NestFacts, a: usize, b: usize) -> bool {
     if a >= facts.ivs.len() || b >= facts.ivs.len() {
         return false;
     }
+    if facts.ivs.len() <= MAX_NEST_DEPTH {
+        let mut perm = [0usize; MAX_NEST_DEPTH];
+        for (i, p) in perm[..facts.ivs.len()].iter_mut().enumerate() {
+            *p = i;
+        }
+        perm.swap(a, b);
+        return permutation_valid(facts, &perm[..facts.ivs.len()]);
+    }
     let mut perm: Vec<usize> = (0..facts.ivs.len()).collect();
     perm.swap(a, b);
     permutation_valid(facts, &perm)
@@ -552,7 +597,7 @@ mod tests {
         module
             .functions
             .iter()
-            .find(|f| f.name == entry)
+            .find(|f| &*f.name == entry)
             .expect("entry")
             .clone()
     }

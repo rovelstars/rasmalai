@@ -122,6 +122,162 @@ fn build_key(
     frontend::cache::fingerprint_hex(&parts)
 }
 
+fn fingerprint_inputs_path(stamp: &std::path::Path) -> std::path::PathBuf {
+    let stem = stamp
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = match stem.strip_suffix(".fingerprint") {
+        Some(base) => format!("{base}.fingerprint-inputs"),
+        None => format!("{stem}.fingerprint-inputs"),
+    };
+    match stamp.parent() {
+        Some(parent) => parent.join(name),
+        None => std::path::PathBuf::from(name),
+    }
+}
+
+fn read_fingerprint_inputs(path: &std::path::Path) -> Option<(String, Vec<std::path::PathBuf>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "rnx-fingerprint-inputs v1" {
+        return None;
+    }
+    let key = lines.next()?.strip_prefix("key=")?.to_string();
+    if key.is_empty() || key.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let mut bundled = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        bundled.push(std::path::PathBuf::from(line.strip_prefix("bundled=")?));
+    }
+    Some((key, bundled))
+}
+
+fn write_fingerprint_inputs(
+    path: &std::path::Path,
+    key: &str,
+    bundled: &[std::path::PathBuf],
+) -> bool {
+    if bundled
+        .iter()
+        .any(|p| p.to_string_lossy().chars().any(|c| c == '\n' || c == '\r'))
+    {
+        return false;
+    }
+    let mut text = String::from("rnx-fingerprint-inputs v1\n");
+    text.push_str(&format!("key={key}\n"));
+    for item in bundled {
+        text.push_str(&format!("bundled={}\n", item.display()));
+    }
+    std::fs::write(path, text).is_ok()
+}
+
+fn early_fresh_path(
+    input: &str,
+    root: &std::path::Path,
+    entry: &str,
+    release: bool,
+    opt_level: u8,
+    target_triple: Option<&str>,
+    debug: bool,
+    jobs: usize,
+    memory_cap: u64,
+    prefer: frontend::native::NativePrefer,
+    bench_harness: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    let loaded = match target_triple {
+        Some(triple) => frontend::project::load_manifest_for_triple(root, Some(triple))
+            .or_else(|_| frontend::project::load_manifest(root)),
+        None => frontend::project::load_manifest(root),
+    };
+    let manifest = loaded.ok()?;
+    let project_targets = match &manifest {
+        Some(m) => m
+            .project
+            .as_ref()
+            .map(|cfg| cfg.targets.clone())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let selected = sysroot::target::select_target(target_triple, &project_targets).ok()?;
+    let compile_target_owned = (target_triple.is_some() || !project_targets.is_empty())
+        .then(|| selected.triple.clone());
+    let host = linker::host_triple().0;
+    if selected.triple != host {
+        let pinned = frontend::deplock::ProjectDepLock::load(root)
+            .ok()
+            .flatten()
+            .and_then(|lock| lock.sysroots.get(&selected.triple).cloned())
+            .is_some();
+        let local = frontend::sysroot::configured_root().is_some()
+            || pinned
+            || sysroot::store::Store::default_store()
+                .current(&selected.triple)
+                .is_some();
+        if !local {
+            return None;
+        }
+    }
+    let resolved_pack = super::resolve_target_pack(root, &selected, &host).ok()?;
+    let resolved_runtime = super::resolve_runtime(resolved_pack.as_ref()).ok()?;
+    let runtime_abi = resolved_pack
+        .as_ref()
+        .and_then(|pack| pack.pack.as_ref())
+        .map(|pack| pack.manifest.runtime.abi)
+        .unwrap_or(runtime::archive::ABI);
+    let out_path = default_out_path(
+        input,
+        root,
+        release,
+        if selected.object == sysroot::target::ObjectFormat::Wasm {
+            ".wasm"
+        } else {
+            ""
+        },
+        bench_harness.is_some(),
+    );
+    if !out_path.is_file() {
+        return None;
+    }
+    let stamp = match out_path.file_name().map(|s| s.to_string_lossy().into_owned()) {
+        Some(stem) => out_path.with_file_name(format!("{stem}.fingerprint")),
+        None => out_path.with_file_name(".fingerprint"),
+    };
+    let inputs_path = fingerprint_inputs_path(&stamp);
+    let (recorded_key, bundled) = read_fingerprint_inputs(&inputs_path)?;
+    let stamp_key = std::fs::read_to_string(&stamp).ok()?;
+    if stamp_key.trim() != recorded_key {
+        return None;
+    }
+    let key = build_key(
+        input,
+        root,
+        entry,
+        release,
+        opt_level,
+        compile_target_owned.as_deref(),
+        debug,
+        jobs,
+        memory_cap,
+        prefer,
+        &bundled,
+        resolved_pack
+            .as_ref()
+            .and_then(|pack| pack.digest.as_deref()),
+        &resolved_runtime.sha256,
+        runtime_abi,
+        bench_harness,
+    );
+    if key != recorded_key {
+        return None;
+    }
+    Some(out_path)
+}
+
 fn project_name_invalid(name: &str) -> bool {
     if name.is_empty() || name.contains("..") || name.contains('\\') {
         return true;
@@ -139,7 +295,7 @@ fn validate_project_name(root: &std::path::Path) {
     let name = frontend::project::load_manifest(root)
         .ok()
         .flatten()
-        .and_then(|m| m.project.map(|p| p.name));
+        .and_then(|m| m.project.map(|p| p.name.clone()));
     if let Some(name) = name
         && project_name_invalid(&name)
     {
@@ -164,7 +320,7 @@ fn default_out_path(
     let stem = frontend::project::load_manifest(root)
         .ok()
         .flatten()
-        .and_then(|m| m.project.map(|p| p.name))
+        .and_then(|m| m.project.map(|p| p.name.clone()))
         .map(|n| cli::sanitize_lib_name(&n))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
@@ -257,6 +413,10 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 eprintln!("error: --fix cannot be combined with --deny-perf-lints for P201 (run `build --fix` first, then `build --deny-perf-lints`)");
                 std::process::exit(2);
             }
+            if fix && deny.denies("P203") {
+                eprintln!("error: --fix cannot be combined with --deny-perf-lints for P203 (run `build --fix` first, then `build --deny-perf-lints`)");
+                std::process::exit(2);
+            }
             let show_notes = show_perf_notes || env_flag_enabled("RNX_SHOW_PERF_NOTES");
             let mut target = cli::resolve_scope_target(path.as_deref(), package.as_deref())
                 .unwrap_or_else(|e| {
@@ -276,6 +436,12 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             let root = project_root_for(&input);
             let scope_root = target.scope_root.clone().unwrap_or_else(|| root.clone());
             validate_project_name(&root);
+            frontend::cache::register_project_root(
+                &frontend::cache::global_cache_dir(),
+                &root,
+                None,
+                frontend::cache::unix_now_secs(),
+            );
             if verbose {
                 eprintln!("rnx: building {input} ({})", if release { "release" } else { "debug" });
                 eprintln!(
@@ -286,20 +452,66 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 );
             }
             let jobs_resolved = cli::resolve_jobs(jobs);
-            let mut shared_graph = if !fix {
+            if !lib
+                && !emit_obj
+                && !fix
+                && deny.is_empty()
+                && !show_notes
+                && scope_root == root
+                && !expand_macros
+                && !time_passes
+                && trace.is_none()
+                && let Some(fresh) = early_fresh_path(
+                    &input,
+                    &root,
+                    &entry,
+                    release,
+                    opt_level,
+                    target_triple.as_deref(),
+                    debug,
+                    jobs_resolved,
+                    cli::resolve_memory_cap(memory_cap),
+                    prefer,
+                    bench_harness.as_deref(),
+                )
+            {
+                if locked {
+                    let locked_ok = match &target.scope_root {
+                        Some(locked_root) => cli::enforce_locked_at_with(locked_root, prefer),
+                        None => Err(cli::missing_lock()),
+                    };
+                    if let Err(e) = locked_ok {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+                println!("artifact: {} (fresh)", fresh.display());
+                super::cache::auto_gc_at_completion(
+                    &frontend::cache::global_cache_dir(),
+                    std::slice::from_ref(&root),
+                );
+                return;
+            }
+            let mut shared_graph = Some(if bench_harness.is_some() {
+                let keep = cli::harness_prelude_keep();
+                frontend::modules::ModuleGraph::build_collecting_parallel_with_keep(
+                    std::path::Path::new(&input),
+                    jobs_resolved.max(1),
+                    &keep,
+                )
+            } else {
                 frontend::modules::ModuleGraph::build_collecting_parallel(
                     std::path::Path::new(&input),
                     jobs_resolved.max(1),
                 )
-                .ok()
-            } else {
-                None
-            };
+            });
             let security_issues = match &shared_graph {
-                Some(graph) => {
+                Some(Ok(graph)) => {
                     frontend::security::verify_entry_with_graph(std::path::Path::new(&input), graph)
                 }
-                None => frontend::security::verify_entry(std::path::Path::new(&input)),
+                // A failed graph build yields no security issues, matching
+                // verify_entry, which returns empty when its graph fails.
+                _ => Vec::new(),
             };
             if !security_issues.is_empty() {
                 eprint!("{}", cli::report::render_security_issues(&security_issues));
@@ -331,21 +543,22 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             let object_coff = selected_target.object == sysroot::target::ObjectFormat::Coff;
             let object_macho = selected_target.object == sysroot::target::ObjectFormat::MachO;
             let object_wasm = selected_target.object == sysroot::target::ObjectFormat::Wasm;
+            let freestanding_none = selected_target.os == TargetOs::None;
             let imported_packages = match &shared_graph {
-                Some(graph) => cli::imported_rust_configs_with_graphs(
+                Some(Ok(graph)) => cli::imported_rust_configs_with_graphs(
                     &[std::path::PathBuf::from(&input)],
                     jobs_resolved,
                     std::slice::from_ref(graph),
                 ),
-                None => cli::imported_rust_configs(
+                _ => cli::imported_rust_configs(
                     &[std::path::PathBuf::from(&input)],
                     jobs_resolved,
                 ),
             };
             let lto_enabled = {
                 use frontend::rustdep::graph::requests_from_config;
-                use frontend::rustdep::toolchain::{detect_toolchain, llvm_compatible};
-                let mut configs: Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> =
+                use frontend::rustdep::toolchain::llvm_compatible;
+                let mut configs: Vec<(std::path::PathBuf, std::sync::Arc<frontend::project::ProjectConfig>)> =
                     match frontend::project::load_manifest(&scope_root).ok().flatten() {
                         Some(m) => match &m.workspace {
                             Some(ws) => frontend::project::resolve_workspace_members(&scope_root, ws)
@@ -356,7 +569,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         },
                         None => Vec::new(),
                     };
-                configs.extend(imported_packages.iter().map(|(dir, cfg)| (dir.clone(), cfg.clone())));
+                configs.extend(imported_packages.iter().map(|(dir, cfg)| (dir.clone(), std::sync::Arc::new(cfg.clone()))));
                 let has_rust = configs.iter().any(|(root, cfg)| !requests_from_config(cfg, root).is_empty());
                 release
                     && resolved.lto() != frontend::rustdep::bridge::LtoMode::Off
@@ -365,7 +578,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     && !object_coff
                     && !object_macho
                     && has_rust
-                    && detect_toolchain()
+                    && cli::detect_toolchain_cached()
                         .map(|toolchain| llvm_compatible(&toolchain.llvm, llvm::LLVM_VERSION_TRIPLET))
                         .unwrap_or(false)
             };
@@ -383,7 +596,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 && selected_target.os == TargetOs::Linux)
                 || object_coff
                 || object_macho
-                || object_wasm;
+                || object_wasm
+                || freestanding_none;
             if cross && !host_linkable_musl && !native_cross && !emit_obj {
                 eprintln!(
                     "{}",
@@ -454,12 +668,14 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 jobs: cli::resolve_jobs(jobs),
                 memory_cap: cli::resolve_memory_cap(memory_cap),
                 expand_macros,
+                perf_scan: fix || show_notes || deny.denies("P202") || deny.denies("P203"),
                 bench_harness,
             };
             if verbose {
                 eprintln!("rnx: jobs={} memory-cap={} bytes", cfg.jobs, cfg.memory_cap);
             }
             if fix {
+                drop(shared_graph.take());
                 let req = cli::fix::FixRequest {
                     input: input.clone(),
                     root: root.clone(),
@@ -535,13 +751,18 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         std::process::exit(1);
                     }
                     println!("artifact: {}", obj_path.display());
+                    super::cache::auto_gc_at_completion(
+                        &frontend::cache::global_cache_dir(),
+                        std::slice::from_ref(&root),
+                    );
                     return;
                 }
                 let out_path = profile_artifact(&root, release, &format!("lib{}.a", built.package));
-                if let Err(e) = linker::bundle_static_library(
+                if let Err(e) = linker::bundle_static_library_with_seeds(
                     &built.object,
                     &runtime::archive::BYTES,
                     std::path::Path::new(&out_path),
+                    &["rnx_init", "rnx_last_error"],
                 ) {
                     eprintln!("error: {e}");
                     std::process::exit(1);
@@ -552,12 +773,16 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     std::process::exit(1);
                 }
                 println!("artifact: {}", out_path.display());
+                super::cache::auto_gc_at_completion(
+                    &frontend::cache::global_cache_dir(),
+                    std::slice::from_ref(&root),
+                );
                 return;
             }
             if emit_obj && !lib {
                 let theme = diagnostics::theme::AuraTheme::active();
                 let bytes = match match shared_graph.take() {
-                    Some(graph) => cli::build_files_cfg_with_graph_failure(
+                    Some(graph) => cli::build_files_cfg_with_graph_result_failure(
                         graph,
                         &input,
                         &entry,
@@ -594,6 +819,10 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     std::process::exit(1);
                 }
                 println!("artifact: {}", obj_path.display());
+                super::cache::auto_gc_at_completion(
+                    &frontend::cache::global_cache_dir(),
+                    std::slice::from_ref(&root),
+                );
                 return;
             }
             let wall = std::time::Instant::now();
@@ -620,7 +849,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 })
             });
             let built_result = match shared_graph.take() {
-                Some(graph) => cli::build_files_staged_cfg_with_graph_failure(
+                Some(graph) => cli::build_files_staged_cfg_with_graph_result_failure(
                     graph,
                     &input,
                     &entry,
@@ -710,7 +939,8 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
             }
             declared_system_libs.sort();
             declared_system_libs.dedup();
-            let link_plan = match frontend::native::resolve_native_links_with(&scope_root, prefer, &built.native_libs, &imported_packages) {
+            let imported_links: Vec<(std::path::PathBuf, std::sync::Arc<frontend::project::ProjectConfig>)> = imported_packages.iter().map(|(dir, cfg)| (dir.clone(), std::sync::Arc::new(cfg.clone()))).collect();
+            let link_plan = match frontend::native::resolve_native_links_with(&scope_root, prefer, &built.native_libs, &imported_links) {
                 Ok(plan) => plan,
                 Err(e) => {
                     eprintln!("{e}");
@@ -740,12 +970,18 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         Some(stem) => path.with_file_name(format!("{stem}.fingerprint")),
                         None => path.with_file_name(".fingerprint"),
                     };
+                    let inputs_path = fingerprint_inputs_path(&stamp);
                     let fresh = std::fs::read_to_string(&stamp).map(|s| s.trim() == key).unwrap_or(false);
                     if fresh && path.is_file() {
+                        let _ = write_fingerprint_inputs(&inputs_path, &key, &bundled_paths);
                         println!("artifact: {} (fresh)", path.display());
+                        super::cache::auto_gc_at_completion(
+                            &frontend::cache::global_cache_dir(),
+                            std::slice::from_ref(&root),
+                        );
                         return;
                     }
-                    (path.display().to_string(), Some((stamp, key)))
+                    (path.display().to_string(), Some((stamp, inputs_path, key)))
             };
             let target = linker::TargetTriple(effective.to_string());
             let link_start = std::time::Instant::now();
@@ -753,10 +989,10 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 use frontend::rustdep::artifact::build_bridge;
                 use frontend::rustdep::bridge::{BridgeInputs, BridgeProfile, LtoMode, bridge_cache_key};
                 use frontend::rustdep::graph::{requests_from_config, requests_from_configs, verify_rust_graph};
-                use frontend::rustdep::toolchain::{detect_toolchain, llvm_compatible, llvm_fallback_warning};
+                use frontend::rustdep::toolchain::{llvm_compatible, llvm_fallback_warning};
 
                 let manifest = frontend::project::load_manifest(&scope_root).ok().flatten();
-                let mut configs: Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> = match &manifest {
+                let mut configs: Vec<(std::path::PathBuf, std::sync::Arc<frontend::project::ProjectConfig>)> = match &manifest {
                     Some(m) => match &m.workspace {
                         Some(ws) => frontend::project::resolve_workspace_members(&scope_root, ws)
                             .ok()
@@ -766,7 +1002,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     },
                     None => Vec::new(),
                 };
-                configs.extend(imported_packages.iter().map(|(dir, cfg)| (dir.clone(), cfg.clone())));
+                configs.extend(imported_packages.iter().map(|(dir, cfg)| (dir.clone(), std::sync::Arc::new(cfg.clone()))));
                 let has_rust = configs.iter().any(|(root, cfg)| !requests_from_config(cfg, root).is_empty());
                 if !has_rust {
                     None
@@ -778,7 +1014,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             verify_rust_graph(cfg, root, graph)?;
                         }
                         let entries: Vec<(&std::path::Path, &frontend::project::ProjectConfig)> =
-                            configs.iter().map(|(root, cfg)| (root.as_path(), cfg)).collect();
+                            configs.iter().map(|(root, cfg)| (root.as_path(), &**cfg)).collect();
                         let requests = requests_from_configs(&entries);
                         let host = frontend::rustdep::bridge_targets::canonical_target(
                             &frontend::native::host_triple(),
@@ -810,7 +1046,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                                 ),
                             }
                         }
-                        let toolchain = detect_toolchain()
+                        let toolchain = cli::detect_toolchain_cached()
                             .map_err(|e| diagnostics::Diagnostic::new(diagnostics::Code::E108, e))?;
                         let compatible = llvm_compatible(&toolchain.llvm, llvm::LLVM_VERSION_TRIPLET);
                         if !compatible {
@@ -898,15 +1134,15 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 && selected_target.os == TargetOs::Linux;
             let native = match native_requested {
                 Some(forced) => {
-                    if forced && !native_x86 && !native_arm && !object_coff && !object_macho && !object_wasm {
+                    if forced && !native_x86 && !native_arm && !object_coff && !object_macho && !object_wasm && !freestanding_none {
                         eprintln!("error: RNX_NATIVE_LINK=1 needs a target with a native backend");
                         std::process::exit(1);
                     }
-                    forced || native_arm || object_coff || object_macho || object_wasm
+                    forced || native_arm || object_coff || object_macho || object_wasm || freestanding_none
                 }
-                None => native_x86 || native_arm || object_coff || object_macho || object_wasm,
+                None => native_x86 || native_arm || object_coff || object_macho || object_wasm || freestanding_none,
             };
-            if native && !native_x86 && !native_arm && !object_coff && !object_macho && !object_wasm {
+            if native && !native_x86 && !native_arm && !object_coff && !object_macho && !object_wasm && !freestanding_none {
                 eprintln!("error: native link needs a target with a native backend");
                 std::process::exit(1);
             }
@@ -1005,6 +1241,24 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     selected_target.pe_subsystem(),
                 )
                 .map(|_| ())
+            } else if freestanding_none {
+                let mut inputs = user_objects;
+                inputs.push(resolved_runtime.archive_input());
+                inputs.extend(foreign_libs);
+                linker::native::native_link_fully_static_in(
+                    &inputs,
+                    std::path::Path::new(&out_path),
+                    &linker::native::StaticOpts {
+                        entry: "_start".to_string(),
+                        icf: release,
+                        target: target.0.clone(),
+                        strip: release,
+                        lib_dirs: system_lib_dirs.clone(),
+                        runpath: None,
+                    },
+                    &link_sysroot,
+                )
+                .map(|_| ())
             } else if musl {
                 let mut inputs = user_objects;
                 inputs.push(resolved_runtime.archive_input());
@@ -1039,6 +1293,9 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     let mut inputs = user_objects;
                     inputs.push(resolved_runtime.archive_input());
                     inputs.extend(foreign_libs);
+                    inputs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_libs.iter().map(|lib| linker::LinkInput::Lib(lib.clone()))));
+                    let mut lib_dirs = system_lib_dirs.clone();
+                    lib_dirs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_lib_paths.iter().cloned()));
                     let cache = link_cache();
                     linker::native::native_link_static_cached_in(
                         &inputs,
@@ -1048,7 +1305,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             icf: true,
                             target: target.0.clone(),
                             strip: true,
-                            lib_dirs: system_lib_dirs.clone(),
+                            lib_dirs,
                             runpath: Some(system_lib_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(":")),
                         },
                         &cache,
@@ -1089,6 +1346,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             inputs.push(resolved_runtime.archive_input());
                             inputs.extend(foreign_libs);
                             inputs.extend(declared_system_libs.iter().filter(|lib| !system_lib_names.contains(lib)).map(|lib| linker::LinkInput::Lib(lib.clone())));
+                            inputs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_libs.iter().map(|lib| linker::LinkInput::Lib(lib.clone()))));
                             inputs.push(linker::LinkInput::Lib("gcc_s".to_string()));
                             if rust_bridge.is_some() {
                                 linker::link_executable(&inputs, std::path::Path::new(&out_path), &target, false)
@@ -1123,6 +1381,9 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                     Some(lib_dir) => {
                         let mut dyn_libs = vec!["runtime_native".to_string()];
                         dyn_libs.extend(system_lib_names.iter().cloned());
+                        dyn_libs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_libs.iter().cloned()));
+                        let mut dyn_lib_dirs = system_lib_dirs.clone();
+                        dyn_lib_dirs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_lib_paths.iter().cloned()));
                         let mut dyn_objects = user_objects;
                         dyn_objects.extend(bundled_archives);
                         linker::link_executable_dynamic(
@@ -1131,7 +1392,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             &target,
                             &linker::DynLink {
                                 lib_dir,
-                                lib_dirs: system_lib_dirs.clone(),
+                                lib_dirs: dyn_lib_dirs,
                                 libs: dyn_libs,
                             },
                         )
@@ -1140,6 +1401,7 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         let mut inputs = user_objects;
                         inputs.push(resolved_runtime.external_input());
                         inputs.extend(foreign_libs);
+                        inputs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_libs.iter().map(|lib| linker::LinkInput::Lib(lib.clone()))));
                         linker::link_executable(&inputs, std::path::Path::new(&out_path), &target, false)
                     }
                 }
@@ -1162,9 +1424,12 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 }
                 std::process::exit(1);
             }
-            if let Some((stamp, key)) = pending_stamp {
+            if let Some((stamp, inputs_path, key)) = pending_stamp {
                 if let Err(e) = std::fs::write(&stamp, format!("{key}\n")) {
                     eprintln!("warning: cannot write {}: {e}", stamp.display());
+                }
+                if !write_fingerprint_inputs(&inputs_path, &key, &bundled_paths) {
+                    eprintln!("warning: cannot write {}", inputs_path.display());
                 }
             }
             let link_ms = link_start.elapsed().as_secs_f64() * 1000.0;
@@ -1220,6 +1485,10 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 );
                 println!("artifact: {out_path}");
             }
+            super::cache::auto_gc_at_completion(
+                &frontend::cache::global_cache_dir(),
+                std::slice::from_ref(&root),
+            );
 }
 
 #[cfg(test)]
@@ -1282,5 +1551,57 @@ mod tests {
         std::fs::write(&dep_src, "pub fn helper(): Int {\n    return 2;\n}\n").unwrap();
         let key_after = build_key(&input, &root, "Main", false, 1, None, false, 1, 0, frontend::native::NativePrefer::None, &[], None, runtime::archive::SHA256, runtime::archive::ABI, None);
         assert_ne!(key_before, key_after);
+    }
+
+    #[test]
+    fn fingerprint_inputs_round_trip_and_reject_garbage() {
+        let dir = crate::scratch::dir("build-inputs");
+        let stamp = dir.path().join("build").join("release").join("app.fingerprint");
+        let inputs = fingerprint_inputs_path(&stamp);
+        assert_eq!(
+            inputs.file_name().unwrap().to_string_lossy(),
+            "app.fingerprint-inputs"
+        );
+        std::fs::create_dir_all(inputs.parent().unwrap()).unwrap();
+        let bundled = vec![
+            std::path::PathBuf::from("/tmp/libs/liba.a"),
+            std::path::PathBuf::from("/tmp/libs/libb.a"),
+        ];
+        assert!(write_fingerprint_inputs(&inputs, "abc123", &bundled));
+        let (key, round_trip) = read_fingerprint_inputs(&inputs).unwrap();
+        assert_eq!(key, "abc123");
+        assert_eq!(round_trip, bundled);
+        std::fs::write(&inputs, "not a fingerprint inputs file\nkey=abc123\n").unwrap();
+        assert!(read_fingerprint_inputs(&inputs).is_none());
+        std::fs::write(&inputs, "rnx-fingerprint-inputs v1\nkey=\n").unwrap();
+        assert!(read_fingerprint_inputs(&inputs).is_none());
+        assert!(!write_fingerprint_inputs(
+            &inputs,
+            "abc123",
+            &[std::path::PathBuf::from("bad\npath.a")]
+        ));
+    }
+
+    #[test]
+    fn build_startup_registration_skips_temp_project_roots() {
+        let global = crate::scratch::dir("build-reg-global");
+        let temp_root = crate::scratch::dir("build-reg-project");
+        assert!(!frontend::cache::register_project_root(
+            &global,
+            &temp_root,
+            None,
+            frontend::cache::unix_now_secs(),
+        ));
+        assert!(frontend::cache::read_project_registry(&global).is_empty());
+        let real_root = std::path::Path::new("/home/someone/build-project");
+        assert!(frontend::cache::register_project_root(
+            &global,
+            real_root,
+            None,
+            1000,
+        ));
+        let records = frontend::cache::read_project_registry(&global);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].root, real_root);
     }
 }

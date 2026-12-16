@@ -96,7 +96,7 @@ pub(super) fn run_audit(
             } else {
                 print!("{text}");
             }
-            if frontend::advisory::has_hold(&findings) {
+            if registry::advisory::has_hold(&findings) {
                 std::process::exit(1);
             }
         }

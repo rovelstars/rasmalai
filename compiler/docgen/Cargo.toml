@@ -13,6 +13,7 @@ path = "src/main.rs"
 rayon = "1.12"
 diagnostics = { path = "../diagnostics" }
 frontend = { path = "../frontend" }
+registry = { path = "../registry" }
 stdlib = { path = "../stdlib" }
 
 [dev-dependencies]

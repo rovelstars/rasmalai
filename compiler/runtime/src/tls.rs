@@ -48,14 +48,13 @@ fn flush_tls(s: &mut TlsSession) -> FlushOutcome {
     }
 }
 
-pub fn flush_all_tls_writes(inner: &std::sync::Arc<Inner>) {
-    let Ok(mut sessions) = inner.sessions.lock() else {
-        return;
-    };
-    for s in sessions.values_mut() {
-        if !s.write_buf.is_empty() || s.tls_dirty {
-            let _ = flush_tls(s);
-        }
+pub(crate) fn session_needs_flush(s: &TlsSession) -> bool {
+    !s.write_buf.is_empty() || s.tls_dirty
+}
+
+pub(crate) fn flush_session_writes(s: &mut TlsSession) {
+    if session_needs_flush(s) {
+        let _ = flush_tls(s);
     }
 }
 
@@ -138,77 +137,77 @@ fn drain_plaintext(s: &mut TlsSession, max: i64) -> i64 {
 }
 
 fn try_tls(inner: &std::sync::Arc<Inner>, req: &mut Request) -> Option<i64> {
-    let mut sessions = match inner.sessions.lock() {
-        Ok(g) => g,
-        Err(_) => return Some(-1),
-    };
-    let Some(s) = sessions.get_mut(&req.handle) else { return Some(-1) };
-    if s.closed {
-        return Some(-1);
-    }
-    if s.conn.is_handshaking() {
-        match pump_handshake(s) {
-            Pump::Done => {}
-            Pump::Need => return None,
-            Pump::Fatal(msg) => {
-                s.error = msg;
-                return Some(-1);
+    match inner.with_tls_session(req.handle, |s| {
+        if s.closed {
+            return Some(-1);
+        }
+        if s.conn.is_handshaking() {
+            match pump_handshake(s) {
+                Pump::Done => {}
+                Pump::Need => return None,
+                Pump::Fatal(msg) => {
+                    s.error = msg;
+                    return Some(-1);
+                }
             }
         }
-    }
-    match req.op {
-        Op::TlsHandshake => Some(0),
-        Op::TlsRead => {
-            let n = drain_plaintext(s, req.max);
-            if n > 0 {
-                return Some(n);
-            }
-            match s.conn.read_tls(&mut s.stream) {
-                Ok(0) => Some(drain_plaintext(s, req.max)),
-                Ok(_) => {
-                    if let Err(e) = s.conn.process_new_packets() {
+        match req.op {
+            Op::TlsHandshake => Some(0),
+            Op::TlsRead => {
+                let n = drain_plaintext(s, req.max);
+                if n > 0 {
+                    return Some(n);
+                }
+                match s.conn.read_tls(&mut s.stream) {
+                    Ok(0) => Some(drain_plaintext(s, req.max)),
+                    Ok(_) => {
+                        if let Err(e) = s.conn.process_new_packets() {
+                            s.error = format!("read failed: {e}");
+                            return Some(-1);
+                        }
+                        let n = drain_plaintext(s, req.max);
+                        if n > 0 {
+                            Some(n)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+                    Err(e) => {
                         s.error = format!("read failed: {e}");
-                        return Some(-1);
-                    }
-                    let n = drain_plaintext(s, req.max);
-                    if n > 0 {
-                        Some(n)
-                    } else {
-                        None
+                        Some(-1)
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
-                Err(e) => {
-                    s.error = format!("read failed: {e}");
-                    Some(-1)
-                }
             }
-        }
-        Op::TlsWrite => loop {
-            if req.payload.is_empty() {
-                return Some(req.max);
-            }
-            let space = MAX_CHUNK.saturating_sub(s.write_buf.len());
-            if space > 0 {
-                let take = space.min(req.payload.len());
-                s.write_buf.extend_from_slice(&req.payload[..take]);
-                req.payload.drain(..take);
-                req.max += take as i64;
+            Op::TlsWrite => loop {
                 if req.payload.is_empty() {
                     return Some(req.max);
                 }
-            }
-            match flush_tls(s) {
-                FlushOutcome::Done => continue,
-                FlushOutcome::Blocked => return None,
-                FlushOutcome::Error => return Some(-1),
-            }
+                let space = MAX_CHUNK.saturating_sub(s.write_buf.len());
+                if space > 0 {
+                    let take = space.min(req.payload.len());
+                    s.write_buf.extend_from_slice(&req.payload[..take]);
+                    req.payload.drain(..take);
+                    req.max += take as i64;
+                    if req.payload.is_empty() {
+                        return Some(req.max);
+                    }
+                }
+                match flush_tls(s) {
+                    FlushOutcome::Done => continue,
+                    FlushOutcome::Blocked => return None,
+                    FlushOutcome::Error => return Some(-1),
+                }
+            },
+            _ => Some(-1),
         }
-        _ => Some(-1),
+    }) {
+        Ok(Some(result)) => result,
+        Ok(None) | Err(()) => Some(-1),
     }
 }
 
-pub fn retry_tls(inner: &std::sync::Arc<Inner>, mut req: Request, keep: &mut Vec<Request>) {
+pub(crate) fn retry_tls(inner: &std::sync::Arc<Inner>, mut req: Request, keep: &mut Vec<Request>) {
     match try_tls(inner, &mut req) {
         Some(result) => req.slot.complete(result),
         None => keep.push(req),
@@ -216,17 +215,14 @@ pub fn retry_tls(inner: &std::sync::Arc<Inner>, mut req: Request, keep: &mut Vec
 }
 
 fn tls_live(inner: &std::sync::Arc<Inner>, handle: i64) -> bool {
-    match inner.sessions.lock() {
-        Ok(sessions) => matches!(sessions.get(&handle), Some(s) if !s.closed),
-        Err(_) => false,
-    }
+    matches!(inner.with_tls_session(handle, |s| !s.closed), Ok(Some(true)))
 }
 
 pub fn tls_connect_start(tcp_handle: i64, domain: &str) -> i64 {
     let r = super::reactor();
-    let entry = match r.inner.table.lock() {
-        Ok(mut t) => t.remove(&tcp_handle),
-        Err(_) => return -1,
+    let entry = match r.inner.take_table_entry(tcp_handle) {
+        Ok(entry) => entry,
+        Err(()) => return -1,
     };
     let Some(entry) = entry else {
         set_last_error(&r.inner, format!("tls upgrade of missing stream {tcp_handle}"));
@@ -251,24 +247,15 @@ pub fn tls_connect_start(tcp_handle: i64, domain: &str) -> i64 {
         }
     };
     let tls_handle = r.inner.next_handle.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut sessions) = r.inner.sessions.lock() {
-        sessions.insert(tls_handle, TlsSession {
-            stream: entry.stream,
-            conn,
-            read_buf: Vec::new(),
-            write_buf: Vec::new(),
-            tls_dirty: false,
-            error: String::new(),
-            closed: false,
-        });
-    }
-    if let Ok(mut m) = r.inner.token_map.lock() {
-        for h in m.values_mut() {
-            if *h == tcp_handle {
-                *h = tls_handle;
-            }
-        }
-    }
+    r.inner.insert_tls_session(tls_handle, TlsSession {
+        stream: entry.stream,
+        conn,
+        read_buf: Vec::new(),
+        write_buf: Vec::new(),
+        tls_dirty: false,
+        error: String::new(),
+        closed: false,
+    }, tcp_handle);
     tls_handle
 }
 
@@ -278,18 +265,16 @@ pub fn tls_handshake_start(handle: i64) -> i64 {
         return -1;
     }
     let slot = std::sync::Arc::new(OpSlot::new());
-    let mut probe = Request { handle, op: Op::TlsHandshake, max: 0, byte: 0, payload: Vec::new(), slot: slot.clone() };
+    let mut probe = Request { handle, op: Op::TlsHandshake, max: 0, payload: Vec::new(), slot: slot.clone(), recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None };
     match try_tls(&r.inner, &mut probe) {
         Some(result) => result,
         None => {
             let slot_id = r.inner.next_slot.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut slots) = r.inner.parked_slots.lock() {
-                slots.insert(slot_id, (handle, slot.clone()));
-            }
-            if !r.inner.enqueue(Request { handle, op: Op::TlsHandshake, max: 0, byte: 0, payload: Vec::new(), slot }) {
+            r.inner.park_slot(slot_id, handle, slot.clone());
+            if !r.inner.enqueue(Request { handle, op: Op::TlsHandshake, max: 0, payload: Vec::new(), slot, recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None }) {
                 return -1;
             }
-            let _ = r.waker.wake();
+            super::wake_if_idle(&r);
             -slot_id
         }
     }
@@ -308,7 +293,7 @@ pub unsafe extern "C" fn __rnx_reactor_bind_handshake(handle: i64, task: i64) ->
     }
     let slot = std::sync::Arc::new(OpSlot::new());
     slot.bind_task(task);
-    let mut probe = Request { handle, op: Op::TlsHandshake, max: 0, byte: 0, payload: Vec::new(), slot: slot.clone() };
+    let mut probe = Request { handle, op: Op::TlsHandshake, max: 0, payload: Vec::new(), slot: slot.clone(), recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None };
     match try_tls(&r.inner, &mut probe) {
         Some(result) => slot.complete(result),
         None => {
@@ -317,7 +302,7 @@ pub unsafe extern "C" fn __rnx_reactor_bind_handshake(handle: i64, task: i64) ->
             }
         }
     }
-    let _ = r.waker.wake();
+    super::wake_if_idle(&r);
     0
 }
 
@@ -329,7 +314,7 @@ pub unsafe extern "C" fn __rnx_reactor_bind_tls_recv(handle: i64, max: i64, task
     }
     super::submit_op_bound(
         &r,
-        Request { handle, op: Op::TlsRead, max, byte: 0, payload: Vec::new(), slot: std::sync::Arc::new(OpSlot::new()) },
+        Request { handle, op: Op::TlsRead, max, payload: Vec::new(), slot: std::sync::Arc::new(OpSlot::new()), recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None },
         task,
     )
 }
@@ -342,7 +327,7 @@ pub unsafe extern "C" fn __rnx_reactor_bind_tls_send(handle: i64, byte: i64, tas
     }
     super::submit_op_bound(
         &r,
-        Request { handle, op: Op::TlsWrite, max: 0, byte, payload: vec![byte as u8], slot: std::sync::Arc::new(OpSlot::new()) },
+        Request { handle, op: Op::TlsWrite, max: 0, payload: vec![byte as u8], slot: std::sync::Arc::new(OpSlot::new()), recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None },
         task,
     )
 }
@@ -353,7 +338,7 @@ pub fn tls_recv_or_wait(handle: i64, max: i64) -> i64 {
         return -1;
     }
     let slot = std::sync::Arc::new(OpSlot::new());
-    super::submit_op(r, Request { handle, op: Op::TlsRead, max, byte: 0, payload: Vec::new(), slot })
+    super::submit_op(r, Request { handle, op: Op::TlsRead, max, payload: Vec::new(), slot, recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None })
 }
 
 pub fn tls_send_or_wait(handle: i64, byte: i64) -> i64 {
@@ -362,7 +347,7 @@ pub fn tls_send_or_wait(handle: i64, byte: i64) -> i64 {
         return -1;
     }
     let slot = std::sync::Arc::new(OpSlot::new());
-    super::submit_op(r, Request { handle, op: Op::TlsWrite, max: 0, byte, payload: vec![byte as u8], slot })
+    super::submit_op(r, Request { handle, op: Op::TlsWrite, max: 0, payload: vec![byte as u8], slot, recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None })
 }
 
 pub fn tls_send_buf(handle: i64, data: Vec<u8>) -> i64 {
@@ -371,56 +356,52 @@ pub fn tls_send_buf(handle: i64, data: Vec<u8>) -> i64 {
         return -1;
     }
     let slot = std::sync::Arc::new(OpSlot::new());
-    super::submit_op(r, Request { handle, op: Op::TlsWrite, max: 0, byte: 0, payload: data, slot })
+    super::submit_op(r, Request { handle, op: Op::TlsWrite, max: 0, payload: data, slot, recv_buf: 0, buf_off: 0, buf_len: 0, deadline: None })
 }
 
 pub fn tls_recv_take(handle: i64, n: i64) -> Vec<u8> {
     let r = super::reactor();
-    let sessions = match r.inner.sessions.lock() {
-        Ok(g) => g,
-        Err(_) => return Vec::new(),
-    };
-    let Some(s) = sessions.get(&handle) else { return Vec::new() };
-    if s.closed {
-        return Vec::new();
+    match r.inner.with_tls_session(handle, |s| {
+        if s.closed {
+            return Vec::new();
+        }
+        let take = (n.max(0) as usize).min(s.read_buf.len());
+        s.read_buf[..take].to_vec()
+    }) {
+        Ok(Some(bytes)) => bytes,
+        _ => Vec::new(),
     }
-    let take = (n.max(0) as usize).min(s.read_buf.len());
-    s.read_buf[..take].to_vec()
 }
 
 pub fn tls_recv_get(handle: i64, idx: i64) -> i64 {
     let r = super::reactor();
-    let sessions = match r.inner.sessions.lock() {
-        Ok(g) => g,
-        Err(_) => return -1,
-    };
-    let Some(s) = sessions.get(&handle) else { return -1 };
-    if s.closed {
-        return -1;
+    match r.inner.with_tls_session(handle, |s| {
+        if s.closed {
+            return -1;
+        }
+        s.read_buf.get(idx as usize).copied().map(|b| b as i64).unwrap_or(-1)
+    }) {
+        Ok(Some(byte)) => byte,
+        _ => -1,
     }
-    s.read_buf.get(idx as usize).copied().map(|b| b as i64).unwrap_or(-1)
 }
 
 pub fn tls_error_text(handle: i64) -> String {
     let r = super::reactor();
     if handle < 0 {
-        return r.inner.last_error.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+        return r.inner.take_last_error();
     }
-    let mut sessions = match r.inner.sessions.lock() {
-        Ok(g) => g,
-        Err(_) => return String::new(),
-    };
-    match sessions.get_mut(&handle) {
-        Some(s) => std::mem::take(&mut s.error),
-        None => String::new(),
+    match r.inner.with_tls_session(handle, |s| std::mem::take(&mut s.error)) {
+        Ok(Some(text)) => text,
+        _ => String::new(),
     }
 }
 
 pub fn tls_close(handle: i64) -> i64 {
     let r = super::reactor();
-    let entry = match r.inner.sessions.lock() {
-        Ok(mut t) => t.remove(&handle),
-        Err(_) => return -1,
+    let entry = match r.inner.remove_tls_session(handle) {
+        Ok(entry) => entry,
+        Err(()) => return -1,
     };
     let Some(mut s) = entry else { return -1 };
     let _ = flush_tls(&mut s);
@@ -430,19 +411,7 @@ pub fn tls_close(handle: i64) -> i64 {
     for req in r.inner.take_handle_queue(handle) {
         req.slot.complete(-1);
     }
-    if let Ok(mut slots) = r.inner.parked_slots.lock() {
-        slots.retain(|_, (h, slot)| {
-            if *h == handle {
-                slot.complete(-1);
-                false
-            } else {
-                true
-            }
-        });
-    }
-    if let Ok(mut m) = r.inner.token_map.lock() {
-        m.retain(|_, h| *h != handle);
-    }
+    r.inner.tls_close_cleanup(handle);
     0
 }
 

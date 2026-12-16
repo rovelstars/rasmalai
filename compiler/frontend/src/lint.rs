@@ -120,6 +120,7 @@ impl Walker {
             | A::Expr::Bool(_)
             | A::Expr::Null
             | A::Expr::Int(_)
+            | A::Expr::UInt(_)
             | A::Expr::Float(_) => {}
             A::Expr::Interp(parts) => {
                 for part in parts {
@@ -496,7 +497,7 @@ impl Walker {
     }
 
     fn walk_module(&mut self, module: &A::Module) {
-        for decl in &module.decls {
+        for decl in module.decls.iter() {
             match &decl.node {
                 A::Decl::Fn(func) => {
                     self.check_pub_docs(&func.access, &func.docs, "function", &func.name, decl.span);
@@ -581,7 +582,7 @@ pub fn lint_source(src: &str) -> Vec<LintDiagnostic> {
     lint_module_source(src, None)
 }
 
-pub(crate) fn lint_parse_error(e: &diagnostics::Diagnostic, file: Option<PathBuf>) -> LintDiagnostic {
+pub fn lint_parse_error(e: &diagnostics::Diagnostic, file: Option<PathBuf>) -> LintDiagnostic {
     LintDiagnostic {
         code: e.code.as_str(),
         message: format!("cannot lint: {}. Run `rnx check` for details", e.message),

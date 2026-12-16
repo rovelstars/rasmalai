@@ -100,6 +100,11 @@ pub unsafe extern "C" fn rnx_net_listener_bind(host: *const u8, port: i64) -> i6
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_net_listener_bind_reuseport(host: *const u8, port: i64) -> i64 {
+    reactor::net_listener_bind_reuseport(&native_str(host), port)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_net_listener_port(handle: i64) -> i64 {
     reactor::net_listener_port(handle)
 }

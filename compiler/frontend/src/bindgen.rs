@@ -1083,7 +1083,8 @@ fn join_continuations(text: &str) -> String {
 
 struct PpState {
     defines: BTreeMap<String, String>,
-    fun_like: BTreeMap<String, (Vec<String>, String)>,
+    lexed_defines: BTreeMap<String, Vec<Ctok>>,
+    fun_like: BTreeMap<String, (Vec<String>, Vec<Ctok>)>,
     primary_defines: BTreeSet<String>,
     active: Vec<bool>,
     taken: Vec<bool>,
@@ -1488,15 +1489,17 @@ fn process_text(
                 continue;
             }
             let lexed = lex_c(raw);
-            let expanded = expand_defines(&lexed, &pp.state.defines);
-            let fun_bodies: BTreeMap<String, (Vec<String>, Vec<Ctok>)> = pp
-                .state
-                .fun_like
-                .iter()
-                .map(|(n, (q, b))| (n.clone(), (q.clone(), lex_c(b))))
-                .collect();
-            let expanded = expand_fun_like(&expanded, &fun_bodies);
-            if primary && !pending.is_empty() && !lexed.is_empty() {
+            let lexed_empty = lexed.is_empty();
+            let needs_expand = lexed.iter().any(|t| {
+                matches!(t, Ctok::Ident(n) if pp.state.lexed_defines.contains_key(n) || pp.state.fun_like.contains_key(n))
+            });
+            let expanded = if needs_expand {
+                let expanded = expand_defines(&lexed, &pp.state.lexed_defines);
+                expand_fun_like(&expanded, &pp.state.fun_like)
+            } else {
+                lexed
+            };
+            if primary && !pending.is_empty() && !lexed_empty {
                 pp.doc_marks.push((pp.toks.len(), pending.join("\n\n")));
                 pending.clear();
             }
@@ -1529,7 +1532,8 @@ fn process_text(
                             .collect::<Vec<_>>();
                         let body = inner[end + 1..].trim_start().to_string();
                         if !params.iter().any(|p| p == "...") && !body.contains('#') {
-                            pp.state.fun_like.insert(name, (params, body));
+                            let lexed_body = lex_c(&body);
+                            pp.state.fun_like.insert(name, (params, lexed_body));
                         }
                     }
                     pending.clear();
@@ -1544,6 +1548,7 @@ fn process_text(
                     pp.state.primary_defines.insert(name.clone());
                 }
                 pp.state.defines.insert(name.clone(), value.clone());
+                pp.state.lexed_defines.insert(name.clone(), lex_c(&value));
                 if !value.is_empty()
                     && !value.starts_with('"')
                     && let Some(v) = const_expr_value(&value, &pp.state.defines, &pp.consts)
@@ -1555,6 +1560,7 @@ fn process_text(
                 if pp.state.is_active() {
                     let name = rest.split_whitespace().next().unwrap_or("").to_string();
                     pp.state.defines.remove(&name);
+                    pp.state.lexed_defines.remove(&name);
                     pp.state.primary_defines.remove(&name);
                     pp.consts.remove(&name);
                 }
@@ -1645,7 +1651,7 @@ struct DeclParser {
     pos: usize,
     doc_marks: Vec<(usize, String)>,
     mark_cursor: usize,
-    fun_like: BTreeMap<String, (Vec<String>, String)>,
+    fun_like: BTreeMap<String, (Vec<String>, Vec<Ctok>)>,
     typedefs: BTreeMap<String, Cty>,
     defined_recs: BTreeSet<String>,
     unions: BTreeSet<String>,
@@ -2594,11 +2600,11 @@ fn expand_fun_like(
     let mut expansions = 0usize;
     while i < toks.len() {
         let t = &toks[i];
-        let name = match t {
-            Ctok::Ident(n) if fun_like.contains_key(n) => Some(n.clone()),
+        let entry = match t {
+            Ctok::Ident(n) => fun_like.get(n),
             _ => None,
         };
-        let Some(name) = name else {
+        let Some((params, body)) = entry else {
             out.push(t.clone());
             i += 1;
             continue;
@@ -2614,7 +2620,6 @@ fn expand_fun_like(
             i += 1;
             continue;
         }
-        let (params, body) = fun_like[&name].clone();
         let mut depth = 0usize;
         let mut args: Vec<Vec<Ctok>> = vec![Vec::new()];
         let mut j = i + 1;
@@ -2665,7 +2670,7 @@ fn expand_fun_like(
         if params.is_empty() && args.len() == 1 && args[0].is_empty() {
             args.clear();
         }
-        for b in &body {
+        for b in body {
             match b {
                 Ctok::Ident(p) => {
                     if let Some(idx) = params.iter().position(|q| q == p) {
@@ -2685,23 +2690,28 @@ fn expand_fun_like(
     out
 }
 
-fn expand_defines(toks: &[Ctok], defines: &BTreeMap<String, String>) -> Vec<Ctok> {
-    let mut obj: BTreeMap<String, Vec<Ctok>> = BTreeMap::new();
-    for (name, body) in defines {
-        obj.insert(name.clone(), lex_c(body));
-    }
-    let mut cur: Vec<Ctok> = toks.to_vec();
+fn expand_defines(toks: &[Ctok], obj: &BTreeMap<String, Vec<Ctok>>) -> Vec<Ctok> {
+    let mut cur: std::borrow::Cow<[Ctok]> = std::borrow::Cow::Borrowed(toks);
     for _ in 0..8 {
-        let next = expand_once(&cur, &obj);
-        if next == cur {
-            return next;
+        let Some(next) = expand_once(&cur, obj) else {
+            break;
+        };
+        let unchanged = next == &*cur;
+        cur = std::borrow::Cow::Owned(next);
+        if unchanged {
+            break;
         }
-        cur = next;
     }
-    cur
+    cur.into_owned()
 }
 
-fn expand_once(toks: &[Ctok], obj: &BTreeMap<String, Vec<Ctok>>) -> Vec<Ctok> {
+fn expand_once(toks: &[Ctok], obj: &BTreeMap<String, Vec<Ctok>>) -> Option<Vec<Ctok>> {
+    if !toks
+        .iter()
+        .any(|t| matches!(t, Ctok::Ident(n) if obj.contains_key(n)))
+    {
+        return None;
+    }
     let mut out = Vec::with_capacity(toks.len());
     for t in toks {
         match t {
@@ -2717,7 +2727,7 @@ fn expand_once(toks: &[Ctok], obj: &BTreeMap<String, Vec<Ctok>>) -> Vec<Ctok> {
             _ => out.push(t.clone()),
         }
     }
-    out
+    Some(out)
 }
 
 fn sanitize_ident(name: &str) -> String {
@@ -2919,6 +2929,8 @@ pub fn generate(opts: &BindgenOptions) -> Result<BindgenOutput, String> {
         .collect();
 
     let pred = predefines(&opts.target)?;
+    let lexed_pred: BTreeMap<String, Vec<Ctok>> =
+        pred.iter().map(|(n, b)| (n.clone(), lex_c(b))).collect();
     let mut pp = Pp {
         include_dirs: &opts.include_dirs,
         primary: true,
@@ -2927,6 +2939,7 @@ pub fn generate(opts: &BindgenOptions) -> Result<BindgenOutput, String> {
         define_docs: BTreeMap::new(),
         state: PpState {
             defines: pred,
+            lexed_defines: lexed_pred,
             fun_like: BTreeMap::new(),
             primary_defines: BTreeSet::new(),
             active: Vec::new(),
@@ -3544,6 +3557,39 @@ mod tests {
         verify_annotations(&out.annotations).unwrap();
         assert_eq!(out.annotations.get("run.rasmalai.kind").map(|s| s.as_str()), Some("bindings"));
         assert_eq!(out.annotations.get("run.rasmalai.role").map(|s| s.as_str()), Some("bindgen"));
+    }
+
+    #[test]
+    fn cached_macro_tables_expand_across_many_lines_and_redefinitions() {
+        let mut src = String::from(
+            "#define RET void\n#define MY_INT int\n#define CHAINED MY_INT\n#define WRAP(t) t\n",
+        );
+        for i in 0..120 {
+            src.push_str(&format!("WRAP(CHAINED) macro_fn_{i}(MY_INT x);\n"));
+        }
+        src.push_str("#undef MY_INT\n#define MY_INT long\nRET macro_before(void);\n");
+        src.push_str("#undef RET\n#define RET int\nRET macro_after(void);\n");
+        src.push_str("CHAINED macro_chained(long y);\n");
+        let out = gen_src(&src).unwrap();
+        for i in [0, 57, 119] {
+            assert!(
+                out.rnx.contains(&format!("unsafe fn macro_fn_{i}(x: Int): Int")),
+                "{}",
+                out.rnx
+            );
+        }
+        assert!(out.rnx.contains("unsafe fn macro_before()"), "{}", out.rnx);
+        assert!(
+            out.rnx.contains("unsafe fn macro_after(): Int"),
+            "{}",
+            out.rnx
+        );
+        assert!(
+            out.rnx.contains("unsafe fn macro_chained(y: Int): Int"),
+            "{}",
+            out.rnx
+        );
+        assert_eq!(out.emitted, 123);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use crate::ast as A;
 use crate::project::Manifest;
-use diagnostics::{Code, Diagnostic};
+use diagnostics::{escape_json_into, Code, Diagnostic};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct DocInput {
@@ -11,29 +12,29 @@ pub struct DocInput {
 
 #[derive(Clone, Debug)]
 pub struct DocFn {
-    pub name: String,
+    pub name: Arc<str>,
     pub sig: String,
-    pub docs: String,
+    pub docs: Arc<str>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DocField {
-    pub name: String,
+    pub name: Arc<str>,
     pub ty: String,
-    pub docs: String,
+    pub docs: Arc<str>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DocMethod {
-    pub name: String,
+    pub name: Arc<str>,
     pub sig: String,
-    pub docs: String,
+    pub docs: Arc<str>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DocClass {
-    pub name: String,
-    pub docs: String,
+    pub name: Arc<str>,
+    pub docs: Arc<str>,
     pub fields: Vec<DocField>,
     pub init: Option<String>,
     pub methods: Vec<DocMethod>,
@@ -41,30 +42,30 @@ pub struct DocClass {
 
 #[derive(Clone, Debug)]
 pub struct DocEnum {
-    pub name: String,
-    pub docs: String,
+    pub name: Arc<str>,
+    pub docs: Arc<str>,
     pub variants: Vec<DocVariant>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DocVariant {
-    pub name: String,
+    pub name: Arc<str>,
     pub payload: Vec<String>,
-    pub docs: String,
+    pub docs: Arc<str>,
 }
 
 #[derive(Clone, Debug)]
 pub struct DocConst {
-    pub name: String,
+    pub name: Arc<str>,
     pub ty: String,
-    pub docs: String,
+    pub docs: Arc<str>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct DocModuleDoc {
-    pub name: String,
+    pub name: Arc<str>,
     pub path: String,
-    pub docs: String,
+    pub docs: Arc<str>,
     pub fns: Vec<DocFn>,
     pub classes: Vec<DocClass>,
     pub enums: Vec<DocEnum>,
@@ -93,15 +94,18 @@ pub fn ty_name(ty: &A::Type) -> String {
 }
 
 fn fn_sig(name: &str, f: &A::FnDecl) -> String {
-    let params: Vec<String> = f
-        .params
-        .iter()
-        .map(|p| match &p.ty {
-            Some(t) => format!("{}: {}", p.name, ty_name(t)),
-            None => p.name.clone(),
-        })
-        .collect();
-    let mut out = format!("fn {name}({})", params.join(", "));
+    let mut out = format!("fn {name}(");
+    for (i, p) in f.params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&p.name);
+        if let Some(t) = &p.ty {
+            out.push_str(": ");
+            out.push_str(&ty_name(t));
+        }
+    }
+    out.push(')');
     if let Some(ret) = &f.ret {
         out.push_str(&format!(": {}", ty_name(ret)));
     }
@@ -117,14 +121,14 @@ fn is_pub(access: &A::Access) -> bool {
 
 pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> DocModuleDoc {
     let mut doc = DocModuleDoc {
-        name: name.to_string(),
+        name: Arc::from(name),
         path: name.replace('.', "/"),
         docs: module.docs.clone(),
         ..Default::default()
     };
     let mut extensions: Vec<(&A::Type, &Vec<A::Spanned<A::ClassMember>>)> = Vec::new();
-    let mut export_lists: Vec<Vec<A::ExportSpecifier>> = Vec::new();
-    for decl in &module.decls {
+    let mut export_lists: Vec<&Vec<A::ExportSpecifier>> = Vec::new();
+    for decl in module.decls.iter() {
         match &decl.node {
             A::Decl::Fn(f) => {
                 if f.is_test || (!include_private && !is_pub(&f.access)) {
@@ -164,39 +168,39 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
                 extensions.push((target, members));
             }
             A::Decl::ExportList(specs) => {
-                export_lists.push(specs.clone());
+                export_lists.push(specs);
             }
             _ => {}
         }
     }
     if !include_private {
         for specs in &export_lists {
-            for spec in specs {
-                let public = spec.alias.clone().unwrap_or_else(|| spec.name.clone());
+            for spec in *specs {
+                let public: &str = spec.alias.as_deref().unwrap_or(&spec.name);
                 let mut found = false;
-                for decl in &module.decls {
+                for decl in module.decls.iter() {
                     match &decl.node {
                         A::Decl::Fn(f) => {
-                            if f.name == spec.name
+                            if &*f.name == &*spec.name
                                 && !f.is_test
-                                && !doc.fns.iter().any(|d| d.name == public)
+                                && !doc.fns.iter().any(|d| &*d.name == public)
                             {
                                 doc.fns.push(DocFn {
-                                    name: public.clone(),
-                                    sig: fn_sig(&public, f),
+                                    name: spec.alias.clone().unwrap_or_else(|| spec.name.clone()),
+                                    sig: fn_sig(public, f),
                                     docs: f.docs.clone(),
                                 });
                                 found = true;
                             }
                         }
                         A::Decl::Const { name, ty, docs, .. } => {
-                            if *name == spec.name
-                                && !doc.consts.iter().any(|d| d.name == public)
+                            if &**name == &*spec.name
+                                && !doc.consts.iter().any(|d| &*d.name == public)
                             {
                                 let ty =
                                     ty.as_ref().map(ty_name).unwrap_or_else(|| "Any".to_string());
                                 doc.consts.push(DocConst {
-                                    name: public.clone(),
+                                    name: spec.alias.clone().unwrap_or_else(|| spec.name.clone()),
                                     ty,
                                     docs: docs.clone(),
                                 });
@@ -216,7 +220,7 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
         let Some(base) = target.path.last() else {
             continue;
         };
-        let Some(cls) = doc.classes.iter_mut().find(|c| &c.name == base) else {
+        let Some(cls) = doc.classes.iter_mut().find(|c| &*c.name == &**base) else {
             continue;
         };
         for mem in members {
@@ -224,7 +228,7 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
                 if !include_private && !is_pub(&f.access) {
                     continue;
                 }
-                if cls.methods.iter().any(|m| m.name == f.name) {
+                if cls.methods.iter().any(|m| &*m.name == &*f.name) {
                     continue;
                 }
                 cls.methods.push(DocMethod {
@@ -244,9 +248,9 @@ pub fn collect_module(name: &str, module: &A::Module, include_private: bool) -> 
 }
 
 fn collect_class(
-    name: &str,
+    name: &Arc<str>,
     members: &[A::Spanned<A::ClassMember>],
-    docs: &str,
+    docs: &Arc<str>,
     include_private: bool,
 ) -> DocClass {
     let mut fields = Vec::new();
@@ -265,21 +269,26 @@ fn collect_class(
                 methods.push(DocMethod { name: f.name.clone(), sig: fn_sig(&f.name, f), docs: f.docs.clone() });
             }
             A::ClassMember::Init { params, .. } => {
-                let ps: Vec<String> = params
-                    .iter()
-                    .map(|p| match &p.ty {
-                        Some(t) => format!("{}: {}", p.name, ty_name(t)),
-                        None => p.name.clone(),
-                    })
-                    .collect();
-                init = Some(format!("init({})", ps.join(", ")));
+                let mut ps = String::from("init(");
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        ps.push_str(", ");
+                    }
+                    ps.push_str(&p.name);
+                    if let Some(t) = &p.ty {
+                        ps.push_str(": ");
+                        ps.push_str(&ty_name(t));
+                    }
+                }
+                ps.push(')');
+                init = Some(ps);
             }
             _ => {}
         }
     }
     fields.sort_by(|a, b| a.name.cmp(&b.name));
     methods.sort_by(|a, b| a.name.cmp(&b.name));
-    DocClass { name: name.to_string(), docs: docs.to_string(), fields, init, methods }
+    DocClass { name: name.clone(), docs: docs.clone(), fields, init, methods }
 }
 
 fn esc(s: &str) -> String {
@@ -354,8 +363,8 @@ fn parse_jsdoc(docs: &str) -> JsDoc {
                 out.tags.push(tag);
             }
             let mut parts = rest.splitn(2, char::is_whitespace);
-            let kind = parts.next().unwrap_or("").to_string();
-            let tail = parts.next().unwrap_or("").trim().to_string();
+            let kind = parts.next().unwrap_or("");
+            let tail = parts.next().unwrap_or("").trim();
             let (name, text) = if kind == "param" {
                 let mut head = tail.splitn(2, char::is_whitespace);
                 (
@@ -363,9 +372,9 @@ fn parse_jsdoc(docs: &str) -> JsDoc {
                     head.next().unwrap_or("").trim().to_string(),
                 )
             } else {
-                (String::new(), tail)
+                (String::new(), tail.to_string())
             };
-            cur = Some(JsDocTag { kind, name, text });
+            cur = Some(JsDocTag { kind: kind.to_string(), name, text });
             continue;
         }
         if let Some(tag) = cur.as_mut() {
@@ -669,74 +678,98 @@ fn md_prose(s: &str) -> String {
     out
 }
 
-fn js_tag_json(tag: &JsDocTag) -> String {
-    format!(
-        "{{\"kind\":\"{}\",\"name\":\"{}\",\"text\":\"{}\"}}",
-        diagnostics::escape_json(&tag.kind),
-        diagnostics::escape_json(&tag.name),
-        diagnostics::escape_json(&tag.text),
-    )
+fn js_tag_json_into(out: &mut String, tag: &JsDocTag) {
+    out.push_str("{\"kind\":\"");
+    escape_json_into(out, &tag.kind);
+    out.push_str("\",\"name\":\"");
+    escape_json_into(out, &tag.name);
+    out.push_str("\",\"text\":\"");
+    escape_json_into(out, &tag.text);
+    out.push_str("\"}");
 }
 
-fn jsdoc_json(docs: &str) -> String {
+fn jsdoc_json_into(out: &mut String, docs: &str) {
     let parsed = parse_jsdoc(docs);
-    let mut out = String::from("{\"description\":\"");
-    out.push_str(&diagnostics::escape_json(parsed.desc.trim()));
+    out.push_str("{\"description\":\"");
+    escape_json_into(out, parsed.desc.trim());
     out.push_str("\",\"tags\":[");
     for (i, tag) in parsed.tags.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&js_tag_json(tag));
+        js_tag_json_into(out, tag);
     }
     out.push_str("]}");
-    out
 }
 
 impl DocFn {
+    fn to_json_into(&self, out: &mut String) {
+        out.push_str("{\"name\":\"");
+        escape_json_into(out, &self.name);
+        out.push_str("\",\"sig\":\"");
+        escape_json_into(out, &self.sig);
+        out.push_str("\",\"docs\":");
+        jsdoc_json_into(out, &self.docs);
+        out.push('}');
+    }
+
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"name\":\"{}\",\"sig\":\"{}\",\"docs\":{}}}",
-            diagnostics::escape_json(&self.name),
-            diagnostics::escape_json(&self.sig),
-            jsdoc_json(&self.docs),
-        )
+        let mut out =
+            String::with_capacity(self.name.len() + self.sig.len() + self.docs.len() + 32);
+        self.to_json_into(&mut out);
+        out
     }
 }
 
 impl DocField {
+    fn to_json_into(&self, out: &mut String) {
+        out.push_str("{\"name\":\"");
+        escape_json_into(out, &self.name);
+        out.push_str("\",\"ty\":\"");
+        escape_json_into(out, &self.ty);
+        out.push_str("\",\"docs\":");
+        jsdoc_json_into(out, &self.docs);
+        out.push('}');
+    }
+
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"name\":\"{}\",\"ty\":\"{}\",\"docs\":{}}}",
-            diagnostics::escape_json(&self.name),
-            diagnostics::escape_json(&self.ty),
-            jsdoc_json(&self.docs),
-        )
+        let mut out =
+            String::with_capacity(self.name.len() + self.ty.len() + self.docs.len() + 32);
+        self.to_json_into(&mut out);
+        out
     }
 }
 
 impl DocMethod {
+    fn to_json_into(&self, out: &mut String) {
+        out.push_str("{\"name\":\"");
+        escape_json_into(out, &self.name);
+        out.push_str("\",\"sig\":\"");
+        escape_json_into(out, &self.sig);
+        out.push_str("\",\"docs\":");
+        jsdoc_json_into(out, &self.docs);
+        out.push('}');
+    }
+
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"name\":\"{}\",\"sig\":\"{}\",\"docs\":{}}}",
-            diagnostics::escape_json(&self.name),
-            diagnostics::escape_json(&self.sig),
-            jsdoc_json(&self.docs),
-        )
+        let mut out =
+            String::with_capacity(self.name.len() + self.sig.len() + self.docs.len() + 32);
+        self.to_json_into(&mut out);
+        out
     }
 }
 
 impl DocClass {
-    pub fn to_json(&self) -> String {
-        let mut out = format!(
-            "{{\"name\":\"{}\",\"docs\":{},\"init\":",
-            diagnostics::escape_json(&self.name),
-            jsdoc_json(&self.docs),
-        );
+    fn to_json_into(&self, out: &mut String) {
+        out.push_str("{\"name\":\"");
+        escape_json_into(out, &self.name);
+        out.push_str("\",\"docs\":");
+        jsdoc_json_into(out, &self.docs);
+        out.push_str(",\"init\":");
         match &self.init {
             Some(init) => {
                 out.push('"');
-                out.push_str(&diagnostics::escape_json(init));
+                escape_json_into(out, init);
                 out.push('"');
             }
             None => out.push_str("null"),
@@ -746,106 +779,135 @@ impl DocClass {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&f.to_json());
+            f.to_json_into(out);
         }
         out.push_str("],\"methods\":[");
         for (i, m) in self.methods.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&m.to_json());
+            m.to_json_into(out);
         }
         out.push_str("]}");
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(self.name.len() + self.docs.len() + 64);
+        self.to_json_into(&mut out);
         out
     }
 }
 
 impl DocVariant {
-    pub fn to_json(&self) -> String {
-        let mut out = format!(
-            "{{\"name\":\"{}\",\"payload\":[",
-            diagnostics::escape_json(&self.name),
-        );
+    fn to_json_into(&self, out: &mut String) {
+        out.push_str("{\"name\":\"");
+        escape_json_into(out, &self.name);
+        out.push_str("\",\"payload\":[");
         for (i, p) in self.payload.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
             out.push('"');
-            out.push_str(&diagnostics::escape_json(p));
+            escape_json_into(out, p);
             out.push('"');
         }
         out.push_str("],\"docs\":");
-        out.push_str(&jsdoc_json(&self.docs));
+        jsdoc_json_into(out, &self.docs);
         out.push('}');
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(self.name.len() + self.docs.len() + 48);
+        self.to_json_into(&mut out);
         out
     }
 }
 
 impl DocEnum {
-    pub fn to_json(&self) -> String {
-        let mut out = format!(
-            "{{\"name\":\"{}\",\"docs\":{},\"variants\":[",
-            diagnostics::escape_json(&self.name),
-            jsdoc_json(&self.docs),
-        );
+    fn to_json_into(&self, out: &mut String) {
+        out.push_str("{\"name\":\"");
+        escape_json_into(out, &self.name);
+        out.push_str("\",\"docs\":");
+        jsdoc_json_into(out, &self.docs);
+        out.push_str(",\"variants\":[");
         for (i, v) in self.variants.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&v.to_json());
+            v.to_json_into(out);
         }
         out.push_str("]}");
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(self.name.len() + self.docs.len() + 48);
+        self.to_json_into(&mut out);
         out
     }
 }
 
 impl DocConst {
+    fn to_json_into(&self, out: &mut String) {
+        out.push_str("{\"name\":\"");
+        escape_json_into(out, &self.name);
+        out.push_str("\",\"ty\":\"");
+        escape_json_into(out, &self.ty);
+        out.push_str("\",\"docs\":");
+        jsdoc_json_into(out, &self.docs);
+        out.push('}');
+    }
+
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"name\":\"{}\",\"ty\":\"{}\",\"docs\":{}}}",
-            diagnostics::escape_json(&self.name),
-            diagnostics::escape_json(&self.ty),
-            jsdoc_json(&self.docs),
-        )
+        let mut out =
+            String::with_capacity(self.name.len() + self.ty.len() + self.docs.len() + 32);
+        self.to_json_into(&mut out);
+        out
     }
 }
 
 impl DocModuleDoc {
-    pub fn to_json(&self) -> String {
-        let mut out = format!(
-            "{{\"name\":\"{}\",\"path\":\"{}\",\"docs\":{},\"functions\":[",
-            diagnostics::escape_json(&self.name),
-            diagnostics::escape_json(&self.path),
-            jsdoc_json(&self.docs),
-        );
+    pub fn to_json_into(&self, out: &mut String) {
+        out.push_str("{\"name\":\"");
+        escape_json_into(out, &self.name);
+        out.push_str("\",\"path\":\"");
+        escape_json_into(out, &self.path);
+        out.push_str("\",\"docs\":");
+        jsdoc_json_into(out, &self.docs);
+        out.push_str(",\"functions\":[");
         for (i, f) in self.fns.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&f.to_json());
+            f.to_json_into(out);
         }
         out.push_str("],\"classes\":[");
         for (i, c) in self.classes.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&c.to_json());
+            c.to_json_into(out);
         }
         out.push_str("],\"enums\":[");
         for (i, e) in self.enums.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&e.to_json());
+            e.to_json_into(out);
         }
         out.push_str("],\"constants\":[");
         for (i, c) in self.consts.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&c.to_json());
+            c.to_json_into(out);
         }
         out.push_str("]}");
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out =
+            String::with_capacity(self.name.len() + self.path.len() + self.docs.len() + 64);
+        self.to_json_into(&mut out);
         out
     }
 }
@@ -856,7 +918,7 @@ pub fn modules_to_json(modules: &[DocModuleDoc]) -> String {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&m.to_json());
+        m.to_json_into(&mut out);
     }
     out.push_str("]}");
     out
@@ -871,15 +933,15 @@ mod tests {
         let src = "/** Adds two. */\nfn add(a: Int, b: Int): Int { return a + b; }\n/** Hidden. */\nfn hidden(): Int { return 0; }\n/** The answer. */\nconst ANSWER: Int = 42\nexport {\n    add,\n    hidden as shown,\n    ANSWER\n}\n";
         let module = crate::parser::Parser::parse_module(src).unwrap();
         let doc = collect_module("probe", &module, false);
-        let names: Vec<&str> = doc.fns.iter().map(|f| f.name.as_str()).collect();
+        let names: Vec<&str> = doc.fns.iter().map(|f| &*f.name).collect();
         assert_eq!(names, vec!["add", "shown"]);
-        assert_eq!(doc.fns[0].docs, "Adds two.");
-        assert_eq!(doc.fns[1].docs, "Hidden.");
+        assert_eq!(&*doc.fns[0].docs, "Adds two.");
+        assert_eq!(&*doc.fns[1].docs, "Hidden.");
         assert_eq!(doc.consts.len(), 1);
-        assert_eq!(doc.consts[0].name, "ANSWER");
-        assert_eq!(doc.consts[0].docs, "The answer.");
+        assert_eq!(&*doc.consts[0].name, "ANSWER");
+        assert_eq!(&*doc.consts[0].docs, "The answer.");
         let all = collect_module("probe", &module, true);
-        assert!(all.fns.iter().any(|f| f.name == "hidden"));
+        assert!(all.fns.iter().any(|f| &*f.name == "hidden"));
     }
 
     #[test]
@@ -950,7 +1012,7 @@ mod tests {
     fn nested_module_path_uses_slashes() {
         let module = crate::parser::Parser::parse_module("fn f(): Int { return 1; }").unwrap();
         let m = collect_module("std.net.http", &module, true);
-        assert_eq!(m.name, "std.net.http");
+        assert_eq!(&*m.name, "std.net.http");
         assert_eq!(m.path, "std/net/http");
         let json = m.to_json();
         assert!(json.contains("\"path\":\"std/net/http\""));
@@ -961,20 +1023,20 @@ mod tests {
     #[test]
     fn module_json_exports_items_and_jsdoc_tags() {
         let m = DocModuleDoc {
-            name: "ore".to_string(),
+            name: Arc::from("ore"),
             path: "ore".to_string(),
-            docs: "Mine docs.".to_string(),
+            docs: Arc::from("Mine docs."),
             fns: vec![DocFn {
-                name: "quote".to_string(),
+                name: Arc::from("quote"),
                 sig: "fn quote(base: Float): Float".to_string(),
-                docs: "Quote ore.\n@param base price per unit.\n@returns scaled \"quote\".".to_string(),
+                docs: Arc::from("Quote ore.\n@param base price per unit.\n@returns scaled \"quote\"."),
             }],
             classes: Vec::new(),
             enums: Vec::new(),
             consts: vec![DocConst {
-                name: "RATE".to_string(),
+                name: Arc::from("RATE"),
                 ty: "Float".to_string(),
-                docs: String::new(),
+                docs: Arc::from(""),
             }],
         };
         let json = m.to_json();

@@ -15,11 +15,13 @@ pub const SUPPORTED_TARGETS: &[&str] = &[
     "aarch64-apple-darwin",
     "aarch64-unknown-linux-gnu",
     "aarch64-unknown-linux-musl",
+    "aarch64-unknown-none",
     "wasm32-unknown-wasi",
     "x86_64-apple-darwin",
     "x86_64-pc-windows-gnu",
     "x86_64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
+    "x86_64-unknown-none",
     "x86_64-unknown-uefi",
 ];
 
@@ -39,6 +41,17 @@ pub fn family_of(triple: &str) -> Option<Family> {
 
 pub fn is_supported_target(triple: &str) -> bool {
     Target::parse(triple).is_ok()
+}
+
+pub fn link_map_for(triple: &str) -> Option<&'static target::LinkMap> {
+    Target::all()
+        .iter()
+        .find(|target| target.triple == triple)
+        .map(|target| &target.link)
+}
+
+pub fn target_declares_lib(triple: &str, lib: &str) -> bool {
+    link_map_for(triple).is_some_and(|link| link.libs.contains_key(lib))
 }
 
 pub fn interp_for(triple: &str) -> Option<&'static str> {
@@ -112,6 +125,9 @@ fn host_driver() -> String {
 }
 
 fn host_root_uncached() -> PathBuf {
+    if let Some(dir) = std::env::var(ENV_VAR).ok().filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(dir);
+    }
     let out = std::process::Command::new(host_driver())
         .arg("-print-sysroot")
         .output();
@@ -133,18 +149,35 @@ fn host_root_cached() -> PathBuf {
     ROOT.get_or_init(host_root_uncached).clone()
 }
 
+const HASH_BUF_BYTES: usize = 64 * 1024;
+
 pub fn content_hash(root: &Path) -> String {
     use sha2::{Digest, Sha256};
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    use std::io::Read;
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
     collect_payload(root, root, &mut files);
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = Sha256::new();
     hasher.update(&(files.len() as u64).to_le_bytes());
-    for (rel, bytes) in &files {
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
+    for (rel, path) in &files {
+        let mut input = std::fs::File::open(path).ok();
+        let len = input
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
         hasher.update(&(rel.len() as u64).to_le_bytes());
         hasher.update(rel.as_bytes());
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
+        hasher.update(&len.to_le_bytes());
+        if let Some(input) = input.as_mut() {
+            loop {
+                match input.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => hasher.update(&buf[..read]),
+                }
+            }
+        }
     }
     let digest = hasher.finalize();
     let mut out = String::with_capacity(7 + digest.len() * 2);
@@ -156,7 +189,7 @@ pub fn content_hash(root: &Path) -> String {
     out
 }
 
-fn collect_payload(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+fn collect_payload(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
@@ -185,9 +218,80 @@ fn collect_payload(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
             Ok(r) => r.to_string_lossy().replace('\\', "/"),
             Err(_) => continue,
         };
-        out.push((rel, std::fs::read(&path).unwrap_or_default()));
+        out.push((rel, path));
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) struct Stamp {
+    pub(crate) newest: std::time::SystemTime,
+    pub(crate) total_size: u64,
+    pub(crate) files: u64,
+    pub(crate) mix: u64,
+}
+
+fn stamp_mix(mix: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *mix = mix.wrapping_mul(1099511628211).wrapping_add(u64::from(b));
+    }
+}
+
+fn collect_stamp(root: &Path, dir: &Path, stamp: &mut Stamp) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            collect_stamp(root, &path, stamp);
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if path.file_name().and_then(|n| n.to_str()) == Some(MANIFEST_FILE) && path.parent() == Some(root) {
+            continue;
+        }
+        let rel = match path.strip_prefix(root) {
+            Ok(r) => r.to_string_lossy().replace('\\', "/"),
+            Err(_) => continue,
+        };
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let nanos = modified
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        stamp.newest = stamp.newest.max(modified);
+        stamp.total_size = stamp.total_size.wrapping_add(meta.len());
+        stamp.files += 1;
+        stamp_mix(&mut stamp.mix, rel.as_bytes());
+        stamp_mix(&mut stamp.mix, &meta.len().to_le_bytes());
+        stamp_mix(&mut stamp.mix, &nanos.to_le_bytes());
+    }
+}
+
+pub(crate) fn sysroot_stamp(root: &Path) -> Stamp {
+    let mut stamp = Stamp {
+        newest: std::time::SystemTime::UNIX_EPOCH,
+        total_size: 0,
+        files: 0,
+        mix: 0xcbf29ce484222325,
+    };
+    collect_stamp(root, root, &mut stamp);
+    stamp
+}
+
+static IDENTITY_MEMO: std::sync::Mutex<Option<(PathBuf, Stamp, String)>> =
+    std::sync::Mutex::new(None);
 
 #[derive(Clone, Debug)]
 pub struct Sysroot {
@@ -274,14 +378,25 @@ impl Sysroot {
     pub fn identity(&self) -> String {
         match &self.root {
             Some(root) => {
-                if let Ok(body) = std::fs::read(root.join(MANIFEST_FILE))
-                    && let Ok(manifest) = parse_manifest(&body)
-                    && manifest.version == PACK_MANIFEST_VERSION
-                    && let Ok(pack) = pack::read_manifest(root)
-                {
+                if let Ok(pack) = pack::read_manifest(root) {
                     return pack.integrity.digest;
                 }
-                content_hash(root)
+                let stamp = sysroot_stamp(root);
+                {
+                    let memo = IDENTITY_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((cached_root, cached_stamp, value)) = memo.as_ref()
+                        && cached_root == root
+                        && *cached_stamp == stamp
+                    {
+                        return value.clone();
+                    }
+                }
+                let value = content_hash(root);
+                {
+                    let mut memo = IDENTITY_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+                    *memo = Some((root.clone(), stamp, value.clone()));
+                }
+                value
             }
             None => "host".to_string(),
         }
@@ -320,6 +435,27 @@ mod tests {
         for triple in SUPPORTED_TARGETS {
             assert!(is_supported_target(triple));
         }
+    }
+
+    #[test]
+    fn link_entries_are_exposed_per_target() {
+        assert!(target_declares_lib("x86_64-unknown-linux-gnu", "c"));
+        assert!(target_declares_lib("x86_64-unknown-linux-gnu", "m"));
+        assert!(target_declares_lib("x86_64-unknown-linux-musl", "c"));
+        assert!(target_declares_lib("aarch64-unknown-linux-gnu", "pthread"));
+        assert!(!target_declares_lib("x86_64-unknown-none", "c"));
+        assert!(!target_declares_lib("x86_64-unknown-none", "m"));
+        assert!(!target_declares_lib("aarch64-unknown-none", "c"));
+        assert!(!target_declares_lib("x86_64-pc-windows-msvc", "c"));
+        let none = link_map_for("x86_64-unknown-none").expect("none descriptor");
+        assert!(none.libs.is_empty());
+        assert!(none.crt.is_empty());
+        assert!(none.crt_end.is_empty());
+        assert_eq!(none.builtins, None);
+        let gnu = link_map_for("x86_64-unknown-linux-gnu").expect("gnu descriptor");
+        assert!(gnu.libs.contains_key("c"));
+        assert!(gnu.libs.contains_key("m"));
+        assert!(link_map_for("x86_64-pc-windows-msvc").is_none());
     }
 
     #[test]
@@ -404,6 +540,35 @@ mod tests {
         std::fs::write(&payload, b"other").unwrap();
         assert_ne!(Sysroot::custom(root.clone()).identity(), first);
         assert_eq!(Sysroot::host().identity(), "host");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_hash_matches_one_shot_construction() {
+        use sha2::{Digest, Sha256};
+        let root = scratch("content-hash-stream");
+        write_manifest(&root, "");
+        let small = b"bytes".to_vec();
+        let big: Vec<u8> = (0..200_001usize).map(|i| (i % 251) as u8).collect();
+        std::fs::write(root.join("a.txt"), &small).unwrap();
+        let big_path = root.join("lib").join("big.a");
+        std::fs::create_dir_all(big_path.parent().unwrap()).unwrap();
+        std::fs::write(&big_path, &big).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(&2u64.to_le_bytes());
+        for (rel, bytes) in [("a.txt", &small), ("lib/big.a", &big)] {
+            hasher.update(&(rel.len() as u64).to_le_bytes());
+            hasher.update(rel.as_bytes());
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        let digest = hasher.finalize();
+        let mut expected = String::from("sha256:");
+        for b in digest {
+            expected.push(char::from_digit((b >> 4) as u32, 16).unwrap());
+            expected.push(char::from_digit((b & 0xf) as u32, 16).unwrap());
+        }
+        assert_eq!(content_hash(&root), expected);
         let _ = std::fs::remove_dir_all(&root);
     }
 

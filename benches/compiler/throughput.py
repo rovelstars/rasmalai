@@ -141,6 +141,7 @@ def main():
         print(f"error: rnx binary not found at {rnx} "
               f"(build it or pass --rnx)", file=sys.stderr)
         return 2
+    rnx = rnx.resolve()
 
     env = dict(os.environ)
     env.setdefault("RNX_VENDOR_DIR", str(REPO / "compiler/stdlib/src"))
@@ -160,7 +161,7 @@ def main():
                 source = src_dir / path.name
                 shutil.copyfile(path, source)
             for _ in range(args.runs):
-                runs.append(build_once(rnx, source, args.extra_flags, env))
+                runs.append(build_once(rnx, source, args.extra_flag, env))
 
         phase_names = []
         for run in runs:

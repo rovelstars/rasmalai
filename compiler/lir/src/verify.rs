@@ -237,13 +237,7 @@ fn check_instr(
                 local_ok(nlocals, *c, "", fname, diags);
             }
         }
-        Instr::Call {
-            dsts,
-            err,
-            target,
-            args,
-            ..
-        } => {
+        Instr::Call(call) => { let dsts = &call.dsts; let err = &call.err; let target = &call.target; let args = &call.args;
             for d in dsts {
                 local_ok(nlocals, *d, "", fname, diags);
             }
@@ -355,7 +349,7 @@ fn check_instr(
         }
         Instr::ReleaseField { obj, .. } => local_ok(nlocals, *obj, "", fname, diags),
         Instr::Defer { body, .. } => {
-            for ins in body {
+            for ins in body.iter() {
                 check_instr(module, fi, ins, nlocals, diags);
             }
         }
@@ -365,6 +359,18 @@ fn check_instr(
             local_ok(nlocals, *message, "", fname, diags);
         }
         Instr::Panic { message, .. } => local_ok(nlocals, *message, "", fname, diags),
+        Instr::StaticLoad { dst, slot, .. } => {
+            local_ok(nlocals, *dst, "", fname, diags);
+            if *slot >= module.statics.len() {
+                diags.push(Diagnostic::new(Code::E108, "static slot out of range"));
+            }
+        }
+        Instr::StaticStore { slot, src, .. } => {
+            local_ok(nlocals, *src, "", fname, diags);
+            if *slot >= module.statics.len() {
+                diags.push(Diagnostic::new(Code::E108, "static slot out of range"));
+            }
+        }
     }
 }
 

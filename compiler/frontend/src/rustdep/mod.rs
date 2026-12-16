@@ -10,6 +10,7 @@ pub mod graph;
 pub mod infer;
 pub mod media_state;
 pub mod registry;
+pub mod shim;
 pub mod rustdoc;
 pub mod surface;
 pub mod toolchain;

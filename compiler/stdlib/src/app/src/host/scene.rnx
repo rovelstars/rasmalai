@@ -1,0 +1,1280 @@
+//! GPU display-list renderer and font registry, ported from the scene
+//! wrapper crate. The caller owns one SceneState per GpuCore and passes it
+//! to every call, so shaping, registered fonts, and decoded-image caches
+//! share one FontContext. Blur groups (kinds 21/22) render their body on
+//! the CPU with vello_cpu, blur the straight-alpha pixels with a separable
+//! gaussian, and composite the full-frame result as an image. Text and
+//! images inside a blur body are skipped during the CPU replay (vello_cpu
+//! exposes no generated glyph-run fill or image paint).
+
+import { ByteBuffer, UInt8View, Float32View, Float64View } from "@std/bytes"
+import { Map } from "@std/collections"
+import { Math } from "@std/math"
+import { GpuScene, GAffine, GColor, GColorStop, GImageData, GRenderer, GBezPath, GFontData, Glyph as VelloGlyph } from "vello"
+import { LayoutContext, StyleProperty, FontStyleValue, Glyph, ParleyFontContext } from "parley"
+import { Device, Queue, TextureView } from "wgpu"
+import { RenderContext, Resources, PaintType, AlphaColor, Color, Rect, PixmapMut, Affine as CpuAffine, BezPath as CpuBezPath, PointKurboStruct as CpuPoint, Stroke as CpuStroke, Cap as CpuCap, Join as CpuJoin, Fill as CpuFill, BlendMode as CpuBlend, Mix as CpuMix, Compose as CpuCompose } from "vello_cpu"
+
+fn cpuRoundedRectPath(x: Float, y: Float, w: Float, h: Float, r: Float): CpuBezPath {
+    let path = new CpuBezPath()
+    let rad = r
+    if rad < 0.0 { rad = 0.0 }
+    if rad > w / 2.0 { rad = w / 2.0 }
+    if rad > h / 2.0 { rad = h / 2.0 }
+    path.moveTo(CpuPoint(x + rad, y))
+    path.lineTo(CpuPoint(x + w - rad, y))
+    path.quadTo(CpuPoint(x + w, y), CpuPoint(x + w, y + rad))
+    path.lineTo(CpuPoint(x + w, y + h - rad))
+    path.quadTo(CpuPoint(x + w, y + h), CpuPoint(x + w - rad, y + h))
+    path.lineTo(CpuPoint(x + rad, y + h))
+    path.quadTo(CpuPoint(x, y + h), CpuPoint(x, y + h - rad))
+    path.lineTo(CpuPoint(x, y + rad))
+    path.quadTo(CpuPoint(x, y), CpuPoint(x + rad, y))
+    path.closePath()
+    return path
+}
+
+fn cpuIdentity(): CpuAffine {
+    return CpuAffine.default_()
+}
+
+fn cpuNew6(a: Float, b: Float, c: Float, d: Float, e: Float, f: Float): CpuAffine {
+    let buf = ByteBuffer.allocate(48)
+    buf.writeFloat64LE(0, a)
+    buf.writeFloat64LE(8, b)
+    buf.writeFloat64LE(16, c)
+    buf.writeFloat64LE(24, d)
+    buf.writeFloat64LE(32, e)
+    buf.writeFloat64LE(40, f)
+    return CpuAffine.create(Float64View.wrap(buf))
+}
+
+fn cpuMul(x: CpuAffine, y: CpuAffine): CpuAffine {
+    let s = x.asCoeffs()
+    let o = y.asCoeffs()
+    return cpuNew6(
+        s.get(0) * o.get(0) + s.get(2) * o.get(1),
+        s.get(1) * o.get(0) + s.get(3) * o.get(1),
+        s.get(0) * o.get(2) + s.get(2) * o.get(3),
+        s.get(1) * o.get(2) + s.get(3) * o.get(3),
+        s.get(0) * o.get(4) + s.get(2) * o.get(5) + s.get(4),
+        s.get(1) * o.get(4) + s.get(3) * o.get(5) + s.get(5))
+}
+
+fn cpuCap(cap: Int): CpuCap {
+    if cap == 1 {
+        return CpuCap.Round
+    }
+    if cap == 2 {
+        return CpuCap.Square
+    }
+    return CpuCap.Butt
+}
+
+fn cpuJoin(join: Int): CpuJoin {
+    if join == 1 {
+        return CpuJoin.Round
+    }
+    if join == 2 {
+        return CpuJoin.Bevel
+    }
+    return CpuJoin.Miter
+}
+
+fn cpuStroke(width: Float, cap: Int, join: Int): CpuStroke {
+    return new CpuStroke(width).withCaps(cpuCap(cap)).withJoin(cpuJoin(join))
+}
+
+fn cpuBlend(id: Int): CpuBlend {
+    if id == 1 {
+        return CpuBlend(CpuMix.Multiply, CpuCompose.SrcOver)
+    }
+    if id == 2 {
+        return CpuBlend(CpuMix.Screen, CpuCompose.SrcOver)
+    }
+    if id == 3 {
+        return CpuBlend(CpuMix.Overlay, CpuCompose.SrcOver)
+    }
+    if id == 4 {
+        return CpuBlend(CpuMix.Darken, CpuCompose.SrcOver)
+    }
+    if id == 5 {
+        return CpuBlend(CpuMix.Lighten, CpuCompose.SrcOver)
+    }
+    if id == 6 {
+        return CpuBlend(CpuMix.Difference, CpuCompose.SrcOver)
+    }
+    if id == 7 {
+        return CpuBlend(CpuMix.Exclusion, CpuCompose.SrcOver)
+    }
+    if id == 8 {
+        return CpuBlend(CpuMix.Normal, CpuCompose.Plus)
+    }
+    return CpuBlend.default_()
+}
+
+class FontEntry {
+    let id: Int
+    let hash: Int
+    let name: String
+    let bytes: Int
+
+    init(id: Int, hash: Int, name: String, bytes: Int) {
+        this.id = id
+        this.hash = hash
+        this.name = name
+        this.bytes = bytes
+    }
+}
+
+class ShapeEntry {
+    let font: GFontData
+    let size: Float
+    let glyphs: Array<VelloGlyph>
+
+    init(font: GFontData, size: Float, glyphs: Array<VelloGlyph>) {
+        this.font = font
+        this.size = size
+        this.glyphs = glyphs
+    }
+}
+
+class BlurSpec {
+    let start: Int
+    let end: Int
+    let x: Float
+    let y: Float
+    let w: Float
+    let h: Float
+    let sigma: Float
+    let cpuT: CpuAffine
+
+    init(start: Int, end: Int, x: Float, y: Float, w: Float, h: Float, sigma: Float, cpuT: CpuAffine) {
+        this.start = start
+        this.end = end
+        this.x = x
+        this.y = y
+        this.w = w
+        this.h = h
+        this.sigma = sigma
+        this.cpuT = cpuT
+    }
+}
+
+pub class SceneState {
+    let fcx: ParleyFontContext = ParleyFontContext.create()
+    let cx: LayoutContext = new LayoutContext()
+    let fonts: Array<FontEntry> = []
+    let fontBytes: Int = 0
+    let frameIds: Array<Int> = []
+    let frameNames: Array<String> = []
+    let imageCache: Map<Int, GImageData> = new Map<Int, GImageData>()
+    let imageCacheBytes: Int = 0
+}
+
+fn u32At(view: UInt8View, at: Int): Int {
+    return view.get(at) | (view.get(at + 1) << 8) | (view.get(at + 2) << 16) | (view.get(at + 3) << 24)
+}
+
+fn f64At(view: UInt8View, at: Int, scratch: ByteBuffer): Float {
+    scratch.writeUInt8(0, view.get(at))
+    scratch.writeUInt8(1, view.get(at + 1))
+    scratch.writeUInt8(2, view.get(at + 2))
+    scratch.writeUInt8(3, view.get(at + 3))
+    scratch.writeUInt8(4, view.get(at + 4))
+    scratch.writeUInt8(5, view.get(at + 5))
+    scratch.writeUInt8(6, view.get(at + 6))
+    scratch.writeUInt8(7, view.get(at + 7))
+    return scratch.readFloat64LE(0)
+}
+
+fn f32BitsAt(view: UInt8View, at: Int, scratch: ByteBuffer): Float {
+    scratch.writeUInt8(0, view.get(at))
+    scratch.writeUInt8(1, view.get(at + 1))
+    scratch.writeUInt8(2, view.get(at + 2))
+    scratch.writeUInt8(3, view.get(at + 3))
+    return Float32View.wrap(scratch).get(0)
+}
+
+fn fnv1aView(view: UInt8View, at: Int, len: Int): Int {
+    let hash = 1469598103934665603
+    let i = 0
+    while i < len {
+        hash = (hash ^ view.get(at + i)) * 1099511628211
+        i += 1
+    }
+    return hash
+}
+
+fn fnv1aBytes(buf: ByteBuffer): Int {
+    let hash = 1469598103934665603
+    let i = 0
+    while i < buf.length() {
+        hash = (hash ^ buf.readUInt8(i)) * 1099511628211
+        i += 1
+    }
+    return hash
+}
+
+fn normalizeWeight(weight: Int): Int {
+    if weight <= 0 {
+        return 400
+    }
+    if weight < 100 {
+        return 100
+    }
+    if weight > 900 {
+        return 900
+    }
+    return weight
+}
+
+fn normalizeFamily(family: Int): Int {
+    if (family >= 0 && family <= 11) || family >= 100 {
+        return family
+    }
+    return 0
+}
+
+fn roundInt(v: Float): Int {
+    if v >= 0.0 {
+        return Int(v + 0.5)
+    }
+    return Int(v - 0.5)
+}
+
+fn textStyle(e: Float, f: Float): Array<Int> {
+    let packed = roundInt(e)
+    let family = normalizeFamily(packed / 1000000)
+    let styles = packed % 1000000
+    let italic = 0
+    if styles >= 10000 { italic = 1 }
+    let raw = styles
+    if italic == 1 { raw = styles - 10000 }
+    let trackingBits = 0
+    if f == f { trackingBits = 1 }
+    let out: Array<Int> = []
+    out.push(normalizeWeight(raw))
+    out.push(italic)
+    out.push(family)
+    if trackingBits == 1 {
+        out.push(1)
+    } else {
+        out.push(0)
+    }
+    return out
+}
+
+fn genericFamilyString(id: Int): String {
+    if id == 1 { return "serif" }
+    if id == 2 { return "monospace" }
+    if id == 3 { return "cursive" }
+    if id == 4 { return "fantasy" }
+    if id == 5 { return "system-ui" }
+    if id == 6 { return "ui-serif" }
+    if id == 7 { return "ui-sans-serif" }
+    if id == 8 { return "ui-monospace" }
+    if id == 9 { return "ui-rounded" }
+    if id == 10 { return "emoji" }
+    if id == 11 { return "math" }
+    return "sans-serif"
+}
+
+fn registeredFamily(state: SceneState, id: Int): String {
+    let i = 0
+    while i < state.frameIds.length() {
+        if state.frameIds[i] == id {
+            return state.frameNames[i]
+        }
+        i += 1
+    }
+    i = 0
+    while i < state.fonts.length() {
+        if state.fonts[i].id == id {
+            return state.fonts[i].name
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn shapeText(state: SceneState, text: String, size: Float, weight: Int, italic: Bool, tracking: Float, family: Int, familyName: String): Array<ShapeEntry> {
+    let out: Array<ShapeEntry> = []
+    let builder = state.cx.rangedBuilder(state.fcx, text, 1.0, true)
+    builder.pushDefault(StyleProperty.FontSize(size))
+    if familyName != "" {
+        builder.pushDefault(StyleProperty.FontFamily(familyName))
+    } else {
+        builder.pushDefault(StyleProperty.FontFamily(genericFamilyString(family)))
+    }
+    if weight != 400 {
+        builder.pushDefault(StyleProperty.FontWeight(weight))
+    }
+    if italic {
+        builder.pushDefault(StyleProperty.FontStyle(FontStyleValue.Italic))
+    }
+    if tracking != 0.0 {
+        builder.pushDefault(StyleProperty.LetterSpacing(tracking))
+    }
+    let layout = builder.build(text)
+    layout.breakAllLines(null)
+    let keepFcx = state.fcx.handle
+    let keepCx = state.cx.handle
+    let keepLayout = layout.handle
+    for line in layout.lines() {
+        let metrics = line.metrics()
+        let baseline = metrics.baseline
+        let runOffset = metrics.inline_min_coord
+        for run in line.runs() {
+            let font: GFontData = run.font()
+            let fontSize = run.fontSize()
+            let glyphs: Array<VelloGlyph> = []
+            let offset = runOffset
+            for cluster in run.visualClusters() {
+                for g in cluster.glyphs() {
+                    glyphs.push(VelloGlyph(g.id, offset + g.x, baseline + g.y, g.advance))
+                    offset += g.advance
+                }
+            }
+            if glyphs.length() > 0 {
+                out.push(new ShapeEntry(font, fontSize, glyphs))
+            }
+            runOffset += run.advance()
+        }
+    }
+    let keepAll = keepFcx + keepCx + keepLayout
+    if keepAll == -999999999 {
+        return []
+    }
+    return out
+}
+
+fn registerFontScene(state: SceneState, id: Int, name: String, data: UInt8View): Int {
+    if id < 100 || id > 115 || name == "" || data.length() == 0 {
+        return -1
+    }
+    let hash = fnv1aView(data, 0, data.length())
+    let existing = -1
+    let existingBytes = 0
+    let i = 0
+    while i < state.fonts.length() {
+        if state.fonts[i].id == id {
+            existing = i
+            existingBytes = state.fonts[i].bytes
+            if state.fonts[i].hash == hash {
+                return 0
+            }
+        }
+        i += 1
+    }
+    let faces = state.fonts.length()
+    if existing >= 0 {
+        faces -= 1
+    }
+    let existingPart = 0
+    if existing >= 0 { existingPart = existingBytes }
+    let bytes = state.fontBytes - existingPart + data.length()
+    if faces >= 16 || bytes > 8388608 {
+        return -2
+    }
+    let nameBytes = ByteBuffer.fromString(name)
+    let rc = state.fcx.registerFontBlob(UInt8View.wrap(nameBytes), data)
+    if rc == 0 {
+        return -1
+    }
+    if existing >= 0 {
+        state.fontBytes -= existingBytes
+        let kept: Array<FontEntry> = []
+        let k = 0
+        while k < state.fonts.length() {
+            if k != existing {
+                kept.push(state.fonts[k])
+            }
+            k += 1
+        }
+        state.fonts = kept
+    }
+    state.fonts.push(new FontEntry(id, hash, name, data.length()))
+    state.fontBytes += data.length()
+    return 0
+}
+
+fn isSvgBytes(buf: ByteBuffer): Bool {
+    let at = 0
+    if buf.length() >= 3 && buf.readUInt8(0) == 0xEF && buf.readUInt8(1) == 0xBB && buf.readUInt8(2) == 0xBF {
+        at = 3
+    }
+    while at < buf.length() {
+        let c = buf.readUInt8(at)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            at += 1
+        } else {
+            break
+        }
+    }
+    return at + 4 <= buf.length() && buf.readUInt8(at) == 60 && buf.readUInt8(at + 1) == 115 && buf.readUInt8(at + 2) == 118 && buf.readUInt8(at + 3) == 103
+}
+
+fn cacheInsert(state: SceneState, key: Int, image: GImageData, bytes: Int): Void {
+    if bytes > 33554432 {
+        return
+    }
+    let cache: Map<Int, GImageData> = state.imageCache
+    if cache.len() >= 64 {
+        state.imageCache = new Map<Int, GImageData>()
+        cache = state.imageCache
+        state.imageCacheBytes = 0
+    }
+    cache.set(key, image)
+    state.imageCacheBytes += bytes
+}
+
+fn decodeImage(state: SceneState, buf: ByteBuffer): GImageData? {
+    let key = fnv1aBytes(buf) ^ (buf.length() * 1099511628211)
+    let cache: Map<Int, GImageData> = state.imageCache
+    let cached = cache.get(key)
+    if cached != null {
+        return cached
+    }
+    let image: GImageData? = null
+    if buf.length() >= 24 && u32At(UInt8View.wrap(buf), 0) == 0x52584E52 {
+        let w = u32At(UInt8View.wrap(buf), 4)
+        let h = u32At(UInt8View.wrap(buf), 8)
+        let stride = u32At(UInt8View.wrap(buf), 12)
+        let format = u32At(UInt8View.wrap(buf), 16)
+        let len = u32At(UInt8View.wrap(buf), 20)
+        if w > 0 && h > 0 && format == 0 && stride == w * 4 && len == stride * h && buf.length() >= 24 + len {
+            image = GImageData.fromRgba(UInt8View.wrap(buf.slice(24, 24 + len)), w, h)
+        }
+    } else if isSvgBytes(buf) {
+        image = GImageData.decodeSvg(UInt8View.wrap(buf), 0, 0)
+    } else if buf.length() >= 8 && buf.readUInt8(0) == 0x89 && buf.readUInt8(1) == 80 && buf.readUInt8(2) == 78 && buf.readUInt8(3) == 71 {
+        image = GImageData.decodePng(UInt8View.wrap(buf))
+    } else if buf.length() >= 2 && buf.readUInt8(0) == 0xFF && buf.readUInt8(1) == 0xD8 {
+        image = GImageData.decodeJpeg(UInt8View.wrap(buf))
+    } else if buf.length() >= 12 && buf.readUInt8(0) == 82 && buf.readUInt8(1) == 73 && buf.readUInt8(2) == 70 && buf.readUInt8(3) == 70 && buf.readUInt8(8) == 87 && buf.readUInt8(9) == 69 && buf.readUInt8(10) == 66 && buf.readUInt8(11) == 80 {
+        image = GImageData.decodeWebp(UInt8View.wrap(buf))
+    }
+    if image == null {
+        return null
+    }
+    let found: GImageData = image
+    cacheInsert(state, key, found, found.imgWidth() * found.imgHeight() * 4)
+    return found
+}
+
+fn copyRange(view: UInt8View, at: Int, len: Int): ByteBuffer {
+    let buf = ByteBuffer.allocate(len)
+    let i = 0
+    while i < len {
+        buf.writeUInt8(i, view.get(at + i))
+        i += 1
+    }
+    return buf
+}
+
+fn parseFontTable(state: SceneState, view: UInt8View, blobAt: Int): Int {
+    state.frameIds = []
+    state.frameNames = []
+    if blobAt + 4 > view.length() || u32At(view, blobAt) != 0x464E5432 {
+        return 0
+    }
+    if blobAt + 12 > view.length() {
+        return -22
+    }
+    let tableLen = u32At(view, blobAt + 4)
+    let count = u32At(view, blobAt + 8)
+    if tableLen < 12 {
+        return -22
+    }
+    if count > 16 {
+        return -23
+    }
+    let at = blobAt + 12
+    let end = blobAt + tableLen
+    let i = 0
+    while i < count {
+        if at + 8 > end || at + 8 > view.length() {
+            return -22
+        }
+        let id = u32At(view, at)
+        let nameLen = u32At(view, at + 4)
+        at += 8
+        if nameLen == 0 || at + nameLen > end || at + nameLen > view.length() {
+            return -22
+        }
+        if id < 100 || id > 115 {
+            return -22
+        }
+        let dup = false
+        let j = 0
+        while j < state.frameIds.length() {
+            if state.frameIds[j] == id {
+                dup = true
+            }
+            j += 1
+        }
+        if dup {
+            return -22
+        }
+        state.frameIds.push(id)
+        state.frameNames.push(copyRange(view, at, nameLen).readString(0, nameLen))
+        at += nameLen
+        i += 1
+    }
+    return 0
+}
+
+fn collectBlurSpecs(view: UInt8View, blobAt: Int, count: Int, scratch: ByteBuffer): Array<BlurSpec> {
+    let out: Array<BlurSpec> = []
+    let cur = cpuIdentity()
+    let stack: Array<CpuAffine> = []
+    let openIndex = -1
+    let openT = cpuIdentity()
+    let depth = 0
+    let i = 0
+    while i < count {
+        let at = 32 + i * 64
+        let kind = u32At(view, at)
+        if kind == 7 {
+            let next = cpuMul(cur, cpuNew6(f64At(view, at + 16, scratch), f64At(view, at + 24, scratch), f64At(view, at + 32, scratch), f64At(view, at + 40, scratch), f64At(view, at + 48, scratch), f64At(view, at + 56, scratch)))
+            stack.push(cur)
+            cur = next
+        } else if kind == 8 {
+            if stack.length() > 0 {
+                cur = stack.pop()
+            } else {
+                cur = cpuIdentity()
+            }
+        } else if kind == 21 {
+            if depth == 0 {
+                openIndex = i
+                openT = cpuMul(cur, cpuIdentity())
+            }
+            depth += 1
+        } else if kind == 22 {
+            if depth > 0 {
+                depth -= 1
+                if depth == 0 && openIndex >= 0 {
+                    let pat = 32 + openIndex * 64
+                    out.push(new BlurSpec(openIndex + 1, i, f64At(view, pat + 16, scratch), f64At(view, pat + 24, scratch), f64At(view, pat + 32, scratch), f64At(view, pat + 40, scratch), f64At(view, pat + 48, scratch), cpuMul(openT, cpuIdentity())))
+                    openIndex = -1
+                }
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+fn cpuStraighten(out: ByteBuffer, byteCount: Int): Void {
+    let i = 0
+    while i < byteCount {
+        let a = out.readUInt8(i + 3)
+        if a == 0 {
+            out.writeUInt8(i, 0)
+            out.writeUInt8(i + 1, 0)
+            out.writeUInt8(i + 2, 0)
+        } else if a != 255 {
+            let r = (out.readUInt8(i) * 255 + a / 2) / a
+            let g = (out.readUInt8(i + 1) * 255 + a / 2) / a
+            let b = (out.readUInt8(i + 2) * 255 + a / 2) / a
+            let cr = r
+            if cr > 255 { cr = 255 }
+            let cg = g
+            if cg > 255 { cg = 255 }
+            let cb = b
+            if cb > 255 { cb = 255 }
+            out.writeUInt8(i, cr)
+            out.writeUInt8(i + 1, cg)
+            out.writeUInt8(i + 2, cb)
+        }
+        i += 4
+    }
+}
+
+fn gaussianBlur(pixels: ByteBuffer, width: Int, height: Int, sigma: Float): Void {
+    if !(sigma > 0.0) || sigma != sigma {
+        return
+    }
+    let radius = 1
+    while radius < 48 && Float(radius) < 3.0 * sigma {
+        radius += 1
+    }
+    let diameter = radius * 2 + 1
+    let weights: Array<Float> = []
+    let sum = 0.0
+    let k = -radius
+    while k <= radius {
+        let wgt = Math.pow(2.718281828459045, -(Float(k) * Float(k)) / (2.0 * sigma * sigma))
+        weights.push(wgt)
+        sum += wgt
+        k += 1
+    }
+    let count = width * height * 4
+    let tmp: Array<Float> = []
+    let t = 0
+    while t < count {
+        tmp.push(0.0)
+        t += 1
+    }
+    let y = 0
+    while y < height {
+        let x = 0
+        while x < width {
+            let outR = 0.0
+            let outG = 0.0
+            let outB = 0.0
+            let outA = 0.0
+            let tap = 0
+            while tap < diameter {
+                let sx = x + tap - radius
+                if sx < 0 { sx = 0 }
+                if sx >= width { sx = width - 1 }
+                let srcAt = (y * width + sx) * 4
+                let wgt = weights[tap] / sum
+                outR += Float(pixels.readUInt8(srcAt)) * wgt
+                outG += Float(pixels.readUInt8(srcAt + 1)) * wgt
+                outB += Float(pixels.readUInt8(srcAt + 2)) * wgt
+                outA += Float(pixels.readUInt8(srcAt + 3)) * wgt
+                tap += 1
+            }
+            let dstAt = (y * width + x) * 4
+            tmp[dstAt] = outR
+            tmp[dstAt + 1] = outG
+            tmp[dstAt + 2] = outB
+            tmp[dstAt + 3] = outA
+            x += 1
+        }
+        y += 1
+    }
+    y = 0
+    while y < height {
+        let x = 0
+        while x < width {
+            let outR = 0.0
+            let outG = 0.0
+            let outB = 0.0
+            let outA = 0.0
+            let tap = 0
+            while tap < diameter {
+                let sy = y + tap - radius
+                if sy < 0 { sy = 0 }
+                if sy >= height { sy = height - 1 }
+                let srcAt = (sy * width + x) * 4
+                let wgt = weights[tap] / sum
+                outR += tmp[srcAt] * wgt
+                outG += tmp[srcAt + 1] * wgt
+                outB += tmp[srcAt + 2] * wgt
+                outA += tmp[srcAt + 3] * wgt
+                tap += 1
+            }
+            let dstAt = (y * width + x) * 4
+            pixels.writeUInt8(dstAt, clampByte(outR))
+            pixels.writeUInt8(dstAt + 1, clampByte(outG))
+            pixels.writeUInt8(dstAt + 2, clampByte(outB))
+            pixels.writeUInt8(dstAt + 3, clampByte(outA))
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn clampByte(v: Float): Int {
+    let r = Int(v + 0.5)
+    if r < 0 { return 0 }
+    if r > 255 { return 255 }
+    return r
+}
+
+fn cpuSolidPaint(color: Int): PaintType {
+    let components = ByteBuffer.allocate(16)
+    components.writeFloat32LE(0, Float((color >> 24) & 255) / 255.0)
+    components.writeFloat32LE(4, Float((color >> 16) & 255) / 255.0)
+    components.writeFloat32LE(8, Float((color >> 8) & 255) / 255.0)
+    components.writeFloat32LE(12, Float(color & 255) / 255.0)
+    return PaintType.Solid(AlphaColor.create(Float32View.wrap(components)))
+}
+
+fn buildCpuPath(view: UInt8View, blobAt: Int, at: Int, verbs: Int, scratch: ByteBuffer): CpuBezPath? {
+    let path = new CpuBezPath()
+    let cur = blobAt + at
+    let i = 0
+    while i < verbs {
+        if cur >= blobAt + 0 && cur + 1 > view.length() {
+            return null
+        }
+        let verb = view.get(cur)
+        cur += 1
+        if verb == 0 {
+            path.moveTo(CpuPoint(f64At(view, cur, scratch), f64At(view, cur + 8, scratch)))
+            cur += 16
+        } else if verb == 1 {
+            path.lineTo(CpuPoint(f64At(view, cur, scratch), f64At(view, cur + 8, scratch)))
+            cur += 16
+        } else if verb == 2 {
+            path.quadTo(CpuPoint(f64At(view, cur, scratch), f64At(view, cur + 8, scratch)), CpuPoint(f64At(view, cur + 16, scratch), f64At(view, cur + 24, scratch)))
+            cur += 32
+        } else if verb == 3 {
+            path.curveTo(CpuPoint(f64At(view, cur, scratch), f64At(view, cur + 8, scratch)), CpuPoint(f64At(view, cur + 16, scratch), f64At(view, cur + 24, scratch)), CpuPoint(f64At(view, cur + 32, scratch), f64At(view, cur + 40, scratch)))
+            cur += 48
+        } else if verb == 4 {
+            path.closePath()
+        } else {
+            return null
+        }
+        i += 1
+    }
+    return path
+}
+
+fn buildGpuPath(view: UInt8View, blobAt: Int, at: Int, verbs: Int, scratch: ByteBuffer): GBezPath? {
+    let path = GBezPath.create()
+    let cur = blobAt + at
+    let i = 0
+    while i < verbs {
+        if cur + 1 > view.length() {
+            return null
+        }
+        let verb = view.get(cur)
+        cur += 1
+        if verb == 0 {
+            path.moveTo(f64At(view, cur, scratch), f64At(view, cur + 8, scratch))
+            cur += 16
+        } else if verb == 1 {
+            path.lineTo(f64At(view, cur, scratch), f64At(view, cur + 8, scratch))
+            cur += 16
+        } else if verb == 2 {
+            path.quadTo(f64At(view, cur, scratch), f64At(view, cur + 8, scratch), f64At(view, cur + 16, scratch), f64At(view, cur + 24, scratch))
+            cur += 32
+        } else if verb == 3 {
+            path.curveTo(f64At(view, cur, scratch), f64At(view, cur + 8, scratch), f64At(view, cur + 16, scratch), f64At(view, cur + 24, scratch), f64At(view, cur + 32, scratch), f64At(view, cur + 40, scratch))
+            cur += 48
+        } else if verb == 4 {
+            path.closePath()
+        } else {
+            return null
+        }
+        i += 1
+    }
+    return path
+}
+
+fn parseStops(view: UInt8View, blobAt: Int, blobLen: Int, at: Int, count: Int, scratch: ByteBuffer): Array<GColorStop>? {
+    if count < 2 || count > blobLen / 8 {
+        return null
+    }
+    let colors: Array<Int> = []
+    let offsets: Array<Float> = []
+    let i = 0
+    while i < count {
+        let p = blobAt + at + i * 8
+        if p + 8 > blobAt + blobLen {
+            return null
+        }
+        let off = f32BitsAt(view, p + 4, scratch)
+        if off != off {
+            return null
+        }
+        colors.push(u32At(view, p))
+        let clamped = off
+        if clamped < 0.0 { clamped = 0.0 }
+        if clamped > 1.0 { clamped = 1.0 }
+        offsets.push(clamped)
+        i += 1
+    }
+    let a = 1
+    while a < count {
+        let c = colors[a]
+        let o = offsets[a]
+        let b = a - 1
+        while b >= 0 && offsets[b] > o {
+            colors[b + 1] = colors[b]
+            offsets[b + 1] = offsets[b]
+            b -= 1
+        }
+        colors[b + 1] = c
+        offsets[b + 1] = o
+        a += 1
+    }
+    let out: Array<GColorStop> = []
+    let j = 0
+    while j < count {
+        let c = colors[j]
+        out.push(GColorStop.create(offsets[j], GColor.fromRgba8((c >> 24) & 255, (c >> 16) & 255, (c >> 8) & 255, c & 255)))
+        j += 1
+    }
+    return out
+}
+
+fn parseCpuFirstColor(view: UInt8View, blobAt: Int, blobLen: Int, at: Int, count: Int, scratch: ByteBuffer): Int {
+    if count < 2 || count > blobLen / 8 {
+        return -1
+    }
+    let colors: Array<Int> = []
+    let offsets: Array<Float> = []
+    let i = 0
+    while i < count {
+        let p = blobAt + at + i * 8
+        if p + 8 > blobAt + blobLen {
+            return -1
+        }
+        let off = f32BitsAt(view, p + 4, scratch)
+        if off != off {
+            return -1
+        }
+        colors.push(u32At(view, p))
+        let clamped = off
+        if clamped < 0.0 { clamped = 0.0 }
+        if clamped > 1.0 { clamped = 1.0 }
+        offsets.push(clamped)
+        i += 1
+    }
+    let a = 1
+    while a < count {
+        let c = colors[a]
+        let o = offsets[a]
+        let b = a - 1
+        while b >= 0 && offsets[b] > o {
+            colors[b + 1] = colors[b]
+            offsets[b + 1] = offsets[b]
+            b -= 1
+        }
+        colors[b + 1] = c
+        offsets[b + 1] = o
+        a += 1
+    }
+    return colors[0]
+}
+
+fn renderBlurBody(view: UInt8View, blobAt: Int, blobLen: Int, spec: BlurSpec, width: Int, height: Int, scratch: ByteBuffer): GImageData? {
+    if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+        return null
+    }
+    let byteCount = width * height * 4
+    let pixels = ByteBuffer.allocate(byteCount)
+    let pixmap = PixmapMut.create(width, height, UInt8View.wrap(pixels))
+    if pixmap == null {
+        return null
+    }
+    let ctx = new RenderContext(width, height)
+    let resources = new Resources()
+    let cur = cpuMul(spec.cpuT, cpuIdentity())
+    let tstack: Array<CpuAffine> = []
+    let layers: Array<Int> = []
+    let layerCounts: Array<Int> = []
+    ctx.setTransform(cpuMul(cur, cpuIdentity()))
+    ctx.pushClipRect(new Rect(spec.x, spec.y, spec.x + spec.w, spec.y + spec.h))
+    layers.push(1)
+    layerCounts.push(1)
+    let i = spec.start
+    while i < spec.end {
+        let at = 32 + i * 64
+        let kind = u32At(view, at)
+        let color = u32At(view, at + 4)
+        let a = u32At(view, at + 8)
+        let b = u32At(view, at + 12)
+        let x = f64At(view, at + 16, scratch)
+        let y = f64At(view, at + 24, scratch)
+        let w = f64At(view, at + 32, scratch)
+        let h = f64At(view, at + 40, scratch)
+        let e = f64At(view, at + 48, scratch)
+        let f = f64At(view, at + 56, scratch)
+        if kind == 1 {
+            ctx.setTransform(cpuMul(cur, cpuIdentity()))
+            ctx.setPaint(cpuSolidPaint(color))
+            ctx.fillRect(new Rect(x, y, x + w, y + h))
+        } else if kind == 5 {
+            ctx.setTransform(cpuMul(cur, cpuIdentity()))
+            ctx.setPaint(cpuSolidPaint(color))
+            ctx.fillPath(cpuRoundedRectPath(x, y, w, h, e))
+        } else if kind == 9 {
+            if blobAt + a + b * 16 <= view.length() {
+                let path = new CpuBezPath()
+                let j = 0
+                while j < b {
+                    let px = f64At(view, blobAt + a + j * 16, scratch)
+                    let py = f64At(view, blobAt + a + j * 16 + 8, scratch)
+                    if j == 0 {
+                        path.moveTo(CpuPoint(px, py))
+                    } else {
+                        path.lineTo(CpuPoint(px, py))
+                    }
+                    j += 1
+                }
+                if b > 0 {
+                    path.closePath()
+                }
+                ctx.setTransform(cpuMul(cur, cpuIdentity()))
+                ctx.setPaint(cpuSolidPaint(color))
+                ctx.fillPath(path)
+            }
+        } else if kind == 11 {
+            let path = buildCpuPath(view, blobAt, a, b, scratch)
+            if path != null {
+                ctx.setTransform(cpuMul(cur, cpuIdentity()))
+                ctx.setPaint(cpuSolidPaint(color))
+                let rule = CpuFill.NonZero
+                if e != 0.0 { rule = CpuFill.EvenOdd }
+                ctx.setFillRule(rule)
+                let foundPath: CpuBezPath = path
+                ctx.fillPath(foundPath)
+            }
+        } else if kind == 12 {
+            let path = buildCpuPath(view, blobAt, a, b, scratch)
+            if path != null {
+                let bits = Int(f)
+                ctx.setTransform(cpuMul(cur, cpuIdentity()))
+                ctx.setPaint(cpuSolidPaint(color))
+                ctx.setStroke(cpuStroke(e, bits & 3, (bits >> 2) & 3))
+                let foundPath2: CpuBezPath = path
+                ctx.strokePath(foundPath2)
+            }
+        } else if kind == 15 {
+            ctx.setTransform(cpuMul(cur, cpuIdentity()))
+            ctx.setPaint(cpuSolidPaint(color))
+            ctx.setStroke(cpuStroke(f, 0, 0))
+            ctx.strokePath(cpuRoundedRectPath(x, y, w, h, e))
+        } else if kind == 17 {
+            ctx.setTransform(cpuMul(cur, cpuIdentity()))
+            ctx.setPaint(cpuSolidPaint(color))
+            ctx.fillBlurredRoundedRect(new Rect(x, y, x + w, y + h), e, f)
+        } else if kind == 10 {
+            ctx.setTransform(cpuMul(cur, cpuIdentity()))
+            ctx.setPaint(cpuSolidPaint(color))
+            ctx.fillPath(cpuRoundedRectPath(x, y, w, h, e))
+        } else if kind == 25 {
+            let firstColor = parseCpuFirstColor(view, blobAt, blobLen, a, b, scratch)
+            if firstColor >= 0 {
+                ctx.setPaint(cpuSolidPaint(firstColor))
+                ctx.setTransform(cpuMul(cur, cpuIdentity()))
+                ctx.fillRect(new Rect(x, y, x + w, y + h))
+            }
+        } else if kind == 3 {
+            ctx.setTransform(cpuMul(cur, cpuIdentity()))
+            ctx.pushClipRect(new Rect(x, y, x + w, y + h))
+            layers.push(1)
+            layerCounts.push(1)
+        } else if kind == 18 {
+            ctx.setTransform(cpuMul(cur, cpuIdentity()))
+            ctx.pushClipPath(cpuRoundedRectPath(x, y, w, h, e))
+            layers.push(1)
+            layerCounts.push(1)
+        } else if kind == 19 {
+            ctx.setTransform(cpuMul(cur, cpuIdentity()))
+            if e > 0.0 {
+                ctx.pushClipPath(cpuRoundedRectPath(x, y, w, h, e))
+            } else {
+                ctx.pushClipRect(new Rect(x, y, x + w, y + h))
+            }
+            layers.push(1)
+            layerCounts.push(1)
+        } else if kind == 13 {
+            ctx.setTransform(cpuMul(cur, cpuIdentity()))
+            ctx.pushClipRect(new Rect(x, y, x + w, y + h))
+            let pushed = 1
+            let blend = Int(f)
+            if blend != 0 {
+                ctx.pushBlendLayer(cpuBlend(blend))
+                pushed += 1
+            }
+            if e != 1.0 {
+                ctx.pushOpacityLayer(e)
+                pushed += 1
+            }
+            layers.push(1)
+            layerCounts.push(pushed)
+        } else if kind == 4 || kind == 14 || kind == 20 {
+            if layers.length() > 0 && layers[layers.length() - 1] == 1 {
+                layers.pop()
+                let n = layerCounts.pop()
+                while n > 0 {
+                    ctx.popLayer()
+                    n -= 1
+                }
+            }
+        } else if kind == 7 {
+            let next = cpuMul(cur, cpuNew6(x, y, w, h, e, f))
+            tstack.push(cur)
+            cur = next
+        } else if kind == 8 {
+            if tstack.length() > 0 {
+                cur = tstack.pop()
+            } else {
+                cur = cpuIdentity()
+            }
+        } else if kind == 21 {
+            let depth = 1
+            let j = i + 1
+            while j < spec.end && depth > 0 {
+                let k2 = u32At(view, 32 + j * 64)
+                if k2 == 21 {
+                    depth += 1
+                } else if k2 == 22 {
+                    depth -= 1
+                }
+                j += 1
+            }
+            layers.push(2)
+            layerCounts.push(0)
+            i = j - 1
+        } else if kind == 22 {
+            if layers.length() > 0 && layers[layers.length() - 1] == 2 {
+                layers.pop()
+                layerCounts.pop()
+            }
+        }
+        i += 1
+    }
+    while layerCounts.length() > 0 {
+        let n = layerCounts.pop()
+        layers.pop()
+        while n > 0 {
+            ctx.popLayer()
+            n -= 1
+        }
+    }
+    ctx.flush()
+    let livePixmap: PixmapMut = pixmap
+    ctx.render(livePixmap, resources)
+    cpuStraighten(pixels, byteCount)
+    if spec.sigma > 0.0 && spec.sigma == spec.sigma {
+        gaussianBlur(pixels, width, height, spec.sigma)
+    }
+    return GImageData.fromRgba(UInt8View.wrap(pixels), width, height)
+}
+
+fn buildScene(state: SceneState, view: UInt8View, blobAt: Int, blobLen: Int, count: Int, specs: Array<BlurSpec>, images: Array<GImageData>, imageOk: Array<Int>, scratch: ByteBuffer): GpuScene {
+    let scene = GpuScene.create()
+    let cur = GAffine.identity()
+    let tstack: Array<GAffine> = []
+    let layers: Array<Int> = []
+    let blurIndex = 0
+    let i = 0
+    while i < count {
+        let at = 32 + i * 64
+        let kind = u32At(view, at)
+        let color = u32At(view, at + 4)
+        let a = u32At(view, at + 8)
+        let b = u32At(view, at + 12)
+        let x = f64At(view, at + 16, scratch)
+        let y = f64At(view, at + 24, scratch)
+        let w = f64At(view, at + 32, scratch)
+        let h = f64At(view, at + 40, scratch)
+        let e = f64At(view, at + 48, scratch)
+        let f = f64At(view, at + 56, scratch)
+        if kind == 1 {
+            scene.fillRect(cur.mul(GAffine.identity()), color, x, y, w, h)
+        } else if kind == 5 {
+            scene.fillRounded(cur.mul(GAffine.identity()), color, x, y, w, h, e)
+        } else if kind == 17 {
+            scene.drawBlurredRounded(cur.mul(GAffine.identity()), color, x, y, w, h, e, f)
+        } else if kind == 15 {
+            scene.strokeRounded(cur.mul(GAffine.identity()), color, x, y, w, h, e, f)
+        } else if kind == 10 {
+            scene.fillRoundedGradient(cur.mul(GAffine.identity()), color, a, x, y, w, h, e)
+        } else if kind == 25 {
+            let stops = parseStops(view, blobAt, blobLen, a, b, scratch)
+            if stops != null {
+                let gkind = roundInt(e)
+                if gkind < 0 || gkind > 2 {
+                    gkind = 0
+                }
+                let radius = f
+                if !(radius > 0.0) {
+                    radius = 0.0
+                }
+                scene.fillGradientRect(cur.mul(GAffine.identity()), x, y, w, h, gkind, radius, stops)
+            }
+        } else if kind == 2 {
+            if blobAt + a + b <= view.length() {
+                let text = copyRange(view, blobAt + a, b).readString(0, b)
+                let style = textStyle(e, f)
+                let weight = style[0]
+                let italic = style[1] == 1
+                let family = style[2]
+                let tracking = 0.0
+                if style[3] == 1 { tracking = f }
+                let familyName = ""
+                if family >= 100 {
+                    familyName = registeredFamily(state, family)
+                    if familyName == "" {
+                        familyName = "sans-serif"
+                        let entries = shapeText(state, text, w, weight, italic, tracking, 0, "")
+                        for entry in entries {
+                            scene.drawGlyphs(entry.font, entry.size, color, cur.mul(GAffine.translate(x, y)), entry.glyphs)
+                        }
+                    }
+                }
+                if familyName != "sans-serif" {
+                    let entries = shapeText(state, text, w, weight, italic, tracking, family, familyName)
+                    for entry in entries {
+                        scene.drawGlyphs(entry.font, entry.size, color, cur.mul(GAffine.translate(x, y)), entry.glyphs)
+                    }
+                }
+            }
+        } else if kind == 6 {
+            if blobAt + a + b <= view.length() {
+                let image = decodeImage(state, copyRange(view, blobAt + a, b))
+                if image != null {
+                    let found: GImageData = image
+                    let iw = Float(found.imgWidth())
+                    let ih = Float(found.imgHeight())
+                    if iw > 0.0 && ih > 0.0 {
+                        let t = cur.mul(GAffine.translate(x, y)).mul(GAffine.scaleNonUniform(w / iw, h / ih))
+                        scene.drawImage(found, t)
+                    }
+                }
+            }
+        } else if kind == 3 {
+            scene.pushClipRect(cur.mul(GAffine.identity()), x, y, w, h)
+            layers.push(1)
+        } else if kind == 18 {
+            scene.pushClipRounded(cur.mul(GAffine.identity()), x, y, w, h, e)
+            layers.push(1)
+        } else if kind == 19 {
+            scene.pushMaskRect(cur.mul(GAffine.identity()), x, y, w, h, e)
+            layers.push(1)
+        } else if kind == 13 {
+            scene.pushLayer(cur.mul(GAffine.identity()), x, y, w, h, e, Int(f))
+            layers.push(1)
+        } else if kind == 9 {
+            if blobAt + a + b * 16 <= view.length() && b > 0 {
+                let path = GBezPath.create()
+                let j = 0
+                while j < b {
+                    let px = f64At(view, blobAt + a + j * 16, scratch)
+                    let py = f64At(view, blobAt + a + j * 16 + 8, scratch)
+                    if j == 0 {
+                        path.moveTo(px, py)
+                    } else {
+                        path.lineTo(px, py)
+                    }
+                    j += 1
+                }
+                path.closePath()
+                scene.fillPath(cur.mul(GAffine.identity()), color, path, 0)
+            }
+        } else if kind == 11 {
+            let path = buildGpuPath(view, blobAt, a, b, scratch)
+            if path != null {
+                let evenOdd = 0
+                if e != 0.0 { evenOdd = 1 }
+                let foundGpuPath: GBezPath = path
+                scene.fillPath(cur.mul(GAffine.identity()), color, foundGpuPath, evenOdd)
+            }
+        } else if kind == 12 {
+            let path = buildGpuPath(view, blobAt, a, b, scratch)
+            if path != null {
+                let bits = Int(f)
+                let foundGpuPath2: GBezPath = path
+                scene.strokePath(cur.mul(GAffine.identity()), color, foundGpuPath2, e, bits & 3, (bits >> 2) & 3)
+            }
+        } else if kind == 4 || kind == 14 {
+            if layers.length() > 0 && layers[layers.length() - 1] == 1 {
+                layers.pop()
+                scene.popLayer()
+            }
+        } else if kind == 20 {
+            if layers.length() > 0 && layers[layers.length() - 1] == 1 {
+                layers.pop()
+                scene.popLayer()
+            }
+        } else if kind == 21 {
+            let drawn = false
+            if blurIndex < specs.length() && imageOk[blurIndex] == 1 {
+                let spec = specs[blurIndex]
+                if spec.start == i + 1 {
+                    scene.drawImage(images[blurIndex], GAffine.identity())
+                    i = spec.end - 1
+                    drawn = true
+                }
+            }
+            blurIndex += 1
+            if !drawn {
+                layers.push(2)
+            }
+        } else if kind == 22 {
+            if layers.length() > 0 && layers[layers.length() - 1] == 2 {
+                layers.pop()
+            }
+        } else if kind == 7 {
+            let next = cur.mul(GAffine.new6(x, y, w, h, e, f))
+            tstack.push(cur)
+            cur = next
+        } else if kind == 8 {
+            if tstack.length() > 0 {
+                cur = tstack.pop()
+            } else {
+                cur = GAffine.identity()
+            }
+        }
+        i += 1
+    }
+    while layers.length() > 0 {
+        let top = layers.pop()
+        if top == 1 {
+            scene.popLayer()
+        }
+    }
+    return scene
+}
+
+fn renderListScene(state: SceneState, list: UInt8View, device: Device?, queue: Queue?, view: TextureView?, width: Int, height: Int): Int {
+    if list.length() < 32 {
+        return -1
+    }
+    if u32At(list, 0) != 0x44584E52 {
+        return -10
+    }
+    let version = u32At(list, 4)
+    if version != 2 && version != 3 {
+        return -11
+    }
+    let count = u32At(list, 8)
+    if u32At(list, 12) != 64 {
+        return -13
+    }
+    let blobAt = u32At(list, 16)
+    let blobLen = u32At(list, 20)
+    if 32 + count * 64 > list.length() || blobAt + blobLen > list.length() || blobAt < 32 + count * 64 {
+        return -17
+    }
+    let scratch = ByteBuffer.allocate(8)
+    let tableRc = parseFontTable(state, list, blobAt)
+    if tableRc != 0 {
+        return tableRc
+    }
+    let specs = collectBlurSpecs(list, blobAt, count, scratch)
+    let images: Array<GImageData> = []
+    let imageOk: Array<Int> = []
+    let s = 0
+    while s < specs.length() {
+        let spec = specs[s]
+        let rendered = renderBlurBody(list, blobAt, blobLen, spec, width, height, scratch)
+        if rendered == null {
+            images.push(GImageData.fromRgba(UInt8View.wrap(ByteBuffer.allocate(4)), 1, 1))
+            imageOk.push(0)
+        } else {
+            let foundImg: GImageData = rendered
+            images.push(foundImg)
+            imageOk.push(1)
+        }
+        s += 1
+    }
+    let scene = buildScene(state, list, blobAt, blobLen, count, specs, images, imageOk, scratch)
+    if device == null || queue == null || view == null {
+        return -5
+    }
+    let renderer = GRenderer.create(Device.wrap(device.handle))
+    if renderer == null {
+        return -5
+    }
+    let live: GRenderer = renderer
+    return live.renderToTexture(device, queue, scene, view, width, height)
+}
+
+fn sharedSceneState(): SceneState {
+    static let shared: SceneState = new SceneState()
+    return shared
+}

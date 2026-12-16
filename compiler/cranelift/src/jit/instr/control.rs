@@ -11,18 +11,18 @@ impl<M: Module> FnLower<'_, M> {
                     let callee = self.module.declare_func_in_func(self.spawn_closure, &mut b.func);
                     let inst = b.ins().call(callee, &[bx, tag]);
                     let v = b.inst_results(inst)[0];
-                    self.set(b, *dst, v);
+                    self.set(b, *dst, v)?;
                     return Ok(());
                 }
                 let fname = self.lir.functions[*func].name.clone();
-                let id = *self.ids.get(&fname).ok_or("unknown thread fn".to_string())?;
+                let id = *self.ids.get(&*fname).ok_or("unknown thread fn".to_string())?;
                 let fr = self.module.declare_func_in_func(id, &mut b.func);
                 let entry = b.ins().func_addr(types::I64, fr);
                 let zero = b.ins().iconst(types::I64, 0);
                 let callee = self.module.declare_func_in_func(self.thread_spawn, &mut b.func);
                 let inst = b.ins().call(callee, &[entry, zero]);
                 let v = b.inst_results(inst)[0];
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -34,7 +34,7 @@ impl<M: Module> FnLower<'_, M> {
                 let h = self.val(b, *handle);
                 let inst = b.ins().call(callee, &[h]);
                 let v = b.inst_results(inst)[0];
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -47,7 +47,7 @@ impl<M: Module> FnLower<'_, M> {
                 let w = self.val(b, *workers);
                 b.ins().call(callee, &[i, w]);
                 let v = self.val(b, *id);
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -66,11 +66,11 @@ impl<M: Module> FnLower<'_, M> {
                     let callee = self.module.declare_func_in_func(self.submit_closure, &mut b.func);
                     let inst = b.ins().call(callee, &[p, bx, a, has, tag]);
                     let v = b.inst_results(inst)[0];
-                    self.set(b, *dst, v);
+                    self.set(b, *dst, v)?;
                     return Ok(());
                 }
                 let fname = self.lir.functions[*func].name.clone();
-                let id = *self.ids.get(&fname).ok_or("unknown pool fn".to_string())?;
+                let id = *self.ids.get(&*fname).ok_or("unknown pool fn".to_string())?;
                 let fr = self.module.declare_func_in_func(id, &mut b.func);
                 let entry = b.ins().func_addr(types::I64, fr);
                 let (a, has) = match arg {
@@ -80,7 +80,7 @@ impl<M: Module> FnLower<'_, M> {
                 let callee = self.module.declare_func_in_func(self.submit_handle, &mut b.func);
                 let inst = b.ins().call(callee, &[p, entry, a, has, tag]);
                 let v = b.inst_results(inst)[0];
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -99,7 +99,7 @@ impl<M: Module> FnLower<'_, M> {
                     return Ok(());
                 }
                 let fname = self.lir.functions[*func].name.clone();
-                let id = *self.ids.get(&fname).ok_or("unknown pool fn".to_string())?;
+                let id = *self.ids.get(&*fname).ok_or("unknown pool fn".to_string())?;
                 let fr = self.module.declare_func_in_func(id, &mut b.func);
                 let entry = b.ins().func_addr(types::I64, fr);
                 let p = self.val(b, *pool);

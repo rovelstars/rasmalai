@@ -13,7 +13,7 @@ impl<M: Module> FnLower<'_, M> {
                     Lit::Str(text) => self.str_addr(b, text)?,
                     Lit::Float(f, _) => b.ins().iconst(types::I64, f.to_bits() as i64),
                 };
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -23,22 +23,34 @@ impl<M: Module> FnLower<'_, M> {
         };
                 let dst_hold = matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure));
                 if dst_hold && *dst != *src {
-                    let keep = self.alias_keep(b, *src);
-                    if self.owned.contains(dst) && (self.stack.contains(dst) || self.write_dominates(*dst)) {
-                        self.release_any(b, *dst, keep)?;
-                    }
                     let v = self.val(b, *src);
-                    self.set(b, *dst, v);
-                    if !self.stack.contains(src) {
+                    self.set(b, *dst, v)?;
+                    let retained = self
+                        .copy_retain_ok
+                        .get(&(self.cur_block, self.cur_instr))
+                        .copied();
+                    if retained == Some(false) && !self.stack.contains(src) {
+                        self.owned.remove(src);
+                        let z = b.ins().iconst(types::I64, 0);
+                        b.def_var(self.vars[*src as usize], z);
+                    } else if retained.is_none() && !self.stack.contains(src) {
                         self.owned.remove(src);
                         self.ever_owned.remove(src);
                     }
                     if !self.stack.contains(dst) {
+                        if retained == Some(true) {
+                            if self.erased_obj(*src) || matches!(self.ftypes.get(*src as usize), Some(LirType::Any)) {
+                                self.any_retain_val(b, v);
+                            } else {
+                                let callee = self.module.declare_func_in_func(self.retain, &mut b.func);
+                                b.ins().call(callee, &[v]);
+                            }
+                        }
                         self.own(*dst);
                     }
                 } else {
                     let v = self.val(b, *src);
-                    self.set(b, *dst, v);
+                    self.set(b, *dst, v)?;
                 }
         Ok(())
     }
@@ -52,25 +64,40 @@ impl<M: Module> FnLower<'_, M> {
                 let dst_any = matches!(self.ftypes.get(*dst as usize), Some(LirType::Any));
                 if dst_any && *dst != *src {
                     let v = self.val(b, *src);
-                    self.any_retain_val(b, v);
-                    if self.owned.contains(dst) && (self.stack.contains(dst) || self.write_dominates(*dst)) {
-                        self.release_any(b, *dst, None)?;
+                    let slot_move = self
+                        .copy_retain_ok
+                        .get(&(self.cur_block, self.cur_instr))
+                        .copied()
+                        == Some(false);
+                    if slot_move {
+                        self.set(b, *dst, v)?;
+                        self.owned.remove(src);
+                        let z = b.ins().iconst(types::I64, 0);
+                        b.def_var(self.vars[*src as usize], z);
+                    } else {
+                        self.any_retain_val(b, v);
+                        self.set(b, *dst, v)?;
                     }
-                    self.set(b, *dst, v);
                     if !self.stack.contains(dst) {
                         self.own(*dst);
                     }
                 } else if dst_hold && *dst != *src {
-                    let keep = self.alias_keep(b, *src);
-                    if self.owned.contains(dst) && (self.stack.contains(dst) || self.write_dominates(*dst)) {
-                        self.release_any(b, *dst, keep)?;
-                    }
                     let v = self.val(b, *src);
-                    self.set(b, *dst, v);
+                    self.set(b, *dst, v)?;
                     if src_hold && !self.stack.contains(src) {
-                        let borrowed = !self.owned.contains(src);
-                        self.owned.remove(src);
-                        self.ever_owned.remove(src);
+                        let retained = self
+                            .copy_retain_ok
+                            .get(&(self.cur_block, self.cur_instr))
+                            .copied();
+                        let borrowed = retained.unwrap_or_else(|| !self.owned.contains(src));
+                        if retained == Some(false) {
+                            self.owned.remove(src);
+                            let z = b.ins().iconst(types::I64, 0);
+                            b.def_var(self.vars[*src as usize], z);
+                        } else if retained.is_none() {
+                            self.owned.remove(src);
+                            self.ever_owned.remove(src);
+                        }
                         if borrowed && !self.stack.contains(dst) {
                             // Borrow: src is a borrowed parameter, literal, or
                             // another unowned alias, so dst cannot inherit a
@@ -101,7 +128,7 @@ impl<M: Module> FnLower<'_, M> {
                     }
                 } else {
                     let v = self.val(b, *src);
-                    self.set(b, *dst, v);
+                    self.set(b, *dst, v)?;
                 }
         Ok(())
     }
@@ -124,7 +151,7 @@ impl<M: Module> FnLower<'_, M> {
                         }
                     };
                     let r = self.bits_of_f64(b, v);
-                    self.set(b, *dst, r);
+                    self.set(b, *dst, r)?;
                     return Ok(());
                 }
                 let a = self.val(b, *lhs);
@@ -151,7 +178,7 @@ impl<M: Module> FnLower<'_, M> {
                         }
                     }
                 };
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -189,7 +216,7 @@ impl<M: Module> FnLower<'_, M> {
                 ArithOp::Div => b.ins().udiv(a, c),
                 _ => b.ins().urem(a, c),
             };
-            self.set(b, dst, v);
+            self.set(b, dst, v)?;
             return Ok(());
         }
         let neg_one = b.ins().icmp_imm_s(IntCC::Equal, c, -1);
@@ -208,7 +235,7 @@ impl<M: Module> FnLower<'_, M> {
                 b.ins().select(ov, z, r)
             }
         };
-        self.set(b, dst, v);
+        self.set(b, dst, v)?;
         Ok(())
     }
 
@@ -221,7 +248,7 @@ impl<M: Module> FnLower<'_, M> {
                 let z = self.f64_of(b, *c)?;
                 let v = b.ins().fma(x, y, z);
                 let r = self.bits_of_f64(b, v);
-                self.set(b, *dst, r);
+                self.set(b, *dst, r)?;
         Ok(())
     }
 
@@ -243,7 +270,7 @@ impl<M: Module> FnLower<'_, M> {
                     };
                     let t = b.ins().fcmp(cc, a, c);
                     let v = b.ins().uextend(types::I64, t);
-                    self.set(b, *dst, v);
+                    self.set(b, *dst, v)?;
                     return Ok(());
                 }
                 use cranelift_codegen::ir::condcodes::IntCC;
@@ -263,7 +290,7 @@ impl<M: Module> FnLower<'_, M> {
                 };
                 let t = b.ins().icmp(cc, a, c);
                 let v = b.ins().uextend(types::I64, t);
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -278,7 +305,7 @@ impl<M: Module> FnLower<'_, M> {
                     0,
                 );
                 let v = b.ins().uextend(types::I64, t);
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -290,12 +317,12 @@ impl<M: Module> FnLower<'_, M> {
                     let a = self.f64_of(b, *src)?;
                     let v = b.ins().fneg(a);
                     let r = self.bits_of_f64(b, v);
-                    self.set(b, *dst, r);
+                    self.set(b, *dst, r)?;
                     return Ok(());
                 }
                 let a = self.val(b, *src);
                 let v = b.ins().ineg(a);
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -311,7 +338,7 @@ impl<M: Module> FnLower<'_, M> {
                             _ => b.ins().fcvt_from_sint(types::F64, v),
                         };
                         let r = self.bits_of_f64(b, f);
-                        self.set(b, *dst, r);
+                        self.set(b, *dst, r)?;
                     }
                     ConvertKind::FloatToInt => {
                         use cranelift_codegen::ir::condcodes::FloatCC;
@@ -330,7 +357,7 @@ impl<M: Module> FnLower<'_, M> {
                         let min_i = b.ins().iconst(types::I64, i64::MIN);
                         let sat_high = b.ins().select(high, max_i, converted);
                         let i = b.ins().select(low, min_i, sat_high);
-                        self.set(b, *dst, i);
+                        self.set(b, *dst, i)?;
                     }
                 }
         Ok(())
@@ -363,7 +390,7 @@ impl<M: Module> FnLower<'_, M> {
                         }
                     };
                 }
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -381,7 +408,7 @@ impl<M: Module> FnLower<'_, M> {
                         b.ins().splat(types::I32X4, n)
                     }
                 };
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -418,10 +445,10 @@ impl<M: Module> FnLower<'_, M> {
                 let e = self.vec_extract_dyn(b, v, l, is_float);
                 if is_float {
                     let r = self.i64_of_f32(b, e);
-                    self.set(b, *dst, r);
+                    self.set(b, *dst, r)?;
                 } else {
                     let r = self.i64_of_i32(b, e);
-                    self.set(b, *dst, r);
+                    self.set(b, *dst, r)?;
                 }
         Ok(())
     }
@@ -438,7 +465,7 @@ impl<M: Module> FnLower<'_, M> {
                     self.i32_of_lane(b, *val)
                 };
                 let r = b.ins().insertlane(v, n, *lane);
-                self.set(b, *dst, r);
+                self.set(b, *dst, r)?;
         Ok(())
     }
 
@@ -499,7 +526,7 @@ impl<M: Module> FnLower<'_, M> {
                         r
                     }
                 };
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -511,7 +538,7 @@ impl<M: Module> FnLower<'_, M> {
                 let v = match op {
                     lir::instr::VecUnaryOp::Sqrt => b.ins().sqrt(a),
                 };
-                self.set(b, *dst, v);
+                self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -539,7 +566,7 @@ impl<M: Module> FnLower<'_, M> {
                 let s = b.ins().fadd(s, p2);
                 let s = b.ins().fadd(s, p3);
                 let r = self.i64_of_f32(b, s);
-                self.set(b, *dst, r);
+                self.set(b, *dst, r)?;
         Ok(())
     }
 }

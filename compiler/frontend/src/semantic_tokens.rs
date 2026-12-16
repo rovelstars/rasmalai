@@ -3,7 +3,7 @@ use diagnostics::Span;
 
 pub fn parameter_spans(module: &Module) -> Vec<Span> {
     let mut out = Vec::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         visit_decl(&decl.node, &mut out);
     }
     out.sort_by_key(|s| (s.start, s.end));
@@ -313,7 +313,7 @@ fn expr_nodes(expr: &Expr) -> usize {
             }
         }
         Expr::Ident(_) | Expr::This | Expr::Super | Expr::Bool(_) | Expr::Null
-        | Expr::Int(_) | Expr::Float(_) | Expr::ImplicitMember(_) => {}
+        | Expr::Int(_) | Expr::UInt(_) | Expr::Float(_) | Expr::ImplicitMember(_) => {}
     }
     n
 }

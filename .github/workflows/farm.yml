@@ -11,7 +11,7 @@ on:
       - compiler/cli/src/publish.rs
       - compiler/cli/src/task.rs
       - compiler/cli/src/cmd/publish.rs
-      - compiler/cli/src/cmd/bridge.rs
+      - compiler/cli/src/cmd/publish_bridge.rs
       - compiler/cli/src/args.rs
       - compiler/frontend/src/rustdep/oci_bridge.rs
       - compiler/frontend/src/rustdep/bridge_targets.rs
@@ -29,7 +29,7 @@ on:
       - compiler/cli/src/publish.rs
       - compiler/cli/src/task.rs
       - compiler/cli/src/cmd/publish.rs
-      - compiler/cli/src/cmd/bridge.rs
+      - compiler/cli/src/cmd/publish_bridge.rs
       - compiler/cli/src/args.rs
       - compiler/frontend/src/rustdep/oci_bridge.rs
       - compiler/frontend/src/rustdep/bridge_targets.rs
@@ -284,7 +284,7 @@ jobs:
         run: bash .github/scripts/farm-verify.sh bridge-index farm-stage --bridge
 
       - name: Verify the index with rnx
-        run: cargo build --release -p cli && ./target/release/rnx --no-color bridge verify bridge-index
+        run: cargo build --release -p cli && ./target/release/rnx --no-color publish bridge --verify-only bridge-index
 
       - name: Stage bridge layers for publication
         run: |
@@ -302,7 +302,7 @@ jobs:
         id: publish
         run: |
           set -euo pipefail
-          digest="$(./target/release/rnx --no-color bridge publish)"
+          digest="$(./target/release/rnx --no-color publish bridge)"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Make the bridge image public

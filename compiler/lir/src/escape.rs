@@ -2,25 +2,181 @@ use crate::instr::*;
 use crate::opt::{instr_dst, instr_reads, term_reads};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone, Debug, Default)]
+struct LocalSet {
+    words: Vec<u64>,
+    len: usize,
+}
+
+struct LocalSetIter<'a> {
+    words: &'a [u64],
+    word: usize,
+    bits: u64,
+}
+
+impl Iterator for LocalSetIter<'_> {
+    type Item = Local;
+
+    fn next(&mut self) -> Option<Local> {
+        loop {
+            if self.bits != 0 {
+                let bit = self.bits.trailing_zeros() as usize;
+                self.bits &= self.bits - 1;
+                return Some((self.word * 64 + bit) as Local);
+            }
+            self.word += 1;
+            if self.word >= self.words.len() {
+                return None;
+            }
+            self.bits = self.words[self.word];
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a LocalSet {
+    type Item = Local;
+    type IntoIter = LocalSetIter<'a>;
+
+    fn into_iter(self) -> LocalSetIter<'a> {
+        self.iter()
+    }
+}
+
+impl Extend<Local> for LocalSet {
+    fn extend<T: IntoIterator<Item = Local>>(&mut self, iter: T) {
+        for l in iter {
+            self.insert(l);
+        }
+    }
+}
+
+impl FromIterator<Local> for LocalSet {
+    fn from_iter<T: IntoIterator<Item = Local>>(iter: T) -> LocalSet {
+        let mut out = LocalSet::default();
+        out.extend(iter);
+        out
+    }
+}
+
+#[allow(dead_code)]
+impl LocalSet {
+    fn with_capacity(n: usize) -> LocalSet {
+        LocalSet {
+            words: vec![0; n.div_ceil(64)],
+            len: 0,
+        }
+    }
+
+    fn insert(&mut self, l: Local) -> bool {
+        let idx = l as usize;
+        let w = idx / 64;
+        if w >= self.words.len() {
+            self.words.resize(w + 1, 0);
+        }
+        let bit = 1u64 << (idx % 64);
+        let was = self.words[w] & bit != 0;
+        if !was {
+            self.words[w] |= bit;
+            self.len += 1;
+        }
+        !was
+    }
+
+    fn contains(&self, l: Local) -> bool {
+        let idx = l as usize;
+        match self.words.get(idx / 64) {
+            Some(word) => word & (1u64 << (idx % 64)) != 0,
+            None => false,
+        }
+    }
+
+    fn remove(&mut self, l: Local) -> bool {
+        let idx = l as usize;
+        match self.words.get_mut(idx / 64) {
+            Some(word) => {
+                let bit = 1u64 << (idx % 64);
+                let was = *word & bit != 0;
+                if was {
+                    *word &= !bit;
+                    self.len -= 1;
+                }
+                was
+            }
+            None => false,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn iter(&self) -> LocalSetIter<'_> {
+        LocalSetIter {
+            words: &self.words,
+            word: 0,
+            bits: self.words.first().copied().unwrap_or(0),
+        }
+    }
+}
+
+fn vec_get<'a, T>(v: &'a [Option<T>], l: Local) -> Option<&'a T> {
+    v.get(l as usize).and_then(|o| o.as_ref())
+}
+
+fn vec_insert<T>(v: &mut Vec<Option<T>>, l: Local, val: T) {
+    let idx = l as usize;
+    if idx >= v.len() {
+        v.resize_with(idx + 1, || None);
+    }
+    v[idx] = Some(val);
+}
+
+#[allow(dead_code)]
+fn vec_remove<T>(v: &mut Vec<Option<T>>, l: Local) -> Option<T> {
+    match v.get_mut(l as usize) {
+        Some(slot) => slot.take(),
+        None => None,
+    }
+}
+
+fn vec_entry<'a, T: Default>(v: &'a mut Vec<Option<T>>, l: Local) -> &'a mut T {
+    let idx = l as usize;
+    if idx >= v.len() {
+        v.resize_with(idx + 1, || None);
+    }
+    if v[idx].is_none() {
+        v[idx] = Some(T::default());
+    }
+    match v[idx].as_mut() {
+        Some(t) => t,
+        None => unreachable!(),
+    }
+}
+
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscapeState {
     NoEscape,
     Escapes,
 }
 
-fn union_alias(alias: &mut BTreeMap<Local, Local>, a: Local, b: Local) {
+fn union_alias(alias: &mut Vec<Option<Local>>, a: Local, b: Local) {
     let ra = find_root(alias, a);
     let rb = find_root(alias, b);
     if ra != rb {
-        alias.insert(ra, rb);
+        vec_insert(alias, ra, rb);
     }
 }
 
-fn find_root(alias: &mut BTreeMap<Local, Local>, x: Local) -> Local {
+fn find_root(alias: &mut Vec<Option<Local>>, x: Local) -> Local {
     let mut path: Vec<Local> = Vec::new();
     let mut cur = x;
     let root = loop {
-        match alias.get(&cur) {
+        match vec_get(alias, cur) {
             Some(&p) if p != cur => {
                 path.push(cur);
                 cur = p;
@@ -29,13 +185,13 @@ fn find_root(alias: &mut BTreeMap<Local, Local>, x: Local) -> Local {
         }
     };
     for node in path {
-        alias.insert(node, root);
+        vec_insert(alias, node, root);
     }
     root
 }
 
-fn find_root_ref(alias: &BTreeMap<Local, Local>, mut x: Local) -> Local {
-    while let Some(&p) = alias.get(&x) {
+fn find_root_ref(alias: &[Option<Local>], mut x: Local) -> Local {
+    while let Some(&p) = vec_get(alias, x) {
         if p == x {
             break;
         }
@@ -44,8 +200,8 @@ fn find_root_ref(alias: &BTreeMap<Local, Local>, mut x: Local) -> Local {
     x
 }
 
-fn collect_aliases(func: &Function) -> BTreeMap<Local, Local> {
-    let mut alias: BTreeMap<Local, Local> = BTreeMap::new();
+fn collect_aliases(func: &Function) -> Vec<Option<Local>> {
+    let mut alias: Vec<Option<Local>> = vec![None; func.locals.len()];
     let mut copies: Vec<(Local, Local)> = Vec::new();
     for block in &func.blocks {
         for ins in &block.instrs {
@@ -53,7 +209,7 @@ fn collect_aliases(func: &Function) -> BTreeMap<Local, Local> {
                 copies.push((*dst, *src));
             }
             if let Instr::Defer { body, .. } = ins {
-                for nested in body {
+                for nested in body.iter() {
                     if let Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. } = nested {
                         copies.push((*dst, *src));
                     }
@@ -151,7 +307,7 @@ impl<'a> EscapeCtx<'a> {
 
     fn instr_leaks(&mut self, ins: &Instr, member: impl Fn(Local) -> bool + Copy) -> bool {
         match ins {
-            Instr::Call { target, args, .. } => match target {
+            Instr::Call(call) => { let args = &call.args; match &call.target {
                 CallTarget::Fn(id) => {
                     for (i, a) in args.iter().enumerate() {
                         if member(*a) && !self.param_safe(*id, i) {
@@ -161,7 +317,7 @@ impl<'a> EscapeCtx<'a> {
                     false
                 }
                 _ => args.iter().any(|a| member(*a)),
-            },
+            } },
             Instr::SetField { value, .. } | Instr::SetFieldByName { value, .. } => member(*value),
             // A callee that releases the argument has taken ownership. Stack
             // promotion would hand it an address it then tries to free.
@@ -176,6 +332,12 @@ impl<'a> EscapeCtx<'a> {
             Instr::AddrOf { src, .. } => member(*src),
             Instr::PtrLoad { ptr: src, .. } => member(*src),
             Instr::PtrStore { val, .. } => member(*val),
+            Instr::StaticStore { src, .. } => member(*src),
+            Instr::ThreadSpawn { closure, .. } => closure.is_some_and(|c| member(c)),
+            Instr::PoolSubmit { arg, closure, .. } => {
+                arg.is_some_and(|a| member(a)) || closure.is_some_and(|c| member(c))
+            }
+            Instr::PoolParallelFor { closure, .. } => closure.is_some_and(|c| member(c)),
             Instr::Defer { body, .. } => body.iter().any(|n| self.instr_leaks(n, member)),
             Instr::Const { .. }
             | Instr::Copy { .. }
@@ -194,7 +356,6 @@ impl<'a> EscapeCtx<'a> {
             | Instr::ArrayPop { .. }
             | Instr::ArrayLen { .. }
             | Instr::ArrayGet { .. }
-            | Instr::PtrLoad { .. }
             | Instr::ObjNew { .. }
             | Instr::StackAlloc { .. }
             | Instr::EnumPayload { .. }
@@ -208,11 +369,8 @@ impl<'a> EscapeCtx<'a> {
             | Instr::GenRefEmpty { .. }
             | Instr::GenRefGet { .. }
             | Instr::GenRefInvalidate { .. }
-            | Instr::ThreadSpawn { .. }
             | Instr::ThreadJoin { .. }
             | Instr::PoolInit { .. }
-            | Instr::PoolSubmit { .. }
-            | Instr::PoolParallelFor { .. }
             | Instr::PoolJoin { .. }
             | Instr::PoolShutdown { .. }
             | Instr::VecNew { .. }
@@ -222,19 +380,17 @@ impl<'a> EscapeCtx<'a> {
             | Instr::VecArith { .. }
             | Instr::VecUnary { .. }
             | Instr::VecDot { .. }
-            | Instr::ReleaseField { .. }
             | Instr::Retain { .. }
-            | Instr::Release { .. }
-            | Instr::ReleaseAs { .. }
             | Instr::RunDefers { .. }
             | Instr::Assert { .. }
+            | Instr::StaticLoad { .. }
             | Instr::Panic { .. } => false,
         }
     }
 
-    fn roots(&mut self, func: &Function) -> BTreeSet<Local> {
+    fn roots(&mut self, func: &Function) -> LocalSet {
         let mut alias = collect_aliases(func);
-        let mut out: BTreeSet<Local> = BTreeSet::new();
+        let mut out: LocalSet = LocalSet::with_capacity(func.locals.len());
         let mut escape = |l: Local| {
             out.insert(find_root(&mut alias, l));
         };
@@ -262,7 +418,7 @@ impl<'a> EscapeCtx<'a> {
 
     fn scan_top(&mut self, ins: &Instr, escape: &mut impl FnMut(Local)) {
         match ins {
-            Instr::Call { target, args, .. } => match target {
+            Instr::Call(call) => { let args = &call.args; match &call.target {
                 CallTarget::Fn(id) => {
                     for (i, a) in args.iter().enumerate() {
                         if !self.param_safe(*id, i) {
@@ -275,7 +431,7 @@ impl<'a> EscapeCtx<'a> {
                         escape(*a);
                     }
                 }
-            },
+            } },
             Instr::SetField { value, .. } | Instr::SetFieldByName { value, .. } => escape(*value),
             Instr::ArraySet { value, .. } => escape(*value),
             Instr::ArrayPush { value, .. } => escape(*value),
@@ -292,8 +448,27 @@ impl<'a> EscapeCtx<'a> {
             Instr::GenRefOf { obj, .. } => escape(*obj),
             Instr::AddrOf { src, .. } => escape(*src),
             Instr::PtrStore { val, .. } => escape(*val),
+            Instr::StaticStore { src, .. } => escape(*src),
+            Instr::ThreadSpawn { closure, .. } => {
+                if let Some(c) = closure {
+                    escape(*c);
+                }
+            }
+            Instr::PoolSubmit { arg, closure, .. } => {
+                if let Some(a) = arg {
+                    escape(*a);
+                }
+                if let Some(c) = closure {
+                    escape(*c);
+                }
+            }
+            Instr::PoolParallelFor { closure, .. } => {
+                if let Some(c) = closure {
+                    escape(*c);
+                }
+            }
             Instr::Defer { body, .. } => {
-                for nested in body {
+                for nested in body.iter() {
                     self.scan_top(nested, escape);
                 }
             }
@@ -328,11 +503,8 @@ impl<'a> EscapeCtx<'a> {
             | Instr::GenRefEmpty { .. }
             | Instr::GenRefGet { .. }
             | Instr::GenRefInvalidate { .. }
-            | Instr::ThreadSpawn { .. }
             | Instr::ThreadJoin { .. }
             | Instr::PoolInit { .. }
-            | Instr::PoolSubmit { .. }
-            | Instr::PoolParallelFor { .. }
             | Instr::PoolJoin { .. }
             | Instr::PoolShutdown { .. }
             | Instr::VecNew { .. }
@@ -348,12 +520,13 @@ impl<'a> EscapeCtx<'a> {
             | Instr::ReleaseAs { .. }
             | Instr::RunDefers { .. }
             | Instr::Assert { .. }
+            | Instr::StaticLoad { .. }
             | Instr::Panic { .. } => {}
         }
     }
 }
 
-pub fn compute_escape_states(module: &Module, func: &Function) -> BTreeMap<Local, EscapeState> {
+pub fn compute_escape_states(module: &Module, func: &Function) -> Vec<Option<EscapeState>> {
     let mut ctx = EscapeCtx {
         module,
         memo: BTreeMap::new(),
@@ -361,24 +534,93 @@ pub fn compute_escape_states(module: &Module, func: &Function) -> BTreeMap<Local
     };
     let roots = ctx.roots(func);
     let mut alias = collect_aliases(func);
-    let mut states: BTreeMap<Local, EscapeState> = BTreeMap::new();
+    let mut states_vec: Vec<Option<EscapeState>> = vec![None; func.locals.len()];
     for block in &func.blocks {
         for ins in &block.instrs {
             if let Instr::ObjNew { dst, .. } = ins {
-                let state = if roots.contains(&find_root(&mut alias, *dst)) {
+                let state = if roots.contains(find_root(&mut alias, *dst)) {
                     EscapeState::Escapes
                 } else {
                     EscapeState::NoEscape
                 };
-                states.insert(*dst, state);
+                vec_insert(&mut states_vec, *dst, state);
             }
         }
     }
-    states
+    states_vec
 }
 
-fn all_locals(func: &Function) -> BTreeSet<Local> {
-    let mut out: BTreeSet<Local> = BTreeSet::new();
+// A Retain/Release may use the plain (non-atomic) count only when its
+// operand is an Obj-typed alias of a single-definition NoEscape ObjNew
+// root: every escape sink (store, call arg, return, throw, static, spawn,
+// closure capture, GenRef, AddrOf, PtrStore) already marks such a root
+// Escapes, so no other thread can touch the count. The rule is a pure
+// function of the operand, so a retain/release pair on one value always
+// gets the same flag. ReleaseField never qualifies: it releases a loaded
+// field value, not the ObjNew root named by its operand.
+pub fn mark_local_arc(module: &mut Module) -> usize {
+    let mut all_states: Vec<Vec<Option<EscapeState>>> = Vec::with_capacity(module.functions.len());
+    for fi in 0..module.functions.len() {
+        all_states.push(compute_escape_states(module, &module.functions[fi]));
+    }
+    let mut known: BTreeSet<&str> = module.class_index.keys().map(|k| k.as_ref()).collect();
+    known.extend(module.classes.iter().map(|c| c.name.as_ref()));
+    let mut flagged = 0usize;
+    for (fi, func) in module.functions.iter_mut().enumerate() {
+        let states = &all_states[fi];
+        let def_counts = real_def_counts(func);
+        let mut alias = collect_aliases(func);
+        fn walk(
+            instrs: &mut [Instr],
+            locals: &[LirType],
+            states: &[Option<EscapeState>],
+            def_counts: &[Option<usize>],
+            alias: &mut Vec<Option<Local>>,
+            known: &BTreeSet<&str>,
+            flagged: &mut usize,
+        ) {
+            for ins in instrs.iter_mut() {
+                match ins {
+                    Instr::Defer { body, .. } => {
+                        walk(std::sync::Arc::make_mut(body), locals, states, def_counts, alias, known, flagged)
+                    }
+                    Instr::Retain { obj, local, .. }
+                    | Instr::Release { obj, local, .. }
+                    | Instr::ReleaseAs { obj, local, .. } => {
+                        let root = find_root(alias, *obj);
+                        let obj_typed = matches!(
+                            locals.get(*obj as usize),
+                            Some(LirType::Obj(name)) if known.contains(&**name)
+                        );
+                        if obj_typed
+                            && states.get(root as usize) == Some(&Some(EscapeState::NoEscape))
+                            && vec_get(def_counts, root).copied().unwrap_or(0) == 1
+                        {
+                            *local = true;
+                            *flagged += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for block in &mut func.blocks {
+            walk(
+                &mut block.instrs,
+                &func.locals,
+                states,
+                &def_counts,
+                &mut alias,
+                &known,
+                &mut flagged,
+            );
+        }
+    }
+    flagged
+}
+
+fn all_locals(func: &Function) -> LocalSet {
+    let mut out: LocalSet = LocalSet::with_capacity(func.locals.len());
     let mut tmp: Vec<Local> = Vec::new();
     for block in &func.blocks {
         for ins in &block.instrs {
@@ -388,7 +630,7 @@ fn all_locals(func: &Function) -> BTreeSet<Local> {
             tmp.clear();
             instr_reads(ins, &mut tmp);
             out.extend(tmp.iter().copied());
-            if let Instr::Call { dsts, err, .. } = ins {
+            if let Instr::Call(call) = ins { let dsts = &call.dsts; let err = &call.err; 
                 for d in dsts {
                     out.insert(*d);
                 }
@@ -397,7 +639,7 @@ fn all_locals(func: &Function) -> BTreeSet<Local> {
                 }
             }
             if let Instr::Defer { body, .. } = ins {
-                for nested in body {
+                for nested in body.iter() {
                     if let Some(dst) = instr_dst(nested) {
                         out.insert(dst);
                     }
@@ -421,10 +663,10 @@ fn is_transparent_def(ins: &Instr) -> bool {
     matches!(ins, Instr::Copy { .. } | Instr::Cast { .. })
 }
 
-fn real_def_counts(func: &Function) -> BTreeMap<Local, usize> {
-    let mut counts: BTreeMap<Local, usize> = BTreeMap::new();
-    let bump = |counts: &mut BTreeMap<Local, usize>, local: Local| {
-        *counts.entry(local).or_default() += 1;
+fn real_def_counts(func: &Function) -> Vec<Option<usize>> {
+    let mut counts: Vec<Option<usize>> = vec![None; func.locals.len()];
+    let bump = |counts: &mut Vec<Option<usize>>, local: Local| {
+        *vec_entry(counts, local) += 1;
     };
     for block in &func.blocks {
         for ins in &block.instrs {
@@ -433,7 +675,7 @@ fn real_def_counts(func: &Function) -> BTreeMap<Local, usize> {
                     bump(&mut counts, dst);
                 }
             }
-            if let Instr::Call { dsts, err, .. } = ins {
+            if let Instr::Call(call) = ins { let dsts = &call.dsts; let err = &call.err; 
                 let mut seen: Vec<Local> = Vec::new();
                 for d in dsts {
                     if !seen.contains(d) {
@@ -450,7 +692,7 @@ fn real_def_counts(func: &Function) -> BTreeMap<Local, usize> {
                 }
             }
             if let Instr::Defer { body, .. } = ins {
-                for nested in body {
+                for nested in body.iter() {
                     if let Some(dst) = instr_dst(nested) {
                         if !is_transparent_def(nested) {
                             bump(&mut counts, dst);
@@ -480,9 +722,9 @@ pub(crate) fn is_trivial_dtor(functions: &[Function], id: usize) -> bool {
 }
 
 pub struct EscapePlan {
-    promotable: BTreeSet<Local>,
+    promotable: LocalSet,
     blocked_classes: BTreeSet<usize>,
-    group: BTreeSet<Local>,
+    group: LocalSet,
 }
 
 pub fn blocked_classes(module: &Module) -> BTreeSet<usize> {
@@ -510,30 +752,30 @@ pub fn analyze_stack_allocations_with_blocked(
     blocked_classes: &BTreeSet<usize>,
 ) -> Option<EscapePlan> {
     let states = compute_escape_states(module, func);
-    if states.is_empty() {
+    if states.iter().all(|s| s.is_none()) {
         return None;
     }
     let mut alias = collect_aliases(func);
     let universe = all_locals(func);
     let def_counts = real_def_counts(func);
-    let mut promotable: BTreeSet<Local> = BTreeSet::new();
-    for (local, state) in &states {
-        if *state != EscapeState::NoEscape {
+    let mut promotable: LocalSet = LocalSet::with_capacity(func.locals.len());
+    for (local, state) in states.iter().enumerate() {
+        if *state != Some(EscapeState::NoEscape) {
             continue;
         }
-        if def_counts.get(local).copied().unwrap_or(0) != 1 {
+        if vec_get(&def_counts, local as Local).copied().unwrap_or(0) != 1 {
             continue;
         }
-        promotable.insert(*local);
+        promotable.insert(local as Local);
     }
     if promotable.is_empty() {
         return None;
     }
-    let mut promoted: BTreeSet<Local> = BTreeSet::new();
+    let mut promoted: LocalSet = LocalSet::with_capacity(func.locals.len());
     for block in &func.blocks {
         for ins in &block.instrs {
             if let Instr::ObjNew { dst, class, .. } = ins {
-                if !promotable.contains(dst) || blocked_classes.contains(class) {
+                if !promotable.contains(*dst) || blocked_classes.contains(class) {
                     continue;
                 }
                 promoted.insert(*dst);
@@ -543,12 +785,16 @@ pub fn analyze_stack_allocations_with_blocked(
     if promoted.is_empty() {
         return None;
     }
-    let promoted_roots: BTreeSet<Local> =
-        promoted.iter().map(|l| find_root(&mut alias, *l)).collect();
-    let group: BTreeSet<Local> = universe
-        .into_iter()
-        .filter(|l| promoted_roots.contains(&find_root(&mut alias, *l)))
-        .collect();
+    let mut promoted_roots: LocalSet = LocalSet::with_capacity(func.locals.len());
+    for l in promoted.iter() {
+        promoted_roots.insert(find_root(&mut alias, l));
+    }
+    let mut group: LocalSet = LocalSet::with_capacity(func.locals.len());
+    for l in universe.iter() {
+        if promoted_roots.contains(find_root(&mut alias, l)) {
+            group.insert(l);
+        }
+    }
     Some(EscapePlan {
         promotable,
         blocked_classes: blocked_classes.clone(),
@@ -566,7 +812,7 @@ pub fn apply_stack_allocations(func: &mut Function, plan: &EscapePlan) -> bool {
                 ..
             } = ins
             {
-                if !plan.promotable.contains(dst) || plan.blocked_classes.contains(class) {
+                if !plan.promotable.contains(*dst) || plan.blocked_classes.contains(class) {
                     continue;
                 }
                 let (dst, class, instance_size) = (*dst, *class, *instance_size);
@@ -583,7 +829,7 @@ pub fn apply_stack_allocations(func: &mut Function, plan: &EscapePlan) -> bool {
         block.instrs.retain(|ins| match ins {
             Instr::Retain { obj, .. }
             | Instr::Release { obj, .. }
-            | Instr::ReleaseAs { obj, .. } => !plan.group.contains(obj),
+            | Instr::ReleaseAs { obj, .. } => !plan.group.contains(*obj),
             _ => true,
         });
     }
@@ -611,10 +857,10 @@ pub fn optimize_stack_allocations_with_blocked(
     }
 }
 
-pub fn fresh_array_roots(func: &Function) -> BTreeMap<Local, Local> {
+pub fn fresh_array_roots(func: &Function) -> Vec<Option<Local>> {
     let mut alias = collect_aliases(func);
-    let mut tainted: BTreeSet<Local> = BTreeSet::new();
-    let mut has_new: BTreeSet<Local> = BTreeSet::new();
+    let mut tainted: LocalSet = LocalSet::with_capacity(func.locals.len());
+    let mut has_new: LocalSet = LocalSet::with_capacity(func.locals.len());
     let mut note = |local: Local, fresh: bool| {
         let root = find_root(&mut alias, local);
         if fresh {
@@ -631,11 +877,11 @@ pub fn fresh_array_roots(func: &Function) -> BTreeMap<Local, Local> {
             note(*catch_bind, false);
         }
     }
-    let mut out: BTreeMap<Local, Local> = BTreeMap::new();
-    for local in all_locals(func) {
+    let mut out: Vec<Option<Local>> = vec![None; func.locals.len()];
+    for local in all_locals(func).iter() {
         let root = find_root(&mut alias, local);
-        if has_new.contains(&root) && !tainted.contains(&root) {
-            out.insert(local, root);
+        if has_new.contains(root) && !tainted.contains(root) {
+            vec_insert(&mut out, local, root);
         }
     }
     out
@@ -645,7 +891,7 @@ fn walk_def(ins: &Instr, note: &mut impl FnMut(Local, bool)) {
     crate::instr::walk_instrs(std::slice::from_ref(ins), &mut |nested| match nested {
         Instr::ArrayNew { dst, .. } => note(*dst, true),
         Instr::Copy { .. } | Instr::Cast { .. } => {}
-        Instr::Call { dsts, err, .. } => {
+        Instr::Call(call) => { let dsts = &call.dsts; let err = &call.err; 
             for d in dsts {
                 note(*d, false);
             }
@@ -667,16 +913,16 @@ mod tests {
 
     fn obj_func() -> Function {
         Function {
-            name: "f".to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: "f".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::I64,
             throws: false,
             is_unsafe: false,
             method_self: false,
             is_pub: false,
             is_closure: false,
-            locals: vec![LirType::Obj("C".to_string()); 4],
+            locals: vec![LirType::Obj("C".into()); 4],
             blocks: vec![Block {
                 instrs: vec![
                     Instr::ObjNew {
@@ -698,11 +944,11 @@ mod tests {
                     },
                     Instr::Retain {
                         span: UNKNOWN_SPAN,
-                        obj: 0,
+                        obj: 0, local: false,
                     },
                     Instr::Release {
                         span: UNKNOWN_SPAN,
-                        obj: 1,
+                        obj: 1, local: false,
                     },
                 ],
                 term: Terminator::Ret(vec![2]),
@@ -716,7 +962,7 @@ mod tests {
             ..Default::default()
         };
         module.classes.push(ClassDesc {
-            name: "C".to_string(),
+            name: "C".into(),
             type_params: Vec::new(),
             is_struct: false,
             fields: Vec::new(),
@@ -734,7 +980,7 @@ mod tests {
     fn noescape_through_alias() {
         let module = test_module(obj_func());
         let states = compute_escape_states(&module, &module.functions[0]);
-        assert_eq!(states.get(&0), Some(&EscapeState::NoEscape));
+        assert_eq!(states.get(0), Some(&Some(EscapeState::NoEscape)));
     }
 
     #[test]
@@ -742,21 +988,104 @@ mod tests {
         let mut module = test_module(obj_func());
         module.functions[0].blocks[0].term = Terminator::Ret(vec![0]);
         let states = compute_escape_states(&module, &module.functions[0]);
-        assert_eq!(states.get(&0), Some(&EscapeState::Escapes));
+        assert_eq!(states.get(0), Some(&Some(EscapeState::Escapes)));
     }
 
     #[test]
     fn escapes_on_call_arg() {
         let mut module = test_module(obj_func());
-        module.functions[0].blocks[0].instrs.push(Instr::Call {
+        module.functions[0].blocks[0].instrs.push(Instr::Call(Box::new(CallData {
             span: UNKNOWN_SPAN,
             dsts: vec![],
             err: None,
-            target: CallTarget::Builtin("__rnx_io_pretty".to_string()),
+            target: CallTarget::Builtin("__rnx_io_pretty".into()),
             args: vec![1],
-        });
+        })));
         let states = compute_escape_states(&module, &module.functions[0]);
-        assert_eq!(states.get(&0), Some(&EscapeState::Escapes));
+        assert_eq!(states.get(0), Some(&Some(EscapeState::Escapes)));
+    }
+
+    fn arc_flags(func: &Function) -> Vec<bool> {
+        fn walk(instrs: &[Instr], out: &mut Vec<bool>) {
+            for ins in instrs {
+                match ins {
+                    Instr::Retain { local, .. }
+                    | Instr::Release { local, .. }
+                    | Instr::ReleaseAs { local, .. } => out.push(*local),
+                    Instr::Defer { body, .. } => walk(body, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for block in &func.blocks {
+            walk(&block.instrs, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn local_objnew_arc_ops_are_flagged() {
+        let mut module = test_module(obj_func());
+        assert!(mark_local_arc(&mut module) >= 2);
+        assert_eq!(arc_flags(&module.functions[0]), vec![true, true]);
+    }
+
+    #[test]
+    fn stored_objnew_arc_ops_stay_atomic() {
+        let mut module = test_module(obj_func());
+        module.functions[0].blocks[0].instrs.push(Instr::SetField {
+            span: UNKNOWN_SPAN,
+            obj: 1,
+            field: 0,
+            value: 0,
+        });
+        mark_local_arc(&mut module);
+        assert_eq!(arc_flags(&module.functions[0]), vec![false, false]);
+    }
+
+    #[test]
+    fn pool_submitted_objnew_arc_ops_stay_atomic() {
+        let mut module = test_module(obj_func());
+        module.functions[0].blocks[0].instrs.push(Instr::PoolSubmit {
+            span: UNKNOWN_SPAN,
+            dst: 2,
+            pool: 3,
+            func: 0,
+            arg: Some(0),
+            closure: None,
+            ret_tag: 0,
+        });
+        mark_local_arc(&mut module);
+        assert_eq!(arc_flags(&module.functions[0]), vec![false, false]);
+    }
+
+    #[test]
+    fn returned_objnew_arc_ops_stay_atomic() {
+        let src = "class C { let v: Int; init(v: Int) { this.v = v; } }\n\
+fn make(): C { let c = new C(7); let d = c; return d; }\n";
+        let (mut module, fi) = lowered_func(src, "make");
+        mark_local_arc(&mut module);
+        assert!(
+            arc_flags(&module.functions[fi]).iter().all(|f| !f),
+            "{:?}",
+            arc_flags(&module.functions[fi])
+        );
+    }
+
+    #[test]
+    fn defer_nested_arc_ops_are_flagged() {
+        let mut module = test_module(obj_func());
+        let retain = module.functions[0].blocks[0].instrs.remove(3);
+        module.functions[0].blocks[0].instrs.insert(
+            3,
+            Instr::Defer {
+                span: UNKNOWN_SPAN,
+                body: std::sync::Arc::from(vec![retain]),
+            },
+        );
+        assert!(mark_local_arc(&mut module) >= 2);
+        assert_eq!(arc_flags(&module.functions[0]), vec![true, true]);
     }
 
     #[test]
@@ -796,12 +1125,12 @@ mod tests {
         let fi = module
             .functions
             .iter()
-            .position(|f| f.name == entry)
+            .position(|f| &*f.name == entry)
             .expect("entry");
         (module, fi)
     }
 
-    fn roots_of(src: &str, entry: &str) -> (Vec<LirType>, BTreeMap<Local, Local>) {
+    fn roots_of(src: &str, entry: &str) -> (Vec<LirType>, Vec<Option<Local>>) {
         let (module, fi) = lowered_func(src, entry);
         let func = &module.functions[fi];
         (func.locals.clone(), fresh_array_roots(func))
@@ -812,25 +1141,33 @@ mod tests {
     #[test]
     fn fresh_arrays_get_distinct_roots() {
         let (locals, roots) = roots_of(FRESH_SRC, "F");
-        let distinct: BTreeSet<Local> = roots.values().copied().collect();
+        let mut distinct: Vec<Local> = roots.iter().flatten().copied().collect();
+        distinct.sort();
+        distinct.dedup();
         assert_eq!(distinct.len(), 2);
-        for (local, _) in roots.iter() {
+        for (local, root) in roots.iter().enumerate() {
+            if root.is_none() {
+                continue;
+            }
             assert!(
-                (*local as usize) >= 1,
+                local >= 1,
                 "param local {local} must never be fresh"
             );
-            assert!(matches!(locals[*local as usize], LirType::Array(_)));
+            assert!(matches!(locals[local], LirType::Array(_)));
         }
     }
 
     #[test]
     fn copy_shares_fresh_root() {
         let (_, roots) = roots_of(FRESH_SRC, "F");
-        let mut by_root: BTreeMap<Local, usize> = BTreeMap::new();
-        for root in roots.values() {
-            *by_root.entry(*root).or_default() += 1;
+        let mut by_root: Vec<usize> = Vec::new();
+        for root in roots.iter().flatten() {
+            if (*root as usize) >= by_root.len() {
+                by_root.resize(*root as usize + 1, 0);
+            }
+            by_root[*root as usize] += 1;
         }
-        assert!(by_root.values().any(|n| *n >= 2), "{by_root:?}");
+        assert!(by_root.iter().any(|n| *n >= 2), "{by_root:?}");
     }
 
     #[test]
@@ -838,7 +1175,9 @@ mod tests {
         let src = "fn G(x: Array<Int>): Array<Int> {\n    return x;\n}\nfn F(): Int {\n    let b = [1, 2];\n    let c = G(b);\n    return c[0];\n}\n";
         let (module, fi) = lowered_func(src, "F");
         let roots = fresh_array_roots(&module.functions[fi]);
-        let distinct: BTreeSet<Local> = roots.values().copied().collect();
+        let mut distinct: Vec<Local> = roots.iter().flatten().copied().collect();
+        distinct.sort();
+        distinct.dedup();
         assert_eq!(distinct.len(), 1, "{roots:?}");
     }
 
@@ -851,7 +1190,7 @@ fn F(): Int { let x = new C(7); return take(x); }\n";
         let fi = module
             .functions
             .iter()
-            .position(|f| f.name == "F")
+            .position(|f| &*f.name == "F")
             .expect("F");
         assert!(!optimize_stack_allocations(&mut module, fi));
         // The cast inside `take` hands ownership to a local it releases, so
@@ -869,13 +1208,13 @@ fn F(): Int { let x = new C(7); return take(x); }\n";
     fn nested_array_get_is_not_fresh() {
         let src = "fn F(m: Array<Array<Int>>): Int {\n    let row = m[0];\n    return row[0];\n}\n";
         let (_, roots) = roots_of(src, "F");
-        assert!(roots.is_empty(), "{roots:?}");
+        assert!(roots.iter().all(|r| r.is_none()), "{roots:?}");
     }
 
     #[test]
     fn params_only_gives_no_roots() {
         let src = "fn F(a: Array<Int>, b: Array<Int>): Int {\n    return a[0] + b[0];\n}\n";
         let (_, roots) = roots_of(src, "F");
-        assert!(roots.is_empty(), "{roots:?}");
+        assert!(roots.iter().all(|r| r.is_none()), "{roots:?}");
     }
 }

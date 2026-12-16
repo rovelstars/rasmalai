@@ -288,7 +288,7 @@ fn find_scanned_project_std_source(pkg: &str, sub: Option<&str>) -> Option<Strin
 
 fn find_scanned_std_source(pkg: &str, sub: Option<&str>) -> Option<String> {
     let mut best: Option<(SemKey, PathBuf)> = None;
-    for have in crate::fetch::store_have() {
+    for have in crate::fetch::store_have().iter() {
         if have.full != pkg {
             continue;
         }

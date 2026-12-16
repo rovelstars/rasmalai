@@ -1,7 +1,10 @@
 pub mod eval;
 pub mod resolve;
 
-pub use eval::{ConfigContext, ConfigTarget, ConfigValue, eval_expr, eval_module};
+pub use eval::{
+    ConfigContext, ConfigTarget, ConfigValue, clear_evaluation_target, eval_expr, eval_module,
+    evaluation_target, set_evaluation_target,
+};
 
 use crate::parser::Parser;
 

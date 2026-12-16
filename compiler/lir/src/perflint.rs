@@ -3,7 +3,8 @@ use crate::instr::*;
 use crate::licm::{BlockSet, DominatorTree};
 use crate::opt::{instr_dst, instr_reads, term_reads};
 use diagnostics::{Code, Diagnostic, Span};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReceiptKind {
@@ -14,7 +15,7 @@ pub enum ReceiptKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransformReceipt {
-    pub func: String,
+    pub func: Arc<str>,
     pub kind: ReceiptKind,
     pub span: Span,
 }
@@ -44,7 +45,7 @@ pub enum MissedReason {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissedReduction {
-    pub func: String,
+    pub func: Arc<str>,
     pub reason: MissedReason,
     pub span: Span,
     pub inner_trip: i64,
@@ -61,7 +62,7 @@ enum PerfFail {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PerfLint {
-    pub func: String,
+    pub func: Arc<str>,
     pub code: PerfCode,
     pub span: Span,
     pub message: String,
@@ -79,13 +80,35 @@ pub fn lint_module_with_cache(
     module: &Module,
     cache: &[std::sync::Mutex<Option<crate::licm::CfgFacts>>],
 ) -> Vec<PerfLint> {
+    lint_module_with_cache_gated(module, cache, true)
+}
+
+pub fn lint_module_with_cache_gated(
+    module: &Module,
+    cache: &[std::sync::Mutex<Option<crate::licm::CfgFacts>>],
+    expensive_scan: bool,
+) -> Vec<PerfLint> {
+    let mut receipts_by_func: BTreeMap<&str, Vec<&TransformReceipt>> = BTreeMap::new();
+    for receipt in &module.transform_receipts {
+        receipts_by_func
+            .entry(&*receipt.func)
+            .or_default()
+            .push(receipt);
+    }
+    let mut missed_by_func: BTreeMap<&str, Vec<&MissedReduction>> = BTreeMap::new();
+    for missed in &module.missed_reductions {
+        missed_by_func
+            .entry(&*missed.func)
+            .or_default()
+            .push(missed);
+    }
     let mut out: Vec<PerfLint> = Vec::new();
     for (fi, func) in module.functions.iter().enumerate() {
-        for receipt in module
-            .transform_receipts
-            .iter()
-            .filter(|r| r.func == func.name)
-        {
+        let func_receipts: &[&TransformReceipt] = receipts_by_func
+            .get(&*func.name)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        for receipt in func_receipts.iter().copied() {
             match receipt.kind {
                 ReceiptKind::AccumV1 => out.push(note(
                     &func.name,
@@ -110,11 +133,11 @@ pub fn lint_module_with_cache(
                 )),
             }
         }
-        for missed in module
-            .missed_reductions
-            .iter()
-            .filter(|r| r.func == func.name)
-        {
+        let func_missed: &[&MissedReduction] = missed_by_func
+            .get(&*func.name)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        for missed in func_missed.iter().copied() {
             if missed.inner_trip < accum::MIN_ACCUM_TRIP {
                 continue;
             }
@@ -137,15 +160,17 @@ pub fn lint_module_with_cache(
                 hint,
             });
         }
-        let search_lints = match cache.get(fi) {
-            Some(slot) => {
-                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                let facts = crate::licm::CfgFacts::ensure(&mut guard, func);
-                lint_search_and_accum(func, facts)
-            }
-            None => lint_search_and_accum(func, &crate::licm::CfgFacts::compute(func)),
-        };
-        out.extend(search_lints);
+        if expensive_scan {
+            let search_lints = match cache.get(fi) {
+                Some(slot) => {
+                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let facts = crate::licm::CfgFacts::ensure(&mut guard, func);
+                    lint_search_and_accum(func, facts)
+                }
+                None => lint_search_and_accum(func, &crate::licm::CfgFacts::compute(func)),
+            };
+            out.extend(search_lints);
+        }
     }
     out.sort_by(|a, b| {
         a.func
@@ -157,9 +182,9 @@ pub fn lint_module_with_cache(
     out
 }
 
-fn note(func: &str, code: PerfCode, span: Span, message: &str, hint: &str) -> PerfLint {
+fn note(func: &Arc<str>, code: PerfCode, span: Span, message: &str, hint: &str) -> PerfLint {
     PerfLint {
-        func: func.to_string(),
+        func: func.clone(),
         code,
         span,
         message: message.to_string(),
@@ -223,7 +248,7 @@ fn block_instr_count(func: &Function, blocks: &BlockSet) -> usize {
 }
 
 fn has_conditional_exit(func: &Function, inner: &crate::bce::CountedLoop) -> bool {
-    for b in &inner.blocks {
+    for b in inner.blocks.iter() {
         if b == inner.header {
             continue;
         }
@@ -267,7 +292,7 @@ fn scan_side(
             if form.coeffs.is_empty() {
                 return None;
             }
-            if form.coeffs.keys().all(|k| *k == inner.iv) {
+            if form.coeffs.iter().all(|(k, _)| *k == inner.iv) {
                 Some(*arr)
             } else {
                 None
@@ -334,19 +359,19 @@ fn inner_scan_compare(func: &Function, inner: &crate::bce::CountedLoop) -> Optio
                     is_str: false,
                 }),
                 Instr::Cmp { op: CmpOp::Eq, .. } => return None,
-                Instr::Call {
-                    span,
-                    dsts,
-                    target: CallTarget::Builtin(name),
-                    args,
-                    ..
-                } if name == "streq" && args.len() == 2 && dsts.len() == 1 => Some(ScanCompare {
-                    span: *span,
-                    site: (b, ii),
-                    lhs: args[0],
-                    rhs: args[1],
-                    is_str: true,
-                }),
+                Instr::Call(call)
+                    if matches!(&call.target, CallTarget::Builtin(n) if &**n == "streq")
+                        && call.args.len() == 2
+                        && call.dsts.len() == 1 =>
+                {
+                    Some(ScanCompare {
+                        span: call.span,
+                        site: (b, ii),
+                        lhs: call.args[0],
+                        rhs: call.args[1],
+                        is_str: true,
+                    })
+                }
                 _ => None,
             };
             if cand.is_some() {
@@ -367,11 +392,9 @@ fn inner_scan_veto(func: &Function, inner: &crate::bce::CountedLoop) -> bool {
         let count = func.blocks.get(b).map(|x| x.instrs.len()).unwrap_or(0);
         for ii in 0..count {
             match func.blocks.get(b).and_then(|x| x.instrs.get(ii)) {
-                Some(Instr::Call {
-                    target: CallTarget::Builtin(name),
-                    ..
-                }) if name == "streq" || is_indexof_builtin(name) => {}
-                Some(Instr::Call { .. }) => return true,
+                Some(Instr::Call(call))
+                    if matches!(&call.target, CallTarget::Builtin(n) if &**n == "streq" || is_indexof_builtin(n)) => {}
+                Some(Instr::Call(_)) => return true,
                 _ => {}
             }
         }
@@ -426,7 +449,7 @@ fn match_inner_scan(
         }
     };
     Some(PerfLint {
-        func: String::new(),
+        func: func.name.clone(),
         code: PerfCode::P202,
         span: cmp.span,
         message: format!(
@@ -462,7 +485,7 @@ fn iv_forward_reach(func: &Function, outer: &crate::bce::CountedLoop) -> Vec<boo
                 if tmp.iter().any(|l| (*l as usize) < set.len() && set[*l as usize]) {
                     dsts.clear();
                     match ins {
-                        Instr::Call { dsts: d, err, .. } => {
+                        Instr::Call(call) => { let d = &call.dsts; let err = &call.err; 
                             dsts.extend(d.iter().copied());
                             dsts.extend(err.iter().copied());
                         }
@@ -508,18 +531,14 @@ fn match_indexof(
         let count = func.blocks.get(b).map(|x| x.instrs.len()).unwrap_or(0);
         for ii in 0..count {
             match func.blocks.get(b).and_then(|x| x.instrs.get(ii)) {
-                Some(Instr::Call {
-                    span,
-                    target: CallTarget::Builtin(name),
-                    args,
-                    ..
-                }) if is_indexof_builtin(name) => {
+                Some(Instr::Call(call))
+                    if matches!(&call.target, CallTarget::Builtin(n) if is_indexof_builtin(n)) => { let span = &call.span; let args = &call.args;
                     if *span == UNKNOWN_SPAN {
                         continue;
                     }
                     if args.iter().any(|a| (*a as usize) < varying.len() && varying[*a as usize]) {
                         out.push(PerfLint {
-                            func: String::new(),
+                            func: func.name.clone(),
                             code: PerfCode::P202,
                             span: *span,
                             message: format!(
@@ -566,13 +585,11 @@ fn concat_rebuild_span(
                 }
                 return None;
             }
-            Instr::Call {
-                span,
-                dsts,
-                target: CallTarget::Builtin(name),
-                args,
-                ..
-            } if name == "__rnx_string_concat" && dsts.len() == 1 && dsts[0] == cur => {
+            Instr::Call(call)
+                if matches!(&call.target, CallTarget::Builtin(n) if &**n == "__rnx_string_concat")
+                    && call.dsts.len() == 1
+                    && call.dsts[0] == cur =>
+            { let span = &call.span; let args = &call.args;
                 if !blocks.contains(&db) || *span == UNKNOWN_SPAN {
                     return None;
                 }
@@ -632,11 +649,13 @@ fn match_concat_accum(
         let start = match func.blocks.get(ib).and_then(|b| b.instrs.get(ii)) {
             Some(Instr::Copy { dst, src, .. }) if *dst == acc => *src,
             Some(Instr::Concat { dst, .. }) if *dst == acc => acc,
-            Some(Instr::Call {
-                dsts,
-                target: CallTarget::Builtin(name),
-                ..
-            }) if name == "__rnx_string_concat" && dsts.len() == 1 && dsts[0] == acc => acc,
+            Some(Instr::Call(call))
+                if matches!(&call.target, CallTarget::Builtin(n) if &**n == "__rnx_string_concat")
+                    && call.dsts.len() == 1
+                    && call.dsts[0] == acc =>
+            {
+                acc
+            }
             _ => continue,
         };
         let span = match concat_rebuild_span(func, maps, &counted.blocks, acc, start) {
@@ -647,7 +666,7 @@ fn match_concat_accum(
             continue;
         }
         out.push(PerfLint {
-            func: String::new(),
+            func: func.name.clone(),
             code: PerfCode::P203,
             span,
             message: format!(
@@ -716,7 +735,7 @@ fn match_inner_alloc(
                 continue;
             }
             out.push(PerfLint {
-                func: String::new(),
+                func: func.name.clone(),
                 code: PerfCode::P203,
                 span,
                 message: format!(
@@ -729,13 +748,44 @@ fn match_inner_alloc(
     out
 }
 
+fn scan_could_fire(trips: &[Option<i64>]) -> bool {
+    for trip in trips.iter().flatten() {
+        if *trip >= accum::MIN_ACCUM_TRIP {
+            return true;
+        }
+    }
+    for (oi, outer_trip) in trips.iter().enumerate() {
+        let outer_trip = match outer_trip {
+            Some(t) => *t,
+            None => continue,
+        };
+        for (ii, inner_trip) in trips.iter().enumerate() {
+            if ii == oi {
+                continue;
+            }
+            let inner_trip = match inner_trip {
+                Some(t) => *t,
+                None => continue,
+            };
+            let product = (outer_trip as i128) * (inner_trip as i128);
+            if product >= P202_SCALE_PRODUCT as i128
+                || (outer_trip >= P202_LARGE_TRIP && inner_trip >= P202_MIN_TRIP)
+                || (inner_trip >= P202_LARGE_TRIP && outer_trip >= P202_MIN_TRIP)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn lint_search_and_accum(func: &Function, facts: &crate::licm::CfgFacts) -> Vec<PerfLint> {
     let mut out = Vec::new();
-    if !has_cfg_cycle(func) {
-        return out;
-    }
     let dom = facts.dom();
     let loops = facts.loops();
+    if loops.is_empty() {
+        return out;
+    }
     let mut counted: Vec<crate::bce::CountedLoop> = loops
         .iter()
         .filter_map(|lp| crate::bce::analyze_counted(func, lp))
@@ -743,12 +793,15 @@ fn lint_search_and_accum(func: &Function, facts: &crate::licm::CfgFacts) -> Vec<
     if counted.is_empty() {
         return out;
     }
+    counted.sort_by_key(|l| (l.header, l.iv));
+    let trips: Vec<Option<i64>> = counted.iter().map(counted_trip).collect();
+    if !scan_could_fire(&trips) {
+        return out;
+    }
     let maps = func_maps(func);
     if maps.truncated {
         return out;
     }
-    counted.sort_by_key(|l| (l.header, l.iv));
-    let trips: Vec<Option<i64>> = counted.iter().map(counted_trip).collect();
     let mut scan_inner_blocks = vec![false; func.blocks.len()];
     for (oi, outer) in counted.iter().enumerate() {
         let outer_trip = match trips[oi] {
@@ -774,10 +827,9 @@ fn lint_search_and_accum(func: &Function, facts: &crate::licm::CfgFacts) -> Vec<
                 Some(t) => t,
                 None => continue,
             };
-            if let Some(mut lint) =
+            if let Some(lint) =
                 match_inner_scan(func, &maps, &dom, &counted[ii], outer_trip, inner_trip)
             {
-                lint.func = func.name.clone();
                 for b in counted[ii].blocks.iter() {
                     if b < scan_inner_blocks.len() {
                         scan_inner_blocks[b] = true;
@@ -795,8 +847,6 @@ fn lint_search_and_accum(func: &Function, facts: &crate::licm::CfgFacts) -> Vec<
         };
         let mut lints = match_indexof(func, outer, outer_trip, &scan_inner_blocks);
         for lint in lints.drain(..) {
-            let mut lint = lint;
-            lint.func = func.name.clone();
             out.push(lint);
         }
     }
@@ -807,67 +857,11 @@ fn lint_search_and_accum(func: &Function, facts: &crate::licm::CfgFacts) -> Vec<
         };
         let mut lints = match_concat_accum(func, &maps, &dom, cl, trip);
         lints.extend(match_inner_alloc(func, &maps, &dom, cl, trip));
-        for mut lint in lints {
-            lint.func = func.name.clone();
+        for lint in lints {
             out.push(lint);
         }
     }
     out
-}
-
-fn has_cfg_cycle(func: &Function) -> bool {
-    let n = func.blocks.len();
-    let mut color: Vec<u8> = vec![0; n];
-    for start in 0..n {
-        if color[start] != 0 {
-            continue;
-        }
-        let mut stack: Vec<(usize, bool)> = vec![(start, false)];
-        while let Some((b, done)) = stack.pop() {
-            if b >= n {
-                continue;
-            }
-            if done {
-                color[b] = 2;
-                continue;
-            }
-            if color[b] != 0 {
-                continue;
-            }
-            color[b] = 1;
-            stack.push((b, true));
-            let targets: Vec<usize> = match &func.blocks[b].term {
-                Terminator::Ret(_) | Terminator::Unreachable { .. } => Vec::new(),
-                Terminator::Br(t) => vec![*t],
-                Terminator::BrIf {
-                    then_bb, else_bb, ..
-                } => vec![*then_bb, *else_bb],
-                Terminator::BrErr {
-                    catch_bb, next_bb, ..
-                } => vec![*catch_bb, *next_bb],
-                Terminator::Switch { cases, default, .. } => {
-                    let mut out: Vec<usize> = cases.iter().map(|(_, x)| *x).collect();
-                    out.push(*default);
-                    out
-                }
-                Terminator::Throw { catch, .. } => {
-                    catch.map(|(x, _, _)| vec![x]).unwrap_or_default()
-                }
-                Terminator::Rethrow { catch_bb, .. } => vec![*catch_bb],
-            };
-            for x in targets {
-                if x < n {
-                    if color[x] == 1 {
-                        return true;
-                    }
-                    if color[x] == 0 {
-                        stack.push((x, false));
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 struct FuncMaps {
@@ -907,13 +901,13 @@ fn func_maps(func: &Function) -> FuncMaps {
             if let Some(dst) = instr_dst(ins) {
                 maps_push(&mut maps.defs, &mut maps.truncated, dst, (bi, ii));
             }
-            if let Instr::Call { dsts, err, .. } = ins {
+            if let Instr::Call(call) = ins { let dsts = &call.dsts; let err = &call.err; 
                 for d in dsts.iter().chain(err.iter()) {
                     maps_push(&mut maps.defs, &mut maps.truncated, *d, (bi, ii));
                 }
             }
             if let Instr::Defer { body, .. } = ins {
-                for nested in body {
+                for nested in body.iter() {
                     if let Some(dst) = instr_dst(nested) {
                         maps_push(&mut maps.defs, &mut maps.truncated, dst, (bi, ii));
                     }
@@ -977,7 +971,7 @@ fn single_use_get(
     func: &Function,
     maps: &FuncMaps,
     local: Local,
-    z_body: &BTreeSet<BlockId>,
+    z_body: &BlockSet,
 ) -> Option<(BlockId, usize, Local, Local)> {
     if use_count_in(maps, local) != 1 {
         return None;
@@ -1010,21 +1004,19 @@ fn role_skeleton(
 ) -> Option<RoleSkeleton> {
     let (x, y, z) = (&nest[0], &nest[1], &nest[2]);
     let nest_refs = [&x.counted, &y.counted, &z.counted];
-    let union_blocks: BTreeSet<BlockId> =
-        nest.iter().flat_map(|l| l.blocks.iter().copied()).collect();
-    let z_body: BTreeSet<BlockId> = z
+    let union_blocks: BlockSet =
+        nest.iter().flat_map(|l| l.blocks.iter()).collect();
+    let z_body: BlockSet = z
         .blocks
         .iter()
-        .copied()
         .filter(|b| *b != z.header)
         .collect();
-    let y_outer: BTreeSet<BlockId> = y
+    let y_outer: BlockSet = y
         .blocks
         .iter()
-        .copied()
         .filter(|b| !z.blocks.contains(b))
         .collect();
-    let mut ordered_body: Vec<BlockId> = z_body.iter().copied().collect();
+    let mut ordered_body: Vec<BlockId> = z_body.iter().collect();
     ordered_body.sort();
     for ab in ordered_body {
         let count = func.blocks.get(ab).map(|b| b.instrs.len()).unwrap_or(0);
@@ -1074,9 +1066,9 @@ fn check_roles(
     x: &LoopFacts,
     y: &LoopFacts,
     z: &LoopFacts,
-    union_blocks: &BTreeSet<BlockId>,
-    z_body: &BTreeSet<BlockId>,
-    y_outer: &BTreeSet<BlockId>,
+    union_blocks: &BlockSet,
+    z_body: &BlockSet,
+    y_outer: &BlockSet,
     maps: &FuncMaps,
     ab: BlockId,
     ai: usize,
@@ -1192,7 +1184,7 @@ fn check_roles(
         return None;
     }
     let mut store_site: Option<(BlockId, usize, Span, Local, Local)> = None;
-    let mut ordered_outer: Vec<BlockId> = y_outer.iter().copied().collect();
+    let mut ordered_outer: Vec<BlockId> = y_outer.iter().collect();
     ordered_outer.sort();
     for sb in ordered_outer {
         let count = func.blocks.get(sb).map(|b| b.instrs.len()).unwrap_or(0);
@@ -1224,17 +1216,20 @@ fn check_roles(
     if !dom.dominates(store_block, y.latch) {
         return None;
     }
-    let s_use_sites: BTreeSet<(BlockId, usize)> =
-        sites_of(&maps.uses, s_cand).iter().copied().collect();
+    let mut s_use_sites: Vec<(BlockId, usize)> = sites_of(&maps.uses, s_cand).to_vec();
     if s_use_sites.iter().any(|(_, ui)| *ui == usize::MAX) {
         return None;
     }
-    let expected: BTreeSet<(BlockId, usize)> = BTreeSet::from([(ab, ai), (store_block, store_idx)]);
+    s_use_sites.sort();
+    s_use_sites.dedup();
+    let mut expected: Vec<(BlockId, usize)> = vec![(ab, ai), (store_block, store_idx)];
+    expected.sort();
+    expected.dedup();
     if s_use_sites != expected {
         return None;
     }
     let mut sites: Vec<(BlockId, usize)> = Vec::new();
-    let mut ordered: Vec<BlockId> = union_blocks.iter().copied().collect();
+    let mut ordered: Vec<BlockId> = union_blocks.iter().collect();
     ordered.sort();
     for b in ordered {
         if let Some(block) = func.blocks.get(b) {
@@ -1264,9 +1259,9 @@ fn check_roles(
     let allowed_a = [x.iv, z.iv];
     let allowed_b = [z.iv, y.iv];
     let allowed_c = [x.iv, y.iv];
-    let bad = !form_a.coeffs.keys().all(|k| allowed_a.contains(k))
-        || !form_b.coeffs.keys().all(|k| allowed_b.contains(k))
-        || !form_c.coeffs.keys().all(|k| allowed_c.contains(k));
+    let bad = !form_a.coeffs.iter().all(|(k, _)| allowed_a.contains(k))
+        || !form_b.coeffs.iter().all(|(k, _)| allowed_b.contains(k))
+        || !form_c.coeffs.iter().all(|(k, _)| allowed_c.contains(k));
     if !bad {
         return None;
     }
@@ -1877,18 +1872,77 @@ mod tests {
     const INLINE_VERSION_PROBE: &str = "fn Fill(n: Int, a: Array<Int>): Int {\n    let i = 0;\n    let s = 0;\n    while i < n {\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn Main(): Int {\n    let a: Array<Int> = [];\n    a.push(1);\n    a.push(2);\n    a.push(3);\n    return Fill(3, a);\n}\n";
 
     #[test]
+    fn gated_scan_off_drops_search_lints_keeps_receipt_notes() {
+        let scan = opt_module(SCAN_NEST);
+        let on = lint_module_with_cache_gated(&scan, &[], true);
+        assert_eq!(on, scan.perf_lints);
+        assert_eq!(
+            on.iter()
+                .filter(|l| l.code == PerfCode::P202)
+                .count(),
+            1,
+            "{on:?}"
+        );
+        let off = lint_module_with_cache_gated(&scan, &[], false);
+        let want_off: Vec<PerfLint> = on
+            .iter()
+            .filter(|l| !matches!(l.code, PerfCode::P202 | PerfCode::P203))
+            .cloned()
+            .collect();
+        assert_eq!(off, want_off);
+        let matmul = opt_module(&matmul_src());
+        let matmul_off = lint_module_with_cache_gated(&matmul, &[], false);
+        assert!(matmul_off.iter().any(|l| l.code == PerfCode::P101));
+        assert!(matmul_off.iter().any(|l| l.code == PerfCode::P102));
+        assert_eq!(matmul_off, matmul.perf_lints);
+    }
+
+    #[test]
+    fn perf_scan_gate_in_opt_drops_search_lints_only() {
+        let mut gated = lower_module(SCAN_NEST);
+        crate::opt::optimize_lir_timed_with_perf_scan(&mut gated, 1, "Main", false);
+        assert!(p202_lints(&gated).is_empty(), "{:?}", gated.perf_lints);
+        assert!(p203_lints(&gated).is_empty(), "{:?}", gated.perf_lints);
+        let mut full = lower_module(SCAN_NEST);
+        crate::opt::optimize_lir_timed_with_perf_scan(&mut full, 1, "Main", true);
+        assert_eq!(p202_lints(&full).len(), 1, "{:?}", full.perf_lints);
+        let want: Vec<PerfLint> = full
+            .perf_lints
+            .iter()
+            .filter(|l| !matches!(l.code, PerfCode::P202 | PerfCode::P203))
+            .cloned()
+            .collect();
+        assert_eq!(gated.perf_lints, want);
+        assert_eq!(gated.functions.len(), full.functions.len());
+    }
+
+    #[test]
+    fn library_opt_skips_search_scan() {
+        let mut lib = lower_module(SCAN_NEST);
+        crate::opt::optimize_lir_lib(&mut lib, 1);
+        assert!(!lib.functions.is_empty());
+        assert!(
+            lib.perf_lints
+                .iter()
+                .all(|l| !matches!(l.code, PerfCode::P202 | PerfCode::P203)),
+            "{:?}",
+            lib.perf_lints
+        );
+    }
+
+    #[test]
     fn dead_function_records_are_dropped() {
         let module = opt_module(INLINE_VERSION_PROBE);
         assert_eq!(
-            module.functions.iter().filter(|f| f.name == "Fill").count(),
+            module.functions.iter().filter(|f| &*f.name == "Fill").count(),
             0
         );
         assert!(
-            module.transform_receipts.iter().all(|r| r.func == "Main"),
+            module.transform_receipts.iter().all(|r| &*r.func == "Main"),
             "{:?}",
             module.transform_receipts
         );
-        assert!(module.missed_reductions.iter().all(|r| r.func == "Main"));
+        assert!(module.missed_reductions.iter().all(|r| &*r.func == "Main"));
         for receipt in &module.transform_receipts {
             assert!(
                 module

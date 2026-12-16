@@ -4,9 +4,11 @@ use frontend::project::{
     BindgenDriver, ProjectConfig, RunsIn, TaskDef, TaskMeta, TaskOnFailure, TaskRef, TaskStep,
     TaskStrategy,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const BINDGEN_TASK: &str = "bindgen";
 pub const PUSH_URL_ENV: &str = "RNX_OCI_PUSH_URL";
@@ -90,8 +92,8 @@ pub fn list_tasks(cfg: &ProjectConfig) -> Vec<(String, String)> {
 pub struct TaskProject {
     pub dir: PathBuf,
     pub scope_root: PathBuf,
-    pub config: ProjectConfig,
-    pub text: String,
+    pub config: Arc<ProjectConfig>,
+    pub text: Arc<str>,
 }
 
 impl TaskProject {
@@ -106,8 +108,10 @@ impl TaskProject {
             ))
         })?;
         let path = dir.join(frontend::project::MANIFEST_FILE);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| task_error(format!("cannot read {}: {e}", path.display())))?;
+        let text: Arc<str> = Arc::from(
+            std::fs::read_to_string(&path)
+                .map_err(|e| task_error(format!("cannot read {}: {e}", path.display())))?,
+        );
         Ok(TaskProject { dir, scope_root, config, text })
     }
 }
@@ -116,8 +120,8 @@ struct PackageEntry {
     name: String,
     version: String,
     dir: PathBuf,
-    config: ProjectConfig,
-    text: String,
+    config: Arc<ProjectConfig>,
+    text: Arc<str>,
     trusted: bool,
 }
 
@@ -129,7 +133,7 @@ pub struct TaskRegistry {
     unresolved: BTreeMap<String, String>,
 }
 
-fn package_dirs(scope_root: &Path) -> Result<BTreeMap<String, (PathBuf, ProjectConfig)>, Diagnostic> {
+fn package_dirs(scope_root: &Path) -> Result<BTreeMap<String, (PathBuf, Arc<ProjectConfig>)>, Diagnostic> {
     let manifest = match frontend::project::load_manifest(scope_root)? {
         Some(m) => m,
         None => return Ok(BTreeMap::new()),
@@ -140,15 +144,15 @@ fn package_dirs(scope_root: &Path) -> Result<BTreeMap<String, (PathBuf, ProjectC
     }
 }
 
-fn canonical_or(dir: PathBuf) -> PathBuf {
-    std::fs::canonicalize(&dir).unwrap_or(dir)
+fn canonical_or(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
 fn resolve_registry_dep(
     project: &TaskProject,
     name: &str,
     range: &str,
-) -> Result<(PathBuf, ProjectConfig, String), Diagnostic> {
+) -> Result<(PathBuf, Arc<ProjectConfig>, String), Diagnostic> {
     let lock = frontend::deplock::ProjectDepLock::load(&project.scope_root)
         .ok()
         .flatten();
@@ -177,7 +181,7 @@ impl TaskRegistry {
 
     pub fn build(project: &TaskProject) -> Result<TaskRegistry, Diagnostic> {
         let selected = project.config.name.clone();
-        let project_dir = canonical_or(project.dir.clone());
+        let project_dir = canonical_or(&project.dir);
         let mut packages: BTreeMap<String, PackageEntry> = BTreeMap::new();
         packages.insert(
             selected.clone(),
@@ -196,7 +200,7 @@ impl TaskRegistry {
             if packages.contains_key(&name) {
                 continue;
             }
-            let dir = canonical_or(dir);
+            let dir = canonical_or(&dir);
             let text = std::fs::read_to_string(dir.join(frontend::project::MANIFEST_FILE))
                 .map_err(|e| task_error(format!("cannot read {}: {e}", dir.display())))?;
             packages.insert(
@@ -206,7 +210,7 @@ impl TaskRegistry {
                     version: cfg.version.clone(),
                     dir,
                     config: cfg,
-                    text,
+                    text: Arc::from(text),
                     trusted: true,
                 },
             );
@@ -217,7 +221,7 @@ impl TaskRegistry {
                 frontend::project::DependencySpec::Alias { .. } => Some(
                     frontend::modules::resolve_alias_spec(
                         &project.scope_root,
-                        &project.config,
+                        &*project.config,
                         dep_key,
                         &mut Vec::new(),
                     )?,
@@ -225,7 +229,7 @@ impl TaskRegistry {
                 _ => None,
             };
             let (dep_name, spec) = match &rewritten {
-                Some((name, spec)) => (name.as_str(), spec),
+                Some((name, spec)) => (&**name, spec),
                 None => (dep_key.as_str(), raw_spec),
             };
             if packages.contains_key(dep_name) {
@@ -253,13 +257,13 @@ impl TaskRegistry {
                                         task_error(format!("cannot read {}: {e}", dir.display()))
                                     })?;
                             let key = cfg.name.clone();
-                            let dir = canonical_or(dir);
+                            let dir = canonical_or(&dir);
                             packages.entry(key.clone()).or_insert(PackageEntry {
                                 name: key,
                                 version: cfg.version.clone(),
                                 dir,
                                 config: cfg,
-                                text,
+                                text: Arc::from(text),
                                 trusted: false,
                             });
                         }
@@ -274,7 +278,7 @@ impl TaskRegistry {
                             );
                         }
                         Err(e) => {
-                            unresolved.insert(dep_name.to_string(), e.message.clone());
+                            unresolved.insert(dep_name.to_string(), e.message);
                         }
                     }
                 }
@@ -299,18 +303,18 @@ impl TaskRegistry {
                                 task_error(format!("cannot read {}: {e}", dir.display()))
                             })?;
                             let key = cfg.name.clone();
-                            let dir = canonical_or(dir);
+                            let dir = canonical_or(&dir);
                             packages.entry(key.clone()).or_insert(PackageEntry {
                                 name: key,
                                 version: cfg.version.clone(),
                                 dir,
                                 config: cfg,
-                                text,
+                                text: Arc::from(text),
                                 trusted: false,
                             });
                         }
                         Err(e) => {
-                            unresolved.insert(dep_name.to_string(), e.message.clone());
+                            unresolved.insert(dep_name.to_string(), e.message);
                         }
                     }
                 }
@@ -464,9 +468,9 @@ impl<'a> GraphBuilder<'a> {
     }
 
     fn top(&mut self, reference: &TaskRef) -> Result<GraphNode, Diagnostic> {
-        let selected = self.reg.selected.clone();
+        let reg = self.reg;
         match reference {
-            TaskRef::Local(name) => self.node(&selected, name, false),
+            TaskRef::Local(name) => self.node(&reg.selected, name, false),
             TaskRef::Imported { package, task } => self.node(package, task, true),
         }
     }
@@ -483,9 +487,14 @@ impl<'a> GraphBuilder<'a> {
         let entry = reg.package(package)?;
         let id = format!("{}#{}", entry.name, task);
         if self.stack.iter().any(|s| s == &id) {
-            let mut chain = self.stack.clone();
-            chain.push(id);
-            return Err(task_error(format!("task cycle: {}", chain.join(" -> "))));
+            let mut chain = String::new();
+            for link in self.stack.iter().chain(std::iter::once(&id)) {
+                if !chain.is_empty() {
+                    chain.push_str(" -> ");
+                }
+                chain.push_str(link);
+            }
+            return Err(task_error(format!("task cycle: {chain}")));
         }
         if task == BINDGEN_TASK && entry.name == reg.selected && !entry.config.tasks.contains_key(task) {
             return Ok(GraphNode {
@@ -564,7 +573,7 @@ impl<'a> GraphBuilder<'a> {
                 if matrix.is_empty() {
                     let target = frontend::native::host_triple();
                     legs.push(GraphLeg {
-                        target: target.clone(),
+                        target,
                         steps: self.steps_for(entry, steps)?,
                     });
                 } else {
@@ -576,7 +585,7 @@ impl<'a> GraphBuilder<'a> {
                             ))
                         })?;
                         let defs =
-                            frontend::project::parse_tasks_for_target(&entry.text, target).map_err(
+                            frontend::project::parse_tasks_for_target(&*entry.text, target).map_err(
                                 |e| {
                                     task_error(format!(
                                         "task `{}#{name}`: cannot evaluate matrix leg `{triple}`: {e}",
@@ -647,11 +656,11 @@ impl<'a> GraphBuilder<'a> {
     }
 }
 
-fn node_label(reg: &TaskRegistry, node: &GraphNode) -> String {
+fn node_label<'a>(reg: &TaskRegistry, node: &'a GraphNode) -> Cow<'a, str> {
     if node.package == reg.selected {
-        node.name.clone()
+        Cow::Borrowed(&node.name)
     } else {
-        format!("{}#{}", node.package, node.name)
+        Cow::Owned(format!("{}#{}", node.package, node.name))
     }
 }
 
@@ -704,18 +713,18 @@ struct Leaf {
     kind: LeafKind,
 }
 
-fn leaf_sha(kind: &LeafKind) -> String {
+fn leaf_sha<'a>(kind: &'a LeafKind) -> Cow<'a, str> {
     match kind {
-        LeafKind::File { sha256, .. } => sha256.clone(),
-        LeafKind::Shell { text } => Sha256::hexdigest(text.as_bytes()),
+        LeafKind::File { sha256, .. } => Cow::Borrowed(sha256.as_str()),
+        LeafKind::Shell { text } => Cow::Owned(Sha256::hexdigest(text.as_bytes())),
     }
 }
 
-fn leaf_label(leaf: &Leaf) -> String {
+fn leaf_label<'a>(leaf: &'a Leaf) -> Cow<'a, str> {
     if leaf.imported {
-        format!("{}#{}", leaf.package, leaf.task)
+        Cow::Owned(format!("{}#{}", leaf.package, leaf.task))
     } else {
-        leaf.task.clone()
+        Cow::Borrowed(&leaf.task)
     }
 }
 
@@ -794,10 +803,10 @@ fn leaf_block(leaf: &Leaf) -> String {
     let mut out = String::new();
     match &leaf.kind {
         LeafKind::File { path, sha256 } => {
-            let shown = path.strip_prefix(&leaf.package_dir).unwrap_or(path).display().to_string();
+            let shown = path.strip_prefix(&leaf.package_dir).unwrap_or(path);
             let short = &sha256[..sha256.len().min(12)];
             out.push_str(&format!("{label} runs a Rasmalai file:\n"));
-            out.push_str(&format!("  {shown}   sha256 {short}\n"));
+            out.push_str(&format!("  {}   sha256 {short}\n", shown.display()));
             out.push_str(&format!("  in {}\n", leaf.cwd.display()));
         }
         LeafKind::Shell { text } => {
@@ -818,7 +827,12 @@ fn print_leaves(leaves: &[&Leaf]) {
 }
 
 fn consent_key(leaf: &Leaf) -> (String, String, String, String) {
-    (leaf.package.clone(), leaf.version.clone(), leaf.task.clone(), leaf_sha(&leaf.kind))
+    (
+        leaf.package.clone(),
+        leaf.version.clone(),
+        leaf.task.clone(),
+        leaf_sha(&leaf.kind).into_owned(),
+    )
 }
 
 fn consent_path(reg: &TaskRegistry) -> PathBuf {
@@ -892,16 +906,25 @@ fn gather_consent(
     let mut new_records: Vec<(String, String, String, String)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     for leaf in &imported {
-        let key = consent_key(leaf);
-        if records.contains(&key) || new_records.contains(&key) {
+        let hash = leaf_sha(&leaf.kind);
+        let consented = records
+            .iter()
+            .chain(new_records.iter())
+            .any(|r| {
+                r.0 == leaf.package
+                    && r.1 == leaf.version
+                    && r.2 == leaf.task
+                    && r.3.as_str() == &*hash
+            });
+        if consented {
             continue;
         }
         if allow_graph {
-            new_records.push(key);
+            new_records.push(consent_key(leaf));
             continue;
         }
         if !interactive {
-            missing.push(leaf_label(leaf));
+            missing.push(leaf_label(leaf).into_owned());
             continue;
         }
         println!("{}", leaf_block(leaf));
@@ -918,7 +941,7 @@ fn gather_consent(
         }
         let answer = answer.trim();
         if answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
-            new_records.push(key);
+            new_records.push(consent_key(leaf));
         } else {
             return Err(task_error(format!(
                 "`{}` was not approved; nothing was run",
@@ -940,6 +963,15 @@ fn gather_consent(
         )));
     }
     write_consent(reg, &new_records)
+}
+
+// Safety net, not the fast path: notify events are drained after each run so task
+// outputs do not retrigger, and that drain can discard an edit made during the run.
+// The slow fingerprint rescues those edits and any watcher disconnect.
+pub const WATCH_SAFETY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub fn watch_should_rerun(events_changed: bool, fingerprint_changed: bool) -> bool {
+    events_changed || fingerprint_changed
 }
 
 pub fn tree_fingerprint(root: &Path) -> u64 {
@@ -1005,29 +1037,32 @@ fn matches_segments(pattern: &[&str], parts: &[&str]) -> bool {
 }
 
 fn match_segment(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut i, mut j, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
-    while j < t.len() {
-        if i < p.len() && (p[i] == '?' || p[i] == t[j]) {
-            i += 1;
-            j += 1;
-        } else if i < p.len() && p[i] == '*' {
-            star = i;
-            mark = j;
-            i += 1;
-        } else if star != usize::MAX {
-            i = star + 1;
-            mark += 1;
-            j = mark;
+    let mut p = pattern.chars().peekable();
+    let mut t = text.chars().peekable();
+    let mut star_p: Option<std::iter::Peekable<std::str::Chars<'_>>> = None;
+    let mut star_t: Option<std::iter::Peekable<std::str::Chars<'_>>> = None;
+    while let Some(tc) = t.peek().copied() {
+        if p.peek() == Some(&'?') || p.peek() == Some(&tc) {
+            p.next();
+            t.next();
+        } else if p.peek() == Some(&'*') {
+            p.next();
+            star_p = Some(p.clone());
+            star_t = Some(t.clone());
+        } else if star_t.is_some()
+            && let Some(sp) = &star_p
+        {
+            p = sp.clone();
+            star_t.as_mut().unwrap().next();
+            t = star_t.clone().unwrap();
         } else {
             return false;
         }
     }
-    while i < p.len() && p[i] == '*' {
-        i += 1;
+    while p.peek() == Some(&'*') {
+        p.next();
     }
-    i == p.len()
+    p.next().is_none()
 }
 
 fn collect_matching(cwd: &Path, pattern: &str) -> Vec<PathBuf> {
@@ -1048,7 +1083,8 @@ fn collect_matching(cwd: &Path, pattern: &str) -> Vec<PathBuf> {
             continue;
         };
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
@@ -1057,17 +1093,19 @@ fn collect_matching(cwd: &Path, pattern: &str) -> Vec<PathBuf> {
             }
             let path = entry.path();
             if file_type.is_dir() {
-                if name == "target" || name.starts_with('.') {
+                if &*name == "target" || name.starts_with('.') {
                     continue;
                 }
                 stack.push(path);
             } else if file_type.is_file() {
-                if let Ok(rel) = path.strip_prefix(cwd) {
-                    let rel = rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("/");
+                if let Ok(rel_path) = path.strip_prefix(cwd) {
+                    let mut rel = String::new();
+                    for component in rel_path.components() {
+                        if !rel.is_empty() {
+                            rel.push('/');
+                        }
+                        rel.push_str(&component.as_os_str().to_string_lossy());
+                    }
                     if glob_match(pattern, &rel) {
                         out.push(path);
                     }
@@ -1088,8 +1126,12 @@ fn input_hash(node: &GraphNode) -> String {
     files.dedup();
     let mut hasher = Sha256::new();
     for path in &files {
-        let shown = path.to_string_lossy().replace('\\', "/");
-        hasher.update(shown.as_bytes());
+        let shown = path.to_string_lossy();
+        if shown.contains('\\') {
+            hasher.update(shown.replace('\\', "/").as_bytes());
+        } else {
+            hasher.update(shown.as_bytes());
+        }
         hasher.update(&[0]);
         if let Ok(bytes) = std::fs::read(path) {
             hasher.update(&bytes);
@@ -1117,14 +1159,13 @@ fn state_path(reg: &TaskRegistry, node: &GraphNode) -> PathBuf {
     reg.scope_root.join(".rnx").join("tasks").join(state_file_name(node))
 }
 
-fn read_state(path: &Path) -> Option<(String, Vec<String>)> {
+fn read_state(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
-    let mut lines = text.lines();
-    let hash = lines.next()?.trim().to_string();
+    let hash = text.lines().next()?.trim().to_string();
     if hash.is_empty() {
         return None;
     }
-    Some((hash, lines.map(|l| l.to_string()).collect()))
+    Some(hash)
 }
 
 fn write_state(
@@ -1161,7 +1202,7 @@ fn up_to_date(reg: &TaskRegistry, node: &GraphNode, force: bool) -> bool {
         return false;
     }
     let path = state_path(reg, node);
-    let Some((recorded, _)) = read_state(&path) else {
+    let Some(recorded) = read_state(&path) else {
         return false;
     };
     if recorded != input_hash(node) {
@@ -1176,11 +1217,11 @@ struct ExecCtx<'a> {
     prefer_env: Option<&'a str>,
 }
 
-fn origin_of(reg: &TaskRegistry, node: &GraphNode) -> String {
+fn origin_of<'a>(reg: &TaskRegistry, node: &'a GraphNode) -> Cow<'a, str> {
     if node.package == reg.selected {
-        node.name.clone()
+        Cow::Borrowed(&node.name)
     } else {
-        node.id()
+        Cow::Owned(node.id())
     }
 }
 
@@ -1192,7 +1233,8 @@ fn apply_task_env(
     prefer_env: Option<&str>,
 ) {
     command.env("RNX_TASK", &node.name);
-    command.env("RNX_TASK_ORIGIN", origin_of(reg, node));
+    let origin = origin_of(reg, node);
+    command.env("RNX_TASK_ORIGIN", &*origin);
     command.env("RNX_TASK_DIR", &node.cwd);
     command.env("RNX_TASK_PACKAGE_DIR", &node.package_dir);
     command.env("RNX_TARGET", target);
@@ -1223,10 +1265,10 @@ fn shell_flag() -> &'static str {
     }
 }
 
-fn status_text(status: &std::process::ExitStatus) -> String {
+fn status_text(status: &std::process::ExitStatus) -> Cow<'_, str> {
     match status.code() {
-        Some(code) => format!("exit code {code}"),
-        None => "a signal".to_string(),
+        Some(code) => Cow::Owned(format!("exit code {code}")),
+        None => Cow::Borrowed("a signal"),
     }
 }
 
@@ -1385,12 +1427,12 @@ fn execute_group(
             }
         }
         TaskStrategy::Parallel => {
-            let outcomes: Vec<(String, Result<(), String>)> = std::thread::scope(|scope| {
+            let outcomes: Vec<(Cow<'_, str>, Result<(), String>)> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(children.len());
                 for child in children {
                     handles.push((
                         node_label(ctx.reg, child),
-                        scope.spawn(move || execute(child, ctx).map_err(|e| e.message.clone())),
+                        scope.spawn(move || execute(child, ctx).map_err(|e| e.message)),
                     ));
                 }
                 handles
@@ -1561,11 +1603,15 @@ pub fn run_bindgen_driver(root: &Path, cfg: &ProjectConfig) -> Result<(), Diagno
         )
     })?;
     for (dir, decl) in &driver.outputs {
-        let target = decl
-            .target
-            .clone()
-            .unwrap_or_else(frontend::native::host_triple);
-        let opts = driver_options(root, &cfg.name, driver, dir, &decl.title, &target)?;
+        let host;
+        let target: &str = match &decl.target {
+            Some(t) => t.as_str(),
+            None => {
+                host = frontend::native::host_triple();
+                &host
+            }
+        };
+        let opts = driver_options(root, &cfg.name, driver, dir, &decl.title, target)?;
         let output = frontend::bindgen::generate(&opts).map_err(|e| {
             Diagnostic::new(Code::E108, format!("task `bindgen`: `{dir}/{}`: {e}", decl.title))
         })?;
@@ -2174,6 +2220,14 @@ mod tests {
         assert!(text.contains("local: steps"), "{text}");
         assert!(text.contains("dep#shown: steps"), "{text}");
         assert!(!text.contains("dep#hidden"), "{text}");
+    }
+
+    #[test]
+    fn watch_decision_reruns_on_either_signal() {
+        assert!(watch_should_rerun(true, false));
+        assert!(watch_should_rerun(false, true));
+        assert!(watch_should_rerun(true, true));
+        assert!(!watch_should_rerun(false, false));
     }
 
     #[test]

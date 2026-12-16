@@ -69,7 +69,7 @@ impl H {
             LirType::Tuple(items) => {
                 self.u8(15);
                 self.usize_(items.len());
-                for t in items {
+                for t in items.iter() {
                     self.ty(t);
                 }
             }
@@ -233,6 +233,11 @@ impl H {
             IsDecision::Iface(i) => {
                 self.u8(4);
                 self.usize_(*i);
+            }
+            IsDecision::EnumVar { enu, variant } => {
+                self.u8(5);
+                self.usize_(*enu);
+                self.usize_(*variant);
             }
         }
     }
@@ -660,13 +665,7 @@ impl H {
                 self.bool(*decay);
                 self.bool(*decay_this);
             }
-            Instr::Call {
-                span,
-                dsts,
-                err,
-                target,
-                args,
-            } => {
+            Instr::Call(call) => { let span = &call.span; let dsts = &call.dsts; let err = &call.err; let target = &call.target; let args = &call.args;
                 self.u8(37);
                 self.span(span);
                 self.usize_(dsts.len());
@@ -873,33 +872,37 @@ impl H {
                 self.local(*lhs);
                 self.local(*rhs);
             }
-            Instr::ReleaseField { span, obj, field } => {
+            Instr::ReleaseField { span, obj, field, local, } => {
                 self.u8(56);
                 self.span(span);
                 self.local(*obj);
                 self.usize_(*field);
+                self.u8(*local as u8);
             }
-            Instr::Retain { span, obj } => {
+            Instr::Retain { span, obj, local, } => {
                 self.u8(57);
                 self.span(span);
                 self.local(*obj);
+                self.u8(*local as u8);
             }
-            Instr::Release { span, obj } => {
+            Instr::Release { span, obj, local, } => {
                 self.u8(58);
                 self.span(span);
                 self.local(*obj);
+                self.u8(*local as u8);
             }
-            Instr::ReleaseAs { span, obj, class } => {
+            Instr::ReleaseAs { span, obj, class, local, } => {
                 self.u8(59);
                 self.span(span);
                 self.local(*obj);
                 self.usize_(*class);
+                self.u8(*local as u8);
             }
             Instr::Defer { span, body } => {
                 self.u8(60);
                 self.span(span);
                 self.usize_(body.len());
-                for ins in body {
+                for ins in body.iter() {
                     self.instr(ins);
                 }
             }
@@ -922,6 +925,18 @@ impl H {
                 self.u8(63);
                 self.span(span);
                 self.local(*message);
+            }
+            Instr::StaticLoad { span, dst, slot } => {
+                self.u8(64);
+                self.span(span);
+                self.local(*dst);
+                self.usize_(*slot);
+            }
+            Instr::StaticStore { span, slot, src } => {
+                self.u8(65);
+                self.span(span);
+                self.usize_(*slot);
+                self.local(*src);
             }
         }
     }
@@ -1024,11 +1039,11 @@ impl H {
     fn function(&mut self, f: &Function) {
         self.str(&f.name);
         self.usize_(f.params.len());
-        for t in &f.params {
+        for t in &*f.params {
             self.ty(t);
         }
         self.usize_(f.sig_params.len());
-        for t in &f.sig_params {
+        for t in &*f.sig_params {
             self.ty(t);
         }
         self.ty(&f.ret);
@@ -1104,7 +1119,7 @@ impl H {
     fn iface_method(&mut self, m: &IfaceMethod) {
         self.str(&m.name);
         self.usize_(m.params.len());
-        for t in &m.params {
+        for t in &*m.params {
             self.ty(t);
         }
         self.ty(&m.ret);
@@ -1132,7 +1147,7 @@ impl H {
         for v in &e.variants {
             self.str(&v.name);
             self.usize_(v.payload.len());
-            for t in &v.payload {
+            for t in &*v.payload {
                 self.ty(t);
             }
         }
@@ -1154,7 +1169,7 @@ impl H {
         self.str(&f.lib);
         self.str(&f.symbol);
         self.usize_(f.params.len());
-        for t in &f.params {
+        for t in &*f.params {
             self.ty(t);
         }
         self.ty(&f.ret);
@@ -1214,11 +1229,11 @@ pub fn module_salt(m: &Module) -> String {
     for f in &m.functions {
         h.str(&f.name);
         h.usize_(f.params.len());
-        for t in &f.params {
+        for t in &*f.params {
             h.ty(t);
         }
         h.usize_(f.sig_params.len());
-        for t in &f.sig_params {
+        for t in &*f.sig_params {
             h.ty(t);
         }
         h.ty(&f.ret);
@@ -1244,6 +1259,10 @@ pub fn module_salt(m: &Module) -> String {
     for (k, v) in &m.namespaces {
         h.str(k);
         h.ns(v);
+    }
+    h.usize_(m.statics.len());
+    for t in &*m.statics {
+        h.ty(t);
     }
     h.usize_(m.array_dtors.len());
     for (k, v) in &m.array_dtors {
@@ -1285,9 +1304,9 @@ mod tests {
 
     fn one_fn() -> Function {
         Function {
-            name: "Main".to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: "Main".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::I64,
             throws: false,
             is_unsafe: false,
@@ -1315,10 +1334,10 @@ mod tests {
     fn hash_covers_name_sig_locals_and_flags() {
         let base = fn_hash(&one_fn());
         let mut f = one_fn();
-        f.name = "Other".to_string();
+        f.name = "Other".into();
         assert_ne!(base, fn_hash(&f));
         let mut f = one_fn();
-        f.params.push(LirType::I64);
+        f.params = std::sync::Arc::from(vec![LirType::I64]);
         assert_ne!(base, fn_hash(&f));
         let mut f = one_fn();
         f.ret = LirType::Bool;
@@ -1356,7 +1375,7 @@ mod tests {
         let mut m = Module::default();
         m.functions.push(one_fn());
         let mut other = one_fn();
-        other.name = "Help".to_string();
+        other.name = "Help".into();
         m.functions.push(other);
         let base = module_salt(&m);
         assert_eq!(base.len(), 64);

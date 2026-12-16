@@ -13,7 +13,7 @@ core*
 !compiler/linker/src/core/
 !compiler/linker/src/target/
 # ...nor the corelang test suite (source, not a coredump)
-!compiler/cli/tests/corelang.rs
+!compiler/cli/tests/suites_parallel_a/corelang.rs
 *.profraw
 compiler/runtime/bundle/Cargo.lock
 compiler/runtime/uefi/Cargo.lock
@@ -64,3 +64,6 @@ website/src/lib/wasm/wasm_playground_bg.wasm.d.ts
 # Doc-example side effects (api_examples snippets write demo files)
 /compiler/wasm_playground/doc-demo-*
 benches/harness/__pycache__/
+
+**/__pycache__/
+*.pyc

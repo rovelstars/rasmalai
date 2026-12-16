@@ -6,6 +6,7 @@ use diagnostics::{Code, Diagnostic};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
 pub(crate) fn tier_rank(tier: &str) -> Option<u8> {
     Some(match tier {
@@ -21,17 +22,17 @@ pub(crate) fn tier_of_caps(caps: &BTreeSet<Capability>) -> CapabilityTier {
     caps.iter().map(|c| c.tier()).max().unwrap_or(CapabilityTier::Pure)
 }
 
-pub(crate) fn rollup_effective_capabilities(
+pub(crate) fn rollup_effective_capabilities_arc(
     own: &BTreeMap<String, BTreeSet<Capability>>,
     deps: &BTreeMap<String, Vec<String>>,
-) -> Result<BTreeMap<String, BTreeSet<Capability>>, Diagnostic> {
+) -> Result<BTreeMap<String, Arc<BTreeSet<Capability>>>, Diagnostic> {
     fn visit(
         name: &str,
         own: &BTreeMap<String, BTreeSet<Capability>>,
         deps: &BTreeMap<String, Vec<String>>,
-        done: &mut BTreeMap<String, BTreeSet<Capability>>,
+        done: &mut BTreeMap<String, Arc<BTreeSet<Capability>>>,
         stack: &mut Vec<String>,
-    ) -> Result<BTreeSet<Capability>, Diagnostic> {
+    ) -> Result<Arc<BTreeSet<Capability>>, Diagnostic> {
         if let Some(hit) = done.get(name) {
             return Ok(hit.clone());
         }
@@ -44,34 +45,59 @@ pub(crate) fn rollup_effective_capabilities(
             ));
         }
         stack.push(name.to_string());
-        let mut effective = own.get(name).cloned().unwrap_or_default();
-        let mut edges: Vec<String> = deps.get(name).cloned().unwrap_or_default();
-        edges.sort();
+        let mut edges: Vec<&str> = deps
+            .get(name)
+            .map(|v| v.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        edges.sort_unstable();
         edges.dedup();
+        let mut subs: Vec<Arc<BTreeSet<Capability>>> = Vec::with_capacity(edges.len());
         for dep in &edges {
-            if !own.contains_key(dep) && !deps.contains_key(dep) {
+            if !own.contains_key(*dep) && !deps.contains_key(*dep) {
                 stack.pop();
                 return Err(Diagnostic::new(
                     Code::E108,
                     format!("package `{name}` depends on unknown package `{dep}`"),
                 ));
             }
-            let sub = visit(dep, own, deps, done, stack)?;
-            effective.extend(sub);
+            subs.push(visit(dep, own, deps, done, stack)?);
         }
         stack.pop();
+        let own_set = own.get(name);
+        let own_nonempty = own_set.is_some_and(|s| !s.is_empty());
+        let effective = if !own_nonempty && subs.len() == 1 {
+            subs[0].clone()
+        } else if subs.is_empty() {
+            Arc::new(own_set.cloned().unwrap_or_default())
+        } else {
+            let mut merged = own_set.cloned().unwrap_or_default();
+            for sub in &subs {
+                merged.extend(sub.iter().cloned());
+            }
+            Arc::new(merged)
+        };
         done.insert(name.to_string(), effective.clone());
         Ok(effective)
     }
     let mut all: BTreeSet<String> = BTreeSet::new();
     all.extend(own.keys().cloned());
     all.extend(deps.keys().cloned());
-    let mut done: BTreeMap<String, BTreeSet<Capability>> = BTreeMap::new();
+    let mut done: BTreeMap<String, Arc<BTreeSet<Capability>>> = BTreeMap::new();
     let mut stack: Vec<String> = Vec::new();
     for name in &all {
         visit(name, own, deps, &mut done, &mut stack)?;
     }
     Ok(done)
+}
+
+pub(crate) fn rollup_effective_capabilities(
+    own: &BTreeMap<String, BTreeSet<Capability>>,
+    deps: &BTreeMap<String, Vec<String>>,
+) -> Result<BTreeMap<String, BTreeSet<Capability>>, Diagnostic> {
+    Ok(rollup_effective_capabilities_arc(own, deps)?
+        .into_iter()
+        .map(|(name, caps)| (name, (*caps).clone()))
+        .collect())
 }
 
 pub(crate) fn trace_loc(chain: &CallChain) -> String {
@@ -254,7 +280,7 @@ pub struct RuntimeImportRef {
 
 pub fn collect_runtime_imports(module: &crate::ast::Module) -> Vec<RuntimeImportRef> {
     let mut out = Vec::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         let crate::ast::Decl::Import(d) = &decl.node else {
             continue;
         };
@@ -270,8 +296,8 @@ pub fn collect_runtime_imports(module: &crate::ast::Module) -> Vec<RuntimeImport
             };
             out.push(RuntimeImportRef {
                 module: module_name.clone(),
-                symbol: sig.name.clone(),
-                local: sig.alias.clone().unwrap_or_else(|| sig.name.clone()),
+                symbol: sig.name.to_string(),
+                local: sig.alias.as_ref().map(|a| a.to_string()).unwrap_or_else(|| sig.name.to_string()),
                 span: d.source_span,
             });
         }
@@ -299,8 +325,59 @@ fn owning_package_dir(path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn canonical_or_abs(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.clone();
+    while !cur.exists() {
+        match cur.file_name() {
+            Some(name) => suffix.push(name.to_os_string()),
+            None => break,
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+    for part in suffix.iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+pub(crate) fn in_stdlib_source_tree(path: &Path) -> bool {
+    if is_std_path(path) {
+        return false;
+    }
+    let canon = canonical_or_abs(path);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var(crate::fetch::LOCAL_VENDOR_ENV)
+        && !dir.trim().is_empty()
+    {
+        roots.push(PathBuf::from(dir));
+    }
+    if let Some(root) = crate::fetch::find_stdlib_checkout(path) {
+        roots.push(root);
+    }
+    roots
+        .iter()
+        .any(|root| canon.starts_with(canonical_or_abs(root)))
+}
+
 pub(crate) fn runtime_import_allowed(path: &Path) -> bool {
     if is_std_path(path) {
+        return true;
+    }
+    if in_stdlib_source_tree(path) {
         return true;
     }
     if path
@@ -483,7 +560,7 @@ fn collect_prefix_sources(dir: &Path) -> Result<Vec<(PathBuf, crate::ast::Module
 }
 
 pub fn scan_dep_runtime_imports(dir: &Path) -> Result<Vec<Diagnostic>, Diagnostic> {
-    if verify_std_package_bytes(dir).unwrap_or(false) {
+    if verify_std_package_bytes(dir).unwrap_or(false) || in_stdlib_source_tree(dir) {
         return Ok(Vec::new());
     }
     let modules = collect_prefix_sources(dir)?;
@@ -656,7 +733,7 @@ fn verify_entry_context(
         Ok(Some(m)) => m,
         _ => return None,
     };
-    let config = manifest.project?;
+    let config = std::sync::Arc::try_unwrap(manifest.project?).unwrap_or_else(|a| (*a).clone());
     let lock = match ProjectDepLock::load(&boundary) {
         Ok(l) => l,
         Err(_) => return None,
@@ -732,25 +809,22 @@ fn verify_graph(
         );
     }
 
-    let mut owned_sources: Vec<(PathBuf, String)> = Vec::new();
+    let mut owned_sources: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut sorted_files: Vec<&crate::modules::ModuleFile> = graph.files.iter().collect();
     sorted_files.sort_by(|a, b| a.path.cmp(&b.path));
     for f in &sorted_files {
         if let Some(src) = crate::modules::graph_file_source(&f.path) {
-            owned_sources.push((f.path.clone(), src));
+            owned_sources.insert(f.path.clone(), src);
         }
     }
     let inputs: Vec<capabilities::GraphInput> = sorted_files
         .iter()
         .filter_map(|f| {
-            owned_sources
-                .iter()
-                .find(|(p, _)| p == &f.path)
-                .map(|(_, src)| capabilities::GraphInput {
-                    path: f.path.clone(),
-                    module: &f.module,
-                    source: src.as_str(),
-                })
+            owned_sources.get(&f.path).map(|src| capabilities::GraphInput {
+                path: f.path.clone(),
+                module: &f.module,
+                source: src.as_str(),
+            })
         })
         .collect();
     let report = match capabilities::analyze_file_graph(&inputs, capabilities::DEFAULT_FUEL) {
@@ -883,9 +957,10 @@ fn verify_graph(
                 union.entry(&t.capability).or_insert(t);
             }
         }
+        let ceiling_index = capabilities::GrantIndex::new(&ceiling);
         let mut over: Vec<(&Capability, &CallChain)> = union
             .into_iter()
-            .filter(|(c, _)| !ceiling.contains(*c))
+            .filter(|(c, _)| !ceiling_index.covers(c))
             .collect();
         over.sort_by(|a, b| a.0.cmp(b.0));
         for (cap, trace) in over {
@@ -910,7 +985,7 @@ pub(crate) fn entry_scan_diags(
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let mut approved = BTreeSet::new();
-    for s in &entry.capabilities {
+    for s in &entry.effective_requires {
         match parse_cap(s) {
             Ok(c) => {
                 approved.insert(c);
@@ -918,14 +993,18 @@ pub(crate) fn entry_scan_diags(
             Err(d) => diags.push(d),
         }
     }
-    let mut excess: Vec<&Capability> = deduced.difference(&approved).collect();
+    let approved_index = capabilities::GrantIndex::new(&approved);
+    let mut excess: Vec<&Capability> = deduced
+        .iter()
+        .filter(|cap| !approved_index.covers(cap))
+        .collect();
     excess.sort();
     for cap in excess {
         diags.push(Diagnostic::new(
             Code::S101,
             format!(
                 "package `{name}` requires unapproved capability `{cap}` (locked: [{}]) at {}",
-                entry.capabilities.join(", "),
+                entry.effective_requires.join(", "),
                 loc(cap),
             ),
         ));
@@ -956,6 +1035,7 @@ pub struct DepAnalysis {
     pub version: String,
     pub tier: CapabilityTier,
     pub capabilities: Vec<String>,
+    pub dynamic_capabilities: Vec<String>,
     pub traces: Vec<CallChain>,
 }
 
@@ -977,21 +1057,44 @@ pub fn declared_dep_analysis(
         version: version.to_string(),
         tier,
         capabilities: caps.iter().map(|c| c.to_string()).collect(),
+        dynamic_capabilities: Vec::new(),
         traces: Vec::new(),
     })
 }
 
+struct EffAnalysis {
+    name: String,
+    version: String,
+    caps: BTreeSet<Capability>,
+    dynamic: BTreeSet<Capability>,
+    traces: Vec<CallChain>,
+}
+
 pub fn analyze_dep_dir(dir: &Path) -> Result<DepAnalysis, Diagnostic> {
-    let mut memo: BTreeMap<PathBuf, DepAnalysis> = BTreeMap::new();
+    let mut memo: BTreeMap<PathBuf, Arc<EffAnalysis>> = BTreeMap::new();
     let mut stack: Vec<PathBuf> = Vec::new();
-    analyze_dep_effective(dir, &mut memo, &mut stack)
+    let eff = analyze_dep_effective(dir, &mut memo, &mut stack)?;
+    let tier = tier_of_caps(&eff.caps);
+    let mut capabilities: Vec<String> = eff.caps.iter().map(|c| c.to_string()).collect();
+    capabilities.sort();
+    let mut dynamic_capabilities: Vec<String> =
+        eff.dynamic.iter().map(|c| c.to_string()).collect();
+    dynamic_capabilities.sort();
+    Ok(DepAnalysis {
+        name: eff.name.clone(),
+        version: eff.version.clone(),
+        tier,
+        capabilities,
+        dynamic_capabilities,
+        traces: eff.traces.clone(),
+    })
 }
 
 fn analyze_dep_effective(
     dir: &Path,
-    memo: &mut BTreeMap<PathBuf, DepAnalysis>,
+    memo: &mut BTreeMap<PathBuf, Arc<EffAnalysis>>,
     stack: &mut Vec<PathBuf>,
-) -> Result<DepAnalysis, Diagnostic> {
+) -> Result<Arc<EffAnalysis>, Diagnostic> {
     let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     if let Some(hit) = memo.get(&canon) {
         return Ok(hit.clone());
@@ -1008,7 +1111,7 @@ fn analyze_dep_effective(
         ));
     }
     stack.push(canon.clone());
-    let own = analyze_dep_own(dir)?;
+    let own = analyze_dep_own_caps(dir)?;
     let config = project::load_manifest(dir)
         .map_err(|e| {
             Diagnostic::new(
@@ -1023,11 +1126,13 @@ fn analyze_dep_effective(
                 format!("dependency `{}` has no [project] section", dir.display()),
             )
         })?;
-    let mut caps: BTreeSet<Capability> = BTreeSet::new();
-    for s in &own.capabilities {
-        caps.insert(parse_cap(s)?);
-    }
-    let mut traces = own.traces.clone();
+    let OwnCaps {
+        name,
+        version,
+        mut caps,
+        dynamic,
+        mut traces,
+    } = own;
     let mut sub: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (name, spec) in &config.dependencies {
         match spec {
@@ -1091,27 +1196,151 @@ fn analyze_dep_effective(
     }
     for subdir in sub.values() {
         let dep = analyze_dep_effective(subdir, memo, stack)?;
-        for s in &dep.capabilities {
-            caps.insert(parse_cap(s)?);
-        }
-        traces.extend(dep.traces.clone());
+        caps.extend(dep.caps.iter().cloned());
+        traces.extend(dep.traces.iter().cloned());
     }
     stack.pop();
-    let tier = tier_of_caps(&caps);
-    let mut capabilities: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
-    capabilities.sort();
-    let analysis = DepAnalysis {
-        name: own.name,
-        version: own.version,
-        tier,
-        capabilities,
+    let analysis = Arc::new(EffAnalysis {
+        name,
+        version,
+        caps,
+        dynamic,
         traces,
-    };
+    });
     memo.insert(canon, analysis.clone());
     Ok(analysis)
 }
 
+#[derive(Debug)]
+struct ParsedStdModule {
+    source: String,
+    module: crate::ast::Module,
+}
+
+type StdModuleCache = Mutex<BTreeMap<String, Arc<ParsedStdModule>>>;
+
+static STD_MODULE_CACHE: StdModuleCache = Mutex::new(BTreeMap::new());
+
+const STD_MODULE_CACHE_LIMIT: usize = 256;
+
+fn get_or_parse_std_module(
+    cache: &StdModuleCache,
+    rest: &str,
+    src: String,
+) -> Result<Arc<ParsedStdModule>, Diagnostic> {
+    let key = crate::checksum::Sha256::hexdigest(src.as_bytes());
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let module = crate::parser::Parser::parse_module(&src).map_err(|e| {
+        Diagnostic::new(Code::E108, format!("cannot parse `@std/{rest}`: {}", e.message))
+    })?;
+    let parsed = Arc::new(ParsedStdModule { source: src, module });
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = guard.get(&key) {
+        return Ok(hit.clone());
+    }
+    if guard.len() >= STD_MODULE_CACHE_LIMIT {
+        guard.clear();
+    }
+    guard.insert(key, parsed.clone());
+    Ok(parsed)
+}
+
+fn load_parsed_std_module(rest: &str) -> Result<Arc<ParsedStdModule>, Diagnostic> {
+    let src = crate::modules::load_std_module_source(rest).map_err(|e| {
+        Diagnostic::new(
+            Code::E108,
+            format!("cannot load `@std/{rest}` for capability analysis: {}", e.message),
+        )
+    })?;
+    get_or_parse_std_module(&STD_MODULE_CACHE, rest, src)
+}
+
+fn collect_std_rests(module: &crate::ast::Module, out: &mut BTreeSet<String>) {
+    for decl in module.decls.iter() {
+        let crate::ast::Decl::Import(d) = &decl.node else {
+            continue;
+        };
+        let crate::ast::ImportSource::Module(source) = &d.source else {
+            continue;
+        };
+        if !crate::modules::is_std_spec(source) {
+            continue;
+        }
+        let rest = crate::modules::std_rest(source);
+        if !rest.is_empty() {
+            out.insert(rest.to_string());
+        }
+    }
+}
+
+fn collect_std_closure<F>(
+    pending: BTreeSet<String>,
+    load: F,
+) -> Result<BTreeMap<String, Arc<ParsedStdModule>>, Diagnostic>
+where
+    F: Fn(&str) -> Result<Arc<ParsedStdModule>, Diagnostic> + Sync,
+{
+    let mut pending = pending;
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    let mut owned: BTreeMap<String, Arc<ParsedStdModule>> = BTreeMap::new();
+    while !pending.is_empty() {
+        let batch: Vec<String> = pending.into_iter().collect();
+        pending = BTreeSet::new();
+        let batch_set: BTreeSet<String> = batch.iter().cloned().collect();
+        let loaded: Vec<Result<Arc<ParsedStdModule>, Diagnostic>> = if batch.len() > 1 {
+            use rayon::prelude::*;
+            batch.par_iter().map(|rest| load(rest)).collect()
+        } else {
+            batch.iter().map(|rest| load(rest)).collect()
+        };
+        for (rest, parsed) in batch.into_iter().zip(loaded) {
+            let parsed = parsed?;
+            let mut next_rests = BTreeSet::new();
+            collect_std_rests(&parsed.module, &mut next_rests);
+            for dep in next_rests {
+                if !done.contains(&dep) && !batch_set.contains(&dep) {
+                    pending.insert(dep);
+                }
+            }
+            done.insert(rest.clone());
+            owned.insert(rest, parsed);
+        }
+    }
+    Ok(owned)
+}
+
+pub(crate) struct OwnCaps {
+    pub name: String,
+    pub version: String,
+    pub caps: BTreeSet<Capability>,
+    pub dynamic: BTreeSet<Capability>,
+    pub traces: Vec<CallChain>,
+}
+
 pub(crate) fn analyze_dep_own(dir: &Path) -> Result<DepAnalysis, Diagnostic> {
+    let own = analyze_dep_own_caps(dir)?;
+    let tier = tier_of_caps(&own.caps);
+    let mut capabilities: Vec<String> = own.caps.iter().map(|c| c.to_string()).collect();
+    capabilities.sort();
+    let mut dynamic_capabilities: Vec<String> =
+        own.dynamic.iter().map(|c| c.to_string()).collect();
+    dynamic_capabilities.sort();
+    Ok(DepAnalysis {
+        name: own.name,
+        version: own.version,
+        tier,
+        capabilities,
+        dynamic_capabilities,
+        traces: own.traces,
+    })
+}
+
+pub(crate) fn analyze_dep_own_caps(dir: &Path) -> Result<OwnCaps, Diagnostic> {
     let manifest = project::load_manifest(dir).map_err(|e| {
         Diagnostic::new(
             Code::E108,
@@ -1127,71 +1356,35 @@ pub(crate) fn analyze_dep_own(dir: &Path) -> Result<DepAnalysis, Diagnostic> {
     let mut files: Vec<PathBuf> = Vec::new();
     collect_rnx(dir, &mut files);
     files.sort();
+    let load_one =
+        |path: &PathBuf| -> Result<(PathBuf, String, crate::ast::Module), Diagnostic> {
+            let src = std::fs::read_to_string(path).map_err(|e| {
+                Diagnostic::new(Code::E108, format!("cannot read `{}`: {e}", path.display()))
+            })?;
+            let module = crate::parser::Parser::parse_module(&src).map_err(|e| {
+                Diagnostic::new(
+                    Code::E108,
+                    format!("cannot parse `{}`: {e}", path.display()),
+                )
+            })?;
+            Ok((path.clone(), src, module))
+        };
+    let loaded: Vec<Result<(PathBuf, String, crate::ast::Module), Diagnostic>> =
+        if files.len() > 1 {
+            use rayon::prelude::*;
+            files.par_iter().map(&load_one).collect()
+        } else {
+            files.iter().map(&load_one).collect()
+        };
     let mut owned: Vec<(PathBuf, String, crate::ast::Module)> = Vec::new();
-    for path in &files {
-        let src = std::fs::read_to_string(path).map_err(|e| {
-            Diagnostic::new(Code::E108, format!("cannot read `{}`: {e}", path.display()))
-        })?;
-        let module = crate::parser::Parser::parse_module(&src).map_err(|e| {
-            Diagnostic::new(Code::E108, format!("cannot parse `{}`: {e}", path.display()))
-        })?;
-        owned.push((path.clone(), src, module));
+    for item in loaded {
+        owned.push(item?);
     }
-    let mut std_queue: Vec<String> = Vec::new();
+    let mut pending: BTreeSet<String> = BTreeSet::new();
     for (_, _, module) in &owned {
-        for decl in &module.decls {
-            let crate::ast::Decl::Import(d) = &decl.node else {
-                continue;
-            };
-            let crate::ast::ImportSource::Module(source) = &d.source else {
-                continue;
-            };
-            if !crate::modules::is_std_spec(source) {
-                continue;
-            }
-            let rest = crate::modules::std_rest(source);
-            if !rest.is_empty() && !std_queue.iter().any(|n| n == rest) {
-                std_queue.push(rest.to_string());
-            }
-        }
+        collect_std_rests(module, &mut pending);
     }
-    let mut std_owned: Vec<(String, String, crate::ast::Module)> = Vec::new();
-    while let Some(rest) = std_queue.pop() {
-        if std_owned.iter().any(|(n, _, _)| n == &rest) {
-            continue;
-        }
-        let src = crate::modules::load_std_module_source(&rest).map_err(|e| {
-            Diagnostic::new(
-                Code::E108,
-                format!("cannot load `@std/{rest}` for capability analysis: {}", e.message),
-            )
-        })?;
-        let module = crate::parser::Parser::parse_module(&src).map_err(|e| {
-            Diagnostic::new(
-                Code::E108,
-                format!("cannot parse `@std/{rest}`: {}", e.message),
-            )
-        })?;
-        for decl in &module.decls {
-            let crate::ast::Decl::Import(d) = &decl.node else {
-                continue;
-            };
-            let crate::ast::ImportSource::Module(source) = &d.source else {
-                continue;
-            };
-            if !crate::modules::is_std_spec(source) {
-                continue;
-            }
-            let dep = crate::modules::std_rest(source);
-            if !dep.is_empty()
-                && !std_owned.iter().any(|(n, _, _)| n == &dep)
-                && !std_queue.iter().any(|n| n == &dep)
-            {
-                std_queue.push(dep.to_string());
-            }
-        }
-        std_owned.push((rest, src, module));
-    }
+    let std_owned = collect_std_closure(pending, load_parsed_std_module)?;
     let mut inputs: Vec<capabilities::GraphInput> = Vec::new();
     for (path, src, module) in &owned {
         inputs.push(capabilities::GraphInput {
@@ -1200,11 +1393,11 @@ pub(crate) fn analyze_dep_own(dir: &Path) -> Result<DepAnalysis, Diagnostic> {
             source: src.as_str(),
         });
     }
-    for (rest, src, module) in &std_owned {
+    for (rest, parsed) in &std_owned {
         inputs.push(capabilities::GraphInput {
             path: PathBuf::from(format!("@std/{rest}")),
-            module,
-            source: src.as_str(),
+            module: &parsed.module,
+            source: parsed.source.as_str(),
         });
     }
     inputs.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1218,6 +1411,7 @@ pub(crate) fn analyze_dep_own(dir: &Path) -> Result<DepAnalysis, Diagnostic> {
         }
     };
     let mut caps: BTreeSet<Capability> = BTreeSet::new();
+    let mut dynamic_caps: BTreeSet<Capability> = BTreeSet::new();
     let mut traces: Vec<CallChain> = Vec::new();
     for trace in &report.traces {
         let touches_dir = trace.nodes.iter().any(|n| {
@@ -1228,16 +1422,16 @@ pub(crate) fn analyze_dep_own(dir: &Path) -> Result<DepAnalysis, Diagnostic> {
             continue;
         }
         caps.insert(trace.capability.clone());
+        if trace.is_dynamic {
+            dynamic_caps.insert(trace.capability.clone());
+        }
         traces.push(trace.clone());
     }
-    let tier = tier_of_caps(&caps);
-    let mut capabilities: Vec<String> = caps.iter().map(|c| c.to_string()).collect();
-    capabilities.sort();
-    Ok(DepAnalysis {
-        name: config.name,
-        version: config.version,
-        tier,
-        capabilities,
+    Ok(OwnCaps {
+        name: config.name.clone(),
+        version: config.version.clone(),
+        caps,
+        dynamic: dynamic_caps,
         traces,
     })
 }
@@ -1586,6 +1780,124 @@ mod tests {
         assert_eq!(a[&"app".to_string()], cap_set(&["fs:read:/tmp/**", "term:write"]));
     }
 
+    #[test]
+    fn rollup_arc_shares_single_dep_passthrough() {
+        let (own, deps) = rollup_fixture(
+            &[("app", &[]), ("mid", &[]), ("leaf", &["fs:read:/tmp/**"])],
+            &[("app", &["mid"]), ("mid", &["leaf"]), ("leaf", &[])],
+        );
+        let arc = rollup_effective_capabilities_arc(&own, &deps).unwrap();
+        assert!(Arc::ptr_eq(&arc["app"], &arc["leaf"]), "empty own with one dep reuses the dep set");
+        assert!(Arc::ptr_eq(&arc["mid"], &arc["leaf"]));
+        let owned = rollup_effective_capabilities(&own, &deps).unwrap();
+        assert_eq!(owned["app"], *arc["app"]);
+        assert_eq!(owned["leaf"], cap_set(&["fs:read:/tmp/**"]));
+    }
+
+    #[test]
+    fn rollup_arc_diamond_merges_only_at_parents() {
+        let (own, deps) = rollup_fixture(
+            &[
+                ("app", &[]),
+                ("left", &["term:write"]),
+                ("right", &[]),
+                ("shared", &["fs:read:/tmp/**"]),
+            ],
+            &[
+                ("app", &["left", "right"]),
+                ("left", &["shared"]),
+                ("right", &["shared"]),
+                ("shared", &[]),
+            ],
+        );
+        let arc = rollup_effective_capabilities_arc(&own, &deps).unwrap();
+        assert!(Arc::ptr_eq(&arc["right"], &arc["shared"]));
+        assert!(!Arc::ptr_eq(&arc["left"], &arc["shared"]));
+        assert_eq!(*arc["app"], cap_set(&["fs:read:/tmp/**", "term:write"]));
+    }
+
+    #[test]
+    fn std_parse_cache_reuses_identical_source() {
+        let cache: StdModuleCache = Mutex::new(BTreeMap::new());
+        let src = "export fn f(): Int {\n    return 1;\n}\n".to_string();
+        let first = get_or_parse_std_module(&cache, "fs", src.clone()).unwrap();
+        let second = get_or_parse_std_module(&cache, "fs", src.clone()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.source, src);
+        let other = get_or_parse_std_module(
+            &cache,
+            "fs",
+            "export fn g(): Int {\n    return 2;\n}\n".to_string(),
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(cache.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn std_parse_cache_does_not_cache_parse_failures() {
+        let cache: StdModuleCache = Mutex::new(BTreeMap::new());
+        for _ in 0..2 {
+            let err = get_or_parse_std_module(&cache, "bogus", "export fn {".to_string()).unwrap_err();
+            assert_eq!(err.code, Code::E108);
+            assert!(err.message.contains("cannot parse `@std/bogus`"), "{}", err.message);
+        }
+        assert!(cache.lock().unwrap().is_empty());
+    }
+
+    fn fake_std_loader(
+        sources: &[(&str, &str)],
+        cache: Arc<StdModuleCache>,
+        calls: Arc<Mutex<BTreeMap<String, usize>>>,
+    ) -> impl Fn(&str) -> Result<Arc<ParsedStdModule>, Diagnostic> + Sync {
+        let map: BTreeMap<String, String> =
+            sources.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        move |rest: &str| {
+            *calls.lock().unwrap().entry(rest.to_string()).or_insert(0) += 1;
+            match map.get(rest) {
+                Some(src) => get_or_parse_std_module(&cache, rest, src.clone()),
+                None => Err(Diagnostic::new(
+                    Code::E108,
+                    format!("cannot load `@std/{rest}` for capability analysis: fake"),
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn std_closure_dedups_transitive_imports_once() {
+        let cache = Arc::new(Mutex::new(BTreeMap::new()));
+        let calls = Arc::new(Mutex::new(BTreeMap::new()));
+        let load = fake_std_loader(
+            &[
+                ("a", "import { x } from \"@std/b\";\nimport { y } from \"@std/c\";\nexport fn a(): Int { return 1; }\n"),
+                ("b", "import { y } from \"@std/c\";\nimport { z } from \"@std/d\";\nexport fn b(): Int { return 1; }\n"),
+                ("c", "import { w } from \"@std/a\";\nexport fn c(): Int { return 1; }\n"),
+                ("d", "export fn d(): Int { return 1; }\n"),
+            ],
+            cache.clone(),
+            calls.clone(),
+        );
+        let pending: BTreeSet<String> = ["a".to_string()].into_iter().collect();
+        let owned = collect_std_closure(pending, load).unwrap();
+        let keys: Vec<&String> = owned.keys().collect();
+        assert_eq!(keys, vec!["a", "b", "c", "d"]);
+        let calls = calls.lock().unwrap();
+        for rest in ["a", "b", "c", "d"] {
+            assert_eq!(calls[rest], 1, "{rest}");
+        }
+    }
+
+    #[test]
+    fn std_closure_error_precedence_is_sorted() {
+        let cache = Arc::new(Mutex::new(BTreeMap::new()));
+        let calls = Arc::new(Mutex::new(BTreeMap::new()));
+        let load = fake_std_loader(&[], cache, calls);
+        let pending: BTreeSet<String> = ["c".to_string(), "b".to_string()].into_iter().collect();
+        let err = collect_std_closure(pending, load).unwrap_err();
+        assert!(err.message.contains("cannot load `@std/b`"), "{}", err.message);
+    }
+
     fn pkg_tree(tag: &str, pkgs: &[(&str, &str, &str, &str)]) -> crate::scratch::Scratch {
         let dir = crate::scratch::dir(&format!("rollup-{tag}"));
         for (name, version, deps, lib) in pkgs {
@@ -1621,13 +1933,13 @@ mod tests {
         let analysis = analyze_dep_dir(&dir.join("app")).unwrap();
         assert_eq!(analysis.name, "app");
         assert!(
-            analysis.capabilities.contains(&"fs:read:/tmp/**".to_string()),
+            analysis.capabilities.contains(&"fs:read:/tmp/chain.txt".to_string()),
             "{:?}",
             analysis.capabilities
         );
         assert_eq!(analysis.tier, CapabilityTier::Ambient);
         let mid = analyze_dep_dir(&dir.join("mid")).unwrap();
-        assert!(mid.capabilities.contains(&"fs:read:/tmp/**".to_string()), "{mid:?}");
+        assert!(mid.capabilities.contains(&"fs:read:/tmp/chain.txt".to_string()), "{mid:?}");
         let own = analyze_dep_own(&dir.join("app")).unwrap();
         assert!(own.capabilities.is_empty(), "{own:?}");
     }
@@ -1644,5 +1956,79 @@ mod tests {
         let err = analyze_dep_dir(&dir.join("a")).unwrap_err();
         assert_eq!(err.code, Code::E108);
         assert!(err.message.contains("dependency cycle detected"), "{}", err.message);
+    }
+
+    fn locked_entry(capabilities: &[&str], tier: &str) -> crate::deplock::LockedPackage {
+        crate::deplock::LockedPackage {
+            name: "leaf".to_string(),
+            alias: None,
+            version: "0.1.0".to_string(),
+            source: "path".to_string(),
+            checksum: String::new(),
+            artifact_digest: None,
+            license: None,
+            link: None,
+            dependencies: Vec::new(),
+            tier: tier.to_string(),
+            requires: capabilities.iter().map(|c| c.to_string()).collect(),
+            effective_requires: capabilities.iter().map(|c| c.to_string()).collect(),
+            dynamic_requires: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn entry_scan_widened_grant_covers_exact_requirement() {
+        let entry = locked_entry(&["fs:read:/tmp/**"], "ambient");
+        let deduced = cap_set(&["fs:read:/tmp/chain.txt"]);
+        let diags = entry_scan_diags("leaf", &deduced, &entry, &|_| "loc".to_string());
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let deduced = cap_set(&["fs:write:/tmp/chain.txt"]);
+        let diags = entry_scan_diags("leaf", &deduced, &entry, &|_| "loc".to_string());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, Code::S101);
+        assert!(
+            diags[0]
+                .message
+                .contains("requires unapproved capability `fs:write:/tmp/chain.txt`"),
+            "{}",
+            diags[0].message
+        );
+    }
+
+    #[test]
+    fn entry_scan_url_prefix_grant_covers_exact_requirement() {
+        let entry = locked_entry(&["net:http:https://api.example.com/*"], "ambient");
+        let deduced = cap_set(&["net:http:https://api.example.com/v1/users"]);
+        let diags = entry_scan_diags("leaf", &deduced, &entry, &|_| "loc".to_string());
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn entry_scan_delegated_covered_only_by_same_delegated() {
+        let deduced = cap_set(&["fs:delegated"]);
+        let entry = locked_entry(&["fs:read:*"], "delegated");
+        let diags = entry_scan_diags("leaf", &deduced, &entry, &|_| "loc".to_string());
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, Code::S101);
+
+        let entry = locked_entry(&["fs:delegated"], "delegated");
+        let diags = entry_scan_diags("leaf", &deduced, &entry, &|_| "loc".to_string());
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn b1_declared_star_grant_is_not_dynamic() {
+        let analysis = declared_dep_analysis(
+            "dep",
+            "1.0.0",
+            Some(&[crate::project::PermissionDecl {
+                perm: "fs:read:*".to_string(),
+                reason: None,
+            }]),
+        )
+        .unwrap();
+        assert_eq!(analysis.capabilities, vec!["fs:read:*".to_string()]);
+        assert!(analysis.dynamic_capabilities.is_empty(), "{analysis:?}");
     }
 }

@@ -23,9 +23,9 @@ use self::lower_fn::{build_module, build_module_subset, check_supported};
 
 pub struct Jit<'ctx> {
     module: LlModule<'ctx>,
-    funcs: BTreeMap<String, FunctionValue<'ctx>>,
+    funcs: BTreeMap<Arc<str>, FunctionValue<'ctx>>,
     engine: inkwell::execution_engine::ExecutionEngine<'ctx>,
-    vec_rets: BTreeSet<String>,
+    vec_rets: BTreeSet<Arc<str>>,
     epoch: u64,
 }
 
@@ -52,14 +52,14 @@ pub enum OptLevel {
 pub struct DebugInfo {
     pub file: String,
     pub dir: String,
-    pub lines: BTreeMap<String, (u32, u32)>,
+    pub lines: BTreeMap<Arc<str>, (u32, u32)>,
 }
 
 const DW_ATE_SIGNED: u32 = 5;
 
 struct ActiveDebug<'ctx> {
     builder: inkwell::debug_info::DebugInfoBuilder<'ctx>,
-    subs: BTreeMap<String, inkwell::debug_info::DISubprogram<'ctx>>,
+    subs: BTreeMap<Arc<str>, inkwell::debug_info::DISubprogram<'ctx>>,
 }
 
 fn start_debug<'ctx>(
@@ -67,7 +67,7 @@ fn start_debug<'ctx>(
     module: &LlModule<'ctx>,
     lir: &Module,
     info: &DebugInfo,
-    funcs: &BTreeMap<String, FunctionValue<'ctx>>,
+    funcs: &BTreeMap<Arc<str>, FunctionValue<'ctx>>,
     define: Option<&BTreeSet<usize>>,
 ) -> Result<ActiveDebug<'ctx>, Diagnostic> {
     use inkwell::debug_info::{
@@ -105,7 +105,7 @@ fn start_debug<'ctx>(
         if !define.is_none_or(|d| d.contains(&i)) {
             continue;
         }
-        let (line, _) = info.lines.get(&f.name).copied().unwrap_or((1, 1));
+        let (line, _) = info.lines.get(&*f.name).copied().unwrap_or((1, 1));
         let sp = dibuilder.create_function(
             cu.as_debug_info_scope(),
             &f.name,
@@ -119,10 +119,10 @@ fn start_debug<'ctx>(
             DIFlags::ZERO,
             false,
         );
-        if let Some(fv) = funcs.get(&f.name) {
+        if let Some(fv) = funcs.get(&*f.name) {
             fv.set_subprogram(sp);
         }
-        subs.insert(f.name.clone(), sp);
+        subs.insert(Arc::clone(&f.name), sp);
     }
     Ok(ActiveDebug {
         builder: dibuilder,
@@ -132,7 +132,7 @@ fn start_debug<'ctx>(
 
 pub type PerfMap = (i64, Vec<PerfEntry>);
 
-pub type PerfEntry = (String, usize, usize);
+pub type PerfEntry = (Arc<str>, usize, usize);
 
 static LLVM_JIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -143,9 +143,9 @@ fn jit_lock() -> std::sync::MutexGuard<'static, ()> {
 pub fn execute_with_map(lir: &Module, entry: &str) -> Result<PerfMap, Diagnostic> {
     let context = Context::create();
     let jit = Jit::compile(&context, lir, "rnx_test")?;
-    let mut addrs: Vec<(String, usize)> = {
+    let mut addrs: Vec<(Arc<str>, usize)> = {
         let _guard = jit_lock();
-        let mut addrs: Vec<(String, usize)> = Vec::new();
+        let mut addrs: Vec<(Arc<str>, usize)> = Vec::new();
         for name in jit.funcs.keys() {
             let addr = jit
                 .engine
@@ -529,6 +529,90 @@ impl<'ctx> Jit<'ctx> {
             (
                 "rnx_file_write_bytes",
                 runtime::native::rnx_file_write_bytes as *const () as usize,
+            ),
+            (
+                "rnx_regex_compile",
+                runtime::native::rnx_regex_compile as *const () as usize,
+            ),
+            (
+                "rnx_regex_error",
+                runtime::native::rnx_regex_error as *const () as usize,
+            ),
+            (
+                "rnx_regex_free",
+                runtime::native::rnx_regex_free as *const () as usize,
+            ),
+            (
+                "rnx_regex_escape",
+                runtime::native::rnx_regex_escape as *const () as usize,
+            ),
+            (
+                "rnx_regex_fail",
+                runtime::native::rnx_regex_fail as *const () as usize,
+            ),
+            (
+                "rnx_regex_is_match",
+                runtime::native::rnx_regex_is_match as *const () as usize,
+            ),
+            (
+                "rnx_regex_capture_count",
+                runtime::native::rnx_regex_capture_count as *const () as usize,
+            ),
+            (
+                "rnx_regex_group_names",
+                runtime::native::rnx_regex_group_names as *const () as usize,
+            ),
+            (
+                "rnx_regex_group_index",
+                runtime::native::rnx_regex_group_index as *const () as usize,
+            ),
+            (
+                "rnx_regex_captures_spans",
+                runtime::native::rnx_regex_captures_spans as *const () as usize,
+            ),
+            (
+                "rnx_regex_capture_texts",
+                runtime::native::rnx_regex_capture_texts as *const () as usize,
+            ),
+            (
+                "rnx_regex_replace",
+                runtime::native::rnx_regex_replace as *const () as usize,
+            ),
+            (
+                "rnx_regex_split",
+                runtime::native::rnx_regex_split as *const () as usize,
+            ),
+            (
+                "rnx_arena_new",
+                runtime::native::rnx_arena_new as *const () as usize,
+            ),
+            (
+                "rnx_arena_alloc",
+                runtime::native::rnx_arena_alloc as *const () as usize,
+            ),
+            (
+                "rnx_arena_reset",
+                runtime::native::rnx_arena_reset as *const () as usize,
+            ),
+            (
+                "rnx_arena_destroy",
+                runtime::native::rnx_arena_destroy as *const () as usize,
+            ),
+            (
+                "rnx_arena_global_reset",
+                runtime::native::rnx_arena_global_reset as *const () as usize,
+            ),
+            (
+                "rnx_set_allocator",
+                runtime::native::rnx_set_allocator as *const () as usize,
+            ),
+            (
+                "rnx_arena_alloc_fn",
+                runtime::native::rnx_arena_alloc_fn as *const () as usize,
+            ),
+            (
+                "rnx_arena_free_fn",
+                runtime::native::rnx_arena_free_fn as *const () as usize,
             ),
             (
                 "rnx_bytes_alloc",
@@ -927,6 +1011,10 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_net_listener_bind as *const () as usize,
             ),
             (
+                "rnx_net_listener_bind_reuseport",
+                runtime::native::rnx_net_listener_bind_reuseport as *const () as usize,
+            ),
+            (
                 "rnx_net_listener_port",
                 runtime::native::rnx_net_listener_port as *const () as usize,
             ),
@@ -1153,6 +1241,14 @@ impl<'ctx> Jit<'ctx> {
             (
                 "rnx_gmap_values",
                 runtime::native::rnx_gmap_values as *const () as usize,
+            ),
+            (
+                "rnx_gmap_next_key",
+                runtime::native::rnx_gmap_next_key as *const () as usize,
+            ),
+            (
+                "rnx_gmap_key_at",
+                runtime::native::rnx_gmap_key_at as *const () as usize,
             ),
             (
                 "rnx_json_parse",
@@ -1479,6 +1575,18 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::__rnx_sched_drain as *const () as usize,
             ),
             (
+                "__rnx_sched_poke",
+                runtime::native::__rnx_sched_poke as *const () as usize,
+            ),
+            (
+                "__rnx_sched_wait_activity",
+                runtime::native::__rnx_sched_wait_activity as *const () as usize,
+            ),
+            (
+                "__rnx_sync_evict",
+                runtime::native::__rnx_sync_evict as *const () as usize,
+            ),
+            (
                 "__rnx_sched_cancel",
                 runtime::native::__rnx_sched_cancel as *const () as usize,
             ),
@@ -1505,6 +1613,18 @@ impl<'ctx> Jit<'ctx> {
             (
                 "__rnx_reactor_bind_send",
                 runtime::native::reactor::__rnx_reactor_bind_send as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_bind_recv_buf",
+                runtime::native::reactor::__rnx_reactor_bind_recv_buf as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_bind_send_buf",
+                runtime::native::reactor::__rnx_reactor_bind_send_buf as *const () as usize,
+            ),
+            (
+                "__rnx_reactor_cancel_task",
+                runtime::native::reactor::__rnx_reactor_cancel_task as *const () as usize,
             ),
             (
                 "__rnx_reactor_bind_accept",
@@ -1655,7 +1775,7 @@ impl<'ctx> Jit<'ctx> {
             if !f.is_closure {
                 continue;
             }
-            let fv: FunctionValue<'ctx> = funcs.get(&f.name).copied().ok_or_else(|| {
+            let fv: FunctionValue<'ctx> = funcs.get(&*f.name).copied().ok_or_else(|| {
                 Diagnostic::new(
                     Code::E108,
                     format!("llvm jit: missing closure `{}`", f.name),
@@ -1671,7 +1791,7 @@ impl<'ctx> Jit<'ctx> {
         // Non-closure entries reach the spawn paths as bare function
         // pointers, so the whole code span has to resolve to this epoch.
         for f in lir.functions.iter().filter(|f| !f.is_closure) {
-            if let Some(fv) = funcs.get(&f.name) {
+            if let Some(fv) = funcs.get(&*f.name) {
                 if let Ok(addr) = engine.get_function_address(&fv.get_name().to_string_lossy()) {
                     lo = lo.min(addr);
                     hi = hi.max(addr);
@@ -1691,7 +1811,7 @@ impl<'ctx> Jit<'ctx> {
                 .functions
                 .iter()
                 .filter(|f| matches!(f.ret, LirType::Vec4f | LirType::Vec4i))
-                .map(|f| f.name.clone())
+                .map(|f| Arc::clone(&f.name))
                 .collect(),
         })
     }
@@ -1773,7 +1893,7 @@ pub fn execute(lir: &Module, entry: &str) -> Result<i64, Diagnostic> {
 fn obj_local(lir: &Module, f: &Function, l: Local) -> Option<(usize, usize)> {
     match f.locals.get(l as usize) {
         Some(LirType::Obj(name)) => {
-            let ci = *lir.class_index.get(name)?;
+            let ci = *lir.class_index.get(&**name)?;
             Some((ci, l as usize))
         }
         _ => None,
@@ -1786,52 +1906,437 @@ fn named_field(lir: &Module, f: &Function, obj: Local, field: &str) -> Option<(u
     Some((ci, fi))
 }
 
+const RT_NONE_TOTAL: &[&str] = &[
+    "rnx_math_sqrt",
+    "rnx_math_sin",
+    "rnx_math_cos",
+    "rnx_math_tan",
+    "rnx_math_atan2",
+    "rnx_math_pow",
+    "rnx_math_floor",
+    "rnx_math_ceil",
+    "rnx_math_round",
+    "rnx_math_log",
+    "rnx_float_nan",
+    "rnx_float_to_bits",
+    "rnx_float_from_bits",
+    "rnx_float_fma",
+    "rnx_error_unbox",
+];
+
+const RT_READ_TOTAL: &[&str] = &["rnx_array_len", "rnx_string_eq", "rnx_string_cmp"];
+
+const RT_READ_PANICKING: &[&str] = &[
+    "rnx_array_get",
+    "rnx_array_get_unchecked",
+    "rnx_bytes_len",
+    "rnx_bytes_cap",
+    "rnx_bytes_data",
+    "rnx_bytes_read_u8",
+    "rnx_bytes_read_i8",
+    "rnx_bytes_read_u16le",
+    "rnx_bytes_read_u16be",
+    "rnx_bytes_read_i16le",
+    "rnx_bytes_read_i16be",
+    "rnx_bytes_read_u32le",
+    "rnx_bytes_read_u32be",
+    "rnx_bytes_read_i32le",
+    "rnx_bytes_read_i32be",
+    "rnx_bytes_read_i64le",
+    "rnx_bytes_read_i64be",
+    "rnx_bytes_read_f32le",
+    "rnx_bytes_read_f32be",
+    "rnx_bytes_read_f64le",
+    "rnx_bytes_read_f64be",
+];
+
+const RT_WRITE_TOTAL: &[&str] = &["rnx_error_set"];
+
+const RT_READWRITE_NOFREE: &[&str] = &[
+    "rnx_array_set",
+    "rnx_array_set_unchecked",
+    "rnx_array_pop",
+    "rnx_bytes_write_u8",
+    "rnx_bytes_write_u16le",
+    "rnx_bytes_write_u16be",
+    "rnx_bytes_write_u32le",
+    "rnx_bytes_write_u32be",
+    "rnx_bytes_write_u64le",
+    "rnx_bytes_write_u64be",
+    "rnx_bytes_write_f32le",
+    "rnx_bytes_write_f32be",
+    "rnx_bytes_write_f64le",
+    "rnx_bytes_write_f64be",
+    "rnx_bytes_copy_within",
+    "rnx_string_index_of",
+    "rnx_string_trim",
+    "rnx_any_tag",
+    "rnx_any_unbox",
+    "rnx_any_unbox_heap",
+    "rnx_obj_class",
+    "rnx_error_class",
+    "rnx_map_len",
+    "rnx_genref_get",
+    "rnx_genref_get_borrowed",
+    "rnx_retain",
+    "rnx_prng_seed",
+    "rnx_prng_next",
+    "rnx_sync_atomic_get",
+    "rnx_sync_atomic_set",
+    "rnx_sync_atomic_fetch_add",
+    "rnx_sync_atomic_cas",
+    "rnx_defer_len",
+    "rnx_defer_push",
+    "rnx_defer_pop",
+    "rnx_error_take",
+    "rnx_test_check",
+    "rnx_debug_live_count",
+    "rnx_fs_mmap_addr",
+    "rnx_fs_mmap_len",
+    "rnx_error_kind",
+    "rnx_error_origin",
+    "rnx_error_frame_count",
+    "rnx_heap_track",
+    "rnx_closure_register",
+    "rnx_eq_any",
+    "rnx_eq_any_str",
+    "rnx_process_pid",
+];
+
+const RT_READWRITE_FREEING: &[&str] = &[
+    "rnx_string_len",
+    "rnx_string_char_code_at",
+    "rnx_string_index_of_from",
+    "rnx_string_slice",
+    "rnx_map_get",
+    "rnx_map_has",
+    "rnx_gmap_len",
+    "rnx_gmap_get",
+    "rnx_gmap_has",
+    "rnx_gmap_next_key",
+    "rnx_gmap_key_at",
+    "rnx_genref_create",
+    "rnx_genref_invalidate",
+    "rnx_sync_channel_len",
+    "rnx_env_args_count",
+    "rnx_env_args_get",
+    "rnx_regex_capture_count",
+    "rnx_regex_is_match",
+    "rnx_regex_group_index",
+    "rnx_error_message",
+    "rnx_error_location",
+    "rnx_error_backtrace",
+    "rnx_type_name",
+    "rnx_cpu_tier",
+];
+
 fn mark_pure_runtime_fns(context: &Context, module: &LlModule) {
     use inkwell::attributes::{Attribute, AttributeLoc};
     let flag = |name: &str| context.create_enum_attribute(Attribute::get_named_enum_kind_id(name), 0);
     let nounwind = flag("nounwind");
-    for name in [
-        "rnx_array_len",
-        "rnx_array_get",
-        "rnx_array_get_unchecked",
-        "rnx_array_set",
-        "rnx_array_set_unchecked",
-        "rnx_math_sqrt",
-        "rnx_math_sin",
-        "rnx_math_cos",
-        "rnx_math_tan",
-        "rnx_math_atan2",
-        "rnx_math_pow",
-        "rnx_math_floor",
-        "rnx_math_ceil",
-        "rnx_math_round",
-        "rnx_math_log",
-    ] {
-        if let Some(fv) = module.get_function(name) {
-            fv.add_attribute(AttributeLoc::Function, nounwind);
-        }
-    }
-    // LLVM 23 encodes MemoryEffects as Ref(1) in each 2-bit location lane
-    // (ArgMem..=TargetMem1); `memory` is an IntAttr, so create_enum_attribute
-    // with that packed value is the C++ Attribute::getWithMemoryEffects.
-    let memory_read = context.create_enum_attribute(
-        Attribute::get_named_enum_kind_id("memory"),
-        (0..6u64).map(|loc| 1u64 << (loc * 2)).sum(),
-    );
-    for name in [
-        "rnx_array_len",
-        "rnx_array_get",
-        "rnx_array_get_unchecked",
-        "rnx_bytes_len",
-        "rnx_bytes_cap",
-    ] {
-        if let Some(fv) = module.get_function(name) {
-            fv.add_attribute(AttributeLoc::Function, memory_read);
-        }
-    }
     let willreturn = flag("willreturn");
-    if let Some(fv) = module.get_function("rnx_array_len") {
-        fv.add_attribute(AttributeLoc::Function, willreturn);
+    let nofree = flag("nofree");
+    let memory_kind = Attribute::get_named_enum_kind_id("memory");
+    let memory = |lane: u64| {
+        context.create_enum_attribute(memory_kind, (0..6u64).map(|loc| lane << (loc * 2)).sum())
+    };
+    let memory_none = memory(0);
+    let memory_read = memory(1);
+    let memory_write = memory(2);
+    let memory_readwrite = memory(3);
+    let mark = |name: &str, mem: inkwell::attributes::Attribute, wr: bool, nf: bool, nw: bool| {
+        if let Some(fv) = module.get_function(name) {
+            fv.add_attribute(AttributeLoc::Function, mem);
+            if wr {
+                fv.add_attribute(AttributeLoc::Function, willreturn);
+            }
+            if nf {
+                fv.add_attribute(AttributeLoc::Function, nofree);
+            }
+            if nw {
+                fv.add_attribute(AttributeLoc::Function, nounwind);
+            }
+        }
+    };
+    for name in RT_NONE_TOTAL {
+        mark(name, memory_none, true, true, true);
+    }
+    for name in RT_READ_TOTAL {
+        mark(name, memory_read, true, true, true);
+    }
+    for name in RT_READ_PANICKING {
+        mark(name, memory_read, false, true, true);
+    }
+    for name in RT_WRITE_TOTAL {
+        mark(name, memory_write, true, true, true);
+    }
+    for name in RT_READWRITE_NOFREE {
+        mark(name, memory_readwrite, false, true, true);
+    }
+    for name in RT_READWRITE_FREEING {
+        mark(name, memory_readwrite, false, false, true);
+    }
+    if let Some(fv) = module.get_function("rnx_alloc") {
+        fv.add_attribute(AttributeLoc::Function, memory_readwrite);
+        // Packed as (elemsize << 32) | argnum: allocsize(1, 0) is arg0 bytes.
+        fv.add_attribute(
+            AttributeLoc::Function,
+            context.create_enum_attribute(Attribute::get_named_enum_kind_id("allocsize"), 1u64 << 32),
+        );
+        fv.add_attribute(AttributeLoc::Return, flag("noalias"));
+    }
+}
+
+#[cfg(test)]
+mod runtime_attr_tests {
+    use super::*;
+
+    fn decl_attrs(ir: &str, name: &str) -> String {
+        let marker = format!("@{name}(");
+        for line in ir.lines() {
+            if line.starts_with("declare") && line.contains(&marker) {
+                let mut out = line.to_string();
+                if let Some(hash) = line.rfind('#') {
+                    let num: String = line[hash + 1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+                    let want = format!("attributes #{num} =");
+                    for attr_line in ir.lines() {
+                        if attr_line.starts_with(&want) {
+                            out.push(' ');
+                            out.push_str(attr_line);
+                        }
+                    }
+                }
+                return out;
+            }
+        }
+        panic!("no declaration for @{name} in:\n{ir}");
+    }
+
+    #[test]
+    fn runtime_attr_table_marks_key_declarations() {
+        let context = Context::create();
+        let module = context.create_module("rtattrs");
+        let i64t = context.i64_type();
+        let ptr_t = context.ptr_type(inkwell::AddressSpace::default());
+        for name in [
+            "rnx_array_len",
+            "rnx_math_sin",
+            "rnx_string_eq",
+            "rnx_string_len",
+            "rnx_bytes_read_u16be",
+            "rnx_error_set",
+            "rnx_array_new",
+            "rnx_black_box_i64",
+            "rnx_print_i64",
+        ] {
+            module.add_function(name, i64t.fn_type(&[ptr_t.into()], false), None);
+        }
+        module.add_function(
+            "rnx_alloc",
+            ptr_t.fn_type(&[i64t.into(), i64t.into()], false),
+            None,
+        );
+        mark_pure_runtime_fns(&context, &module);
+        let ir = module.print_to_string().to_string();
+        let len = decl_attrs(&ir, "rnx_array_len");
+        assert!(len.contains("memory(read)"), "rnx_array_len: {len}");
+        assert!(len.contains("willreturn"), "rnx_array_len: {len}");
+        assert!(len.contains("nounwind"), "rnx_array_len: {len}");
+        assert!(len.contains("nofree"), "rnx_array_len: {len}");
+        let sin = decl_attrs(&ir, "rnx_math_sin");
+        assert!(sin.contains("memory(none)"), "rnx_math_sin: {sin}");
+        assert!(sin.contains("willreturn"), "rnx_math_sin: {sin}");
+        let streq = decl_attrs(&ir, "rnx_string_eq");
+        assert!(streq.contains("memory(read)"), "rnx_string_eq: {streq}");
+        assert!(streq.contains("willreturn"), "rnx_string_eq: {streq}");
+        let readline = decl_attrs(&ir, "rnx_bytes_read_u16be");
+        assert!(readline.contains("memory(read)"), "rnx_bytes_read_u16be: {readline}");
+        assert!(!readline.contains("willreturn"), "panicking read must not willreturn: {readline}");
+        let strlen = decl_attrs(&ir, "rnx_string_len");
+        assert!(strlen.contains("memory(readwrite)"), "rnx_string_len caches char count: {strlen}");
+        assert!(!strlen.contains("memory(read)"), "rnx_string_len must not be read-only: {strlen}");
+        let errset = decl_attrs(&ir, "rnx_error_set");
+        assert!(errset.contains("memory(write)"), "rnx_error_set: {errset}");
+        assert!(errset.contains("willreturn"), "rnx_error_set: {errset}");
+        let alloc = decl_attrs(&ir, "rnx_alloc");
+        assert!(alloc.contains("allocsize(1,0)"), "rnx_alloc: {alloc}");
+        assert!(alloc.contains("noalias"), "rnx_alloc: {alloc}");
+        for unclassified in ["rnx_array_new", "rnx_black_box_i64", "rnx_print_i64"] {
+            let decl = decl_attrs(&ir, unclassified);
+            for attr in ["memory(", "willreturn", "nounwind", "nofree", "allocsize", "noalias"] {
+                assert!(!decl.contains(attr), "{unclassified} must stay unclassified: {decl}");
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_attr_table_has_no_duplicate_names() {
+        let mut seen = std::collections::BTreeSet::new();
+        for group in [
+            RT_NONE_TOTAL,
+            RT_READ_TOTAL,
+            RT_READ_PANICKING,
+            RT_WRITE_TOTAL,
+            RT_READWRITE_NOFREE,
+            RT_READWRITE_FREEING,
+        ] {
+            for name in group.iter().copied() {
+                assert!(seen.insert(name), "duplicate runtime attr entry {name}");
+            }
+        }
+        assert!(seen.insert("rnx_alloc"));
+    }
+}
+
+#[cfg(test)]
+mod arc_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn release_fast_path_shape_in_ir() {
+        let src = "class Point { let x: Int; let y: Int; init(x: Int, y: Int) { this.x = x; this.y = y; } } fn Main(): Int { let a = new Point(1, 2); let b = new Point(3, 4); b = a; return b.x + b.y; }";
+        let mut module = frontend::modules::ModuleGraph::from_source(src)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let diags = frontend::macros::expand_module(&mut module, base);
+        assert!(diags.iter().all(|d| d.code.is_warning()), "{diags:?}");
+        let diags = frontend::desugar::desugar(&mut module);
+        assert!(diags.is_empty(), "{diags:?}");
+        let lir = lir::lower::lower(&module).unwrap_or_else(|e| panic!("{e}"));
+        let context = Context::create();
+        let jit = Jit::compile(&context, &lir, "arcfast").unwrap_or_else(|e| panic!("{e}"));
+        let ir = jit.ir();
+        assert!(ir.contains("atomicrmw sub"), "release fast path missing:\n{ir}");
+        assert!(ir.contains("fence acquire"), "acquire fence on destroy branch missing:\n{ir}");
+        assert!(ir.contains("atomicrmw add"), "retain fast path missing:\n{ir}");
+        assert!(ir.contains("@rnx_release("), "slow path call missing:\n{ir}");
+        assert_eq!(jit.call("Main", &[]).unwrap(), 3);
+    }
+
+    #[test]
+    fn local_arc_ops_emit_plain_count_updates() {
+        let span = lir::instr::UNKNOWN_SPAN;
+        let mut module = Module::default();
+        module.classes.push(ClassDesc {
+            name: "C".into(),
+            type_params: Vec::new(),
+            is_struct: false,
+            fields: vec![FieldDesc {
+                name: "x".into(),
+                ty: LirType::I64,
+                private: false,
+                owner: "C".into(),
+            }],
+            field_index: BTreeMap::from([("x".into(), 0)]),
+            methods: BTreeMap::new(),
+            deinit: None,
+            dtor: None,
+            ifaces: Vec::new(),
+            parent: None,
+        });
+        module.class_index.insert("C".into(), 0);
+        module.functions.push(Function {
+            name: "Main".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
+            ret: LirType::I64,
+            throws: false,
+            is_unsafe: false,
+            method_self: false,
+            is_pub: false,
+            is_closure: false,
+            locals: vec![LirType::Obj("C".into()), LirType::I64, LirType::I64],
+            blocks: vec![Block {
+                instrs: vec![
+                    Instr::ObjNew {
+                        span,
+                        dst: 0,
+                        class: 0,
+                        instance_size: lir::instr::instance_size(1),
+                    },
+                    Instr::Const {
+                        span,
+                        dst: 1,
+                        lit: Lit::Int(41),
+                    },
+                    Instr::SetField {
+                        span,
+                        obj: 0,
+                        field: 0,
+                        value: 1,
+                    },
+                    Instr::Retain {
+                        span,
+                        obj: 0,
+                        local: true,
+                    },
+                    Instr::GetField {
+                        span,
+                        dst: 2,
+                        obj: 0,
+                        field: 0,
+                    },
+                    Instr::Release {
+                        span,
+                        obj: 0,
+                        local: true,
+                    },
+                ],
+                term: Terminator::Ret(vec![2]),
+            }],
+        });
+        let context = Context::create();
+        let jit = Jit::compile(&context, &module, "arclocal").unwrap_or_else(|e| panic!("{e}"));
+        let ir = jit.ir();
+        assert!(ir.contains("add i32"), "plain retain add missing:\n{ir}");
+        assert!(ir.contains("add i32"), "plain release add missing:\n{ir}");
+        assert!(!ir.contains("atomicrmw"), "plain local arc must not emit atomicrmw:\n{ir}");
+        assert_eq!(jit.call("Main", &[]).unwrap(), 41);
+    }
+
+    #[test]
+    fn retain_of_inline_any_uses_tag_dispatch() {
+        let span = lir::instr::UNKNOWN_SPAN;
+        let tagged_int = 0xf400_0000_0000_0029u64 as i64;
+        let mut module = Module::default();
+        module.functions.push(Function {
+            name: "Main".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
+            ret: LirType::I64,
+            throws: false,
+            is_unsafe: false,
+            method_self: false,
+            is_pub: false,
+            is_closure: false,
+            locals: vec![LirType::Any, LirType::I64],
+            blocks: vec![Block {
+                instrs: vec![
+                    Instr::Const {
+                        span,
+                        dst: 0,
+                        lit: Lit::Int(tagged_int),
+                    },
+                    Instr::Retain {
+                        span,
+                        obj: 0,
+                        local: false,
+                    },
+                    Instr::Const {
+                        span,
+                        dst: 1,
+                        lit: Lit::Int(5),
+                    },
+                ],
+                term: Terminator::Ret(vec![1]),
+            }],
+        });
+        let context = Context::create();
+        let jit = Jit::compile(&context, &module, "anyretain").unwrap_or_else(|e| panic!("{e}"));
+        let ir = jit.ir();
+        assert!(ir.contains("@rnx_any_retain("), "any retain missing:\n{ir}");
+        assert!(!ir.contains("@rnx_retain("), "raw retain on inline Any:\n{ir}");
+        assert_eq!(jit.call("Main", &[]).unwrap(), 5);
     }
 }
 
@@ -1889,7 +2394,7 @@ fn check_build(lir: &Module, entry: &str) -> Result<(), Diagnostic> {
     runtime::native::rnx_set_closure_epoch(0);
     for f in &lir.functions {
         check_supported(lir, f)?;
-        if f.name == "main" && entry != "main" || f.name == "rnx_entry_main" || f.name == "rnx_init"
+        if &*f.name == "main" && entry != "main" || &*f.name == "rnx_entry_main" || &*f.name == "rnx_init"
         {
             return Err(Diagnostic::new(
                 Code::E108,
@@ -1900,7 +2405,7 @@ fn check_build(lir: &Module, entry: &str) -> Result<(), Diagnostic> {
     let target_entry = lir
         .functions
         .iter()
-        .find(|f| f.name == entry)
+        .find(|f| &*f.name == entry)
         .ok_or_else(|| Diagnostic::new(Code::E108, format!("unknown entry `{entry}`")))?;
     if !target_entry.params.is_empty() {
         return Err(Diagnostic::new(
@@ -1917,7 +2422,7 @@ fn check_build(lir: &Module, entry: &str) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-fn rename_entry_for_glue<'ctx>(funcs: &BTreeMap<String, FunctionValue<'ctx>>, entry: &str) {
+fn rename_entry_for_glue<'ctx>(funcs: &BTreeMap<Arc<str>, FunctionValue<'ctx>>, entry: &str) {
     if entry == "main" {
         funcs[entry].as_global_value().set_name("__rnx_user_main");
     }
@@ -1926,7 +2431,7 @@ fn rename_entry_for_glue<'ctx>(funcs: &BTreeMap<String, FunctionValue<'ctx>>, en
 fn synthesize_glue<'ctx>(
     context: &'ctx Context,
     module: &LlModule<'ctx>,
-    funcs: &BTreeMap<String, FunctionValue<'ctx>>,
+    funcs: &BTreeMap<Arc<str>, FunctionValue<'ctx>>,
     lir: &Module,
     entry: &str,
     release: bool,
@@ -1977,7 +2482,7 @@ fn synthesize_glue<'ctx>(
         if !f.is_closure {
             continue;
         }
-        let fv = funcs.get(&f.name).copied().ok_or_else(|| {
+        let fv = funcs.get(&*f.name).copied().ok_or_else(|| {
             Diagnostic::new(Code::E108, format!("build: missing closure `{}`", f.name))
         })?;
         let addr = wb
@@ -2109,8 +2614,267 @@ fn synthesize_glue<'ctx>(
     Ok(())
 }
 
-const CGU_THRESHOLD: usize = 64;
-pub const MAX_CONCURRENT_UNITS: usize = 4;
+pub const CGU_THRESHOLD: usize = 64;
+pub const MAX_CONCURRENT_UNITS: usize = 16;
+pub const CGU_MAX_UNITS: usize = 16;
+pub const CGU_MIN_FUNCTIONS: usize = 16;
+pub const CGU_MIN_INSTRUCTIONS: usize = 512;
+pub const CGU_HEAVY_MIN_FUNCTIONS: usize = 4;
+pub const CGU_HEAVY_INSTRUCTIONS: usize = 2048;
+pub const CGU_TARGET_WEIGHT_PER_UNIT: usize = 256;
+pub const CGU_TARGET_FUNCTIONS_PER_UNIT: usize = 16;
+pub const CGU_EST_UNIT_BYTES_DEV: u64 = 128 * 1024 * 1024;
+pub const CGU_EST_UNIT_BYTES_RELEASE: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CguPlan {
+    pub units: Vec<Vec<usize>>,
+    pub unit_weights: Vec<usize>,
+    pub total_weight: usize,
+    pub concurrency: usize,
+}
+
+pub fn cgu_fn_weight(f: &Function) -> usize {
+    let mut weight = 1usize;
+    for block in &f.blocks {
+        weight = weight.saturating_add(block.instrs.len()).saturating_add(1);
+    }
+    weight
+}
+
+pub fn should_use_cgus(fn_count: usize, total_weight: usize) -> bool {
+    fn_count >= CGU_THRESHOLD
+        || (fn_count >= CGU_MIN_FUNCTIONS && total_weight >= CGU_MIN_INSTRUCTIONS)
+        || (fn_count >= CGU_HEAVY_MIN_FUNCTIONS && total_weight >= CGU_HEAVY_INSTRUCTIONS)
+}
+
+pub fn planned_cgu_count(fn_count: usize, total_weight: usize) -> usize {
+    if fn_count == 0 || !should_use_cgus(fn_count, total_weight) {
+        return 1;
+    }
+    let by_weight = total_weight.div_ceil(CGU_TARGET_WEIGHT_PER_UNIT);
+    let by_fns = fn_count.div_ceil(CGU_TARGET_FUNCTIONS_PER_UNIT);
+    by_weight.max(by_fns).max(2).min(CGU_MAX_UNITS).min(fn_count)
+}
+
+fn stable_cgu_hash(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 29;
+    h = h.wrapping_mul(0x8803_550f_21e2_6d3d);
+    h ^= h >> 32;
+    h
+}
+
+pub fn cgu_memory_concurrency(total_memory_bytes: Option<u64>, est_unit_bytes: u64) -> usize {
+    let Some(total) = total_memory_bytes.filter(|t| *t > 0) else {
+        return MAX_CONCURRENT_UNITS;
+    };
+    if est_unit_bytes == 0 {
+        return MAX_CONCURRENT_UNITS;
+    }
+    let budget = (total / 2).min(8 * 1024 * 1024 * 1024);
+    ((budget / est_unit_bytes).max(1)).min(MAX_CONCURRENT_UNITS as u64) as usize
+}
+
+#[cfg(target_os = "linux")]
+fn host_total_memory_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_total_memory_bytes() -> Option<u64> {
+    None
+}
+
+pub fn cgu_concurrency_with_limits(
+    requested_jobs: usize,
+    unit_count: usize,
+    available: usize,
+    memory: usize,
+) -> usize {
+    if requested_jobs <= 1 || unit_count <= 1 {
+        return 1;
+    }
+    requested_jobs
+        .min(MAX_CONCURRENT_UNITS)
+        .min(available.max(1))
+        .min(unit_count)
+        .min(memory.max(1))
+        .max(1)
+}
+
+pub fn effective_cgu_concurrency(
+    requested_jobs: usize,
+    unit_count: usize,
+    opt: OptLevel,
+) -> usize {
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let est = match opt {
+        OptLevel::Dev => CGU_EST_UNIT_BYTES_DEV,
+        OptLevel::Release => CGU_EST_UNIT_BYTES_RELEASE,
+    };
+    let by_mem = cgu_memory_concurrency(host_total_memory_bytes(), est);
+    cgu_concurrency_with_limits(requested_jobs, unit_count, available, by_mem)
+}
+
+pub fn plan_cgus(lir: &Module, requested_jobs: usize, opt: OptLevel) -> CguPlan {
+    let weights: Vec<usize> = lir.functions.iter().map(cgu_fn_weight).collect();
+    let total_weight: usize = weights
+        .iter()
+        .fold(0usize, |acc, w| acc.saturating_add(*w));
+    let count = planned_cgu_count(lir.functions.len(), total_weight);
+    if count <= 1 {
+        return CguPlan {
+            units: vec![(0..lir.functions.len()).collect()],
+            unit_weights: vec![total_weight],
+            total_weight,
+            concurrency: 1,
+        };
+    }
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (i, f) in lir.functions.iter().enumerate() {
+        let bucket = (stable_cgu_hash(&f.name) % count as u64) as usize;
+        buckets[bucket].push(i);
+    }
+    let mut units: Vec<Vec<usize>> = Vec::new();
+    let mut unit_weights: Vec<usize> = Vec::new();
+    for bucket in buckets {
+        if bucket.is_empty() {
+            continue;
+        }
+        let mut members = bucket;
+        members.sort_unstable();
+        unit_weights.push(
+            members
+                .iter()
+                .fold(0usize, |acc, &i| acc.saturating_add(weights[i])),
+        );
+        units.push(members);
+    }
+    if units.is_empty() {
+        units.push(Vec::new());
+        unit_weights.push(0);
+    }
+    let concurrency = effective_cgu_concurrency(requested_jobs, units.len(), opt);
+    CguPlan {
+        units,
+        unit_weights,
+        total_weight,
+        concurrency,
+    }
+}
+
+fn cgu_task_order(plan: &CguPlan, missing: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = missing.to_vec();
+    order.sort_by(|&a, &b| {
+        plan.unit_weights[b]
+            .cmp(&plan.unit_weights[a])
+            .then_with(|| a.cmp(&b))
+    });
+    order
+}
+
+fn run_cgu_queue<F>(
+    tasks: &[usize],
+    concurrency: usize,
+    job: F,
+) -> Result<Vec<(usize, Vec<u8>)>, Diagnostic>
+where
+    F: Fn(usize) -> Result<Vec<u8>, Diagnostic> + Sync,
+{
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let workers = concurrency.max(1).min(tasks.len());
+    if workers == 1 {
+        let mut done = Vec::with_capacity(tasks.len());
+        for &unit in tasks {
+            done.push((unit, job(unit)?));
+        }
+        return Ok(done);
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let panicked = std::sync::atomic::AtomicBool::new(false);
+    let results: std::sync::Mutex<Vec<(usize, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+    let errors: std::sync::Mutex<Vec<(usize, Diagnostic)>> = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let failed = &failed;
+            let results = &results;
+            let errors = &errors;
+            let job = &job;
+            handles.push(s.spawn(move || {
+                loop {
+                    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= tasks.len() {
+                        break;
+                    }
+                    let unit = tasks[idx];
+                    match job(unit) {
+                        Ok(bytes) => {
+                            results
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((unit, bytes));
+                        }
+                        Err(e) => {
+                            errors
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((unit, e));
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            if handle.join().is_err() {
+                panicked.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    let mut errs = errors.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !errs.is_empty() {
+        errs.sort_by(|a, b| a.0.cmp(&b.0));
+        return Err(errs.remove(0).1);
+    }
+    if panicked.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Diagnostic::new(Code::E108, "cgu worker failed"));
+    }
+    Ok(results.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn assemble_cgu_slots(slots: Vec<Option<Vec<u8>>>) -> Result<Vec<Vec<u8>>, Diagnostic> {
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            Some(bytes) => out.push(bytes),
+            None => return Err(Diagnostic::new(Code::E108, "cgu worker failed")),
+        }
+    }
+    Ok(out)
+}
 
 // LLVM contexts are never shared across threads: the pool hands out one
 // owned Context at a time, and each unit returns its context only after
@@ -2147,7 +2911,7 @@ fn emit_unit(
     debug: Option<&DebugInfo>,
     define: &BTreeSet<usize>,
     with_glue: bool,
-    used_foreign: &BTreeSet<(String, String)>,
+    used_foreign: &BTreeSet<(Arc<str>, Arc<str>)>,
 ) -> Result<Vec<u8>, Diagnostic> {
     let context = acquire_context();
     let result = (|| {
@@ -2175,9 +2939,11 @@ fn emit_unit(
     result
 }
 
-/// Partition the optimized LIR program into contiguous function groups and emit
+/// Partition the optimized LIR program into planned function groups and emit
 /// one object per group. Unit 0 also holds the entry glue; cross-unit calls
-/// resolve at link as ordinary externals. Concatenate the results in order.
+/// resolve at link as ordinary externals. Results stay in plan order, so the
+/// objects are identical for every requested parallelism: `units` bounds how
+/// many units run at once, never how the program is partitioned.
 pub fn emit_objects(
     lir: &Module,
     name: &str,
@@ -2187,7 +2953,8 @@ pub fn emit_objects(
     debug: Option<&DebugInfo>,
     units: usize,
 ) -> Result<Vec<Vec<u8>>, Diagnostic> {
-    if units <= 1 || lir.functions.len() < CGU_THRESHOLD {
+    let plan = plan_cgus(lir, units, opt);
+    if plan.units.len() <= 1 {
         return Ok(vec![emit_object_with_debug(
             lir, name, entry, opt, target, debug,
         )?]);
@@ -2195,47 +2962,28 @@ pub fn emit_objects(
     check_build(lir, entry)?;
     let used_foreign = lir::instr::used_native_symbols_pairs(lir);
     let used_foreign = &used_foreign;
-    let total = lir.functions.len();
-    let count = units.min(total);
-    let chunk = total.div_ceil(count);
-    // Units emit in waves of at most MAX_CONCURRENT_UNITS so peak memory
-    // stays bounded regardless of the unit count the caller asked for.
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(count);
-    for wave_start in (0..count).step_by(MAX_CONCURRENT_UNITS) {
-        let wave_end = (wave_start + MAX_CONCURRENT_UNITS).min(count);
-        let wave_out = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(wave_end - wave_start);
-            for unit in wave_start..wave_end {
-                let lo = unit * chunk;
-                let hi = ((unit + 1) * chunk).min(total);
-                let unit_name = format!("{name}.{unit}");
-                handles.push(s.spawn(move || {
-                    let define: BTreeSet<usize> = (lo..hi).collect();
-                    emit_unit(
-                        lir,
-                        &unit_name,
-                        entry,
-                        opt,
-                        target,
-                        debug,
-                        &define,
-                        unit == 0,
-                        used_foreign,
-                    )
-                }));
-            }
-            let mut waved: Vec<Vec<u8>> = Vec::with_capacity(handles.len());
-            for handle in handles {
-                let bytes = handle
-                    .join()
-                    .map_err(|_| Diagnostic::new(Code::E108, "cgu worker failed"))??;
-                waved.push(bytes);
-            }
-            Ok::<Vec<Vec<u8>>, Diagnostic>(waved)
-        })?;
-        out.extend(wave_out);
+    let order = cgu_task_order(&plan, &(0..plan.units.len()).collect::<Vec<_>>());
+    let fresh = run_cgu_queue(&order, plan.concurrency, |unit| {
+        let define: BTreeSet<usize> = plan.units[unit].iter().copied().collect();
+        let unit_name = format!("{name}.{unit}");
+        emit_unit(
+            lir,
+            &unit_name,
+            entry,
+            opt,
+            target,
+            debug,
+            &define,
+            unit == 0,
+            used_foreign,
+        )
+    })?;
+    let mut slots: Vec<Option<Vec<u8>>> = Vec::new();
+    slots.resize_with(plan.units.len(), || None);
+    for (unit, bytes) in fresh {
+        slots[unit] = Some(bytes);
     }
-    Ok(out)
+    assemble_cgu_slots(slots)
 }
 
 pub struct ObjectCache<'a> {
@@ -2263,7 +3011,7 @@ pub fn unit_hash(
     module_name: &str,
 ) -> String {
     let mut parts: Vec<Vec<u8>> = Vec::new();
-    parts.push(b"rnx-unit-v3".to_vec());
+    parts.push(b"rnx-unit-v4".to_vec());
     parts.push(module_name.as_bytes().to_vec());
     parts.push(vec![match opt {
         OptLevel::Dev => 0,
@@ -2288,12 +3036,20 @@ pub fn unit_hash(
             .collect(),
         None => (0..lir.functions.len()).collect(),
     };
-    members.sort();
+    // Hash membership by function name, not position: fn_hash covers each
+    // body (raw callee indices included) and module_hash covers global index
+    // assignment, so inserting an unrelated function keeps this unit valid.
+    members.sort_by(|&a, &b| {
+        lir.functions[a]
+            .name
+            .cmp(&lir.functions[b].name)
+            .then_with(|| a.cmp(&b))
+    });
     parts.push((members.len() as u64).to_le_bytes().to_vec());
     for i in &members {
         let f = &lir.functions[*i];
-        parts.push(i.to_le_bytes().to_vec());
-        match debug.and_then(|info| info.lines.get(&f.name)) {
+        parts.push(f.name.as_bytes().to_vec());
+        match debug.and_then(|info| info.lines.get(&*f.name)) {
             Some((line, col)) => {
                 parts.push(b"dbg".to_vec());
                 parts.push(line.to_le_bytes().to_vec());
@@ -2361,18 +3117,17 @@ pub fn emit_objects_cached(
     let Some(cache) = cache else {
         return emit_objects(lir, name, entry, opt, target, debug, units);
     };
-    if units <= 1 || lir.functions.len() < CGU_THRESHOLD {
+    let plan = plan_cgus(lir, units, opt);
+    if plan.units.len() <= 1 {
         return Ok(vec![emit_object_cached(
             lir, name, entry, opt, target, debug, cache,
         )?]);
     }
     check_build(lir, entry)?;
-    let total = lir.functions.len();
-    let count = units.min(total);
-    let chunk = total.div_ceil(count);
+    let count = plan.units.len();
     let mut keys = Vec::with_capacity(count);
-    for unit in 0..count {
-        let define: BTreeSet<usize> = (unit * chunk..((unit + 1) * chunk).min(total)).collect();
+    for (unit, members) in plan.units.iter().enumerate() {
+        let define: BTreeSet<usize> = members.iter().copied().collect();
         keys.push(unit_cache_key(
             cache,
             lir,
@@ -2392,50 +3147,28 @@ pub fn emit_objects_cached(
     let missing: Vec<usize> = (0..count).filter(|u| slots[*u].is_none()).collect();
     let used_foreign = lir::instr::used_native_symbols_pairs(lir);
     let used_foreign = &used_foreign;
-    let mut fresh: Vec<(usize, Vec<u8>)> = Vec::new();
-    for wave in missing.chunks(MAX_CONCURRENT_UNITS) {
-        let waved = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(wave.len());
-            for &unit in wave {
-                let lo = unit * chunk;
-                let hi = ((unit + 1) * chunk).min(total);
-                let unit_name = format!("{name}.{unit}");
-                handles.push(s.spawn(move || {
-                    let define: BTreeSet<usize> = (lo..hi).collect();
-                    emit_unit(
-                        lir,
-                        &unit_name,
-                        entry,
-                        opt,
-                        target,
-                        debug,
-                        &define,
-                        unit == 0,
-                        used_foreign,
-                    )
-                    .map(|bytes| (unit, bytes))
-                }));
-            }
-            let mut waved = Vec::with_capacity(handles.len());
-            for handle in handles {
-                let (unit, bytes) = handle
-                    .join()
-                    .map_err(|_| Diagnostic::new(Code::E108, "cgu worker failed"))??;
-                waved.push((unit, bytes));
-            }
-            Ok::<_, Diagnostic>(waved)
-        })?;
-        fresh.extend(waved);
-    }
+    let order = cgu_task_order(&plan, &missing);
+    let mut fresh = run_cgu_queue(&order, plan.concurrency, |unit| {
+        let define: BTreeSet<usize> = plan.units[unit].iter().copied().collect();
+        let unit_name = format!("{name}.{unit}");
+        emit_unit(
+            lir,
+            &unit_name,
+            entry,
+            opt,
+            target,
+            debug,
+            &define,
+            unit == 0,
+            used_foreign,
+        )
+    })?;
+    fresh.sort_by_key(|(unit, _)| *unit);
     for (unit, bytes) in fresh {
         (cache.store)(&keys[unit], &bytes);
         slots[unit] = Some(bytes);
     }
-    let mut out = Vec::with_capacity(count);
-    for slot in slots {
-        out.push(slot.expect("cached or freshly emitted unit"));
-    }
-    Ok(out)
+    assemble_cgu_slots(slots)
 }
 
 pub fn baseline_cpu_for(triple: &str) -> (String, String) {
@@ -2618,7 +3351,7 @@ pub fn emit_library_with_debug(
     runtime::native::rnx_set_closure_epoch(0);
     for f in &lir.functions {
         check_supported(lir, f)?;
-        if f.name == "main" || f.name == "rnx_entry_main" || f.name == "rnx_init" {
+        if &*f.name == "main" || &*f.name == "rnx_entry_main" || &*f.name == "rnx_init" {
             return Err(Diagnostic::new(
                 Code::E108,
                 format!("build reserves `{}`", f.name),
@@ -2689,7 +3422,7 @@ pub fn emit_library_with_debug(
             ));
         }
         validate_c_export(f, &short)?;
-        let internal = funcs[&f.name];
+        let internal = funcs[&*f.name];
         let sanitized: String = short
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -2711,7 +3444,7 @@ pub fn emit_library_with_debug(
         if f.is_pub {
             continue;
         }
-        if let Some(fv) = funcs.get(&f.name) {
+        if let Some(fv) = funcs.get(&*f.name) {
             let _ = fi;
             fv.set_linkage(inkwell::module::Linkage::Internal);
         }
@@ -3027,30 +3760,6 @@ fn emit_c_wrapper<'ctx>(
     Ok(())
 }
 
-fn zero_value<'a>(
-    context: &'a Context,
-    ty: BasicTypeEnum<'a>,
-) -> Result<BasicValueEnum<'a>, Diagnostic> {
-    match ty {
-        BasicTypeEnum::IntType(t) => Ok(t.const_zero().into()),
-        BasicTypeEnum::FloatType(t) => Ok(t.const_zero().into()),
-        BasicTypeEnum::PointerType(t) => Ok(t.const_null().into()),
-        BasicTypeEnum::VectorType(t) => Ok(t.const_zero().into()),
-        BasicTypeEnum::StructType(t) => {
-            let mut vals = Vec::with_capacity(t.count_fields() as usize);
-            for ft in t.get_field_types() {
-                vals.push(zero_value(context, ft)?);
-            }
-            Ok(context.const_struct(&vals, false).into())
-        }
-        BasicTypeEnum::ArrayType(t) => Ok(t.const_zero().into()),
-        BasicTypeEnum::ScalableVectorType(_) => Err(Diagnostic::new(
-            Code::E108,
-            "llvm subset: scalable vector trap return",
-        )),
-    }
-}
-
 fn unroll_hint<'a>(cx: &'a FnCx<'a>, count: u32) -> inkwell::values::MetadataValue<'a> {
     use inkwell::values::BasicMetadataValueEnum as M;
     let i32t = cx.context.i32_type();
@@ -3120,7 +3829,7 @@ fn vector_shape(
     let mut fresh_load = false;
     let mut fresh_store = false;
     let mut shape_ok = true;
-    for &bi in lp.blocks.iter() {
+    for bi in lp.blocks.iter() {
         for (ii, ins) in f.blocks[bi].instrs.iter().enumerate() {
             let stride_ok = |index: Local| match iv {
                 Some(v) if v == index => true,
@@ -3224,9 +3933,9 @@ fn tag_loop_facts(
     let kind = cx.context.get_kind_id("llvm.loop");
     for lp in loops {
         let mut calls = false;
-        for &bi in lp.blocks.iter() {
+        for bi in lp.blocks.iter() {
             for ins in &f.blocks[bi].instrs {
-                if matches!(ins, Instr::Call { .. }) {
+                if matches!(ins, Instr::Call(_)) {
                     calls = true;
                     break;
                 }
@@ -3256,7 +3965,7 @@ fn tag_loop_facts(
             hints.push(interleave_hint(cx, 2));
         }
         let mut has_fresh_load = false;
-        for &bi in lp.blocks.iter() {
+        for bi in lp.blocks.iter() {
             for ins in &f.blocks[bi].instrs {
                 if let Instr::ArrayGet { arr, elem_size, .. } = ins {
                     if array_inline_elem(cx, *arr, *elem_size).is_some()
@@ -3279,7 +3988,7 @@ fn tag_loop_facts(
             continue;
         }
         let id = loop_id(cx, &hints);
-        for &bi in lp.blocks.iter() {
+        for bi in lp.blocks.iter() {
             let is_latch = match &f.blocks[bi].term {
                 Terminator::Br(t) => *t == lp.header,
                 Terminator::BrIf {
@@ -3379,7 +4088,7 @@ fn emit_run_defers(cx: &mut FnCx, lir: &Module, keep: usize) -> Result<(), Diagn
             .build_conditional_branch(is_mine, work[n], next)
             .map_err(err)?;
         cx.builder.position_at_end(work[n]);
-        for ins in body {
+        for ins in body.iter() {
             lower_instr(cx, lir, ins, "defer")?;
         }
         cx.builder.build_unconditional_branch(head).map_err(err)?;
@@ -3431,7 +4140,7 @@ fn double_of<'a>(cx: &FnCx<'a>, l: Local) -> Result<FloatValue<'a>, Diagnostic> 
     }
 }
 
-fn store_double(cx: &FnCx, dst: Local, v: FloatValue) -> Result<(), Diagnostic> {
+fn store_double(cx: &mut FnCx, dst: Local, v: FloatValue) -> Result<(), Diagnostic> {
     let bits = cx
         .builder
         .build_bit_cast(v, cx.context.i64_type(), "b")
@@ -3468,7 +4177,7 @@ fn fast_flags(_cx: &FnCx, v: FloatValue, fast: bool) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-fn store(cx: &FnCx, dst: Local, v: BasicValueEnum) -> Result<(), Diagnostic> {
+fn store_no_release(cx: &FnCx, dst: Local, v: BasicValueEnum) -> Result<(), Diagnostic> {
     cx.builder
         .build_store(cx.locals[dst as usize], v)
         .map_err(err)?;
@@ -3476,20 +4185,47 @@ fn store(cx: &FnCx, dst: Local, v: BasicValueEnum) -> Result<(), Diagnostic> {
         .borrow_mut()
         .entry(dst)
         .or_default()
-        .push(cx.cur_block);
+        .push((cx.cur_block, cx.cur_instr));
     Ok(())
 }
 
+fn store(cx: &mut FnCx, dst: Local, v: BasicValueEnum) -> Result<(), Diagnostic> {
+    let heap_typed = matches!(
+        cx.ftypes.get(dst as usize),
+        Some(LirType::Obj(_))
+            | Some(LirType::Str)
+            | Some(LirType::Array(_))
+            | Some(LirType::Enum(_))
+            | Some(LirType::Any)
+            | Some(LirType::Closure)
+            | Some(LirType::Error)
+    );
+    let release_old = cx
+        .release_old_ok
+        .get(&(cx.cur_block, cx.cur_instr, dst))
+        .copied()
+        .unwrap_or(false);
+    if heap_typed && (dst as usize) >= cx.nborrowed && !cx.stack.contains(&dst) && release_old {
+        let keep = match v {
+            BasicValueEnum::IntValue(iv) => Some(iv),
+            _ => None,
+        };
+        release_any(cx, unsafe { &*cx.lir_ptr }, dst, keep, false)?;
+    }
+    store_no_release(cx, dst, v)
+}
+
 fn write_dominates(cx: &FnCx, dst: Local) -> bool {
-    cx.writes
-        .borrow()
-        .get(&dst)
-        .is_some_and(|blocks| blocks.iter().any(|b| cx.dom.dominates(*b, cx.cur_block)))
+    cx.writes.borrow().get(&dst).is_some_and(|writes| {
+        writes
+            .iter()
+            .any(|&(b, i)| cx.dom.dominates(b, cx.cur_block) && (b != cx.cur_block || i < cx.cur_instr))
+    })
 }
 
 fn obj_size(lir: &Module, cx: &FnCx, l: Local) -> Result<u64, Diagnostic> {
     match cx.ftypes.get(l as usize) {
-        Some(LirType::Obj(name)) => match lir.class_index.get(name) {
+        Some(LirType::Obj(name)) => match lir.class_index.get(&**name) {
             Some(ci) => Ok(instance_size(lir.classes[*ci].fields.len()) as u64),
             None => Err(Diagnostic::new(Code::E108, "release of unknown class")),
         },
@@ -3541,14 +4277,60 @@ fn track_heap(
 // class retain/release (those abort on inline values and misread boxes).
 fn erased_obj(lir: &Module, cx: &FnCx, l: Local) -> bool {
     match cx.ftypes.get(l as usize) {
-        Some(LirType::Obj(name)) => !lir.class_index.contains_key(name),
+        Some(LirType::Obj(name)) => !lir.class_index.contains_key(&**name),
         _ => false,
     }
+}
+
+fn rc_cell<'a>(
+    cx: &FnCx<'a>,
+    ptr: inkwell::values::PointerValue<'a>,
+) -> Result<inkwell::values::PointerValue<'a>, Diagnostic> {
+    cx.builder
+        .build_pointer_cast(
+            ptr,
+            cx.context.ptr_type(inkwell::AddressSpace::default()),
+            "rccell",
+        )
+        .map_err(err)
+}
+
+fn rc_load_relaxed<'a>(
+    cx: &FnCx<'a>,
+    cell: inkwell::values::PointerValue<'a>,
+) -> Result<inkwell::values::IntValue<'a>, Diagnostic> {
+    rc_load(cx, cell, true)
+}
+
+fn rc_load<'a>(
+    cx: &FnCx<'a>,
+    cell: inkwell::values::PointerValue<'a>,
+    atomic: bool,
+) -> Result<inkwell::values::IntValue<'a>, Diagnostic> {
+    let loaded = cx
+        .builder
+        .build_load(cx.context.i32_type(), cell, "rccount")
+        .map_err(err)?
+        .into_int_value();
+    if atomic {
+    if let Some(inst) = cx
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_last_instruction())
+    {
+        inst.set_atomic_ordering(inkwell::AtomicOrdering::Monotonic)
+            .map_err(|_| {
+                Diagnostic::new(Code::E108, "llvm subset: cannot mark refcount load atomic")
+            })?;
+    }
+    }
+    Ok(loaded)
 }
 
 fn emit_retain(
     cx: &FnCx,
     ptr: inkwell::values::PointerValue,
+    local: bool,
 ) -> Result<(), Diagnostic> {
     let fv = cx
         .builder
@@ -3569,52 +4351,50 @@ fn emit_retain(
         .build_int_compare(inkwell::IntPredicate::EQ, is_null, zero64, "rcnull")
         .map_err(err)?;
     let fast_bb = cx.context.append_basic_block(fv, "rc_fast");
-    let slow_bb = cx.context.append_basic_block(fv, "rc_slow");
+    let check_bb = cx.context.append_basic_block(fv, "rc_check");
+    let notimm_bb = cx.context.append_basic_block(fv, "rc_notimm");
+    let call_bb = cx.context.append_basic_block(fv, "rc_call");
     let merge_bb = cx.context.append_basic_block(fv, "rc_merge");
     cx.builder
-        .build_conditional_branch(is_null, merge_bb, slow_bb)
+        .build_conditional_branch(is_null, merge_bb, check_bb)
         .map_err(err)?;
-    cx.builder.position_at_end(slow_bb);
     let i32t = cx.context.i32_type();
-    let cell = cx
-        .builder
-        .build_pointer_cast(
-            ptr,
-            i32t.ptr_type(inkwell::AddressSpace::default()),
-            "rccell",
-        )
-        .map_err(err)?;
-    let count = cx
-        .builder
-        .build_load(i32t, cell, "rccount")
-        .map_err(err)?
-        .into_int_value();
+    cx.builder.position_at_end(check_bb);
+    let cell = rc_cell(cx, ptr)?;
+    let count = rc_load(cx, cell, !local)?;
     let immortal = i32t.const_int(0xFFFF_FFFF, false);
     let is_immortal = cx
         .builder
         .build_int_compare(inkwell::IntPredicate::EQ, count, immortal, "rcimm")
         .map_err(err)?;
+    cx.builder
+        .build_conditional_branch(is_immortal, merge_bb, notimm_bb)
+        .map_err(err)?;
+    cx.builder.position_at_end(notimm_bb);
     let is_zero = cx
         .builder
         .build_int_compare(inkwell::IntPredicate::EQ, count, i32t.const_zero(), "rczero")
         .map_err(err)?;
-    let to_slow = cx
-        .builder
-        .build_or(is_immortal, is_zero, "rcslow")
-        .map_err(err)?;
-    let call_bb = cx.context.append_basic_block(fv, "rc_call");
     cx.builder
-        .build_conditional_branch(to_slow, call_bb, fast_bb)
+        .build_conditional_branch(is_zero, call_bb, fast_bb)
         .map_err(err)?;
     cx.builder.position_at_end(fast_bb);
-    cx.builder
-        .build_atomicrmw(
-            inkwell::AtomicRMWBinOp::Add,
-            cell,
-            i32t.const_int(1, false),
-            inkwell::AtomicOrdering::Monotonic,
-        )
-        .map_err(err)?;
+    if local {
+        let next = cx
+            .builder
+            .build_int_add(count, i32t.const_int(1, false), "rclocal")
+            .map_err(err)?;
+        cx.builder.build_store(cell, next).map_err(err)?;
+    } else {
+        cx.builder
+            .build_atomicrmw(
+                inkwell::AtomicRMWBinOp::Add,
+                cell,
+                i32t.const_int(1, false),
+                inkwell::AtomicOrdering::Monotonic,
+            )
+            .map_err(err)?;
+    }
     cx.builder.build_unconditional_branch(merge_bb).map_err(err)?;
     cx.builder.position_at_end(call_bb);
     cx.builder
@@ -3625,17 +4405,167 @@ fn emit_retain(
     Ok(())
 }
 
+fn emit_release_fast(
+    cx: &FnCx,
+    ptr: inkwell::values::PointerValue,
+    slow: &dyn Fn(&FnCx) -> Result<(), Diagnostic>,
+    local: bool,
+) -> Result<(), Diagnostic> {
+    let fv = cx
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or_else(|| Diagnostic::new(Code::E108, "llvm subset: no insert function"))?;
+    let i32t = cx.context.i32_type();
+    let is_null = cx
+        .builder
+        .build_ptr_to_int(ptr, cx.context.i64_type(), "relptr")
+        .map_err(err)?;
+    let is_null = cx
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            is_null,
+            cx.context.i64_type().const_zero(),
+            "relnull",
+        )
+        .map_err(err)?;
+    let check_bb = cx.context.append_basic_block(fv, "rel_check");
+    let dec_bb = cx.context.append_basic_block(fv, "rel_dec");
+    let dec2_bb = cx.context.append_basic_block(fv, "rel_dec2");
+    let destroy_bb = cx.context.append_basic_block(fv, "rel_destroy");
+    let zero_bb = cx.context.append_basic_block(fv, "rel_zero");
+    let merge_bb = cx.context.append_basic_block(fv, "rel_merge");
+    cx.builder
+        .build_conditional_branch(is_null, merge_bb, check_bb)
+        .map_err(err)?;
+    cx.builder.position_at_end(check_bb);
+    let cell = rc_cell(cx, ptr)?;
+    let count = rc_load(cx, cell, !local)?;
+    let is_immortal = cx
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            count,
+            i32t.const_int(0xFFFF_FFFF, false),
+            "relimm",
+        )
+        .map_err(err)?;
+    cx.builder
+        .build_conditional_branch(is_immortal, merge_bb, dec_bb)
+        .map_err(err)?;
+    cx.builder.position_at_end(dec_bb);
+    let prev = if local {
+        let next = cx
+            .builder
+            .build_int_sub(count, i32t.const_int(1, false), "rellocal")
+            .map_err(err)?;
+        cx.builder.build_store(cell, next).map_err(err)?;
+        count
+    } else {
+        cx.builder
+            .build_atomicrmw(
+                inkwell::AtomicRMWBinOp::Sub,
+                cell,
+                i32t.const_int(1, false),
+                inkwell::AtomicOrdering::Release,
+            )
+            .map_err(err)?
+    };
+    let is_one = cx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, prev, i32t.const_int(1, false), "relone")
+        .map_err(err)?;
+    cx.builder
+        .build_conditional_branch(is_one, destroy_bb, dec2_bb)
+        .map_err(err)?;
+    cx.builder.position_at_end(dec2_bb);
+    let is_zero = cx
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, prev, i32t.const_zero(), "relzero")
+        .map_err(err)?;
+    cx.builder
+        .build_conditional_branch(is_zero, zero_bb, merge_bb)
+        .map_err(err)?;
+    for (bb, fence) in [(destroy_bb, true), (zero_bb, false)] {
+        cx.builder.position_at_end(bb);
+        if fence && !local {
+            cx.builder
+                .build_fence(inkwell::AtomicOrdering::Acquire, false, "")
+                .map_err(err)?;
+        }
+        if local {
+            cx.builder.build_store(cell, prev).map_err(err)?;
+        } else {
+            cx.builder
+                .build_atomicrmw(
+                    inkwell::AtomicRMWBinOp::Add,
+                    cell,
+                    i32t.const_int(1, false),
+                    inkwell::AtomicOrdering::Monotonic,
+                )
+                .map_err(err)?;
+        }
+        slow(cx)?;
+        cx.builder.build_unconditional_branch(merge_bb).map_err(err)?;
+    }
+    cx.builder.position_at_end(merge_bb);
+    Ok(())
+}
+
+fn release_fast<'a>(
+    cx: &FnCx<'a>,
+    callee: inkwell::values::FunctionValue<'a>,
+    ptr: inkwell::values::PointerValue<'a>,
+    rest: &[inkwell::values::BasicMetadataValueEnum<'a>],
+) -> Result<(), Diagnostic> {
+    emit_release_fast(cx, ptr, &|cx| {
+        let mut args: Vec<inkwell::values::BasicMetadataValueEnum<'a>> =
+            Vec::with_capacity(rest.len() + 1);
+        args.push(ptr.into());
+        args.extend_from_slice(rest);
+        cx.builder.build_call(callee, &args, "").map_err(err)?;
+        Ok(())
+    }, false)
+}
+
+fn release_fast_local<'a>(
+    cx: &FnCx<'a>,
+    callee: inkwell::values::FunctionValue<'a>,
+    ptr: inkwell::values::PointerValue<'a>,
+    rest: &[inkwell::values::BasicMetadataValueEnum<'a>],
+) -> Result<(), Diagnostic> {
+    emit_release_fast(cx, ptr, &|cx| {
+        let mut args: Vec<inkwell::values::BasicMetadataValueEnum<'a>> =
+            Vec::with_capacity(rest.len() + 1);
+        args.push(ptr.into());
+        args.extend_from_slice(rest);
+        cx.builder.build_call(callee, &args, "").map_err(err)?;
+        Ok(())
+    }, true)
+}
+
 fn retain_val(
     cx: &FnCx,
     lir: &Module,
     l: Local,
     v: inkwell::values::IntValue,
 ) -> Result<(), Diagnostic> {
-    if erased_obj(lir, cx, l) {
-        any_retain_val(cx, v)
+    retain_word(cx, lir, l, v, false)
+}
+
+fn retain_word(
+    cx: &FnCx,
+    lir: &Module,
+    l: Local,
+    raw: inkwell::values::IntValue,
+    local: bool,
+) -> Result<(), Diagnostic> {
+    if matches!(cx.ftypes.get(l as usize), Some(LirType::Any)) || erased_obj(lir, cx, l) {
+        any_retain_val(cx, raw)
     } else {
-        let ptr = as_ptr(cx, v)?;
-        emit_retain(cx, ptr)
+        let ptr = as_ptr(cx, raw)?;
+        emit_retain(cx, ptr, local)
     }
 }
 
@@ -3715,7 +4645,7 @@ fn f32_of_lane<'a>(cx: &FnCx<'a>, l: Local) -> Result<FloatValue<'a>, Diagnostic
         .map_err(err)
 }
 
-fn store_f32(cx: &FnCx, dst: Local, v: FloatValue) -> Result<(), Diagnostic> {
+fn store_f32(cx: &mut FnCx, dst: Local, v: FloatValue) -> Result<(), Diagnostic> {
     let d = cx
         .builder
         .build_float_ext(v, cx.context.f64_type(), "e")
@@ -3730,7 +4660,7 @@ fn i32_of_lane<'a>(cx: &FnCx<'a>, l: Local) -> Result<IntValue<'a>, Diagnostic> 
         .map_err(err)
 }
 
-fn store_i32(cx: &FnCx, dst: Local, v: IntValue) -> Result<(), Diagnostic> {
+fn store_i32(cx: &mut FnCx, dst: Local, v: IntValue) -> Result<(), Diagnostic> {
     let w = cx
         .builder
         .build_int_s_extend(v, cx.context.i64_type(), "e")
@@ -3751,10 +4681,7 @@ fn str_addr<'a>(cx: &FnCx<'a>, text: &str) -> Result<IntValue<'a>, Diagnostic> {
 
 fn release_str_val(cx: &FnCx, v: IntValue) -> Result<(), Diagnostic> {
     let ptr = as_ptr(cx, v)?;
-    cx.builder
-        .build_call(cx.release_str, &[ptr.into()], "")
-        .map_err(err)?;
-    Ok(())
+    release_fast(cx, cx.release_str, ptr, &[])
 }
 
 fn guard_int<'a>(
@@ -3783,24 +4710,27 @@ fn release_any(
     lir: &Module,
     l: Local,
     keep: Option<IntValue>,
+    local: bool,
 ) -> Result<(), Diagnostic> {
+    if cx.any_str.contains(&l) {
+        let base = load(cx, l)?;
+        release_str_val(cx, guard_int(cx, base, keep)?)?;
+        cx.owned.remove(&l);
+        return Ok(());
+    }
     match cx.ftypes.get(l as usize).cloned() {
         Some(LirType::Closure) => {
             let base = load(cx, l)?;
             let raw = guard_int(cx, base, keep)?;
             let ptr = as_ptr(cx, raw)?;
-            cx.builder
-                .build_call(cx.closure_release, &[ptr.into()], "")
-                .map_err(err)?;
+            release_fast(cx, cx.closure_release, ptr, &[])?;
             cx.owned.remove(&l);
-            cx.ever_owned.remove(&l);
             Ok(())
         }
         Some(LirType::Str) => {
             let base = load(cx, l)?;
             release_str_val(cx, guard_int(cx, base, keep)?)?;
             cx.owned.remove(&l);
-            cx.ever_owned.remove(&l);
             Ok(())
         }
         Some(LirType::Error) => {
@@ -3810,21 +4740,18 @@ fn release_any(
                 .build_call(cx.error_release, &[guarded.into()], "")
                 .map_err(err)?;
             cx.owned.remove(&l);
-            cx.ever_owned.remove(&l);
             Ok(())
         }
         Some(LirType::Any) => {
             let base = load(cx, l)?;
             any_release_val(cx, guard_int(cx, base, keep)?)?;
             cx.owned.remove(&l);
-            cx.ever_owned.remove(&l);
             Ok(())
         }
         Some(LirType::Array(inner)) => {
             let base = load(cx, l)?;
             release_array_val(cx, lir, guard_int(cx, base, keep)?, &inner)?;
             cx.owned.remove(&l);
-            cx.ever_owned.remove(&l);
             Ok(())
         }
         Some(LirType::Enum(ei)) => {
@@ -3836,14 +4763,11 @@ fn release_any(
             let ptr = as_ptr(cx, guard_int(cx, raw, keep)?)?;
             let n = cx.context.i64_type().const_int(size, false);
             let dtor = enum_dtor_ptr(cx, lir, ei)?;
-            cx.builder
-                .build_call(cx.release, &[ptr.into(), n.into(), dtor.into()], "")
-                .map_err(err)?;
+            release_fast(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
             cx.owned.remove(&l);
-            cx.ever_owned.remove(&l);
             Ok(())
         }
-        Some(LirType::Obj(name)) if lir.class_index.get(&name).is_none() => {
+        Some(LirType::Obj(name)) if lir.class_index.get(&*name).is_none() => {
             // Erased type parameter (e.g. bare `T` in generic prelude code):
             // no class metadata exists, but the slot holds the uniform
             // value representation, so tag-dispatched release is exact for
@@ -3852,10 +4776,9 @@ fn release_any(
             let base = load(cx, l)?;
             any_release_val(cx, guard_int(cx, base, keep)?)?;
             cx.owned.remove(&l);
-            cx.ever_owned.remove(&l);
             Ok(())
         }
-        _ => emit_release(cx, lir, l, keep),
+        _ => emit_release(cx, lir, l, keep, local),
     }
 }
 
@@ -3881,9 +4804,9 @@ fn array_elem_dtor<'a>(
     elem: &LirType,
 ) -> Result<inkwell::values::PointerValue<'a>, Diagnostic> {
     let ptr_t = cx.context.ptr_type(inkwell::AddressSpace::default());
-    if let Some(fid) = lir.array_dtors.get(&lir::instr::type_key(elem)) {
+    if let Some(fid) = lir.array_dtors.get(lir::instr::type_key(elem).as_str()) {
         let fname = &lir.functions[*fid].name;
-        let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+        let fv = cx.funcs.get(&**fname).copied().ok_or_else(|| {
             Diagnostic::new(
                 Code::E108,
                 format!("llvm subset: unknown array dtor `{fname}`"),
@@ -3892,11 +4815,11 @@ fn array_elem_dtor<'a>(
         return Ok(fv.as_global_value().as_pointer_value());
     }
     match elem {
-        LirType::Obj(name) => match lir.class_index.get(name) {
+        LirType::Obj(name) => match lir.class_index.get(&**name) {
             Some(fci) => match lir.classes[*fci].dtor {
                 Some(fid) => {
                     let fname = &lir.functions[fid].name;
-                    let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+                    let fv = cx.funcs.get(&**fname).copied().ok_or_else(|| {
                         Diagnostic::new(Code::E108, format!("llvm subset: unknown dtor `{fname}`"))
                     })?;
                     Ok(fv.as_global_value().as_pointer_value())
@@ -3921,10 +4844,10 @@ fn array_elem_dtor<'a>(
         }
         LirType::Array(_) => {
             let key = lir::instr::type_key(elem);
-            match lir.array_dtors.get(&key) {
+            match lir.array_dtors.get(key.as_str()) {
                 Some(fid) => {
                     let fname = &lir.functions[*fid].name;
-                    let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+                    let fv = cx.funcs.get(&**fname).copied().ok_or_else(|| {
                         Diagnostic::new(
                             Code::E108,
                             format!("llvm subset: unknown array dtor `{fname}`"),
@@ -3954,10 +4877,7 @@ fn release_array_val(
         .i64_type()
         .const_int(lir::instr::elem_size(elem) as u64, false);
     let dtor = array_elem_dtor(cx, lir, elem)?;
-    cx.builder
-        .build_call(cx.release_array, &[ptr.into(), n.into(), dtor.into()], "")
-        .map_err(err)?;
-    Ok(())
+    release_fast(cx, cx.release_array, ptr, &[n.into(), dtor.into()])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4056,7 +4976,7 @@ fn array_elem_ptr<'a>(
 }
 
 fn inline_array_len(
-    cx: &FnCx,
+    cx: &mut FnCx,
     span: diagnostics::Span,
     arr: Local,
     dst: Local,
@@ -4069,14 +4989,14 @@ fn inline_array_len(
     let ap = as_ptr(cx, a)?;
     let raw = array_len_value(cx, ap)?;
     if cx.nonnull.contains(&arr) {
-        return store(cx, dst, raw.into());
+        return store_no_release(cx, dst, raw.into());
     }
     let isnull = cx.builder.build_is_null(ap, "").map_err(err)?;
     let len = cx
         .builder
         .build_select(isnull, i64t.const_zero(), raw, "")
         .map_err(err)?;
-    store(cx, dst, len)
+    store_no_release(cx, dst, len)
 }
 
 fn trap_if_null(
@@ -4171,7 +5091,7 @@ fn inline_array_get<'x>(
                     .into_int_value()
             }
         };
-        store(cx, dst, fast_bits.into())?;
+        store_no_release(cx, dst, fast_bits.into())?;
         return Ok(());
     }
     let fv = cx
@@ -4545,9 +5465,7 @@ fn array_release_old(cx: &FnCx, lir: &Module, arr: Local, old: IntValue) -> Resu
                 let ptr = as_ptr(cx, old)?;
                 let n = cx.context.i64_type().const_int(size, false);
                 let dtor = enum_dtor_ptr(cx, lir, ei)?;
-                cx.builder
-                    .build_call(cx.release, &[ptr.into(), n.into(), dtor.into()], "")
-                    .map_err(err)?;
+                release_fast(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
                 Ok(())
             }
             LirType::Obj(_) | LirType::Array(_) => {
@@ -4557,27 +5475,13 @@ fn array_release_old(cx: &FnCx, lir: &Module, arr: Local, old: IntValue) -> Resu
                     .i64_type()
                     .const_int(lir::instr::elem_size(&inner) as u64, false);
                 let dtor = array_elem_dtor(cx, lir, &inner)?;
-                cx.builder
-                    .build_call(cx.release_array, &[ptr.into(), n.into(), dtor.into()], "")
-                    .map_err(err)?;
+                release_fast(cx, cx.release_array, ptr, &[n.into(), dtor.into()])?;
                 Ok(())
             }
             LirType::Any => any_release_val(cx, old),
             _ => Ok(()),
         },
         _ => Ok(()),
-    }
-}
-
-fn print_tag(ty: &LirType) -> u64 {
-    match ty {
-        LirType::I64 | LirType::I8 => runtime::native::TAG_INT as u64,
-        LirType::U64 => runtime::native::TAG_UINT as u64,
-        LirType::Bool => runtime::native::TAG_BOOL as u64,
-        LirType::F64(_) => runtime::native::TAG_FLOAT as u64,
-        LirType::Str => runtime::native::TAG_STR as u64,
-        LirType::Error => runtime::native::TAG_STR as u64,
-        _ => runtime::native::TAG_PTR as u64,
     }
 }
 
@@ -4591,7 +5495,7 @@ fn dtor_ptr<'a>(
         Some(LirType::Obj(name)) => {
             let ci = lir
                 .class_index
-                .get(name)
+                .get(&**name)
                 .copied()
                 .ok_or_else(|| Diagnostic::new(Code::E108, "llvm subset: unknown class"))?;
             lir.classes[ci].dtor
@@ -4612,7 +5516,7 @@ fn dtor_ptr<'a>(
     match fid {
         Some(fid) => {
             let fname = &lir.functions[fid].name;
-            let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+            let fv = cx.funcs.get(&**fname).copied().ok_or_else(|| {
                 Diagnostic::new(Code::E108, format!("llvm subset: unknown dtor `{fname}`"))
             })?;
             Ok(fv.as_global_value().as_pointer_value())
@@ -4631,7 +5535,7 @@ fn enum_dtor_ptr<'a>(
     match dtor {
         Some(fid) => {
             let fname = &lir.functions[fid].name;
-            let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+            let fv = cx.funcs.get(&**fname).copied().ok_or_else(|| {
                 Diagnostic::new(
                     Code::E108,
                     format!("llvm subset: unknown enum dtor `{fname}`"),
@@ -4661,7 +5565,7 @@ fn field_dtor_ptr<'a>(
     };
     let ci = lir
         .class_index
-        .get(&class_name)
+        .get(&*class_name)
         .copied()
         .ok_or_else(|| Diagnostic::new(Code::E108, "llvm subset: unknown class"))?;
     let fty = lir.classes[ci]
@@ -4680,13 +5584,13 @@ fn field_dtor_ptr<'a>(
     };
     let fci = lir
         .class_index
-        .get(&target)
+        .get(&*target)
         .copied()
         .ok_or_else(|| Diagnostic::new(Code::E108, "llvm subset: unknown field class"))?;
     match lir.classes[fci].dtor {
         Some(fid) => {
             let fname = &lir.functions[fid].name;
-            let fv = cx.funcs.get(fname).copied().ok_or_else(|| {
+            let fv = cx.funcs.get(&**fname).copied().ok_or_else(|| {
                 Diagnostic::new(Code::E108, format!("llvm subset: unknown dtor `{fname}`"))
             })?;
             Ok(fv.as_global_value().as_pointer_value())
@@ -4700,17 +5604,19 @@ fn emit_release(
     lir: &Module,
     l: Local,
     keep: Option<IntValue>,
+    local: bool,
 ) -> Result<(), Diagnostic> {
     let size = obj_size(lir, cx, l)?;
     let raw = load(cx, l)?;
     let ptr = as_ptr(cx, guard_int(cx, raw, keep)?)?;
     let n = cx.context.i64_type().const_int(size, false);
     let dtor = dtor_ptr(cx, lir, l)?;
-    cx.builder
-        .build_call(cx.release, &[ptr.into(), n.into(), dtor.into()], "")
-        .map_err(err)?;
+    if local {
+        release_fast_local(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
+    } else {
+        release_fast(cx, cx.release, ptr, &[n.into(), dtor.into()])?;
+    }
     cx.owned.remove(&l);
-    cx.ever_owned.remove(&l);
     Ok(())
 }
 

@@ -99,10 +99,15 @@ where it wants. A screenshot call passes its path as `value`.
 
 ## Screenshots and goldens
 
-`App.screenshot(path)` and `App.screenshotBytes()` render on the CPU, so they do
-not need a window or a compositor screenshot. The encoder uses stored deflate and
-has no compression dependency. `Surface.pixel`, `rgbaAt`, and `pixels` let a test
-assert exact colors.
+`App.screenshot(path)` and `App.screenshotBytes()` render through the GPU
+offscreen path when an adapter is available, so text glyphs appear in the
+image. They do not need a window or a compositor screenshot. When no adapter
+answers, they fall back to the CPU renderer. The CPU renderer does not draw
+text records, so a fallback screenshot can miss text; shapes and widgets
+still render. The encoder uses stored deflate and has no compression
+dependency. `Surface.pixel`, `rgbaAt`, and `pixels` let a test assert exact
+colors. Call `Surface.drawCpu()` directly when a test needs the CPU renderer
+on purpose.
 
 ## Keep going
 

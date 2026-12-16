@@ -11,7 +11,7 @@ A target with no host console, no file system, or no operating system cannot use
 
 ## How a target selects one
 
-The target descriptor names its prelude package. The built-in descriptors already do this: `x86_64-unknown-uefi` selects `@std/uefi`, and `wasm32-unknown-wasi` selects `@std/wasi`. Every other built-in target uses `@std/prelude`.
+The target descriptor names its prelude package. The built-in descriptors already do this: `x86_64-unknown-uefi` selects `@std/uefi`, `wasm32-unknown-wasi` selects `@std/wasi`, and `aarch64-unknown-none` and `x86_64-unknown-none` select `@std/freestanding`. Every other built-in target uses `@std/prelude`.
 
 A project can select a package explicitly with an alias on the prelude spec:
 

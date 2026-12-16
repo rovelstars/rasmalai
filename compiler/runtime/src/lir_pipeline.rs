@@ -39,7 +39,7 @@ pub fn optimize_for_dev(module: &mut lir::instr::Module, entry: &str) -> Vec<Dia
 }
 
 pub fn optimize_for_release(module: &mut lir::instr::Module, entry: &str) -> Vec<Diagnostic> {
-    lir::opt::optimize_lir(module, 1, entry);
+    let _ = lir::opt::optimize_lir_timed_with_perf_scan(module, 1, entry, false);
     lir::verify::verify(module)
 }
 
@@ -91,8 +91,8 @@ mod tests {
         assert!(optimize_for_dev(&mut dev, "Main").is_empty());
         assert!(optimize_for_release(&mut release, "Main").is_empty());
         for module in [&dev, &release] {
-            assert!(module.functions.iter().any(|f| f.name == "Main"));
-            assert!(module.functions.iter().any(|f| f.name == "Fib"));
+            assert!(module.functions.iter().any(|f| &*f.name == "Main"));
+            assert!(module.functions.iter().any(|f| &*f.name == "Fib"));
         }
     }
 }

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::depcache::{DepEdge, DepProduct};
@@ -142,6 +143,17 @@ pub fn scan_product_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn touch_global(path: &Path, bytes: u64) {
+    let global = crate::cache::global_cache_dir();
+    if let Ok(rel) = path.strip_prefix(&global) {
+        crate::cache::touch_activity_now(
+            &global,
+            &rel.to_string_lossy().replace('\\', "/"),
+            bytes,
+        );
+    }
+}
+
 pub fn read_product_file(path: &Path) -> Option<DepProduct> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.is_empty() {
@@ -150,6 +162,7 @@ pub fn read_product_file(path: &Path) -> Option<DepProduct> {
     }
     match crate::depcache::decode_product(&bytes) {
         Some(product) => {
+            touch_global(path, bytes.len() as u64);
             PROD_HITS.fetch_add(1, Ordering::Relaxed);
             Some(product)
         }
@@ -213,12 +226,12 @@ pub fn mirror_product(product: &DepProduct) -> bool {
             return true;
         }
     }
-    if !write_atomic(
-        &path,
-        &crate::depcache::encode_product(&scrub_scratch_edges(product, &std_scaffold_dir())),
-    ) {
+    let encoded =
+        crate::depcache::encode_product(&scrub_scratch_edges(product, &std_scaffold_dir()));
+    if !write_atomic(&path, &encoded) {
         return false;
     }
+    touch_global(&path, encoded.len() as u64);
     write_manifest(&dir, product);
     PROD_POPULATED.fetch_add(1, Ordering::Relaxed);
     true
@@ -275,13 +288,20 @@ pub fn read_global_object(key: &str) -> Option<Vec<u8>> {
         OBJ_MISSES.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    touch_global(&path, bytes.len() as u64);
     OBJ_HITS.fetch_add(1, Ordering::Relaxed);
     Some(bytes)
 }
 
 pub fn write_global_object(key: &str, bytes: &[u8]) -> bool {
     match global_object_path(key) {
-        Some(path) => write_atomic(&path, bytes),
+        Some(path) => {
+            let ok = write_atomic(&path, bytes);
+            if ok {
+                touch_global(&path, bytes.len() as u64);
+            }
+            ok
+        }
         None => false,
     }
 }
@@ -316,26 +336,44 @@ pub fn global_object_files() -> Vec<PathBuf> {
 }
 
 pub fn global_objects_usage_bytes() -> u64 {
-    global_object_files()
-        .iter()
-        .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
-        .sum()
+    let mut total = 0u64;
+    let mut stack = vec![global_objects_root()];
+    while let Some(cur) = stack.pop() {
+        let entries = match std::fs::read_dir(&cur) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file()
+                && entry.path().extension().is_some_and(|ext| ext == "o")
+            {
+                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    total
 }
 
 pub fn prune_global_objects_lru(keep_bytes: u64) -> u64 {
+    let global = crate::cache::global_cache_dir();
+    let index = crate::cache::read_activity_index(&global);
+    let now_secs = crate::cache::unix_now_secs();
     let mut files: Vec<(u64, u64, PathBuf)> = Vec::new();
     for path in global_object_files() {
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             Err(_) => continue,
         };
-        let age = meta
-            .accessed()
-            .or_else(|_| meta.modified())
-            .ok()
-            .and_then(|time| time.elapsed().ok())
-            .map(|elapsed| elapsed.as_secs())
-            .unwrap_or(0);
+        let age = now_secs.saturating_sub(crate::cache::last_used_secs(&path, &global, &index));
         files.push((age, meta.len(), path));
     }
     files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
@@ -389,12 +427,42 @@ pub fn product_files() -> Vec<PathBuf> {
 }
 
 pub fn products_usage() -> (usize, u64) {
-    let files = product_files();
-    let bytes = files
-        .iter()
-        .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
-        .sum();
-    (files.len(), bytes)
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![products_root()];
+    while let Some(cur) = stack.pop() {
+        let entries = match std::fs::read_dir(&cur) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == PRODUCT_EXT)
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(PRODUCT_PREFIX)
+            {
+                count += 1;
+                bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    (count, bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,7 +621,7 @@ pub fn precompile_scope(scope_root: &Path) -> PrecompileReport {
         Ok(Some(manifest)) => manifest,
         _ => return report,
     };
-    let mut projects: Vec<(PathBuf, crate::project::ProjectConfig)> = Vec::new();
+    let mut projects: Vec<(PathBuf, Arc<crate::project::ProjectConfig>)> = Vec::new();
     match manifest.workspace {
         Some(workspace) => {
             let members = match crate::project::resolve_workspace_members(scope_root, &workspace) {
@@ -973,6 +1041,46 @@ mod tests {
         assert_eq!(cached.dep_set, base.dep_set);
         assert_eq!(cached.toolchain, base.toolchain);
         assert_eq!(cached.content, base.content);
+    }
+
+    #[test]
+    fn global_object_prune_prefers_explicit_activity() {
+        let (_guard, _dir) = crate::fetch::testkit::isolate_cache("pobjactivity");
+        assert!(write_global_object("release/m/one", &elf(b"12345678")));
+        assert!(write_global_object("release/m/two", &elf(b"1234567890123456")));
+        let global = crate::cache::global_cache_dir();
+        std::fs::remove_file(crate::cache::activity_index_path(&global)).unwrap();
+        let future = crate::cache::unix_now_secs() + 10_000;
+        assert!(crate::cache::touch_activity(
+            &global,
+            "objects/release/m/one.o",
+            72,
+            future
+        ));
+        for key in ["release/m/one", "release/m/two"] {
+            let path = global_object_path(key).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+            file.set_times(std::fs::FileTimes::new().set_accessed(time).set_modified(time))
+                .unwrap();
+        }
+        assert_eq!(prune_global_objects_lru(72), 80);
+        assert_eq!(read_global_object("release/m/one"), Some(elf(b"12345678")));
+        assert_eq!(read_global_object("release/m/two"), None);
+    }
+
+    #[test]
+    fn read_hit_records_activity() {
+        let (_guard, _dir) = crate::fetch::testkit::isolate_cache("preadactivity");
+        assert!(write_global_object("release/m/one", &elf(b"12345678")));
+        let global = crate::cache::global_cache_dir();
+        std::fs::remove_file(crate::cache::activity_index_path(&global)).unwrap();
+        assert_eq!(
+            read_global_object("release/m/one"),
+            Some(elf(b"12345678"))
+        );
+        let index = crate::cache::read_activity_index(&global);
+        assert!(index.contains_key("objects/release/m/one.o"));
     }
 
     #[test]

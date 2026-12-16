@@ -1,0 +1,586 @@
+//! Regular expressions over the native linear-time engine.
+//!
+//! `Pattern.compile` builds a compiled pattern once; the same pattern can
+//! then be tested against many strings. A compiled pattern is immutable,
+//! so it can be shared freely and stored in a `static` for the life of
+//! the program. Compiling inside a loop instead pays the compile cost on
+//! every call.
+//!
+//! All positions (`start`, `end`, and the `fromIndex` argument of `search`)
+//! count characters, not bytes, matching `String.indexOf` and
+//! `String.slice`. A search that finds nothing answers `null` from
+//! `search`, and an optional capture group that did not take part in the
+//! match answers `null`, never the empty string.
+//!
+//! The engine guarantees worst-case linear search time. It does not
+//! support lookaround or backreferences. Patterns that need those are
+//! compile errors here, where PCRE, JavaScript, and Oniguruma habits
+//! would accept them.
+//!
+//! Literal search (`contains`, `startsWith`, `indexOf`, plain `split`
+//! and `replace`) needs no pattern and stays faster without one. Reach
+//! for a pattern when the shape itself varies: classes, quantifiers,
+//! anchors, groups.
+import {
+    Map
+} from "@std/collections";
+
+import {
+    fn __rnx_regex_compile(source: String, flags: Int, sizeLimit: Int, dfaSizeLimit: Int, nestLimit: Int): Int,
+    fn __rnx_regex_error(): String,
+    fn __rnx_regex_free(handle: Int): Void,
+    fn __rnx_regex_escape(text: String): String,
+    fn __rnx_regex_fail(message: String): Void,
+    fn __rnx_regex_is_match(handle: Int, text: String): Bool,
+    fn __rnx_regex_capture_count(handle: Int): Int,
+    fn __rnx_regex_group_names(handle: Int): Array<String>,
+    fn __rnx_regex_group_index(handle: Int, name: String): Int,
+    fn __rnx_regex_captures_spans(handle: Int, text: String, fromIndex: Int): Array<Int>,
+    fn __rnx_regex_capture_texts(handle: Int, text: String, fromIndex: Int): Array<String>,
+    fn __rnx_regex_replace(handle: Int, text: String, replacement: String, limit: Int): String,
+    fn __rnx_regex_split(handle: Int, text: String, limit: Int): Array<String>,
+} from runtime "regex";
+
+/**
+ * Compile options. Every field starts at the engine default; set only
+ * what differs. The size fields are compile-time guardrails: `0` keeps
+ * the engine default, any positive value is a byte budget for the
+ * compiled program (`sizeLimit`), the per-thread search cache
+ * (`dfaSizeLimit`), or the parser nesting depth (`nestLimit`).
+ * @example
+ * import { Pattern, RegexOptions } from "@std/regex";
+ *
+ * let p = Pattern.compile("hello", new RegexOptions(caseInsensitive: true));
+ * println!(p.isMatch("HELLO"));
+ */
+pub class RegexOptions {
+    /** Case-insensitive matching. Default `false`. */
+    let caseInsensitive: Bool;
+    /** `^` and `$` also match at line boundaries. Default `false`. */
+    let multiLine: Bool;
+    /** `.` also matches a newline. Default `false`. */
+    let dotAll: Bool;
+    /** Whitespace in the pattern is ignored, as in extended mode. Default `false`. */
+    let ignoreWhitespace: Bool;
+    /** Unicode classes for `\d`, `\s`, `\w`, and word boundaries. Default `true`. */
+    let unicode: Bool;
+    /** Compiled-program byte budget, or `0` for the engine default. */
+    let sizeLimit: Int;
+    /** Search-cache byte budget, or `0` for the engine default. */
+    let dfaSizeLimit: Int;
+    /** Parser nesting limit, or `0` for the engine default. */
+    let nestLimit: Int;
+
+    /**
+    * Fill in only what differs from the defaults.
+    * @example
+    * import { RegexOptions } from "@std/regex";
+    *
+    * println!(new RegexOptions().unicode);
+    */
+    init(
+        caseInsensitive: Bool = false,
+        multiLine: Bool = false,
+        dotAll: Bool = false,
+        ignoreWhitespace: Bool = false,
+        unicode: Bool = true,
+        sizeLimit: Int = 0,
+        dfaSizeLimit: Int = 0,
+        nestLimit: Int = 0) {
+        this.caseInsensitive = caseInsensitive;
+        this.multiLine = multiLine;
+        this.dotAll = dotAll;
+        this.ignoreWhitespace = ignoreWhitespace;
+        this.unicode = unicode;
+        this.sizeLimit = sizeLimit;
+        this.dfaSizeLimit = dfaSizeLimit;
+        this.nestLimit = nestLimit;
+    }
+}
+
+/**
+ * One match: the whole-match text and its character span, every
+ * capture group in order (`groups[0]` is the whole match again), and
+ * the named groups by name. A group that did not participate is
+ * `null`.
+ * @example
+ * import { Pattern } from "@std/regex";
+ *
+ * let p = Pattern.compile("(?<id>\\d+)");
+ * let m = p.search("order 42 shipped");
+ * println!(m?.groupNamed("id"));
+ */
+pub class RegexMatch {
+    /** The whole matched text, same as `groups[0]`. */
+    let text: String;
+    /** Character index where the match starts. */
+    let start: Int;
+    /** Character index just past the match. */
+    let end: Int;
+    /** Capture groups in order; `null` where a group did not participate. */
+    let groups: Array<String?>;
+    /** Named capture groups by name; `null` where a group did not participate. */
+    let names: Map<String, String?>;
+
+    init(text: String, start: Int, end: Int, groups: Array<String?>, names: Map<String, String?>) {
+        this.text = text;
+        this.start = start;
+        this.end = end;
+        this.groups = groups;
+        this.names = names;
+    }
+
+    /**
+    * The group at `index`, or `null` when the index is out of range or
+    * the group did not participate.
+    * @param index zero-based group index; `0` is the whole match.
+    * @returns the group text, or `null`.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * let m = Pattern.compile("(a)(b)?").search("a");
+    * println!(m?.group(1), m?.group(2) == null);
+    */
+    fn group(index: Int): String? {
+        if index < 0 || index >= this.groups.length() {
+            return null;
+        }
+        return this.groups[index];
+    }
+
+    /**
+    * The named group called `name`, or `null` when the pattern has no
+    * such group or it did not participate.
+    * @param name capture group name as written in the pattern.
+    * @returns the group text, or `null`.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * let m = Pattern.compile("(?<year>\\d{4})").search("in 2026");
+    * println!(m?.groupNamed("year"));
+    */
+    fn groupNamed(name: String): String? {
+        if this.names.has(name) {
+            return this.names.get(name);
+        }
+        return null;
+    }
+}
+
+/**
+ * An immutable compiled regular expression. Compile once, reuse
+ * freely: a pattern may be shared across threads and stored in a
+ * `static`.
+ * @example
+ * import { Pattern } from "@std/regex";
+ *
+ * let p = Pattern.compile("^\\d+$");
+ * println!(p.isMatch("42"), p.isMatch("4x"));
+ */
+pub class Pattern {
+    /**
+    * Opaque handle to the compiled program in the runtime registry.
+    * Do not invent a handle by hand: start from `compile`,
+    * `tryCompile`, or `literalText`.
+    */
+    let handle: Int;
+    /** The decoded pattern text this pattern was built from. */
+    let sourceText: String;
+
+    init(handle: Int, sourceText: String) {
+        this.handle = handle;
+        this.sourceText = sourceText;
+    }
+
+    deinit {
+        __rnx_regex_free(this.handle);
+    }
+
+    /**
+    * Compile a pattern, or stop the program with
+    * `invalid regex: <reason>` when the pattern does not parse. A
+    * literal pattern that does not parse is a compile error instead;
+    * this abort covers patterns built at run time.
+    * @param source pattern text. In a string literal, escape a
+    * backslash as `\\`, so a digit class is written `"\\d+"`.
+    * @param options compile flags and size limits, or `null` for the
+    * defaults. Inline flags such as `(?i)` work in the pattern too.
+    * @returns the compiled pattern.
+    * @throws aborts with `invalid regex: <reason>` on a bad pattern.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * let p = Pattern.compile("^[^@\\s]+@[^@\\s]+$");
+    * println!(p.isMatch("user@example.com"));
+    */
+    static compile(source: String, options: RegexOptions? = null): Pattern {
+        let attempt = Pattern.tryCompile(source, options);
+        if attempt.isErr() {
+            __rnx_regex_fail(__rnx_regex_error());
+        }
+        return attempt.unwrap();
+    }
+
+    /**
+    * Compile a pattern without stopping the program. On failure the
+    * `Err` carries the engine message, starting `invalid regex:`.
+    * @param source pattern text.
+    * @param options compile flags and size limits, or `null` for the
+    * defaults.
+    * @returns `Ok` with the compiled pattern, or `Err` with the reason.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * let bad = "[unclosed";
+    * let r = Pattern.tryCompile(bad);
+    * println!(r.isErr());
+    */
+    static tryCompile(source: String, options: RegexOptions? = null): Result<Pattern, String> {
+        let flags = 16;
+        let sizeLimit = 0;
+        let dfaSizeLimit = 0;
+        let nestLimit = 0;
+        if options != null {
+            let o = options;
+            if o.caseInsensitive {
+                flags = flags + 1;
+            }
+            if o.multiLine {
+                flags = flags + 2;
+            }
+            if o.dotAll {
+                flags = flags + 4;
+            }
+            if o.ignoreWhitespace {
+                flags = flags + 8;
+            }
+            if o.unicode == false {
+                flags = flags - 16;
+            }
+            sizeLimit = o.sizeLimit;
+            dfaSizeLimit = o.dfaSizeLimit;
+            nestLimit = o.nestLimit;
+        }
+        let handle = __rnx_regex_compile(source, flags, sizeLimit, dfaSizeLimit, nestLimit);
+        if handle < 0 {
+            return Result.Err<Pattern, String>(__rnx_regex_error());
+        }
+        return Result.Ok<Pattern, String>(new Pattern(handle, source));
+    }
+
+    /**
+    * Compile `source` so it matches itself literally. Every pattern
+    * metacharacter is quoted, which makes this the right constructor
+    * for text that comes from outside the program.
+    * @param source plain text to match as-is.
+    * @returns a pattern matching only `source`.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * let p = Pattern.literalText("a.b");
+    * println!(p.isMatch("a.b"), p.isMatch("axb"));
+    */
+    static literalText(source: String): Pattern {
+        let escaped = __rnx_regex_escape(source);
+        return Pattern.compile(escaped);
+    }
+
+    /**
+    * The pattern text this pattern was built from. For a pattern from
+    * `literalText` this is the escaped form.
+    * @returns the source text.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!(Pattern.compile("\\d+").source());
+    */
+    fn source(): String {
+        return this.sourceText;
+    }
+
+    /**
+    * How many capture groups the pattern declares, not counting
+    * group `0`, the whole match.
+    * @returns the group count.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!(Pattern.compile("(?<y>\\d{4})-(\\d{2})").captureCount());
+    */
+    fn captureCount(): Int {
+        return __rnx_regex_capture_count(this.handle);
+    }
+
+    /**
+    * The named capture groups in declaration order.
+    * @returns the group names.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!(Pattern.compile("(?<y>\\d{4})-(?<m>\\d{2})").groupNames().join(","));
+    */
+    fn groupNames(): Array<String> {
+        return __rnx_regex_group_names(this.handle);
+    }
+
+    /**
+    * Whether the pattern matches anywhere in `text`.
+    * @param text haystack to test.
+    * @returns true on a match.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!(Pattern.compile("\\d+").isMatch("abc123"));
+    */
+    fn isMatch(text: String): Bool {
+        return __rnx_regex_is_match(this.handle, text);
+    }
+
+    /**
+    * The first match at or after character index `from`, or `null`
+    * when there is none. Anchors still read the whole `text`: `^`
+    * matches at the start of the string, not at `from`.
+    * @param text haystack to search.
+    * @param fromIndex character index to start searching at.
+    * @returns the first match, or `null`.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * let p = Pattern.compile("\\d+");
+    * println!(p.search("a1 b22", 3)?.text);
+    */
+    fn search(text: String, fromIndex: Int = 0): RegexMatch? {
+        let spans = __rnx_regex_captures_spans(this.handle, text, fromIndex);
+        if spans.length() == 0 || spans[0] == 0 {
+            return null;
+        }
+        let texts = __rnx_regex_capture_texts(this.handle, text, fromIndex);
+        let groups: Array<String?> = [];
+        let i = 0;
+        while i < texts.length() {
+            if spans[1 + i * 2] == -1 {
+                groups.push(null);
+            } else {
+                groups.push(texts[i]);
+            }
+            i = i + 1;
+        }
+        let names = new Map<String, String?>();
+        for name in this.groupNames() {
+            let index = __rnx_regex_group_index(this.handle, name);
+            if index >= 0 && index < groups.length() {
+                names.set(name, groups[index]);
+            }
+        }
+        return new RegexMatch(texts[0], spans[1], spans[2], groups, names);
+    }
+
+    /**
+    * Every match in `text`, in order. An empty match is reported once
+    * per position, then the search moves one character past it.
+    * @param text haystack to search.
+    * @param limit most matches to return; `0` (the default) means no
+    * limit. A positive limit stops early, which bounds the result
+    * size on untrusted input.
+    * @returns the matches.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * let found = Pattern.compile("\\d+").findMatches("a1 b22 c333");
+    * println!(found.length(), found[2].text);
+    */
+    fn findMatches(text: String, limit: Int = 0): Array<RegexMatch> {
+        let out: Array<RegexMatch> = [];
+        let start = 0;
+        while limit <= 0 || out.length() < limit {
+            let m = this.search(text, start);
+            if m == null {
+                break;
+            }
+            out.push(m);
+            start = m.end;
+            if m.start == m.end {
+                start = m.end + 1;
+            }
+            if start > text.length() {
+                break;
+            }
+        }
+        return out;
+    }
+
+    /**
+    * Replace the first match with `replacement`. In the replacement,
+    * `$1`, `${name}`, and the other group references written in
+    * braces expand to capture groups, and `$$` writes a literal
+    * dollar sign. A reference to a missing group expands to nothing.
+    * @param text haystack to rewrite.
+    * @param replacement replacement text, with group references.
+    * @returns the rewritten text, or `text` unchanged on no match.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * let p = Pattern.compile("(\\w+)@(\\w+)");
+    * println!(p.replaceFirst("user@host", "$2/$1"));
+    */
+    fn replaceFirst(text: String, replacement: String): String {
+        return __rnx_regex_replace(this.handle, text, replacement, 1);
+    }
+
+    /**
+    * Replace every match with `replacement`, expanding group
+    * references as in `replaceFirst`.
+    * @param text haystack to rewrite.
+    * @param replacement replacement text, with group references.
+    * @returns the rewritten text.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * let p = Pattern.compile("\\s+");
+    * println!(p.replaceAllMatches("a  b\tc", " "));
+    */
+    fn replaceAllMatches(text: String, replacement: String): String {
+        return __rnx_regex_replace(this.handle, text, replacement, 0);
+    }
+
+    /**
+    * Replace every match with whatever `replacer` computes from that
+    * match. Use this when the replacement depends on the matched
+    * text in a way group references cannot express.
+    * @param text haystack to rewrite.
+    * @param replacer called once per match with the `RegexMatch`.
+    * @returns the rewritten text.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * let p = Pattern.compile("\\d+");
+    * println!(p.replaceAllBy("a1 b22", (m: RegexMatch): String => "[" + m.text + "]"));
+    */
+    fn replaceAllBy(text: String, replacer: fn(RegexMatch): String): String {
+        let out = "";
+        let last = 0;
+        let start = 0;
+        while true {
+            let m = this.search(text, start);
+            if m == null {
+                break;
+            }
+            out = out + text.slice(last, m.start) + replacer(m);
+            last = m.end;
+            start = m.end;
+            if m.start == m.end {
+                start = m.end + 1;
+            }
+            if start > text.length() {
+                break;
+            }
+        }
+        return out + text.slice(last, text.length());
+    }
+
+    /**
+    * Cut `text` around every match, returning the pieces between
+    * them. Unlike `String.split` with a literal needle, a match that
+    * touches either end leaves an empty piece at that end.
+    * @param text haystack to cut.
+    * @param limit most pieces to return; `0` (the default) means no
+    * limit. With a limit of `n` the last piece holds the unsplit
+    * remainder.
+    * @returns the pieces.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!(Pattern.compile("\\s+").splitMatches("a  b c").join("|"));
+    */
+    fn splitMatches(text: String, limit: Int = 0): Array<String> {
+        return __rnx_regex_split(this.handle, text, limit);
+    }
+}
+
+extension String {
+    /**
+    * Whether `p` matches anywhere in this string.
+    * @param p compiled pattern.
+    * @returns true on a match.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!("abc123".matches(Pattern.compile("\\d+")));
+    */
+    fn matches(p: Pattern): Bool {
+        return p.isMatch(this);
+    }
+
+    /**
+    * The first match of `p` at or after character index `from`, or
+    * `null`.
+    * @param p compiled pattern.
+    * @param fromIndex character index to start searching at.
+    * @returns the first match, or `null`.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!("order 42".search(Pattern.compile("(?<id>\\d+)"))?.groupNamed("id"));
+    */
+    fn search(p: Pattern, fromIndex: Int = 0): RegexMatch? {
+        return p.search(this, fromIndex);
+    }
+
+    /**
+    * Every match of `p` in this string.
+    * @param p compiled pattern.
+    * @param limit most matches to return; `0` means no limit.
+    * @returns the matches.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!("a1 b22".findMatches(Pattern.compile("\\d+")).length());
+    */
+    fn findMatches(p: Pattern, limit: Int = 0): Array<RegexMatch> {
+        return p.findMatches(this, limit);
+    }
+
+    /**
+    * Replace the first match of `p` with `replacement`, expanding
+    * group references.
+    * @param p compiled pattern.
+    * @param replacement replacement text, with group references.
+    * @returns the rewritten string.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!("user@host".replaceFirst(Pattern.compile("(\\w+)@(\\w+)"), "$2/$1"));
+    */
+    fn replaceFirst(p: Pattern, replacement: String): String {
+        return p.replaceFirst(this, replacement);
+    }
+
+    /**
+    * Replace every match of `p` with `replacement`, expanding group
+    * references.
+    * @param p compiled pattern.
+    * @param replacement replacement text, with group references.
+    * @returns the rewritten string.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!("a  b".replaceAllMatches(Pattern.compile("\\s+"), " "));
+    */
+    fn replaceAllMatches(p: Pattern, replacement: String): String {
+        return p.replaceAllMatches(this, replacement);
+    }
+
+    /**
+    * Cut this string around every match of `p`.
+    * @param p compiled pattern.
+    * @param limit most pieces to return; `0` means no limit.
+    * @returns the pieces.
+    * @example
+    * import { Pattern } from "@std/regex";
+    *
+    * println!("a  b c".splitMatches(Pattern.compile("\\s+")).join("|"));
+    */
+    fn splitMatches(p: Pattern, limit: Int = 0): Array<String> {
+        return p.splitMatches(this, limit);
+    }
+}

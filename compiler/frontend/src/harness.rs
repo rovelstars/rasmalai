@@ -5,9 +5,9 @@ use diagnostics::{Code, Diagnostic, Span};
 const Z: Span = Span { start: 0, end: 0 };
 
 pub fn strip_benches(module: &mut A::Module) {
-    module
-        .decls
-        .retain(|d| !matches!(&d.node, A::Decl::Fn(f) if f.is_bench));
+    let mut decls = module.decls.to_vec();
+    decls.retain(|d| !matches!(&d.node, A::Decl::Fn(f) if f.is_bench));
+    module.decls = std::sync::Arc::from(decls);
 }
 
 pub fn collect_benches(
@@ -15,7 +15,7 @@ pub fn collect_benches(
     filter: Option<&str>,
 ) -> Result<Vec<(String, String)>, Diagnostic> {
     let mut out = Vec::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         if let A::Decl::Fn(f) = &decl.node {
             if !f.is_bench {
                 continue;
@@ -40,7 +40,7 @@ pub fn collect_benches(
                 )
                 .with_span(decl.span));
             }
-            out.push((display, f.name.clone()));
+            out.push((display, f.name.to_string()));
         }
     }
     out.sort();
@@ -48,9 +48,9 @@ pub fn collect_benches(
 }
 
 pub fn strip_tests(module: &mut A::Module) {
-    module
-        .decls
-        .retain(|d| !matches!(&d.node, A::Decl::Fn(f) if f.is_test));
+    let mut decls = module.decls.to_vec();
+    decls.retain(|d| !matches!(&d.node, A::Decl::Fn(f) if f.is_test));
+    module.decls = std::sync::Arc::from(decls);
 }
 
 pub fn collect_tests(
@@ -59,7 +59,7 @@ pub fn collect_tests(
     exact: bool,
 ) -> Result<Vec<String>, Diagnostic> {
     let mut names: Vec<String> = Vec::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         if let A::Decl::Fn(f) = &decl.node {
             if !f.is_test {
                 continue;
@@ -72,11 +72,11 @@ pub fn collect_tests(
                 .with_span(decl.span));
             }
             if let Some(sub) = filter
-                && !(if exact { f.name == sub } else { f.name.contains(sub) })
+                && !(if exact { &*f.name == sub } else { f.name.contains(sub) })
             {
                 continue;
             }
-            names.push(f.name.clone());
+            names.push(f.name.to_string());
         }
     }
     names.sort();
@@ -109,15 +109,31 @@ pub fn generate_test_harness(
     files: &[(String, String)],
 ) -> Result<Vec<String>, Diagnostic> {
     let names = collect_tests(module, filter, exact)?;
-    module.decls.retain(|d| !matches!(&d.node, A::Decl::Fn(f) if f.name == "Main"));
-    module.decls.retain(|d| !matches!(&d.node, A::Decl::Stmt(_)));
-    module.decls.push(synthesize_main(&names, files));
+    let mut decls = module.decls.to_vec();
+    decls.retain(|d| !matches!(&d.node, A::Decl::Fn(f) if &*f.name == "Main"));
+    decls.retain(|d| !matches!(&d.node, A::Decl::Stmt(_)));
+    let prefix = wrapper_prefix(&decls);
+    for wrapper in synthesize_wrappers(&names, files, &prefix) {
+        decls.push(std::sync::Arc::new(wrapper));
+    }
+    decls.push(std::sync::Arc::new(synthesize_main_inner(&names, &prefix)));
+    module.decls = std::sync::Arc::from(decls);
     crate::runtime::ensure_import(module, "__rnx_clock_mono");
     Ok(names)
 }
 
+fn wrapper_prefix(decls: &[std::sync::Arc<A::Spanned<A::Decl>>]) -> String {
+    let mut prefix = "__rnx_test_wrap_".to_string();
+    while decls.iter().any(|d| {
+        matches!(&d.node, A::Decl::Fn(f) if f.name.starts_with(prefix.as_str()))
+    }) {
+        prefix.push('_');
+    }
+    prefix
+}
+
 fn ident(name: &str) -> A::Spanned<A::Expr> {
-    sp(A::Expr::Ident(name.to_string()), Z)
+    sp(A::Expr::Ident(name.into()), Z)
 }
 
 fn strlit(text: &str) -> A::Spanned<A::Expr> {
@@ -125,7 +141,7 @@ fn strlit(text: &str) -> A::Spanned<A::Expr> {
 }
 
 fn intlit(n: i64) -> A::Spanned<A::Expr> {
-    sp(A::Expr::Int(n as i128), Z)
+    sp(A::Expr::Int(n), Z)
 }
 
 fn call(name: &str, args: Vec<A::Spanned<A::Expr>>) -> A::Spanned<A::Expr> {
@@ -165,17 +181,9 @@ fn counter(name: &str) -> A::Spanned<A::Stmt> {
     stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
-        name: name.to_string(),
+        name: name.into(),
         ty: Some(A::Type::named("Int")),
         value: intlit(0),
-    })
-}
-
-fn bump(name: &str) -> A::Spanned<A::Stmt> {
-    stmt(A::Stmt::Assign {
-        target: ident(name),
-        op: A::AssignOp::PlusEq,
-        value: intlit(1),
     })
 }
 
@@ -200,7 +208,7 @@ fn var_str(name: &str) -> A::Spanned<A::Stmt> {
     stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
-        name: name.to_string(),
+        name: name.into(),
         ty: Some(A::Type::named("String")),
         value: strlit(""),
     })
@@ -223,7 +231,7 @@ fn ms_format_stmts(dt: &str, whole: &str, fracs: &str, frac: &str, hund: &str) -
         stmt(A::Stmt::Var {
             mutable: true,
             is_static: false,
-            name: hund.to_string(),
+            name: hund.into(),
             ty: Some(A::Type::named("Int")),
             value: binop(
                 A::BinOp::Div,
@@ -234,14 +242,14 @@ fn ms_format_stmts(dt: &str, whole: &str, fracs: &str, frac: &str, hund: &str) -
         stmt(A::Stmt::Var {
             mutable: true,
             is_static: false,
-            name: whole.to_string(),
+            name: whole.into(),
             ty: Some(A::Type::named("Int")),
             value: binop(A::BinOp::Div, ident(hund), intlit(100)),
         }),
         stmt(A::Stmt::Var {
             mutable: true,
             is_static: false,
-            name: frac.to_string(),
+            name: frac.into(),
             ty: Some(A::Type::named("Int")),
             value: binop(A::BinOp::Mod, ident(hund), intlit(100)),
         }),
@@ -269,104 +277,239 @@ fn short_of(name: &str) -> &str {
     }
 }
 
-fn sanitized(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
+fn fn_int_type() -> A::Type {
+    A::Type {
+        path: vec!["fn".into()],
+        args: Vec::new(),
+        nullable: false,
+        fn_sig: Some(A::FnType {
+            params: Vec::new(),
+            ret: Some(Box::new(A::Type::named("Int"))),
+        }),
+        tuple: Vec::new(),
+        union: Vec::new(),
+    }
 }
 
-pub fn synthesize_main(names: &[String], files: &[(String, String)]) -> A::Spanned<A::Decl> {
+fn wrapper_name(prefix: &str, idx: usize) -> String {
+    format!("{prefix}{idx}")
+}
+
+fn synthesize_wrapper(
+    idx: usize,
+    name: &str,
+    display: &str,
+    width: usize,
+    first_in_group: bool,
+    first_group: bool,
+    prefix: &str,
+) -> A::Spanned<A::Decl> {
+    let short = short_of(name);
+    let padded = format!("{short:<width$}");
+    let mut stmts = Vec::new();
+    if first_in_group {
+        if !first_group {
+            stmts.push(print_stmt(vec![strlit("")]));
+        }
+        stmts.push(print_stmt(vec![strlit(display)]));
+    }
+    stmts.push(print_stmt(vec![concat(vec![strlit("  ↻ "), strlit(&padded)])]));
+    stmts.push(stmt(A::Stmt::Var {
+        mutable: true,
+        is_static: false,
+        name: "t0".into(),
+        ty: Some(A::Type::named("Int")),
+        value: call("__rnx_clock_mono", Vec::new()),
+    }));
+    stmts.push(stmt(A::Stmt::Expr(call(name, Vec::new()))));
+    stmts.push(stmt(A::Stmt::Var {
+        mutable: true,
+        is_static: false,
+        name: "dt".into(),
+        ty: Some(A::Type::named("Int")),
+        value: binop(
+            A::BinOp::Sub,
+            call("__rnx_clock_mono", Vec::new()),
+            ident("t0"),
+        ),
+    }));
+    stmts.extend(ms_format_stmts("dt", "whole", "fracs", "frac", "hund"));
+    let tail = concat(vec![
+        strlit(&format!(" {padded} ")),
+        ident("whole"),
+        strlit("."),
+        ident("fracs"),
+        strlit(" ms"),
+    ]);
+    stmts.push(if_else(
+        call("__testCheck", Vec::new()),
+        vec![
+            print_stmt(vec![concat(vec![strlit("  ✗"), tail.clone()])]),
+            print_stmt(vec![strlit(&format!("┌─ failure in {display} > {short}"))]),
+            print_stmt(vec![strlit(&format!(
+                "└─ note: rerun with `rnx test {short}`"
+            ))]),
+            stmt(A::Stmt::Return(Some(intlit(1)))),
+        ],
+        vec![
+            print_stmt(vec![concat(vec![strlit("  ✓"), tail])]),
+            stmt(A::Stmt::Return(Some(intlit(0)))),
+        ],
+    ));
+    sp(
+        A::Decl::Fn(A::FnDecl {
+            docs: A::empty_docs(),
+            access: A::Access::Internal,
+            name: wrapper_name(prefix, idx).into(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            ret: Some(A::Type::named("Int")),
+            throws: false,
+            is_unsafe: false,
+            is_async: false,
+            is_static: false,
+            is_test: false,
+            is_bench: false,
+            is_macro: false,
+            body: A::FnBody::Block(A::Block { stmts }),
+            attrs: Vec::new(),
+        }),
+        Z,
+    )
+}
+
+fn synthesize_wrappers(
+    names: &[String],
+    files: &[(String, String)],
+    prefix: &str,
+) -> Vec<A::Spanned<A::Decl>> {
     let width = names
         .iter()
         .map(|n| short_of(n).chars().count())
         .max()
         .unwrap_or(1);
+    let mut out = Vec::with_capacity(names.len());
+    let mut prev_display: Option<String> = None;
+    for (idx, name) in names.iter().enumerate() {
+        let display = display_for(files, name);
+        let first_in_group = prev_display.as_deref() != Some(display.as_str());
+        let first_group = prev_display.is_none();
+        out.push(synthesize_wrapper(
+            idx,
+            name,
+            &display,
+            width,
+            first_in_group,
+            first_group,
+            prefix,
+        ));
+        prev_display = Some(display);
+    }
+    out
+}
+
+fn wrapper_ref(prefix: &str, idx: usize) -> A::Spanned<A::Expr> {
+    let target = wrapper_name(prefix, idx);
+    sp(
+        A::Expr::Closure {
+            decay: false,
+            is_async: false,
+            params: Vec::new(),
+            ret: Some(Box::new(A::Type::named("Int"))),
+            throws: false,
+            body: A::FnBody::Expr(Box::new(call(&target, Vec::new()))),
+        },
+        Z,
+    )
+}
+
+pub fn synthesize_main(names: &[String], files: &[(String, String)]) -> A::Spanned<A::Decl> {
+    let _ = files;
+    synthesize_main_inner(names, "__rnx_test_wrap_")
+}
+
+fn synthesize_main_inner(names: &[String], prefix: &str) -> A::Spanned<A::Decl> {
+    let total = names.len() as i64;
+    let descriptor_ty = A::Type {
+        path: vec!["Array".into()],
+        args: vec![fn_int_type()],
+        nullable: false,
+        fn_sig: None,
+        tuple: Vec::new(),
+        union: Vec::new(),
+    };
+    let table = sp(
+        A::Expr::Array(
+            (0..names.len())
+                .map(|idx| A::ArrayElem {
+                    spread: false,
+                    expr: wrapper_ref(prefix, idx),
+                })
+                .collect(),
+        ),
+        Z,
+    );
+    let run_at = sp(
+        A::Expr::Call {
+            callee: Box::new(sp(
+                A::Expr::Index {
+                    base: Box::new(ident("tests")),
+                    index: Box::new(ident("i")),
+                },
+                Z,
+            )),
+            type_args: Vec::new(),
+            args: Vec::new(),
+            trailing: None,
+        },
+        Z,
+    );
     let mut stmts = vec![
         stmt(A::Stmt::Var {
             mutable: true,
             is_static: false,
-            name: "t_all".to_string(),
+            name: "t_all".into(),
             ty: Some(A::Type::named("Int")),
             value: call("__rnx_clock_mono", Vec::new()),
         }),
         counter("passed"),
         counter("failed"),
+        stmt(A::Stmt::Var {
+            mutable: true,
+            is_static: false,
+            name: "tests".into(),
+            ty: Some(descriptor_ty),
+            value: table,
+        }),
+        counter("i"),
+        stmt(A::Stmt::While {
+            cond: binop(A::BinOp::Lt, ident("i"), intlit(total)),
+            body: A::Block {
+                stmts: vec![
+                    stmt(A::Stmt::Assign {
+                        target: ident("failed"),
+                        op: A::AssignOp::PlusEq,
+                        value: run_at,
+                    }),
+                    stmt(A::Stmt::Assign {
+                        target: ident("i"),
+                        op: A::AssignOp::PlusEq,
+                        value: intlit(1),
+                    }),
+                ],
+            },
+        }),
+        stmt(A::Stmt::Assign {
+            target: ident("passed"),
+            op: A::AssignOp::Eq,
+            value: binop(A::BinOp::Sub, intlit(total), ident("failed")),
+        }),
     ];
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-    for name in names {
-        let display = display_for(files, name);
-        match groups.last_mut() {
-            Some((m, list)) if *m == display => list.push(name.clone()),
-            _ => groups.push((display, vec![name.clone()])),
-        }
-    }
-    let mut first_group = true;
-    for (display, tests) in &groups {
-        if !first_group {
-            stmts.push(print_stmt(vec![strlit("")]));
-        }
-        first_group = false;
-        stmts.push(print_stmt(vec![strlit(display)]));
-        for name in tests {
-            let short = short_of(name);
-            let padded = format!("{short:<width$}");
-            let base = sanitized(name);
-            let t0 = format!("t0_{base}");
-            let dt = format!("dt_{base}");
-            let hund = format!("hund_{base}");
-            let whole = format!("whole_{base}");
-            let frac = format!("frac_{base}");
-            let fracs = format!("fracs_{base}");
-            stmts.push(print_stmt(vec![concat(vec![strlit("  ↻ "), strlit(&padded)])]));
-            stmts.push(stmt(A::Stmt::Var {
-                mutable: true,
-                is_static: false,
-                name: t0.clone(),
-                ty: Some(A::Type::named("Int")),
-                value: call("__rnx_clock_mono", Vec::new()),
-            }));
-            stmts.push(stmt(A::Stmt::Expr(call(name, Vec::new()))));
-            stmts.push(stmt(A::Stmt::Var {
-                mutable: true,
-                is_static: false,
-                name: dt.clone(),
-                ty: Some(A::Type::named("Int")),
-                value: binop(
-                    A::BinOp::Sub,
-                    call("__rnx_clock_mono", Vec::new()),
-                    ident(&t0),
-                ),
-            }));
-            stmts.extend(ms_format_stmts(&dt, &whole, &fracs, &frac, &hund));
-            let tail = concat(vec![
-                strlit(&format!(" {padded} ")),
-                ident(&whole),
-                strlit("."),
-                ident(&fracs),
-                strlit(" ms"),
-            ]);
-            stmts.push(if_else(
-                call("__testCheck", Vec::new()),
-                vec![
-                    print_stmt(vec![concat(vec![strlit("  ✗"), tail.clone()])]),
-                    bump("failed"),
-                    print_stmt(vec![strlit(&format!("┌─ failure in {display} > {short}"))]),
-                    print_stmt(vec![strlit(&format!(
-                        "└─ note: rerun with `rnx test {short}`"
-                    ))]),
-                ],
-                vec![
-                    print_stmt(vec![concat(vec![strlit("  ✓"), tail])]),
-                    bump("passed"),
-                ],
-            ));
-        }
-    }
     stmts.push(print_stmt(vec![strlit("")]));
     stmts.push(stmt(A::Stmt::Var {
         mutable: true,
         is_static: false,
-        name: "dt_all".to_string(),
+        name: "dt_all".into(),
         ty: Some(A::Type::named("Int")),
         value: binop(
             A::BinOp::Sub,
@@ -395,9 +538,9 @@ pub fn synthesize_main(names: &[String], files: &[(String, String)]) -> A::Spann
     stmts.push(stmt(A::Stmt::Return(Some(ident("failed")))));
     sp(
         A::Decl::Fn(A::FnDecl {
-            docs: String::new(),
+            docs: A::empty_docs(),
             access: A::Access::Internal,
-            name: "Main".to_string(),
+            name: "Main".into(),
             type_params: Vec::new(),
             params: Vec::new(),
             ret: Some(A::Type::named("Int")),
@@ -456,9 +599,83 @@ mod tests {
         let mains: Vec<_> = m
             .decls
             .iter()
-            .filter(|d| matches!(&d.node, A::Decl::Fn(f) if f.name == "Main"))
+            .filter(|d| matches!(&d.node, A::Decl::Fn(f) if &*f.name == "Main"))
             .collect();
         assert_eq!(mains.len(), 1);
+    }
+
+    #[test]
+    fn harness_emits_one_wrapper_per_test_in_sorted_order() {
+        let mut m = module_of(
+            "test fn test_zebra() { return; }\ntest fn test_alpha() { return; }\ntest fn test_mid() { return; }\n",
+        );
+        let names = generate_test_harness(&mut m, None, false, &[]).unwrap();
+        assert_eq!(
+            names,
+            vec![
+                "test_alpha".to_string(),
+                "test_mid".to_string(),
+                "test_zebra".to_string()
+            ]
+        );
+        let fn_names: Vec<String> = m
+            .decls
+            .iter()
+            .filter_map(|d| match &d.node {
+                A::Decl::Fn(f) => Some(f.name.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fn_names,
+            vec![
+                "test_zebra".to_string(),
+                "test_alpha".to_string(),
+                "test_mid".to_string(),
+                "__rnx_test_wrap_0".to_string(),
+                "__rnx_test_wrap_1".to_string(),
+                "__rnx_test_wrap_2".to_string(),
+                "Main".to_string(),
+            ]
+        );
+        let main = m
+            .decls
+            .iter()
+            .find(|d| matches!(&d.node, A::Decl::Fn(f) if &*f.name == "Main"))
+            .unwrap();
+        let A::Decl::Fn(f) = &main.node else {
+            panic!("Main is not a fn decl");
+        };
+        let A::FnBody::Block(body) = &f.body else {
+            panic!("Main body is not a block");
+        };
+        assert!(
+            body.stmts
+                .iter()
+                .any(|s| matches!(&s.node, A::Stmt::While { .. })),
+            "Main must dispatch through a loop over the descriptor table"
+        );
+        let table_len = body.stmts.iter().find_map(|s| match &s.node {
+            A::Stmt::Var { name, value, .. } if &**name == "tests" => match &value.node {
+                A::Expr::Array(elems) => Some(elems.len()),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(table_len, Some(3));
+    }
+
+    #[test]
+    fn harness_wrapper_prefix_avoids_existing_names() {
+        let mut m = module_of(
+            "fn __rnx_test_wrap_0(): Int { return 9; }\ntest fn test_one() { return; }\n",
+        );
+        let names = generate_test_harness(&mut m, None, false, &[]).unwrap();
+        assert_eq!(names, vec!["test_one".to_string()]);
+        assert!(m.decls.iter().any(|d| matches!(
+            &d.node,
+            A::Decl::Fn(f) if &*f.name == "__rnx_test_wrap__0"
+        )));
     }
 
     #[test]

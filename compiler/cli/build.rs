@@ -23,6 +23,19 @@ fn windows_host_exports() {
     println!("cargo:rustc-link-arg-bin=rnx=-Wl,{arg}");
 }
 
+fn linux_host_exports() {
+    let target = std::env::var("TARGET").unwrap_or_default();
+    if !target.contains("-linux-") {
+        return;
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let list = out.join("rnx-host.dynamic-list");
+    std::fs::write(&list, "{\n    rnx_*;\n    __rnx_*;\n};\n")
+        .expect("cannot write host dynamic list");
+    let arg = list.to_string_lossy().replace('\\', "/");
+    println!("cargo:rustc-link-arg-bin=rnx=-Wl,--dynamic-list={arg}");
+}
+
 fn commit_time_secs() -> Option<u64> {
     let from_git = Command::new("git")
         .args(["log", "-1", "--format=%ct", "HEAD"])
@@ -59,6 +72,34 @@ fn format_unix_utc(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+fn flag_enabled(value: Option<&str>) -> bool {
+    match value {
+        None => false,
+        Some(value) => {
+            let value = value.trim().to_ascii_lowercase();
+            !value.is_empty() && !matches!(value.as_str(), "0" | "false" | "no" | "off")
+        }
+    }
+}
+
+fn value_present(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.trim().is_empty())
+}
+
+fn should_embed_build_info(
+    embed: Option<&str>,
+    release_build: Option<&str>,
+    source_date_epoch: Option<&str>,
+    installation_managed: Option<&str>,
+    installation_no_timestamp: Option<&str>,
+) -> bool {
+    flag_enabled(embed)
+        || flag_enabled(release_build)
+        || value_present(source_date_epoch)
+        || value_present(installation_managed)
+        || value_present(installation_no_timestamp)
+}
+
 fn main() {
     windows_host_exports();
     println!("cargo:rerun-if-changed=build.rs");
@@ -68,26 +109,44 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RNX_RELEASE_BUILD");
     println!("cargo:rerun-if-env-changed=CI");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
-    // The baked commit and timestamp must follow new commits, not just changes
-    // to this script. Watch HEAD and the branch refs it points at.
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/refs/heads");
-    let commit = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    println!("cargo:rustc-env=RNX_COMMIT={commit}");
-    let stamped = std::env::var("RNX_INSTALLATION_NO_TIMESTAMP")
-        .unwrap_or_default()
-        .is_empty();
-    let secs = if stamped {
-        std::env::var("SOURCE_DATE_EPOCH")
+    println!("cargo:rerun-if-env-changed=RNX_EMBED_BUILD_INFO");
+    let embed_flag = std::env::var("RNX_EMBED_BUILD_INFO").ok();
+    let release_build = std::env::var("RNX_RELEASE_BUILD").ok();
+    let source_date_epoch = std::env::var("SOURCE_DATE_EPOCH").ok();
+    let installation_managed = std::env::var("RNX_INSTALLATION_MANAGED").unwrap_or_default();
+    let installation_no_timestamp =
+        std::env::var("RNX_INSTALLATION_NO_TIMESTAMP").unwrap_or_default();
+    let embed_build_info = should_embed_build_info(
+        embed_flag.as_deref(),
+        release_build.as_deref(),
+        source_date_epoch.as_deref(),
+        Some(installation_managed.as_str()),
+        Some(installation_no_timestamp.as_str()),
+    );
+    // Watching .git unconditionally rebuilds cli and every integration test on
+    // each commit. Only follow HEAD when build info is actually embedded.
+    if embed_build_info {
+        println!("cargo:rerun-if-changed=../../.git/HEAD");
+        println!("cargo:rerun-if-changed=../../.git/refs/heads");
+    }
+    let commit = if embed_build_info {
+        Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
             .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string())
+    } else {
+        "unknown".to_string()
+    };
+    println!("cargo:rustc-env=RNX_COMMIT={commit}");
+    let stamped = embed_build_info && installation_no_timestamp.is_empty();
+    let secs = if stamped {
+        source_date_epoch
+            .as_deref()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .or_else(commit_time_secs)
     } else {
@@ -95,7 +154,7 @@ fn main() {
     };
     let built = secs.map(format_unix_utc).unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=RNX_BUILD_TIMESTAMP={built}");
-    let reason = std::env::var("RNX_INSTALLATION_MANAGED").unwrap_or_default();
+    let reason = installation_managed;
     println!("cargo:rustc-env=RNX_INSTALLATION_MANAGED_REASON={reason}");
     let checkout = match std::env::var("RNX_CHECKOUT_STDLIB") {
         Ok(value) => value,
@@ -110,7 +169,77 @@ fn main() {
     println!("cargo:rustc-env=RNX_CHECKOUT_STDLIB={checkout}");
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=RNX_TARGET_TRIPLE={target}");
-    if target.contains("-linux-") {
-        println!("cargo:rustc-link-arg-bin=rnx=-rdynamic");
+    linux_host_exports();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embed_flag_truthy_values_enable() {
+        for value in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(flag_enabled(Some(value)), "{value:?}");
+            assert!(
+                should_embed_build_info(Some(value), None, None, None, None),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn embed_flag_falsy_values_disable() {
+        for value in ["", " ", "0", "false", "FALSE", "no", "off"] {
+            assert!(!flag_enabled(Some(value)), "{value:?}");
+            assert!(
+                !should_embed_build_info(Some(value), None, None, None, None),
+                "{value:?}"
+            );
+        }
+        assert!(!flag_enabled(None));
+    }
+
+    #[test]
+    fn embed_is_off_by_default() {
+        assert!(!should_embed_build_info(None, None, None, None, None));
+        assert!(!should_embed_build_info(
+            Some(""),
+            Some(""),
+            Some(""),
+            Some(""),
+            Some("")
+        ));
+    }
+
+    #[test]
+    fn release_and_source_date_epoch_opt_in() {
+        assert!(should_embed_build_info(None, Some("1"), None, None, None));
+        assert!(!should_embed_build_info(None, Some("0"), None, None, None));
+        assert!(should_embed_build_info(
+            None,
+            None,
+            Some("1700000000"),
+            None,
+            None
+        ));
+        assert!(!should_embed_build_info(None, None, Some("  "), None, None));
+    }
+
+    #[test]
+    fn installation_variables_opt_in() {
+        assert!(should_embed_build_info(
+            None,
+            None,
+            None,
+            Some("managed by apt"),
+            None
+        ));
+        assert!(should_embed_build_info(None, None, None, None, Some("1")));
+    }
+
+    #[test]
+    fn format_unix_utc_known_values() {
+        assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_utc(1_700_000_000), "2023-11-14T22:13:20Z");
     }
 }

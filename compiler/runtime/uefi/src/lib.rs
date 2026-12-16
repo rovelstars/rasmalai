@@ -161,6 +161,15 @@ pub unsafe extern "C" fn rnx_sleep_nanos(nanos: u64) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_crypto_random_u64() -> u64 {
+    let mut buf = [0u8; 8];
+    if firmware::fill_random(&mut buf) {
+        return u64::from_ne_bytes(buf);
+    }
+    fail("no entropy source available for rnx_crypto_random_u64")
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rnx_init(_argc: i32, _argv: *const *const u8) {}
 
 #[unsafe(no_mangle)]

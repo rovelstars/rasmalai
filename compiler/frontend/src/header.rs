@@ -1,4 +1,5 @@
 use crate::ast as A;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CABI {
@@ -34,7 +35,7 @@ impl CABI {
         if ty.fn_sig.is_some() {
             return None;
         }
-        match ty.path.first().map(|s| s.as_str()).map(|h| h.rsplit('.').next().unwrap_or(h)) {
+        match ty.path.first().map(|s| &**s).map(|h| h.rsplit('.').next().unwrap_or(h)) {
             Some("Pointer") | Some("Address") => match ty.args.first() {
                 Some(inner) if is_byte_ty(inner) => Some(CABI::PtrByte),
                 _ => None,
@@ -55,10 +56,10 @@ impl CABI {
 
 #[derive(Clone, Debug)]
 pub struct ExportedFn {
-    pub name: String,
-    pub params: Vec<(String, CABI)>,
+    pub name: Arc<str>,
+    pub params: Vec<(Arc<str>, CABI)>,
     pub ret: CABI,
-    pub docs: String,
+    pub docs: Arc<str>,
 }
 
 pub fn c_symbol(prefix: &str, name: &str) -> String {

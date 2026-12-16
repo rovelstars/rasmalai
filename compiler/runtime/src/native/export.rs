@@ -53,7 +53,7 @@ pub unsafe extern "C" fn rnx_export_clear() {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_export_drain() -> bool {
-    let w = super::collections::rnx_error_take();
+    let w = unsafe { super::collections::rnx_error_take() };
     if w == 0 {
         return false;
     }
@@ -62,10 +62,9 @@ pub unsafe extern "C" fn rnx_export_drain() -> bool {
         if id == 0 {
             "<object>".to_string()
         } else {
-            super::collections::TYPE_NAMES
-                .lock()
-                .map(|g| g.get(&id).cloned().unwrap_or_else(|| "<object>".to_string()))
-                .unwrap_or_else(|_| "<object>".to_string())
+            super::collections::type_name_try_get(id)
+                .map(|name| name.to_string())
+                .unwrap_or_else(|| "<object>".to_string())
         }
     } else {
         String::from_utf8_lossy(super::common::str_bytes(w as *const u8)).into_owned()
@@ -82,18 +81,22 @@ pub unsafe extern "C" fn rnx_export_drain() -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_last_error() -> *const u8 {
     static EMPTY: u8 = 0;
-    let msg = LAST_ERROR_MSG.with(|m| m.try_borrow().map(|g| g.clone()).unwrap_or_default());
-    if msg.is_empty() {
-        return &EMPTY as *const u8;
-    }
-    LAST_ERROR_C.with(|c| match c.try_borrow_mut() {
-        Ok(mut bytes) => {
-            bytes.clear();
-            bytes.extend_from_slice(msg.as_bytes());
-            bytes.push(0);
-            bytes.as_ptr()
+    LAST_ERROR_MSG.with(|m| {
+        let Ok(msg) = m.try_borrow() else {
+            return &EMPTY as *const u8;
+        };
+        if msg.is_empty() {
+            return &EMPTY as *const u8;
         }
-        Err(_) => &EMPTY as *const u8,
+        LAST_ERROR_C.with(|c| match c.try_borrow_mut() {
+            Ok(mut bytes) => {
+                bytes.clear();
+                bytes.extend_from_slice(msg.as_bytes());
+                bytes.push(0);
+                bytes.as_ptr()
+            }
+            Err(_) => &EMPTY as *const u8,
+        })
     })
 }
 

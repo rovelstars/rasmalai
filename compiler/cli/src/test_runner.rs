@@ -3,8 +3,71 @@ use std::process::{Command, Stdio};
 
 pub const WORKER_ENV: &str = "RNX_TEST_WORKER";
 
+pub const CHILD_WORKER_ENV: &str = "RNX_WORKER";
+
+pub const CHILD_WORKER_CONFIG_ENV: &str = "RNX_WORKER_CONFIG";
+
 pub fn is_worker() -> bool {
     std::env::var_os(WORKER_ENV).is_some()
+}
+
+pub fn worker_requested() -> bool {
+    std::env::var(CHILD_WORKER_ENV).is_ok_and(|value| !value.is_empty() && value != "0")
+}
+
+pub fn worker_config_fingerprint(
+    cfg: &frontend::project::ProjectConfig,
+    opt_level: u8,
+    jobs: Option<usize>,
+    memory_cap: Option<u64>,
+) -> Option<String> {
+    use frontend::config::resolve::CliOverrides;
+    use frontend::project::BacktraceMode;
+    use frontend::rustdep::bridge::LtoMode;
+
+    let mut overrides = CliOverrides::default();
+    if let Ok(value) = std::env::var("RNX_RUST_LTO")
+        && (value == "0" || value.eq_ignore_ascii_case("off"))
+    {
+        overrides.lto_disable = Some(true);
+    }
+    match std::env::var("RNX_RUST_LTO_MODE").as_deref() {
+        Ok("thin") => overrides.lto_mode = Some(LtoMode::Thin),
+        Ok("fat") => overrides.lto_mode = Some(LtoMode::Fat),
+        _ => {}
+    }
+    overrides.opt_level = Some(opt_level);
+    if jobs.is_some() {
+        overrides.jobs = jobs;
+    }
+    if memory_cap.is_some() {
+        overrides.memory_cap = memory_cap;
+    }
+    if let Ok(value) = std::env::var("RNX_PREFER_NATIVE") {
+        match value.as_str() {
+            "system" => overrides.native_prefer = Some(frontend::native::NativePrefer::System),
+            "bundled" => overrides.native_prefer = Some(frontend::native::NativePrefer::Bundled),
+            _ => {}
+        }
+    }
+    if let Ok(value) = std::env::var("RNX_BACKTRACE")
+        && !value.is_empty()
+        && let Some(mode) = BacktraceMode::from_str(&value)
+    {
+        overrides.backtrace = Some(mode);
+    }
+    cfg.resolve("test", &overrides)
+        .ok()
+        .map(|resolved| resolved.fingerprint())
+}
+
+fn apply_worker_env(command: &mut Command, req: &TargetRequest) {
+    command.env(WORKER_ENV, "1");
+    command.env(CHILD_WORKER_ENV, "1");
+    command.env_remove(CHILD_WORKER_CONFIG_ENV);
+    if let Some(fingerprint) = &req.config_fingerprint {
+        command.env(CHILD_WORKER_CONFIG_ENV, fingerprint);
+    }
 }
 
 pub struct TargetRequest {
@@ -17,6 +80,7 @@ pub struct TargetRequest {
     pub quiet: bool,
     pub jobs: Option<usize>,
     pub memory_cap: Option<u64>,
+    pub config_fingerprint: Option<String>,
 }
 
 fn child_args(req: &TargetRequest) -> Vec<String> {
@@ -146,9 +210,10 @@ pub fn run_captured(
     use std::io::{BufRead, BufReader, Write};
 
     let exe = std::env::current_exe().unwrap_or_else(|_| Path::new("rnx").to_path_buf());
-    let mut child = match Command::new(&exe)
+    let mut spawn = Command::new(&exe);
+    apply_worker_env(&mut spawn, req);
+    let mut child = match spawn
         .args(child_args(req))
-        .env(WORKER_ENV, "1")
         .current_dir(pkg_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -171,7 +236,7 @@ pub fn run_captured(
     let package = frontend::project::load_manifest(pkg_root)
         .ok()
         .flatten()
-        .and_then(|m| m.project.map(|p| p.name))
+        .and_then(|m| m.project.map(|p| p.name.clone()))
         .or_else(|| pkg_root.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "package".to_string());
     let mut live = crate::term::Live::new(req.quiet);
@@ -325,9 +390,10 @@ pub fn run_captured(
 
 pub fn run_nocapture(req: &TargetRequest, pkg_root: &Path) -> i32 {
     let exe = std::env::current_exe().unwrap_or_else(|_| Path::new("rnx").to_path_buf());
-    let status = Command::new(&exe)
+    let mut spawn = Command::new(&exe);
+    apply_worker_env(&mut spawn, req);
+    let status = spawn
         .args(child_args(req))
-        .env(WORKER_ENV, "1")
         .current_dir(pkg_root)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())

@@ -24,12 +24,13 @@ pub fn lower_parallel(m: &A::Module, jobs: usize) -> Result<Module, Diagnostic> 
             .decls
             .iter()
             .filter_map(|d| match &d.node {
-                A::Decl::Fn(f) if f.is_macro => Some(f.name.clone()),
+                A::Decl::Fn(f) if f.is_macro => Some(f.name.to_string()),
                 _ => None,
             })
             .collect(),
         diags: Vec::new(),
         variant_all: BTreeMap::new(),
+        static_alloc: std::sync::Mutex::new(StaticAlloc::default()),
     };
     let expanded = l.expand_traits(m);
     let expanded = l.expand_inheritance(&expanded);
@@ -42,6 +43,11 @@ pub fn lower_parallel(m: &A::Module, jobs: usize) -> Result<Module, Diagnostic> 
     l.link_members(&expanded)?;
     l.build_variant_index();
     l.bodies_parallel(&expanded, jobs)?;
+    l.out.statics = l
+        .static_alloc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish();
     l.synthesize_dtors();
     if let Some(d) = l.diags.into_iter().next() {
         return Err(d);
@@ -49,10 +55,10 @@ pub fn lower_parallel(m: &A::Module, jobs: usize) -> Result<Module, Diagnostic> 
     Ok(l.out)
 }
 
-struct Shared<'a> {
+struct Shared<'a, 'ast> {
     module: &'a Module,
-    defaults: &'a BTreeMap<String, Vec<(String, A::Spanned<A::Expr>)>>,
-    param_info: &'a BTreeMap<String, Vec<(String, Option<A::Spanned<A::Expr>>)>>,
+    defaults: &'a BTreeMap<String, Vec<(String, &'ast A::Spanned<A::Expr>)>>,
+    param_info: &'a BTreeMap<String, Vec<(String, Option<&'ast A::Spanned<A::Expr>>)>>,
     param_tys: &'a BTreeMap<String, Vec<(String, A::Type)>>,
     field_opt: &'a BTreeMap<String, LirType>,
     field_targs: &'a BTreeMap<String, Vec<LirType>>,
@@ -66,18 +72,19 @@ struct Shared<'a> {
     explicit_std_collections: bool,
     macro_fns: &'a BTreeSet<String>,
     variant_all: &'a BTreeMap<String, Vec<(usize, usize)>>,
+    static_alloc: &'a std::sync::Mutex<StaticAlloc>,
 }
 
-struct BodyOut {
+struct BodyOut<'ast> {
     id: usize,
     func: Function,
     patches: Vec<(BlockId, usize, String)>,
-    pending: Vec<PendingClosure>,
+    pending: Vec<PendingClosure<'ast>>,
     diags: Vec<Diagnostic>,
     result: Result<(), Diagnostic>,
 }
 
-fn lower_one(s: &Shared<'_>, supers: &BTreeMap<usize, usize>, id: usize, src: BodySrc) -> BodyOut {
+fn lower_one<'ast>(s: &Shared<'_, 'ast>, supers: &BTreeMap<usize, usize>, id: usize, src: BodySrc<'ast>) -> BodyOut<'ast> {
     let prefix = s
         .module
         .functions
@@ -101,23 +108,24 @@ fn lower_one(s: &Shared<'_>, supers: &BTreeMap<usize, usize>, id: usize, src: Bo
         s.explicit_std_collections,
         s.macro_fns,
         s.variant_all,
+        s.static_alloc,
         id,
         prefix,
     );
     b.implicit_super = supers.get(&id).copied();
     let is_closure = matches!(src, BodySrc::Closure(_));
     if let BodySrc::Fn(f) = &src {
-        b.fn_tparams = f.type_params.clone();
+        b.fn_tparams = f.type_params.iter().map(|t| t.to_string()).collect();
         if let Some(fname) = s.module.functions.get(id).map(|f| f.name.clone()) {
-            if let Some(target) = s.ext_self.get(&fname) {
+            if let Some(target) = s.ext_self.get(&*fname) {
                 for a in &target.args {
                     if a.fn_sig.is_none()
                         && a.args.is_empty()
                         && a.tuple.is_empty()
                         && a.path.len() == 1
-                        && !b.fn_tparams.iter().any(|p| p == &a.path[0])
+                        && !b.fn_tparams.iter().any(|p| p.as_str() == &*a.path[0])
                     {
-                        b.fn_tparams.push(a.path[0].clone());
+                        b.fn_tparams.push(a.path[0].to_string());
                     }
                 }
             }
@@ -147,11 +155,11 @@ fn lower_one(s: &Shared<'_>, supers: &BTreeMap<usize, usize>, id: usize, src: Bo
     }
 }
 
-impl Lower {
+impl<'x> Lower<'x> {
     fn ingest(
         &mut self,
-        queue: &mut Vec<(usize, BodySrc)>,
-        mut out: BodyOut,
+        queue: &mut Vec<(usize, BodySrc<'x>)>,
+        mut out: BodyOut<'x>,
     ) -> Result<(), Diagnostic> {
         self.out.functions[out.id] = out.func;
         self.diags.append(&mut out.diags);
@@ -159,14 +167,14 @@ impl Lower {
         for p in out.pending {
             let cid = self.out.functions.len();
             self.out.functions.push(closure_function(&self.out, &p));
-            self.out.fn_index.insert(p.name.clone(), cid);
+            self.out.fn_index.insert(p.name.clone().into(), cid);
             queue.push((cid, BodySrc::Closure(p)));
         }
         for (bb, ix, name) in out.patches {
             let cid = *self
                 .out
                 .fn_index
-                .get(&name)
+                .get(name.as_str())
                 .ok_or_else(|| Diagnostic::new(Code::E108, "closure target lost"))?;
             match &mut self.out.functions[out.id].blocks[bb].instrs[ix] {
                 Instr::ClosureNew { func, .. } => *func = cid,
@@ -178,14 +186,15 @@ impl Lower {
         Ok(())
     }
 
-    fn bodies_parallel(&mut self, m: &A::Module, jobs: usize) -> Result<(), Diagnostic> {
-        let mut queue: Vec<(usize, BodySrc<'_>)> = Vec::new();
+    fn bodies_parallel(&mut self, m: &'x A::Module, jobs: usize) -> Result<(), Diagnostic> {
+        let mut queue: Vec<(usize, BodySrc<'x>)> = Vec::new();
         let mut implicit_super: BTreeMap<usize, usize> = BTreeMap::new();
         self.propagate_init_throws(m);
-        for decl in &m.decls {
+        self.collect_statics(m);
+        for decl in m.decls.iter() {
             match &decl.node {
                 A::Decl::Fn(f) => {
-                    let id = self.out.fn_index[&f.name];
+                    let id = self.out.fn_index[&*f.name];
                     queue.push((id, BodySrc::Fn(f)));
                 }
                 A::Decl::Class { name, members, .. } | A::Decl::Struct { name, members, .. } => {
@@ -193,22 +202,22 @@ impl Lower {
                         match &mem.node {
                             A::ClassMember::Method(f) => {
                                 let q = format!("{}.{}", name, f.name);
-                                queue.push((self.out.fn_index[&q], BodySrc::Fn(f)));
+                                queue.push((self.out.fn_index[q.as_str()], BodySrc::Fn(f)));
                             }
                             A::ClassMember::Init { params, body } => {
                                 let q = format!("{name}.init");
-                                let id = self.out.fn_index[&q];
+                                let id = self.out.fn_index[q.as_str()];
                                 self.plan_super(m, name, body, mem.span, id, &mut implicit_super);
                                 queue.push((id, BodySrc::Init(params.as_slice(), body)));
                             }
                             A::ClassMember::Deinit(body) => {
                                 let q = format!("{name}.deinit");
-                                queue.push((self.out.fn_index[&q], BodySrc::Bare(&[], body)));
+                                queue.push((self.out.fn_index[q.as_str()], BodySrc::Bare(&[], body)));
                             }
                             A::ClassMember::OnReload { params, body } => {
                                 let q = format!("{name}.onReload");
                                 queue.push((
-                                    self.out.fn_index[&q],
+                                    self.out.fn_index[q.as_str()],
                                     BodySrc::Bare(params.as_slice(), body),
                                 ));
                             }
@@ -225,7 +234,7 @@ impl Lower {
                     for mem in members {
                         if let A::ClassMember::Method(f) = &mem.node {
                             let q = format!("__ext_{tname}__{}", f.name);
-                            if let Some(id) = self.out.fn_index.get(&q).copied() {
+                            if let Some(id) = self.out.fn_index.get(q.as_str()).copied() {
                                 queue.push((id, BodySrc::Fn(f)));
                             }
                         }
@@ -235,8 +244,8 @@ impl Lower {
             }
         }
         while !queue.is_empty() {
-            let level: Vec<(usize, BodySrc)> = std::mem::take(&mut queue);
-            let outputs: Vec<BodyOut> = crate::parallel::with_pool(jobs, || {
+            let level: Vec<(usize, BodySrc<'x>)> = std::mem::take(&mut queue);
+            let outputs: Vec<BodyOut<'x>> = crate::parallel::with_pool(jobs, || {
                 let s = Shared {
                     module: &self.out,
                     defaults: &self.defaults,
@@ -254,6 +263,7 @@ impl Lower {
                     explicit_std_collections: self.explicit_std_collections,
                     macro_fns: &self.macro_fns,
                     variant_all: &self.variant_all,
+                    static_alloc: &self.static_alloc,
                 };
                 level
                     .into_par_iter()

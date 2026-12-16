@@ -1,7 +1,9 @@
-use super::common::*;
-use super::collections::*;
+#[cfg(not(feature = "freestanding"))]
+pub mod host_items {
+use super::super::common::*;
+use super::super::collections::*;
 #[cfg(test)]
-use super::io::*;
+use super::super::io::*;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_string_from_utf8(ptr: *const u8, len: usize) -> *mut u8 {
@@ -158,7 +160,7 @@ pub unsafe extern "C" fn rnx_any_to_str(any: u64) -> *mut u8 {
                     payload as *mut u8
                 }
             }
-            _ => alloc_str(&super::pretty::pretty_any_plain(any)),
+            _ => alloc_str(&super::super::pretty::pretty_any_plain(any)),
         }
     }
 }
@@ -757,3 +759,425 @@ mod release_str_tests {
         }
     }
 }
+}
+
+#[cfg(not(feature = "freestanding"))]
+pub use host_items::*;
+
+#[cfg(feature = "freestanding")]
+pub mod freestanding_floor {
+    use super::super::collections::{rnx_any_tag, rnx_any_unbox, rnx_array_new, rnx_array_push};
+    use super::super::common::*;
+    use alloc::string::{String, ToString};
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_any_to_str(any: u64) -> *mut u8 {
+        unsafe {
+            let payload = rnx_any_unbox(any);
+            match rnx_any_tag(any) {
+                t if t == TAG_INT as u64 => rnx_int_to_str(payload as i64),
+                t if t == TAG_UINT as u64 => rnx_uint_to_str(payload),
+                t if t == TAG_BOOL as u64 => rnx_bool_to_str(payload as i64),
+                t if t == TAG_FLOAT as u64 => rnx_float_to_str(payload),
+                t if t == TAG_STR as u64 => {
+                    if payload == 0 {
+                        alloc_str("null")
+                    } else {
+                        rnx_retain(payload as *mut u8);
+                        payload as *mut u8
+                    }
+                }
+                _ => alloc_str(&super::super::pretty::pretty_any_plain(any)),
+            }
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_release_str(ptr: *mut u8) {
+        if ptr.is_null() {
+            return;
+        }
+        unsafe {
+            let len = str_len(ptr);
+            rnx_release(ptr, str_body_size(len), None);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_str_free(ptr: *mut u8) {
+        if ptr.is_null() {
+            return;
+        }
+        unsafe {
+            rnx_free(ptr, str_body_size(str_len(ptr)));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_data(s: *const u8) -> *const u8 {
+        if s.is_null() {
+            return core::ptr::null();
+        }
+        unsafe { s.add(STR_HEADER) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_eq(a: *const u8, b: *const u8) -> bool {
+        if a == b {
+            return true;
+        }
+        unsafe {
+            if a.is_null() || b.is_null() {
+                return false;
+            }
+            let (la, lb) = (str_len(a), str_len(b));
+            if la != lb {
+                return false;
+            }
+            if la == 0 {
+                return true;
+            }
+            libc_memcmp(a.add(STR_HEADER), b.add(STR_HEADER), la) == 0
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_cmp(a: *const u8, b: *const u8) -> i64 {
+        if a == b {
+            return 0;
+        }
+        unsafe {
+            if a.is_null() {
+                return -1;
+            }
+            if b.is_null() {
+                return 1;
+            }
+            let (la, lb) = (str_len(a), str_len(b));
+            let prefix = libc_memcmp(a.add(STR_HEADER), b.add(STR_HEADER), la.min(lb));
+            if prefix != 0 {
+                return prefix as i64;
+            }
+            if la == lb {
+                return 0;
+            }
+            if la < lb {
+                return -1;
+            }
+            1
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_len(s: *const u8) -> i64 {
+        str_chars(s) as i64
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_index_of(s: *const u8, needle: *const u8) -> i64 {
+        let hay = str_bytes(s);
+        let nd = str_bytes(needle);
+        if nd.is_empty() {
+            return 0;
+        }
+        let text = unsafe { core::str::from_utf8_unchecked(hay) };
+        let pat = core::str::from_utf8(nd).unwrap_or("");
+        match text.find(pat) {
+            Some(byte) => {
+                if str_ascii(s) {
+                    byte as i64
+                } else {
+                    text[..byte].chars().count() as i64
+                }
+            }
+            None => -1,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_index_of_from(s: *const u8, needle: *const u8, from: i64) -> i64 {
+        let hay = str_bytes(s);
+        let ascii = str_ascii(s);
+        let total = if ascii { hay.len() as i64 } else { str_chars(s) as i64 };
+        let start = from.clamp(0, total);
+        let nd = str_bytes(needle);
+        if nd.is_empty() {
+            return start;
+        }
+        let text = unsafe { core::str::from_utf8_unchecked(hay) };
+        let pat = core::str::from_utf8(nd).unwrap_or("");
+        if ascii {
+            let su = start as usize;
+            match text[su..].find(pat) {
+                Some(rel) => start + rel as i64,
+                None => -1,
+            }
+        } else {
+            let mut byte_off = text.len();
+            let mut ci = 0usize;
+            for (b, _) in text.char_indices() {
+                if ci == start as usize {
+                    byte_off = b;
+                    break;
+                }
+                ci += 1;
+            }
+            match text[byte_off..].find(pat) {
+                Some(rel) => start + text[byte_off..byte_off + rel].chars().count() as i64,
+                None => -1,
+            }
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_char_code_at(s: *const u8, index: i64) -> i64 {
+        if index < 0 {
+            return -1;
+        }
+        let bytes = str_bytes(s);
+        if str_ascii(s) {
+            return bytes.get(index as usize).map(|b| *b as i64).unwrap_or(-1);
+        }
+        String::from_utf8_lossy(bytes)
+            .chars()
+            .nth(index as usize)
+            .map(|c| c as i64)
+            .unwrap_or(-1)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_from_utf8(ptr: *const u8, len: usize) -> *mut u8 {
+        if ptr.is_null() {
+            return alloc_str("");
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+        alloc_str(&String::from_utf8_lossy(bytes))
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_from_cstr(s: *const u8) -> *mut u8 {
+        if s.is_null() {
+            return str_alloc(0);
+        }
+        let mut len = 0usize;
+        unsafe {
+            while *s.add(len) != 0 {
+                len += 1;
+            }
+            let out = str_alloc(len);
+            if out.is_null() {
+                return out;
+            }
+            core::ptr::copy_nonoverlapping(s, out.add(STR_HEADER), len);
+            out.add(STR_HEADER + len).write(0);
+            out
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_concat(a: *const u8, b: *const u8) -> *mut u8 {
+        unsafe {
+            let (la, lb) = (str_len(a), str_len(b));
+            let out = str_alloc(la.wrapping_add(lb));
+            if out.is_null() {
+                return out;
+            }
+            let dst = out.add(STR_HEADER);
+            if la > 0 {
+                core::ptr::copy_nonoverlapping(a.add(STR_HEADER), dst, la);
+            }
+            if lb > 0 {
+                core::ptr::copy_nonoverlapping(b.add(STR_HEADER), dst.add(la), lb);
+            }
+            dst.add(la.wrapping_add(lb)).write(0);
+            out
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_float_to_str(bits: u64) -> *mut u8 {
+        let mut text = String::new();
+        fmt_float_into(f64::from_bits(bits), &mut text);
+        let bytes = text.as_bytes();
+        let out = str_alloc(bytes.len());
+        if out.is_null() {
+            return out;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(STR_HEADER), bytes.len());
+            out.add(STR_HEADER).add(bytes.len()).write(0);
+            out
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_bool_to_str(val: i64) -> *mut u8 {
+        if val != 0 {
+            alloc_str("true")
+        } else {
+            alloc_str("false")
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_int_to_str(val: i64) -> *mut u8 {
+        let text = val.to_string();
+        let bytes = text.as_bytes();
+        let out = str_alloc(bytes.len());
+        if out.is_null() {
+            return out;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(STR_HEADER), bytes.len());
+            out.add(STR_HEADER).add(bytes.len()).write(0);
+            out
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_uint_to_str(val: u64) -> *mut u8 {
+        let text = val.to_string();
+        let bytes = text.as_bytes();
+        let out = str_alloc(bytes.len());
+        if out.is_null() {
+            return out;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(STR_HEADER), bytes.len());
+            out.add(STR_HEADER).add(bytes.len()).write(0);
+            out
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_slice(s: *const u8, start: i64, end: i64) -> *mut u8 {
+        let bytes = str_bytes(s);
+        let ascii = str_ascii(s);
+        let total = if ascii { bytes.len() as i64 } else { str_chars(s) as i64 };
+        let lo = start.clamp(0, total) as usize;
+        let hi = end.clamp(0, total) as usize;
+        if lo >= hi {
+            return alloc_str("");
+        }
+        if ascii {
+            let text = unsafe { core::str::from_utf8_unchecked(&bytes[lo..hi]) };
+            return alloc_str(text);
+        }
+        let text = unsafe { core::str::from_utf8_unchecked(bytes) };
+        let mut start_b = text.len();
+        let mut end_b = text.len();
+        let mut ci = 0usize;
+        for (b, _) in text.char_indices() {
+            if ci == lo {
+                start_b = b;
+            }
+            if ci == hi {
+                end_b = b;
+                break;
+            }
+            ci += 1;
+        }
+        if ci < hi {
+            end_b = text.len();
+        }
+        if start_b > end_b {
+            start_b = end_b;
+        }
+        alloc_str(&text[start_b..end_b])
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_split(s: *const u8, needle: *const u8) -> *mut u8 {
+        unsafe {
+            let text = core::str::from_utf8_unchecked(str_bytes(s));
+            let nd_s = core::str::from_utf8_unchecked(str_bytes(needle));
+            let out = rnx_array_new(0, 8);
+            if out.is_null() {
+                return out;
+            }
+            if nd_s.is_empty() {
+                let mut buf = [0u8; 4];
+                for c in text.chars() {
+                    let part = alloc_str(c.encode_utf8(&mut buf));
+                    rnx_array_push(out, part as u64, 8);
+                }
+                return out;
+            }
+            let mut start = 0usize;
+            for (i, _) in text.match_indices(nd_s) {
+                let part = str_from_bytes(&text.as_bytes()[start..i]);
+                rnx_array_push(out, part as u64, 8);
+                start = i + nd_s.len();
+            }
+            let part = str_from_bytes(&text.as_bytes()[start..]);
+            rnx_array_push(out, part as u64, 8);
+            out
+        }
+    }
+
+    pub(crate) fn str_from_bytes(bytes: &[u8]) -> *mut u8 {
+        let out = str_alloc(bytes.len());
+        if out.is_null() {
+            return out;
+        }
+        unsafe {
+            if !bytes.is_empty() {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(STR_HEADER), bytes.len());
+            }
+            out.add(STR_HEADER + bytes.len()).write(0);
+        }
+        out
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_trim(s: *const u8) -> *mut u8 {
+        let text = unsafe { core::str::from_utf8_unchecked(str_bytes(s)) };
+        alloc_str(text.trim())
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_string_from_char_code(code: i64) -> *mut u8 {
+        if code < 0 {
+            return alloc_str("");
+        }
+        match char::from_u32(code as u32) {
+            Some(c) => {
+                let mut buf = [0u8; 4];
+                alloc_str(c.encode_utf8(&mut buf))
+            }
+            None => alloc_str(""),
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_eq_any_str(any: u64, s: *const u8) -> u64 {
+        unsafe {
+            if rnx_any_tag(any) != TAG_STR as u64 {
+                return 0;
+            }
+            let payload = rnx_any_unbox(any) as *const u8;
+            rnx_string_eq(payload, s) as u64
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_eq_any(a: u64, b: u64) -> u64 {
+        unsafe {
+            let (ta, tb) = (rnx_any_tag(a), rnx_any_tag(b));
+            if ta != tb {
+                return 0;
+            }
+            let (pa, pb) = (rnx_any_unbox(a), rnx_any_unbox(b));
+            match ta as u32 {
+                TAG_INT => (pa as i64 == pb as i64) as u64,
+                TAG_BOOL => ((pa != 0) == (pb != 0)) as u64,
+                TAG_FLOAT => (f64::from_bits(pa) == f64::from_bits(pb)) as u64,
+                TAG_STR => rnx_string_eq(pa as *const u8, pb as *const u8) as u64,
+                _ => (pa == pb) as u64,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "freestanding")]
+pub use freestanding_floor::*;

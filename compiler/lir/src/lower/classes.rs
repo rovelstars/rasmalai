@@ -1,16 +1,16 @@
 use super::*;
 
-impl Lower {
+impl<'x> Lower<'x> {
     pub(super) fn link_parents(&mut self, m: &A::Module) -> Result<(), Diagnostic> {
         let mut edges: Vec<(usize, String, Span)> = Vec::new();
-        for decl in &m.decls {
+        for decl in m.decls.iter() {
             if let A::Decl::Class {
                 name,
                 extends: Some(t),
                 ..
             } = &decl.node
             {
-                let Some(ci) = self.out.class_index.get(name).copied() else {
+                let Some(ci) = self.out.class_index.get(&**name).copied() else {
                     continue;
                 };
                 let base = t
@@ -152,15 +152,15 @@ impl Lower {
         let mut merged = Vec::new();
         for a in chain {
             let aname = self.out.classes[a].name.clone();
-            if let Some(ds) = self.defaults.get(&aname).cloned() {
+            if let Some(ds) = self.defaults.get(&*aname).cloned() {
                 merged.extend(ds);
             }
         }
-        if let Some(own) = self.defaults.remove(&child_name) {
+        if let Some(own) = self.defaults.remove(&*child_name) {
             merged.extend(own);
         }
         if !merged.is_empty() {
-            self.defaults.insert(child_name, merged);
+            self.defaults.insert(child_name.to_string(), merged);
         }
         self.out.classes[ci].parent = Some(bi);
     }
@@ -188,7 +188,7 @@ impl Lower {
 
     pub(super) fn link_members(&mut self, m: &A::Module) -> Result<(), Diagnostic> {
         let mut member_spans: BTreeMap<(String, String), Span> = BTreeMap::new();
-        for decl in &m.decls {
+        for decl in m.decls.iter() {
             let (cname, members) = match &decl.node {
                 A::Decl::Class { name, members, .. } | A::Decl::Struct { name, members, .. } => {
                     (name.clone(), members)
@@ -197,7 +197,7 @@ impl Lower {
             };
             for mem in members {
                 if let A::ClassMember::Method(f) = &mem.node {
-                    member_spans.insert((cname.clone(), f.name.clone()), mem.span);
+                    member_spans.insert((cname.to_string(), f.name.to_string()), mem.span);
                 }
             }
         }
@@ -208,17 +208,24 @@ impl Lower {
                 continue;
             };
             let child_name = self.out.classes[ci].name.clone();
-            let parent_methods = self.out.classes[pi].methods.clone();
+            let parent_methods: Vec<(std::sync::Arc<str>, crate::instr::MethodRef)> = self.out.classes[pi]
+                .methods
+                .iter()
+                .map(|(n, r)| (n.clone(), r.clone()))
+                .collect();
             for (mname, mr) in parent_methods {
                 if mr.private {
                     continue;
                 }
                 if let Some(existing) = self.out.classes[ci].methods.get(&mname).cloned() {
-                    let want = self.out.functions[mr.id].clone();
-                    let want_params = want.sig_params.get(1..).unwrap_or(&[]).to_vec();
-                    if !self.method_sigs_match(existing.id, &want_params, &want.ret) {
+                    let matched = {
+                        let want = &self.out.functions[mr.id];
+                        let want_params = want.sig_params.get(1..).unwrap_or(&[]);
+                        self.method_sigs_match(existing.id, want_params, &want.ret)
+                    };
+                    if !matched {
                         let span = member_spans
-                            .get(&(child_name.clone(), mname.clone()))
+                            .get(&(child_name.to_string(), mname.to_string()))
                             .copied()
                             .unwrap_or(crate::instr::UNKNOWN_SPAN);
                         self.diags.push(Lower::derr(
@@ -233,8 +240,8 @@ impl Lower {
                     self.out.classes[ci].methods.insert(mname, mr);
                 }
             }
-            let parent_ifaces = self.out.classes[pi].ifaces.clone();
-            for ii in parent_ifaces {
+            for k in 0..self.out.classes[pi].ifaces.len() {
+                let ii = self.out.classes[pi].ifaces[k];
                 if !self.out.classes[ci].ifaces.contains(&ii) {
                     self.out.classes[ci].ifaces.push(ii);
                 }
@@ -249,14 +256,14 @@ impl Lower {
     pub(super) fn class_desc(
         &mut self,
         name: &str,
-        type_params: &[String],
-        members: &[A::Spanned<A::ClassMember>],
+        type_params: &[std::sync::Arc<str>],
+        members: &'x [A::Spanned<A::ClassMember>],
         is_struct: bool,
     ) -> Result<(), Diagnostic> {
         let mut desc = ClassDesc {
-            name: name.to_string(),
+            name: Arc::from(name),
             is_struct,
-            type_params: type_params.to_vec(),
+            type_params: type_params.iter().map(|t| t.clone()).collect(),
             fields: Vec::new(),
             field_index: BTreeMap::new(),
             methods: BTreeMap::new(),
@@ -270,7 +277,7 @@ impl Lower {
                 desc.field_index.insert(f.name.clone(), desc.fields.len());
                 let fty = match f.ty.as_ref() {
                     Some(t) if is_type_param(type_params, t) => LirType::Any,
-                    Some(t) => erase_tparams(resolve_ty(&self.out, t), type_params, &[]),
+                    Some(t) => erase_tparams(resolve_ty(&self.out, t), type_params, &[] as &[String]),
                     None => LirType::Any,
                 };
                 if let Some(t) = f.ty.as_ref() {
@@ -290,7 +297,7 @@ impl Lower {
                     name: f.name.clone(),
                     ty: fty,
                     private: f.access == A::Access::Private,
-                    owner: name.to_string(),
+                    owner: Arc::from(name),
                 });
                 if let Some(t) = f.ty.as_ref() {
                     if !t.args.is_empty() && t.fn_sig.is_none() && t.tuple.is_empty() {
@@ -301,7 +308,7 @@ impl Lower {
                                 if is_type_param(type_params, a) {
                                     LirType::Any
                                 } else {
-                                    erase_tparams(resolve_ty(&self.out, a), type_params, &[])
+                                    erase_tparams(resolve_ty(&self.out, a), type_params, &[] as &[String])
                                 }
                             })
                             .collect();
@@ -312,13 +319,13 @@ impl Lower {
                     self.defaults
                         .entry(name.to_string())
                         .or_default()
-                        .push((f.name.clone(), v.clone()));
+                        .push((f.name.to_string(), v));
                 }
             }
         }
         self.out
             .class_index
-            .insert(name.to_string(), self.out.classes.len());
+            .insert(Arc::from(name), self.out.classes.len());
         self.out.classes.push(desc);
         Ok(())
     }
@@ -335,7 +342,7 @@ impl Lower {
             );
         }
         let mut desc = ClassDesc {
-            name: name.to_string(),
+            name: Arc::from(name),
             is_struct: true,
             type_params: Vec::new(),
             fields: Vec::new(),
@@ -352,12 +359,12 @@ impl Lower {
                 name: f.name.clone(),
                 ty: resolve_ty(&self.out, &f.ty),
                 private: false,
-                owner: name.to_string(),
+                owner: Arc::from(name),
             });
         }
         self.out
             .class_index
-            .insert(name.to_string(), self.out.classes.len());
+            .insert(Arc::from(name), self.out.classes.len());
         self.out.classes.push(desc);
         Ok(())
     }
@@ -365,7 +372,7 @@ impl Lower {
     pub(super) fn enum_desc(
         &mut self,
         name: &str,
-        type_params: &[String],
+        type_params: &[std::sync::Arc<str>],
         members: &[A::EnumMember],
         span: Span,
     ) -> Result<(), Diagnostic> {
@@ -375,13 +382,13 @@ impl Lower {
             );
         }
         let mut desc = EnumDesc {
-            name: name.to_string(),
+            name: Arc::from(name),
             variants: Vec::new(),
             variant_index: BTreeMap::new(),
             dtor: None,
         };
         for m in members {
-            if desc.variant_index.contains_key(&m.name) {
+            if desc.variant_index.contains_key(&*m.name) {
                 return Err(Diagnostic::new(
                     Code::E108,
                     format!("duplicate variant `{}.{}`", name, m.name),
@@ -393,7 +400,7 @@ impl Lower {
                 if t.fn_sig.is_none()
                     && t.args.is_empty()
                     && t.path.len() == 1
-                    && type_params.contains(&t.path[0])
+                    && type_params.iter().any(|p| p == &t.path[0])
                 {
                     payload.push(LirType::Any);
                 } else {
@@ -404,12 +411,12 @@ impl Lower {
                 .insert(m.name.clone(), desc.variants.len());
             desc.variants.push(VariantDesc {
                 name: m.name.clone(),
-                payload,
+                payload: Arc::from(payload),
             });
         }
         self.out
             .enum_index
-            .insert(name.to_string(), self.out.enums.len());
+            .insert(Arc::from(name), self.out.enums.len());
         self.out.enums.push(desc);
         Ok(())
     }
@@ -417,7 +424,7 @@ impl Lower {
     pub(super) fn record_params(
         &mut self,
         qname: &str,
-        params: &[A::Param],
+        params: &'x [A::Param],
     ) -> Result<(), Diagnostic> {
         let mut seen_default = false;
         let mut info = Vec::with_capacity(params.len());
@@ -434,14 +441,14 @@ impl Lower {
                 )
                 .with_span(p.span));
             }
-            info.push((p.name.clone(), p.default.clone()));
+            info.push((p.name.to_string(), p.default.as_ref()));
         }
         self.param_info.insert(qname.to_string(), info);
         let tys = params
             .iter()
             .map(|p| {
                 (
-                    p.name.clone(),
+                    p.name.to_string(),
                     p.ty.clone().unwrap_or_else(|| A::Type::named("Any")),
                 )
             })

@@ -107,6 +107,23 @@ fn jit_overwrite_releases_old() {
 }
 
 #[test]
+fn jit_loop_carried_overwrite_no_leak() {
+    let dir = scratch_dir("loopoverwrite");
+    let main = dir.join("main.rnx");
+    std::fs::write(
+        &main,
+        "import { liveCount } from \"@std/testing\";\nclass P { let x: Int; init(x: Int) { this.x = x; } }\nfn Main(): Int { let fails = 0; let b0 = liveCount(); let p = new P(0); let i = 0; while i < 500 { p = new P(i); i = i + 1; } if liveCount() - b0 > 3 || p.x != 499 { fails = fails + 1; } let b1 = liveCount(); let s = \"a\"; let j = 0; while j < 500 { s = \"v\" + \"x\"; j = j + 1; } if liveCount() - b1 > 3 || s.length() != 2 { fails = fails + 1; } let b2 = liveCount(); let arr: Array<Int> = [0]; let k = 0; while k < 500 { arr = [k, k + 1]; k = k + 1; } if liveCount() - b2 > 3 || arr[0] != 499 { fails = fails + 1; } return fails; }\n",
+    )
+    .unwrap();
+    let g = frontend::modules::ModuleGraph::build(&main).unwrap();
+    let mut m = g.resolve().unwrap();
+    assert!(frontend::desugar::desugar(&mut m).is_empty());
+    let lir = lir::lower::lower(&m).unwrap_or_else(|e| panic!("{e}"));
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 0);
+}
+
+#[test]
 fn jit_recursive_release() {
     let lir = jit_of("class B { let v: Int; init(v: Int) { this.v = v; } } class A { let b: B; init(b: B) { this.b = b; } fn sum(): Int { return this.b.v + 1; } } fn Main(): Int { let a = new A(new B(41)); return a.sum(); }");
     let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
@@ -441,4 +458,29 @@ fn jit_int_div_mod_match_interpreter() {
     assert_eq!(jit.call("R", &[-7, 3]).unwrap(), -1);
     assert_eq!(jit.call("MinNeg1Div", &[]).unwrap(), i64::MIN);
     assert_eq!(jit.call("MinNeg1Mod", &[]).unwrap(), 0);
+}
+
+#[test]
+fn jit_local_arc_ops_execute_plain_retain_release() {
+    use lir::instr::Instr;
+    let mut lir = jit_of("class Point { let x: Int; let y: Int; init(x: Int, y: Int) { this.x = x; this.y = y; } } fn Main(): Int { let a = new Point(1, 2); let b = new Point(3, 4); b = a; return b.x + b.y; }");
+    let mut flagged = 0usize;
+    for f in &mut lir.functions {
+        for block in &mut f.blocks {
+            for ins in &mut block.instrs {
+                match ins {
+                    Instr::Retain { local, .. }
+                    | Instr::Release { local, .. }
+                    | Instr::ReleaseAs { local, .. } => {
+                        *local = true;
+                        flagged += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(flagged > 0, "lowered module has no arc ops to flag");
+    let mut jit = Jit::compile(&lir).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.call("Main", &[]).unwrap(), 3);
 }

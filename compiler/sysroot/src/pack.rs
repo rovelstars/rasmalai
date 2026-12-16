@@ -4,6 +4,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const MANIFEST_FILE: &str = "sysroot.json";
@@ -103,14 +104,26 @@ pub fn validate_rel_path(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+const HASH_BUF_BYTES: usize = 64 * 1024;
+
 pub fn file_sha256(path: &Path) -> Result<String, PackError> {
-    let bytes = std::fs::read(path).map_err(|e| {
+    let cant_read = |e: std::io::Error| {
         PackError::new(
             path.parent().unwrap_or(path),
             format!("cannot read `{}`: {e}", path.display()),
         )
-    })?;
-    Ok(format!("{DIGEST_PREFIX}{}", hex(&Sha256::digest(&bytes))))
+    };
+    let mut input = std::fs::File::open(path).map_err(cant_read)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
+    loop {
+        let read = input.read(&mut buf).map_err(cant_read)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(format!("{DIGEST_PREFIX}{}", hex(&hasher.finalize())))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -175,8 +188,28 @@ impl Pack {
         })
     }
 
+    pub fn computed_digest(&self) -> Result<String, PackError> {
+        digest_with_manifest(&self.root, &self.manifest)
+    }
+
     pub fn verify_integrity(&self) -> Result<(), PackError> {
-        let computed = digest(&self.root)?;
+        if let Some(want) = self.manifest.runtime.sha256.as_deref() {
+            let runtime = resolve_link_path(
+                &self.root,
+                &self.target.triple,
+                &self.manifest.link.search,
+                &self.manifest.runtime.file,
+            )?;
+            let got = file_sha256(&runtime)?;
+            if got != want {
+                return Err(PackError::at(
+                    &self.root,
+                    &self.manifest.runtime.file,
+                    format!("runtime sha256 {got} does not match the manifest ({want})"),
+                ));
+            }
+        }
+        let computed = self.computed_digest()?;
         if computed != self.manifest.integrity.digest {
             return Err(PackError::new(
                 &self.root,
@@ -689,17 +722,7 @@ fn validate_tree(dir: &Path, manifest: &PackManifest) -> Result<(), PackError> {
     {
         resolve_link_path(dir, &manifest.target, &manifest.link.search, rel)?;
     }
-    let runtime = resolve_link_path(dir, &manifest.target, &manifest.link.search, &manifest.runtime.file)?;
-    if let Some(want) = manifest.runtime.sha256.as_deref() {
-        let got = file_sha256(&runtime)?;
-        if got != want {
-            return Err(PackError::at(
-                dir,
-                &manifest.runtime.file,
-                format!("runtime sha256 {got} does not match the manifest ({want})"),
-            ));
-        }
-    }
+    resolve_link_path(dir, &manifest.target, &manifest.link.search, &manifest.runtime.file)?;
     Ok(())
 }
 
@@ -777,9 +800,61 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), PackError>
     Ok(())
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DigestKey {
+    canonical: PathBuf,
+    manifest_modified: std::time::SystemTime,
+    manifest_len: u64,
+    stamp: crate::Stamp,
+}
+
+static DIGEST_MEMO: std::sync::Mutex<BTreeMap<DigestKey, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn digest_key(dir: &Path) -> DigestKey {
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let (manifest_modified, manifest_len) = std::fs::symlink_metadata(dir.join(MANIFEST_FILE))
+        .map(|meta| {
+            (
+                meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                meta.len(),
+            )
+        })
+        .unwrap_or((std::time::SystemTime::UNIX_EPOCH, 0));
+    DigestKey {
+        canonical,
+        manifest_modified,
+        manifest_len,
+        stamp: crate::sysroot_stamp(dir),
+    }
+}
+
 pub fn digest(dir: &Path) -> Result<String, PackError> {
     let manifest = read_manifest(dir)?;
-    let canonical = canonical_manifest(dir, &manifest)?;
+    digest_with_manifest(dir, &manifest)
+}
+
+fn digest_with_manifest(dir: &Path, manifest: &PackManifest) -> Result<String, PackError> {
+    let key = digest_key(dir);
+    {
+        let memo = DIGEST_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = memo.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let computed = compute_digest(dir, manifest)?;
+    {
+        let mut memo = DIGEST_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        if memo.len() >= 64 {
+            memo.clear();
+        }
+        memo.insert(key, computed.clone());
+    }
+    Ok(computed)
+}
+
+fn compute_digest(dir: &Path, manifest: &PackManifest) -> Result<String, PackError> {
+    let canonical = canonical_manifest(dir, manifest)?;
     let mut hasher = Sha256::new();
     hasher.update(DIGEST_DOMAIN);
     hasher.update((canonical.len() as u64).to_le_bytes());
@@ -789,13 +864,21 @@ pub fn digest(dir: &Path) -> Result<String, PackError> {
         .filter(|rel| rel != MANIFEST_FILE)
         .collect();
     hasher.update((files.len() as u64).to_le_bytes());
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
     for rel in &files {
-        let bytes = std::fs::read(dir.join(rel))
-            .map_err(|e| PackError::at(dir, rel, format!("cannot read: {e}")))?;
+        let cant_read = |e: std::io::Error| PackError::at(dir, rel, format!("cannot read: {e}"));
+        let mut input = std::fs::File::open(dir.join(rel)).map_err(cant_read)?;
+        let len = input.metadata().map_err(cant_read)?.len();
         hasher.update((rel.len() as u64).to_le_bytes());
         hasher.update(rel.as_bytes());
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+        hasher.update(&len.to_le_bytes());
+        loop {
+            let read = input.read(&mut buf).map_err(cant_read)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buf[..read]);
+        }
     }
     Ok(format!("{DIGEST_PREFIX}{}", hex(&hasher.finalize())))
 }
@@ -996,6 +1079,33 @@ mod tests {
     }
 
     #[test]
+    fn structural_load_ignores_payload_bytes_until_verify() {
+        let fixture = write_pack("structural", "x86_64-unknown-linux-musl");
+        let libc = fixture
+            .dir
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-unknown-linux-musl")
+            .join("lib")
+            .join("libc.a");
+        let mut bytes = fs::read(&libc).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&libc, &bytes).unwrap();
+        let pack = Pack::load_structural(&fixture.dir).unwrap();
+        assert_eq!(pack.target().triple, "x86_64-unknown-linux-musl");
+        let err = pack.verify_integrity().unwrap_err();
+        assert!(
+            err.to_string().contains("integrity digest mismatch"),
+            "{err}"
+        );
+        assert_ne!(
+            digest(&fixture.dir).unwrap(),
+            pack.manifest.integrity.digest
+        );
+        assert!(Pack::load(&fixture.dir).is_err());
+    }
+
+    #[test]
     fn manifest_paths_must_be_relative_and_normalized() {
         for (tag, search) in [
             ("absolute", "[\"/usr/lib\"]"),
@@ -1093,6 +1203,50 @@ mod tests {
         fs::write(&runtime, b"swapped").unwrap();
         let err = Pack::load(&fixture.dir).unwrap_err();
         assert!(err.to_string().contains("runtime sha256"), "{err}");
+    }
+
+    #[test]
+    fn streaming_digests_match_one_shot() {
+        let fixture = write_pack("streaming", "x86_64-unknown-linux-musl");
+        let crt = fixture
+            .dir
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-unknown-linux-musl")
+            .join("lib")
+            .join("crt1.o");
+        let big: Vec<u8> = (0..200_001usize).map(|i| (i % 251) as u8).collect();
+        fs::write(&crt, &big).unwrap();
+        assert_eq!(
+            file_sha256(&crt).unwrap(),
+            format!("{DIGEST_PREFIX}{}", hex(&Sha256::digest(&big)))
+        );
+        seal(&fixture.dir, "x86_64-unknown-linux-musl");
+        let manifest = read_manifest(&fixture.dir).unwrap();
+        let canonical = canonical_manifest(&fixture.dir, &manifest).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(DIGEST_DOMAIN);
+        hasher.update((canonical.len() as u64).to_le_bytes());
+        hasher.update(&canonical);
+        let files: Vec<String> = pack_files(&fixture.dir)
+            .unwrap()
+            .into_iter()
+            .filter(|rel| rel != MANIFEST_FILE)
+            .collect();
+        hasher.update((files.len() as u64).to_le_bytes());
+        for rel in &files {
+            let bytes = fs::read(fixture.dir.join(rel)).unwrap();
+            hasher.update((rel.len() as u64).to_le_bytes());
+            hasher.update(rel.as_bytes());
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+        let expected = format!("{DIGEST_PREFIX}{}", hex(&hasher.finalize()));
+        assert_eq!(digest(&fixture.dir).unwrap(), expected);
+        assert_eq!(
+            Pack::load(&fixture.dir).unwrap().manifest.integrity.digest,
+            expected
+        );
     }
 
     #[test]

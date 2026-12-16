@@ -53,7 +53,7 @@ fn run_artifact(artifact: &Path, pkg_root: &Path, verbose: bool, quiet: bool, fi
     let package = frontend::project::load_manifest(pkg_root)
         .ok()
         .flatten()
-        .and_then(|m| m.project.map(|p| p.name))
+        .and_then(|m| m.project.map(|p| p.name.clone()))
         .or_else(|| pkg_root.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "package".to_string());
     let theme = diagnostics::theme::AuraTheme::active();
@@ -307,6 +307,8 @@ fn build_harness(
     quiet: bool,
 ) -> Result<PathBuf, String> {
     let mut build = std::process::Command::new(exe);
+    build.env(cli::test_runner::CHILD_WORKER_ENV, "1");
+    build.env_remove(cli::test_runner::CHILD_WORKER_CONFIG_ENV);
     build
         .arg("build")
         .arg("--release")

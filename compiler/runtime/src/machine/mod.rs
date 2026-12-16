@@ -23,6 +23,7 @@ pub struct Machine<'a> {
     pub arrays: ArrayTable,
     pub maps: MapTable,
     pub gmaps: GenericMapTable,
+    pub statics: Vec<Value>,
     pub output: Vec<String>,
     pub error_span: Option<Span>,
     pub error_func: Option<String>,
@@ -39,7 +40,8 @@ pub struct Machine<'a> {
     locals_pool: Vec<Vec<Value>>,
     owned_pool: Vec<BTreeSet<Local>>,
     ever_owned_pool: Vec<BTreeSet<Local>>,
-    defers_pool: Vec<Vec<Vec<Instr>>>,
+    defers_pool: Vec<Vec<std::sync::Arc<[Instr]>>>,
+    lit_strs: std::collections::BTreeMap<usize, std::sync::Arc<str>>,
 }
 
 fn term_span(term: &Terminator) -> Option<Span> {
@@ -74,7 +76,7 @@ fn heap_alias(a: &Value, b: &Value) -> bool {
 struct Frame {
     func: usize,
     locals: Vec<Value>,
-    defers: Vec<Vec<Instr>>,
+    defers: Vec<std::sync::Arc<[Instr]>>,
     bb: BlockId,
     owned: BTreeSet<Local>,
     ever_owned: BTreeSet<Local>,
@@ -86,14 +88,105 @@ mod builtin;
 mod builtin_json;
 mod exec;
 
+#[cfg(not(target_arch = "wasm32"))]
+const INTERP_STACK: usize = 64 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static ON_INTERP_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct InterpJob {
+    machine: *mut (),
+    name: String,
+    args: Vec<Value>,
+    reply: std::sync::mpsc::Sender<Result<Value, ExecError>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+unsafe impl Send for InterpJob {}
+
+#[cfg(not(target_arch = "wasm32"))]
+static INTERP_WORKER_TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<InterpJob>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+static INTERP_WORKER_ID: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn interp_worker(rx: std::sync::mpsc::Receiver<InterpJob>) {
+    let _ = INTERP_WORKER_ID.set(std::thread::current().id());
+    crate::guard::guard_thread_init();
+    ON_INTERP_WORKER.with(|v| v.set(true));
+    while let Ok(job) = rx.recv() {
+        let InterpJob { machine, name, args, reply } = job;
+        let job_owner = builtin::begin_sched_job();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let machine = unsafe { &mut *(machine as *mut Machine<'static>) };
+            machine.call_inner(&name, args)
+        }))
+        .unwrap_or_else(|_| Err(ExecError::Fatal("interpreter thread failed".to_string())));
+        builtin::end_sched_job(job_owner);
+        let _ = reply.send(result);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn interp_worker_sender() -> Option<std::sync::mpsc::Sender<InterpJob>> {
+    INTERP_WORKER_TX
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            match std::thread::Builder::new()
+                .name("rnx-interp".to_string())
+                .stack_size(INTERP_STACK)
+                .spawn(move || interp_worker(rx))
+            {
+                Ok(_handle) => Some(tx),
+                Err(_) => None,
+            }
+        })
+        .clone()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn interp_worker_id() -> Option<std::thread::ThreadId> {
+    INTERP_WORKER_ID.get().copied()
+}
+
 impl<'a> Machine<'a> {
     pub fn new(module: &'a Module) -> Machine<'a> {
+        let mut canonical: std::collections::BTreeMap<std::sync::Arc<str>, std::sync::Arc<str>> = std::collections::BTreeMap::new();
+        let mut lit_strs: std::collections::BTreeMap<usize, std::sync::Arc<str>> = std::collections::BTreeMap::new();
+        for function in &module.functions {
+            for block in &function.blocks {
+                walk_instrs(&block.instrs, &mut |ins| {
+                    if let Instr::Const { lit: Lit::Str(s), .. } = ins {
+                        let key = s.as_bytes().as_ptr() as usize;
+                        let value = canonical.entry(std::sync::Arc::clone(s)).or_insert_with(|| std::sync::Arc::clone(s));
+                        lit_strs.insert(key, std::sync::Arc::clone(value));
+                    }
+                });
+            }
+        }
         Machine {
             module,
             arena: Arena::new(),
             arrays: ArrayTable::default(),
             maps: MapTable::default(),
             gmaps: GenericMapTable::default(),
+            statics: module
+                .statics
+                .iter()
+                .map(|t| match t {
+                    LirType::I64 => Value::Int(0),
+                    LirType::U64 => Value::UInt(0),
+                    LirType::Bool => Value::Bool(false),
+                    LirType::F64(k) => Value::Float(0.0, *k),
+                    LirType::Str => Value::Str(std::sync::Arc::from(String::new())),
+                    _ => Value::Null,
+                })
+                .collect(),
             output: Vec::new(),
             error_span: None,
             error_func: None,
@@ -111,7 +204,20 @@ impl<'a> Machine<'a> {
             owned_pool: Vec::new(),
             ever_owned_pool: Vec::new(),
             defers_pool: Vec::new(),
+            lit_strs,
         }
+    }
+
+    pub(crate) fn lit_str(&self, s: &std::sync::Arc<str>) -> std::sync::Arc<str> {
+        match self.lit_strs.get(&(s.as_bytes().as_ptr() as usize)) {
+            Some(v) => std::sync::Arc::clone(v),
+            None => std::sync::Arc::clone(s),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn interned_lit_strs(&self) -> &std::collections::BTreeMap<usize, std::sync::Arc<str>> {
+        &self.lit_strs
     }
 
     pub fn set_trace_limit(&mut self, limit: usize) {
@@ -156,7 +262,7 @@ impl<'a> Machine<'a> {
 
     fn note_func(&mut self, fr: &Frame) {
         if self.error_func.is_none() {
-            self.error_func = Some(self.module.functions[fr.func].name.clone());
+            self.error_func = Some(self.module.functions[fr.func].name.to_string());
         }
     }
 
@@ -173,7 +279,7 @@ impl<'a> Machine<'a> {
             live.elems
                 .iter()
                 .map(|e| match e {
-                    Value::Str(s) => Some(s.clone()),
+                    Value::Str(s) => Some(s.to_string()),
                     _ => None,
                 })
                 .collect::<Option<Vec<String>>>()
@@ -192,19 +298,50 @@ impl<'a> Machine<'a> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            const INTERP_STACK: usize = 64 * 1024 * 1024;
-            std::thread::scope(|s| {
-                std::thread::Builder::new()
-                    .name("rnx-interp".to_string())
-                    .stack_size(INTERP_STACK)
-                    .spawn_scoped(s, || {
-                            crate::guard::guard_thread_init();
-                        self.call_inner(name, args)
-                    })
-                    .map(|h| h.join().unwrap_or(Err(ExecError::Fatal("interpreter thread failed".to_string()))))
-                    .unwrap_or_else(|_| Err(ExecError::Fatal("interpreter thread failed to spawn".to_string())))
-            })
+            if ON_INTERP_WORKER.try_with(|v| v.get()).unwrap_or(false) {
+                return self.call_inner(name, args);
+            }
+            if let Some(tx) = interp_worker_sender() {
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                let job = InterpJob {
+                    machine: self as *mut Machine<'a> as *mut (),
+                    name: name.to_string(),
+                    args,
+                    reply: reply_tx,
+                };
+                // The caller blocks on reply_rx until the worker sends the
+                // result, and the worker only dereferences the pointer
+                // between recv and that send, so the &mut held here never
+                // aliases a concurrent access.
+                match tx.send(job) {
+                    Ok(()) => {
+                        return reply_rx
+                            .recv()
+                            .unwrap_or_else(|_| Err(ExecError::Fatal("interpreter thread failed".to_string())));
+                    }
+                    Err(err) => {
+                        let job = err.0;
+                        return self.call_on_fresh_thread(&job.name, job.args);
+                    }
+                }
+            }
+            self.call_on_fresh_thread(name, args)
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn call_on_fresh_thread(&mut self, name: &str, args: Vec<Value>) -> Result<Value, ExecError> {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("rnx-interp".to_string())
+                .stack_size(INTERP_STACK)
+                .spawn_scoped(s, || {
+                    crate::guard::guard_thread_init();
+                    self.call_inner(name, args)
+                })
+                .map(|h| h.join().unwrap_or(Err(ExecError::Fatal("interpreter thread failed".to_string()))))
+                .unwrap_or_else(|_| Err(ExecError::Fatal("interpreter thread failed to spawn".to_string())))
+        })
     }
 
 
@@ -373,7 +510,7 @@ impl<'a> Machine<'a> {
     fn drain_defers(&mut self, fr: &mut Frame, keep: usize) -> Result<(), ExecError> {
         while fr.defers.len() > keep {
             let body = fr.defers.pop().unwrap_or_default();
-            for ins in &body {
+            for ins in body.iter() {
                 self.note_span(ins.span());
                 if let Err(e) = self.exec(fr, ins) {
                     self.note_error(ins.span());
@@ -454,18 +591,44 @@ impl<'a> Machine<'a> {
     }
 
 
+    fn retain_value(&mut self, v: &Value) {
+        match v {
+            Value::Obj { slot, .. } => self.arena.retain(*slot),
+            Value::Array { id } => self.arrays.retain(*id),
+            Value::Enum(ev) => {
+                for p in ev.payload.iter() {
+                    self.retain_value(p);
+                }
+            }
+            Value::Closure(c) => {
+                for p in &c.captures {
+                    self.retain_value(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn drop_thread_captures(&mut self, caps: &[Value]) {
+        for c in caps {
+            let _ = self.drop_value(c.clone());
+        }
+    }
+
     fn drop_value(&mut self, v: Value) -> Result<(), ExecError> {
         if let Value::Array { id } = v {
             return self.drop_array(id);
         }
         if let Value::Enum(ev) = v {
-            for p in ev.payload {
+            for p in ev.payload.iter() {
+                let p = p.clone();
                 self.drop_value(p)?;
             }
             return Ok(());
         }
         if let Value::Closure(c) = v {
-            for p in c.captures {
+            for p in c.captures.iter() {
+                let p = p.clone();
                 self.drop_value(p)?;
             }
             return Ok(());
@@ -598,7 +761,7 @@ fn pat_matches(module: &Module, arena: &Arena, v: &Value, pat: &SwitchPat) -> bo
         ),
         SwitchPat::Is { tag, check, .. } => {
             if let Value::Error(e) = v {
-                return &e.tag == tag;
+                return &e.tag == &**tag;
             }
             match check {
                 lir::instr::IsDecision::Const(b) => *b,
@@ -615,6 +778,10 @@ fn pat_matches(module: &Module, arena: &Arena, v: &Value, pat: &SwitchPat) -> bo
                         .unwrap_or(false),
                     None => false,
                 },
+                lir::instr::IsDecision::EnumVar { enu, variant } => matches!(
+                    v,
+                    Value::Enum(ev) if ev.enu == *enu && ev.variant == *variant
+                ),
             }
         }
         SwitchPat::Range { lo, hi, inclusive } => match v {
@@ -642,10 +809,14 @@ impl<'a> Machine<'a> {
     }
 
     pub fn to_pretty(&self, v: &Value) -> String {
-        let ctx = self.pretty_ctx(false);
         let mut out = String::new();
-        v.pretty(&ctx, 0, &mut Vec::new(), &mut out);
+        self.write_pretty(v, &mut out);
         out
+    }
+
+    pub fn write_pretty(&self, v: &Value, out: &mut String) {
+        let ctx = self.pretty_ctx(false);
+        v.pretty(&ctx, 0, &mut Vec::new(), out);
     }
 
     pub fn to_pretty_colored(&self, v: &Value, fd: i64) -> String {
@@ -843,9 +1014,9 @@ mod tests {
 
     fn function(name: &str, instrs: Vec<Instr>, term: Terminator) -> Function {
         Function {
-            name: name.to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: std::sync::Arc::from(name),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::Void,
             throws: false,
             is_unsafe: false,
@@ -858,13 +1029,13 @@ mod tests {
     }
 
     fn call(target: usize, span: Span) -> Instr {
-        Instr::Call {
+        Instr::Call(Box::new(CallData {
             span,
             dsts: Vec::new(),
             err: None,
             target: CallTarget::Fn(target),
             args: Vec::new(),
-        }
+        }))
     }
 
     fn nested_module() -> Module {
@@ -878,9 +1049,9 @@ mod tests {
                 function("leaf", Vec::new(), Terminator::Unreachable { span: leaf }),
             ],
             fn_index: BTreeMap::from([
-                ("Main".to_string(), 0),
-                ("middle".to_string(), 1),
-                ("leaf".to_string(), 2),
+                ("Main".into(), 0),
+                ("middle".into(), 1),
+                ("leaf".into(), 2),
             ]),
             ..Module::default()
         }
@@ -923,5 +1094,371 @@ mod tests {
         assert!(machine.backtrace().is_empty());
         assert_eq!(machine.error_span, Some(Span { start: 50, end: 60 }));
         assert_eq!(machine.error_func.as_deref(), Some("leaf"));
+    }
+
+    fn const_str_module() -> Module {
+        let span = Span { start: 0, end: 0 };
+        let mut f = function(
+            "F",
+            vec![
+                Instr::Const { span, dst: 0, lit: Lit::Str(std::sync::Arc::from("interned")) },
+                Instr::Const { span, dst: 1, lit: Lit::Str(std::sync::Arc::from("interned")) },
+            ],
+            Terminator::Ret(vec![0, 1]),
+        );
+        f.locals = vec![LirType::Str, LirType::Str];
+        f.ret = LirType::Str;
+        Module {
+            functions: vec![f],
+            fn_index: BTreeMap::from([("F".into(), 0)]),
+            ..Module::default()
+        }
+    }
+
+    #[test]
+    fn const_str_sites_share_one_arc() {
+        let leaked: &'static Module = Box::leak(Box::new(const_str_module()));
+        let machine = Machine::new(leaked);
+        let arcs: Vec<&std::sync::Arc<str>> = machine.interned_lit_strs().values().collect();
+        assert_eq!(arcs.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(arcs[0], arcs[1]));
+        assert_eq!(&**arcs[0], "interned");
+    }
+
+    #[test]
+    fn repeated_const_str_execution_reuses_arc() {
+        let leaked: &'static Module = Box::leak(Box::new(const_str_module()));
+        let mut machine = Machine::new(leaked);
+        let first = machine.call("F", Vec::new()).expect("call F");
+        let second = machine.call("F", Vec::new()).expect("call F again");
+        match (&first, &second) {
+            (Value::Str(a), Value::Str(b)) => assert!(std::sync::Arc::ptr_eq(a, b)),
+            other => panic!("expected Str values, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sequential_calls_reuse_one_worker_thread() {
+        let leaked: &'static Module = Box::leak(Box::new(const_str_module()));
+        let mut machine = Machine::new(leaked);
+        let mut worker_id = None;
+        for _ in 0..32 {
+            let out = machine.call("F", Vec::new()).expect("call F");
+            assert!(matches!(&out, Value::Str(s) if &**s == "interned"), "{out:?}");
+            let id = interp_worker_id().expect("interp worker id");
+            match worker_id {
+                None => worker_id = Some(id),
+                Some(prev) => assert_eq!(prev, id),
+            }
+        }
+        assert_ne!(worker_id.unwrap(), std::thread::current().id());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn call_from_interp_worker_runs_inline() {
+        let leaked: &'static Module = Box::leak(Box::new(const_str_module()));
+        let mut machine = Machine::new(leaked);
+        ON_INTERP_WORKER.with(|v| v.set(true));
+        let out = machine.call("F", Vec::new());
+        ON_INTERP_WORKER.with(|v| v.set(false));
+        assert!(matches!(&out.expect("inline call F"), Value::Str(s) if &**s == "interned"));
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[test]
+    fn heap_work_on_interp_worker_uses_fast_path() {
+        let span = Span { start: 0, end: 0 };
+        let mut heap_work = function(
+            "HeapWork",
+            vec![
+                Instr::ArrayNew { span, dst: 0, cap: 4, elem_size: 0 },
+                Instr::Const { span, dst: 1, lit: Lit::Int(7) },
+                Instr::ArrayPush { span, arr: 0, value: 1, elem_size: 0 },
+                Instr::ArrayLen { span, dst: 2, arr: 0 },
+            ],
+            Terminator::Ret(vec![2]),
+        );
+        heap_work.locals = vec![LirType::Array(std::sync::Arc::new(LirType::Any)), LirType::I64, LirType::I64];
+        heap_work.ret = LirType::I64;
+        let leaked: &'static Module = Box::leak(Box::new(Module {
+            functions: vec![heap_work],
+            fn_index: BTreeMap::from([("HeapWork".into(), 0)]),
+            ..Module::default()
+        }));
+        let mut machine = Machine::new(leaked);
+        let fast_before = machine.arrays.fast_hits();
+        let slow_before = machine.arrays.slow_locks();
+        let out = machine.call("HeapWork", Vec::new()).expect("HeapWork");
+        assert_eq!(out, Value::Int(1), "{out:?}");
+        assert_ne!(interp_worker_id(), None);
+        assert!(
+            machine.arrays.fast_hits() > fast_before,
+            "worker heap work recorded no fast-path hits"
+        );
+        assert_eq!(
+            machine.arrays.slow_locks(),
+            slow_before,
+            "sole-owner heap work on the interp worker took the mutex"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn worker_panic_becomes_fatal_and_worker_survives() {
+        let span = Span { start: 0, end: 0 };
+        let boom = function(
+            "Boom",
+            vec![Instr::Const { span, dst: 7, lit: Lit::Int(1) }],
+            Terminator::Ret(Vec::new()),
+        );
+        let leaked_boom: &'static Module = Box::leak(Box::new(Module {
+            functions: vec![boom],
+            fn_index: BTreeMap::from([("Boom".into(), 0)]),
+            ..Module::default()
+        }));
+        let mut machine = Machine::new(leaked_boom);
+        let result = machine.call("Boom", Vec::new());
+        assert!(
+            matches!(&result, Err(ExecError::Fatal(m)) if m == "interpreter thread failed"),
+            "{result:?}"
+        );
+        let leaked: &'static Module = Box::leak(Box::new(const_str_module()));
+        let mut machine = Machine::new(leaked);
+        let out = machine.call("F", Vec::new()).expect("call F after worker panic");
+        assert!(matches!(&out, Value::Str(s) if &**s == "interned"), "{out:?}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn worker_jobs_do_not_share_sched_owner_leftovers() {
+        let span = Span { start: 0, end: 0 };
+        let builtin_call = |dsts: Vec<u32>, name: &str, args: Vec<u32>| Instr::Call(Box::new(CallData {
+            span,
+            dsts,
+            err: None,
+            target: CallTarget::Builtin(name.into()),
+            args,
+        }));
+        let const_int = |dst: u32, value: i64| Instr::Const {
+            span,
+            dst,
+            lit: Lit::Int(value),
+        };
+        let closure_new = |dst: u32| Instr::ClosureNew {
+            span,
+            dst,
+            func: 2,
+            captures: Vec::new(),
+            decay: false,
+            decay_this: false,
+        };
+        let mut signal_only = function(
+            "SignalOnly",
+            vec![
+                closure_new(0),
+                const_int(2, 42),
+                const_int(3, 0),
+                builtin_call(vec![1], "__rnx_sched_register", vec![0]),
+                builtin_call(vec![4], "__rnx_sched_signal", vec![1, 2, 3]),
+            ],
+            Terminator::Ret(vec![4]),
+        );
+        signal_only.locals = vec![
+            LirType::Closure,
+            LirType::I64,
+            LirType::I64,
+            LirType::I64,
+            LirType::I64,
+        ];
+        signal_only.ret = LirType::I64;
+        let mut drain_only = function(
+            "DrainOnly",
+            vec![
+                const_int(0, 10),
+                builtin_call(vec![1], "__rnx_sched_drain", vec![0]),
+            ],
+            Terminator::Ret(vec![1]),
+        );
+        drain_only.locals = vec![LirType::I64, LirType::I64];
+        drain_only.ret = LirType::I64;
+        let mut signal_and_drain = function(
+            "SignalAndDrain",
+            vec![
+                closure_new(0),
+                const_int(2, 42),
+                const_int(3, 0),
+                builtin_call(vec![1], "__rnx_sched_register", vec![0]),
+                builtin_call(vec![4], "__rnx_sched_signal", vec![1, 2, 3]),
+                const_int(5, 10),
+                builtin_call(vec![6], "__rnx_sched_drain", vec![5]),
+            ],
+            Terminator::Ret(vec![6]),
+        );
+        signal_and_drain.locals = vec![
+            LirType::Closure,
+            LirType::I64,
+            LirType::I64,
+            LirType::I64,
+            LirType::I64,
+            LirType::I64,
+            LirType::I64,
+        ];
+        signal_and_drain.ret = LirType::I64;
+        let mut register_only = function(
+            "RegisterOnly",
+            vec![
+                closure_new(0),
+                builtin_call(vec![1], "__rnx_sched_register", vec![0]),
+            ],
+            Terminator::Ret(vec![1]),
+        );
+        register_only.locals = vec![LirType::Closure, LirType::I64];
+        register_only.ret = LirType::I64;
+        let leaked: &'static Module = Box::leak(Box::new(Module {
+            functions: vec![
+                signal_only,
+                drain_only,
+                function("Cb", Vec::new(), Terminator::Ret(Vec::new())),
+                signal_and_drain,
+                register_only,
+            ],
+            fn_index: BTreeMap::from([
+                ("SignalOnly".into(), 0),
+                ("DrainOnly".into(), 1),
+                ("SignalAndDrain".into(), 3),
+                ("RegisterOnly".into(), 4),
+            ]),
+            ..Module::default()
+        }));
+        let mut machine = Machine::new(leaked);
+        for _ in 0..3 {
+            let signalled = machine.call("SignalOnly", Vec::new()).expect("SignalOnly");
+            assert_eq!(signalled, Value::Int(0), "{signalled:?}");
+            assert!(
+                crate::native::take_native_calls(10).is_empty(),
+                "signalled ready entry survived the job that created it"
+            );
+            let drained = machine.call("DrainOnly", Vec::new()).expect("DrainOnly");
+            assert_eq!(drained, Value::Int(0), "drain observed a prior job leftover: {drained:?}");
+        }
+        let drained = machine.call("SignalAndDrain", Vec::new()).expect("SignalAndDrain");
+        assert_eq!(drained, Value::Int(1), "{drained:?}");
+        let task = machine.call("RegisterOnly", Vec::new()).expect("RegisterOnly");
+        let Value::Int(task) = task else {
+            panic!("expected task id, got {task:?}");
+        };
+        assert!(task > 0, "{task}");
+        assert_eq!(unsafe { crate::native::__rnx_sched_cancel(task) }, -1);
+    }
+
+    #[test]
+    fn shared_enum_keeps_payload_arc() {
+        let leaked: &'static Module = Box::leak(Box::new(const_str_module()));
+        let mut machine = Machine::new(leaked);
+        let v = Value::Enum(std::sync::Arc::new(crate::value::EnumVal {
+            enu: 0,
+            variant: 1,
+            name: "Some".to_string(),
+            payload: std::sync::Arc::from(vec![Value::Int(21)]),
+        }));
+        let a = machine.shared(v.clone());
+        let b = machine.shared(v);
+        match (&a, &b) {
+            (Value::Enum(x), Value::Enum(y)) => assert!(std::sync::Arc::ptr_eq(&x.payload, &y.payload)),
+            other => panic!("expected Enum values, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enum_and_closure_clones_share_allocation() {
+        let e = Value::Enum(std::sync::Arc::new(crate::value::EnumVal {
+            enu: 0,
+            variant: 1,
+            name: "Some".to_string(),
+            payload: std::sync::Arc::from(vec![Value::Int(21)]),
+        }));
+        let e2 = e.clone();
+        match (&e, &e2) {
+            (Value::Enum(x), Value::Enum(y)) => assert!(std::sync::Arc::ptr_eq(x, y)),
+            other => panic!("expected Enum values, got {other:?}"),
+        }
+        drop(e2);
+        match &e {
+            Value::Enum(x) => assert_eq!(x.payload[0], Value::Int(21)),
+            other => panic!("expected Enum value, got {other:?}"),
+        }
+        let c = Value::Closure(std::sync::Arc::new(crate::value::ClosureVal {
+            func: 3,
+            captures: vec![Value::Int(7)],
+            decay: false,
+            decay_this: false,
+        }));
+        let c2 = c.clone();
+        match (&c, &c2) {
+            (Value::Closure(x), Value::Closure(y)) => assert!(std::sync::Arc::ptr_eq(x, y)),
+            other => panic!("expected Closure values, got {other:?}"),
+        }
+        drop(c2);
+        match &c {
+            Value::Closure(x) => assert_eq!(x.captures[0], Value::Int(7)),
+            other => panic!("expected Closure value, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn range_and_error_clones_share_allocation() {
+        let r = Value::Range(std::sync::Arc::new(crate::value::RangeVal {
+            lo: 1,
+            hi: 9,
+            inclusive: true,
+            step: 2,
+        }));
+        let r2 = r.clone();
+        match (&r, &r2) {
+            (Value::Range(x), Value::Range(y)) => assert!(std::sync::Arc::ptr_eq(x, y)),
+            other => panic!("expected Range values, got {other:?}"),
+        }
+        drop(r2);
+        match &r {
+            Value::Range(x) => assert_eq!((x.lo, x.hi, x.inclusive, x.step), (1, 9, true, 2)),
+            other => panic!("expected Range value, got {other:?}"),
+        }
+        let e = Value::Error(std::sync::Arc::new(ErrorVal {
+            tag: "Panic".to_string(),
+            message: "boom".to_string(),
+        }));
+        let e2 = e.clone();
+        match (&e, &e2) {
+            (Value::Error(x), Value::Error(y)) => assert!(std::sync::Arc::ptr_eq(x, y)),
+            other => panic!("expected Error values, got {other:?}"),
+        }
+        drop(e2);
+        match &e {
+            Value::Error(x) => assert_eq!((x.tag.as_str(), x.message.as_str()), ("Panic", "boom")),
+            other => panic!("expected Error value, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn module_clones_share_allocation() {
+        let m = Value::Module(std::sync::Arc::from("ns".to_string()));
+        let m2 = m.clone();
+        match (&m, &m2) {
+            (Value::Module(x), Value::Module(y)) => assert!(std::sync::Arc::ptr_eq(x, y)),
+            other => panic!("expected Module values, got {other:?}"),
+        }
+        drop(m2);
+        match &m {
+            Value::Module(x) => assert_eq!(&**x, "ns"),
+            other => panic!("expected Module value, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn value_size_stays_within_guardrail() {
+        assert!(std::mem::size_of::<Value>() <= 32);
+        assert_eq!(std::mem::size_of::<Value>(), 32);
     }
 }

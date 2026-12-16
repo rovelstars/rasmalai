@@ -1,6 +1,6 @@
 use llvm::codegen::{
     ObjectCache, OptLevel, cache_key, emit_object, emit_object_cached, emit_objects,
-    emit_objects_cached, profile_str, unit_hash,
+    emit_objects_cached, plan_cgus, profile_str, unit_hash,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -112,16 +112,17 @@ fn multi_unit_cached_matches_fresh() {
     src.push_str("fn Main(): Int { return CchH000() + CchH069(); } ");
     let lir = lowered(&src);
     assert!(lir.functions.len() >= 64);
+    let plan_len = plan_cgus(&lir, 4, OptLevel::Dev).units.len();
     let fresh = emit_objects(&lir, "obj_multi", "Main", OptLevel::Dev, None, None, 4).unwrap();
-    assert_eq!(fresh.len(), 4);
+    assert_eq!(fresh.len(), plan_len);
     let mem = MemStore::new();
     let got = emit_objects_cached(&lir, "obj_multi", "Main", OptLevel::Dev, None, None, 4, Some(&mem_cache!(mem, "m", "t"))).unwrap();
     assert_eq!(got, fresh);
-    assert_eq!(*mem.stores.borrow(), 4);
+    assert_eq!(*mem.stores.borrow(), plan_len);
     mem.reset_counts();
     let again = emit_objects_cached(&lir, "obj_multi", "Main", OptLevel::Dev, None, None, 4, Some(&mem_cache!(mem, "m", "t"))).unwrap();
     assert_eq!(again, fresh);
-    assert_eq!(*mem.lookups.borrow(), 4);
+    assert_eq!(*mem.lookups.borrow(), plan_len);
     assert_eq!(*mem.stores.borrow(), 0);
 }
 
@@ -155,4 +156,45 @@ fn no_cache_is_emit_objects() {
     let a = emit_objects(&lir, "obj_plain", "Main", OptLevel::Dev, None, None, 4).unwrap();
     let b = emit_objects_cached(&lir, "obj_plain", "Main", OptLevel::Dev, None, None, 4, None).unwrap();
     assert_eq!(a, b);
+}
+
+fn multi_src(edited: Option<usize>) -> String {
+    let mut src = String::new();
+    for i in 0..70 {
+        let value = if edited == Some(i) { 39 } else { i };
+        src.push_str(&format!("fn CchH{i:03}(): Int {{ return {value}; }} "));
+    }
+    src.push_str("fn Main(): Int { return CchH000() + CchH069(); } ");
+    src
+}
+
+#[test]
+fn cache_hits_across_requested_jobs() {
+    let lir = lowered(&multi_src(None));
+    let plan_len = plan_cgus(&lir, 2, OptLevel::Dev).units.len();
+    let mem = MemStore::new();
+    let first = emit_objects_cached(&lir, "obj_jobs", "Main", OptLevel::Dev, None, None, 2, Some(&mem_cache!(mem, "m", "t"))).unwrap();
+    assert_eq!(*mem.stores.borrow(), plan_len);
+    mem.reset_counts();
+    let wide = emit_objects_cached(&lir, "obj_jobs", "Main", OptLevel::Dev, None, None, 16, Some(&mem_cache!(mem, "m", "t"))).unwrap();
+    assert_eq!(wide, first);
+    assert_eq!(*mem.lookups.borrow(), plan_len);
+    assert_eq!(*mem.stores.borrow(), 0);
+}
+
+#[test]
+fn unchanged_units_hit_after_single_fn_edit() {
+    let lir = lowered(&multi_src(None));
+    let edited = lowered(&multi_src(Some(30)));
+    let plan_len = plan_cgus(&lir, 4, OptLevel::Dev).units.len();
+    assert!(plan_len > 1);
+    let mem = MemStore::new();
+    let _ = emit_objects_cached(&lir, "obj_edit", "Main", OptLevel::Dev, None, None, 4, Some(&mem_cache!(mem, "m", "t"))).unwrap();
+    assert_eq!(*mem.stores.borrow(), plan_len);
+    mem.reset_counts();
+    let fresh = emit_objects(&edited, "obj_edit", "Main", OptLevel::Dev, None, None, 4).unwrap();
+    let got = emit_objects_cached(&edited, "obj_edit", "Main", OptLevel::Dev, None, None, 4, Some(&mem_cache!(mem, "m", "t"))).unwrap();
+    assert_eq!(got, fresh);
+    assert_eq!(*mem.lookups.borrow(), plan_len);
+    assert_eq!(*mem.stores.borrow(), 1, "only the edited function's unit may miss");
 }

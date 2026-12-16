@@ -11,13 +11,12 @@ pub struct Attributed {
 }
 
 pub fn relative_display(path: &Path) -> String {
-    let text = path.to_string_lossy().into_owned();
     match std::env::current_dir() {
         Ok(cwd) => match path.strip_prefix(&cwd) {
             Ok(rel) => rel.to_string_lossy().into_owned(),
-            Err(_) => text,
+            Err(_) => path.to_string_lossy().into_owned(),
         },
-        Err(_) => text,
+        Err(_) => path.to_string_lossy().into_owned(),
     }
 }
 
@@ -39,15 +38,19 @@ pub fn render_fix_text(
     out
 }
 
+fn decl_span_iter(
+    decl: &frontend::ast::Spanned<frontend::ast::Decl>,
+) -> impl Iterator<Item = Span> + '_ {
+    let extra = match &decl.node {
+        frontend::ast::Decl::Import(d) => Some(d.source_span),
+        frontend::ast::Decl::ExportFrom(d) => Some(d.source_span),
+        _ => None,
+    };
+    std::iter::once(decl.span).chain(extra)
+}
+
 fn decl_spans(decl: &frontend::ast::Spanned<frontend::ast::Decl>) -> Vec<Span> {
-    let mut out = vec![decl.span];
-    if let frontend::ast::Decl::Import(d) = &decl.node {
-        out.push(d.source_span);
-    }
-    if let frontend::ast::Decl::ExportFrom(d) = &decl.node {
-        out.push(d.source_span);
-    }
-    out
+    decl_span_iter(decl).collect()
 }
 
 fn exact_span(modules: &[(&PathBuf, &frontend::ast::Module)], span: Span) -> Option<usize> {
@@ -57,8 +60,8 @@ fn exact_span(modules: &[(&PathBuf, &frontend::ast::Module)], span: Span) -> Opt
 fn exact_spans(modules: &[(&PathBuf, &frontend::ast::Module)], span: Span) -> Vec<usize> {
     let mut out = Vec::new();
     for (i, (_, module)) in modules.iter().enumerate() {
-        for decl in &module.decls {
-            for cand in decl_spans(decl) {
+        for decl in module.decls.iter() {
+            for cand in decl_span_iter(decl) {
                 if cand.start == span.start && cand.end == span.end {
                     out.push(i);
                     break;
@@ -78,8 +81,8 @@ fn tightest_span(
         && let Some(module) = modules.get(pref).map(|(_, m)| *m)
     {
         let mut best_len: Option<u32> = None;
-        for decl in &module.decls {
-            for cand in decl_spans(decl) {
+        for decl in module.decls.iter() {
+            for cand in decl_span_iter(decl) {
                 if cand.start <= offset && offset <= cand.end {
                     let len = cand.end.saturating_sub(cand.start);
                     if best_len.is_none_or(|held| len < held) {
@@ -95,8 +98,8 @@ fn tightest_span(
     let mut best: Option<(usize, u32)> = None;
     let mut tied = false;
     for (i, (_, module)) in modules.iter().enumerate() {
-        for decl in &module.decls {
-            for cand in decl_spans(decl) {
+        for decl in module.decls.iter() {
+            for cand in decl_span_iter(decl) {
                 if cand.start <= offset && offset <= cand.end {
                     let len = cand.end.saturating_sub(cand.start);
                     match best {
@@ -151,7 +154,7 @@ pub fn attribute_with_indexes(
     let modules: Vec<(&PathBuf, &frontend::ast::Module)> = graph
         .files
         .iter()
-        .map(|f| (&f.path, &f.module))
+        .map(|f| (&f.path, &*f.module))
         .collect();
     let is_std = |p: &PathBuf| p.starts_with("@std/");
     let file_idx = match span.and_then(|s| exact_span(&modules, s)) {
@@ -225,7 +228,7 @@ impl GraphSnapshot {
                 .map(|f| {
                     (
                         f.path.clone(),
-                        f.module.decls.iter().flat_map(decl_spans).collect(),
+                        f.module.decls.iter().flat_map(|d| decl_spans(d)).collect(),
                     )
                 })
                 .collect(),
@@ -262,7 +265,7 @@ impl CompileFailure {
     }
 }
 
-fn exact_spans_in(lists: &[Vec<Span>], span: Span) -> Vec<usize> {
+fn exact_spans_in(lists: &[&[Span]], span: Span) -> Vec<usize> {
     let mut out = Vec::new();
     for (i, spans) in lists.iter().enumerate() {
         if spans
@@ -276,7 +279,7 @@ fn exact_spans_in(lists: &[Vec<Span>], span: Span) -> Vec<usize> {
 }
 
 fn tightest_span_in(
-    lists: &[Vec<Span>],
+    lists: &[&[Span]],
     offset: u32,
     preferred: Option<usize>,
 ) -> Option<(usize, u32)> {
@@ -284,7 +287,7 @@ fn tightest_span_in(
         && let Some(spans) = lists.get(pref)
     {
         let mut best_len: Option<u32> = None;
-        for cand in spans {
+        for cand in *spans {
             if cand.start <= offset && offset <= cand.end {
                 let len = cand.end.saturating_sub(cand.start);
                 if best_len.is_none_or(|held| len < held) {
@@ -299,7 +302,7 @@ fn tightest_span_in(
     let mut best: Option<(usize, u32)> = None;
     let mut tied = false;
     for (i, spans) in lists.iter().enumerate() {
-        for cand in spans {
+        for cand in *spans {
             if cand.start <= offset && offset <= cand.end {
                 let len = cand.end.saturating_sub(cand.start);
                 match best {
@@ -342,7 +345,7 @@ pub fn attribute_snapshot(
             };
         }
     }
-    let lists: Vec<Vec<Span>> = snapshot.files.iter().map(|(_, s)| s.clone()).collect();
+    let lists: Vec<&[Span]> = snapshot.files.iter().map(|(_, s)| s.as_slice()).collect();
     let is_std = |p: &PathBuf| p.starts_with("@std/");
     let file_idx = match span.and_then(|s| exact_spans_in(&lists, s).into_iter().next()) {
         Some(i) => i,
@@ -354,8 +357,8 @@ pub fn attribute_snapshot(
                 .filter(|(_, (p, _))| !is_std(p))
                 .map(|(i, _)| i)
                 .collect();
-            let local_lists: Vec<Vec<Span>> =
-                local_idx.iter().map(|&i| lists[i].clone()).collect();
+            let local_lists: Vec<&[Span]> =
+                local_idx.iter().map(|&i| lists[i]).collect();
             let preferred = diag
                 .file
                 .as_ref()
@@ -416,9 +419,12 @@ pub fn render_compile_failure(
         for diag in &failure.diags {
             let attr = attribute_snapshot(snapshot, sources, diag, &mut indexes);
             let src = source_for(sources, &attr.path);
-            let index = render_indexes
-                .entry(attr.path.clone())
-                .or_insert_with(|| LineIndex::new(src));
+            let index = match render_indexes.get_mut(&attr.path) {
+                Some(index) => index,
+                None => render_indexes
+                    .entry(attr.path.clone())
+                    .or_insert_with(|| LineIndex::new(src)),
+            };
             out.push_str(&render_diagnostic_with_label_index(
                 theme, diag, &attr, src, None, index,
             ));
@@ -540,9 +546,12 @@ pub fn render_compile_errors(
         for diag in diags {
             let attr = attribute_with_indexes(&graph, &sources, diag, &mut indexes);
             let src = source_for(&sources, &attr.path);
-            let index = render_indexes
-                .entry(attr.path.clone())
-                .or_insert_with(|| LineIndex::new(src));
+            let index = match render_indexes.get_mut(&attr.path) {
+                Some(index) => index,
+                None => render_indexes
+                    .entry(attr.path.clone())
+                    .or_insert_with(|| LineIndex::new(src)),
+            };
             out.push_str(&render_diagnostic_with_label_index(
                 theme, diag, &attr, src, None, index,
             ));
@@ -577,24 +586,42 @@ fn best_module(
     }
 }
 
+pub fn failed_consumed(
+    failed: &[(PathBuf, String, Vec<(Code, Option<Span>)>)],
+) -> Vec<Vec<bool>> {
+    failed
+        .iter()
+        .map(|(_, _, diags)| vec![false; diags.len()])
+        .collect()
+}
+
 fn failed_owner(
-    failed: &mut Vec<(PathBuf, String, Vec<(Code, Option<Span>)>)>,
+    failed: &[(PathBuf, String, Vec<(Code, Option<Span>)>)],
+    consumed: &mut [Vec<bool>],
     diag: &Diagnostic,
     prefer: Option<&Path>,
-) -> Option<(PathBuf, String)> {
+) -> Option<usize> {
     let preferred = prefer.and_then(|entry| failed.iter().position(|(path, _, _)| path == entry));
-    let order: Vec<usize> = preferred
+    for idx in preferred
         .into_iter()
         .chain((0..failed.len()).filter(|i| Some(*i) != preferred))
-        .collect();
-    for idx in order {
-        let (path, src, remaining) = failed.get_mut(idx)?;
-        if let Some(i) = remaining
-            .iter()
-            .position(|(c, s)| *c == diag.code && *s == diag.span)
-        {
-            remaining.remove(i);
-            return Some((path.clone(), src.clone()));
+    {
+        let (_, _, remaining) = failed.get(idx)?;
+        let flags = consumed.get_mut(idx)?;
+        if let Some(i) = remaining.iter().enumerate().find_map(|(i, (c, s))| {
+            if *c == diag.code
+                && *s == diag.span
+                && !flags.get(i).copied().unwrap_or(false)
+            {
+                Some(i)
+            } else {
+                None
+            }
+        }) {
+            if let Some(flag) = flags.get_mut(i) {
+                *flag = true;
+            }
+            return Some(idx);
         }
     }
     None
@@ -634,12 +661,13 @@ pub fn project_root_for(entry: &Path) -> PathBuf {
     })
 }
 
-pub fn attribute_lenient(
-    files: &[(PathBuf, String, frontend::ast::Module)],
-    failed: &mut Vec<(PathBuf, String, Vec<(Code, Option<Span>)>)>,
+pub fn attribute_lenient<'a>(
+    files: &'a [(PathBuf, String, frontend::ast::Module)],
+    failed: &'a [(PathBuf, String, Vec<(Code, Option<Span>)>)],
+    consumed: &mut [Vec<bool>],
     diag: &Diagnostic,
     entry: &Path,
-) -> (Attributed, String) {
+) -> (Attributed, std::borrow::Cow<'a, str>) {
     if let Some(tagged) = diag.file.as_ref() {
         let src = std::fs::read_to_string(tagged).unwrap_or_default();
         if !src.is_empty() {
@@ -650,18 +678,20 @@ pub fn attribute_lenient(
                 line,
                 col,
             };
-            return (attr, src);
+            return (attr, std::borrow::Cow::Owned(src));
         }
     }
-    if let Some((path, src)) = failed_owner(failed, diag, Some(entry)) {
-        let (line, col) = line_col(&src, diag.span.map(|s| s.start).unwrap_or(0));
+    if let Some(idx) = failed_owner(failed, consumed, diag, Some(entry)) {
+        let (path, src, _) = &failed[idx];
+        let (line, col) = line_col(src, diag.span.map(|s| s.start).unwrap_or(0));
+        let display = relative_display(path);
         let attr = Attributed {
             path: path.clone(),
-            display: relative_display(&path),
+            display,
             line,
             col,
         };
-        return (attr, src);
+        return (attr, std::borrow::Cow::Borrowed(src.as_str()));
     }
     let preferred = diag.file.as_deref().or(Some(entry));
     let idx = best_module(files, diag.span, preferred).min(files.len().saturating_sub(1));
@@ -676,7 +706,7 @@ pub fn attribute_lenient(
                     line,
                     col,
                 },
-                src.clone(),
+                std::borrow::Cow::Borrowed(src.as_str()),
             );
         }
         let src = std::fs::read_to_string(entry).unwrap_or_default();
@@ -689,7 +719,7 @@ pub fn attribute_lenient(
                 line,
                 col,
             },
-            src,
+            std::borrow::Cow::Owned(src),
         );
     }
     let (path, src, _) = &files[idx];
@@ -700,7 +730,7 @@ pub fn attribute_lenient(
         line,
         col,
     };
-    (attr, src.clone())
+    (attr, std::borrow::Cow::Borrowed(src.as_str()))
 }
 
 fn render_lenient_errors(
@@ -709,24 +739,25 @@ fn render_lenient_errors(
     diags: &[Diagnostic],
 ) -> String {
     let root = project_root_for(entry);
-    let (mut files, mut failed) = discover_files(&root);
+    let (mut files, failed) = discover_files(&root);
     if files.is_empty() {
         let src = std::fs::read_to_string(entry).unwrap_or_default();
         files.push((
             entry.to_path_buf(),
             src,
             frontend::ast::Module {
-                inner_attrs: Vec::new(),
-                decls: Vec::new(),
-                docs: String::new(),
-                warnings: Vec::new(),
+                inner_attrs: std::sync::Arc::from(Vec::new()),
+                decls: std::sync::Arc::from(Vec::new()),
+                docs: std::sync::Arc::from(""),
+                warnings: std::sync::Arc::from(Vec::new()),
                 explicit_std_collections: false,
             },
         ));
     }
+    let mut consumed = failed_consumed(&failed);
     let mut out = String::new();
     for diag in diags {
-        let (attr, src) = attribute_lenient(&files, &mut failed, diag, entry);
+        let (attr, src) = attribute_lenient(&files, &failed, &mut consumed, diag, entry);
         out.push_str(&render_diagnostic(theme, diag, &attr, &src));
     }
     out
@@ -762,15 +793,15 @@ pub fn file_for_func(paths: &[PathBuf], root: &Path, func: &str) -> Option<PathB
 }
 
 fn find_decl_span(module: &frontend::ast::Module, short: &str) -> Option<u32> {
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         let name = match &decl.node {
-            frontend::ast::Decl::Fn(f) => Some(f.name.as_str()),
-            frontend::ast::Decl::Class { name, .. } => Some(name.as_str()),
-            frontend::ast::Decl::Struct { name, .. } => Some(name.as_str()),
-            frontend::ast::Decl::Trait { name, .. } => Some(name.as_str()),
-            frontend::ast::Decl::Enum { name, .. } => Some(name.as_str()),
-            frontend::ast::Decl::Record { name, .. } => Some(name.as_str()),
-            frontend::ast::Decl::Const { name, .. } => Some(name.as_str()),
+            frontend::ast::Decl::Fn(f) => Some(&*f.name),
+            frontend::ast::Decl::Class { name, .. } => Some(&**name),
+            frontend::ast::Decl::Struct { name, .. } => Some(&**name),
+            frontend::ast::Decl::Trait { name, .. } => Some(&**name),
+            frontend::ast::Decl::Enum { name, .. } => Some(&**name),
+            frontend::ast::Decl::Record { name, .. } => Some(&**name),
+            frontend::ast::Decl::Const { name, .. } => Some(&**name),
             _ => None,
         };
         if name.is_some_and(|n| n == short) {
@@ -830,16 +861,22 @@ fn render_box_at(
     diagnostics::tree_hook::render(theme, &hook)
 }
 
-fn entry_file_fallback(
-    files: &[(PathBuf, String, frontend::ast::Module)],
+fn entry_file_fallback<'a>(
+    files: &'a [(PathBuf, String, frontend::ast::Module)],
     entry: &Path,
-) -> Option<(PathBuf, String)> {
+) -> Option<(std::borrow::Cow<'a, PathBuf>, std::borrow::Cow<'a, str>)> {
     if let Some((path, src, _)) = files.iter().find(|(p, _, _)| p == entry) {
-        return Some((path.clone(), src.clone()));
+        return Some((
+            std::borrow::Cow::Borrowed(path),
+            std::borrow::Cow::Borrowed(src.as_str()),
+        ));
     }
-    std::fs::read_to_string(entry)
-        .ok()
-        .map(|src| (entry.to_path_buf(), src))
+    std::fs::read_to_string(entry).ok().map(|src| {
+        (
+            std::borrow::Cow::Owned(entry.to_path_buf()),
+            std::borrow::Cow::Owned(src),
+        )
+    })
 }
 
 pub fn render_runtime_error(
@@ -943,8 +980,14 @@ pub fn render_runtime_error(
                 tightest_span(&modules, offset, preferred).map(|(i, _)| i)
             }
         };
-        let resolved: Option<(PathBuf, String)> = match idx {
-            Some(i) => files.get(i).map(|(p, s, _)| (p.clone(), s.clone())),
+        let resolved: Option<(
+            std::borrow::Cow<'_, PathBuf>,
+            std::borrow::Cow<'_, str>,
+        )> = match idx.and_then(|i| files.get(i)) {
+            Some((p, s, _)) => Some((
+                std::borrow::Cow::Borrowed(p),
+                std::borrow::Cow::Borrowed(s.as_str()),
+            )),
             None => entry_file_fallback(&files, entry),
         };
         if let Some((path, src)) = resolved {
@@ -954,7 +997,7 @@ pub fn render_runtime_error(
                 .nth(line.saturating_sub(1))
                 .map(|text| text.chars().count().min(col.saturating_sub(1)))
                 .unwrap_or(0);
-            return render_box_at(theme, title, &path, &src, line, col, pointer_col, trace, omitted_frames);
+            return render_box_at(theme, title, path.as_path(), &src, line, col, pointer_col, trace, omitted_frames);
         }
     }
     let hook = diagnostics::tree_hook::TreeHook {
@@ -979,9 +1022,9 @@ pub fn render_uncaught(message: &str, trace: &[diagnostics::backtrace::StackFram
         out.push_str("Stack trace:\n");
         for f in trace {
             let name = if f.origin == diagnostics::backtrace::FrameOrigin::Native {
-                format!("[native] {}", f.name)
+                std::borrow::Cow::Owned(format!("[native] {}", f.name))
             } else {
-                f.name.clone()
+                std::borrow::Cow::Borrowed(f.name.as_str())
             };
             let file = f.file.as_deref().unwrap_or("<unknown source>");
             match (f.line, f.col) {
@@ -1005,10 +1048,12 @@ pub fn error_native_frames(
         let col = parts.next().and_then(|text| text.parse::<usize>().ok());
         let line = parts.next().and_then(|text| text.parse::<usize>().ok());
         let file = parts.next().unwrap_or(location).to_string();
-        let mut frame = diagnostics::backtrace::StackFrame::native(file.clone());
-        if let (Some(line), Some(col)) = (line, col) {
-            frame = frame.at(file, line, col);
-        }
+        let frame = match (line, col) {
+            (Some(line), Some(col)) => {
+                diagnostics::backtrace::StackFrame::native(file.clone()).at(file, line, col)
+            }
+            _ => diagnostics::backtrace::StackFrame::native(file),
+        };
         out.push(frame);
     }
     out.extend(diagnostics::backtrace::native_frames(backtrace));
@@ -1072,7 +1117,7 @@ pub fn name_for_span(module: &lir::instr::Module, span: Span) -> Option<String> 
             }
         }
         if let Some((idx, _)) = best {
-            return module.functions.get(idx).map(|f| f.name.clone());
+            return module.functions.get(idx).map(|f| f.name.to_string());
         }
     }
     None
@@ -1087,7 +1132,7 @@ pub fn build_trace(
     module: &lir::instr::Module,
     decl_files: &diagnostics::DeclFiles,
     source_paths: &[PathBuf],
-    fn_lines: &std::collections::BTreeMap<String, frontend::modules::FnLine>,
+    fn_lines: &std::collections::BTreeMap<std::sync::Arc<str>, frontend::modules::FnLine>,
     root: &Path,
     sites: &[FrameSite],
 ) -> Vec<diagnostics::backtrace::StackFrame> {
@@ -1097,22 +1142,26 @@ pub fn build_trace(
         let name = site
             .func
             .and_then(|idx| module.functions.get(idx))
-            .map(|f| f.name.clone())
+            .map(|f| f.name.to_string())
             .or_else(|| name_for_span(module, span))
             .unwrap_or_else(|| "<unknown>".to_string());
         let path = diagnostics::decl_file(decl_files, span)
             .or_else(|| file_for_func(source_paths, root, &name))
             .or_else(|| Some(root.to_path_buf()));
-        let mut frame = diagnostics::backtrace::StackFrame::rnx(name.clone());
-        if let Some(path) = path
-            && let Ok(src) = std::fs::read_to_string(&path)
+        let mut location = None;
+        if let Some(path) = path.as_ref()
+            && let Ok(src) = std::fs::read_to_string(path)
         {
             if span != lir::instr::UNKNOWN_SPAN && (span.start as usize) <= src.len() {
                 let (line, col) = line_col(&src, span.start);
-                frame = frame.at(relative_display(&path), line, col);
-            } else if let Some(entry) = fn_lines.get(&name) {
-                frame = frame.at(relative_display(&path), entry.line as usize, 1);
+                location = Some((relative_display(path), line, col));
+            } else if let Some(entry) = fn_lines.get(&*name) {
+                location = Some((relative_display(path), entry.line as usize, 1));
             }
+        }
+        let mut frame = diagnostics::backtrace::StackFrame::rnx(name);
+        if let Some((file, line, col)) = location {
+            frame = frame.at(file, line, col);
         }
         out.push(frame);
     }
@@ -1195,9 +1244,9 @@ fn perf_tag(code: Code) -> Option<&'static str> {
 fn allow_hits(attrs: &[frontend::ast::Attr], code: Code) -> bool {
     let tag = perf_tag(code);
     attrs.iter().any(|a| {
-        a.name == "Allow"
+        &*a.name == "Allow"
             && a.args.iter().any(|arg| match &arg.node {
-                frontend::ast::Expr::Ident(s) => s == "PerfAll" || Some(s.as_str()) == tag,
+                frontend::ast::Expr::Ident(s) => &**s == "PerfAll" || Some(&**s) == tag,
                 _ => false,
             })
     })
@@ -1207,23 +1256,23 @@ fn unknown_perf_allows(module: &frontend::ast::Module) -> Vec<(Span, String)> {
     let mut out = Vec::new();
     let mut scan = |attrs: &[frontend::ast::Attr]| {
         for a in attrs {
-            if a.name != "Allow" {
+            if &*a.name != "Allow" {
                 continue;
             }
             for arg in &a.args {
                 if let frontend::ast::Expr::Ident(s) = &arg.node {
-                    if s == "PerfAll" || s == "PerfP101" || s == "PerfP102" || s == "PerfP201" || s == "PerfP202" || s == "PerfP203" {
+                    if &**s == "PerfAll" || &**s == "PerfP101" || &**s == "PerfP102" || &**s == "PerfP201" || &**s == "PerfP202" || &**s == "PerfP203" {
                         continue;
                     }
                     if s.starts_with("Perf") {
-                        out.push((a.span, s.clone()));
+                        out.push((a.span, s.to_string()));
                     }
                 }
             }
         }
     };
     scan(&module.inner_attrs);
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         if let frontend::ast::Decl::Fn(f) = &decl.node {
             scan(&f.attrs);
         }
@@ -1254,7 +1303,7 @@ fn perf_suppressed(
         Some(s) => s,
         None => return false,
     };
-    for decl in &module.decls {
+    for decl in module.decls.iter() {
         if let frontend::ast::Decl::Fn(f) = &decl.node {
             if allow_hits(&f.attrs, diag.code) && span_contains(decl.span, span) {
                 return true;
@@ -1285,7 +1334,8 @@ pub fn render_perf_stream(
     };
     let entry = entry_abs.as_path();
     let root = project_root_for(entry);
-    let (files, mut failed) = discover_files(&root);
+    let (files, failed) = discover_files(&root);
+    let mut consumed = failed_consumed(&failed);
     let mut text = String::new();
     let mut denied = Vec::new();
     let mut unknowns: BTreeSet<(String, u32, u32, String)> = BTreeSet::new();
@@ -1314,7 +1364,7 @@ pub fn render_perf_stream(
         if perf_suppressed(&files, idx, diag) {
             continue;
         }
-        let (attr, src) = attribute_lenient(&files, &mut failed, diag, entry);
+        let (attr, src) = attribute_lenient(&files, &failed, &mut consumed, diag, entry);
         let is_denied = diag.code.is_warning() && deny.denies(diag.code.as_str());
         if is_denied {
             text.push_str(&render_diagnostic_with_label(
@@ -1329,8 +1379,6 @@ pub fn render_perf_stream(
             text.push_str(&render_diagnostic(theme, diag, &attr, &src));
         }
     }
-    let mut unknowns: Vec<(String, u32, u32, String)> = unknowns.into_iter().collect();
-    unknowns.sort();
     for (path, start, end, arg) in unknowns {
         let path = PathBuf::from(path);
         let src = std::fs::read_to_string(&path).unwrap_or_default();
@@ -1388,9 +1436,9 @@ mod tests {
         use lir::instr::{Block, Function, Instr, Module, Terminator};
         let span = Span { start: 10, end: 20 };
         let function = |name: &str| Function {
-            name: name.to_string(),
-            params: Vec::new(),
-            sig_params: Vec::new(),
+            name: std::sync::Arc::from(name),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: lir::instr::LirType::Void,
             throws: false,
             is_unsafe: false,
@@ -1482,8 +1530,9 @@ mod tests {
             start: offset,
             end: offset + 8,
         });
-        let mut failed = Vec::new();
-        let (attr, src) = attribute_lenient(&files, &mut failed, &diag, &b_path);
+        let failed = Vec::new();
+        let mut consumed = failed_consumed(&failed);
+        let (attr, src) = attribute_lenient(&files, &failed, &mut consumed, &diag, &b_path);
         assert_eq!(attr.path, b_path);
         assert!(src.contains("return 222;"), "{src}");
         let theme = diagnostics::theme::AuraTheme::plain();
@@ -1491,6 +1540,39 @@ mod tests {
         assert!(out.contains("b.rnx"), "{out}");
         assert!(!out.contains("a.rnx"), "{out}");
         assert!(!out.contains("111"), "{out}");
+    }
+
+    #[test]
+    fn failed_owner_consumes_first_unconsumed_exact_match() {
+        let span = Span { start: 2, end: 5 };
+        let diag = Diagnostic::new(Code::E108, "probe").with_span(span);
+        let failed = vec![
+            (
+                PathBuf::from("a.rnx"),
+                "aaa".to_string(),
+                vec![(Code::E108, Some(span))],
+            ),
+            (
+                PathBuf::from("b.rnx"),
+                "bbb".to_string(),
+                vec![(Code::E108, Some(span)), (Code::E108, Some(span))],
+            ),
+        ];
+        let mut consumed = failed_consumed(&failed);
+        let first = failed_owner(&failed, &mut consumed, &diag, Some(Path::new("b.rnx")));
+        assert_eq!(first, Some(1));
+        assert_eq!(failed[first.unwrap()].0, PathBuf::from("b.rnx"));
+        assert_eq!(consumed, vec![vec![false], vec![true, false]]);
+        let second = failed_owner(&failed, &mut consumed, &diag, Some(Path::new("b.rnx")));
+        assert_eq!(second, Some(1));
+        let third = failed_owner(&failed, &mut consumed, &diag, Some(Path::new("b.rnx")));
+        assert_eq!(third, Some(0));
+        assert_eq!(failed[third.unwrap()].0, PathBuf::from("a.rnx"));
+        assert_eq!(
+            failed_owner(&failed, &mut consumed, &diag, Some(Path::new("b.rnx"))),
+            None
+        );
+        assert_eq!(failed[1].2.len(), 2);
     }
 
     #[test]

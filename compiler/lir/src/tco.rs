@@ -28,7 +28,7 @@ fn body_allowed(ins: &Instr) -> bool {
         | Instr::GetFieldByName { .. }
         | Instr::ObjNew { .. }
         | Instr::StackAlloc { .. }
-        | Instr::Call { .. } => true,
+        | Instr::Call(_) => true,
         _ => false,
     }
 }
@@ -59,15 +59,7 @@ fn tail_sites(func: &Function, self_id: usize) -> Vec<TailSite> {
         let Some(last) = block.instrs.last() else {
             continue;
         };
-        if let Instr::Call {
-            span: _,
-            dsts,
-            err: None,
-            target,
-            args,
-            ..
-        } = last
-        {
+        if let Instr::Call(call) = last && call.err.is_none() { let dsts = &call.dsts; let target = &call.target; let args = &call.args;
             let callee = match target {
                 CallTarget::Fn(id) => Some(*id),
                 CallTarget::Method { method, .. } => Some(*method),
@@ -154,6 +146,15 @@ pub fn optimize_tail_calls(func: &mut Function, self_id: usize) -> bool {
     if sites.is_empty() {
         return false;
     }
+    let self_returns = sites.len();
+    let total_returns = func
+        .blocks
+        .iter()
+        .filter(|block| matches!(block.term, Terminator::Ret(_)))
+        .count();
+    if self_returns == total_returns {
+        return false;
+    }
     for site in &sites {
         if site.args.len() != func.params.len() {
             return false;
@@ -173,9 +174,9 @@ mod tests {
     fn recursive_sum() -> (Module, usize) {
         let mut module = Module::default();
         module.functions.push(Function {
-            name: "sumDown".to_string(),
-            params: vec![LirType::I64, LirType::I64],
-            sig_params: Vec::new(),
+            name: "sumDown".into(),
+            params: std::sync::Arc::from(vec![LirType::I64, LirType::I64]),
+            sig_params: std::sync::Arc::from(Vec::new()),
             ret: LirType::I64,
             throws: false,
             is_unsafe: false,
@@ -234,19 +235,19 @@ mod tests {
                             lhs: 1,
                             rhs: 0,
                         },
-                        Instr::Call {
+                        Instr::Call(Box::new(CallData {
                             span: UNKNOWN_SPAN,
                             dsts: vec![7],
                             err: None,
                             target: CallTarget::Fn(0),
                             args: vec![5, 6],
-                        },
+                        })),
                     ],
                     term: Terminator::Ret(vec![7]),
                 },
             ],
         });
-        module.fn_index.insert("sumDown".to_string(), 0);
+        module.fn_index.insert("sumDown".into(), 0);
         (module, 0)
     }
 
@@ -259,7 +260,7 @@ mod tests {
             !f.blocks
                 .iter()
                 .flat_map(|b| b.instrs.iter())
-                .any(|i| { matches!(i, Instr::Call { .. }) })
+                .any(|i| { matches!(i, Instr::Call(_)) })
         );
         let backs: usize = f
             .blocks

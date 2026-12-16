@@ -7,10 +7,10 @@ mod mem;
 
 pub(super) struct FnLower<'a, M> {
     pub(super) lir: &'a LirModule,
-    pub(super) ids: &'a BTreeMap<String, FuncId>,
-    pub(super) foreign: &'a BTreeMap<(String, String), FuncId>,
+    pub(super) ids: &'a BTreeMap<Arc<str>, FuncId>,
+    pub(super) foreign: &'a BTreeMap<(Arc<str>, Arc<str>), FuncId>,
     pub(super) hot_sigs: Option<&'a BTreeMap<FuncId, Signature>>,
-    pub(super) hot_slots: Option<&'a BTreeMap<String, FunctionSlotId>>,
+    pub(super) hot_slots: Option<&'a BTreeMap<Arc<str>, FunctionSlotId>>,
     pub(super) hot_base: usize,
     pub(super) alloc: FuncId,
     pub(super) release: FuncId,
@@ -22,8 +22,6 @@ pub(super) struct FnLower<'a, M> {
     pub(super) concat: FuncId,
     pub(super) streq: FuncId,
     pub(super) strcmp: FuncId,
-    pub(super) print_val: FuncId,
-    pub(super) print_str: FuncId,
     pub(super) int_to_str: FuncId,
     pub(super) uint_to_str: FuncId,
     pub(super) float_to_str: FuncId,
@@ -82,6 +80,7 @@ pub(super) struct FnLower<'a, M> {
     pub(super) net_error_text: FuncId,
     pub(super) net_close: FuncId,
     pub(super) net_listener_bind: FuncId,
+    pub(super) net_listener_bind_reuseport: FuncId,
     pub(super) net_listener_port: FuncId,
     pub(super) net_listener_accept_start: FuncId,
     pub(super) net_listener_accept_wait: FuncId,
@@ -192,7 +191,6 @@ pub(super) struct FnLower<'a, M> {
     pub(super) closure_new: FuncId,
     pub(super) closure_set: FuncId,
     pub(super) closure_release: FuncId,
-    pub(super) panic_str: FuncId,
     pub(super) fatal_span: FuncId,
     pub(super) spawn_closure: FuncId,
     pub(super) join_val: FuncId,
@@ -224,6 +222,7 @@ pub(super) struct FnLower<'a, M> {
     pub(super) array_slice: FuncId,
     pub(super) bytes_fns: &'a BTreeMap<String, FuncId>,
     pub(super) statics: &'a BTreeMap<String, DataId>,
+    pub(super) cells: &'a [DataId],
     pub(super) module: &'a mut M,
     pub(super) vars: Vec<cranelift_frontend::Variable>,
     pub(super) ftypes: Vec<LirType>,
@@ -233,11 +232,19 @@ pub(super) struct FnLower<'a, M> {
     pub(super) ever_owned: BTreeSet<Local>,
     pub(super) nborrowed: usize,
     pub(super) in_enum_dtor: bool,
-    pub(super) defers: Vec<Vec<Instr>>,
+    pub(super) defers: Vec<std::sync::Arc<[Instr]>>,
     pub(super) defer_base: cranelift_frontend::Variable,
     pub(super) dom: lir::licm::DominatorTree,
     pub(super) cur_block: usize,
-    pub(super) writes: BTreeMap<Local, Vec<usize>>,
+    pub(super) cur_instr: usize,
+    pub(super) writes: BTreeMap<Local, Vec<(usize, usize)>>,
+    pub(super) release_old_ok: BTreeMap<(usize, usize, Local), bool>,
+    pub(super) copy_retain_ok: BTreeMap<(usize, usize), bool>,
+    pub(super) fn_fresh: BTreeMap<usize, bool>,
+    pub(super) any_str: BTreeSet<Local>,
+    pub(super) ret_safe: BTreeMap<usize, BTreeSet<Local>>,
+    pub(super) ever_union: BTreeSet<Local>,
+    pub(super) param_shadows: Vec<Option<cranelift_frontend::Variable>>,
 }
 
 impl<M: Module> FnLower<'_, M> {
@@ -245,15 +252,36 @@ impl<M: Module> FnLower<'_, M> {
         b.use_var(self.vars[l as usize])
     }
 
-    pub(super) fn set(&mut self, b: &mut FunctionBuilder<'_>, dst: Local, v: cranelift_codegen::ir::Value) {
+    pub(super) fn set(&mut self, b: &mut FunctionBuilder<'_>, dst: Local, v: cranelift_codegen::ir::Value) -> Result<(), String> {
+        let heap_typed = matches!(
+            self.ftypes.get(dst as usize),
+            Some(LirType::Obj(_))
+                | Some(LirType::Str)
+                | Some(LirType::Array(_))
+                | Some(LirType::Enum(_))
+                | Some(LirType::Any)
+                | Some(LirType::Closure)
+                | Some(LirType::Error)
+        );
+        let release_old = self
+            .release_old_ok
+            .get(&(self.cur_block, self.cur_instr, dst))
+            .copied()
+            .unwrap_or(false);
+        if heap_typed && (dst as usize) >= self.nborrowed && !self.stack.contains(&dst) && release_old {
+            self.release_any(b, dst, Some(v))?;
+        }
         b.def_var(self.vars[dst as usize], v);
-        self.writes.entry(dst).or_default().push(self.cur_block);
+        self.writes.entry(dst).or_default().push((self.cur_block, self.cur_instr));
+        Ok(())
     }
 
     pub(super) fn write_dominates(&self, dst: Local) -> bool {
-        self.writes
-            .get(&dst)
-            .is_some_and(|blocks| blocks.iter().any(|b| self.dom.dominates(*b, self.cur_block)))
+        self.writes.get(&dst).is_some_and(|writes| {
+            writes.iter().any(|&(b, i)| {
+                self.dom.dominates(b, self.cur_block) && (b != self.cur_block || i < self.cur_instr)
+            })
+        })
     }
 
     pub(super) fn emit_run_defers(
@@ -304,7 +332,7 @@ impl<M: Module> FnLower<'_, M> {
             extra.push(next);
             b.ins().brif(is_mine, do_bb, &[], next, &[]);
             b.switch_to_block(do_bb);
-            for ins in body {
+            for ins in body.iter() {
                 self.instr(b, ins)?;
             }
             b.ins().jump(head, &[]);
@@ -321,7 +349,7 @@ impl<M: Module> FnLower<'_, M> {
     }
 
     pub(super) fn obj_size(&self, l: Local) -> Result<usize, String> {        match self.ftypes.get(l as usize) {
-            Some(LirType::Obj(name)) => match self.lir.class_index.get(name) {
+            Some(LirType::Obj(name)) => match self.lir.class_index.get(&**name) {
                 Some(ci) => Ok(instance_size(self.lir.classes[*ci].fields.len())),
                 None => Err("unknown class".to_string()),
             },
@@ -393,7 +421,6 @@ impl<M: Module> FnLower<'_, M> {
         let ptr = self.guarded_ptr(b, l, keep);
         self.release_str_val(b, ptr);
         self.owned.remove(&l);
-        self.ever_owned.remove(&l);
         Ok(())
     }
 
@@ -444,7 +471,7 @@ impl<M: Module> FnLower<'_, M> {
     // class retain/release (those abort on inline values and misread boxes).
     pub(super) fn erased_obj(&self, l: Local) -> bool {
         match self.ftypes.get(l as usize) {
-            Some(LirType::Obj(name)) => !self.lir.class_index.contains_key(name),
+            Some(LirType::Obj(name)) => !self.lir.class_index.contains_key(&**name),
             _ => false,
         }
     }
@@ -489,13 +516,15 @@ impl<M: Module> FnLower<'_, M> {
         l: Local,
         keep: Option<cranelift_codegen::ir::Value>,
     ) -> Result<(), String> {
+        if self.any_str.contains(&l) {
+            return self.release_str(b, l, keep);
+        }
         match self.ftypes.get(l as usize).cloned() {
             Some(LirType::Closure) => {
                 let ptr = self.guarded_ptr(b, l, keep);
                 let callee = self.module.declare_func_in_func(self.closure_release, &mut b.func);
                 b.ins().call(callee, &[ptr]);
                 self.owned.remove(&l);
-                self.ever_owned.remove(&l);
                 Ok(())
             }
             Some(LirType::Str) => self.release_str(b, l, keep),
@@ -504,21 +533,18 @@ impl<M: Module> FnLower<'_, M> {
                 let callee = self.module.declare_func_in_func(self.error_release, &mut b.func);
                 b.ins().call(callee, &[ptr]);
                 self.owned.remove(&l);
-                self.ever_owned.remove(&l);
                 Ok(())
             }
             Some(LirType::Any) => {
                 let ptr = self.guarded_ptr(b, l, keep);
                 self.any_release_val(b, ptr);
                 self.owned.remove(&l);
-                self.ever_owned.remove(&l);
                 Ok(())
             }
             Some(LirType::Array(inner)) => {
                 let ptr = self.guarded_ptr(b, l, keep);
                 self.release_array_val(b, ptr, &inner)?;
                 self.owned.remove(&l);
-                self.ever_owned.remove(&l);
                 Ok(())
             }
             Some(LirType::Enum(ei)) => {
@@ -530,10 +556,9 @@ impl<M: Module> FnLower<'_, M> {
                 let n = b.ins().iconst(types::I64, size);
                 b.ins().call(callee, &[ptr, n, dtor]);
                 self.owned.remove(&l);
-                self.ever_owned.remove(&l);
                 Ok(())
             }
-            Some(LirType::Obj(name)) if self.lir.class_index.get(&name).is_none() => {
+            Some(LirType::Obj(name)) if self.lir.class_index.get(&*name).is_none() => {
                 // Erased type parameter (e.g. bare `T` in generic prelude code):
                 // no class metadata exists, but the slot holds the uniform
                 // value representation, so tag-dispatched release is exact for
@@ -542,22 +567,9 @@ impl<M: Module> FnLower<'_, M> {
                 let ptr = self.guarded_ptr(b, l, keep);
                 self.any_release_val(b, ptr);
                 self.owned.remove(&l);
-                self.ever_owned.remove(&l);
                 Ok(())
             }
             _ => self.drop_owned(b, l, keep),
-        }
-    }
-
-    pub(super) fn print_tag(ty: &LirType) -> i64 {
-        match ty {
-            LirType::I64 => runtime::native::TAG_INT as i64,
-            LirType::U64 => runtime::native::TAG_UINT as i64,
-            LirType::Bool => runtime::native::TAG_BOOL as i64,
-            LirType::F64(_) => runtime::native::TAG_FLOAT as i64,
-            LirType::Str => runtime::native::TAG_STR as i64,
-            LirType::Error => runtime::native::TAG_STR as i64,
-            _ => runtime::native::TAG_PTR as i64,
         }
     }
 
@@ -574,11 +586,11 @@ impl<M: Module> FnLower<'_, M> {
             Some(LirType::Obj(name)) => name.clone(),
             _ => return Err("dtor of non-object".to_string()),
         };
-        let ci = self.lir.class_index.get(&name).copied().ok_or("unknown class".to_string())?;
+        let ci = self.lir.class_index.get(&*name).copied().ok_or("unknown class".to_string())?;
         match self.lir.classes[ci].dtor {
             Some(fid) => {
                 let fname = self.lir.functions[fid].name.clone();
-                let id = *self.ids.get(&fname).ok_or("unknown dtor".to_string())?;
+                let id = *self.ids.get(&*fname).ok_or("unknown dtor".to_string())?;
                 let fr = self.module.declare_func_in_func(id, &mut b.func);
                 Ok(b.ins().func_addr(types::I64, fr))
             }
@@ -590,7 +602,7 @@ impl<M: Module> FnLower<'_, M> {
         match self.lir.classes[ci].dtor {
             Some(fid) => {
                 let fname = self.lir.functions[fid].name.clone();
-                let id = *self.ids.get(&fname).ok_or("unknown dtor".to_string())?;
+                let id = *self.ids.get(&*fname).ok_or("unknown dtor".to_string())?;
                 let fr = self.module.declare_func_in_func(id, &mut b.func);
                 Ok(b.ins().func_addr(types::I64, fr))
             }
@@ -602,7 +614,7 @@ impl<M: Module> FnLower<'_, M> {
         match self.lir.enums.get(ei).and_then(|e| e.dtor) {
             Some(fid) => {
                 let fname = self.lir.functions[fid].name.clone();
-                let id = *self.ids.get(&fname).ok_or("unknown enum dtor".to_string())?;
+                let id = *self.ids.get(&*fname).ok_or("unknown enum dtor".to_string())?;
                 let fr = self.module.declare_func_in_func(id, &mut b.func);
                 Ok(b.ins().func_addr(types::I64, fr))
             }
@@ -611,14 +623,14 @@ impl<M: Module> FnLower<'_, M> {
     }
 
     pub(super) fn array_elem_dtor(&mut self, b: &mut FunctionBuilder<'_>, elem: &LirType) -> Result<cranelift_codegen::ir::Value, String> {
-        if let Some(fid) = self.lir.array_dtors.get(&type_key(elem)).copied() {
+        if let Some(fid) = self.lir.array_dtors.get(type_key(elem).as_str()).copied() {
             let fname = self.lir.functions[fid].name.clone();
-            let id = *self.ids.get(&fname).ok_or("unknown array dtor".to_string())?;
+            let id = *self.ids.get(&*fname).ok_or("unknown array dtor".to_string())?;
             let fr = self.module.declare_func_in_func(id, &mut b.func);
             return Ok(b.ins().func_addr(types::I64, fr));
         }
         match elem {
-            LirType::Obj(name) => match self.lir.class_index.get(name) {
+            LirType::Obj(name) => match self.lir.class_index.get(&**name) {
                 Some(ci) => self.dtor_for_class(b, *ci),
                 None => Ok(b.ins().iconst(types::I64, 0)),
             },
@@ -632,10 +644,10 @@ impl<M: Module> FnLower<'_, M> {
             }
             LirType::Array(_) => {
                 let key = type_key(elem);
-                match self.lir.array_dtors.get(&key) {
+                match self.lir.array_dtors.get(key.as_str()) {
                     Some(fid) => {
                         let fname = self.lir.functions[*fid].name.clone();
-                        let id = *self.ids.get(&fname).ok_or("unknown array dtor".to_string())?;
+                        let id = *self.ids.get(&*fname).ok_or("unknown array dtor".to_string())?;
                         let fr = self.module.declare_func_in_func(id, &mut b.func);
                         Ok(b.ins().func_addr(types::I64, fr))
                     }
@@ -671,8 +683,8 @@ impl<M: Module> FnLower<'_, M> {
 
     pub(super) fn release_array_elem(&mut self, b: &mut FunctionBuilder<'_>, arr: Local, v: cranelift_codegen::ir::Value) -> Result<(), String> {
         match self.ftypes.get(arr as usize).cloned() {
-            Some(LirType::Array(inner)) => match *inner {
-                LirType::Obj(name) => match self.lir.class_index.get(&name) {
+            Some(LirType::Array(inner)) => match (*inner).clone() {
+                LirType::Obj(name) => match self.lir.class_index.get(&*name) {
                     Some(ci) => {
                         let size = instance_size(self.lir.classes[*ci].fields.len());
                         let dtor = self.dtor_for_class(b, *ci)?;
@@ -723,7 +735,6 @@ impl<M: Module> FnLower<'_, M> {
         let n = b.ins().iconst(types::I64, size);
         b.ins().call(callee, &[ptr, n, dtor]);
         self.owned.remove(&l);
-        self.ever_owned.remove(&l);
         Ok(())
     }
 
@@ -732,7 +743,7 @@ impl<M: Module> FnLower<'_, M> {
             Some(LirType::Obj(name)) => name.clone(),
             _ => return Err("field of non-object".to_string()),
         };
-        let ci = self.lir.class_index.get(&name).copied().ok_or("unknown class".to_string())?;
+        let ci = self.lir.class_index.get(&*name).copied().ok_or("unknown class".to_string())?;
         if field >= self.lir.classes[ci].fields.len() {
             return Err("field out of range".to_string());
         }
@@ -742,7 +753,7 @@ impl<M: Module> FnLower<'_, M> {
     pub(super) fn field_obj_size(&self, obj: Local, field: usize) -> Result<usize, String> {
         let ci = self.field_class(obj, field)?;
         match &self.lir.classes[ci].fields[field].ty {
-            LirType::Obj(name) => match self.lir.class_index.get(name) {
+            LirType::Obj(name) => match self.lir.class_index.get(&**name) {
                 Some(fci) => Ok(instance_size(self.lir.classes[*fci].fields.len())),
                 None => Err("unknown field class".to_string()),
             },
@@ -753,7 +764,7 @@ impl<M: Module> FnLower<'_, M> {
     pub(super) fn field_dtor_addr(&mut self, b: &mut FunctionBuilder<'_>, obj: Local, field: usize) -> Result<cranelift_codegen::ir::Value, String> {
         let ci = self.field_class(obj, field)?;
         let dtor = match &self.lir.classes[ci].fields[field].ty {
-            LirType::Obj(name) => match self.lir.class_index.get(name) {
+            LirType::Obj(name) => match self.lir.class_index.get(&**name) {
                 Some(fci) => self.lir.classes[*fci].dtor,
                 None => return Err("unknown field class".to_string()),
             },
@@ -762,7 +773,7 @@ impl<M: Module> FnLower<'_, M> {
         match dtor {
             Some(fid) => {
                 let fname = self.lir.functions[fid].name.clone();
-                let id = *self.ids.get(&fname).ok_or("unknown dtor".to_string())?;
+                let id = *self.ids.get(&*fname).ok_or("unknown dtor".to_string())?;
                 let fr = self.module.declare_func_in_func(id, &mut b.func);
                 Ok(b.ins().func_addr(types::I64, fr))
             }
@@ -792,7 +803,7 @@ impl<M: Module> FnLower<'_, M> {
             Some(LirType::Obj(name)) => name.clone(),
             _ => return Err("field of non-object".to_string()),
         };
-        let ci = self.lir.class_index.get(&name).copied().ok_or("unknown class".to_string())?;
+        let ci = self.lir.class_index.get(&*name).copied().ok_or("unknown class".to_string())?;
         let fi = self.lir.classes[ci]
             .field_index
             .get(field)
@@ -853,9 +864,11 @@ impl<M: Module> FnLower<'_, M> {
             Instr::ReleaseField { .. } => self.lower_release_field(b, ins)?,
             Instr::Concat { .. } => self.lower_concat(b, ins)?,
             Instr::ToStr { .. } => self.lower_to_str(b, ins)?,
-            Instr::Call { .. } => self.lower_call(b, ins)?,
+            Instr::Call(_) => self.lower_call(b, ins)?,
             Instr::Defer { .. } => self.lower_defer(b, ins)?,
             Instr::RunDefers { .. } => self.lower_run_defers(b, ins)?,
+            Instr::StaticLoad { .. } => self.lower_static_load(b, ins)?,
+            Instr::StaticStore { .. } => self.lower_static_store(b, ins)?,
             _ => return Err("unsupported instr".to_string()),
         }
         Ok(())

@@ -9,7 +9,7 @@ impl<'a> Machine<'a> {
                 Ok(crate::value::GMapKey::Float(bits))
             }
             Value::Bool(b) => Ok(crate::value::GMapKey::Bool(*b)),
-            Value::Str(s) => Ok(crate::value::GMapKey::Str(s.clone())),
+            Value::Str(s) => Ok(crate::value::GMapKey::Str(s.to_string())),
             Value::Obj { slot, epoch } => Ok(crate::value::GMapKey::Obj(*slot, *epoch)),
             other => Err(ExecError::Fatal(format!("unhashable key type `{}`", other.display()))),
         }
@@ -28,10 +28,10 @@ impl<'a> Machine<'a> {
             TAPE_INT => Ok(Value::Int(int_at(doc, idx))),
             TAPE_FLOAT => Ok(Value::Float(float_at(doc, idx), FloatKind::Strict)),
             TAPE_STR => match std::str::from_utf8(str_at(doc, idx)) {
-                Ok(s) => Ok(Value::Str(s.to_string())),
-                Err(_) => Ok(Value::Str(
+                Ok(s) => Ok(Value::Str(std::sync::Arc::from(s.to_string()))),
+                Err(_) => Ok(Value::Str(std::sync::Arc::from(
                     String::from_utf8_lossy(str_at(doc, idx)).into_owned(),
-                )),
+                ))),
             },
             TAPE_ARRAY => {
                 let mut elems = Vec::with_capacity(array_count(&doc.nodes, idx));
@@ -71,8 +71,8 @@ impl<'a> Machine<'a> {
             TypedVal::Int(n) => Ok(Value::Int(n)),
             TypedVal::Float(f) => Ok(Value::Float(f, FloatKind::Strict)),
             TypedVal::Str(bytes) => match String::from_utf8(bytes) {
-                Ok(s) => Ok(Value::Str(s)),
-                Err(e) => Ok(Value::Str(String::from_utf8_lossy(e.as_bytes()).into_owned())),
+                Ok(s) => Ok(Value::Str(std::sync::Arc::from(s))),
+                Err(e) => Ok(Value::Str(std::sync::Arc::from(String::from_utf8_lossy(e.as_bytes()).into_owned()))),
             },
             TypedVal::Nested(doc) => self.json_from_tape(&doc, 0),
         }
