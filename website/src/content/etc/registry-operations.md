@@ -24,7 +24,7 @@ One-time setup in the Cloudflare dashboard:
 
 1. Connect the repository, set the project root to `website`.
 2. Build command: `npm run build:wasm && npm run build`. The `prebuild` step regenerates the docs payloads automatically.
-3. Build output directory: `.svelte-kit/cloudflare`. Environment: Node 22.
+3. Build output directory: `.svelte-kit/cloudflare`. Environment: Node 24.24.
 4. Compatibility date: `2026-09-01` (the `wrangler.toml` in `website/` carries the local-dev flavor; the dashboard keeps the production date).
 5. Add an R2 bucket and bind it as `CHUNKS`. Without the binding the registry runs (bytes stay inline in Turso), but that shape is for dev only: it bills Turso rows for every byte.
 6. Set the environment variables below. Generate each secret with `openssl rand -hex 32`.

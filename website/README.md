@@ -79,7 +79,7 @@ caching). One-time setup in the Cloudflare dashboard:
   (`build:wasm` compiles the playground engine; `prebuild` then syncs
   docs and the search index automatically).
 - Build output directory: `.svelte-kit/cloudflare`.
-- Environment: Node 22.
+- Environment: Node 24.24.
 
 Benchmark data flow: the monthly `Monthly benchmarks` workflow re-runs
 `python3 benches/harness/runner.py` and POSTs the result to

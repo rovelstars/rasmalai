@@ -1,18 +1,19 @@
 import { readFile, sortedFileList } from '../vfs';
 import type { IdeProject } from '../project-model';
 
-export const DISTRO_GITHUB_URL =
-	'https://github.com/pithings/unkernel/releases/download/v0.3.0-261211-8c60aa6/alpine.erofs';
-export const DISTRO_URL = '/fullos/alpine.erofs';
-export const DISTRO_SHA256 = '562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc';
-export const DISTRO_SIZE = 4046848;
-export const DEBIAN_URL = '/fullos/debian.erofs';
-export const DEBIAN_SHA256 = '15c80aff5089bf6cbcd82964bcecafa1bea5086aa526170bcbd4974b947cdf78';
-export const DEBIAN_SIZE = 77791232;
-export const RNX_MUSL_LATEST_URL =
-	'https://github.com/rovelstars/rasmalai/releases/latest/download/rnx-aarch64-linux-musl.tar.gz';
-export const RNX_GUEST_BIN = '/data/rnx/bin/rnx';
-export const RNX_INSTALLER_URL = 'https://rasmalai.rovelstars.com/install.sh';
+export {
+	DEBIAN_GITHUB_URL,
+	DEBIAN_SHA256,
+	DEBIAN_SIZE,
+	DEBIAN_URL,
+	DISTRO_GITHUB_URL,
+	DISTRO_SHA256,
+	DISTRO_SIZE,
+	DISTRO_URL,
+	RNX_GUEST_BIN,
+	RNX_INSTALLER_URL,
+	RNX_MUSL_LATEST_URL
+} from './distros';
 
 export function filesFromProject(p: IdeProject): Record<string, string> {
 	const out: Record<string, string> = {};

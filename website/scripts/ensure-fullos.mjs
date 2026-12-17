@@ -7,18 +7,19 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = join(root, 'static', 'fullos');
 
 const PINNED_VERSION = 'v0.3.0-261211-8c60aa6';
+// Cloudflare Pages rejects any single static asset over 25 MiB, so only the
+// Alpine image is mirrored; Debian streams through /fullos/debian.erofs.
 const DISTROS = [
 	{
 		file: 'alpine.erofs',
 		size: 4046848,
 		sha256: '562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc'
-	},
-	{
-		file: 'debian.erofs',
-		size: 77791232,
-		sha256: '15c80aff5089bf6cbcd82964bcecafa1bea5086aa526170bcbd4974b947cdf78'
 	}
 ];
+
+for (const retired of ['debian.erofs']) {
+	rmSync(join(outDir, retired), { force: true });
+}
 
 function digest(bytes) {
 	return createHash('sha256').update(bytes).digest('hex');
