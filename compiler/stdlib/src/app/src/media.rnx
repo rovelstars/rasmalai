@@ -18,12 +18,22 @@
 //!
 //! Video and camera frames are RGBA with a 24-byte header, so the existing
 //! `Image` view and both renderers accept them without a PNG round trip.
-import { ByteBuffer, UInt8View } from "@std/bytes"
+import {
+    ByteBuffer,
+    UInt8View
+} from "@std/bytes"
 import { Env } from "@std/env"
 import { Clock } from "@std/time"
 import { Pixel } from "ffmpeg/util/format/pixel/Pixel"
 import { VideoFrameVideo as Video } from "ffmpeg/util/frame/video/Video"
-import { FFAudioDecoder, FFCodecContext, FFInput, FFPacket, FFVideoDecoder, FFVideoFrame } from "ffmpeg"
+import {
+    FFAudioDecoder,
+    FFCodecContext,
+    FFInput,
+    FFPacket,
+    FFVideoDecoder,
+    FFVideoFrame
+} from "ffmpeg"
 
 const FRAME_HEADER: Int = 24
 const MAGIC: Int = 0x52584E52
@@ -271,7 +281,6 @@ pub class AudioPlayer {
             this.input = FFInput.wrap(0)
         }
     }
-
 }
 
 /** A decoded video stream. Frames are RGBA and fit the `Image` view directly. */

@@ -1,5 +1,4 @@
 //! Platform identity for app code.
-
 import { OS } from "@std/os"
 
 /** The host platform, with the checks an app usually branches on. */

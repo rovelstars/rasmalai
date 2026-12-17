@@ -6,21 +6,69 @@
 //! gaussian, and composite the full-frame result as an image. Text and
 //! images inside a blur body are skipped during the CPU replay (vello_cpu
 //! exposes no generated glyph-run fill or image paint).
-
-import { ByteBuffer, UInt8View, Float32View, Float64View } from "@std/bytes"
+import {
+    ByteBuffer,
+    UInt8View,
+    Float32View,
+    Float64View
+} from "@std/bytes"
 import { Map } from "@std/collections"
 import { Math } from "@std/math"
-import { GpuScene, GAffine, GColor, GColorStop, GImageData, GRenderer, GBezPath, GFontData, Glyph as VelloGlyph } from "vello"
-import { LayoutContext, StyleProperty, FontStyleValue, Glyph, ParleyFontContext } from "parley"
-import { Device, Queue, TextureView } from "wgpu"
-import { RenderContext, Resources, PaintType, AlphaColor, Color, Rect, PixmapMut, Affine as CpuAffine, BezPath as CpuBezPath, PointKurboStruct as CpuPoint, Stroke as CpuStroke, Cap as CpuCap, Join as CpuJoin, Fill as CpuFill, BlendMode as CpuBlend, Mix as CpuMix, Compose as CpuCompose } from "vello_cpu"
+import {
+    GpuScene,
+    GAffine,
+    GColor,
+    GColorStop,
+    GImageData,
+    GRenderer,
+    GBezPath,
+    GFontData,
+    Glyph as VelloGlyph
+} from "vello"
+import {
+    LayoutContext,
+    StyleProperty,
+    FontStyleValue,
+    Glyph,
+    ParleyFontContext
+} from "parley"
+import {
+    Device,
+    Queue,
+    TextureView
+} from "wgpu"
+import {
+    RenderContext,
+    Resources,
+    PaintType,
+    AlphaColor,
+    Color,
+    Rect,
+    PixmapMut,
+    Affine as CpuAffine,
+    BezPath as CpuBezPath,
+    PointKurboStruct as CpuPoint,
+    Stroke as CpuStroke,
+    Cap as CpuCap,
+    Join as CpuJoin,
+    Fill as CpuFill,
+    BlendMode as CpuBlend,
+    Mix as CpuMix,
+    Compose as CpuCompose
+} from "vello_cpu"
 
 fn cpuRoundedRectPath(x: Float, y: Float, w: Float, h: Float, r: Float): CpuBezPath {
     let path = new CpuBezPath()
     let rad = r
-    if rad < 0.0 { rad = 0.0 }
-    if rad > w / 2.0 { rad = w / 2.0 }
-    if rad > h / 2.0 { rad = h / 2.0 }
+    if rad < 0.0 {
+        rad = 0.0
+    }
+    if rad > w / 2.0 {
+        rad = w / 2.0
+    }
+    if rad > h / 2.0 {
+        rad = h / 2.0
+    }
     path.moveTo(CpuPoint(x + rad, y))
     path.lineTo(CpuPoint(x + w - rad, y))
     path.quadTo(CpuPoint(x + w, y), CpuPoint(x + w, y + rad))
@@ -130,7 +178,7 @@ class FontEntry {
 class ShapeEntry {
     let font: GFontData
     let size: Float
-    let glyphs: Array<VelloGlyph>
+    let glyphs: Array < VelloGlyph >
 
     init(font: GFontData, size: Float, glyphs: Array<VelloGlyph>) {
         this.font = font
@@ -248,11 +296,17 @@ fn textStyle(e: Float, f: Float): Array<Int> {
     let family = normalizeFamily(packed / 1000000)
     let styles = packed % 1000000
     let italic = 0
-    if styles >= 10000 { italic = 1 }
+    if styles >= 10000 {
+        italic = 1
+    }
     let raw = styles
-    if italic == 1 { raw = styles - 10000 }
+    if italic == 1 {
+        raw = styles - 10000
+    }
     let trackingBits = 0
-    if f == f { trackingBits = 1 }
+    if f == f {
+        trackingBits = 1
+    }
     let out: Array<Int> = []
     out.push(normalizeWeight(raw))
     out.push(italic)
@@ -266,17 +320,39 @@ fn textStyle(e: Float, f: Float): Array<Int> {
 }
 
 fn genericFamilyString(id: Int): String {
-    if id == 1 { return "serif" }
-    if id == 2 { return "monospace" }
-    if id == 3 { return "cursive" }
-    if id == 4 { return "fantasy" }
-    if id == 5 { return "system-ui" }
-    if id == 6 { return "ui-serif" }
-    if id == 7 { return "ui-sans-serif" }
-    if id == 8 { return "ui-monospace" }
-    if id == 9 { return "ui-rounded" }
-    if id == 10 { return "emoji" }
-    if id == 11 { return "math" }
+    if id == 1 {
+        return "serif"
+    }
+    if id == 2 {
+        return "monospace"
+    }
+    if id == 3 {
+        return "cursive"
+    }
+    if id == 4 {
+        return "fantasy"
+    }
+    if id == 5 {
+        return "system-ui"
+    }
+    if id == 6 {
+        return "ui-serif"
+    }
+    if id == 7 {
+        return "ui-sans-serif"
+    }
+    if id == 8 {
+        return "ui-monospace"
+    }
+    if id == 9 {
+        return "ui-rounded"
+    }
+    if id == 10 {
+        return "emoji"
+    }
+    if id == 11 {
+        return "math"
+    }
     return "sans-serif"
 }
 
@@ -344,7 +420,7 @@ fn shapeText(state: SceneState, text: String, size: Float, weight: Int, italic: 
     }
     let keepAll = keepFcx + keepCx + keepLayout
     if keepAll == -999999999 {
-        return []
+        return[]
     }
     return out
 }
@@ -372,7 +448,9 @@ fn registerFontScene(state: SceneState, id: Int, name: String, data: UInt8View):
         faces -= 1
     }
     let existingPart = 0
-    if existing >= 0 { existingPart = existingBytes }
+    if existing >= 0 {
+        existingPart = existingBytes
+    }
     let bytes = state.fontBytes - existingPart + data.length()
     if faces >= 16 || bytes > 8388608 {
         return -2
@@ -580,11 +658,17 @@ fn cpuStraighten(out: ByteBuffer, byteCount: Int): Void {
             let g = (out.readUInt8(i + 1) * 255 + a / 2) / a
             let b = (out.readUInt8(i + 2) * 255 + a / 2) / a
             let cr = r
-            if cr > 255 { cr = 255 }
+            if cr > 255 {
+                cr = 255
+            }
             let cg = g
-            if cg > 255 { cg = 255 }
+            if cg > 255 {
+                cg = 255
+            }
             let cb = b
-            if cb > 255 { cb = 255 }
+            if cb > 255 {
+                cb = 255
+            }
             out.writeUInt8(i, cr)
             out.writeUInt8(i + 1, cg)
             out.writeUInt8(i + 2, cb)
@@ -629,8 +713,12 @@ fn gaussianBlur(pixels: ByteBuffer, width: Int, height: Int, sigma: Float): Void
             let tap = 0
             while tap < diameter {
                 let sx = x + tap - radius
-                if sx < 0 { sx = 0 }
-                if sx >= width { sx = width - 1 }
+                if sx < 0 {
+                    sx = 0
+                }
+                if sx >= width {
+                    sx = width - 1
+                }
                 let srcAt = (y * width + sx) * 4
                 let wgt = weights[tap] / sum
                 outR += Float(pixels.readUInt8(srcAt)) * wgt
@@ -659,8 +747,12 @@ fn gaussianBlur(pixels: ByteBuffer, width: Int, height: Int, sigma: Float): Void
             let tap = 0
             while tap < diameter {
                 let sy = y + tap - radius
-                if sy < 0 { sy = 0 }
-                if sy >= height { sy = height - 1 }
+                if sy < 0 {
+                    sy = 0
+                }
+                if sy >= height {
+                    sy = height - 1
+                }
                 let srcAt = (sy * width + x) * 4
                 let wgt = weights[tap] / sum
                 outR += tmp[srcAt] * wgt
@@ -682,8 +774,12 @@ fn gaussianBlur(pixels: ByteBuffer, width: Int, height: Int, sigma: Float): Void
 
 fn clampByte(v: Float): Int {
     let r = Int(v + 0.5)
-    if r < 0 { return 0 }
-    if r > 255 { return 255 }
+    if r < 0 {
+        return 0
+    }
+    if r > 255 {
+        return 255
+    }
     return r
 }
 
@@ -778,8 +874,12 @@ fn parseStops(view: UInt8View, blobAt: Int, blobLen: Int, at: Int, count: Int, s
         }
         colors.push(u32At(view, p))
         let clamped = off
-        if clamped < 0.0 { clamped = 0.0 }
-        if clamped > 1.0 { clamped = 1.0 }
+        if clamped < 0.0 {
+            clamped = 0.0
+        }
+        if clamped > 1.0 {
+            clamped = 1.0
+        }
         offsets.push(clamped)
         i += 1
     }
@@ -825,8 +925,12 @@ fn parseCpuFirstColor(view: UInt8View, blobAt: Int, blobLen: Int, at: Int, count
         }
         colors.push(u32At(view, p))
         let clamped = off
-        if clamped < 0.0 { clamped = 0.0 }
-        if clamped > 1.0 { clamped = 1.0 }
+        if clamped < 0.0 {
+            clamped = 0.0
+        }
+        if clamped > 1.0 {
+            clamped = 1.0
+        }
         offsets.push(clamped)
         i += 1
     }
@@ -915,7 +1019,9 @@ fn renderBlurBody(view: UInt8View, blobAt: Int, blobLen: Int, spec: BlurSpec, wi
                 ctx.setTransform(cpuMul(cur, cpuIdentity()))
                 ctx.setPaint(cpuSolidPaint(color))
                 let rule = CpuFill.NonZero
-                if e != 0.0 { rule = CpuFill.EvenOdd }
+                if e != 0.0 {
+                    rule = CpuFill.EvenOdd
+                }
                 ctx.setFillRule(rule)
                 let foundPath: CpuBezPath = path
                 ctx.fillPath(foundPath)
@@ -1094,7 +1200,9 @@ fn buildScene(state: SceneState, view: UInt8View, blobAt: Int, blobLen: Int, cou
                 let italic = style[1] == 1
                 let family = style[2]
                 let tracking = 0.0
-                if style[3] == 1 { tracking = f }
+                if style[3] == 1 {
+                    tracking = f
+                }
                 let familyName = ""
                 if family >= 100 {
                     familyName = registeredFamily(state, family)
@@ -1159,7 +1267,9 @@ fn buildScene(state: SceneState, view: UInt8View, blobAt: Int, blobLen: Int, cou
             let path = buildGpuPath(view, blobAt, a, b, scratch)
             if path != null {
                 let evenOdd = 0
-                if e != 0.0 { evenOdd = 1 }
+                if e != 0.0 {
+                    evenOdd = 1
+                }
                 let foundGpuPath: GBezPath = path
                 scene.fillPath(cur.mul(GAffine.identity()), color, foundGpuPath, evenOdd)
             }

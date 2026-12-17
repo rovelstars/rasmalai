@@ -1,16 +1,69 @@
-import { ByteBuffer, UInt8View, UInt32View } from "@std/bytes"
-import { Instance, Adapter, Device, Queue, RequestAdapterOptionsRefSurface, PowerPreference,
-         DeviceDescriptorOptionRefStr, Features, LimitsWgpu as Limits, ExperimentalFeatures, RequestDeviceResult,
-         MemoryHints, Trace, BufferDescriptorOptionRefStr, BufferUsages,
-         TextureDescriptorOptionRefStrRefSliceTextureFormat, TextureViewDescriptorOptionRefStr,
-         TextureAspect, Texture, TextureView, RequestAdapterError, RequestDeviceError, Extent3d, TextureDimension, TextureFormat, TextureUsages,
-         InstanceDescriptor, Surface, SurfaceTexture, CurrentSurfaceTexture, SurfaceConfigurationVecTextureFormat,
-         CompositeAlphaMode, PresentMode, SurfaceColorSpace,
-         CommandEncoderDescriptorOptionRefStr, TexelCopyBufferInfoRefBuffer,
-         TexelCopyBufferLayout, RangeU64, MapMode, PollType, BufferView, Backends, SurfaceTargetUnsafe } from "wgpu"
-import { renderListScene, registerFontScene, sharedSceneState } from "./scene"
-import { ActiveEventLoop, Window } from "winit"
-import { HostState, HostSlot, HostTable, GpuCore, hostFor } from "./state"
+import {
+    ByteBuffer,
+    UInt8View,
+    UInt32View
+} from "@std/bytes"
+import {
+    Instance,
+    Adapter,
+    Device,
+    Queue,
+    RequestAdapterOptionsRefSurface,
+    PowerPreference,
+    DeviceDescriptorOptionRefStr,
+    Features,
+    LimitsWgpu as Limits,
+    ExperimentalFeatures,
+    RequestDeviceResult,
+    MemoryHints,
+    Trace,
+    BufferDescriptorOptionRefStr,
+    BufferUsages,
+    TextureDescriptorOptionRefStrRefSliceTextureFormat,
+    TextureViewDescriptorOptionRefStr,
+    TextureAspect,
+    Texture,
+    TextureView,
+    RequestAdapterError,
+    RequestDeviceError,
+    Extent3d,
+    TextureDimension,
+    TextureFormat,
+    TextureUsages,
+    InstanceDescriptor,
+    Surface,
+    SurfaceTexture,
+    CurrentSurfaceTexture,
+    SurfaceConfigurationVecTextureFormat,
+    CompositeAlphaMode,
+    PresentMode,
+    SurfaceColorSpace,
+    CommandEncoderDescriptorOptionRefStr,
+    TexelCopyBufferInfoRefBuffer,
+    TexelCopyBufferLayout,
+    RangeU64,
+    MapMode,
+    PollType,
+    BufferView,
+    Backends,
+    SurfaceTargetUnsafe
+} from "wgpu"
+import {
+    renderListScene,
+    registerFontScene,
+    sharedSceneState
+} from "./scene"
+import {
+    ActiveEventLoop,
+    Window
+} from "winit"
+import {
+    HostState,
+    HostSlot,
+    HostTable,
+    GpuCore,
+    hostFor
+} from "./state"
 
 fn hostAbiVersion(): Int {
     return 4
@@ -29,14 +82,17 @@ fn requestAdapterFor(instance: Instance, surface: Surface?, fallback: Bool): Ada
     let waited = instance.requestAdapter(options).wait()
     let adapter: Adapter = null
     switch waited {
-    case .Ok(inner):
+        case.Ok(inner):
         let decoded: Result<Adapter, RequestAdapterError> = inner
         switch decoded {
-        case .Ok(found): adapter = found; pass;
-        case .Err(e): return null; pass;
+            case.Ok(found): adapter = found;
+            pass;
+            case.Err(e): return null;
+            pass;
         }
         pass;
-    case .Err(e): return null; pass;
+        case.Err(e): return null;
+        pass;
     }
     return adapter
 }
@@ -46,18 +102,20 @@ fn makeCore(instance: Instance, adapter: Adapter): GpuCore? {
     let waited = adapter.requestDevice(device_desc).wait()
     let pair: RequestDeviceResult = null
     switch waited {
-    case .Ok(inner):
+        case.Ok(inner):
         let decoded: Result<RequestDeviceResult, RequestDeviceError> = inner
         switch decoded {
-        case .Ok(found): pair = found; pass;
-        case .Err(e): return null; pass;
+            case.Ok(found): pair = found;
+            pass;
+            case.Err(e): return null;
+            pass;
         }
         pass;
-    case .Err(e): return null; pass;
+        case.Err(e): return null;
+        pass;
     }
     return new GpuCore(instance, adapter, pair.field0, pair.field1)
 }
-
 
 fn openSlotCore(state: HostState, slot: HostSlot, el: ActiveEventLoop, window: Window): Bool {
     let windowHandle = window.windowHandle().unwrap()
@@ -175,7 +233,7 @@ fn readback(core: GpuCore, texture: Texture, width: Int, height: Int, out: UInt8
     core.queue.submit([encoder.finish()])
     core.device.pollNative(PollType.Poll)
     core.instance.pollAll(false)
-    buffer.mapAsync(MapMode.Read, RangeU64(0, padded * height), (status: Int): Void => { })
+    buffer.mapAsync(MapMode.Read, RangeU64(0, padded * height), (status: Int): Void => {})
     let spins = 0
     while spins < 200 {
         core.device.pollNative(PollType.Poll)
@@ -240,28 +298,28 @@ fn renderIntoSlot(slot: HostSlot, list: UInt8View, damage: UInt32View): Int {
     let current: CurrentSurfaceTexture = surface.getCurrentTexture()
     let frame: SurfaceTexture? = null
     switch current {
-    case .Success(tex):
+        case.Success(tex):
         frame = tex
         pass;
-    case .Suboptimal(tex):
+        case.Suboptimal(tex):
         frame = tex
         pass;
-    case .Outdated:
+        case.Outdated:
         return -4
         pass;
-    case .Validation:
+        case.Validation:
         return -4
         pass;
-    case .Lost:
+        case.Lost:
         return -4
         pass;
-    case .Timeout:
+        case.Timeout:
         return 1
         pass;
-    case .Occluded:
+        case.Occluded:
         return 1
         pass;
-    default:
+        default:
         return -4
         pass;
     }

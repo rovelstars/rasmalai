@@ -14,16 +14,24 @@ import { Audio as FFAudioDecoder } from rust "ffmpeg::codec::decoder"
 import { Packet as FFPacket } from rust "ffmpeg::codec::packet"
 import { Video as FFVideoFrame } from rust "ffmpeg::util::frame"
 import { fn initialize(): Status as FFInput.initialize = "crate::ffmpeg::init" } from rust "ffmpeg"
-import { fn open(path: String): Result<FFInput, Error> as FFInput.open = "crate::ffmpeg::format::input(\{0})" } from rust "ffmpeg::format"
+import {
+    fn open(path: String): Result<FFInput, Error> as FFInput.open = "crate::ffmpeg::format::input(\{0})"
+} from rust "ffmpeg::format"
 import { fn streams(&self): FFStreamIter as FFInput.streams } from rust "ffmpeg::format::context"
 import { fn duration(&self): Int as FFInput.duration } from rust "ffmpeg::format::context"
 import { fn next(&mut self): FFStream? as FFStreamIter.next = "\{self}.next()" } from rust "ffmpeg::format::context::common"
 import { fn parameters(&self): FFParameters as FFStream.parameters } from rust "ffmpeg::format::stream"
 import { fn medium(&self): Int as FFParameters.medium } from rust "ffmpeg::codec::parameters"
-import { fn fromParameters(parameters: FFParameters): Result<FFCodecContext, Error> as FFCodecContext.fromParameters = "crate::ffmpeg::codec::context::Context::from_parameters(\{0})" } from rust "ffmpeg::codec::context"
+import {
+    fn fromParameters(parameters: FFParameters): Result<FFCodecContext, Error> as FFCodecContext.fromParameters = "crate::ffmpeg::codec::context::Context::from_parameters(\{0})"
+} from rust "ffmpeg::codec::context"
 import { fn decoder(self): FFDecoder as FFCodecContext.decoder } from rust "ffmpeg::codec::context"
-import { fn video(self): Result<FFVideoDecoder, Error> as FFDecoder.video } from rust "ffmpeg::codec::decoder"
-import { fn audio(self): Result<FFAudioDecoder, Error> as FFDecoder.audio } from rust "ffmpeg::codec::decoder"
+import {
+    fn video(self): Result<FFVideoDecoder, Error> as FFDecoder.video
+} from rust "ffmpeg::codec::decoder"
+import {
+    fn audio(self): Result<FFAudioDecoder, Error> as FFDecoder.audio
+} from rust "ffmpeg::codec::decoder"
 import { fn channels(&self): Int as FFAudioDecoder.channels } from rust "ffmpeg::codec::decoder"
 import { fn rate(&self): Int as FFAudioDecoder.rate } from rust "ffmpeg::codec::decoder"
 import { fn width(&self): Int as FFVideoDecoder.width } from rust "ffmpeg::codec::decoder"

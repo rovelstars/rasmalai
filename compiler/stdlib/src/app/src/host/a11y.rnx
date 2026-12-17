@@ -1,9 +1,36 @@
-import { Node, Role, Rect, Action, Toggled, Invalid, Live, NodeId as A11yNodeId } from "accesskit"
-import { AccesskitTreeUpdate, AccesskitNodeId, AccesskitTreeId, Adapter as A11yAdapter, ActivationHandlerImpl, ActionHandlerImpl, DeactivationHandlerImpl, ActionRequest, Tuple_AccesskitNodeId_Node } from "accesskit_winit"
+import {
+    Node,
+    Role,
+    Rect,
+    Action,
+    Toggled,
+    Invalid,
+    Live,
+    NodeId as A11yNodeId
+} from "accesskit"
+import {
+    AccesskitTreeUpdate,
+    AccesskitNodeId,
+    AccesskitTreeId,
+    Adapter as A11yAdapter,
+    ActivationHandlerImpl,
+    ActionHandlerImpl,
+    DeactivationHandlerImpl,
+    ActionRequest,
+    Tuple_AccesskitNodeId_Node
+} from "accesskit_winit"
 import { TreeId as A11yTreeId } from "accesskit"
 import { UInt8View } from "@std/bytes"
-import { ActiveEventLoop, Window } from "winit"
-import { HostState, HostTable, PendingAction, hostFor } from "./state"
+import {
+    ActiveEventLoop,
+    Window
+} from "winit"
+import {
+    HostState,
+    HostTable,
+    PendingAction,
+    hostFor
+} from "./state"
 
 /** One frame's accessibility projection of a semantic node. */
 pub class A11yNode {
@@ -282,139 +309,139 @@ fn a11yNumericValue(text: String, out: Array<Float>): Bool {
 
 pub class A11yTreeBuilder {
     fn buildNode(entry: A11yNode, nodes: Array<A11yNode>): Node {
-    let node = new Node(a11yRoleFor(entry.roleId))
-    if entry.name != "" {
-        node.setLabel(entry.name)
-    }
-    if entry.value != "" {
-        node.setValue(entry.value)
-    }
-    node.setBounds(Rect(Float(entry.x), Float(entry.y), Float(entry.x + entry.w), Float(entry.y + entry.h)))
-    if (entry.actions & 1) != 0 {
-        node.addAction(Action.Click)
-    }
-    if (entry.actions & 2) != 0 {
-        node.addAction(Action.Click)
-    }
-    if (entry.actions & 4) != 0 {
-        node.addAction(Action.SetValue)
-    }
-    if entry.actions != 0 {
-        node.addAction(Action.Focus)
-    }
-    if entry.checked {
-        node.setToggled(Toggled.True)
-    }
-    if entry.disabled {
-        node.setDisabled()
-    }
-    if entry.inert {
-        node.setHidden()
-    }
-    if entry.selected {
-        node.setSelected(true)
-    }
-    if entry.busy {
-        node.setBusy()
-    }
-    if entry.required {
-        node.setRequired()
-    }
-    if entry.expanded == 1 {
-        node.setExpanded(true)
-    } else if entry.expanded == 0 {
-        node.setExpanded(false)
-    }
-    if entry.invalid == 1 {
-        node.setInvalid(Invalid.True)
-    } else if entry.invalid == 2 {
-        node.setInvalid(Invalid.Spelling)
-    } else if entry.invalid == 3 {
-        node.setInvalid(Invalid.Grammar)
-    }
-    if entry.level > 0 {
-        node.setLevel(entry.level)
-    }
-    if entry.live == 1 {
-        node.setLive(Live.Polite)
-    } else if entry.live == 2 {
-        node.setLive(Live.Assertive)
-    }
-    if entry.valueMax > entry.valueMin {
-        node.setMinNumericValue(entry.valueMin)
-        node.setMaxNumericValue(entry.valueMax)
-        if entry.valueStep > 0.0 {
-            node.setNumericValueStep(entry.valueStep)
+        let node = new Node(a11yRoleFor(entry.roleId))
+        if entry.name != "" {
+            node.setLabel(entry.name)
         }
-        let parsed: Array<Float> = []
-        if a11yNumericValue(entry.value, parsed) {
-            node.setNumericValue(parsed[0])
+        if entry.value != "" {
+            node.setValue(entry.value)
         }
-    }
-    if entry.description != "" {
-        node.setDescription(entry.description)
-    }
-    if entry.labelId > 0 {
-        node.setLabelledBy([A11yNodeId.from_(entry.labelId + 1)])
-    }
-    if entry.describedById > 0 {
-        node.setDescribedBy([A11yNodeId.from_(entry.describedById + 1)])
-    }
-    if entry.controlsId > 0 {
-        node.setControls([A11yNodeId.from_(entry.controlsId + 1)])
-    }
-    let i = 0
-    while i < nodes.length() {
-        let child = nodes[i]
-        if child.parent == entry.id {
-            node.pushChild(A11yNodeId.from_(child.id + 1))
+        node.setBounds(Rect(Float(entry.x), Float(entry.y), Float(entry.x + entry.w), Float(entry.y + entry.h)))
+        if (entry.actions & 1) != 0 {
+            node.addAction(Action.Click)
         }
-        i += 1
+        if (entry.actions & 2) != 0 {
+            node.addAction(Action.Click)
+        }
+        if (entry.actions & 4) != 0 {
+            node.addAction(Action.SetValue)
+        }
+        if entry.actions != 0 {
+            node.addAction(Action.Focus)
+        }
+        if entry.checked {
+            node.setToggled(Toggled.True)
+        }
+        if entry.disabled {
+            node.setDisabled()
+        }
+        if entry.inert {
+            node.setHidden()
+        }
+        if entry.selected {
+            node.setSelected(true)
+        }
+        if entry.busy {
+            node.setBusy()
+        }
+        if entry.required {
+            node.setRequired()
+        }
+        if entry.expanded == 1 {
+            node.setExpanded(true)
+        } else if entry.expanded == 0 {
+            node.setExpanded(false)
+        }
+        if entry.invalid == 1 {
+            node.setInvalid(Invalid.True)
+        } else if entry.invalid == 2 {
+            node.setInvalid(Invalid.Spelling)
+        } else if entry.invalid == 3 {
+            node.setInvalid(Invalid.Grammar)
+        }
+        if entry.level > 0 {
+            node.setLevel(entry.level)
+        }
+        if entry.live == 1 {
+            node.setLive(Live.Polite)
+        } else if entry.live == 2 {
+            node.setLive(Live.Assertive)
+        }
+        if entry.valueMax > entry.valueMin {
+            node.setMinNumericValue(entry.valueMin)
+            node.setMaxNumericValue(entry.valueMax)
+            if entry.valueStep > 0.0 {
+                node.setNumericValueStep(entry.valueStep)
+            }
+            let parsed: Array<Float> = []
+            if a11yNumericValue(entry.value, parsed) {
+                node.setNumericValue(parsed[0])
+            }
+        }
+        if entry.description != "" {
+            node.setDescription(entry.description)
+        }
+        if entry.labelId > 0 {
+            node.setLabelledBy([A11yNodeId.from_(entry.labelId + 1)])
+        }
+        if entry.describedById > 0 {
+            node.setDescribedBy([A11yNodeId.from_(entry.describedById + 1)])
+        }
+        if entry.controlsId > 0 {
+            node.setControls([A11yNodeId.from_(entry.controlsId + 1)])
+        }
+        let i = 0
+        while i < nodes.length() {
+            let child = nodes[i]
+            if child.parent == entry.id {
+                node.pushChild(A11yNodeId.from_(child.id + 1))
+            }
+            i += 1
+        }
+        return node
     }
-    return node
-}
 
     pub fn buildTree(nodes: Array<A11yNode>): AccesskitTreeUpdate? {
-    if nodes.length() == 0 {
-        return null
-    }
-    let root: A11yNode = nodes[0]
-    let focus: A11yNode = nodes[0]
-    let seenFocus = false
-    let i = 0
-    while i < nodes.length() {
-        let entry = nodes[i]
-        if entry.parent < 0 {
-            root = entry
+        if nodes.length() == 0 {
+            return null
         }
-        if entry.focused && !seenFocus {
-            focus = entry
-            seenFocus = true
+        let root: A11yNode = nodes[0]
+        let focus: A11yNode = nodes[0]
+        let seenFocus = false
+        let i = 0
+        while i < nodes.length() {
+            let entry = nodes[i]
+            if entry.parent < 0 {
+                root = entry
+            }
+            if entry.focused && !seenFocus {
+                focus = entry
+                seenFocus = true
+            }
+            i += 1
         }
-        i += 1
+        if !seenFocus {
+            focus = root
+        }
+        let pairs: Array<Tuple_AccesskitNodeId_Node> = []
+        i = 0
+        while i < nodes.length() {
+            let entry = nodes[i]
+            let nodeId = A11yNodeId.from_(entry.id + 1)
+            let wrappedId = AccesskitNodeId.wrap(nodeId.handle)
+            nodeId.handle = 0
+            let builtNode = this.buildNode(entry, nodes)
+            pairs.push(Tuple_AccesskitNodeId_Node(wrappedId, builtNode))
+            i += 1
+        }
+        let focusId = A11yNodeId.from_(focus.id + 1)
+        let focusNode = AccesskitNodeId.wrap(focusId.handle)
+        focusId.handle = 0
+        let treeIdValue = A11yTreeId.root()
+        let treeId = AccesskitTreeId.wrap(treeIdValue.handle)
+        treeIdValue.handle = 0
+        return AccesskitTreeUpdate(pairs, null, treeId, focusNode)
     }
-    if !seenFocus {
-        focus = root
-    }
-    let pairs: Array<Tuple_AccesskitNodeId_Node> = []
-    i = 0
-    while i < nodes.length() {
-        let entry = nodes[i]
-        let nodeId = A11yNodeId.from_(entry.id + 1)
-        let wrappedId = AccesskitNodeId.wrap(nodeId.handle)
-        nodeId.handle = 0
-        let builtNode = this.buildNode(entry, nodes)
-        pairs.push(Tuple_AccesskitNodeId_Node(wrappedId, builtNode))
-        i += 1
-    }
-    let focusId = A11yNodeId.from_(focus.id + 1)
-    let focusNode = AccesskitNodeId.wrap(focusId.handle)
-    focusId.handle = 0
-    let treeIdValue = A11yTreeId.root()
-    let treeId = AccesskitTreeId.wrap(treeIdValue.handle)
-    treeIdValue.handle = 0
-    return AccesskitTreeUpdate(pairs, null, treeId, focusNode)
-}
 }
 
 fn hostA11y(table: HostTable, handle: Int, nodes: Array<A11yNode>): Int {
@@ -438,22 +465,22 @@ fn makeA11yAdapter(state: HostState, el: ActiveEventLoop, window: Window): A11yA
         let node = request.targetNodeId() - 1
         let act = -1
         switch request.actionKind() {
-        case .Click:
+            case.Click:
             act = 0
             pass;
-        case .Focus:
+            case.Focus:
             act = 1
             pass;
-        case .Increment:
+            case.Increment:
             act = 2
             pass;
-        case .Decrement:
+            case.Decrement:
             act = 3
             pass;
-        case .SetValue:
+            case.SetValue:
             act = 4
             pass;
-        default:
+            default:
             act = -1
             pass;
         }
@@ -461,6 +488,6 @@ fn makeA11yAdapter(state: HostState, el: ActiveEventLoop, window: Window): A11yA
             state.pendingActions.push(new PendingAction(node, act, request.dataText()))
         }
     })
-    let deactivation = new DeactivationHandlerImpl((): Void => { })
+    let deactivation = new DeactivationHandlerImpl((): Void => {})
     return A11yAdapter.withDirectHandlers(el, window, activation, action, deactivation)
 }

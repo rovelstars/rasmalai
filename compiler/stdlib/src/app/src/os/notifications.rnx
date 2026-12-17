@@ -1,5 +1,4 @@
 //! App-local notifications.
-
 /** One notification. */
 pub class Notice {
     let id: Int

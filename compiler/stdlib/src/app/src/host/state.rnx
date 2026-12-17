@@ -2,7 +2,16 @@ import { Map } from "@std/collections"
 import { ByteBuffer } from "@std/bytes"
 import { EventLoop } from "winit/event_loop/EventLoop"
 import { Window } from "winit"
-import { Instance, Adapter, Device, Queue, Surface, Texture, TextureView, TextureFormat } from "wgpu"
+import {
+    Instance,
+    Adapter,
+    Device,
+    Queue,
+    Surface,
+    Texture,
+    TextureView,
+    TextureFormat
+} from "wgpu"
 import { Adapter as A11yAdapter } from "accesskit_winit"
 import { A11yNode } from "./a11y"
 

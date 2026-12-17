@@ -1,8 +1,24 @@
-import { ApplicationHandlerImpl, ActiveEventLoop, WindowId, WinitWindowEvent, DeviceId, DeviceEvent, StartCause } from "winit"
+import {
+    ApplicationHandlerImpl,
+    ActiveEventLoop,
+    WindowId,
+    WinitWindowEvent,
+    DeviceId,
+    DeviceEvent,
+    StartCause
+} from "winit"
 import { ByteBuffer } from "@std/bytes"
-import { HostState, HostTable, PendingEvent, hostFor } from "./state"
+import {
+    HostState,
+    HostTable,
+    PendingEvent,
+    hostFor
+} from "./state"
 import { createSlotWindow } from "./window"
-import { translateWindowEvent, drainPending } from "./input"
+import {
+    translateWindowEvent,
+    drainPending
+} from "./input"
 
 pub class HostHandlerImpl {
     let onFrame: fn(): Void
@@ -52,7 +68,7 @@ fn hostRun(table: HostTable, handle: Int, handler: HostHandlerImpl): Int {
     }
     state.eventLoop = null
     let appHandler = new ApplicationHandlerImpl(
-        (el: ActiveEventLoop, cause: StartCause): Void => { },
+        (el: ActiveEventLoop, cause: StartCause): Void => {},
         (el: ActiveEventLoop): Void => {
             createSlotWindow(state, state.primary, el)
             let xi = 0
@@ -69,7 +85,7 @@ fn hostRun(table: HostTable, handle: Int, handler: HostHandlerImpl): Int {
             emitImmediate(state, handler, 2, state.width, state.height, 0, "")
             emitImmediate(state, handler, 24, 1, 0, 0, "")
         },
-        (el: ActiveEventLoop): Void => { },
+        (el: ActiveEventLoop): Void => {},
         (el: ActiveEventLoop, id: WindowId, event: WinitWindowEvent): Void => {
             let slotId = 0
             let xi = 0
@@ -92,7 +108,7 @@ fn hostRun(table: HostTable, handle: Int, handler: HostHandlerImpl): Int {
                 el.exit()
             }
         },
-        (el: ActiveEventLoop, id: DeviceId, device: DeviceEvent): Void => { },
+        (el: ActiveEventLoop, id: DeviceId, device: DeviceEvent): Void => {},
         (el: ActiveEventLoop): Void => {
             let ai = 0
             while ai < state.pendingActions.length() {
@@ -132,7 +148,7 @@ fn hostRun(table: HostTable, handle: Int, handler: HostHandlerImpl): Int {
                 xi += 1
             }
         },
-        (el: ActiveEventLoop): Void => { })
+        (el: ActiveEventLoop): Void => {})
     let result = eventLoop.runApp(appHandler)
     if result.isErr() {
         return -1

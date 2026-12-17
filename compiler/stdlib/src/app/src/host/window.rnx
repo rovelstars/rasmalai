@@ -1,7 +1,19 @@
-import { ActiveEventLoop, Window, CursorIcon } from "winit"
+import {
+    ActiveEventLoop,
+    Window,
+    CursorIcon
+} from "winit"
 import { WindowAttributes } from "winit/window/WindowAttributes"
-import { HostState, HostSlot, HostTable, hostFor } from "./state"
-import { openSlotCore, configureSlot } from "./gpu"
+import {
+    HostState,
+    HostSlot,
+    HostTable,
+    hostFor
+} from "./state"
+import {
+    openSlotCore,
+    configureSlot
+} from "./gpu"
 import { makeA11yAdapter } from "./a11y"
 
 fn createSlotWindow(state: HostState, slot: HostSlot, el: ActiveEventLoop): Bool {

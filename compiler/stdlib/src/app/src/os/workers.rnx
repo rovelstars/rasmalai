@@ -1,5 +1,4 @@
 //! Background work for app code.
-
 import { Thread } from "@std/sync"
 
 /** A joinable background result. */
