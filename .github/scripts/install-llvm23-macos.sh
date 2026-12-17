@@ -39,10 +39,26 @@ if [ "$actual" != "$sha" ]; then
 fi
 sudo installer -pkg "$installer" -target /
 
-sudo /opt/local/bin/port -N selfupdate
+sync_ok=0
+for attempt in 1 2 3 4; do
+	sudo /opt/local/bin/port -N selfupdate && { sync_ok=1; break; }
+	sleep $((attempt * 10))
+done
+if [ "$sync_ok" -ne 1 ]; then
+	echo "install-llvm23-macos: MacPorts ports tree sync failed after retries" >&2
+	exit 1
+fi
 # -b keeps the job on prebuilt archives; a missing archive fails loudly
 # instead of turning the CI leg into a multi-hour LLVM source build.
-sudo /opt/local/bin/port -b install llvm-23
+install_ok=0
+for attempt in 1 2 3; do
+	sudo /opt/local/bin/port -b install llvm-23 && { install_ok=1; break; }
+	sleep $((attempt * 15))
+done
+if [ "$install_ok" -ne 1 ]; then
+	echo "install-llvm23-macos: failed to install llvm-23 after retries" >&2
+	exit 1
+fi
 
 prefix=/opt/local/libexec/llvm-23
 installed="$("$prefix/bin/llvm-config" --version | cut -d. -f1)"

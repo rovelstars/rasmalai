@@ -5016,7 +5016,7 @@ pub fn codegen_units(cfg: &CompileConfig, release: bool) -> usize {
     cfg.jobs.min(by_mem).max(1)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn trim_process_heap() {
     unsafe extern "C" {
         fn malloc_trim(pad: usize) -> i32;
@@ -5026,7 +5026,7 @@ fn trim_process_heap() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn trim_process_heap() {}
 
 pub fn build_files_staged_cfg(
