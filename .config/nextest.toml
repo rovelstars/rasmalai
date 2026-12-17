@@ -72,6 +72,7 @@ retries = 0
 [[profile.ci.overrides]]
 filter = 'binary(rust_cli_serial) & test(/^suites_serial::app_/)'
 test-group = "serial"
+slow-timeout = { period = "30m", terminate-after = 1 }
 
 # Local fast loop (tools/test-local.sh only, never CI): same semantics
 # as `ci` above (no fail-fast, no retries, same hmr exclusion) but the
