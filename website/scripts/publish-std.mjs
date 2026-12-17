@@ -102,7 +102,7 @@ const PERMISSIONS = {
 		{ perm: 'fs:delegated', reason: 'path helpers pass caller paths through to fs sinks' },
 		'term:read',
 		'term:write',
-		{ perm: 'unsafe:raw_memory', reason: 'mmap is backed by a raw address' }
+		{ perm: 'raw-pointers', reason: 'mmap is backed by a raw address' }
 	],
 	io: [
 		'term:read',
@@ -113,33 +113,33 @@ const PERMISSIONS = {
 		{ perm: 'fs:read:*', reason: 'stdin and file handles read through @std/fs' },
 		{ perm: 'fs:write:*', reason: 'stdout and file handles write through @std/fs' },
 		{ perm: 'fs:delegated', reason: 'file-handle helpers pass caller paths through to fs sinks' },
-		{ perm: 'unsafe:raw_memory', reason: 'wrapped File handles include raw-memory mappings' }
+		{ perm: 'raw-pointers', reason: 'wrapped File handles include raw-memory mappings' }
 	],
 	process: [
 		{ perm: 'env:read:*', reason: 'flattenEnv reads caller-provided keys' },
-		{ perm: 'sys:exec:*', reason: 'Process.spawn and Process.run execute caller-provided binaries' }
+		{ perm: 'process:spawn:*', reason: 'Process.spawn and Process.run execute caller-provided binaries' }
 	],
 	log: [
 		'term:write',
 		{ perm: 'env:read:RNX_LOG', reason: 'RNX_LOG selects the log threshold' },
 		{ perm: 'fs:read:*', reason: 'stderr handles read through @std/fs' },
 		{ perm: 'fs:write:*', reason: 'stderr handles write through @std/fs' },
-		{ perm: 'unsafe:raw_memory', reason: 'stderr file handles include raw-memory mappings' }
+		{ perm: 'raw-pointers', reason: 'stderr file handles include raw-memory mappings' }
 	],
 	prelude: [
 		'term:write',
 		{ perm: 'env:read:*', reason: 're-exported io and log read environment keys' },
 		{ perm: 'fs:read:*', reason: 're-exported io handles read through @std/fs' },
 		{ perm: 'fs:write:*', reason: 're-exported io handles write through @std/fs' },
-		{ perm: 'unsafe:raw_memory', reason: 're-exported io handles include raw-memory mappings' }
+		{ perm: 'raw-pointers', reason: 're-exported io handles include raw-memory mappings' }
 	],
 	app: [
 		'term:write',
 		'fs:delegated',
 		{ perm: 'fs:read:*', reason: 'AppFiles reads caller-provided paths' },
 		{ perm: 'fs:write:*', reason: 'AppFiles and AppBundle write caller-provided paths' },
-		{ perm: 'unsafe:ffi', reason: 'app wraps the native host and text ABIs' },
-		{ perm: 'unsafe:raw_memory', reason: 'frame and packet buffers cross the C ABI' },
+		{ perm: 'c-ffi:*', reason: 'app wraps the native host and text ABIs' },
+		{ perm: 'raw-pointers', reason: 'frame and packet buffers cross the C ABI' },
 		{ perm: 'env:read:RNX_UI_SCRIPT', reason: 'selects the headless UI script' },
 		{ perm: 'env:read:RNX_INSPECT', reason: 'enables the node inspector overlay' }
 	],
