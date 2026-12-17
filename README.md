@@ -43,11 +43,11 @@ native binaries, and a browser playground.
 ## Why does it exist?
 
 Mainstream systems languages force a choice: ergonomics or control.
-Rasmalai refuses it — memory safety through ARC with explicit cyclic
-edges instead of a garbage collector, Python-grade readability with
-native execution speed, and a standard library that treats files,
-sockets, threads, and SIMD as first-class citizens rather than FFI
-afterthoughts.
+Rasmalai refuses that tradeoff. It provides memory safety through ARC
+with explicit cyclic edges instead of a garbage collector, JavaScript-grade
+readability with native execution speed, and a standard library that
+treats files, sockets, threads, and SIMD as first-class citizens rather
+than FFI afterthoughts.
 
 ## Install
 
@@ -101,10 +101,10 @@ The installer also seeds the standard library into the global cache
 (`~/.cache/rnx`, or `$RNX_CACHE_HOME` when set) by running
 `rnx download` for you: the `rnx` binary carries no library sources, so
 every `@std/*` import resolves from that cache. An offline install warns
-instead of failing — run `rnx download` once online, or
+instead of failing. Run `rnx download` once online, or
 `rnx doctor --repair-std` to check and repair the cache at any time.
 
-Upgrade by re-running the same command you installed with — running it
+Upgrade by re-running the same command you installed with. Running it
 again with no version argument always moves you to the latest release:
 
 ```bash
@@ -188,14 +188,15 @@ change needs tests; every user-facing change needs docs.
 
 ## Layout
 
-- `compiler/` — the language itself: lexer, parser, semantic analysis,
-  LIR lowering and optimization, interpreter, Cranelift JIT, LLVM AOT,
-  native C-ABI runtime, and the `rnx` CLI.
-- `tools/rnx-bindgen/` — C-header binding generator written in pure
-  `.rnx`. Turns system headers (zlib, sqlite3) into Rasmalai modules.
-- `benches/` — performance and scaling benchmarks.
-- `editors/` — Helix, Neovim, VSCode, and Zed extensions.
-- `website/` — SvelteKit documentation and interactive playground.
+- `compiler/` holds the language itself: lexer, parser, semantic
+  analysis, LIR lowering and optimization, interpreter, Cranelift JIT,
+  LLVM AOT, native C-ABI runtime, and the `rnx` CLI.
+- `tools/rnx-bindgen/` is the C-header binding generator written in pure
+  `.rnx`. It turns system headers (zlib, sqlite3) into Rasmalai modules.
+- `benches/` contains performance and scaling benchmarks.
+- `editors/` holds Helix, Neovim, VSCode, and Zed extensions.
+- `website/` contains the SvelteKit documentation and interactive
+  playground.
 
 ## License
 

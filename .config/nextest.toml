@@ -66,11 +66,11 @@ retries = 0
 # process lease for their full key, package key, and wrapper, surface, and
 # build digests, prune only under the shared target lock, and delete cache
 # trees by trash rename, so parallel test processes cannot evict an active
-# build. The heavy app/media probes in rust_cli_serial still compile large
-# crates from scratch; run that binary's tests serially so they cannot
-# exhaust a 4-core CI runner.
+# build. The five app probes in rust_cli_serial still compile large native
+# crates from scratch; run those probes serially so they cannot exhaust a
+# 4-core CI runner, while the lighter bridge tests stay parallel.
 [[profile.ci.overrides]]
-filter = 'binary(rust_cli_serial)'
+filter = 'binary(rust_cli_serial) & test(/^suites_serial::app_/)'
 test-group = "serial"
 
 # Local fast loop (tools/test-local.sh only, never CI): same semantics
@@ -90,7 +90,7 @@ filter = "all()"
 setup = "test-env"
 
 [[profile.local.overrides]]
-filter = 'binary(rust_cli_serial)'
+filter = 'binary(rust_cli_serial) & test(/^suites_serial::app_/)'
 test-group = "serial"
 
 [profile.hmr]

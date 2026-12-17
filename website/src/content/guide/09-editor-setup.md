@@ -66,7 +66,7 @@ Reload the window after installing, then open a `.rnx` file. Hover, go-to-defini
 git clone https://github.com/renhiyama/rasmalai-ext
 ```
 
-The Zed extension lives in its own repository, `renhiyama/rasmalai-ext` (version 0.4.0), and it is not in the Zed registry. Install it as a dev extension from a clone of that repository:
+The Zed extension lives in its own repository, `renhiyama/rasmalai-ext` (version 0.5.0), and it is not in the Zed registry. Install it as a dev extension from a clone of that repository:
 
 1. Clone the repository (above), then open the Extensions page in Zed (Ctrl+Shift+X, or Zed → Extensions from the menu bar). Click **Install Dev Extension** (or run the `zed: install dev extension` action) and select the root folder of the clone, the directory that contains `extension.toml`. Building it the first time needs Rust from rustup; Zed downloads the wasm target and wasi-sdk on its own. If you already have a Rasmalai checkout, its `editors/zed` directory is the same extension.
 2. Add the language server to `~/.config/zed/settings.json`:

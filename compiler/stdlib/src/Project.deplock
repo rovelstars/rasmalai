@@ -6,9 +6,9 @@ export default {
     packages: [
         {
             name: "@std/app",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:app",
-            checksum: "bb5e636ea2f60848a82f10a7296e2248033402ffe93c5ccfe1f51a2b22949c05",
+            checksum: "42217741eff4119342d8fdb856c44ce86d0698a7c8ffd62d58c202810e2ed6e0",
             license: "unknown",
             link: "static",
             dependencies: ["asound", "avcodec", "avformat", "avutil", "fontconfig", "swresample", "swscale"],
@@ -19,9 +19,9 @@ export default {
         },
         {
             name: "@std/async",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:async",
-            checksum: "8a67c1efaa410f760d94865b902b598c05fdfd7ef322771103b91cf942d052a4",
+            checksum: "2c7f451216af46d56d18466616a77ae92163913b92c13ab9f877491af7b3495e",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -31,9 +31,9 @@ export default {
         },
         {
             name: "@std/bytes",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:bytes",
-            checksum: "69b6b88076ab7044f5506bc418175b39d85a250dd16502360163df48cf0a4849",
+            checksum: "9977e954ecd5793230bd21004c5365f0ad0ebbba1c27ef78b69753c1ffd3cbd7",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -43,9 +43,9 @@ export default {
         },
         {
             name: "@std/collections",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:collections",
-            checksum: "ef30a34925a993be46aa51227fb2a466453468c260c3b21c3109309eef23f51f",
+            checksum: "2125ad00c362bf8e0694f73ff88b315686e060b50704e2c597df6207af7dd420",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -55,9 +55,9 @@ export default {
         },
         {
             name: "@std/config",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:config",
-            checksum: "fe5ccd6c628d8c661474fc08dca436b7287d14dde3264468b2fd5297456b8313",
+            checksum: "0633f39cdcae2677f3c275153ce38cd3f13351750454d8bb680ab518f5c95677",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -67,9 +67,9 @@ export default {
         },
         {
             name: "@std/env",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:env",
-            checksum: "dfff82a3bc88562a24109c0c927590aacae5c01737a437535e0a41a16c4b532b",
+            checksum: "0eb3dec7ff4d35000e831b8f6723acd398912f70f28f2fee31632b0a96b91b0f",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -80,9 +80,9 @@ export default {
         },
         {
             name: "@std/foundation",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:foundation",
-            checksum: "04ee9d14c546b4c643e891979b43cab7a8af51ac0d7d208e83cac000b8fb2197",
+            checksum: "910c0e4dfc96fb433ce922837ecd05edd5c1eac6cee01df7f03715f68cb91cb9",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -92,9 +92,9 @@ export default {
         },
         {
             name: "@std/fs",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:fs",
-            checksum: "5841ccbd4a1b4b5a140636980e2608fed7f7a412ea53d08698ac42a028da4cf8",
+            checksum: "bdf43ebef497ad3a4dc72907e5fa57ede88632848e090b9de9b9f49e131bb005",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -105,9 +105,9 @@ export default {
         },
         {
             name: "@std/io",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:io",
-            checksum: "9619c190489397052c5d5717ee0abd1a479106328dac33ea0683118852e326f8",
+            checksum: "dd55f2aa88221c0d3ad7535d2f7705abef2daddd4f03289e105d7df3f903290d",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -117,9 +117,9 @@ export default {
         },
         {
             name: "@std/json",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:json",
-            checksum: "61c1ae12814478c9698631f4efbc0b3cc8dc608fa12a685ef96589160ce68368",
+            checksum: "f2a63a52c1be35ff7bd154499c2ba01a7d73ae2443bc49e5676fc1fc6251135e",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -129,21 +129,21 @@ export default {
         },
         {
             name: "@std/log",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:log",
-            checksum: "b3df591ace9773414bce513c79e34eaaa3cb1c5f534c74031a702fa67324edd2",
+            checksum: "c34a8ca072421ece6068ece109490038af109ba2a5aa1aa5b80111ed80e1fe19",
             license: "unknown",
             link: "static",
-            dependencies: ["@std/env 0.4.0", "@std/io 0.4.0"],
+            dependencies: ["@std/env 0.5.0", "@std/io 0.5.0"],
             tier: "ambient",
             requires: ["env:read:RNX_LOG", "term:read", "term:write"],
             effectiveRequires: ["env:read:*", "env:read:COLORTERM", "env:read:NO_COLOR", "env:read:RNX_LOG", "env:read:TERM", "term:raw", "term:read", "term:write"]
         },
         {
             name: "@std/math",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:math",
-            checksum: "921f13fc34248c4b688c2b6622bbc03dc8a9b93ecddc2b935a007960b6e98494",
+            checksum: "14278b725e2d05d1e4b8869ff1ad6b5f73dc4bf58f65da7c9459e87fe3458441",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -153,9 +153,9 @@ export default {
         },
         {
             name: "@std/net",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:net",
-            checksum: "3ac856943452c9067654af0ef48f1f72f1fae55fd1f84ae43c812658bb73cc5a",
+            checksum: "e31df2c09f057b6581b851c126ab78e082b92cea58c39fefd7db54e31c2f4b10",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -165,9 +165,9 @@ export default {
         },
         {
             name: "@std/os",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:os",
-            checksum: "2c63daf4b1b84f092b89061e498bd162cb521743f331cf13ad1f2542f132bee4",
+            checksum: "ff98625f9d33ad5ebd1adfe2230fb9445dbc26ed885e23e657c5ac62ffcaaf97",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -177,21 +177,21 @@ export default {
         },
         {
             name: "@std/prelude",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:prelude",
-            checksum: "1096718cacdb9ab81ac9d0511fbf7c7be5d7daea48b584b7c99bffea98dbda6a",
+            checksum: "680313a8e942a5ac7d9946bc5178ebdb0af7cc2e7199e9fcec889dce18fc478d",
             license: "unknown",
             link: "static",
-            dependencies: ["@std/async 0.4.0", "@std/env 0.4.0", "@std/foundation 0.4.0", "@std/io 0.4.0", "@std/log 0.4.0", "@std/time 0.4.0"],
+            dependencies: ["@std/async 0.5.0", "@std/env 0.5.0", "@std/foundation 0.5.0", "@std/io 0.5.0", "@std/log 0.5.0", "@std/time 0.5.0"],
             tier: "ambient",
             requires: [],
             effectiveRequires: ["clock", "env:read:*", "env:read:COLORTERM", "env:read:NO_COLOR", "env:read:RNX_LOG", "env:read:TERM", "term:raw", "term:read", "term:write"]
         },
         {
             name: "@std/process",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:process",
-            checksum: "d40e2573c56de4a4d7747d23951c8907f7b5a5d88be7cb80dc14a9c31bf26dc8",
+            checksum: "d7981bcc1c764d47a6dedac0c9bafadb9e5115432d2e4c988972510cb020ead9",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -202,9 +202,9 @@ export default {
         },
         {
             name: "@std/random",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:random",
-            checksum: "048f4884fddf242f39d8ed7c11bdb0ca47cb4a9216fb5917f880a0d04836fa05",
+            checksum: "5898bb387653573351896cfde3a5de8bb08c357fe59a17c1e81a52c1fa3578a0",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -214,9 +214,9 @@ export default {
         },
         {
             name: "@std/regex",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:regex",
-            checksum: "ca113f728f21f0c58d282aaea1fcdef9542e87b7c8563e85a7fd4a1447057882",
+            checksum: "d61e886155aa2fd4ec1ff1755fdedb9358a8e5305c51eafa31f743024475ba1d",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -226,9 +226,9 @@ export default {
         },
         {
             name: "@std/simd",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:simd",
-            checksum: "eee02e35267539d2dba400fcb518eb8efac3ff79b75f211b22981d66315a1637",
+            checksum: "882475bb33f9ea36225a3b16742ac7f8b646c6c927a9dc042ff54869de92465e",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -238,9 +238,9 @@ export default {
         },
         {
             name: "@std/sync",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:sync",
-            checksum: "f416034a6edf7430f7e838bc61cc80e0771a303bc59b110bed0ec089c421b800",
+            checksum: "f8714b4501850df01db88da545ac7297a580e60f5896562e0f3b2aaa305ace60",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -250,9 +250,9 @@ export default {
         },
         {
             name: "@std/testing",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:testing",
-            checksum: "a04ac3c8d5cb58d657fa978be6c8290b07082d3967b8dc42b1cbc66d684062b6",
+            checksum: "4051042e7b228754d415ac3e86d18a2a56f1425d1212e4ded4d45ac184ccae45",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -262,9 +262,9 @@ export default {
         },
         {
             name: "@std/time",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:time",
-            checksum: "e52ae5143ed725ecb4e6dba499c7aa37173964a67bcabe32d40af0af3e91f9b5",
+            checksum: "d7668059398d5873fc9c7004623fcfbc7315f64faf17abd7bc72ba8543c4e1ff",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -274,9 +274,9 @@ export default {
         },
         {
             name: "@std/ui",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:ui",
-            checksum: "80960efcbd8b1f3c8efea63262f8c9e4f6bd8753f05789bf9bb82c2d2c1c5612",
+            checksum: "c123b02185b42369fcc2fa84af6b6677a6bbc7cacf82c19fa3b2e470dbb6779a",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -286,9 +286,9 @@ export default {
         },
         {
             name: "@std/web",
-            version: "0.4.0",
+            version: "0.5.0",
             source: "path:web",
-            checksum: "a0c02efa866248dbd7e88b574048cd6f5adf15e050eb930a97b09b1b8c3f37f6",
+            checksum: "63f02cec434df59e48f11ee97f7f63f3682d94f5ab57840a8e67bd0925be466e",
             license: "unknown",
             link: "static",
             dependencies: [],
@@ -609,7 +609,7 @@ export default {
             },
             {
                 name: "autocfg",
-                version: "1.5.1",
+                version: "1.5.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -756,12 +756,6 @@ export default {
                 version: "0.3.3",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["bytemuck", "std"]
-            },
-            {
-                name: "combine",
-                version: "4.6.10",
-                source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: ["alloc", "bytes", "default", "std"]
             },
             {
                 name: "concurrent-queue",
@@ -1305,13 +1299,13 @@ export default {
             },
             {
                 name: "jni",
-                version: "0.22.4",
+                version: "0.22.5",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default"]
             },
             {
                 name: "jni-macros",
-                version: "0.22.4",
+                version: "0.22.5",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -1335,7 +1329,7 @@ export default {
             },
             {
                 name: "jobserver",
-                version: "0.1.35",
+                version: "0.1.36",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -1359,7 +1353,7 @@ export default {
             },
             {
                 name: "kurbo",
-                version: "0.13.1",
+                version: "0.13.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "std"]
             },
@@ -2049,7 +2043,7 @@ export default {
             },
             {
                 name: "pxfm",
-                version: "0.2.1",
+                version: "0.2.2",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default"]
             },
@@ -2211,7 +2205,7 @@ export default {
             },
             {
                 name: "rustc-hash",
-                version: "2.1.4",
+                version: "2.1.5",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "std"]
             },
@@ -2236,12 +2230,6 @@ export default {
             {
                 name: "rustversion",
                 version: "1.0.23",
-                source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: []
-            },
-            {
-                name: "same-file",
-                version: "1.0.6",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -2595,7 +2583,7 @@ export default {
             },
             {
                 name: "toml_edit",
-                version: "0.25.21+spec-1.1.0",
+                version: "0.25.22+spec-1.1.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["parse"]
             },
@@ -2607,7 +2595,7 @@ export default {
             },
             {
                 name: "tracing",
-                version: "0.1.44",
+                version: "0.1.45",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["attributes", "default", "std", "tracing-attributes"]
             },
@@ -2728,12 +2716,6 @@ export default {
             {
                 name: "version_check",
                 version: "0.9.5",
-                source: "registry+https://github.com/rust-lang/crates.io-index",
-                features: []
-            },
-            {
-                name: "walkdir",
-                version: "2.5.1",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -2932,6 +2914,12 @@ export default {
             {
                 name: "windows-interface",
                 version: "0.59.3",
+                source: "registry+https://github.com/rust-lang/crates.io-index",
+                features: []
+            },
+            {
+                name: "windows-link",
+                version: "0.100.0",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: []
             },
@@ -3213,19 +3201,19 @@ export default {
             },
             {
                 name: "zlib-rs",
-                version: "0.6.9",
+                version: "0.6.10",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["rust-allocator", "std"]
             },
             {
                 name: "zune-core",
-                version: "0.5.4",
+                version: "0.5.5",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["std"]
             },
             {
                 name: "zune-jpeg",
-                version: "0.5.15",
+                version: "0.5.17",
                 source: "registry+https://github.com/rust-lang/crates.io-index",
                 features: ["default", "neon", "std", "x86"]
             },
@@ -3248,27 +3236,27 @@ export default {
                 features: ["default"]
             }
         ],
-        cargoLockDigest: "sha256:3a847e9c0d42243d642a2cdc9e8c257e1af56be639c2415a59f97cfa98a0aebb",
+        cargoLockDigest: "sha256:64bf8dec0730702f3e380ffb36382a3fb4c3bbf331cdb8bab183047b448555e2",
         rustcVersion: "1.100.1",
         llvmVersion: "23.1",
         bridgeAbi: 9,
         surfaceDigests: {
-            "accesskit": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "accesskit_winit": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "ffmpeg": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "image_webp": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "nokhwa": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "parley": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "png": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "raw_window_handle": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "resvg": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "rfd": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "rodio": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "vello": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "vello_cpu": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "wgpu": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "winit": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
-            "zune_jpeg": "55cf2e9faf6ad603545d384301f1ce629a16784f423f7f6b84718fdbd26e32af",
+            "accesskit": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "accesskit_winit": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "ffmpeg": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "image_webp": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "nokhwa": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "parley": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "png": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "raw_window_handle": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "resvg": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "rfd": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "rodio": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "vello": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "vello_cpu": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "wgpu": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "winit": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
+            "zune_jpeg": "a1a15c51d3eccdc4dea02f2837b321a10f1ebe14599f9937f36f0bde47dd1114",
         },
     },
     sysroots: {}

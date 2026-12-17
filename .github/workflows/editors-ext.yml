@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Source tag, for example v0.4.0
+        description: Source tag, for example v0.5.0
         required: true
 
 permissions:
