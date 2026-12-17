@@ -22,7 +22,6 @@ __rnx_sched_signal
 __rnx_sched_signal_error
 __rnx_sched_wait_activity
 __rnx_sync_evict
-_start
 rnx_alloc
 rnx_any_box
 rnx_any_release

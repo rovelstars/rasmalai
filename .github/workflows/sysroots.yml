@@ -203,7 +203,7 @@ jobs:
           set -euo pipefail
           firmware="$(find /usr/share/edk2 /usr/share/OVMF -type f -name 'OVMF_CODE*.fd' -print -quit 2>/dev/null || true)"
           [ -n "$firmware" ] || { echo "no OVMF firmware at any path the boot test probes"; exit 1; }
-          cargo test -p cli --test uefi_boot -- --nocapture | tee uefi.log
+          cargo test -p cli --test cli_parallel_c uefi_pack_builds_and_boots_under_ovmf -- --nocapture | tee uefi.log
           if grep -qF "skipping \`uefi_pack_builds_and_boots_under_ovmf\`" uefi.log; then
             echo "the UEFI boot gate skipped"
             exit 1
@@ -215,7 +215,7 @@ jobs:
           set -euo pipefail
           command -v node >/dev/null || { echo "node is absent"; exit 1; }
           command -v wasm-ld >/dev/null || { echo "wasm-ld is absent"; exit 1; }
-          cargo test -p cli --test wasi_run -- --nocapture | tee wasi.log
+          cargo test -p cli --test cli_parallel_c wasi_pack_builds_and_runs_under_a_preview1_host -- --nocapture | tee wasi.log
           if grep -qF "skipping \`wasi_pack_builds_and_runs_under_a_preview1_host\`" wasi.log; then
             echo "the WASI run gate skipped"
             exit 1
@@ -240,6 +240,7 @@ jobs:
           archive=compiler/runtime/bundle/target/$triple/release/libruntime_native.a
           cargo build \
             --manifest-path compiler/runtime/bundle/Cargo.toml \
+            --features "native-bundle std-deps" \
             --target "$triple" \
             --profile release \
             --config 'profile.release.opt-level=3' \
@@ -283,7 +284,8 @@ jobs:
           out="$(./target/release/rnx --no-color build --release --target "$triple" "$project/src/main.rnx")"
           app="$(printf '%s\n' "$out" | sed -n 's/^artifact: //p' | tail -1 | sed 's/ (fresh)$//')"
           [ -n "$app" ] && [ -x "$app" ] || { echo "no musl executable emitted"; printf '%s\n' "$out"; exit 1; }
-          file "$app" | grep -q "statically linked" || { echo "not a static binary: $(file "$app")"; exit 1; }
+          info="$(file "$app")"
+          case "$info" in *"statically linked"*) ;; *) echo "not a static binary: $info"; exit 1;; esac
           output="$("$app")"
           [ "$output" = "hello musl" ] || { echo "unexpected musl output: $output"; exit 1; }
           echo "musl pack check: $app"
@@ -348,7 +350,7 @@ jobs:
           LLVM_SYS_231_PREFIX: /ucrt64
           RUSTFLAGS: -l ffi
         run: |
-          "$CARGO_EXE" test --target x86_64-pc-windows-gnu -p cli --test windows_pe
+          "$CARGO_EXE" test --target x86_64-pc-windows-gnu -p cli --test cli_parallel_c windows_pe::
           "$CARGO_EXE" test --target x86_64-pc-windows-gnu -p linker --test pe_link
 
       - name: Execution gate (PE)
@@ -427,7 +429,7 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RNX_CACHE_HOME"
-          cargo test -p cli --test macos_build
+          cargo test -p cli --test cli_parallel_b macos_build::
           cargo test -p linker --test macho_link
 
       - name: Execution gate (Mach-O)

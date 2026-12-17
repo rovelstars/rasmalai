@@ -1059,13 +1059,20 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             "dev" | "debug" => BridgeProfile::Dev,
                             _ => BridgeProfile::Release,
                         };
+                        let bridge_lto = if profile == BridgeProfile::Dev {
+                            cli::bridge_dev_lto()
+                        } else if lto_enabled {
+                            resolved.lto()
+                        } else {
+                            LtoMode::Off
+                        };
                         let inputs = BridgeInputs {
                             requests,
                             rustc_version: toolchain.rustc.clone(),
                             llvm_version: toolchain.llvm.clone(),
                             host: toolchain.host.clone(),
                             profile,
-                            lto: if lto_enabled { resolved.lto() } else { LtoMode::Off },
+                            lto: bridge_lto,
                             // JIT compiles every wrapper body in the module
                             // graph, including functions the program never
                             // calls, and binds their foreign symbols up front.
@@ -1349,7 +1356,15 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                             inputs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_libs.iter().map(|lib| linker::LinkInput::Lib(lib.clone()))));
                             inputs.push(linker::LinkInput::Lib("gcc_s".to_string()));
                             if rust_bridge.is_some() {
-                                linker::link_executable(&inputs, std::path::Path::new(&out_path), &target, false)
+                                let mut lib_dirs = system_lib_dirs.clone();
+                                lib_dirs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_lib_paths.iter().cloned()));
+                                linker::link_executable_with_lib_dirs(
+                                    &inputs,
+                                    std::path::Path::new(&out_path),
+                                    &target,
+                                    false,
+                                    &lib_dirs,
+                                )
                             } else {
                                 let cache = link_cache();
                                 linker::native::native_link_static_cached_in(
@@ -1375,7 +1390,15 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                 let mut inputs = user_objects;
                 inputs.push(resolved_runtime.external_input());
                 inputs.extend(foreign_libs);
-                linker::link_executable(&inputs, std::path::Path::new(&out_path), &target, true)
+                let mut lib_dirs = system_lib_dirs.clone();
+                lib_dirs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_lib_paths.iter().cloned()));
+                linker::link_executable_with_lib_dirs(
+                    &inputs,
+                    std::path::Path::new(&out_path),
+                    &target,
+                    true,
+                    &lib_dirs,
+                )
             } else {
                 match linker::find_shared_runtime_dir().filter(|_| !pack_selected) {
                     Some(lib_dir) => {
@@ -1402,7 +1425,15 @@ pub(super) fn run_build(path: Option<std::path::PathBuf>, entry: String, release
                         inputs.push(resolved_runtime.external_input());
                         inputs.extend(foreign_libs);
                         inputs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_libs.iter().map(|lib| linker::LinkInput::Lib(lib.clone()))));
-                        linker::link_executable(&inputs, std::path::Path::new(&out_path), &target, false)
+                        let mut lib_dirs = system_lib_dirs.clone();
+                        lib_dirs.extend(rust_bridge.as_ref().into_iter().flat_map(|artifact| artifact.native_lib_paths.iter().cloned()));
+                        linker::link_executable_with_lib_dirs(
+                            &inputs,
+                            std::path::Path::new(&out_path),
+                            &target,
+                            false,
+                            &lib_dirs,
+                        )
                     }
                 }
             };

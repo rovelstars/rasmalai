@@ -12,7 +12,7 @@ fn record_module_spec(spec: &str, modules: &BTreeSet<String>, out: &mut BTreeSet
         } else if let Some(tail) = spec.strip_prefix(&format!("{dep}/")) {
             if !tail.is_empty() {
                 out.insert(dep.clone());
-                out.insert(tail.to_string());
+                out.insert(spec.to_string());
             }
         }
     }
@@ -120,7 +120,7 @@ mod tests {
         let modules: BTreeSet<String> = ["probe".to_string()].into_iter().collect();
         let found = imported_wrapper_paths(&dir, &modules);
         assert!(found.contains("probe"));
-        assert!(found.contains("nested/widget"));
+        assert!(found.contains("probe/nested/widget"));
         assert!(!found.contains("@std/bytes"));
     }
 

@@ -33,7 +33,7 @@ jobs:
       - name: Skip an already published tag
         run: |
           version="${SOURCE_TAG#v}"
-          if git ls-remote --tags https://github.com/renhiyama/rasmalai-ext "refs/tags/v$version" | grep -q .; then
+          if [ -n "$(git ls-remote --tags https://github.com/renhiyama/rasmalai-ext "refs/tags/v$version")" ]; then
             echo "v$version is already published"
             echo "PUBLISHED=1" >> "$GITHUB_ENV"
           fi
@@ -82,7 +82,7 @@ jobs:
           git config user.name "rasmalai-bot"
           git config user.email "bot@rasmalai.dev"
           git remote add origin git@github.com:renhiyama/rasmalai-ext.git
-          if git ls-remote --tags origin "refs/tags/v$version" | grep -q .; then
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$version")" ]; then
             echo "v$version is already published"
             exit 0
           fi

@@ -14,6 +14,12 @@ fn collect(root: &Path, out: &mut BTreeSet<String>) {
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
+        if path.file_name().and_then(|e| e.to_str()) == Some("freestanding_stub.rs") {
+            continue;
+        }
+        if path.file_name().and_then(|e| e.to_str()) == Some("freestanding_stub.rs") {
+            continue;
+        }
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -32,6 +38,11 @@ fn collect(root: &Path, out: &mut BTreeSet<String>) {
                         out.insert(name.to_string());
                     }
                 }
+                no_mangle = false;
+                continue;
+            }
+            if no_mangle && line.trim_start().starts_with("#[") {
+                continue;
             }
             no_mangle = false;
         }

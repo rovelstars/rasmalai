@@ -678,8 +678,9 @@ pub fn resolve_rust_graph_with_requests(
         &doc_items,
         &doc_traits,
         &dropped_by_module,
+        "filtered-full",
         || {
-            crate::rustdep::rustdoc::lower_bridge_workspace(
+            let mut lowering = crate::rustdep::rustdoc::lower_bridge_workspace(
                 &doc_items,
                 &doc_traits,
                 &monomorphs,
@@ -692,7 +693,16 @@ pub fn resolve_rust_graph_with_requests(
                 &media_modules,
                 &module_crates,
                 inputs.effective_jobs(),
-            )
+            );
+            let (survivor_symbols, _) = crate::rustdep::rustdoc::c_export_symbols_from_lowering(
+                &lowering,
+                &doc_items,
+                &doc_traits,
+                None,
+            );
+            let survivor_symbols: std::collections::BTreeSet<String> = survivor_symbols.into_iter().collect();
+            crate::rustdep::rustdoc::filter_lowering_exports(&mut lowering, &survivor_symbols);
+            lowering
         },
     )?;
     if timing {

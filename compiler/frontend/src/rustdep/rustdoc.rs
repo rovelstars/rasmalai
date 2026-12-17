@@ -638,7 +638,17 @@ fn ensure_wrapper_blob(store: &Path, source: &str) -> Option<PathBuf> {
     let hash = Sha256::hexdigest(source.as_bytes());
     let blob = wrapper_blob_path(store, &hash);
     if blob.is_file() {
-        return Some(blob);
+        let valid = std::fs::metadata(&blob)
+            .ok()
+            .and_then(|meta| usize::try_from(meta.len()).ok())
+            == Some(source.len())
+            && std::fs::read(&blob)
+                .ok()
+                .is_some_and(|bytes| Sha256::hexdigest(&bytes) == hash);
+        if valid {
+            return Some(blob);
+        }
+        std::fs::remove_file(&blob).ok();
     }
     let parent = blob.parent()?;
     std::fs::create_dir_all(parent).ok()?;
@@ -655,6 +665,9 @@ fn ensure_wrapper_blob(store: &Path, source: &str) -> Option<PathBuf> {
 }
 
 fn link_blob_or_write(blob: Option<&Path>, target: &Path, source: &str) -> std::io::Result<()> {
+    if target.exists() {
+        std::fs::remove_file(target)?;
+    }
     if let Some(blob) = blob
         && std::fs::hard_link(blob, target).is_ok()
     {
@@ -4404,6 +4417,27 @@ fn emit_one_module(
             .push(item.clone());
     }
     groups.entry(vec![module.clone()]).or_default();
+    for info in lowered.structs.values() {
+        if info.module_path.len() > 1
+            && info.module_path.first().map(String::as_str) == Some(module.as_str())
+        {
+            groups.entry(info.module_path.clone()).or_default();
+        }
+    }
+    for info in lowered.enums.values() {
+        if info.module_path.len() > 1
+            && info.module_path.first().map(String::as_str) == Some(module.as_str())
+        {
+            groups.entry(info.module_path.clone()).or_default();
+        }
+    }
+    for info in lowered.opaques.values() {
+        if info.module_path.len() > 1
+            && info.module_path.first().map(String::as_str) == Some(module.as_str())
+        {
+            groups.entry(info.module_path.clone()).or_default();
+        }
+    }
     let group_paths: Vec<Vec<String>> = groups.keys().cloned().collect();
     let declarations_full =
         abi::type_declarations(&lowered.structs, &lowered.enums, &lowered.opaques);
@@ -4788,7 +4822,12 @@ fn emit_one_module(
                 );
             }
         }
-        let relative: Vec<&String> = group.iter().skip(1).collect();
+        let root_group = group.len() == 1 && group[0] == module;
+        let relative: Vec<&String> = if root_group {
+            Vec::new()
+        } else {
+            group.iter().collect()
+        };
         let file_name = match relative.last() {
             Some(last) => format!("{last}.rnx"),
             None => format!("{module}.rnx"),
@@ -5334,6 +5373,7 @@ struct FullSurfaceRules {
     enum_variants: BTreeMap<String, BTreeSet<String>>,
     assoc_names: BTreeMap<String, BTreeSet<String>>,
     default_impls: BTreeSet<String>,
+    default_impl_paths_available: bool,
     generic_bounds: BTreeMap<String, (usize, Vec<Vec<String>>)>,
     fn_bounds: BTreeMap<String, (usize, Vec<Vec<String>>)>,
     struct_fields_by_path: BTreeMap<String, BTreeSet<String>>,
@@ -5351,6 +5391,7 @@ struct FullSurfaceRules {
     generic_leaves: BTreeSet<String>,
     impl_traits_by_leaf: BTreeMap<String, BTreeSet<String>>,
     blanket_traits: BTreeSet<String>,
+    string_blanket_traits: BTreeSet<String>,
     struct_field_types: BTreeMap<String, BTreeSet<String>>,
     method_param_leaves: BTreeMap<(String, String), BTreeSet<(Vec<String>, Vec<Vec<String>>)>>,
     enum_variant_payload_leaf: BTreeMap<(String, String), String>,
@@ -5753,6 +5794,12 @@ fn full_surface_rules(
     > = BTreeMap::new();
     let mut literal_field_expected_leaf: BTreeMap<String, String> = BTreeMap::new();
     let mut enum_variant_payload_leaf: BTreeMap<(String, String), String> = BTreeMap::new();
+    let has_path_defaults = items.values().flatten().any(|item| !item.default_impl_paths.is_empty());
+    if has_path_defaults {
+        for item in items.values().flatten() {
+            default_impls.extend(item.default_impl_paths.iter().cloned());
+        }
+    }
     let mut owner_param_bounds: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut trait_paths: BTreeSet<String> = BTreeSet::new();
     let mut trait_names: BTreeSet<String> = BTreeSet::new();
@@ -5793,6 +5840,23 @@ fn full_surface_rules(
             }
             if !def.rust_path.is_empty() {
                 trait_paths.insert(def.rust_path.clone());
+            }
+        }
+    }
+    let mut public_segment_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    for item in items.values().flatten() {
+        for path in [&item.path, &item.routed_path] {
+            for window in path.windows(2) {
+                public_segment_pairs.insert((window[0].clone(), window[1].clone()));
+            }
+        }
+        if item.kind == docs::RustItemKind::Module {
+            for path in [&item.path, &item.routed_path] {
+                if let Some(root) = path.first() {
+                    for segment in path.iter().skip(1) {
+                        public_segment_pairs.insert((root.clone(), segment.clone()));
+                    }
+                }
             }
         }
     }
@@ -5845,7 +5909,9 @@ fn full_surface_rules(
                     .chain(item.path.iter().map(String::as_str))
                     .collect();
                 for segment in &def[1..def.len() - 1] {
-                    if !public_segments.contains(segment.as_str()) {
+                    if !public_segments.contains(segment.as_str())
+                        && !public_segment_pairs.contains(&(def[0].clone(), segment.clone()))
+                    {
                         private_segments.insert((def[0].clone(), segment.clone()));
                     }
                 }
@@ -6210,7 +6276,7 @@ fn full_surface_rules(
                 }
             }
             for (trait_name, ty) in item.trait_impls.iter() {
-                if trait_name.rsplit("::").next() == Some("Default") {
+                if trait_name.rsplit("::").next() == Some("Default") && !has_path_defaults {
                     default_impls.insert(ty.rsplit("::").next().unwrap_or(ty).to_string());
                 }
                 let leaf = ty
@@ -6411,43 +6477,82 @@ fn full_surface_rules(
             }
         }
     }
-    let blanket_traits: BTreeSet<String> = {
-        const SCALAR_SAFE: [&str; 16] = [
-            "Send",
-            "Sync",
-            "Sized",
-            "Unpin",
-            "Static",
-            "Clone",
-            "Copy",
-            "Debug",
-            "Default",
-            "PartialEq",
-            "Eq",
-            "PartialOrd",
-            "Ord",
-            "Hash",
-            "Display",
-            "ToString",
-        ];
-        let raw: BTreeSet<String> = impl_traits_by_leaf.get("*").cloned().unwrap_or_default();
-        let mut trait_def_by_name: BTreeMap<&str, &TraitDef> = BTreeMap::new();
-        for def in traits.values().flat_map(|defs| defs.iter()) {
-            trait_def_by_name.entry(def.name.as_str()).or_insert(def);
-        }
-        raw.into_iter()
-            .filter(|name| {
-                let def = trait_def_by_name.get(name.as_str()).copied();
-                match def {
-                    Some(def) => def
-                        .supertraits
-                        .iter()
-                        .all(|bound| SCALAR_SAFE.contains(&bound.short_name().as_str())),
-                    None => true,
-                }
-            })
-            .collect()
-    };
+    let raw_blanket_traits: BTreeSet<String> =
+        impl_traits_by_leaf.get("*").cloned().unwrap_or_default();
+    let mut trait_def_by_name: BTreeMap<&str, &TraitDef> = BTreeMap::new();
+    for def in traits.values().flat_map(|defs| defs.iter()) {
+        trait_def_by_name.entry(def.name.as_str()).or_insert(def);
+    }
+    const SCALAR_SAFE_TRAITS: [&str; 16] = [
+        "Send",
+        "Sync",
+        "Sized",
+        "Unpin",
+        "Static",
+        "Clone",
+        "Copy",
+        "Debug",
+        "Default",
+        "PartialEq",
+        "Eq",
+        "PartialOrd",
+        "Ord",
+        "Hash",
+        "Display",
+        "ToString",
+    ];
+    const STRING_SAFE_TRAITS: [&str; 22] = [
+        "Send",
+        "Sync",
+        "Sized",
+        "Unpin",
+        "Static",
+        "Clone",
+        "Copy",
+        "Debug",
+        "Default",
+        "PartialEq",
+        "Eq",
+        "PartialOrd",
+        "Ord",
+        "Hash",
+        "Display",
+        "ToString",
+        "AsRef",
+        "AsMut",
+        "From",
+        "Into",
+        "Deref",
+        "DerefMut",
+    ];
+    let blanket_traits: BTreeSet<String> = raw_blanket_traits
+        .iter()
+        .filter(|name| {
+            let def = trait_def_by_name.get(name.as_str()).copied();
+            match def {
+                Some(def) => def
+                    .supertraits
+                    .iter()
+                    .all(|bound| SCALAR_SAFE_TRAITS.contains(&bound.short_name().as_str())),
+                None => true,
+            }
+        })
+        .cloned()
+        .collect();
+    let string_blanket_traits: BTreeSet<String> = raw_blanket_traits
+        .iter()
+        .filter(|name| {
+            let def = trait_def_by_name.get(name.as_str()).copied();
+            match def {
+                Some(def) => def
+                    .supertraits
+                    .iter()
+                    .all(|bound| STRING_SAFE_TRAITS.contains(&bound.short_name().as_str())),
+                None => true,
+            }
+        })
+        .cloned()
+        .collect();
     let generic_leaves: BTreeSet<String> = {
         let mut leaves: BTreeSet<String> =
             BTreeSet::from(["PhantomData".to_string(), "Arc".to_string()]);
@@ -6503,6 +6608,7 @@ fn full_surface_rules(
         enum_variants,
         assoc_names,
         default_impls,
+        default_impl_paths_available: has_path_defaults,
         generic_bounds,
         fn_bounds,
         trait_paths,
@@ -6521,6 +6627,7 @@ fn full_surface_rules(
         generic_leaves,
         impl_traits_by_leaf,
         blanket_traits,
+        string_blanket_traits,
         struct_field_types,
         method_param_leaves,
         enum_variant_payload_leaf,
@@ -6647,11 +6754,47 @@ fn parse_generic_args(code: &str, open: usize) -> Option<Vec<String>> {
     None
 }
 
+pub(crate) fn scalar_trait_supported(scalar: &str, trait_name: &str) -> bool {
+    let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
+    if matches!(
+        short,
+        "Send" | "Sync" | "Sized" | "Unpin" | "Static" | "Clone" | "Copy" | "Debug"
+            | "Default" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Display"
+            | "ToString"
+    ) {
+        return true;
+    }
+    match scalar {
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
+        | "u128" | "usize" => matches!(
+            short,
+            "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "BitAnd" | "BitOr"
+                | "BitXor" | "Shl" | "Shr" | "AddAssign" | "SubAssign" | "MulAssign"
+                | "DivAssign" | "RemAssign" | "BitAndAssign" | "BitOrAssign" | "BitXorAssign"
+                | "ShlAssign" | "ShrAssign"
+        ),
+        "f32" | "f64" => matches!(
+            short,
+            "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "AddAssign" | "SubAssign"
+                | "MulAssign" | "DivAssign" | "RemAssign"
+        ),
+        "bool" => matches!(short, "Not" | "BitAnd" | "BitOr" | "BitXor"),
+        "String" => matches!(short, "From" | "Into" | "AsRef" | "Deref" | "Add"),
+        _ => false,
+    }
+}
+
+fn scalar_bound_supported(scalar: &str, trait_name: &str, rules: &FullSurfaceRules) -> bool {
+    let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
+    scalar_trait_supported(scalar, trait_name)
+        || (scalar == "String" && rules.string_blanket_traits.contains(short))
+}
+
 fn placeholder_bound_violation(
     args: &[String],
     lifetimes: usize,
     bounds: &[Vec<String>],
-    blanket_traits: &BTreeSet<String>,
+    rules: &FullSurfaceRules,
 ) -> Option<String> {
     const SCALARS: [&str; 16] = [
         "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize",
@@ -6692,8 +6835,8 @@ fn placeholder_bound_violation(
         if let Some(trait_name) = param_bounds.iter().find(|trait_name| {
             let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
             !SCALAR_SAFE.contains(&short)
-                && !blanket_traits.contains(short)
-                && !(name == "String" && matches!(short, "Into" | "From"))
+                && !rules.blanket_traits.contains(short)
+                && !scalar_bound_supported(name, trait_name, rules)
         }) {
             return Some(format!(
                 "scalar `{name}` cannot satisfy bound `{trait_name}`"
@@ -8436,6 +8579,40 @@ fn cast_path_known(valid: &BTreeSet<String>, cast_path: &str) -> bool {
             return true;
         }
     }
+    let cast_segments: Vec<&str> = segments
+        .iter()
+        .copied()
+        .filter(|segment| *segment != "crate")
+        .collect();
+    if cast_segments.len() >= 2 {
+        for valid_path in valid {
+            let valid_segments: Vec<&str> = valid_path
+                .trim_start_matches(':')
+                .split("::")
+                .filter(|segment| !segment.is_empty() && *segment != "crate")
+                .collect();
+            if valid_segments.first() != cast_segments.first()
+                || valid_segments.last() != cast_segments.last()
+            {
+                continue;
+            }
+            let mut position = 0usize;
+            let mut matched = true;
+            for segment in &cast_segments {
+                while position < valid_segments.len() && valid_segments[position] != *segment {
+                    position += 1;
+                }
+                if position == valid_segments.len() {
+                    matched = false;
+                    break;
+                }
+                position += 1;
+            }
+            if matched {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -8457,6 +8634,208 @@ fn matching_open_angle(code: &str, close: usize) -> Option<usize> {
         }
     }
     None
+}
+
+fn split_type_path_args(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut open = None;
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'<' => {
+                if open.is_none() {
+                    open = Some(index);
+                }
+                depth += 1;
+            }
+            b'>' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b'-' if bytes.get(index + 1) == Some(&b'>') => index += 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    let open = open?;
+    if depth != 0 {
+        return None;
+    }
+    let trimmed = text.trim_end();
+    if !trimmed.ends_with('>') {
+        return None;
+    }
+    let close = trimmed.len() - 1;
+    if close <= open {
+        return None;
+    }
+    let base = trimmed[..open].trim().trim_end_matches("::").trim();
+    if base.is_empty() {
+        return None;
+    }
+    Some((base, &trimmed[open + 1..close]))
+}
+
+fn path_leaf(path: &str) -> &str {
+    let trimmed = path.trim().trim_start_matches("::");
+    trimmed.rsplit("::").next().unwrap_or(trimmed).trim()
+}
+
+fn scalar_default_leaf(leaf: &str) -> bool {
+    matches!(
+        leaf,
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
+            | "u128" | "usize" | "f32" | "f64" | "bool" | "char" | "String" | "str"
+    )
+}
+
+fn leaf_is_generic_path(leaf: &str, rules: &FullSurfaceRules) -> bool {
+    rules.generic_paths.iter().any(|path| {
+        path == leaf
+            || path.ends_with(&format!("::{leaf}"))
+            || path.rsplit("::").next() == Some(leaf)
+    })
+}
+
+fn placeholder_default_args(args: &[String], rules: &FullSurfaceRules, leaf: &str) -> bool {
+    leaf_is_generic_path(leaf, rules)
+        && args
+            .iter()
+            .find(|arg| !arg.trim().starts_with('\''))
+            .is_some_and(|arg| matches!(arg.trim(), "i32" | "f64"))
+}
+
+fn default_impl_known(path: &str, rules: &FullSurfaceRules) -> bool {
+    let path = path.trim().trim_start_matches("::");
+    let leaf = path_leaf(path);
+    if !leaf
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_uppercase())
+    {
+        return false;
+    }
+    if !rules.default_impls.is_empty() {
+        if rules.default_impl_paths_available {
+            return crate::rustdep::docs::default_impl_path_matches(path, &rules.default_impls);
+        }
+        return rules.default_impls.contains(leaf);
+    }
+    rules
+        .impl_traits_by_leaf
+        .get(leaf)
+        .is_some_and(|traits| traits.contains("Default"))
+}
+
+fn default_arg_type_ok(arg: &str, rules: &FullSurfaceRules) -> bool {
+    let mut text = arg.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if text.starts_with('\'') {
+        return true;
+    }
+    if text == "()" {
+        return true;
+    }
+    loop {
+        let Some(rest) = text.strip_prefix('&') else {
+            break;
+        };
+        let rest = rest.trim_start();
+        let rest = if let Some(lifetime) = rest.strip_prefix('\'') {
+            let end = lifetime
+                .find(|ch: char| ch.is_whitespace() || ch == ',')
+                .unwrap_or(lifetime.len());
+            rest[1 + end..].trim_start()
+        } else {
+            rest
+        };
+        text = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+        if text.starts_with('\'') {
+            return true;
+        }
+    }
+    if text.starts_with('*')
+        || text.starts_with("dyn ")
+        || text.starts_with("impl ")
+        || text.starts_with("fn(")
+    {
+        return false;
+    }
+    if let Some((base, args)) = split_type_path_args(text) {
+        let leaf = path_leaf(base);
+        if !default_impl_known(base, rules) {
+            return false;
+        }
+        let args = split_top_level_commas(args);
+        return !args.is_empty()
+            && !placeholder_default_args(&args, rules, leaf)
+            && args
+                .iter()
+                .all(|arg| default_arg_type_ok(arg, rules));
+    }
+    let leaf = path_leaf(text);
+    if scalar_default_leaf(leaf) {
+        return true;
+    }
+    default_impl_known(text, rules)
+}
+
+fn split_top_level_as(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' | b')' | b']' => depth -= 1,
+            b' ' if depth == 0 && text[index..].starts_with(" as ") => return Some(index),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn angle_default_call_is_valid(
+    code: &str,
+    open: usize,
+    close: usize,
+    rules: &FullSurfaceRules,
+) -> bool {
+    let inner = code[open + 1..close].trim();
+    if inner.is_empty() {
+        return false;
+    }
+    let before = code[..open].trim_end();
+    if let Some(outer) = before.strip_suffix("::") {
+        let outer = outer.trim_end();
+        let start = outer
+            .rfind(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == ':'))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let outer_path = &outer[start..];
+        let outer_leaf = path_leaf(outer_path);
+        if !default_impl_known(outer_path, rules) {
+            return false;
+        }
+        let args = split_top_level_commas(inner);
+        return !args.is_empty()
+            && !placeholder_default_args(&args, rules, outer_leaf)
+            && args
+                .iter()
+                .all(|arg| default_arg_type_ok(arg, rules));
+    }
+    if let Some(as_at) = split_top_level_as(inner) {
+        let owner = inner[..as_at].trim();
+        let trait_path = inner[as_at + 4..].trim();
+        return path_leaf(trait_path) == "Default" && default_arg_type_ok(owner, rules);
+    }
+    default_arg_type_ok(inner, rules)
 }
 
 fn split_top_level_commas(text: &str) -> Vec<String> {
@@ -8515,34 +8894,13 @@ fn full_surface_drop_reason(code: &str, rules: &FullSurfaceRules) -> Option<Stri
         let mut search = 0usize;
         while let Some(found) = code[search..].find(">::default()") {
             let close = search + found;
-            if let Some(open) = matching_open_angle(code, close) {
-                let args_text = &code[open + 1..close];
-                let scalar = !args_text.trim().is_empty()
-                    && split_top_level_commas(args_text).iter().all(|arg| {
-                        let leaf = arg
-                            .trim()
-                            .trim_start_matches("&mut ")
-                            .trim_start_matches('&')
-                            .rsplit("::")
-                            .next()
-                            .unwrap_or(arg)
-                            .split('<')
-                            .next()
-                            .unwrap_or(arg)
-                            .trim();
-                        matches!(
-                            leaf,
-                            "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16"
-                                | "u32" | "u64" | "u128" | "usize" | "f32" | "f64" | "bool"
-                                | "char" | "String" | "str"
-                        )
-                    });
-                if !scalar {
-                    return Some(
-                        "generic type `::default()` call may not satisfy its Default bounds"
-                            .to_string(),
-                    );
-                }
+            if let Some(open) = matching_open_angle(code, close)
+                && !angle_default_call_is_valid(code, open, close, rules)
+            {
+                return Some(
+                    "generic type `::default()` call may not satisfy its Default bounds"
+                        .to_string(),
+                );
             }
             search = close + 1;
         }
@@ -8581,6 +8939,10 @@ fn full_surface_drop_reason(code: &str, rules: &FullSurfaceRules) -> Option<Stri
                 continue;
             }
             let rest = code[after..].trim_start();
+            if rest.starts_with("::") {
+                search = after;
+                continue;
+            }
             let prev_char = code[..start].chars().rev().find(|ch| !ch.is_whitespace());
             let expression_context = innermost_paren_before(code, start).is_some()
                 || matches!(prev_char, Some('=' | '>'));
@@ -8645,7 +9007,7 @@ fn full_surface_drop_reason(code: &str, rules: &FullSurfaceRules) -> Option<Stri
                         &args,
                         *lifetimes,
                         bounds,
-                        &rules.blanket_traits,
+                        rules,
                     ) {
                         return Some(format!("generic type `{path}`: {reason}"));
                     }
@@ -8697,7 +9059,7 @@ fn full_surface_drop_reason(code: &str, rules: &FullSurfaceRules) -> Option<Stri
                             let short = trait_name.rsplit("::").next().unwrap_or(trait_name);
                             !SCALAR_SAFE.contains(&short)
                                 && !rules.blanket_traits.contains(short)
-                                && !(name == "String" && matches!(short, "Into" | "From"))
+                                && !scalar_bound_supported(name, trait_name, rules)
                         })
                     {
                         return Some(format!(
@@ -8721,7 +9083,7 @@ fn full_surface_drop_reason(code: &str, rules: &FullSurfaceRules) -> Option<Stri
             let open = start + method.len() + 2;
             if let Some(args) = parse_generic_args(code, open) {
                 if let Some(reason) =
-                    placeholder_bound_violation(&args, *lifetimes, bounds, &rules.blanket_traits)
+                    placeholder_bound_violation(&args, *lifetimes, bounds, rules)
                 {
                     return Some(format!("generic fn `{method}`: {reason}"));
                 }
@@ -9623,6 +9985,10 @@ fn full_surface_drop_reason(code: &str, rules: &FullSurfaceRules) -> Option<Stri
     let mut search = 0usize;
     while let Some(found) = code[search..].find("::default()") {
         let start = search + found;
+        if start > 0 && code.as_bytes()[start - 1] == b'>' {
+            search = start + "::default()".len();
+            continue;
+        }
         let bytes = code.as_bytes();
         let mut type_start = start;
         while type_start > 0 {
@@ -9705,7 +10071,7 @@ fn full_surface_drop_reason(code: &str, rules: &FullSurfaceRules) -> Option<Stri
                 .chars()
                 .next()
                 .is_some_and(|ch| ch.is_ascii_uppercase())
-            && !rules.default_impls.contains(type_name)
+            && !default_impl_known(if type_text.is_empty() { type_name } else { type_text }, rules)
         {
             return Some(format!(
                 "type `{type_name}` has no Default impl in the wrapped surface"
@@ -9921,10 +10287,30 @@ fn full_surface_drop_reason(code: &str, rules: &FullSurfaceRules) -> Option<Stri
         let needle = format!("::{leaf}");
         let mut search = 0usize;
         while let Some(found) = code[search..].find(&needle) {
-            let start = search + found + needle.len();
+            let found_at = search + found;
+            let start = found_at + needle.len();
             search = start;
             let after = code[start..].chars().next();
-            if matches!(after, Some(')' | ';' | ',' | ']')) {
+            if !matches!(after, Some(')' | ';' | ',' | ']')) {
+                continue;
+            }
+            let mut path_start = found_at;
+            while path_start > 0 {
+                let ch = code.as_bytes()[path_start - 1] as char;
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == ':' {
+                    path_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            let token = code[path_start..start].trim_start_matches(':');
+            let token = token.strip_prefix("crate::").unwrap_or(token);
+            let generic_match = matches!(leaf.as_str(), "PhantomData" | "Arc")
+                || rules.generic_paths.iter().any(|path| {
+                    let path = path.strip_prefix("crate::").unwrap_or(path);
+                    token == path || token.ends_with(&format!("::{path}"))
+                });
+            if generic_match {
                 return Some(format!(
                     "generic type `{leaf}` is used without generic arguments"
                 ));
@@ -10363,6 +10749,19 @@ pub fn filter_lowering_exports(lowering: &mut BridgeLowering, symbols: &BTreeSet
             });
         core.legacy
             .retain(|export| symbols.contains(&export.symbol));
+        let keep_aliases: BTreeSet<String> = core
+            .lowered
+            .fns
+            .iter()
+            .filter_map(|function| {
+                function
+                    .import_line
+                    .rsplit_once(" as ")
+                    .map(|(_, alias)| alias.trim().to_string())
+            })
+            .chain(core.legacy.iter().map(|export| export.alias.clone()))
+            .collect();
+        abi::prune_unkept_declarations(&mut core.lowered.structs, &keep_aliases);
     }
 }
 
@@ -11489,7 +11888,11 @@ mod tests {
         )
         .unwrap();
         let root_source = std::fs::read_to_string(&paths["probe"]).unwrap();
-        let nested_path = paths["probe"].parent().unwrap().join("window.rnx");
+        let nested_path = paths["probe"]
+            .parent()
+            .unwrap()
+            .join("probe")
+            .join("window.rnx");
         let nested_source = std::fs::read_to_string(nested_path).unwrap();
         assert_eq!(
             root_source.matches("export enum Option").count(),
@@ -13555,6 +13958,201 @@ mod tests {
         assert!(full_surface_drop_reason("let _ = crate::wgpu::CommandEncoder::copy_texture_to_buffer(&mut x, wgpu_types::TexelCopyTextureInfo::<&crate::wgpu::Texture> { texture: std::ptr::read((source_texture as usize) as *const crate::wgpu::Texture), mip_level: 0 }, y, z);", &rules).is_some());
         assert!(full_surface_drop_reason("let __lift0 = match event_tag { 1 => crate::winit::event::WindowEvent::Resized({ let slots = x; crate::winit::dpi::PhysicalSize { width: 0, height: 0 } }) };", &rules).is_none(), "{:?}", full_surface_drop_reason("let __lift0 = match event_tag { 1 => crate::winit::event::WindowEvent::Resized({ let slots = x; crate::winit::dpi::PhysicalSize { width: 0, height: 0 } }) };", &rules));
         assert!(full_surface_drop_reason("let _ = crate::vello_cpu::RenderContext::push_blend_layer(&mut x, crate::vello::peniko::BlendMode { mix: a, compose: b });", &rules).is_none(), "{:?}", full_surface_drop_reason("let _ = crate::vello_cpu::RenderContext::push_blend_layer(&mut x, crate::vello::peniko::BlendMode { mix: a, compose: b });", &rules));
+    }
+
+    #[test]
+    fn full_surface_accepts_known_concrete_default_calls() {
+        let mut instance = opaque_struct("Instance", "wgpu");
+        instance.trait_impls = std::sync::Arc::new(BTreeSet::from([(
+            "Default".to_string(),
+            "Instance".to_string(),
+        )]));
+        let mut affine = value_struct("Affine", "vello_cpu", vec![("x", RnxTy::F64)]);
+        affine.trait_impls = std::sync::Arc::new(BTreeSet::from([(
+            "Default".to_string(),
+            "Affine".to_string(),
+        )]));
+        let unknown = value_struct("UnknownAffine", "vello_cpu", vec![("x", RnxTy::F64)]);
+        let items: BTreeMap<String, Vec<RustItem>> = BTreeMap::from([
+            ("wgpu".to_string(), vec![instance]),
+            ("vello_cpu".to_string(), vec![affine, unknown]),
+        ]);
+        let rules = full_surface_rules(&items, &BTreeMap::new(), BTreeSet::new());
+        assert!(
+            full_surface_drop_reason("let value = <crate::wgpu::Instance>::default();", &rules)
+                .is_none()
+        );
+        assert!(
+            full_surface_drop_reason(
+                "let value = crate::vello_cpu::Affine::<crate::vello_cpu::Affine>::default();",
+                &rules
+            )
+            .is_none()
+        );
+        assert!(
+            full_surface_drop_reason(
+                "let value = <crate::wgpu::Instance as core::default::Default>::default();",
+                &rules
+            )
+            .is_none()
+        );
+        assert!(
+            full_surface_drop_reason(
+                "let value = crate::vello_cpu::Affine::<crate::vello_cpu::UnknownAffine>::default();",
+                &rules
+            )
+            .is_some()
+        );
+        assert!(
+            full_surface_drop_reason("let value = <crate::wgpu::Missing>::default();", &rules)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn full_surface_accepts_scalar_arithmetic_bounds() {
+        let mut counting = opaque_struct("Counting", "probe");
+        counting.type_params = vec!["T".to_string()];
+        counting.rust_def_path = vec!["probe".to_string(), "Counting".to_string()];
+        counting.shape = Some(TypeShape::Struct {
+            type_params: vec!["T".to_string()],
+            fields: Vec::new(),
+            all_public: false,
+        });
+        counting.trait_bounds.insert(
+            "T".to_string(),
+            vec!["Add".to_string(), "Copy".to_string()],
+        );
+        let items: BTreeMap<String, Vec<RustItem>> = BTreeMap::from([(
+            "probe".to_string(),
+            vec![counting],
+        )]);
+        let rules = full_surface_rules(&items, &BTreeMap::new(), BTreeSet::new());
+        assert!(
+            full_surface_drop_reason(
+                "let value = crate::probe::Counting::<'static, i32>::new(1);",
+                &rules
+            )
+            .is_none(),
+            "{:?}",
+            full_surface_drop_reason(
+                "let value = crate::probe::Counting::<'static, i32>::new(1);",
+                &rules
+            )
+        );
+        assert!(
+            full_surface_drop_reason(
+                "let value = crate::probe::Counting::<'static, f64>::new(1.0);",
+                &rules
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn full_surface_generic_leaf_checks_the_qualified_path() {
+        let mut png_decoder = value_struct("Decoder", "png", vec![("inner", RnxTy::U32)]);
+        png_decoder.rust_def_path = vec![
+            "png".to_string(),
+            "decoder".to_string(),
+            "Decoder".to_string(),
+        ];
+        png_decoder.path = png_decoder.rust_def_path.clone();
+        png_decoder.type_params = vec!["R".to_string()];
+        png_decoder.shape = Some(TypeShape::Struct {
+            type_params: vec!["R".to_string()],
+            fields: vec![("inner".to_string(), RnxTy::U32)],
+            all_public: true,
+        });
+        let mut ffmpeg_decoder = opaque_struct("Decoder", "ffmpeg");
+        ffmpeg_decoder.rust_def_path = vec![
+            "ffmpeg".to_string(),
+            "codec".to_string(),
+            "decoder".to_string(),
+            "Decoder".to_string(),
+        ];
+        ffmpeg_decoder.path = ffmpeg_decoder.rust_def_path.clone();
+        let items: BTreeMap<String, Vec<RustItem>> = BTreeMap::from([
+            ("png".to_string(), vec![png_decoder]),
+            ("ffmpeg".to_string(), vec![ffmpeg_decoder]),
+        ]);
+        let rules = full_surface_rules(&items, &BTreeMap::new(), BTreeSet::new());
+        let concrete = "let value = *((this as usize) as *const crate::ffmpeg::codec::decoder::Decoder);";
+        assert!(
+            full_surface_drop_reason(concrete, &rules).is_none(),
+            "{:?}",
+            full_surface_drop_reason(concrete, &rules)
+        );
+        let generic = "let value = *((this as usize) as *const crate::png::decoder::Decoder);";
+        assert!(
+            full_surface_drop_reason(generic, &rules)
+                .is_some_and(|reason| reason.starts_with("generic type `"))
+        );
+    }
+
+    #[test]
+    fn full_surface_accepts_public_intermediate_modules() {
+        let mut out = value_struct(
+            "Output",
+            "software",
+            vec![("x", RnxTy::U32)],
+        );
+        out.name = "Context".to_string();
+        out.rust_def_path = vec![
+            "software".to_string(),
+            "scaling".to_string(),
+            "context".to_string(),
+            "Context".to_string(),
+        ];
+        out.routed_path = out.rust_def_path.clone();
+        let mut module = out.clone();
+        module.name = "context".to_string();
+        module.kind = docs::RustItemKind::Module;
+        module.shape = None;
+        module.path = vec![
+            "software".to_string(),
+            "scaling".to_string(),
+            "context".to_string(),
+        ];
+        module.routed_path = module.path.clone();
+        let mut binding = value_struct(
+            "BindGroupLayoutEntry",
+            "software",
+            vec![("binding", RnxTy::U32)],
+        );
+        binding.rust_def_path = vec![
+            "software".to_string(),
+            "binding".to_string(),
+            "BindGroupLayoutEntry".to_string(),
+        ];
+        binding.routed_path = vec![
+            "software".to_string(),
+            "BindGroupLayoutEntry".to_string(),
+        ];
+        let items: BTreeMap<String, Vec<RustItem>> = BTreeMap::from([(
+            "ffmpeg".to_string(),
+            vec![out, module, binding],
+        )]);
+        let rules = full_surface_rules(&items, &BTreeMap::new(), BTreeSet::new());
+        assert!(
+            full_surface_drop_reason(
+                "let value = crate::ffmpeg::software::scaling::context::Context;",
+                &rules
+            )
+            .is_none(),
+            "{:?}",
+            full_surface_drop_reason(
+                "let value = crate::ffmpeg::software::scaling::context::Context;",
+                &rules
+            )
+        );
+        assert!(
+            full_surface_drop_reason(
+                "let value = crate::ffmpeg::software::binding::BindGroupLayoutEntry;",
+                &rules
+            )
+            .is_some()
+        );
     }
 
     #[test]

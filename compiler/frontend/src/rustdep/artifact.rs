@@ -1096,7 +1096,12 @@ pub fn build_bridge(
     }
     timing_point("build surfaces", stage_started);
     let stage_started = std::time::Instant::now();
-    let (build_digest, wrapper_digest) = crate::rustdep::build_layout::ensure_layout_with_lowering_full(root, key, &surface_digests, &monomorphs, inputs, &items, &traits, &dropped_by_module, lowering)?;
+    let wrapper_salt = if used.is_none() {
+        "filtered-full".to_string()
+    } else {
+        crate::rustdep::build_layout::wrapper_surface_salt(&wrapper_symbols)
+    };
+    let (build_digest, wrapper_digest) = crate::rustdep::build_layout::ensure_layout_with_lowering_full(root, key, &surface_digests, &monomorphs, inputs, &items, &traits, &dropped_by_module, &wrapper_salt, lowering)?;
     if let Some(guard) = lease.as_mut() {
         guard.update(
             &bridge_lease_keys(key, &package_key, &surface_digests, Some(&build_digest)),

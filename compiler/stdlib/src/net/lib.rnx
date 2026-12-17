@@ -222,13 +222,12 @@ class TcpStream {
     * at end of stream. It rejects with `recv failed: ...` on a socket
     * error, and with an empty detail after `close()`.
     *  @example
-    *  import { TcpStream, TcpListener } from "@std/net";
+    *  import { TlsStream } from "@std/net";
     *
-    *  let listener = TcpListener.bind("127.0.0.1", 0);
-    *  let client = await TcpStream.connect("127.0.0.1", listener.port());
-    *  let server = await listener.accept();
-    *  println!(await client.write([104, 105]));
-    *  println!(await server.read(2));
+    *  async fn readOnce(tls: TlsStream): Promise<Array<Int>> {
+    *      return await tls.read(64);
+    *  }
+    *  println!("readOnce returns decrypted bytes, or an empty array at end of stream");
     */
     fn read(max_bytes: Int): Promise<Array<Int>> {
         let h = this.handle;
@@ -463,13 +462,12 @@ class TcpStream {
     * always `bytes.length()`. It rejects with `send failed: ...` on a
     * socket error, and with an empty detail after `close()`.
     *  @example
-    *  import { TcpStream, TcpListener } from "@std/net";
+    *  import { TlsStream } from "@std/net";
     *
-    *  let listener = TcpListener.bind("127.0.0.1", 0);
-    *  let client = await TcpStream.connect("127.0.0.1", listener.port());
-    *  let server = await listener.accept();
-    *  println!(await client.write([104, 105]));
-    *  println!(await server.read(2));
+    *  async fn writeOnce(tls: TlsStream): Promise<Int> {
+    *      return await tls.write([104, 105]);
+    *  }
+    *  println!("writeOnce resolves to the number of plaintext bytes accepted");
     */
     fn write(bytes: Array<Int>): Promise<Int> {
         let buf = ByteBuffer.fromArray(bytes);
@@ -756,10 +754,11 @@ class TlsStream {
     *  @example
     *  import { TcpStream, TlsStream } from "@std/net";
     *
-    *  let stream = await TcpStream.connect("example.com", 443);
-    *  let tls = await TlsStream.connect(stream, "example.com");
-    *  println!(await tls.write([104, 105]));
-    *  tls.close();
+    *  async fn openTls(host: String): Promise<TlsStream> {
+    *      let stream = await TcpStream.connect(host, 443);
+    *      return await TlsStream.connect(stream, host);
+    *  }
+    *  println!("openTls wraps a connected TcpStream and completes the handshake");
     */
     static connect(stream: TcpStream, domain: String): Promise<TlsStream> {
         let t = __rnx_tls_connect_start(stream.handleOf(), domain);
@@ -909,11 +908,12 @@ class TlsStream {
     * session reject, later ones reject as well, and closing twice does
     * nothing.
     *  @example
-    *  import { TcpStream, TlsStream } from "@std/net";
+    *  import { TlsStream } from "@std/net";
     *
-    *  let stream = await TcpStream.connect("example.com", 443);
-    *  let tls = await TlsStream.connect(stream, "example.com");
-    *  tls.close();
+    *  fn closeSession(tls: TlsStream): Void {
+    *      tls.close();
+    *  }
+    *  println!("closeSession sends close_notify and releases the socket");
     */
     fn close() {
         __rnx_tls_close(this.handle);

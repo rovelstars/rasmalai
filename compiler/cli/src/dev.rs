@@ -894,8 +894,7 @@ struct DevBridgeBuild {
 }
 
 fn dev_bridge_build(entry_file: &Path) -> Result<Option<DevBridgeBuild>, Diagnostic> {
-    use frontend::config::resolve::SettingSource;
-    use frontend::rustdep::bridge::{bridge_cache_key, BridgeInputs, BridgeProfile, LtoMode};
+    use frontend::rustdep::bridge::{bridge_cache_key, BridgeInputs, BridgeProfile};
     use frontend::rustdep::graph::{requests_from_config, requests_from_configs};
     let anchor = entry_file.parent().unwrap_or_else(|| Path::new("."));
     let Some(root) = frontend::project::find_workspace_root(anchor) else {
@@ -926,11 +925,7 @@ fn dev_bridge_build(entry_file: &Path) -> Result<Option<DevBridgeBuild>, Diagnos
         llvm_version: toolchain.llvm.clone(),
         host: toolchain.host.clone(),
         profile: BridgeProfile::Dev,
-        lto: if frontend::config::resolve::current().source("lto") == SettingSource::BuiltIn {
-            LtoMode::Off
-        } else {
-            frontend::config::resolve::current().lto()
-        },
+        lto: crate::bridge_dev_lto(),
         // JIT compiles every wrapper body in the module graph, so the dev
         // bridge exports the full wrapper surface, like `rnx build --debug`.
         used_symbols: Vec::new(),

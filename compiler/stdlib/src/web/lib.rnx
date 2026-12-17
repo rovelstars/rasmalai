@@ -8678,8 +8678,11 @@ private fn buildFetchHead(u: URL, method: String, extra: Headers, bodyLen: Int, 
 * @example
 * import { fetch } from "@std/web";
 *
-* let r = await fetch("http://example.com/", null);
-* println!(r.status);
+* async fn statusOf(url: String): Promise<Int> {
+*     let r = await fetch(url, null);
+*     return r.status;
+* }
+* println!("statusOf resolves to the HTTP status code");
 */
 fn fetch(url: String, options: RequestOptions = null): Promise<Response> {
     let method = "GET";
@@ -8798,8 +8801,11 @@ private fn fetchDispatch(useTls: Bool, host: String, port: Int, reqBytes: Array<
 * @example
 * import { fetchInner, Headers } from "@std/web";
 *
-* let r = await fetchInner("http://example.com/", "GET", new Headers(), "");
-* println!(r.status);
+* async fn sendPrepared(url: String, method: String): Promise<Int> {
+*     let r = await fetchInner(url, method, new Headers(), "");
+*     return r.status;
+* }
+* println!("sendPrepared resolves to the HTTP status code");
 */
 fn fetchInner(url: String, method: String, extra: Headers, body: String): Promise<Response> {
     let u = new URL(url);
@@ -8837,9 +8843,11 @@ fn fetchInner(url: String, method: String, extra: Headers, body: String): Promis
 * @example
 * import { fetchOverTcp } from "@std/web";
 *
-* let req = "GET / HTTP/1.1\u{D}\u{A}Host: example.com\u{D}\u{A}Connection: close\u{D}\u{A}\u{D}\u{A}";
-* let r = await fetchOverTcp("example.com", 80, req);
-* println!(r.status);
+* async fn statusOverTcp(host: String, port: Int, req: String): Promise<Int> {
+*     let r = await fetchOverTcp(host, port, req);
+*     return r.status;
+* }
+* println!("statusOverTcp parses the status line and folded headers");
 */
 fn fetchOverTcp(host: String, port: Int, req: String): Promise<Response> {
     return fetchOverTcpBytes(host, port, strBytes(req), new AbortSignal());
@@ -8953,11 +8961,14 @@ private async fn fetchOverTcpBytes(host: String, port: Int, reqBytes: Array<Int>
 * @returns count of bytes appended, 0 at end of stream.
 * @example
 * import { readMoreTls } from "@std/web";
-* import { TcpStream, TlsStream } from "@std/net";
-* let stream = await TcpStream.connect("example.com", 443);
-* let tls = await TlsStream.connect(stream, "example.com");
-* let buf: Array<Int> = [];
-* println!(await readMoreTls(tls, buf));
+* import { TlsStream } from "@std/net";
+*
+* async fn drainChunk(tls: TlsStream): Promise<Int> {
+*     let buf: Array<Int> = [];
+*     let n = await readMoreTls(tls, buf);
+*     return n + buf.length();
+* }
+* println!("drainChunk counts bytes appended to the buffer");
 */
 async fn readMoreTls(s: TlsStream, buf: Array<Int>): Promise<Int> {
     let chunk: Array<Int> = await s.read(4096);
@@ -8977,12 +8988,13 @@ async fn readMoreTls(s: TlsStream, buf: Array<Int>): Promise<Int> {
 * @returns index just past the header block, or -1 when the stream ends
 * first.
 * @example
-* import { readHeadersTls, strBytes } from "@std/web";
-* import { TcpStream, TlsStream } from "@std/net";
-* let stream = await TcpStream.connect("example.com", 443);
-* let tls = await TlsStream.connect(stream, "example.com");
-* let buf = strBytes("HTTP/1.1 200 OK\u{D}\u{A}\u{D}\u{A}");
-* println!(await readHeadersTls(tls, buf));
+* import { readHeadersTls } from "@std/web";
+* import { TlsStream } from "@std/net";
+*
+* async fn headerEndOverTls(tls: TlsStream, buf: Array<Int>): Promise<Int> {
+*     return await readHeadersTls(tls, buf);
+* }
+* println!("headerEndOverTls returns the index just past the header block");
 */
 async fn readHeadersTls(s: TlsStream, buf: Array<Int>, signal: AbortSignal? = null): Promise<Int> {
     let sig: AbortSignal = signal ?? new AbortSignal();
@@ -9012,13 +9024,13 @@ async fn readHeadersTls(s: TlsStream, buf: Array<Int>, signal: AbortSignal? = nu
 * @param want byte count for mode 1; ignored otherwise.
 * @returns body bytes, without the chunk headers in mode 2.
 * @example
-* import { readBodyIntoTls, strBytes, readHeadersTls } from "@std/web";
-* import { TcpStream, TlsStream } from "@std/net";
-* let stream = await TcpStream.connect("example.com", 443);
-* let tls = await TlsStream.connect(stream, "example.com");
-* let buf = strBytes("HTTP/1.1 200 OK\u{D}\u{A}Content-Length: 2\u{D}\u{A}\u{D}\u{A}hi");
-* let hend = await readHeadersTls(tls, buf);
-* println!(await readBodyIntoTls(tls, buf, hend, 1, 2));
+* import { readBodyIntoTls } from "@std/web";
+* import { TlsStream } from "@std/net";
+*
+* async fn bodyOverTls(tls: TlsStream, buf: Array<Int>, hend: Int): Promise<Array<Int>> {
+*     return await readBodyIntoTls(tls, buf, hend, 1, 2);
+* }
+* println!("bodyOverTls returns the body bytes without chunk headers");
 */
 async fn readBodyIntoTls(s: TlsStream, buf: Array<Int>, hend: Int, mode: Int, want: Int, signal: AbortSignal? = null): Promise<Array<Int>> {
     let sig: AbortSignal = signal ?? new AbortSignal();
@@ -9052,9 +9064,11 @@ async fn readBodyIntoTls(s: TlsStream, buf: Array<Int>, hend: Int, mode: Int, wa
 * @example
 * import { fetchOverTls } from "@std/web";
 *
-* let req = "GET / HTTP/1.1\u{D}\u{A}Host: example.com\u{D}\u{A}Connection: close\u{D}\u{A}\u{D}\u{A}";
-* let r = await fetchOverTls("example.com", 443, req);
-* println!(r.status);
+* async fn statusOverTls(host: String, port: Int, req: String): Promise<Int> {
+*     let r = await fetchOverTls(host, port, req);
+*     return r.status;
+* }
+* println!("statusOverTls completes the TLS handshake, then parses the reply");
 */
 fn fetchOverTls(host: String, port: Int, req: String): Promise<Response> {
     return fetchOverTlsBytes(host, port, strBytes(req), new AbortSignal());
@@ -9562,9 +9576,11 @@ private async fn fetchStreamWithRedirects(url: String, method: String, extra: He
 * @example
 * import { fetchStream } from "@std/web";
 *
-* let r = await fetchStream("http://example.com/", null);
-* println!(r.status);
-* println!(await r.textAsync());
+* async fn firstText(url: String): Promise<String> {
+*     let r = await fetchStream(url, null);
+*     return await r.textAsync();
+* }
+* println!("firstText returns the whole streamed body");
 */
 fn fetchStream(url: String, options: RequestOptions = null): Promise<Response> {
     let method = "GET";

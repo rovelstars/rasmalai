@@ -4677,13 +4677,18 @@ fn resolve_subpath_target(
                 ));
             }
             let base = dep_root.join("src");
+            let scoped = dep_root.join(pkg);
             let mut probed: Vec<PathBuf> = Vec::new();
             if s.ends_with(".rnx") {
                 probed.push(base.join(&s));
+                probed.push(scoped.join(&s));
             } else {
                 probed.push(base.join(format!("{s}.rnx")));
                 probed.push(base.join(&s).join("mod.rnx"));
                 probed.push(base.join(&s).join("index.rnx"));
+                probed.push(scoped.join(format!("{s}.rnx")));
+                probed.push(scoped.join(&s).join("mod.rnx"));
+                probed.push(scoped.join(&s).join("index.rnx"));
                 probed.push(dep_root.join(format!("{s}.rnx")));
                 probed.push(dep_root.join(&s).join("lib.rnx"));
                 probed.push(dep_root.join(&s).join("mod.rnx"));

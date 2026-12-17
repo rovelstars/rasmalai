@@ -21,7 +21,7 @@ fn real_parley_builder_constructs_and_runs() {
     let lock = Command::new(rnx).arg("lock").current_dir(&app).output().unwrap();
     assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
 
-    let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/LayoutContext.rnx")).unwrap();
+    let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/parley/LayoutContext.rnx")).unwrap();
     assert!(wrapper.contains("export class LayoutContext {"), "{}", &wrapper[..wrapper.len().min(600)]);
     assert!(wrapper.contains("init() {"));
     assert!(wrapper.contains("static fn wrap(handle: Int): LayoutContext {"));

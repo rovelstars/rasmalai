@@ -1779,7 +1779,7 @@ pub fn net_connect_start(host: &str, port: i64) -> i64 {
                 return;
             }
         };
-        let mut stream = match mio::net::TcpStream::connect(addr) {
+        let stream = match mio::net::TcpStream::connect(addr) {
             Ok(s) => s,
             Err(e) => {
                 fail(format!("connect `{addr}` failed: {e}"));
@@ -1787,31 +1787,44 @@ pub fn net_connect_start(host: &str, port: i64) -> i64 {
             }
         };
         let token = inner.alloc_token();
-        if let Err(e) = inner.registry.register(
-            &mut stream,
+        let stream = Arc::new(Mutex::new(stream));
+        let mut conn = match inner.conn.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                inner.recycle_token(token);
+                fail(format!("connect `{addr}` failed: reactor lock poisoned"));
+                return;
+            }
+        };
+        conn.table.insert(handle, Arc::new(Mutex::new(SocketEntry {
+            stream: stream.clone(),
             token,
-            mio::Interest::READABLE | mio::Interest::WRITABLE,
-        ) {
-            inner.recycle_token(token);
-            fail(format!("reactor register failed: {e}"));
+            read_buf: Vec::new(),
+            write_buf: Vec::new(),
+            write_pos: 0,
+            error: String::new(),
+            closed: false,
+            write_watch: true,
+        })));
+        conn.token_map.insert(token, handle);
+        let registered = {
+            let mut stream = stream.lock().unwrap_or_else(|e| e.into_inner());
+            inner.registry.register(
+                &mut *stream,
+                token,
+                mio::Interest::READABLE | mio::Interest::WRITABLE,
+            )
+        };
+        if let Err(e) = registered {
+            conn.table.remove(&handle);
+            conn.token_map.clear(token);
+            conn.pending_dns.insert(handle, Some(format!("reactor register failed: {e}")));
+            drop(conn);
+            let _ = owner.waker.wake();
             return;
         }
-        if let Ok(mut conn) = inner.conn.lock() {
-            conn.table.insert(handle, Arc::new(Mutex::new(SocketEntry {
-                stream: Arc::new(Mutex::new(stream)),
-                token,
-                read_buf: Vec::new(),
-                write_buf: Vec::new(),
-                write_pos: 0,
-                error: String::new(),
-                closed: false,
-                write_watch: true,
-            })));
-            conn.token_map.insert(token, handle);
-        }
-        if let Ok(mut conn) = inner.conn.lock() {
-            conn.pending_dns.remove(&handle);
-        }
+        conn.pending_dns.remove(&handle);
+        drop(conn);
         let _ = owner.waker.wake();
     });
     match dns_submit(job) {
@@ -2097,24 +2110,29 @@ fn bind_reuseport(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpLi
         }
         let (storage, len) = match addr {
             std::net::SocketAddr::V4(v4) => {
-                let sin = libc::sockaddr_in {
-                    sin_family: libc::AF_INET as libc::sa_family_t,
-                    sin_port: v4.port().to_be(),
-                    sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes(v4.ip().octets()) },
-                    sin_zero: [0; 8],
-                };
+                let mut sin: libc::sockaddr_in = std::mem::zeroed();
+                sin.sin_family = libc::AF_INET as libc::sa_family_t;
+                sin.sin_port = v4.port().to_be();
+                sin.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(v4.ip().octets()) };
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+                {
+                    sin.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+                }
                 let mut storage: libc::sockaddr_storage = std::mem::zeroed();
                 std::ptr::copy_nonoverlapping(&sin as *const libc::sockaddr_in as *const u8, &mut storage as *mut libc::sockaddr_storage as *mut u8, std::mem::size_of::<libc::sockaddr_in>());
                 (storage, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
             }
             std::net::SocketAddr::V6(v6) => {
-                let sin = libc::sockaddr_in6 {
-                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
-                    sin6_port: v6.port().to_be(),
-                    sin6_flowinfo: v6.flowinfo(),
-                    sin6_addr: libc::in6_addr { s6_addr: v6.ip().octets() },
-                    sin6_scope_id: v6.scope_id(),
-                };
+                let mut sin: libc::sockaddr_in6 = std::mem::zeroed();
+                sin.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sin.sin6_port = v6.port().to_be();
+                sin.sin6_flowinfo = v6.flowinfo();
+                sin.sin6_addr = libc::in6_addr { s6_addr: v6.ip().octets() };
+                sin.sin6_scope_id = v6.scope_id();
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+                {
+                    sin.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+                }
                 let mut storage: libc::sockaddr_storage = std::mem::zeroed();
                 std::ptr::copy_nonoverlapping(&sin as *const libc::sockaddr_in6 as *const u8, &mut storage as *mut libc::sockaddr_storage as *mut u8, std::mem::size_of::<libc::sockaddr_in6>());
                 (storage, std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)

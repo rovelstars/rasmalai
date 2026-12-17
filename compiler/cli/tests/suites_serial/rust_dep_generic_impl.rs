@@ -114,7 +114,7 @@ fn generic_impl_with_lifetime_and_type_parameter_runs_on_llvm() {
 
     let lock = rnx(&app, &["lock"]);
     assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
-    let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/Counting.rnx")).unwrap();
+    let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/probe/Counting.rnx")).unwrap();
     assert!(wrapper.contains("export class Counting<T> {"), "{wrapper}");
     assert!(!wrapper.contains("export class CountingI32"), "{wrapper}");
     assert!(!wrapper.contains("export class CountingF64"), "{wrapper}");
@@ -237,7 +237,7 @@ fn integer_monomorphs_resolve_by_explicit_type_name() {
 
     let lock = rnx(&app, &["lock"]);
     assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
-    let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/Counting.rnx")).unwrap();
+    let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/probe/Counting.rnx")).unwrap();
     assert!(wrapper.contains("export class Counting<T> {"), "{wrapper}");
     assert!(wrapper.contains("export class CountingInt32 {"), "{wrapper}");
     assert!(wrapper.contains("export class CountingInt64 {"), "{wrapper}");

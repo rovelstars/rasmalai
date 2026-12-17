@@ -89,6 +89,7 @@ jobs:
         run: |
           cargo build \
             --manifest-path compiler/runtime/bundle/Cargo.toml \
+            --features "native-bundle std-deps" \
             --target x86_64-unknown-linux-musl \
             --profile release \
             --config 'profile.release.opt-level=3' \
@@ -137,7 +138,8 @@ jobs:
           out="$(./target/release/rnx --no-color build --release --target "$triple" "$project/src/main.rnx")"
           app="$(printf '%s\n' "$out" | sed -n 's/^artifact: //p' | tail -1 | sed 's/ (fresh)$//')"
           [ -n "$app" ] && [ -x "$app" ] || { echo "no musl executable emitted"; printf '%s\n' "$out"; exit 1; }
-          file "$app" | grep -q "statically linked" || { echo "not a static binary: $(file "$app")"; exit 1; }
+          info="$(file "$app")"
+          case "$info" in *"statically linked"*) ;; *) echo "not a static binary: $info"; exit 1;; esac
           output="$("$app")"
           [ "$output" = "hello musl" ] || { echo "unexpected output: $output"; exit 1; }
           echo "ran $app"
@@ -223,8 +225,9 @@ jobs:
           out="$(./target/release/rnx --no-color build --release --target "$triple" "$project/src/main.rnx")"
           app="$(printf '%s\n' "$out" | sed -n 's/^artifact: //p' | tail -1 | sed 's/ (fresh)$//')"
           [ -n "$app" ] && [ -f "$app" ] || { echo "no UEFI image emitted"; printf '%s\n' "$out"; exit 1; }
-          file "$app" | grep -q "PE32+ executable" || { echo "not a PE32+ image: $(file "$app")"; exit 1; }
-          file "$app" | grep -qi "EFI" || { echo "not a UEFI image: $(file "$app")"; exit 1; }
+          info="$(file "$app")"
+          case "$info" in *"PE32+ executable"*) ;; *) echo "not a PE32+ image: $info"; exit 1;; esac
+          case "$info" in *[Ee][Ff][Ii]*) ;; *) echo "not a UEFI image: $info"; exit 1;; esac
 
           firmware=""
           for candidate in \

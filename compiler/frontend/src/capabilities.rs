@@ -1141,6 +1141,14 @@ fn url_exact(literal: &str) -> String {
     }
 }
 
+fn fs_scope_pattern(scope: String) -> String {
+    if scope.split('/').any(|seg| seg == "..") {
+        "*".to_string()
+    } else {
+        scope
+    }
+}
+
 fn fs_dir_pattern(literal: &str) -> String {
     let base = literal.split('*').next().unwrap_or(literal);
     let dir = base.trim_end_matches('/');
@@ -1151,7 +1159,7 @@ fn fs_dir_pattern(literal: &str) -> String {
             "*".to_string()
         }
     } else {
-        format!("{dir}/**")
+        fs_scope_pattern(format!("{dir}/**"))
     }
 }
 
@@ -1159,7 +1167,7 @@ fn fs_exact(literal: &str) -> String {
     if literal.contains('*') {
         fs_dir_pattern(literal)
     } else {
-        literal.to_string()
+        fs_scope_pattern(literal.to_string())
     }
 }
 
@@ -3159,6 +3167,13 @@ mod tests {
             caps(src),
             vec!["net:http:https://discord.com/api/v10/channels".to_string()]
         );
+    }
+
+    #[test]
+    fn fs_literal_with_parent_dir_falls_back_to_wildcard() {
+        let src = "fn Main(): Int {\n    File.readText(\"../secret.txt\");\n    File.write(\"../out.txt\", \"x\");\n    fs.readDir(\"../data\");\n    return 0;\n}\n";
+        let got = caps(src);
+        assert_eq!(got, vec!["fs:read:*".to_string(), "fs:write:*".to_string()], "{got:?}");
     }
 
     #[test]

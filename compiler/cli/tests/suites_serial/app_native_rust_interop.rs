@@ -55,8 +55,8 @@ fn app_native_calls_taffy_and_parley_through_generated_wrappers() {
     let deplock = std::fs::read_to_string(app.join("Project.deplock")).unwrap();
     assert!(!deplock.to_ascii_lowercase().contains("cabi"), "no *_cabi crate may be locked");
 
-    let cluster = app.join(".rnx-cache/rust-bridge/wrappers/layout/ClusterPath.rnx");
-    let margins = app.join(".rnx-cache/rust-bridge/wrappers/tree/CollapsibleMarginSet.rnx");
+    let cluster = app.join(".rnx-cache/rust-bridge/wrappers/parley/layout/ClusterPath.rnx");
+    let margins = app.join(".rnx-cache/rust-bridge/wrappers/taffy/tree/CollapsibleMarginSet.rnx");
     assert!(cluster.is_file(), "missing parley ClusterPath wrapper");
     assert!(margins.is_file(), "missing taffy CollapsibleMarginSet wrapper");
     let cluster = std::fs::read_to_string(cluster).unwrap();

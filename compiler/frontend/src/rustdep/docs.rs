@@ -1988,6 +1988,7 @@ pub struct RustItem {
     pub trait_bound_args: BTreeMap<(String, String), Vec<RnxTy>>,
     pub assoc_bindings: BTreeMap<(String, String, String), RnxTy>,
     pub trait_impls: Arc<BTreeSet<(String, String)>>,
+    pub default_impl_paths: Arc<BTreeSet<String>>,
     pub trait_assoc_impls: Arc<BTreeMap<(String, String, String), String>>,
     pub deref_targets: BTreeSet<String>,
     pub forwarded_owner: Option<String>,
@@ -2025,6 +2026,7 @@ impl Default for RustItem {
             trait_bound_args: BTreeMap::new(),
             assoc_bindings: BTreeMap::new(),
             trait_impls: Arc::new(BTreeSet::new()),
+            default_impl_paths: Arc::new(BTreeSet::new()),
             trait_assoc_impls: Arc::new(BTreeMap::new()),
             deref_targets: BTreeSet::new(),
             forwarded_owner: None,
@@ -3895,6 +3897,7 @@ fn method_items_for_impl_dropped(
                     trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                     assoc_bindings: assoc_constraint_bindings(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
                     trait_impls: Arc::new(BTreeSet::new()),
+                    default_impl_paths: Arc::new(BTreeSet::new()),
                 trait_assoc_impls: Arc::new(BTreeMap::new()),
                 deref_targets: BTreeSet::new(),
                 forwarded_owner: None,
@@ -4416,6 +4419,7 @@ fn trait_method_items_for_impl(
             trait_bound_args: foreign_trait_bound_args(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
             assoc_bindings: assoc_constraint_bindings(item.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
             trait_impls: Arc::new(BTreeSet::new()),
+            default_impl_paths: Arc::new(BTreeSet::new()),
         trait_assoc_impls: Arc::new(BTreeMap::new()),
         deref_targets: BTreeSet::new(),
         forwarded_owner: None,
@@ -4651,6 +4655,111 @@ fn rust_def_path(value: &Value) -> Vec<String> {
     parts
 }
 
+fn collect_default_impl_paths(
+    index: &serde_json::Map<String, Value>,
+    paths: &BTreeMap<String, Vec<String>>,
+    canonical: &BTreeMap<String, Vec<String>>,
+    crate_name: &str,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for value in index.values() {
+        let Some(imp) = value.get("inner").and_then(|inner| inner.get("impl")) else { continue };
+        let Some(trait_path) = imp.get("trait").and_then(|trait_value| trait_value.get("path")).and_then(Value::as_str) else { continue };
+        if trait_path.rsplit("::").next() != Some("Default") {
+            continue;
+        }
+        let for_ty = imp.get("for").unwrap_or(&Value::Null);
+        let resolved = for_ty.get("resolved_path").unwrap_or(for_ty);
+        if resolved.get("primitive").is_some() || resolved.get("generic").is_some() {
+            continue;
+        }
+        let Some(path) = resolved.get("path").and_then(Value::as_str) else { continue };
+        let id = resolved.get("id").and_then(id_of);
+        let full = id
+            .and_then(|id| paths.get(&id).or_else(|| canonical.get(&id)))
+            .filter(|segments| !segments.is_empty())
+            .map(|segments| segments.join("::"))
+            .unwrap_or_else(|| path.strip_prefix("crate::").unwrap_or(path).to_string());
+        let mut full = full.split('<').next().unwrap_or(&full).trim().to_string();
+        if !crate_name.is_empty()
+            && !full.is_empty()
+            && full != crate_name
+            && !full.starts_with(&format!("{crate_name}::"))
+        {
+            full = format!("{crate_name}::{full}");
+        }
+        if !full.is_empty() {
+            out.insert(full);
+        }
+    }
+    out
+}
+
+pub fn default_impl_path_matches(rust_path: &str, defaults: &BTreeSet<String>) -> bool {
+    let raw = rust_path.trim().trim_start_matches("::");
+    let had_crate_root = raw.strip_prefix("crate::").is_some();
+    let segments: Vec<&str> = raw
+        .split('<')
+        .next()
+        .unwrap_or(raw)
+        .split("::")
+        .filter(|part| !part.is_empty() && *part != "crate")
+        .collect();
+    if segments.is_empty() {
+        return false;
+    }
+    let mut candidates: Vec<&[&str]> = vec![&segments];
+    if had_crate_root && segments.len() > 1 {
+        candidates.push(&segments[1..]);
+    }
+    for default in defaults {
+        let default_segments: Vec<&str> = default
+            .split('<')
+            .next()
+            .unwrap_or(default)
+            .split("::")
+            .filter(|part| !part.is_empty())
+            .collect();
+        if default_segments.is_empty() {
+            continue;
+        }
+        if let Some(crate_name) = default_segments.first()
+            && default_segments.len() > 1
+            && let Some(position) = segments.iter().position(|segment| segment == crate_name)
+        {
+            let after_crate = &segments[position + 1..];
+            let rest = &default_segments[1..];
+            if after_crate == rest
+                || (after_crate.len() <= rest.len()
+                    && rest[rest.len() - after_crate.len()..] == *after_crate)
+            {
+                return true;
+            }
+        }
+        for candidate in &candidates {
+            if candidate.is_empty() {
+                continue;
+            }
+            if *candidate == default_segments.as_slice() {
+                return true;
+            }
+            if default_segments.len() >= 2
+                && candidate.len() >= default_segments.len()
+                && candidate[candidate.len() - default_segments.len()..] == default_segments[..]
+            {
+                return true;
+            }
+            if default_segments.len() >= 2
+                && default_segments.len() >= candidate.len()
+                && default_segments[default_segments.len() - candidate.len()..] == **candidate
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn type_aliases(index: &serde_json::Map<String, Value>) -> BTreeMap<String, (Vec<String>, RnxTy)> {
     type_aliases_with_paths(index, None, None)
 }
@@ -4781,9 +4890,10 @@ fn resolve_alias_inner(ty: &mut RnxTy, aliases: &BTreeMap<String, (Vec<String>, 
 }
 
 fn blanket_impl_bounds_are_scalar_safe(imp: &Value, generic: &str) -> bool {
-    const SCALAR_SAFE: [&str; 16] = [
+    const SCALAR_SAFE: [&str; 22] = [
         "Send", "Sync", "Sized", "Unpin", "Static", "Clone", "Copy", "Debug",
         "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Display", "ToString",
+        "AsRef", "AsMut", "From", "Into", "Deref", "DerefMut",
     ];
     let mut safe = true;
     let mut check_bounds = |bounds: Option<&Vec<Value>>| {
@@ -4955,6 +5065,7 @@ fn parse_main_item(
         trait_bound_args: foreign_trait_bound_args(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
         assoc_bindings: assoc_constraint_bindings(value.get("inner").and_then(|inner| inner.get("function")).and_then(|function| function.get("generics"))),
         trait_impls: Arc::new(BTreeSet::new()),
+        default_impl_paths: Arc::new(BTreeSet::new()),
         trait_assoc_impls: Arc::new(BTreeMap::new()),
         deref_targets: BTreeSet::new(),
         forwarded_owner: None,
@@ -5043,6 +5154,13 @@ fn parse_rustdoc_json_inner(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedIte
     parse_timing_point("trait-items", json_entries, text.len(), trait_items_started);
     let collects_started = std::time::Instant::now();
     let (assoc_bindings, trait_impls_set, trait_assoc_impls_map, deref_targets) = collect_impl_maps(index);
+    let root_id = root.as_value().get("root").and_then(id_of);
+    let crate_name = root_id
+        .and_then(|id| index.get(&id))
+        .and_then(|item| item.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let default_impl_paths = Arc::new(collect_default_impl_paths(index, &paths, &canonical, crate_name));
     let owner_ids: BTreeMap<String, String> = items
         .iter()
         .filter(|item| item.owner.is_none() && !item.item_id.is_empty())
@@ -5083,6 +5201,7 @@ fn parse_rustdoc_json_inner(text: &str) -> Result<(Vec<RustItem>, Vec<DroppedIte
     let final_started = std::time::Instant::now();
     for item in &mut items {
         item.trait_impls = trait_impls.clone();
+        item.default_impl_paths = default_impl_paths.clone();
         item.trait_assoc_impls = trait_assoc_impls.clone();
         if let Some(targets) = deref_targets.get(&item.name) {
             item.deref_targets = targets.clone();
@@ -8202,6 +8321,40 @@ mod tests {
         assert!(trait_impls.contains(&("Clone".to_string(), "u32".to_string())));
         assert!(trait_impls.contains(&("Deref".to_string(), "Wrapper".to_string())));
         assert!(!trait_impls.iter().any(|(name, _)| name.is_empty()));
+    }
+
+    #[test]
+    fn default_impl_paths_match_relative_and_crate_qualified_types() {
+        let defaults = BTreeSet::from([
+            "format::context::Context".to_string(),
+            "format::context::ContextImpl".to_string(),
+            "Instance".to_string(),
+        ]);
+        assert!(default_impl_path_matches(
+            "crate::ffmpeg::format::context::Context",
+            &defaults
+        ));
+        assert!(default_impl_path_matches("crate::wgpu::Instance", &defaults));
+        assert!(!default_impl_path_matches(
+            "crate::ffmpeg::codec::context::Context",
+            &defaults
+        ));
+        assert!(!default_impl_path_matches(
+            "crate::vello::peniko::Color",
+            &BTreeSet::from(["Color".to_string()])
+        ));
+        assert!(!default_impl_path_matches(
+            "usvg::Path",
+            &BTreeSet::from(["Path".to_string()])
+        ));
+        assert!(default_impl_path_matches(
+            "crate::vello_cpu::kurbo::Affine",
+            &BTreeSet::from(["kurbo::affine::Affine".to_string()])
+        ));
+        assert!(!default_impl_path_matches(
+            "crate::ffmpeg::format::context::Context",
+            &BTreeSet::from(["ffmpeg_next::codec::context::Context".to_string()])
+        ));
     }
 
     #[test]

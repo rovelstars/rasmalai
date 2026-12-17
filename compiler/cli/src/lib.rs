@@ -657,6 +657,16 @@ pub fn detect_toolchain_cached() -> Result<frontend::rustdep::toolchain::Toolcha
     )
 }
 
+pub fn bridge_dev_lto() -> frontend::rustdep::bridge::LtoMode {
+    use frontend::config::resolve::SettingSource;
+    let config = frontend::config::resolve::current();
+    if config.source("lto") == SettingSource::BuiltIn {
+        frontend::rustdep::bridge::LtoMode::Off
+    } else {
+        config.lto()
+    }
+}
+
 pub fn imported_rust_configs(entries: &[std::path::PathBuf], jobs: usize) -> Vec<(std::path::PathBuf, frontend::project::ProjectConfig)> {
     imported_rust_configs_inner(entries, jobs, None)
 }
@@ -6815,14 +6825,30 @@ mod tests {
 
     #[test]
     fn imported_rust_configs_direct_matches_graph_dirs() {
+        struct VendorGuard(Option<std::ffi::OsString>);
+        impl Drop for VendorGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => unsafe {
+                        std::env::set_var(frontend::fetch::LOCAL_VENDOR_ENV, value);
+                    },
+                    None => unsafe {
+                        std::env::remove_var(frontend::fetch::LOCAL_VENDOR_ENV);
+                    },
+                }
+            }
+        }
+
         let dir = scratch("imported-rust-dirs");
         let app = dir.join("app");
         let helper = dir.join("helper");
         let vendor = dir.join("vendor");
         let probe = vendor.join("@std").join("probe");
+        let prelude = vendor.join("@std").join("prelude");
         std::fs::create_dir_all(app.join("src")).unwrap();
         std::fs::create_dir_all(helper.join("src")).unwrap();
         std::fs::create_dir_all(probe.join("src")).unwrap();
+        std::fs::create_dir_all(prelude.join("src")).unwrap();
         std::fs::write(
             app.join("Project.config"),
             "export default {\n    project: { name: \"app\", version: \"0.1.0\" },\n    dependencies: { helper: { path: \"../helper\" } }\n}\n",
@@ -6845,6 +6871,17 @@ mod tests {
         )
         .unwrap();
         std::fs::write(probe.join("src/lib.rnx"), "export fn f(): Int {\n    return 1;\n}\n").unwrap();
+        std::fs::write(
+            prelude.join("Project.config"),
+            "export default {\n    project: { name: \"@std/prelude\", version: \"0.4.0\" },\n    entries: { main: \"src/lib.rnx\" }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prelude.join("src/lib.rnx"),
+            "export class Int {}\nexport class Float {}\nexport class FastFloat {}\nexport class Bool {}\nexport class String {}\nexport class Char {}\nexport class Array {}\nexport class Map {}\nexport class Set {}\nexport class Date {}\nexport class Error {}\nexport class Any {}\nexport class Void {}\nexport class GenRef {}\nexport class Result {}\nexport class Iterator {}\n",
+        )
+        .unwrap();
+        let _vendor_guard = VendorGuard(std::env::var_os(frontend::fetch::LOCAL_VENDOR_ENV));
         unsafe {
             std::env::set_var(frontend::fetch::LOCAL_VENDOR_ENV, &vendor);
         }

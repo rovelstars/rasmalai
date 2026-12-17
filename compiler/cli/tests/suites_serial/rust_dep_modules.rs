@@ -66,7 +66,7 @@ fn nested_rust_modules_are_importable_by_path() {
     let rnx = env!("CARGO_BIN_EXE_rnx");
     let lock = Command::new(rnx).arg("lock").current_dir(&app).output().unwrap();
     assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
-    let wrapper = app.join(".rnx-cache/rust-bridge/wrappers/nested/widget.rnx");
+    let wrapper = app.join(".rnx-cache/rust-bridge/wrappers/probe/nested/widget.rnx");
     assert!(wrapper.is_file(), "missing nested wrapper at {}", wrapper.display());
     let source = std::fs::read_to_string(&wrapper).unwrap();
     assert!(source.contains("fn rnx_probe_nested_widget_twice(value: Int): Int"));

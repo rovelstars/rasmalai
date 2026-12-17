@@ -93,6 +93,16 @@ pub fn link_executable(
     target: &TargetTriple,
     release: bool,
 ) -> Result<(), LinkError> {
+    link_executable_with_lib_dirs(inputs, output_path, target, release, &[])
+}
+
+pub fn link_executable_with_lib_dirs(
+    inputs: &[LinkInput],
+    output_path: &Path,
+    target: &TargetTriple,
+    release: bool,
+    lib_dirs: &[PathBuf],
+) -> Result<(), LinkError> {
     if let Some(err) = musl_cc_rejection(target) {
         return Err(err);
     }
@@ -109,6 +119,9 @@ pub fn link_executable(
     if release {
         cmd.arg("-Wl,--gc-sections");
         cmd.arg("-s");
+    }
+    for dir in lib_dirs {
+        cmd.arg(format!("-L{}", dir.display()));
     }
     let (objects, libs) = link_argument_order(&staged);
     for s in objects {

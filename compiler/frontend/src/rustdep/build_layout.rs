@@ -3220,7 +3220,7 @@ pub fn generate_build_layout(
     Ok(dir)
 }
 
-const WRAPPER_INDEX_VERSION: u32 = 4;
+const WRAPPER_INDEX_VERSION: u32 = 36;
 
 fn wrapper_index_dir() -> PathBuf {
     rustdoc::wrappers_root().join("_index")
@@ -3230,8 +3230,18 @@ fn valid_wrapper_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub fn wrapper_surface_salt(symbols: &BTreeSet<String>) -> String {
+    let mut material = String::new();
+    for symbol in symbols {
+        material.push_str(symbol);
+        material.push('\n');
+    }
+    crate::checksum::Sha256::hexdigest(material.as_bytes())
+}
+
 fn wrapper_fingerprint(
     surface_digests: &BTreeMap<String, String>,
+    filter_salt: &str,
     monomorphs: &BTreeMap<String, Vec<Vec<String>>>,
     inputs: &BridgeInputs,
     items: &BTreeMap<String, Vec<RustItem>>,
@@ -3244,7 +3254,7 @@ fn wrapper_fingerprint(
 ) -> String {
     let mut header = Sha256::new();
     header.update(format!(
-        "widx:{WRAPPER_INDEX_VERSION}\nabi:{}\ngen:{}\nrnx:{}\nrustc:{}\nllvm:{}\nhost:{}\nasync:{}\nnative:{}\nmain:{:?}\n",
+        "widx:{WRAPPER_INDEX_VERSION}\nfilter:{filter_salt}\nabi:{}\ngen:{}\nrnx:{}\nrustc:{}\nllvm:{}\nhost:{}\nasync:{}\nnative:{}\nmain:{:?}\n",
         crate::rustdep::graph::BRIDGE_ABI_VERSION,
         crate::rustdep::graph::GENERATION_SEQUENCE,
         env!("CARGO_PKG_VERSION"),
@@ -3392,6 +3402,7 @@ pub fn ensure_layout(
         items,
         traits,
         dropped_by_module,
+        "full",
         || {
             rustdoc::lower_bridge_workspace(
                 items,
@@ -3433,6 +3444,7 @@ pub fn ensure_layout_with_lowering(
         items,
         traits,
         dropped_by_module,
+        "full",
         lowering,
     )
     .map(|(digest, _)| digest)
@@ -3451,6 +3463,7 @@ pub fn ensure_layout_with_lowering_full(
     items: &BTreeMap<String, Vec<RustItem>>,
     traits: &BTreeMap<String, Vec<TraitDef>>,
     dropped_by_module: &BTreeMap<String, Vec<crate::rustdep::docs::DroppedItem>>,
+    filter_salt: &str,
     lowering: rustdoc::BridgeLowering,
 ) -> Result<(String, String), Diagnostic> {
     ensure_layout_inner(
@@ -3462,6 +3475,7 @@ pub fn ensure_layout_with_lowering_full(
         items,
         traits,
         dropped_by_module,
+        filter_salt,
         || lowering,
     )
 }
@@ -3479,6 +3493,7 @@ pub fn ensure_layout_with_lowering_fn<F>(
     items: &BTreeMap<String, Vec<RustItem>>,
     traits: &BTreeMap<String, Vec<TraitDef>>,
     dropped_by_module: &BTreeMap<String, Vec<crate::rustdep::docs::DroppedItem>>,
+    filter_salt: &str,
     make_lowering: F,
 ) -> Result<(String, String), Diagnostic>
 where
@@ -3493,6 +3508,7 @@ where
         items,
         traits,
         dropped_by_module,
+        filter_salt,
         make_lowering,
     )
 }
@@ -3507,6 +3523,7 @@ fn ensure_layout_inner<F>(
     items: &BTreeMap<String, Vec<RustItem>>,
     traits: &BTreeMap<String, Vec<TraitDef>>,
     dropped_by_module: &BTreeMap<String, Vec<crate::rustdep::docs::DroppedItem>>,
+    filter_salt: &str,
     make_lowering: F,
 ) -> Result<(String, String), Diagnostic>
 where
@@ -3527,7 +3544,7 @@ where
         .collect();
     let media_modules = rustdoc::declared_media_modules(&inputs.requests);
     let fingerprint_started = std::time::Instant::now();
-    let fingerprint = wrapper_fingerprint(surface_digests, monomorphs, inputs, items, traits, &externals, &constructors, &methods, &media_modules, &module_crates);
+    let fingerprint = wrapper_fingerprint(surface_digests, filter_salt, monomorphs, inputs, items, traits, &externals, &constructors, &methods, &media_modules, &module_crates);
     layout_timing_point(&format!("layout ensure wrapper-fingerprint fp={fingerprint}"), fingerprint_started);
     let used_started = std::time::Instant::now();
     let used = layout_used_paths(root, items, inputs.requests.iter().map(|request| request.name.as_str()));
