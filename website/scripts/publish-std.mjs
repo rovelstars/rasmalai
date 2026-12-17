@@ -138,6 +138,7 @@ const PERMISSIONS = {
 		'fs:delegated',
 		{ perm: 'fs:read:*', reason: 'AppFiles reads caller-provided paths' },
 		{ perm: 'fs:write:*', reason: 'AppFiles and AppBundle write caller-provided paths' },
+		{ perm: 'net:http:*', reason: 'font loader fetches configured font URLs' },
 		{ perm: 'c-ffi:*', reason: 'app wraps the native host and text ABIs' },
 		{ perm: 'raw-pointers', reason: 'frame and packet buffers cross the C ABI' },
 		{ perm: 'env:read:RNX_UI_SCRIPT', reason: 'selects the headless UI script' },
@@ -177,6 +178,36 @@ function stagedPathSources(name, manifest) {
 		.map((v) => v.path)
 		.filter((path) => !path.includes('..') && !path.startsWith('/'))
 		.filter((path) => existsSync(join(stdDir, name, path)));
+}
+
+function hasRootSourceTree(name) {
+	return existsSync(join(stdDir, name, 'src'));
+}
+
+function packageRnxSources(name) {
+	const base = join(stdDir, name);
+	const out = [];
+	const walk = (dir, rel) => {
+		for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+			a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+		)) {
+			if (entry.name.startsWith('.')) continue;
+			if (rel === '' && (entry.name === 'tests' || entry.name === 'tools' || entry.name === 'docs')) continue;
+			const path = join(dir, entry.name);
+			const key = rel ? `${rel}/${entry.name}` : entry.name;
+			if (entry.isDirectory()) walk(path, key);
+			else if (entry.name.endsWith('.rnx')) out.push(key);
+		}
+	};
+	walk(base, '');
+	return out;
+}
+
+function renderShims(manifest, rootLayout) {
+	const shims = manifest?.shims;
+	if (typeof shims !== 'string' || shims === '') return '';
+	const staged = rootLayout ? shims : `src/${shims}`;
+	return `,\n    shims: ${JSON.stringify(staged)}`;
 }
 
 function renderArtifacts(manifest) {
@@ -259,8 +290,27 @@ while (pending.length > 0) {
 		}
 		const manifest = await sourceManifest(name);
 		const dir = join(stage, name.replace('/', '_'));
-		mkdirSync(join(dir, 'src'), { recursive: true });
-		cpSync(join(stdDir, name, 'lib.rnx'), join(dir, 'src', 'lib.rnx'));
+		const rootLayout = hasRootSourceTree(name);
+		const stagedRnx = [];
+		if (rootLayout) {
+			for (const rel of packageRnxSources(name)) {
+				const dest = join(dir, rel);
+				mkdirSync(dirname(dest), { recursive: true });
+				cpSync(join(stdDir, name, rel), dest);
+				stagedRnx.push(dest);
+			}
+		} else {
+			mkdirSync(join(dir, 'src'), { recursive: true });
+			const entry = join(dir, 'src', 'lib.rnx');
+			cpSync(join(stdDir, name, 'lib.rnx'), entry);
+			stagedRnx.push(entry);
+			for (const sub of SUBMODULES[name] ?? []) {
+				const dest = join(dir, 'src', sub);
+				mkdirSync(dirname(dest), { recursive: true });
+				cpSync(join(stdDir, name, sub), dest);
+				stagedRnx.push(dest);
+			}
+		}
 		for (const path of stagedPathSources(name, manifest)) {
 			cpSync(join(stdDir, name, path), join(dir, path), { recursive: true });
 		}
@@ -270,18 +320,16 @@ while (pending.length > 0) {
 		if (existsSync(stagedArtifacts)) {
 			cpSync(stagedArtifacts, join(dir, '.rnx-cache', 'publish'), { recursive: true });
 		}
-		for (const sub of SUBMODULES[name] ?? []) {
-			cpSync(join(stdDir, name, sub), join(dir, 'src', sub));
-		}
 		if (!existsSync(join(dir, 'Project.config'))) {
 			writeFileSync(join(dir, 'README.md'), `# ${full}\n\n${moduleBlurb(name)}\n`);
 			cpSync(join(repo, 'LICENSE'), join(dir, 'LICENSE'));
+			const mainEntry = rootLayout ? 'lib.rnx' : 'src/lib.rnx';
 			writeFileSync(
 				join(dir, 'Project.config'),
-				`export default {\n    project: {\n        name: "${full}",\n        version: "${cliVersion}",\n        description: ${JSON.stringify(moduleBlurb(name))},\n        engine: ">=${cliVersion}"\n    },\n    entries: {\n        main: "src/lib.rnx",\n        docs: "docs"\n    }${renderArtifacts(manifest)}${renderDependencies(name, manifest)}${renderPermissions(name, manifest)}\n}\n`
+				`export default {\n    project: {\n        name: "${full}",\n        version: "${cliVersion}",\n        description: ${JSON.stringify(moduleBlurb(name))},\n        engine: ">=${cliVersion}"\n    },\n    entries: {\n        main: "${mainEntry}",\n        docs: "docs"\n    }${renderArtifacts(manifest)}${renderDependencies(name, manifest)}${renderPermissions(name, manifest)}${renderShims(manifest, rootLayout)}\n}\n`
 			);
 			rnx(['fmt', join(dir, 'Project.config')], dir);
-			for (const f of [join(dir, 'src', 'lib.rnx'), ...(SUBMODULES[name] ?? []).map((s) => join(dir, 'src', s))]) {
+			for (const f of stagedRnx) {
 				try {
 					rnx(['fmt', '--check', f], dir);
 				} catch {
