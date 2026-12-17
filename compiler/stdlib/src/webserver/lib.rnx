@@ -34,7 +34,6 @@
 //! parse like any other request and the parser result reports the
 //! protocol; switching protocols after the handler answers is not
 //! done here.
-
 import {
     Request,
     Response,
@@ -950,7 +949,6 @@ class HttpRequestParser {
         this.tempConnClose = false;
         this.tempConnKeep = false;
     }
-
 
     /**
     * Take the pending interim response flag set by automatic
@@ -2783,7 +2781,11 @@ private fn invokeHandlerOrError(handler: fn(Request): Promise<Response>, req: Re
 
 private fn settleHandlerPromise(hp: Promise<Response>): Promise<Response> {
     let wr = Promise.withResolvers<Response>();
-    hp.attach((r: Response): Void => { wr.resolve(r); }, (e: String): Void => { wr.resolve(errorResponse(500)); });
+    hp.attach((r: Response): Void => {
+        wr.resolve(r);
+    }, (e: String): Void => {
+        wr.resolve(errorResponse(500));
+    });
     return wr.promise;
 }
 
@@ -3127,7 +3129,7 @@ private class ConnLoop {
             }
             let req: Request = reqOpt;
             let headOnly: Bool = this.parser.lastHeadOnly;
-            let respTimeout: Int = this.options.bodyTimeoutMs <= 0 ? -1 : this.options.bodyTimeoutMs;
+            let respTimeout: Int = this.options.bodyTimeoutMs <= 0? -1: this.options.bodyTimeoutMs;
             let keepAlive: Bool = this.result.keepAlive;
             let res: Response;
             if this.errStatus > 0 {

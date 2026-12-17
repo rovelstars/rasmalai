@@ -3818,7 +3818,7 @@ class ByteStream {
         this.state.views.push(GenRef.of(b));
         this.teed = true;
         this.rejectReadWaiters("ByteStream already tee'd: read from one of its branches");
-        return [a, b];
+        return[a, b];
     }
 
     /**
@@ -4064,9 +4064,9 @@ private async fn pipeWriteStep(source: ByteStream, dest: ByteSink, chunk: ByteBu
 
 private fn chunkErrText(r: Result<ByteBuffer, String>): String {
     switch r {
-    case .Ok(c):
+        case.Ok(c):
         return "";
-    case .Err(e):
+        case.Err(e):
         return e as String;
     }
     return "";
@@ -4074,9 +4074,9 @@ private fn chunkErrText(r: Result<ByteBuffer, String>): String {
 
 private fn okChunk(r: Result<ByteBuffer, String>): ByteBuffer {
     switch r {
-    case .Ok(c):
+        case.Ok(c):
         return c as ByteBuffer;
-    case .Err(e):
+        case.Err(e):
         return emptyChunk();
     }
     return emptyChunk();
@@ -4084,9 +4084,9 @@ private fn okChunk(r: Result<ByteBuffer, String>): ByteBuffer {
 
 private fn writeErrText(r: Result<Int, String>): String {
     switch r {
-    case .Ok(one):
+        case.Ok(one):
         return "";
-    case .Err(e):
+        case.Err(e):
         return e as String;
     }
     return "";
@@ -5405,7 +5405,7 @@ private fn parseSelector(selector: String): Array<Array<String>>? {
     if expectCompound || compounds.length() == 0 || combs.length() != compounds.length() - 1 {
         return null;
     }
-    return [compounds, combs];
+    return[compounds, combs];
 }
 
 private fn matchCompound(el: Element, compound: String): Bool {
@@ -5933,7 +5933,6 @@ class Element extends Node {
     fn outerHTML(): String {
         return serializeNode(this);
     }
-
 }
 
 /**
@@ -5995,7 +5994,6 @@ class DocumentFragment extends Node {
     init() {
         super(11);
     }
-
 }
 
 private fn validTagName(tag: String): Bool {
@@ -6137,7 +6135,6 @@ class Document extends Node {
         }
         return null;
     }
-
 }
 
 private fn findElementByIdOn(node: Node, id: String): Element? {
@@ -7021,9 +7018,9 @@ private fn mediaBaseParts(value: String): Array<String> {
     let base = lowerAscii(value.split(";")[0].trim());
     let slash = base.indexOf("/");
     if slash == -1 {
-        return ["", ""];
+        return["", ""];
     }
-    return [base.slice(0, slash).trim(), base.slice(slash + 1, base.length()).trim()];
+    return[base.slice(0, slash).trim(), base.slice(slash + 1, base.length()).trim()];
 }
 
 private fn mediaMatchSpecificity(range: MediaRange, parts: Array<String>): Int {
@@ -8266,9 +8263,9 @@ async fn readMore(s: TcpStream, buf: Array<Int>): Promise<Int> {
 */
 private fn okCount(r: Result<Int, String>): Int {
     switch r {
-    case .Ok(v):
+        case.Ok(v):
         return v as Int;
-    case .Err(e):
+        case.Err(e):
         return 0;
     }
     return 0;

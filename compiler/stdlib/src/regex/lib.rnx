@@ -87,15 +87,15 @@ pub class RegexOptions {
         sizeLimit: Int = 0,
         dfaSizeLimit: Int = 0,
         nestLimit: Int = 0) {
-        this.caseInsensitive = caseInsensitive;
-        this.multiLine = multiLine;
-        this.dotAll = dotAll;
-        this.ignoreWhitespace = ignoreWhitespace;
-        this.unicode = unicode;
-        this.sizeLimit = sizeLimit;
-        this.dfaSizeLimit = dfaSizeLimit;
-        this.nestLimit = nestLimit;
-    }
+            this.caseInsensitive = caseInsensitive;
+            this.multiLine = multiLine;
+            this.dotAll = dotAll;
+            this.ignoreWhitespace = ignoreWhitespace;
+            this.unicode = unicode;
+            this.sizeLimit = sizeLimit;
+            this.dfaSizeLimit = dfaSizeLimit;
+            this.nestLimit = nestLimit;
+        }
 }
 
 /**
@@ -118,11 +118,11 @@ pub class RegexMatch {
     /** Character index just past the match. */
     let end: Int;
     /** Capture groups in order; `null` where a group did not participate. */
-    let groups: Array<String?>;
+    let groups: Array<String? >;
     /** Named capture groups by name; `null` where a group did not participate. */
-    let names: Map<String, String?>;
+    let names: Map<String, String? >;
 
-    init(text: String, start: Int, end: Int, groups: Array<String?>, names: Map<String, String?>) {
+    init(text: String, start: Int, end: Int, groups: Array<String? >, names: Map<String, String? >) {
         this.text = text;
         this.start = start;
         this.end = end;
@@ -355,7 +355,7 @@ pub class Pattern {
             return null;
         }
         let texts = __rnx_regex_capture_texts(this.handle, text, fromIndex);
-        let groups: Array<String?> = [];
+        let groups: Array<String? > = [];
         let i = 0;
         while i < texts.length() {
             if spans[1 + i * 2] == -1 {
@@ -365,7 +365,7 @@ pub class Pattern {
             }
             i = i + 1;
         }
-        let names = new Map<String, String?>();
+        let names = new Map<String, String? >();
         for name in this.groupNames() {
             let index = __rnx_regex_group_index(this.handle, name);
             if index >= 0 && index < groups.length() {

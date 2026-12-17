@@ -7,7 +7,6 @@
 //! `wait()` parks until settlement with no deadline of its own. Deadlines are
 //! explicit: race work against `Promise.timeout` when you want a cutoff, and
 //! use `cancel` to reject a pending promise early.
-
 /** Report an unhandled rejection to the runtime so it reaches the error trace. */
 export fn reportUnhandled(reason: String, error: Int): Int {
     return __rnx_async_reject(reason, error);

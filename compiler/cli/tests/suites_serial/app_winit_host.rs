@@ -83,7 +83,9 @@ fn winit_host_boundary_headless_frames_events_and_driver() {
     let source = std::fs::read_to_string(vendor().join("app/lib.rnx")).unwrap();
     assert!(!source.contains("} from \"host_rust\""), "lib.rnx still imports the removed host_rust crate");
     assert!(
-        source.contains("import { HostHandlerImpl, hostRun } from \"./src/host/loop\""),
+        source.contains("HostHandlerImpl")
+            && source.contains("hostRun")
+            && source.contains("\"./src/host/loop\""),
         "lib.rnx does not import the generated winit host loop"
     );
     let loop_source = std::fs::read_to_string(vendor().join("app/src/host/loop.rnx")).unwrap();

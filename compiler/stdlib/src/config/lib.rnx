@@ -389,7 +389,7 @@ export class Config {
             return (value as Int).toString();
         }
         if kind == "Bool" {
-            return (value as Bool) ? "true" : "false";
+            return (value as Bool)? "true": "false";
         }
         if kind == "ConfigObject" {
             return Config.renderObject(value as ConfigObject, indent);

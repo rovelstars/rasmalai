@@ -8,7 +8,12 @@
 //! An app owns its surface. `App.frame` builds a tree and encodes a display
 //! list; `App.tick` hands that list to the renderer and returns the pixels. No
 //! frame, damage, or present call reaches app code.
-import { ByteBuffer, Float32View, UInt8View, UInt32View } from "@std/bytes"
+import {
+    ByteBuffer,
+    Float32View,
+    UInt8View,
+    UInt32View
+} from "@std/bytes"
 import { Clipboards } from "./src/host/clipboard"
 import { A11yNode } from "./src/host/a11y"
 import { fn __rnx_dev_tick(): Int as devTick } from runtime "dev"
@@ -73,12 +78,52 @@ import {
     RoundedRect,
     RoundedRectRadii,
 } from "vello_cpu"
-import { hostA11y, hostFramePacket } from "./src/host/a11y"
-import { hostOpenWindow, hostWindowCount, hostWindowWidth, hostWindowHeight, hostWindowGeneration, hostSetCursor, hostImeDisable, hostImeEnable, hostPointerCapture } from "./src/host/window"
-import { hostEventWindow, hostEventA, hostEventB, hostEventC, hostTextByte, hostRequestFrame } from "./src/host/input"
-import { hostPresentWindow, hostAbiVersion, hostRegisterFont, hostPresent, hostCapture, hostRenderOffscreen } from "./src/host/gpu"
-import { HostTable, hostAddress, hostClose, hostGeneration, hostHeight, hostOpen, hostWidth, hostStop, hostSetStatus } from "./src/host/state"
-import { HostHandlerImpl, hostRun } from "./src/host/loop"
+import {
+    hostA11y,
+    hostFramePacket
+} from "./src/host/a11y"
+import {
+    hostOpenWindow,
+    hostWindowCount,
+    hostWindowWidth,
+    hostWindowHeight,
+    hostWindowGeneration,
+    hostSetCursor,
+    hostImeDisable,
+    hostImeEnable,
+    hostPointerCapture
+} from "./src/host/window"
+import {
+    hostEventWindow,
+    hostEventA,
+    hostEventB,
+    hostEventC,
+    hostTextByte,
+    hostRequestFrame
+} from "./src/host/input"
+import {
+    hostPresentWindow,
+    hostAbiVersion,
+    hostRegisterFont,
+    hostPresent,
+    hostCapture,
+    hostRenderOffscreen
+} from "./src/host/gpu"
+import {
+    HostTable,
+    hostAddress,
+    hostClose,
+    hostGeneration,
+    hostHeight,
+    hostOpen,
+    hostWidth,
+    hostStop,
+    hostSetStatus
+} from "./src/host/state"
+import {
+    HostHandlerImpl,
+    hostRun
+} from "./src/host/loop"
 
 /** The GPU backend an app asks for. Auto prefers Vulkan and falls back to GL. */
 pub enum Renderer {
@@ -196,17 +241,39 @@ class ParleyText {
     }
 
     fn familyName(id: Int): String {
-        if id == 1 { return "serif" }
-        if id == 2 { return "monospace" }
-        if id == 3 { return "cursive" }
-        if id == 4 { return "fantasy" }
-        if id == 5 { return "system-ui" }
-        if id == 6 { return "ui-serif" }
-        if id == 7 { return "ui-sans-serif" }
-        if id == 8 { return "ui-monospace" }
-        if id == 9 { return "ui-rounded" }
-        if id == 10 { return "emoji" }
-        if id == 11 { return "math" }
+        if id == 1 {
+            return "serif"
+        }
+        if id == 2 {
+            return "monospace"
+        }
+        if id == 3 {
+            return "cursive"
+        }
+        if id == 4 {
+            return "fantasy"
+        }
+        if id == 5 {
+            return "system-ui"
+        }
+        if id == 6 {
+            return "ui-serif"
+        }
+        if id == 7 {
+            return "ui-sans-serif"
+        }
+        if id == 8 {
+            return "ui-monospace"
+        }
+        if id == 9 {
+            return "ui-rounded"
+        }
+        if id == 10 {
+            return "emoji"
+        }
+        if id == 11 {
+            return "math"
+        }
         return "sans-serif"
     }
 
@@ -711,9 +778,15 @@ fn cpuStraighten(out: ByteBuffer, byteCount: Int): Int {
             let r = (out.readUInt8(i) * 255 + a / 2) / a
             let g = (out.readUInt8(i + 1) * 255 + a / 2) / a
             let b = (out.readUInt8(i + 2) * 255 + a / 2) / a
-            if r > 255 { r = 255 }
-            if g > 255 { g = 255 }
-            if b > 255 { b = 255 }
+            if r > 255 {
+                r = 255
+            }
+            if g > 255 {
+                g = 255
+            }
+            if b > 255 {
+                b = 255
+            }
             out.writeUInt8(i, r)
             out.writeUInt8(i + 1, g)
             out.writeUInt8(i + 2, b)
@@ -1157,7 +1230,6 @@ pub class Gamepad {
         this.online = false
     }
 }
-
 
 /** Bounds and step of a numeric control, as reported by `Driver.rangeOf`. */
 pub class A11yRange {
