@@ -1,0 +1,88 @@
+name: Playground wasm
+
+# Publishes the prebuilt wasm_playground bundle under a rolling prerelease
+# keyed by compiler source digest. Cloudflare Pages fetches that asset in
+# website/scripts/build-wasm.mjs instead of compiling Rust in its build image.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "compiler/**"
+      - "website/scripts/wasm-digest.mjs"
+      - "website/scripts/build-wasm.mjs"
+      - ".github/workflows/wasm-playground.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wasm-playground
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    name: build and publish playground wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (wasm target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack@0.15.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm32
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24.24.0
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Install website dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Resolve compiler digest
+        id: digest
+        working-directory: website
+        run: echo "value=$(node scripts/wasm-digest.mjs)" >> "$GITHUB_OUTPUT"
+
+      - name: Build playground wasm
+        working-directory: website
+        run: npm run build:wasm:ci
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: wasm-playground
+          ASSET: wasm-playground-${{ steps.digest.outputs.value }}.tar.gz
+        run: |
+          set -euo pipefail
+          tar -czf "$RUNNER_TEMP/$ASSET" -C website/src/lib/wasm .
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --prerelease \
+              --title "Playground wasm" \
+              --notes "Rolling prebuilt wasm_playground bundles keyed by compiler source digest."
+          fi
+          gh release upload "$TAG" "$RUNNER_TEMP/$ASSET" --clobber
+          release_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .id)
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" --paginate \
+            --jq '.[] | select(.name | startswith("wasm-playground-")) | [.created_at, .id] | @tsv' \
+            | sort | head -n -8 | awk '{print $2}' | while read -r id; do
+                [ -n "$id" ] && gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" >/dev/null
+              done

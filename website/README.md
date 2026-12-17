@@ -39,6 +39,13 @@ the engine, so a stale wasm build does not know about `@std/ui` or
 `@std/app`. Run `npm run build:wasm:ci` yourself if the check cannot
 find `wasm-pack`.
 
+Cloudflare Pages does not compile Rust. `npm run build:wasm` fetches the
+prebuilt bundle published by the `Playground wasm` workflow and keyed by
+the compiler source digest, so website-only commits reuse the existing
+asset immediately. Compiler changes trigger that workflow; it can also
+be run with `workflow_dispatch` to publish the asset for the current
+tree.
+
 ### Playground stdlib origin
 
 In production the playground reads `@std/*` from the same origin. Under

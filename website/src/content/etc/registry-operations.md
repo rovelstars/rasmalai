@@ -23,7 +23,7 @@ The registry is the `website` project in this repo, deployed as one Cloudflare P
 One-time setup in the Cloudflare dashboard:
 
 1. Connect the repository, set the project root to `website`.
-2. Build command: `npm run build:wasm && npm run build`. The `prebuild` step regenerates the docs payloads automatically.
+2. Build command: `npm run build:wasm && npm run build`. `build:wasm` downloads the prebuilt playground engine keyed by compiler source digest, and the `prebuild` step regenerates the docs payloads automatically.
 3. Build output directory: `.svelte-kit/cloudflare`. Environment: Node 24.24.
 4. Compatibility date: `2026-09-01` (the `wrangler.toml` in `website/` carries the local-dev flavor; the dashboard keeps the production date).
 5. Add an R2 bucket and bind it as `CHUNKS`. Without the binding the registry runs (bytes stay inline in Turso), but that shape is for dev only: it bills Turso rows for every byte.
