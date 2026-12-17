@@ -1535,6 +1535,7 @@ struct Suspension {
     held: String,
     params: Vec<String>,
     next: usize,
+    fast_gated: bool,
 }
 
 #[derive(Clone)]
@@ -1724,19 +1725,60 @@ impl<'a> FrameContext<'a> {
     }
 
     fn suspend(&mut self, held: String, result: String, promise_ty: Option<Type>) -> usize {
-        self.push(assign(member(ident(&self.frame), "held"), ident(&held)));
-        let next = self.segments.len();
-        self.push(assign(member(ident(&self.frame), "pc"), int_lit(next as i64)));
         let params = self.live.clone();
         let param_tys = self.param_types();
         let result_ty = promise_ty.as_ref().and_then(promise_inner);
+        let next = self.segments.len();
+        let idx = self.fresh_segment(params.clone(), param_tys, Some(held.clone()), promise_ty.clone(), Some(result.clone()), result_ty.clone());
+        let next_name = self.segments[idx].name.clone();
+        let fast = result_ty.is_some();
+        if fast {
+            let state1 = ex(Expr::Binary {
+                op: BinOp::Eq,
+                lhs: Box::new(member(ident(&held), "_state")),
+                rhs: Box::new(int_lit(1)),
+            });
+            let mut args = vec![ident(&self.frame), ident(&held)];
+            args.extend(params.iter().map(|n| ident(n)));
+            args.push(member(ident(&held), "_value"));
+            let call_next = mk_stmt(Stmt::Expr(call(ident(&next_name), args)));
+            let state2 = ex(Expr::Binary {
+                op: BinOp::Eq,
+                lhs: Box::new(member(ident(&held), "_state")),
+                rhs: Box::new(int_lit(2)),
+            });
+            let reject_call = call(
+                member(member(ident(&self.frame), "wr"), "reject"),
+                vec![member(ident(&held), "_reason")],
+            );
+            let suspend_assigns = Block {
+                stmts: vec![
+                    assign(member(ident(&self.frame), "held"), ident(&held)),
+                    assign(member(ident(&self.frame), "pc"), int_lit(next as i64)),
+                ],
+            };
+            let inner = Stmt::If {
+                cond: IfCond::Expr(state2),
+                then: Block { stmts: vec![mk_stmt(Stmt::Expr(reject_call))] },
+                otherwise: Some(Else::Block(suspend_assigns)),
+            };
+            let outer = Stmt::If {
+                cond: IfCond::Expr(state1),
+                then: Block { stmts: vec![call_next] },
+                otherwise: Some(Else::If(Box::new(sp(inner, Z)))),
+            };
+            self.push(mk_stmt(outer));
+        } else {
+            self.push(assign(member(ident(&self.frame), "held"), ident(&held)));
+            self.push(assign(member(ident(&self.frame), "pc"), int_lit(next as i64)));
+        }
         self.segments[self.current].suspension = Some(Suspension {
             promise: ident(&held),
             held: held.clone(),
-            params: params.clone(),
+            params,
             next,
+            fast_gated: fast,
         });
-        let idx = self.fresh_segment(params, param_tys, Some(held), promise_ty, Some(result.clone()), result_ty.clone());
         self.current = idx;
         self.live.push(result.clone());
         self.types.insert(Arc::from(result), result_ty);
@@ -1796,8 +1838,11 @@ impl<'a> FrameContext<'a> {
             }
             None => Some(tail.take().into_iter().flatten().collect()),
         };
+        let base_live = self.live.clone();
         let then_idx = self.start_branch(then_stmts, then_params, then_tys);
+        self.live = base_live.clone();
         let else_idx = else_stmts.map(|v| self.start_branch(v, else_params, else_tys));
+        self.live = base_live;
         self.live.truncate(base);
         let then_local: String = match &cond {
             IfCond::Let { name, .. } => name.to_string(),
@@ -1835,6 +1880,7 @@ impl<'a> FrameContext<'a> {
             let mut body = c.body;
             body.extend(tail.iter().cloned());
             let idx = self.start_branch(body, case_params, case_tys);
+            self.live = params.clone();
             generated.push(SwitchCase {
                 pattern: c.pattern,
                 guard: c.guard,
@@ -1843,7 +1889,8 @@ impl<'a> FrameContext<'a> {
         }
         let mut default_body = default.unwrap_or_default();
         default_body.extend(tail);
-        let default_idx = self.start_branch(default_body, params, param_tys);
+        let default_idx = self.start_branch(default_body, params.clone(), param_tys);
+        self.live = params;
         self.live.truncate(base);
         self.push(sp(
             Stmt::Switch {
@@ -2753,13 +2800,7 @@ fn build_attach(
         ret: Some(Box::new(ty_void())),
         throws: false,
         body: FnBody::Block(Block {
-            stmts: vec![
-                assign(
-                    member(suspension.promise.clone(), "_rejectHandlers"),
-                    ex(Expr::Array(Vec::new())),
-                ),
-                mk_stmt(Stmt::Expr(call(ident(&next.name), args))),
-            ],
+            stmts: vec![mk_stmt(Stmt::Expr(call(ident(&next.name), args)))],
         }),
     });
     let err = ex(Expr::Closure {
@@ -2777,13 +2818,7 @@ fn build_attach(
         ret: Some(Box::new(ty_void())),
         throws: false,
         body: FnBody::Block(Block {
-            stmts: vec![
-                assign(
-                    member(suspension.promise.clone(), "_handlers"),
-                    ex(Expr::Array(Vec::new())),
-                ),
-                mk_stmt(Stmt::Expr(frame_reject(frame, ident("e")))),
-            ],
+            stmts: vec![mk_stmt(Stmt::Expr(frame_reject(frame, ident("e"))))],
         }),
     });
     vec![mk_stmt(Stmt::Expr(call(member(suspension.promise.clone(), "attach"), vec![ok, err])))]
@@ -2868,9 +2903,24 @@ fn expand_v2(
             seg.suspension
                 .as_ref()
                 .and_then(|susp| {
-                    ctx.segments
+                    let stmts = ctx
+                        .segments
                         .get(susp.next)
-                        .map(|next| build_attach(&frame, susp, next))
+                        .map(|next| build_attach(&frame, susp, next))?;
+                    if susp.fast_gated {
+                        let cond = ex(Expr::Binary {
+                            op: BinOp::Eq,
+                            lhs: Box::new(member(susp.promise.clone(), "_state")),
+                            rhs: Box::new(int_lit(0)),
+                        });
+                        Some(vec![mk_stmt(Stmt::If {
+                            cond: IfCond::Expr(cond),
+                            then: Block { stmts },
+                            otherwise: None,
+                        })])
+                    } else {
+                        Some(stmts)
+                    }
                 })
                 .unwrap_or_default()
         })

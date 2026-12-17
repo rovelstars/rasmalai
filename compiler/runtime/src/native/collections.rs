@@ -2273,14 +2273,15 @@ impl SlotTable {
         ((global + 1) << 32) | (epoch as u64) | (0x47u64 << 56)
     }
 
-    fn invalidate(&mut self, ptr: *mut u8) {
+    fn invalidate(&mut self, ptr: *mut u8) -> usize {
         if ptr.is_null() {
-            return;
+            return 0;
         }
         let words = ptr as usize;
         let Some(idxs) = self.by_target.remove(&words) else {
-            return;
+            return 0;
         };
+        let mut freed = 0usize;
         for i in idxs {
             let chunk = self.slot_mut_chunk(i as usize);
             let slot = &chunk[i as usize % SLOT_POOL];
@@ -2290,8 +2291,10 @@ impl SlotTable {
                 slot.write(0, epoch.wrapping_add(1).max(1));
                 slot.wait_unpinned();
                 self.free.push(i);
+                freed += 1;
             }
         }
+        freed
     }
 }
 
@@ -2336,6 +2339,7 @@ impl GenrefShard {
 
 pub(crate) static GENREF_TABLE: std::sync::LazyLock<Vec<GenrefShard>> =
     std::sync::LazyLock::new(|| (0..GENREF_SHARDS).map(|_| GenrefShard::new()).collect());
+static GENREF_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn genref_shard_for_ptr(ptr: *const u8) -> usize {
     let addr = ptr as usize as u64;
@@ -2762,6 +2766,7 @@ pub(crate) fn sync_mutex(id: i64) -> std::sync::Arc<MutexEntry> {
     }
     let entry = {
         let mut table = SYNC_MUTEXES.lock().unwrap_or_else(|e| e.into_inner());
+        SYNC_MUTEX_USED.store(true, std::sync::atomic::Ordering::Relaxed);
         table
             .entry(id)
             .or_insert_with(|| {
@@ -2909,14 +2914,20 @@ pub unsafe extern "C" fn rnx_genref_create(ptr: *mut u8) -> u64 {
     if ptr.is_null() {
         return 0;
     }
+    GENREF_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let obj_epoch = unsafe { ((ptr as *const u8).add(4) as *const u32).read_unaligned() };
     let shard_idx = genref_shard_for_ptr(ptr);
     let shard = &GENREF_TABLE[shard_idx];
     let Ok(mut t) = shard.table.write() else {
+        GENREF_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         return 0;
     };
     let chunks_before = t.chunks.len();
     let packed = t.create(ptr, obj_epoch, shard_idx as u64);
+    if packed == 0 {
+        GENREF_ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return 0;
+    }
     if t.chunks.len() > chunks_before {
         shard.chunks[chunks_before].store(
             std::sync::Arc::as_ptr(&t.chunks[chunks_before]) as *mut GenSlot,
@@ -2948,12 +2959,15 @@ pub unsafe extern "C" fn rnx_genref_get_borrowed(packed_ref: u64) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_genref_invalidate(ptr: *mut u8) {
-    if ptr.is_null() {
+    if ptr.is_null() || GENREF_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         return;
     }
     let shard = genref_shard_for_ptr(ptr);
     if let Ok(mut t) = GENREF_TABLE[shard].table.write() {
-        t.invalidate(ptr);
+        let freed = t.invalidate(ptr);
+        if freed != 0 {
+            GENREF_ACTIVE.fetch_sub(freed, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -3644,6 +3658,7 @@ pub(crate) fn heap_track_registry_set_for_test(on: bool) {
     HEAP_TRACK_REGISTRY_OVERRIDE_SET.store(true, Ordering::Relaxed);
 }
 
+#[inline(always)]
 pub(crate) fn heap_tracked(any: u64) -> Option<TrackInfo> {
     if any_inline_tag(any).is_some() || any < MIN_HEAP_ADDR || any & ANY_BOX_MASK != 0 {
         return None;
@@ -3985,6 +4000,9 @@ pub(crate) fn any_box_marker(tag: u32) -> u64 {
 pub(crate) const MIN_HEAP_ADDR: u64 = 0x1000;
 
 pub(crate) fn any_box_addr(any: u64) -> Option<usize> {
+    if any < MIN_HEAP_ADDR || any & ANY_BOX_MASK == 0 {
+        return None;
+    }
     if any_inline_tag(any).is_some() {
         // Readers that only read the payload word at addr+8 and dispatch on
         // the low marker bits (pretty printing) must keep working for inline
@@ -4003,9 +4021,6 @@ pub(crate) fn any_box_addr(any: u64) -> Option<usize> {
             })
             .ok()
             .filter(|addr| *addr != 0);
-    }
-    if any < MIN_HEAP_ADDR || any & ANY_BOX_MASK == 0 {
-        return None;
     }
     let addr = (any & !ANY_BOX_MASK) as usize;
     if any_box_contains(addr) {
@@ -4429,21 +4444,16 @@ pub(crate) fn type_name_insert(idx: u64, name: &str) {
 }
 
 thread_local! {
-    static TYPE_NOTE_CACHE: std::cell::Cell<[u64; 16]> =
-        const { std::cell::Cell::new([u64::MAX; 16]) };
+    static TYPE_NOTE_CACHE: [std::cell::Cell<u64>; 128] =
+        const { [const { std::cell::Cell::new(u64::MAX) }; 128] };
 }
 
 fn type_note_cached(idx: u64) -> bool {
-    TYPE_NOTE_CACHE.with(|c| c.get().contains(&idx))
+    TYPE_NOTE_CACHE.with(|c| c[(idx as usize) & 127].get() == idx)
 }
 
 fn type_note_remember(idx: u64) {
-    TYPE_NOTE_CACHE.with(|c| {
-        let mut arr = c.get();
-        arr.rotate_right(1);
-        arr[0] = idx;
-        c.set(arr);
-    });
+    TYPE_NOTE_CACHE.with(|c| c[(idx as usize) & 127].set(idx));
 }
 
 #[unsafe(no_mangle)]
@@ -4500,6 +4510,12 @@ pub unsafe extern "C" fn rnx_typeof_any(val: u64) -> *mut u8 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_any_retain(any: u64) {
+    if any < MIN_HEAP_ADDR || any & ANY_BOX_MASK == 0 {
+        if heap_tracked(any).is_some() {
+            retain_count(any as *mut u8);
+        }
+        return;
+    }
     if any_inline_tag(any).is_some() {
         return;
     }
@@ -4514,6 +4530,19 @@ pub unsafe extern "C" fn rnx_any_retain(any: u64) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_any_release(any: u64) {
+    if any >= MIN_HEAP_ADDR && any & ANY_BOX_MASK == 0 {
+        let info = match heap_tracked(any) {
+            Some(t) => t,
+            None => return,
+        };
+        let ptr = any as *mut u8;
+        if !release_count(ptr) {
+            return;
+        }
+        heap_untrack(ptr);
+        heap_destroy(ptr, &info);
+        return;
+    }
     if any_inline_tag(any).is_some() {
         return;
     }

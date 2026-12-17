@@ -1,8 +1,9 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
+use super::common::IntHashMap;
 use std::sync::Mutex;
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
 use std::time::Duration;
@@ -33,17 +34,15 @@ struct Timer {
 
 #[derive(Default)]
 struct ReadyQueue {
-    by_owner: BTreeMap<u64, VecDeque<Ready>>,
-    heads: BinaryHeap<Reverse<(u64, u64)>>,
-    by_id: BTreeMap<i64, u64>,
+    by_owner: IntHashMap<u64, VecDeque<Ready>>,
+    by_id: IntHashMap<i64, u64>,
 }
 
 impl ReadyQueue {
-    const fn new() -> ReadyQueue {
+    fn new() -> ReadyQueue {
         ReadyQueue {
-            by_owner: BTreeMap::new(),
-            heads: BinaryHeap::new(),
-            by_id: BTreeMap::new(),
+            by_owner: IntHashMap::default(),
+            by_id: IntHashMap::default(),
         }
     }
 
@@ -53,7 +52,6 @@ impl ReadyQueue {
 
     fn clear(&mut self) {
         self.by_owner.clear();
-        self.heads.clear();
         self.by_id.clear();
     }
 
@@ -61,95 +59,73 @@ impl ReadyQueue {
         call.seq = next_seq();
         call.owner = owner;
         self.by_id.insert(call.id, owner);
-        let queue = self.by_owner.entry(owner).or_default();
-        if queue.is_empty() {
-            self.heads.push(Reverse((call.seq, owner)));
+        self.by_owner.entry(owner).or_default().push_back(call);
+    }
+
+    fn min_owner_by_seq(&self) -> Option<u64> {
+        let mut best: Option<(u64, u64)> = None;
+        for (&owner, queue) in self.by_owner.iter() {
+            let Some(front) = queue.front() else {
+                continue;
+            };
+            if best.is_none_or(|(seq, _)| front.seq < seq) {
+                best = Some((front.seq, owner));
+            }
         }
-        queue.push_back(call);
+        best.map(|(_, owner)| owner)
+    }
+
+    fn valid_head_seq(&self) -> Option<u64> {
+        let owner = self.min_owner_by_seq()?;
+        self.by_owner.get(&owner).and_then(|queue| queue.front()).map(|call| call.seq)
     }
 
     fn pop_front_any(&mut self) -> Option<Ready> {
-        loop {
-            let Reverse((seq, owner)) = self.heads.pop()?;
-            let (call, empty, head_seq) = {
-                let Some(queue) = self.by_owner.get_mut(&owner) else {
-                    continue;
-                };
-                if queue.front().map(|r| r.seq) != Some(seq) {
-                    continue;
-                }
-                let call = queue.pop_front().unwrap();
-                (call, queue.is_empty(), queue.front().map(|r| r.seq))
-            };
-            self.by_id.remove(&call.id);
-            if empty {
+        let owner = self.min_owner_by_seq()?;
+        let call = {
+            let queue = self.by_owner.get_mut(&owner)?;
+            let call = queue.pop_front()?;
+            if queue.is_empty() {
                 self.by_owner.remove(&owner);
-            } else if let Some(head_seq) = head_seq {
-                self.heads.push(Reverse((head_seq, owner)));
             }
-            return Some(call);
-        }
-    }
-
-    fn valid_head_seq(&mut self) -> Option<u64> {
-        loop {
-            let Reverse((seq, owner)) = *self.heads.peek()?;
-            let valid = self
-                .by_owner
-                .get(&owner)
-                .and_then(|queue| queue.front())
-                .is_some_and(|call| call.seq == seq);
-            if valid {
-                return Some(seq);
-            }
-            self.heads.pop();
-        }
+            call
+        };
+        self.by_id.remove(&call.id);
+        Some(call)
     }
 
     fn take_for(&mut self, owner: u64, max: i64) -> Vec<Ready> {
         let mut out = Vec::new();
         while (out.len() as i64) < max {
-            let (call, empty, head_seq) = {
+            let call = {
                 let Some(queue) = self.by_owner.get_mut(&owner) else {
                     break;
                 };
                 let Some(call) = queue.pop_front() else {
                     break;
                 };
-                (call, queue.is_empty(), queue.front().map(|r| r.seq))
+                if queue.is_empty() {
+                    self.by_owner.remove(&owner);
+                }
+                call
             };
             self.by_id.remove(&call.id);
             out.push(call);
-            if empty {
-                self.by_owner.remove(&owner);
-                break;
-            }
-            if let Some(head_seq) = head_seq {
-                self.heads.push(Reverse((head_seq, owner)));
-            }
         }
         out
     }
 
     fn remove_from(&mut self, owner: u64, id: i64) -> Option<Ready> {
-        let (call, empty, head_seq) = {
+        let call = {
             let queue = self.by_owner.get_mut(&owner)?;
             let pos = queue.iter().position(|r| r.id == id)?;
-            let was_head = pos == 0;
             let call = queue.remove(pos)?;
-            let head_seq = if was_head {
-                queue.front().map(|r| r.seq)
-            } else {
-                None
-            };
-            (call, queue.is_empty(), head_seq)
+            if queue.is_empty() {
+                self.by_owner.remove(&owner);
+            }
+            call
         };
         self.by_id.remove(&id);
-        if empty {
-            self.by_owner.remove(&owner);
-        } else if let Some(head_seq) = head_seq {
-            self.heads.push(Reverse((head_seq, owner)));
-        }
         Some(call)
     }
 
@@ -174,41 +150,71 @@ impl ReadyQueue {
         let queue = self.by_owner.entry(to).or_default();
         let pos = queue.iter().position(|r| r.seq > seq).unwrap_or(queue.len());
         queue.insert(pos, call);
-        self.heads.push(Reverse((seq, to)));
     }
 }
 
 struct State {
-    tasks: BTreeMap<i64, Pending>,
-    timers: BTreeMap<i64, Timer>,
+    tasks: IntHashMap<i64, Pending>,
+    timers: IntHashMap<i64, Timer>,
     heap: BinaryHeap<Reverse<(Instant, u64, i64)>>,
     ready: ReadyQueue,
-    owners: BTreeMap<i64, u64>,
+    owners: IntHashMap<i64, u64>,
 }
 
 impl State {
-    const fn new() -> State {
+    fn new() -> State {
         State {
-            tasks: BTreeMap::new(),
-            timers: BTreeMap::new(),
+            tasks: IntHashMap::default(),
+            timers: IntHashMap::default(),
             heap: BinaryHeap::new(),
             ready: ReadyQueue::new(),
-            owners: BTreeMap::new(),
+            owners: IntHashMap::default(),
         }
     }
 }
 
-const SHARD_COUNT: usize = 16;
+const SHARD_COUNT: usize = 4;
 
 // Single-task operations lock only shard(task). Global-order operations
 // (pop_front_any merge, timer promotion, take batches) lock every shard in
 // index order; no path acquires a shard while holding a later-indexed one.
-static SHARDS: [Mutex<State>; SHARD_COUNT] = [const { Mutex::new(State::new()) }; SHARD_COUNT];
+static SHARDS: std::sync::LazyLock<[Mutex<State>; SHARD_COUNT]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| Mutex::new(State::new())));
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-static ACTIVITY_GEN: Mutex<u64> = Mutex::new(0);
-static ACTIVITY_CV: Condvar = Condvar::new();
+const WAKE_SLOTS: usize = 64;
+const ANY_SLOT: usize = WAKE_SLOTS;
+
+struct WakeSlot {
+    generation: Mutex<u64>,
+    cv: Condvar,
+}
+
+static WAKE_TABLE: [WakeSlot; WAKE_SLOTS + 1] =
+    [const { WakeSlot { generation: Mutex::new(0), cv: Condvar::new() } }; WAKE_SLOTS + 1];
+static WAKE_PENDING: [AtomicBool; WAKE_SLOTS + 1] =
+    [const { AtomicBool::new(false) }; WAKE_SLOTS + 1];
+static ANY_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct AnyWaiterGuard(bool);
+
+impl AnyWaiterGuard {
+    fn new(active: bool) -> Self {
+        if active {
+            ANY_WAITERS.fetch_add(1, Ordering::SeqCst);
+        }
+        Self(active)
+    }
+}
+
+impl Drop for AnyWaiterGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            ANY_WAITERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 // A task runs only on the thread that registered it: drain takes just
 // the calling thread's owner id, so two threads never execute two
@@ -239,10 +245,53 @@ fn sched_owner() -> u64 {
     })
 }
 
-pub(crate) fn poke_activity() {
-    let mut generation = ACTIVITY_GEN.lock().unwrap_or_else(|e| e.into_inner());
+
+static ACTIVE_WAITERS: AtomicI64 = AtomicI64::new(0);
+static INLINE_WAITER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn wake_slot(slot: usize) {
+    if WAKE_PENDING[slot].load(Ordering::SeqCst) {
+        return;
+    }
+    let mut generation = WAKE_TABLE[slot].generation.lock().unwrap_or_else(|e| e.into_inner());
+    if WAKE_PENDING[slot].swap(true, Ordering::SeqCst) {
+        return;
+    }
     *generation = generation.wrapping_add(1);
-    ACTIVITY_CV.notify_all();
+    WAKE_TABLE[slot].cv.notify_all();
+    drop(generation);
+}
+
+pub(crate) fn poke_owner(owner: u64) {
+    #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
+    if owner != 0 && SCHED_OWNER.with(|o| o.get() == owner) {
+        return;
+    }
+    let inline_waiting = INLINE_WAITER_COUNT.load(Ordering::SeqCst) > 0;
+    if ACTIVE_WAITERS.load(Ordering::SeqCst) == 0 && !inline_waiting {
+        return;
+    }
+    let slot = (owner as usize) & (WAKE_SLOTS - 1);
+    wake_slot(slot);
+    if ANY_WAITERS.load(Ordering::SeqCst) > 0 {
+        wake_slot(ANY_SLOT);
+    }
+    if inline_waiting {
+        super::reactor::notify_owner_poke(owner);
+    }
+}
+
+pub(crate) fn poke_activity() {
+    let inline_waiting = INLINE_WAITER_COUNT.load(Ordering::SeqCst) > 0;
+    if ACTIVE_WAITERS.load(Ordering::SeqCst) == 0 && !inline_waiting {
+        return;
+    }
+    for slot in 0..=WAKE_SLOTS {
+        wake_slot(slot);
+    }
+    if inline_waiting {
+        super::reactor::notify_all_inline_pokes();
+    }
 }
 
 
@@ -253,9 +302,20 @@ pub unsafe extern "C" fn __rnx_sched_poke() -> i64 {
     1
 }
 
-fn ready_work_pending() -> bool {
+fn owner_has_pending(owner: u64) -> bool {
     let guards = all_shards();
-    guards.iter().any(|st| !st.ready.is_empty())
+    guards.iter().any(|st| {
+        st.ready.by_owner.get(&owner).is_some_and(|queue| !queue.is_empty())
+            || st.owners.values().any(|&o| o == owner)
+    })
+}
+
+fn ready_work_pending_for(owner: u64, any_waiter: bool) -> bool {
+    let guards = all_shards();
+    guards.iter().any(|st| {
+        st.ready.by_owner.get(&owner).is_some_and(|queue| !queue.is_empty())
+            || (any_waiter && !st.ready.is_empty())
+    })
 }
 
 #[cfg(not(any(target_arch = "wasm32", reactor_stub)))]
@@ -281,10 +341,16 @@ pub unsafe extern "C" fn __rnx_sched_wait_activity(timeout_ms: i64) -> i64 {
     } else {
         Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
     };
-    let mut generation = ACTIVITY_GEN.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = sched_owner();
+    super::reactor::bind_owner(owner);
+    let any_waiter = !owner_has_pending(owner);
+    let _any_guard = AnyWaiterGuard::new(any_waiter);
+    let slot = if any_waiter { ANY_SLOT } else { (owner as usize) & (WAKE_SLOTS - 1) };
+    let mut generation = WAKE_TABLE[slot].generation.lock().unwrap_or_else(|e| e.into_inner());
+    WAKE_PENDING[slot].store(false, Ordering::SeqCst);
     let start = *generation;
     loop {
-        if ready_work_pending() {
+        if ready_work_pending_for(owner, any_waiter) {
             return 1;
         }
         if *generation != start {
@@ -297,31 +363,80 @@ pub unsafe extern "C" fn __rnx_sched_wait_activity(timeout_ms: i64) -> i64 {
             (None, Some(d)) => Some(now + d),
             (None, None) => None,
         };
+        if let Some(at) = wake_at
+            && at <= now
+        {
+            return if ready_work_pending_for(owner, any_waiter) { 1 } else { 0 };
+        }
+        if !super::reactor::reactor_thread_active() {
+            let wait = wake_at.map(|at| at.saturating_duration_since(Instant::now()));
+            INLINE_WAITER_COUNT.fetch_add(1, Ordering::SeqCst);
+            drop(generation);
+            let polled = super::reactor::poll_inline(wait);
+            INLINE_WAITER_COUNT.fetch_sub(1, Ordering::SeqCst);
+            generation = WAKE_TABLE[slot].generation.lock().unwrap_or_else(|e| e.into_inner());
+            if polled {
+                if ready_work_pending_for(owner, any_waiter) || *generation != start {
+                    return 1;
+                }
+                if let Some(at) = wake_at
+                    && Instant::now() >= at
+                {
+                    return if ready_work_pending_for(owner, any_waiter) { 1 } else { 0 };
+                }
+                continue;
+            }
+            if ready_work_pending_for(owner, any_waiter) || *generation != start {
+                return 1;
+            }
+        }
+        let now = Instant::now();
+        let wake_at = match (bound, next_timer_delay()) {
+            (Some(b), Some(d)) => Some(b.min(now + d)),
+            (Some(b), None) => Some(b),
+            (None, Some(d)) => Some(now + d),
+            (None, None) => None,
+        };
         match wake_at {
             None => {
-                generation = ACTIVITY_CV.wait(generation).unwrap_or_else(|e| e.into_inner());
+                ACTIVE_WAITERS.fetch_add(1, Ordering::SeqCst);
+                if ready_work_pending_for(owner, any_waiter) || *generation != start {
+                    ACTIVE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+                    return 1;
+                }
+                generation = WAKE_TABLE[slot].cv.wait(generation).unwrap_or_else(|e| e.into_inner());
+                ACTIVE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+                WAKE_PENDING[slot].store(false, Ordering::SeqCst);
             }
             Some(at) => {
                 if at <= now {
-                    return if ready_work_pending() { 1 } else { 0 };
+                    return if ready_work_pending_for(owner, any_waiter) { 1 } else { 0 };
                 }
-                let (guard, outcome) = ACTIVITY_CV
+                ACTIVE_WAITERS.fetch_add(1, Ordering::SeqCst);
+                if ready_work_pending_for(owner, any_waiter) || *generation != start {
+                    ACTIVE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+                    return 1;
+                }
+                let (guard, outcome) = WAKE_TABLE[slot]
+                    .cv
                     .wait_timeout(generation, at - now)
                     .unwrap_or_else(|e| e.into_inner());
+                ACTIVE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+                WAKE_PENDING[slot].store(false, Ordering::SeqCst);
                 generation = guard;
                 if outcome.timed_out() && *generation == start {
-                    return if ready_work_pending() { 1 } else { 0 };
+                    return if ready_work_pending_for(owner, any_waiter) { 1 } else { 0 };
                 }
             }
         }
-        if ready_work_pending() {
+        if ready_work_pending_for(owner, any_waiter) {
             return 1;
         }
     }
 }
 
 fn shard_index(task: i64) -> usize {
-    ((task as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize
+    (((task as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize) & (SHARD_COUNT - 1)
 }
 
 fn shard_for(task: i64) -> &'static Mutex<State> {
@@ -601,7 +716,7 @@ pub unsafe extern "C" fn __rnx_sched_signal(task: i64, value: u64, err: i64) -> 
         owner: 0,
     });
     drop(st);
-    poke_activity();
+    poke_owner(owner);
     0
 }
 
@@ -624,7 +739,7 @@ pub(crate) fn signal_int(task: i64, result: i64, err: i64) -> i64 {
         owner: 0,
     });
     drop(st);
-    poke_activity();
+    poke_owner(owner);
     0
 }
 
@@ -654,7 +769,7 @@ pub unsafe extern "C" fn __rnx_sched_signal_error(
         owner: 0,
     });
     drop(st);
-    poke_activity();
+    poke_owner(owner);
     0
 }
 

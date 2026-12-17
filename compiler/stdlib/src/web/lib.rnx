@@ -797,19 +797,31 @@ class Headers with Iterable<Array<String>> {
     let names: Array<String>;
     /** Header values aligned with `names`. */
     let valuesList: Array<String>;
+    let _version: Int;
 
     /**
     * New table with no entries. Fill it with `set()`, or build one from
     * existing data with `fromMap()` or `fromPairs()`.
+    * @param names optional initial name list; a new empty list when null.
+    * @param values optional initial value list aligned with names; a new empty list when null.
     * @example
     * import { Headers } from "@std/web";
     *
     * let h = new Headers();
     * println!(h.len(), h.keys().length);
     */
-    init() {
-        this.names = [];
-        this.valuesList = [];
+    init(names: Array<String>? = null, values: Array<String>? = null) {
+        if names != null {
+            this.names = names;
+        } else {
+            this.names = [];
+        }
+        if values != null {
+            this.valuesList = values;
+        } else {
+            this.valuesList = [];
+        }
+        this._version = 0;
     }
 
     /**
@@ -965,6 +977,7 @@ class Headers with Iterable<Array<String>> {
         }
         this.names = keptNames;
         this.valuesList = keptValues;
+        this._version = this._version + 1;
     }
 
     /**
@@ -983,6 +996,7 @@ class Headers with Iterable<Array<String>> {
     append(name: String, value: String) {
         this.names.push(lowerKey(name));
         this.valuesList.push(value);
+        this._version = this._version + 1;
     }
 
     /**
@@ -1036,6 +1050,7 @@ class Headers with Iterable<Array<String>> {
         }
         this.names = keptNames;
         this.valuesList = keptValues;
+        this._version = this._version + 1;
         return removed;
     }
 
@@ -1067,6 +1082,7 @@ class Headers with Iterable<Array<String>> {
     clear() {
         this.names = [];
         this.valuesList = [];
+        this._version = this._version + 1;
     }
 
     /**
@@ -1601,6 +1617,13 @@ class URL {
         this.path = "";
         this.query = "";
         this.fragment = "";
+        if url == "" && base == "" {
+            return;
+        }
+        this.initSlow(url, base);
+    }
+
+    private fn initSlow(url: String, base: String) {
         let parts = new UrlParts();
         if parseAbsolute(url, parts) {
             this.scheme = parts.scheme;
@@ -2464,6 +2487,13 @@ class Response {
     * read then rejects instead of returning empty data.
     */
     let bodyUsed: Bool;
+    let _wireBuf: ByteBuffer?;
+    let _wireKey: Int;
+    let _wireStatus: Int;
+    let _wireText: String;
+    let _wireBody: String;
+    let _wireNames: Array<String>?;
+    let _wireValues: Array<String>?;
 
     /**
     * Build a response from its parts. Nothing is validated here: the
@@ -2493,6 +2523,13 @@ class Response {
         this.redirected = redirected;
         this.streamBody = streamBody;
         this.bodyUsed = false;
+        this._wireBuf = null;
+        this._wireKey = 0;
+        this._wireStatus = 0;
+        this._wireText = "";
+        this._wireBody = "";
+        this._wireNames = null;
+        this._wireValues = null;
     }
 
     /**
@@ -7212,9 +7249,13 @@ class Request {
     * let r = new Request("POST", "https://a.com/submit", Headers.fromPairs([["Content-Type", "text/plain"]]), "hello");
     * println!(r.method, r.url.href(), r.headers.get("content-type") ?? "");
     */
-    init(method: String = "GET", url: String = "", headers: Headers? = null, body: String = "", raw: ByteBuffer? = null, signal: AbortSignal? = null, streamBody: ByteStream? = null) {
+    init(method: String = "GET", url: String = "", headers: Headers? = null, body: String = "", raw: ByteBuffer? = null, signal: AbortSignal? = null, streamBody: ByteStream? = null, parsedUrl: URL? = null) {
         this.method = method;
-        this.url = new URL(url);
+        if parsedUrl != null {
+            this.url = parsedUrl;
+        } else {
+            this.url = new URL(url);
+        }
         this.headers = headers ?? new Headers();
         this.signal = signal ?? new AbortSignal();
         this.body = body;

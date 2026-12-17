@@ -1840,6 +1840,7 @@ pub(super) fn build_module_subset<'ctx>(
     let funcs_overlay = Arc::new(funcs_overlay);
     let funcs = Arc::new(funcs);
     let symbols = resolve_runtime_symbols(&module)?;
+    emit_closure_dispatch(context, &module, lir, &funcs, define)?;
     let mut tier_decl: Option<FunctionValue<'ctx>> = None;
     for (i, f) in lir.functions.iter().enumerate() {
         if !define.is_none_or(|d| d.contains(&i)) {
@@ -3321,6 +3322,198 @@ fn resolve_runtime_symbols<'a>(
     })
 }
 
+fn emit_closure_dispatch<'ctx>(
+    context: &'ctx Context,
+    module: &LlModule<'ctx>,
+    lir: &Module,
+    funcs: &BTreeMap<Arc<str>, FunctionValue<'ctx>>,
+    define: Option<&BTreeSet<usize>>,
+) -> Result<(), Diagnostic> {
+    let err = |e: inkwell::builder::BuilderError| {
+        Diagnostic::new(Code::E108, format!("llvm closure dispatch: {e}"))
+    };
+    let n = lir.functions.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let mut ncaps: Vec<usize> = vec![usize::MAX; n];
+    for f in &lir.functions {
+        for b in &f.blocks {
+            for ins in &b.instrs {
+                if let Instr::ClosureNew { func, captures, .. } = ins
+                    && *func < n
+                {
+                    ncaps[*func] = captures.len();
+                }
+            }
+        }
+    }
+    let mut any_closure = false;
+    let mut missing = 0usize;
+    for (i, f) in lir.functions.iter().enumerate() {
+        if !f.is_closure {
+            continue;
+        }
+        any_closure = true;
+        if ncaps[i] == usize::MAX {
+            missing += 1;
+            continue;
+        }
+        if ncaps[i] > f.params.len() {
+            return Ok(());
+        }
+        if matches!(f.ret, LirType::Vec4f | LirType::Vec4i | LirType::Tuple(_)) {
+            return Ok(());
+        }
+        if f.params.iter().any(|t| matches!(t, LirType::Vec4f | LirType::Vec4i | LirType::Tuple(_))) {
+            return Ok(());
+        }
+    }
+    if std::env::var_os("RNX_TRACE_CLOSURE").is_some() {
+        eprintln!("closure dispatch closures missing_creation={missing}");
+    }
+    if !any_closure {
+        return Ok(());
+    }
+    let i64t = context.i64_type();
+    let ptr_t = context.ptr_type(inkwell::AddressSpace::default());
+    let genref_fn = module.get_function("rnx_genref_get_borrowed").ok_or_else(|| {
+        Diagnostic::new(Code::E108, "llvm closure dispatch: missing rnx_genref_get_borrowed")
+    })?;
+    let mut ptrs: Vec<PointerValue<'ctx>> = Vec::with_capacity(n);
+    for (i, f) in lir.functions.iter().enumerate() {
+        if !f.is_closure {
+            ptrs.push(ptr_t.const_null());
+            continue;
+        }
+        let nc = ncaps[i];
+        if nc == usize::MAX {
+            ptrs.push(ptr_t.const_null());
+            continue;
+        }
+        let explicit = f.params.len() - nc;
+        let thunk_name = format!("__rnx_clo_{i}");
+        let mut param_tys: Vec<BasicMetadataTypeEnum> = Vec::with_capacity(explicit + 1);
+        for _ in 0..(explicit + 1) {
+            param_tys.push(i64t.into());
+        }
+        let thunk_ty = i64t.fn_type(&param_tys, false);
+        let thunk = module.add_function(&thunk_name, thunk_ty, None);
+        let ptr = thunk.as_global_value().as_pointer_value();
+        ptrs.push(ptr);
+        if define.is_some_and(|d| !d.contains(&i)) {
+            continue;
+        }
+        let tb = context.create_builder();
+        let entry = context.append_basic_block(thunk, "entry");
+        tb.position_at_end(entry);
+        let box_i = thunk
+            .get_nth_param(0)
+            .ok_or_else(|| Diagnostic::new(Code::E108, "llvm closure dispatch: missing box param"))?
+            .into_int_value();
+        let box_ptr = tb.build_int_to_ptr(box_i, ptr_t, "box").map_err(err)?;
+        let load_at = |off: u64, tb: &Builder<'ctx>| -> Result<inkwell::values::IntValue<'ctx>, Diagnostic> {
+            let base = tb.build_ptr_to_int(box_ptr, i64t, "").map_err(err)?;
+            let addr = tb
+                .build_int_add(base, i64t.const_int(off, false), "")
+                .map_err(err)?;
+            let p = tb.build_int_to_ptr(addr, ptr_t, "").map_err(err)?;
+            Ok(tb
+                .build_load(i64t, p, "")
+                .map_err(err)?
+                .into_int_value())
+        };
+        let mut callargs: Vec<BasicMetadataValueEnum> = Vec::with_capacity(f.params.len());
+        for j in 0..explicit {
+            let v = thunk
+                .get_nth_param((j + 1) as u32)
+                .ok_or_else(|| Diagnostic::new(Code::E108, "llvm closure dispatch: missing arg"))?
+                .into_int_value();
+            callargs.push(v.into());
+        }
+        let mut cap_vals: Vec<inkwell::values::IntValue<'ctx>> = Vec::with_capacity(nc);
+        for j in 0..nc {
+            if j + 1 == nc {
+                let tag_off = 24u64 + (j as u64) * 16;
+                let val_off = 32u64 + (j as u64) * 16;
+                let tag = load_at(tag_off, &tb)?;
+                let val = load_at(val_off, &tb)?;
+                let is_genref = tb
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        tag,
+                        i64t.const_int(runtime::native::TAG_GENREF as u64, false),
+                        "",
+                    )
+                    .map_err(err)?;
+                let before = tb.get_insert_block().ok_or_else(|| {
+                    Diagnostic::new(Code::E108, "llvm closure dispatch: no insert block")
+                })?;
+                let resolve_bb = context.append_basic_block(thunk, "resolve");
+                let cont_bb = context.append_basic_block(thunk, "cont");
+                let dead_bb = context.append_basic_block(thunk, "dead");
+                tb.build_conditional_branch(is_genref, resolve_bb, cont_bb)
+                    .map_err(err)?;
+                tb.position_at_end(resolve_bb);
+                let site = tb
+                    .build_call(genref_fn, &[val.into()], "")
+                    .map_err(err)?;
+                let gval = match site.try_as_basic_value() {
+                    ValueKind::Basic(v) => v.into_int_value(),
+                    ValueKind::Instruction(_) => {
+                        return Err(Diagnostic::new(
+                            Code::E108,
+                            "llvm closure dispatch: genref returned void",
+                        ));
+                    }
+                };
+                let is_zero = tb
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        gval,
+                        i64t.const_zero(),
+                        "",
+                    )
+                    .map_err(err)?;
+                tb.build_conditional_branch(is_zero, dead_bb, cont_bb)
+                    .map_err(err)?;
+                tb.position_at_end(dead_bb);
+                tb.build_return(Some(&i64t.const_zero())).map_err(err)?;
+                tb.position_at_end(cont_bb);
+                let phi = tb.build_phi(i64t, "cap").map_err(err)?;
+                phi.add_incoming(&[(&val, before), (&gval, resolve_bb)]);
+                cap_vals.push(phi.as_basic_value().into_int_value());
+            } else {
+                cap_vals.push(load_at(32u64 + (j as u64) * 16, &tb)?);
+            }
+        }
+        for v in cap_vals {
+            callargs.push(v.into());
+        }
+        let actual = funcs.get(&f.name).ok_or_else(|| {
+            Diagnostic::new(Code::E108, format!("llvm closure dispatch: missing `{}`", f.name))
+        })?;
+        let site = tb.build_call(*actual, &callargs, "res").map_err(err)?;
+        let res = match site.try_as_basic_value() {
+            ValueKind::Basic(v) => v,
+            ValueKind::Instruction(_) => {
+                return Err(Diagnostic::new(
+                    Code::E108,
+                    "llvm closure dispatch: closure returned void",
+                ));
+            }
+        };
+        tb.build_return(Some(&res)).map_err(err)?;
+    }
+    let arr_ty = ptr_t.array_type(n as u32);
+    let table = module.add_global(arr_ty, None, "__rnx_closure_table");
+    table.set_initializer(&ptr_t.const_array(&ptrs));
+    table.set_constant(true);
+    table.set_linkage(inkwell::module::Linkage::Private);
+    let _ = table.set_alignment(8);
+    Ok(())
+}
+
 fn lower_fn<'a>(
     context: &'a Context,
     _builder: &Builder,
@@ -3475,6 +3668,7 @@ fn lower_fn<'a>(
             .filter_map(|(local, nonzero)| nonzero.then_some(local as Local))
             .collect(),
         exact_trips,
+        closure_table: module.get_global("__rnx_closure_table"),
         builder: context.create_builder(),
         funcs: Arc::clone(funcs),
         funcs_overlay: Arc::clone(funcs_overlay),

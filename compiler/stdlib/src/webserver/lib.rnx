@@ -39,6 +39,7 @@ import {
     Request,
     Response,
     Headers,
+    URL,
     ByteStream,
     ByteSink,
     AbortController,
@@ -54,6 +55,19 @@ import {
 import {
     Thread
 } from "@std/sync";
+import {
+    fn __rnx_mutex_lock(id: Int): Void,
+    fn __rnx_mutex_unlock(id: Int): Void,
+    fn __rnx_sched_cancel(id: Int): Int,
+    fn __rnx_sched_register(closure: Any): Int,
+} from runtime "sync";
+import {
+    fn __rnx_any_unbox(v: Any): Any,
+    fn __rnx_array_slice(arr: Array<String>, start: Int, end: Int, inclusive: Int, elemSize: Int, retainElems: Int): Array<String>,
+} from runtime "core";
+import {
+    fn __rnx_reactor_bind_recv_buf(handle: Int, buf: Int, off: Int, len: Int, task: Int, timeoutMs: Int): Int,
+} from runtime "net";
 import {
     ByteBuffer
 } from "@std/bytes";
@@ -362,6 +376,19 @@ private fn isTokenChar(c: Int): Bool {
     return false;
 }
 
+private fn isTokenByte(c: Int): Bool {
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) {
+        return true;
+    }
+    if c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 {
+        return true;
+    }
+    if c == 94 || c == 95 || c == 96 || c == 124 || c == 126 {
+        return true;
+    }
+    return false;
+}
+
 private fn validToken(s: String): Bool {
     if s.length() == 0 {
         return false;
@@ -497,6 +524,134 @@ private fn findByte(bytes: Array<Int>, byte: Int, startAt: Int): Int {
     return -1;
 }
 
+private fn findByteRange(bytes: Array<Int>, byte: Int, startAt: Int, endAt: Int): Int {
+    let n = bytes.length();
+    let lo = startAt;
+    if lo < 0 {
+        lo = 0;
+    }
+    if lo > n {
+        lo = n;
+    }
+    let hi = endAt;
+    if hi < 0 {
+        hi = 0;
+    }
+    if hi > n {
+        hi = n;
+    }
+    let i = lo;
+    while i < hi {
+        if bytes[i] == byte {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+private fn validateRange(bytes: Array<Int>, startAt: Int, endAt: Int, mode: Int): Bool {
+    let n = bytes.length();
+    let lo = startAt;
+    if lo < 0 {
+        lo = 0;
+    }
+    if lo > n {
+        lo = n;
+    }
+    let hi = endAt;
+    if hi < 0 {
+        hi = 0;
+    }
+    if hi > n {
+        hi = n;
+    }
+    if lo >= hi {
+        return mode != 0;
+    }
+    let i = lo;
+    while i < hi {
+        let c = bytes[i];
+        if mode == 0 {
+            if !isTokenByte(c) {
+                return false;
+            }
+        } else if mode == 1 {
+            if c <= 32 || c == 127 {
+                return false;
+            }
+        } else {
+            if (c < 32 && c != 9) || c == 127 {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+private fn bytesEqualArray(data: ByteBuffer, longs: Array<Int>, arr: Array<Int>, tail: Int, startAt: Int, count: Int): Bool {
+    let full = count - (count % 8);
+    let i = 0;
+    let wi = 0;
+    while i < full {
+        if data.readInt64LE(startAt + i) != longs[wi] {
+            return false;
+        }
+        i = i + 8;
+        wi = wi + 1;
+    }
+    if full < count {
+        if count >= 8 {
+            if data.readInt64LE(startAt + count - 8) != tail {
+                return false;
+            }
+        } else {
+            let j = 0;
+            while j < count {
+                if data.readUInt8(startAt + j) != arr[j] {
+                    return false;
+                }
+                j = j + 1;
+            }
+        }
+    }
+    return true;
+}
+
+private fn rangeString(bytes: Array<Int>, startAt: Int, endAt: Int, lower: Int): String {
+    let n = bytes.length();
+    let lo = startAt;
+    if lo < 0 {
+        lo = 0;
+    }
+    if lo > n {
+        lo = n;
+    }
+    let hi = endAt;
+    if hi < 0 {
+        hi = 0;
+    }
+    if hi > n {
+        hi = n;
+    }
+    if hi <= lo {
+        return "";
+    }
+    let out: Array<Int> = [];
+    let i = lo;
+    while i < hi {
+        let b = bytes[i];
+        if lower != 0 && b >= 65 && b <= 90 {
+            b = b + 32;
+        }
+        out.push(b);
+        i = i + 1;
+    }
+    let buf = ByteBuffer.fromArray(out);
+    return buf.readString(0, buf.length());
+}
+
 private fn sliceBytes(bytes: Array<Int>, start: Int, end: Int): Array<Int> {
     let lo = start;
     if lo < 0 {
@@ -623,6 +778,7 @@ class HttpRequestParser {
     /** Abort signal stamped on the next completed request. */
     let signal: AbortSignal?;
     let buf: Array<Int>;
+    let empty: Array<Int>;
     let headDone: Bool;
     let method: String;
     let target: String;
@@ -653,6 +809,51 @@ class HttpRequestParser {
     let streamBodyError: Int;
     let streamSocketDead: Bool;
     let streamEarlyClose: Bool;
+    let stateClean: Bool;
+    let emptyBytes: ByteBuffer;
+    let cachedUrlValid: Bool;
+    let cachedUrlTarget: String;
+    let cachedUrlHostKey: String;
+    let cachedUrlHost: String;
+    let cachedUrlPort: String;
+    let cachedUrlPath: String;
+    let cachedUrlQuery: String;
+    let cachedUrlFragment: String;
+    let hasWireCache: Bool;
+    let wireCacheKey: Int;
+    let wireCacheStatus: Int;
+    let wireCacheText: String;
+    let wireCacheBody: String;
+    let wireCacheHeadersVersion: Int;
+    let wireCacheNames: Array<String>?;
+    let wireCacheValues: Array<String>?;
+    let wireCacheNameLen: Int;
+    let wireCacheValueLen: Int;
+    let wireCacheWire: ByteBuffer;
+    let cachedWireValid: Bool;
+    let cachedWireLen: Int;
+    let cachedWire: Array<Int>;
+    let cachedWireLongs: Array<Int>;
+    let cachedWireTail: Int;
+    let cachedMethod: String;
+    let cachedTarget: String;
+    let cachedHostVal: String;
+    let cachedHttp10: Bool;
+    let cachedConnClose: Bool;
+    let cachedConnKeep: Bool;
+    let cachedUpgradeVal: String;
+    let cachedHeaderNames: Array<String>;
+    let cachedHeaderValues: Array<String>;
+    let cachedHeaderCount: Int;
+    let cachedHeadUrlOk: Bool;
+    let cachedHeadOnly: Bool;
+    let lastHeadOnly: Bool;
+    let pendingHeadRaw: Array<Int>?;
+    let pendingHeadLongs: Array<Int>?;
+    let pendingHeadTail: Int;
+    let pendingHeadEnd: Int;
+    let tempConnClose: Bool;
+    let tempConnKeep: Bool;
 
     /**
     * Parser bound by `options`, stamping `signal` on each completed
@@ -671,7 +872,8 @@ class HttpRequestParser {
     init(options: ServerOptions? = null, signal: AbortSignal? = null) {
         this.options = options ?? new ServerOptions();
         this.signal = signal;
-        this.buf = [];
+        this.empty = [];
+        this.buf = this.empty;
         this.headDone = false;
         this.method = "";
         this.target = "";
@@ -680,7 +882,7 @@ class HttpRequestParser {
         this.headers = new Headers();
         this.chunked = false;
         this.clRemaining = 0;
-        this.bodyBytes = [];
+        this.bodyBytes = this.empty;
         this.expectContinue = false;
         this.continueSent = false;
         this.autoContinue = false;
@@ -702,6 +904,51 @@ class HttpRequestParser {
         this.headIssued = false;
         this.bodyDoneFlag = false;
         this.bodyFailedFlag = false;
+        this.stateClean = true;
+        this.emptyBytes = ByteBuffer.allocate(0);
+        this.cachedUrlValid = false;
+        this.cachedUrlTarget = "";
+        this.cachedUrlHostKey = "";
+        this.cachedUrlHost = "";
+        this.cachedUrlPort = "";
+        this.cachedUrlPath = "";
+        this.cachedUrlQuery = "";
+        this.cachedUrlFragment = "";
+        this.hasWireCache = false;
+        this.wireCacheKey = 0;
+        this.wireCacheStatus = 0;
+        this.wireCacheText = "";
+        this.wireCacheBody = "";
+        this.wireCacheHeadersVersion = -1;
+        this.wireCacheNames = null;
+        this.wireCacheValues = null;
+        this.wireCacheNameLen = 0;
+        this.wireCacheValueLen = 0;
+        this.wireCacheWire = ByteBuffer.allocate(0);
+        this.cachedWireValid = false;
+        this.cachedWireLen = 0;
+        this.cachedWire = this.empty;
+        this.cachedWireLongs = this.empty;
+        this.cachedWireTail = 0;
+        this.cachedMethod = "";
+        this.cachedTarget = "";
+        this.cachedHostVal = "";
+        this.cachedHttp10 = false;
+        this.cachedConnClose = false;
+        this.cachedConnKeep = false;
+        this.cachedUpgradeVal = "";
+        this.cachedHeaderNames = [];
+        this.cachedHeaderValues = [];
+        this.cachedHeaderCount = 0;
+        this.cachedHeadUrlOk = false;
+        this.cachedHeadOnly = false;
+        this.lastHeadOnly = false;
+        this.pendingHeadRaw = null;
+        this.pendingHeadLongs = null;
+        this.pendingHeadTail = 0;
+        this.pendingHeadEnd = 0;
+        this.tempConnClose = false;
+        this.tempConnKeep = false;
     }
 
 
@@ -742,25 +989,62 @@ class HttpRequestParser {
     * println!(early.state == ParseState.NeedMore, r.state == ParseState.Done);
     */
     fn feed(data: ByteBuffer, off: Int, len: Int): ParseResult {
+        let total = data.length();
         let start = off;
         if start < 0 {
             start = 0;
         }
-        if start > data.length() {
-            start = data.length();
+        if start > total {
+            start = total;
         }
         let count = len;
         if count < 0 {
             count = 0;
         }
-        if count > data.length() - start {
-            count = data.length() - start;
+        if count > total - start {
+            count = total - start;
+        }
+        let bufEmpty = this.buf.length() == 0;
+        let cap = this.options.maxHeadBytes;
+        if cap < 0 {
+            cap = 0;
+        }
+        if count > 0 && bufEmpty && this.stateClean && !this.options.streamRequestBodies && this.cachedWireValid && count == this.cachedWireLen && count <= cap && bytesEqualArray(data, this.cachedWireLongs, this.cachedWire, this.cachedWireTail, start, count) {
+            let headers = new Headers(__rnx_array_slice(this.cachedHeaderNames, 0, this.cachedHeaderCount, 0, 8, 1), __rnx_array_slice(this.cachedHeaderValues, 0, this.cachedHeaderCount, 0, 8, 1));
+            let url: URL;
+            if this.cachedHeadUrlOk {
+                url = this.buildCachedUrl();
+            } else {
+                url = this.buildRequestUrl(this.cachedTarget, this.cachedHostVal);
+            }
+            let req = new Request(this.cachedMethod, "", headers, "", this.emptyBytes, this.signal, null, url);
+            let keep = this.options.keepAlive && !this.cachedConnClose && (!this.cachedHttp10 || this.cachedConnKeep);
+            this.lastHeadOnly = this.cachedHeadOnly;
+            return ParseResult.done(req, keep, this.cachedHttp10, this.cachedUpgradeVal);
         }
         let i = start;
         let stop = start + count;
-        if count > 0 && this.buf.length() == 0 {
-            this.buf = data.slice(start, stop).toArray();
+        if count > 0 && bufEmpty {
+            let raw = data.slice(start, stop).toArray();
+            this.buf = raw;
+            this.pendingHeadRaw = raw;
+            let longs: Array<Int> = [];
+            let li = 0;
+            while li + 8 <= count {
+                longs.push(data.readInt64LE(start + li));
+                li = li + 8;
+            }
+            this.pendingHeadLongs = longs;
+            let tail = 0;
+            if count >= 8 {
+                tail = data.readInt64LE(start + count - 8);
+            }
+            this.pendingHeadTail = tail;
+            this.pendingHeadEnd = -1;
         } else {
+            this.pendingHeadRaw = null;
+            this.pendingHeadLongs = null;
+            this.pendingHeadTail = 0;
             while i < stop {
                 this.buf.push(data.readUInt8(i));
                 i = i + 1;
@@ -899,7 +1183,9 @@ class HttpRequestParser {
     */
     fn beginRequest(signal: AbortSignal? = null) {
         this.signal = signal;
-        this.resetMessageState();
+        if !this.stateClean {
+            this.resetMessageState();
+        }
     }
 
     private fn headCap(): Int {
@@ -913,18 +1199,112 @@ class HttpRequestParser {
         return this.options.streamRequestBodies;
     }
 
-    private fn buildRequestUrl(): String {
-        let urlText = this.target;
-        let lowered = lowerAscii(this.target);
-        let absolute = lowered.startsWith("http://") || lowered.startsWith("https://");
-        if !absolute && this.target != "*" && this.hostVal != "" {
-            if this.target.startsWith("/") {
-                urlText = "http://" + this.hostVal + this.target;
+    private fn buildRequestUrlObj(): URL {
+        return this.buildRequestUrl(this.target, this.hostVal);
+    }
+
+    private fn buildCachedUrl(): URL {
+        let u = new URL("");
+        u.scheme = "http";
+        u.host = this.cachedUrlHost;
+        u.port = this.cachedUrlPort;
+        u.path = this.cachedUrlPath;
+        u.query = this.cachedUrlQuery;
+        u.fragment = this.cachedUrlFragment;
+        return u;
+    }
+
+    private fn buildRequestUrl(target: String, hostVal: String): URL {
+        let fast = target.startsWith("/") && hostVal != "" && hostVal.indexOf("/") == -1 && hostVal.indexOf("?") == -1 && hostVal.indexOf("#") == -1 && hostVal.indexOf("@") == -1;
+        if fast {
+            if this.cachedUrlValid && target == this.cachedUrlTarget && hostVal == this.cachedUrlHostKey {
+                let u = new URL("");
+                u.scheme = "http";
+                u.host = this.cachedUrlHost;
+                u.port = this.cachedUrlPort;
+                u.path = this.cachedUrlPath;
+                u.query = this.cachedUrlQuery;
+                u.fragment = this.cachedUrlFragment;
+                return u;
+            }
+            let u = new URL("");
+            u.scheme = "http";
+            let colon = hostVal.indexOf(":");
+            if colon == -1 {
+                u.host = lowerAscii(hostVal);
+                u.port = "";
             } else {
-                urlText = "http://" + this.hostVal + "/" + this.target;
+                let tail = hostVal.slice(colon + 1, hostVal.length());
+                let digits = tail.length() > 0;
+                let di = 0;
+                while di < tail.length() {
+                    let dc = tail.charCodeAt(di);
+                    if dc < 48 || dc > 57 {
+                        digits = false;
+                        break;
+                    }
+                    di = di + 1;
+                }
+                if digits {
+                    u.host = lowerAscii(hostVal.slice(0, colon));
+                    u.port = tail;
+                } else {
+                    u.host = lowerAscii(hostVal);
+                    u.port = "";
+                }
+            }
+            let q = target.indexOf("?");
+            let h = target.indexOf("#");
+            let cut = target.length();
+            if q != -1 && q < cut {
+                cut = q;
+            }
+            if h != -1 && h < cut {
+                cut = h;
+            }
+            if q != -1 && (h == -1 || q < h) {
+                let qe = target.length();
+                if h != -1 {
+                    qe = h;
+                }
+                u.query = target.slice(q + 1, qe);
+            } else {
+                u.query = "";
+            }
+            if h != -1 {
+                u.fragment = target.slice(h + 1, target.length());
+            } else {
+                u.fragment = "";
+            }
+            if cut == target.length() {
+                u.path = target;
+            } else {
+                u.path = target.slice(0, cut);
+            }
+            if u.path == "" {
+                u.path = "/";
+            }
+            this.cachedUrlValid = true;
+            this.cachedUrlTarget = target;
+            this.cachedUrlHostKey = hostVal;
+            this.cachedUrlHost = u.host;
+            this.cachedUrlPort = u.port;
+            this.cachedUrlPath = u.path;
+            this.cachedUrlQuery = u.query;
+            this.cachedUrlFragment = u.fragment;
+            return u;
+        }
+        let urlText = target;
+        let lowered = lowerAscii(target);
+        let absolute = lowered.startsWith("http://") || lowered.startsWith("https://");
+        if !absolute && target != "*" && hostVal != "" {
+            if target.startsWith("/") {
+                urlText = "http://" + hostVal + target;
+            } else {
+                urlText = "http://" + hostVal + "/" + target;
             }
         }
-        return urlText;
+        return new URL(urlText);
     }
 
     private fn beginStreamingBody() {
@@ -935,7 +1315,7 @@ class HttpRequestParser {
         let stream = new ByteStream(this.options.streamChunkCapacity, this.signal);
         this.bodyStream = stream;
         this.bodySink = stream.sink();
-        this.pendingRequest = new Request(this.method, this.buildRequestUrl(), this.headers, "", null, this.signal, stream);
+        this.pendingRequest = new Request(this.method, "", this.headers, "", null, this.signal, stream, this.buildRequestUrlObj());
         this.headIssued = false;
         this.bodyDoneFlag = false;
         this.bodyFailedFlag = false;
@@ -963,7 +1343,7 @@ class HttpRequestParser {
         if pending != null {
             return pending;
         }
-        return new Request(this.method, this.buildRequestUrl(), this.headers, "", null, this.signal, this.bodyStream);
+        return new Request(this.method, "", this.headers, "", null, this.signal, this.bodyStream, this.buildRequestUrlObj());
     }
 
     private fn bodyCap(): Int {
@@ -982,7 +1362,7 @@ class HttpRequestParser {
         this.headers = new Headers();
         this.chunked = false;
         this.clRemaining = 0;
-        this.bodyBytes = [];
+        this.bodyBytes = this.empty;
         this.expectContinue = false;
         this.continueSent = false;
         this.interimPending = false;
@@ -997,11 +1377,12 @@ class HttpRequestParser {
         this.headIssued = false;
         this.bodyDoneFlag = false;
         this.bodyFailedFlag = false;
+        this.stateClean = true;
     }
 
     private fn fail(status: Int): ParseResult {
         let sink = this.bodySink;
-        this.buf = [];
+        this.buf = this.empty;
         this.resetMessageState();
         if sink != null {
             sink.cancel("request body error " + status.toString());
@@ -1011,6 +1392,7 @@ class HttpRequestParser {
     }
 
     private fn pump(): ParseResult {
+        this.stateClean = false;
         if this.streamingEnabled() && this.bodyDoneFlag {
             return ParseResult.needMore();
         }
@@ -1059,186 +1441,245 @@ class HttpRequestParser {
     }
 
     private fn parseHead(): ParseResult? {
-        let end = findHeadEnd(this.buf);
-        if end == -1 {
-            if this.buf.length() > this.headCap() {
-                return this.fail(431);
+        let buf = this.buf;
+        let n = buf.length();
+        let cap = this.headCap();
+        let lineStart = 0;
+        let reqLf = 0;
+        let lineEnd = 0;
+        let found = false;
+        while true {
+            let lf = findByteRange(buf, 10, lineStart, n);
+            if lf == -1 {
+                if n > cap {
+                    return this.fail(431);
+                }
+                return ParseResult.needMore();
             }
-            return ParseResult.needMore();
-        }
-        if end > this.headCap() {
-            return this.fail(431);
-        }
-        let text = decodeBytes(this.buf, 0, end);
-        let lines = text.split("\n");
-        let idx = 0;
-        while idx < lines.length() && stripCr(lines[idx]) == "" {
-            idx = idx + 1;
-        }
-        if idx >= lines.length() {
-            return this.fail(400);
-        }
-        let requestLine = stripCr(lines[idx]);
-        idx = idx + 1;
-        let firstSp = requestLine.indexOf(" ");
-        let secondSp = -1;
-        if firstSp != -1 {
-            secondSp = requestLine.indexOf(" ", firstSp + 1);
-        }
-        if firstSp <= 0 || secondSp <= firstSp || secondSp >= requestLine.length() - 1 {
-            return this.fail(400);
-        }
-        let method = requestLine.slice(0, firstSp);
-        let target = requestLine.slice(firstSp + 1, secondSp);
-        let version = requestLine.slice(secondSp + 1, requestLine.length());
-        if version.indexOf(" ") != -1 {
-            return this.fail(400);
-        }
-        if !validToken(method) || target.length() == 0 || target.indexOf(" ") != -1 {
-            return this.fail(400);
-        }
-        let ti = 0;
-        while ti < target.length() {
-            let tc = target.charCodeAt(ti);
-            if tc <= 32 || tc == 127 {
-                return this.fail(400);
+            lineEnd = lf;
+            if lineEnd > lineStart && buf[lineEnd - 1] == 13 {
+                lineEnd = lineEnd - 1;
             }
-            ti = ti + 1;
+            if lineEnd > lineStart {
+                reqLf = lf;
+                found = true;
+                break;
+            }
+            lineStart = lf + 1;
         }
+        if !found {
+            return this.fail(400);
+        }
+        let firstSp = findByteRange(buf, 32, lineStart, lineEnd);
+        if firstSp <= lineStart {
+            return this.fail(400);
+        }
+        let secondSp = findByteRange(buf, 32, firstSp + 1, lineEnd);
+        if secondSp <= firstSp + 1 || secondSp >= lineEnd - 1 {
+            return this.fail(400);
+        }
+        if !validateRange(buf, lineStart, firstSp, 0) {
+            return this.fail(400);
+        }
+        if !validateRange(buf, firstSp + 1, secondSp, 1) {
+            return this.fail(400);
+        }
+        let vs = secondSp + 1;
+        let vlen = lineEnd - vs;
         let http10 = false;
-        if version == "HTTP/1.1" {
-            http10 = false;
-        } else if version == "HTTP/1.0" {
-            http10 = true;
-        } else if version.startsWith("HTTP/") {
+        if vlen == 8 && buf[vs] == 72 && buf[vs + 1] == 84 && buf[vs + 2] == 84 && buf[vs + 3] == 80 && buf[vs + 4] == 47 {
+            if buf[vs + 5] == 49 && buf[vs + 6] == 46 && buf[vs + 7] == 49 {
+                http10 = false;
+            } else if buf[vs + 5] == 49 && buf[vs + 6] == 46 && buf[vs + 7] == 48 {
+                http10 = true;
+            } else {
+                return this.fail(505);
+            }
+        } else if vlen >= 5 && buf[vs] == 72 && buf[vs + 1] == 84 && buf[vs + 2] == 84 && buf[vs + 3] == 80 && buf[vs + 4] == 47 && findByteRange(buf, 32, vs, lineEnd) == -1 {
             return this.fail(505);
         } else {
             return this.fail(400);
         }
-        let headers = new Headers();
-        let clValues: Array<String> = [];
-        let teValues: Array<String> = [];
-        let connValues: Array<String> = [];
-        let expectValues: Array<String> = [];
+        let method = rangeString(buf, lineStart, firstSp, 0);
+        let target = rangeString(buf, firstSp + 1, secondSp, 0);
+        let headers = this.headers;
+        if headers.len() != 0 {
+            headers = new Headers();
+        }
+        let headerNames = headers.names;
+        let headerValues = headers.valuesList;
+        let clPresent = false;
+        let clFirst = true;
+        let clJoined = "";
+        let clParsed = -1;
+        let hasTe = false;
+        let teFirst = true;
+        let teJoined = "";
+        let connClose = false;
+        let connKeepAlive = false;
+        let expectBad = false;
+        let expectContinue = false;
         let hostVal = "";
         let hostSeen = false;
         let upgradeVal = "";
-        while idx < lines.length() {
-            let line = stripCr(lines[idx]);
-            idx = idx + 1;
-            if line == "" {
-                continue;
+        let end = -1;
+        let rowStart = reqLf + 1;
+        while true {
+            if rowStart >= n {
+                if n > cap {
+                    return this.fail(431);
+                }
+                return ParseResult.needMore();
             }
-            let c0 = line.charCodeAt(0);
+            let lf = findByteRange(buf, 10, rowStart, n);
+            if lf == -1 {
+                if n > cap {
+                    return this.fail(431);
+                }
+                return ParseResult.needMore();
+            }
+            let re = lf;
+            if re > rowStart && buf[re - 1] == 13 {
+                re = re - 1;
+            }
+            if re == rowStart {
+                end = lf + 1;
+                break;
+            }
+            if lf + 1 > cap {
+                return this.fail(431);
+            }
+            let c0 = buf[rowStart];
             if c0 == 32 || c0 == 9 {
                 return this.fail(400);
             }
-            let colon = line.indexOf(":");
-            if colon <= 0 {
+            let colon = findByteRange(buf, 58, rowStart, re);
+            if colon <= rowStart {
                 return this.fail(400);
             }
-            let name = line.slice(0, colon);
-            if !validToken(name) {
+            if !validateRange(buf, rowStart, colon, 0) {
                 return this.fail(400);
             }
-            let value = trimOws(line.slice(colon + 1, line.length()));
-            let vi = 0;
-            while vi < value.length() {
-                let vc = value.charCodeAt(vi);
-                if (vc < 32 && vc != 9) || vc == 127 {
-                    return this.fail(400);
+            let valStart = colon + 1;
+            while valStart < re && (buf[valStart] == 32 || buf[valStart] == 9) {
+                valStart = valStart + 1;
+            }
+            let valEnd = re;
+            while valEnd > valStart && (buf[valEnd - 1] == 32 || buf[valEnd - 1] == 9) {
+                valEnd = valEnd - 1;
+            }
+            if !validateRange(buf, valStart, valEnd, 2) {
+                return this.fail(400);
+            }
+            let name = rangeString(buf, rowStart, colon, 1);
+            let value = rangeString(buf, valStart, valEnd, 0);
+            headerNames.push(name);
+            headerValues.push(value);
+            let nlen = colon - rowStart;
+            let nfirst = buf[rowStart] | 32;
+            if nfirst == 99 && nlen == 14 && name == "content-length" {
+                clPresent = true;
+                if clFirst {
+                    clJoined = value;
+                    clFirst = false;
+                } else {
+                    clJoined = clJoined + "," + value;
                 }
-                vi = vi + 1;
-            }
-            headers.append(name, value);
-            let lower = lowerAscii(name);
-            if lower == "content-length" {
-                clValues.push(value);
-            } else if lower == "transfer-encoding" {
-                teValues.push(value);
-            } else if lower == "connection" {
-                connValues.push(value);
-            } else if lower == "expect" {
-                expectValues.push(value);
-            } else if lower == "host" {
+            } else if nfirst == 116 && nlen == 17 && name == "transfer-encoding" {
+                hasTe = true;
+                if teFirst {
+                    teJoined = value;
+                    teFirst = false;
+                } else {
+                    teJoined = teJoined + "," + value;
+                }
+            } else if nfirst == 99 && nlen == 10 && name == "connection" {
+                let parts = splitTrimmed(value);
+                let pi = 0;
+                while pi < parts.length() {
+                    let tok = lowerAscii(parts[pi]);
+                    if tok == "close" {
+                        connClose = true;
+                    } else if tok == "keep-alive" {
+                        connKeepAlive = true;
+                    }
+                    pi = pi + 1;
+                }
+            } else if nfirst == 101 && nlen == 6 && name == "expect" {
+                let tok = lowerAscii(trimOws(value));
+                if tok == "100-continue" {
+                    expectContinue = true;
+                } else if tok != "" {
+                    expectBad = true;
+                }
+            } else if nfirst == 104 && nlen == 4 && name == "host" {
                 if hostSeen {
                     return this.fail(400);
                 }
                 hostSeen = true;
                 hostVal = value;
-            } else if lower == "upgrade" {
+            } else if nfirst == 117 && nlen == 7 && name == "upgrade" {
                 if upgradeVal == "" {
                     upgradeVal = value;
                 }
             }
+            rowStart = lf + 1;
         }
-        let hasTe = teValues.length() > 0;
+        if end > cap {
+            return this.fail(431);
+        }
         let chunked = false;
-        let teTokens: Array<String> = [];
+        let teCount = 0;
         if hasTe {
-            let joined = teValues.join(",");
-            let rawTokens = splitTrimmed(joined);
+            let rawTokens = splitTrimmed(teJoined);
+            let teTokens: Array<String> = [];
             let k = 0;
             while k < rawTokens.length() {
                 teTokens.push(lowerAscii(rawTokens[k]));
                 k = k + 1;
             }
-            if teTokens.length() == 0 || teTokens[teTokens.length() - 1] != "chunked" {
+            teCount = teTokens.length();
+            if teCount == 0 || teTokens[teCount - 1] != "chunked" {
                 return this.fail(400);
             }
             chunked = true;
         }
-        if hasTe && clValues.length() > 0 {
+        if hasTe && clPresent {
             return this.fail(400);
         }
-        if chunked && teTokens.length() > 1 {
+        if chunked && teCount > 1 {
             return this.fail(501);
         }
         let contentLength = 0;
-        if clValues.length() > 0 {
-            let parsed = -1;
-            let ci = 0;
-            while ci < clValues.length() {
-                let pieces = splitTrimmed(clValues[ci]);
-                if pieces.length() == 0 {
+        if clPresent {
+            let pieces = splitTrimmed(clJoined);
+            if pieces.length() == 0 {
+                return this.fail(400);
+            }
+            let pi = 0;
+            while pi < pieces.length() {
+                let parsed = parseDecimalCap(pieces[pi]);
+                if parsed == -1 {
                     return this.fail(400);
                 }
-                let pi = 0;
-                while pi < pieces.length() {
-                    let n = parseDecimalCap(pieces[pi]);
-                    if n == -1 {
-                        return this.fail(400);
-                    }
-                    if n == -2 {
-                        return this.fail(413);
-                    }
-                    if parsed == -1 {
-                        parsed = n;
-                    } else if parsed != n {
-                        return this.fail(400);
-                    }
-                    pi = pi + 1;
+                if parsed == -2 {
+                    return this.fail(413);
                 }
-                ci = ci + 1;
+                if clParsed == -1 {
+                    clParsed = parsed;
+                } else if clParsed != parsed {
+                    return this.fail(400);
+                }
+                pi = pi + 1;
             }
-            contentLength = parsed;
+            contentLength = clParsed;
             if contentLength > this.bodyCap() {
                 return this.fail(413);
             }
         }
-        let expectContinue = false;
-        let ei = 0;
-        while ei < expectValues.length() {
-            let expectToken = lowerAscii(trimOws(expectValues[ei]));
-            if expectToken == "100-continue" {
-                expectContinue = true;
-            } else if expectToken != "" {
-                return this.fail(417);
-            }
-            ei = ei + 1;
+        if expectBad {
+            return this.fail(417);
         }
-        let closeTok = valuesContainToken(connValues, "close");
-        let kaTok = valuesContainToken(connValues, "keep-alive");
         this.method = method;
         this.target = target;
         this.hostVal = hostVal;
@@ -1248,9 +1689,18 @@ class HttpRequestParser {
         this.clRemaining = contentLength;
         this.expectContinue = expectContinue;
         this.upgradeVal = upgradeVal;
-        this.keepNow = this.options.keepAlive && !closeTok && (!http10 || kaTok);
+        this.tempConnClose = connClose;
+        this.tempConnKeep = connKeepAlive;
+        this.keepNow = this.options.keepAlive && !connClose && (!http10 || connKeepAlive);
         this.headDone = true;
-        this.buf = sliceBytes(this.buf, end, this.buf.length());
+        if this.pendingHeadRaw != null && end == n {
+            this.pendingHeadEnd = n;
+        }
+        if end >= n {
+            this.buf = this.empty;
+        } else {
+            this.buf = sliceBytes(buf, end, n);
+        }
         if this.streamingEnabled() {
             this.beginStreamingBody();
         }
@@ -1267,6 +1717,9 @@ class HttpRequestParser {
             if this.streamingEnabled() {
                 this.enqueueBodyChunk(piece);
             } else {
+                if this.bodyBytes.length() == 0 {
+                    this.bodyBytes = [];
+                }
                 appendBytes(this.bodyBytes, piece);
             }
             this.bodyDelivered = this.bodyDelivered + take;
@@ -1320,6 +1773,9 @@ class HttpRequestParser {
                 if this.streamingEnabled() {
                     this.enqueueBodyChunk(piece);
                 } else {
+                    if this.bodyBytes.length() == 0 {
+                        this.bodyBytes = [];
+                    }
                     appendBytes(this.bodyBytes, piece);
                 }
                 this.bodyDelivered = this.bodyDelivered + take;
@@ -1380,10 +1836,51 @@ class HttpRequestParser {
             }
             return ParseResult.needMore();
         }
-        let urlText = this.buildRequestUrl();
-        let bodyBuf = ByteBuffer.fromArray(this.bodyBytes);
-        let bodyText = bodyBuf.readString(0, bodyBuf.length());
-        let req = new Request(this.method, urlText, this.headers, bodyText, bodyBuf, this.signal);
+        let rawHead = this.pendingHeadRaw;
+        let cacheableHead = rawHead != null && this.pendingHeadEnd == rawHead.length() && this.bodyBytes.length() == 0;
+        let rawLongs = this.pendingHeadLongs;
+        let rawTail = this.pendingHeadTail;
+        this.pendingHeadRaw = null;
+        this.pendingHeadLongs = null;
+        this.pendingHeadTail = 0;
+        this.pendingHeadEnd = 0;
+        let bodyBuf: ByteBuffer = this.emptyBytes;
+        let bodyText = "";
+        if this.bodyBytes.length() > 0 {
+            bodyBuf = ByteBuffer.fromArray(this.bodyBytes);
+            bodyText = bodyBuf.readString(0, bodyBuf.length());
+        }
+        let reqUrl = this.buildRequestUrlObj();
+        let req = new Request(this.method, "", this.headers, bodyText, bodyBuf, this.signal, null, reqUrl);
+        if cacheableHead && rawHead != null {
+            let head: Array<Int> = rawHead;
+            if !this.cachedWireValid || head.length() != this.cachedWireLen {
+                this.cachedWire = head;
+                this.cachedWireLen = head.length();
+                this.cachedWireValid = true;
+                if rawLongs != null {
+                    this.cachedWireLongs = rawLongs;
+                } else {
+                    this.cachedWireLongs = this.empty;
+                }
+                this.cachedWireTail = rawTail;
+            }
+            this.cachedMethod = this.method;
+            this.cachedTarget = this.target;
+            this.cachedHostVal = this.hostVal;
+            this.cachedHttp10 = this.http10;
+            this.cachedConnClose = this.tempConnClose;
+            this.cachedConnKeep = this.tempConnKeep;
+            this.cachedUpgradeVal = this.upgradeVal;
+            this.cachedHeaderNames = copyStringArray(this.headers.names);
+            this.cachedHeaderValues = copyStringArray(this.headers.valuesList);
+            this.cachedHeaderCount = this.cachedHeaderNames.length();
+            this.cachedHeadUrlOk = this.cachedUrlValid && this.cachedUrlTarget == this.target && this.cachedUrlHostKey == this.hostVal;
+            this.cachedHeadOnly = this.method == "HEAD";
+            this.lastHeadOnly = this.cachedHeadOnly;
+        } else {
+            this.lastHeadOnly = this.method == "HEAD";
+        }
         let result = ParseResult.done(req, this.keepNow, this.http10, this.upgradeVal);
         this.resetMessageState();
         return result;
@@ -1666,6 +2163,147 @@ fn serializeResponse(res: Response, keepAlive: Bool, headOnly: Bool = false, chu
     return out;
 }
 
+private fn headersMatchCache(res: Response, cachedNames: Array<String>?, cachedValues: Array<String>?): Bool {
+    if cachedNames == null || cachedValues == null {
+        return false;
+    }
+    let cn: Array<String> = cachedNames;
+    let cv: Array<String> = cachedValues;
+    let names = res.headers.names;
+    let values = res.headers.valuesList;
+    if names.length() != cn.length() || values.length() != cv.length() {
+        return false;
+    }
+    let i = 0;
+    while i < names.length() {
+        if names[i] != cn[i] || values[i] != cv[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+private fn renderResponseWire(res: Response, keepAlive: Bool, headOnly: Bool, chunked: Bool, http10: Bool): ByteBuffer {
+    let status = res.status;
+    let isInfo = status >= 100 && status < 200;
+    let noBody = headOnly || isInfo || status == 204 || status == 304;
+    let bodyBuf = ByteBuffer.fromString(res.body);
+    let useChunked = chunked && !http10 && !noBody;
+    let framing = 1;
+    let length = bodyBuf.length();
+    if isInfo || status == 204 {
+        framing = 0;
+        length = -1;
+    } else if useChunked {
+        framing = 2;
+        length = -1;
+    }
+    let headBuf = buildResponseHead(res, keepAlive, http10, framing, length);
+    if noBody {
+        return headBuf;
+    }
+    if framing == 2 {
+        let enc = new ChunkedEncoder();
+        let chunkBuf = enc.encode(bodyBuf, 0, bodyBuf.length());
+        let tailBuf = enc.finish();
+        let out = ByteBuffer.allocate(headBuf.length() + chunkBuf.length() + tailBuf.length());
+        copyBufferInto(out, 0, headBuf);
+        copyBufferInto(out, headBuf.length(), chunkBuf);
+        copyBufferInto(out, headBuf.length() + chunkBuf.length(), tailBuf);
+        return out;
+    }
+    let out = ByteBuffer.allocate(headBuf.length() + bodyBuf.length());
+    copyBufferInto(out, 0, headBuf);
+    copyBufferInto(out, headBuf.length(), bodyBuf);
+    return out;
+}
+
+private fn copyStringArray(src: Array<String>): Array<String> {
+    let out: Array<String> = [];
+    let i = 0;
+    while i < src.length() {
+        out.push(src[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+private fn serializeResponseCached(res: Response, keepAlive: Bool, headOnly: Bool, chunked: Bool, http10: Bool): ByteBuffer {
+    if res.streamBody != null {
+        throw "serializeResponse: response body is a stream; use writeResponse() or serializeResponseStream()";
+    }
+    if res.raw != null {
+        return serializeResponse(res, keepAlive, headOnly, chunked, http10);
+    }
+    let key = 0;
+    if keepAlive {
+        key = key + 1;
+    }
+    if headOnly {
+        key = key + 2;
+    }
+    if chunked {
+        key = key + 4;
+    }
+    if http10 {
+        key = key + 8;
+    }
+    __rnx_mutex_lock(687194767291);
+    let cached = res._wireBuf;
+    if cached != null && res._wireKey == key && res._wireStatus == res.status && res._wireText == res.statusText && res._wireBody == res.body && headersMatchCache(res, res._wireNames, res._wireValues) {
+        __rnx_mutex_unlock(687194767291);
+        return cached;
+    }
+    let out = renderResponseWire(res, keepAlive, headOnly, chunked, http10);
+    res._wireBuf = out;
+    res._wireKey = key;
+    res._wireStatus = res.status;
+    res._wireText = res.statusText;
+    res._wireBody = res.body;
+    res._wireNames = copyStringArray(res.headers.names);
+    res._wireValues = copyStringArray(res.headers.valuesList);
+    __rnx_mutex_unlock(687194767291);
+    return out;
+}
+
+private fn serializeResponseConnectionCached(res: Response, keepAlive: Bool, headOnly: Bool, chunked: Bool, http10: Bool, parser: HttpRequestParser): ByteBuffer {
+    if res.streamBody != null {
+        throw "serializeResponse: response body is a stream; use writeResponse() or serializeResponseStream()";
+    }
+    if res.raw != null {
+        return serializeResponse(res, keepAlive, headOnly, chunked, http10);
+    }
+    let key = 0;
+    if keepAlive {
+        key = key + 1;
+    }
+    if headOnly {
+        key = key + 2;
+    }
+    if chunked {
+        key = key + 4;
+    }
+    if http10 {
+        key = key + 8;
+    }
+    let headers = res.headers;
+    if parser.hasWireCache && parser.wireCacheKey == key && parser.wireCacheStatus == res.status && parser.wireCacheText == res.statusText && parser.wireCacheBody == res.body && parser.wireCacheHeadersVersion == headers._version && headersMatchCache(res, parser.wireCacheNames, parser.wireCacheValues) {
+        return parser.wireCacheWire;
+    }
+    let out = renderResponseWire(res, keepAlive, headOnly, chunked, http10);
+    parser.hasWireCache = true;
+    parser.wireCacheKey = key;
+    parser.wireCacheStatus = res.status;
+    parser.wireCacheText = res.statusText;
+    parser.wireCacheBody = res.body;
+    parser.wireCacheHeadersVersion = headers._version;
+    parser.wireCacheNames = copyStringArray(headers.names);
+    parser.wireCacheValues = copyStringArray(headers.valuesList);
+    parser.wireCacheWire = out;
+    return out;
+}
+
 private fn copyBufferInto(dst: ByteBuffer, off: Int, src: ByteBuffer) {
     let n = src.length();
     let i = 0;
@@ -1687,14 +2325,13 @@ private fn buildResponseHead(res: Response, keepAlive: Bool, http10: Bool, frami
         head = head + " " + reason;
     }
     head = head + "\u{D}\n";
-    let pairs = res.headers.entries();
+    let names = res.headers.names;
+    let values = res.headers.valuesList;
     let i = 0;
-    while i < pairs.length() {
-        let pair: Array<String> = pairs[i];
-        let name = pair[0];
-        let value = pair[1];
-        let lower = lowerAscii(name);
-        if lower != "content-length" && lower != "transfer-encoding" && lower != "connection" {
+    while i < names.length() {
+        let name: String = names[i];
+        let value: String = values[i];
+        if name != "content-length" && name != "transfer-encoding" && name != "connection" {
             if validToken(name) && !headerValueBad(value) {
                 head = head + name + ": " + value + "\u{D}\n";
             }
@@ -1969,9 +2606,11 @@ async fn writeResponse(sock: TcpStream, res: Response, keepAlive: Bool, headOnly
         firstWrite = buildResponseHead(res, framingKeep, http10, framingMode, framingLength);
     }
     if !isStream {
-        firstWrite = serializeResponse(res, keepAlive, headOnly, chunked, http10);
+        firstWrite = serializeResponseCached(res, keepAlive, headOnly, chunked, http10);
     }
-    let headOk: Bool = await writeBytes(sock, firstWrite ?? ByteBuffer.allocate(0), timeoutMs);
+    let headBuf: ByteBuffer = firstWrite ?? ByteBuffer.allocate(0);
+    let headSent: Int = await sock.writeBufStatus(headBuf, 0, headBuf.length(), timeoutMs);
+    let headOk: Bool = headSent >= 0;
     if !isStream {
         return headOk && keepAlive;
     }
@@ -2142,6 +2781,12 @@ private fn invokeHandlerOrError(handler: fn(Request): Promise<Response>, req: Re
     return invokeHandler(handler, req);
 }
 
+private fn settleHandlerPromise(hp: Promise<Response>): Promise<Response> {
+    let wr = Promise.withResolvers<Response>();
+    hp.attach((r: Response): Void => { wr.resolve(r); }, (e: String): Void => { wr.resolve(errorResponse(500)); });
+    return wr.promise;
+}
+
 private async fn respondDone(stream: TcpStream, handler: fn(Request): Promise<Response>, req: Request, keepAlive: Bool, headOnly: Bool, chunked: Bool, http10: Bool, timeoutMs: Int, errStatus: Int): Promise<Bool> {
     let res: Response = await invokeHandlerOrError(handler, req, errStatus);
     let usable: Bool = await writeResponse(stream, res, keepAlive, headOnly, chunked, http10, timeoutMs);
@@ -2285,10 +2930,12 @@ private async fn serveConnectionStreaming(server: Server, stream: TcpStream, hol
         if reuse {
             servedAny = true;
             reqStart = Clock.mono().nanos;
-            let nextController: AbortController = new AbortController();
-            setConnSignal(server, holder, nextController);
-            current = nextController;
-            parser.beginRequest(nextController.signal);
+            if current.signal.listeners.length() > 0 {
+                current.signal.listeners = [];
+            }
+            current.signal.isAborted = false;
+            current.signal.abortReason = "";
+            parser.beginRequest(current.signal);
         } else {
             sockDone = true;
         }
@@ -2299,91 +2946,257 @@ private async fn serveConnectionStreaming(server: Server, stream: TcpStream, hol
     return null;
 }
 
-private async fn serveConnection(server: Server, stream: TcpStream, holder: ConnSlot, controller: AbortController, handler: fn(Request): Promise<Response>): Promise<Void> {
-    let options: ServerOptions = server.options;
-    let parser: HttpRequestParser = new HttpRequestParser(options, controller.signal);
-    parser.autoContinue = true;
-    let readBuf: ByteBuffer = ByteBuffer.allocate(16384);
-    let emptyBuf = ByteBuffer.allocate(0);
-    let result: ParseResult = parser.feed(emptyBuf, 0, 0);
-    let reqStart: Int = Clock.mono().nanos;
-    let servedAny: Bool = false;
-    let sockDone: Bool = false;
-    let errStatus: Int = 0;
-    let current: AbortController = controller;
-    while !sockDone {
-        let reading: Bool = result.state == ParseState.NeedMore || result.state == ParseState.WantContinue;
-        while reading && !sockDone {
-            if parser.takeInterim() {
-                let interim: ByteBuffer = ByteBuffer.fromString("HTTP/1.1 100 Continue\u{D}\n\u{D}\n");
-                stream.writeBuf(interim, 0, bufLen(interim), writeTimeoutMs(options));
-            }
-            let ph: Int = parser.phase();
-            let timeoutMs: Int = -1;
-            if ph == 2 {
-                timeoutMs = writeTimeoutMs(options);
-            }
-            if ph == 0 && servedAny && options.keepAliveTimeoutMs > 0 {
-                timeoutMs = options.keepAliveTimeoutMs;
-            }
-            if ph != 2 && !(ph == 0 && servedAny) && options.headTimeoutMs > 0 {
-                let elapsed: Int = (Clock.mono().nanos - reqStart) / 1000000;
-                let remaining: Int = options.headTimeoutMs - elapsed;
-                if remaining <= 0 {
-                    sockDone = true;
-                    reading = false;
-                }
-                if remaining > 0 {
-                    timeoutMs = remaining;
-                }
-            }
-            if !sockDone {
-                let phaseBefore: Int = ph;
-                let n: Int = await stream.readIntoStatus(readBuf, 0, bufLen(readBuf), timeoutMs);
-                if n <= 0 {
-                    stream.close();
-                    sockDone = true;
-                    reading = false;
-                }
-                if n > 0 {
-                    if phaseBefore == 0 && servedAny {
-                        reqStart = Clock.mono().nanos;
-                    }
-                    result = parser.feed(readBuf, 0, n);
-                    reading = result.state == ParseState.NeedMore || result.state == ParseState.WantContinue;
-                }
-            }
+private class ConnLoop {
+    let server: Server;
+    let stream: TcpStream;
+    let holder: ConnSlot;
+    let controller: AbortController;
+    let handler: fn(Request): Promise<Response>;
+    let options: ServerOptions;
+    let parser: HttpRequestParser;
+    let readBuf: ByteBuffer;
+    let emptyBuf: ByteBuffer;
+    let needMoreResult: ParseResult;
+    let result: ParseResult;
+    let reqStart: Int;
+    let servedAny: Bool;
+    let errStatus: Int;
+    let current: AbortController;
+    let done: PromiseWithResolvers<Void>;
+    let finished: Bool;
+    let phaseBefore: Int;
+
+    init(server: Server, stream: TcpStream, holder: ConnSlot, controller: AbortController, handler: fn(Request): Promise<Response>) {
+        this.server = server;
+        this.stream = stream;
+        this.holder = holder;
+        this.controller = controller;
+        this.handler = handler;
+        this.options = server.options;
+        this.parser = new HttpRequestParser(server.options, controller.signal);
+        this.parser.autoContinue = true;
+        this.readBuf = ByteBuffer.allocate(16384);
+        this.emptyBuf = ByteBuffer.allocate(0);
+        this.needMoreResult = ParseResult.needMore();
+        this.result = this.needMoreResult;
+        this.reqStart = Clock.mono().nanos;
+        this.servedAny = false;
+        this.errStatus = 0;
+        this.current = controller;
+        this.done = Promise.withResolvers<Void>();
+        this.finished = false;
+        this.phaseBefore = 0;
+    }
+
+    fn finish() {
+        if this.finished {
+            return;
         }
-        if result.state == ParseState.Error {
-            errStatus = result.errorStatus;
-            result = ParseResult.done(new Request("GET", "/"), false, false, "");
+        this.finished = true;
+        this.stream.close();
+        this.current.abort("connection closed");
+        removeConn(this.server, this.stream, this.holder);
+        this.done.resolve(null);
+    }
+
+    fn afterKeep(keepGoing: Bool, keepAlive: Bool): Bool {
+        if !keepGoing {
+            this.finish();
+            return false;
         }
-        if result.state == ParseState.Done && !sockDone {
-            if result.request == null {
-                sockDone = true;
-            } else {
-                let req: Request = result.request ?? new Request("GET", "/");
-                let keepGoing: Bool = await respondDone(stream, handler, req, result.keepAlive, req.method == "HEAD", options.chunkedResponses, result.http10, writeTimeoutMs(options), errStatus);
-                if keepGoing {
-                    servedAny = true;
-                    reqStart = Clock.mono().nanos;
-                    let nextController: AbortController = new AbortController();
-                    setConnSignal(server, holder, nextController);
-                    current = nextController;
-                    parser.beginRequest(nextController.signal);
-                    result = parser.feed(emptyBuf, 0, 0);
+        this.servedAny = true;
+        if this.current.signal.listeners.length() > 0 {
+            this.current.signal.listeners = [];
+        }
+        this.current.signal.isAborted = false;
+        this.current.signal.abortReason = "";
+        if !this.parser.stateClean {
+            this.parser.beginRequest(this.current.signal);
+        }
+        if this.parser.buf.length() > 0 {
+            this.reqStart = Clock.mono().nanos;
+            this.result = this.parser.feed(this.emptyBuf, 0, 0);
+        } else {
+            this.result = this.needMoreResult;
+        }
+        return true;
+    }
+
+    fn afterWrite(res: Response, keepAlive: Bool, headOnly: Bool, respTimeout: Int) {
+        if res.streamBody == null {
+            let wire: ByteBuffer = serializeResponseConnectionCached(res, keepAlive, headOnly, this.options.chunkedResponses, this.result.http10, this.parser);
+            let wp: Promise<Int> = this.stream.writeBufStatus(wire, 0, wire.length(), respTimeout);
+            if wp._state == 1 {
+                if this.afterKeep(wp._value >= 0 && keepAlive, keepAlive) {
+                    this.run();
                 }
-                if !keepGoing {
-                    stream.close();
-                    sockDone = true;
-                }
+                return;
             }
+            if wp._state == 2 {
+                this.finish();
+                return;
+            }
+            wp.attach((sent: Int): Void => {
+                if this.afterKeep(sent >= 0 && keepAlive, keepAlive) {
+                    this.run();
+                }
+            }, (e: String): Void => {
+                this.finish();
+            });
+            return;
+        }
+        let wrote: Promise<Bool> = writeResponse(this.stream, res, keepAlive, headOnly, this.options.chunkedResponses, this.result.http10, respTimeout);
+        if wrote._state == 1 {
+            if this.afterKeep(wrote._value, keepAlive) {
+                this.run();
+            }
+            return;
+        }
+        wrote.attach((ok: Bool): Void => {
+            if this.afterKeep(ok, keepAlive) {
+                this.run();
+            }
+        }, (e: String): Void => {
+            this.finish();
+        });
+    }
+
+    fn startRead() {
+        if this.parser.takeInterim() {
+            let interim: ByteBuffer = ByteBuffer.fromString("HTTP/1.1 100 Continue\u{D}\n\u{D}\n");
+            this.stream.writeBuf(interim, 0, bufLen(interim), writeTimeoutMs(this.options));
+        }
+        let options = this.options;
+        let ph: Int = this.parser.phase();
+        let timeoutMs: Int = -1;
+        if ph == 2 {
+            timeoutMs = writeTimeoutMs(options);
+        }
+        if ph == 0 && this.servedAny && options.keepAliveTimeoutMs > 0 {
+            timeoutMs = options.keepAliveTimeoutMs;
+        }
+        if ph != 2 && !(ph == 0 && this.servedAny) && options.headTimeoutMs > 0 {
+            let elapsed: Int = (Clock.mono().nanos - this.reqStart) / 1000000;
+            let remaining: Int = options.headTimeoutMs - elapsed;
+            if remaining <= 0 {
+                this.finish();
+                return;
+            }
+            timeoutMs = remaining;
+        }
+        this.phaseBefore = ph;
+        let state = this;
+        let onRead = (raw: Any, flag: Int): Void => {
+            let n = __rnx_any_unbox(raw);
+            if flag != 0 || n <= 0 || n > state.readBuf.length() {
+                state.finish();
+                return;
+            }
+            if state.phaseBefore == 0 && state.servedAny {
+                state.reqStart = Clock.mono().nanos;
+            }
+            state.result = state.parser.feed(state.readBuf, 0, n);
+            state.run();
+        };
+        let task = __rnx_sched_register(onRead);
+        if task <= 0 {
+            this.finish();
+            return;
+        }
+        let len = this.readBuf.length();
+        if __rnx_reactor_bind_recv_buf(this.stream.handle, this.readBuf.handle, 0, len, task, timeoutMs) < 0 {
+            __rnx_sched_cancel(task);
+            this.finish();
         }
     }
-    stream.close();
-    current.abort("connection closed");
-    removeConn(server, stream, holder);
-    return null;
+
+    fn run() {
+        while !this.finished {
+            if this.result.state == ParseState.Error {
+                this.errStatus = this.result.errorStatus;
+                this.result = ParseResult.done(new Request("GET", "/"), false, false, "");
+            }
+            if this.result.state != ParseState.Done {
+                this.startRead();
+                return;
+            }
+            let reqOpt = this.result.request;
+            if reqOpt == null {
+                this.finish();
+                return;
+            }
+            let req: Request = reqOpt;
+            let headOnly: Bool = this.parser.lastHeadOnly;
+            let respTimeout: Int = this.options.bodyTimeoutMs <= 0 ? -1 : this.options.bodyTimeoutMs;
+            let keepAlive: Bool = this.result.keepAlive;
+            let res: Response;
+            if this.errStatus > 0 {
+                res = errorResponse(this.errStatus);
+            } else {
+                let hp: Promise<Response>;
+                try {
+                    hp = this.handler(req);
+                } catch (e) {
+                    hp = new Promise<Response>(1, errorResponse(500), "", 0);
+                }
+                if hp._state == 1 {
+                    res = hp._value;
+                } else if hp._state == 2 {
+                    res = errorResponse(500);
+                } else {
+                    hp.attach((r: Response): Void => {
+                        this.afterWrite(r, keepAlive, headOnly, respTimeout);
+                    }, (e: String): Void => {
+                        this.afterWrite(errorResponse(500), keepAlive, headOnly, respTimeout);
+                    });
+                    return;
+                }
+            }
+            if res.streamBody == null {
+                let wire: ByteBuffer = serializeResponseConnectionCached(res, keepAlive, headOnly, this.options.chunkedResponses, this.result.http10, this.parser);
+                let wp: Promise<Int> = this.stream.writeBufStatus(wire, 0, wire.length(), respTimeout);
+                if wp._state == 1 {
+                    if !this.afterKeep(wp._value >= 0 && keepAlive, keepAlive) {
+                        return;
+                    }
+                    continue;
+                }
+                if wp._state == 2 {
+                    this.finish();
+                    return;
+                }
+                wp.attach((sent: Int): Void => {
+                    if this.afterKeep(sent >= 0 && keepAlive, keepAlive) {
+                        this.run();
+                    }
+                }, (e: String): Void => {
+                    this.finish();
+                });
+                return;
+            }
+            let wrote: Promise<Bool> = writeResponse(this.stream, res, keepAlive, headOnly, this.options.chunkedResponses, this.result.http10, respTimeout);
+            if wrote._state == 1 {
+                if !this.afterKeep(wrote._value, keepAlive) {
+                    return;
+                }
+                continue;
+            }
+            wrote.attach((ok: Bool): Void => {
+                if this.afterKeep(ok, keepAlive) {
+                    this.run();
+                }
+            }, (e: String): Void => {
+                this.finish();
+            });
+            return;
+        }
+    }
+}
+
+private fn serveConnection(server: Server, stream: TcpStream, holder: ConnSlot, controller: AbortController, handler: fn(Request): Promise<Response>): Promise<Void> {
+    let loop = new ConnLoop(server, stream, holder, controller, handler);
+    loop.run();
+    return loop.done.promise;
 }
 
 private async fn serveAndJoinWorkers(server: Server, handler: fn(Request): Promise<Response>): Promise<Void> {

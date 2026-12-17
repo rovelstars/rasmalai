@@ -40,49 +40,71 @@ unsafe extern "C" fn thread_main(arg: usize) -> usize {
 }
 
 const SYNC_ATOMIC_SLAB: usize = 64;
+const SYNC_ATOMIC_SHARDS: usize = 16;
 
 pub(crate) struct SyncAtomicTable {
-    by_id: std::collections::BTreeMap<i64, usize>,
-    slabs: Vec<usize>,
+    by_id: IntHashMap<i64, usize>,
+    slabs: Vec<&'static [std::sync::atomic::AtomicI64]>,
+    free: Vec<usize>,
     next: usize,
 }
 
 impl SyncAtomicTable {
     fn new() -> Self {
-        SyncAtomicTable { by_id: std::collections::BTreeMap::new(), slabs: Vec::new(), next: 0 }
+        SyncAtomicTable {
+            by_id: IntHashMap::default(),
+            slabs: Vec::new(),
+            free: Vec::new(),
+            next: 0,
+        }
+    }
+
+    fn cell_ref(&self, idx: usize) -> &'static std::sync::atomic::AtomicI64 {
+        &self.slabs[idx / SYNC_ATOMIC_SLAB][idx % SYNC_ATOMIC_SLAB]
     }
 
     fn evict(&mut self, id: i64) {
-        // The slab slot stays allocated and is never recycled: per-thread
-        // caches may still hold its address, and ids are never reused, so
-        // a stale cache hit reads the dead cell instead of a live one.
-        self.by_id.remove(&id);
+        if let Some(idx) = self.by_id.remove(&id) {
+            self.cell_ref(idx).store(0, std::sync::atomic::Ordering::Relaxed);
+            self.free.push(idx);
+        }
     }
 
     fn cell(&mut self, id: i64) -> &'static std::sync::atomic::AtomicI64 {
         if let Some(idx) = self.by_id.get(&id).copied() {
-            let slab = idx / SYNC_ATOMIC_SLAB;
-            let off = idx % SYNC_ATOMIC_SLAB;
-            return unsafe { &*(self.slabs[slab] as *const std::sync::atomic::AtomicI64).add(off) };
+            return self.cell_ref(idx);
         }
-        let idx = self.next;
-        if idx % SYNC_ATOMIC_SLAB == 0 {
-            let mut cells: Vec<std::sync::atomic::AtomicI64> =
-                (0..SYNC_ATOMIC_SLAB).map(|_| std::sync::atomic::AtomicI64::new(0)).collect();
-            let ptr = cells.as_mut_ptr();
-            std::mem::forget(cells);
-            self.slabs.push(ptr as usize);
-        }
-        self.next += 1;
+        let idx = match self.free.pop() {
+            Some(i) => i,
+            None => {
+                let idx = self.next;
+                if idx % SYNC_ATOMIC_SLAB == 0 {
+                    let cells: Vec<std::sync::atomic::AtomicI64> =
+                        (0..SYNC_ATOMIC_SLAB).map(|_| std::sync::atomic::AtomicI64::new(0)).collect();
+                    let leaked: &'static mut [std::sync::atomic::AtomicI64] =
+                        Box::leak(cells.into_boxed_slice());
+                    self.slabs.push(leaked);
+                }
+                self.next += 1;
+                idx
+            }
+        };
         self.by_id.insert(id, idx);
-        let slab = idx / SYNC_ATOMIC_SLAB;
-        let off = idx % SYNC_ATOMIC_SLAB;
-        unsafe { &*(self.slabs[slab] as *const std::sync::atomic::AtomicI64).add(off) }
+        self.cell_ref(idx)
     }
 }
 
-pub(crate) static SYNC_ATOMICS: std::sync::LazyLock<std::sync::Mutex<SyncAtomicTable>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(SyncAtomicTable::new()));
+pub(crate) fn sync_shard(id: i64) -> usize {
+    ((id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize % SYNC_ATOMIC_SHARDS
+}
+
+pub(crate) static SYNC_ATOMICS: std::sync::LazyLock<
+    Vec<std::sync::Mutex<SyncAtomicTable>>,
+> = std::sync::LazyLock::new(|| {
+    (0..SYNC_ATOMIC_SHARDS)
+        .map(|_| std::sync::Mutex::new(SyncAtomicTable::new()))
+        .collect()
+});
 
 pub(crate) struct ChannelQueue {
     pub(crate) queue: std::sync::Mutex<std::collections::VecDeque<ChanItem>>,
@@ -137,12 +159,6 @@ pub(crate) static SYNC_CHANNELS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
 
 std::thread_local! {
-    static ATOMIC_CACHE: std::cell::RefCell<
-        std::collections::BTreeMap<i64, *const std::sync::atomic::AtomicI64>,
-    > = std::cell::RefCell::new(std::collections::BTreeMap::new());
-}
-
-std::thread_local! {
     static ATOMIC_LAST: std::cell::Cell<(i64, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -151,21 +167,11 @@ pub(crate) fn atomic_cell(id: i64) -> &'static std::sync::atomic::AtomicI64 {
     if last.0 == id && last.1 != 0 {
         return unsafe { &*(last.1 as *const std::sync::atomic::AtomicI64) };
     }
-    let hit = ATOMIC_CACHE.with(|c| c.borrow().get(&id).copied());
-    if let Some(ptr) = hit {
-        return unsafe { &*ptr };
-    }
     let cell = {
-        let mut table = SYNC_ATOMICS.lock().unwrap_or_else(|e| e.into_inner());
+        let shard = sync_shard(id);
+        let mut table = SYNC_ATOMICS[shard].lock().unwrap_or_else(|e| e.into_inner());
         table.cell(id)
     };
-    ATOMIC_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        if cache.len() >= 1024 {
-            cache.clear();
-        }
-        cache.insert(id, cell as *const std::sync::atomic::AtomicI64);
-    });
     ATOMIC_LAST.with(|c| c.set((id, cell as *const std::sync::atomic::AtomicI64 as usize)));
     cell
 }
@@ -364,18 +370,25 @@ pub(crate) static SYNC_RWLOCKS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::BTreeMap<i64, std::sync::Arc<RwLockEntry>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
 
+pub(crate) static SYNC_MUTEX_USED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub(crate) static SYNC_CONDVAR_USED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_sync_evict(id: i64) {
-    if let Ok(mut table) = SYNC_ATOMICS.lock() {
+    let shard = sync_shard(id);
+    if let Ok(mut table) = SYNC_ATOMICS[shard].lock() {
         table.evict(id);
     }
-    if let Ok(mut table) = SYNC_MUTEXES.lock() {
+    if SYNC_MUTEX_USED.load(std::sync::atomic::Ordering::Relaxed)
+        && let Ok(mut table) = SYNC_MUTEXES.lock()
+    {
         table.remove(&id);
     }
-    // Best effort: promise ids never enter the condvar table, so a missed
-    // removal under contention leaks one dead entry rather than blocking
-    // the dying object's destructor on a contended global lock.
-    if let Ok(mut table) = SYNC_CONDVARS.try_lock() {
+    if SYNC_CONDVAR_USED.load(std::sync::atomic::Ordering::Relaxed)
+        && let Ok(mut table) = SYNC_CONDVARS.try_lock()
+    {
         table.remove(&id);
     }
 }
@@ -546,6 +559,7 @@ pub(crate) fn sync_condvar(id: i64) -> std::sync::Arc<CondvarEntry> {
     }
     let entry = {
         let mut table = SYNC_CONDVARS.lock().unwrap_or_else(|e| e.into_inner());
+        SYNC_CONDVAR_USED.store(true, std::sync::atomic::Ordering::Relaxed);
         table
             .entry(id)
             .or_insert_with(|| {

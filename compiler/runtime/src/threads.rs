@@ -127,16 +127,35 @@ fn await_slot(slot: &ThreadSlot) -> Option<ThreadOutcome> {
                 return None;
             }
             let slice = (deadline - now).min(Duration::from_millis(2));
+            drop(s);
+            let _ = crate::native::reactor::poll_inline(Some(slice));
+            s = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if s.is_some() {
+                break;
+            }
             s = match slot.cond.wait_timeout(s, slice) {
                 Ok((g, _)) => g,
                 Err(e) => e.into_inner().0,
             };
             continue;
         }
-        s = match slot.cond.wait_timeout(s, deadline - now) {
-            Ok((g, _)) => g,
-            Err(e) => e.into_inner().0,
-        };
+        let slice = (deadline - now).min(Duration::from_millis(1));
+        drop(s);
+        let polled = crate::native::reactor::poll_inline(Some(slice));
+        s = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.is_some() {
+            break;
+        }
+        if !polled {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            s = match slot.cond.wait_timeout(s, (deadline - now).min(slice)) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
     }
     s.take()
 }

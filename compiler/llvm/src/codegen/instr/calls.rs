@@ -3949,6 +3949,71 @@ pub(super) fn lower_calls(
                     }
                     argvals.push(loaded);
                 }
+                if let Some(table_global) = cx.closure_table {
+                    let ptr_t = cx.context.ptr_type(inkwell::AddressSpace::default());
+                    let fid_lo = cx
+                        .builder
+                        .build_and(
+                            fid,
+                            i64t.const_int(runtime::native::CLOSURE_FID_MASK, false),
+                            "fidlo",
+                        )
+                        .map_err(err)?;
+                    let tbl_base = cx
+                        .builder
+                        .build_ptr_to_int(table_global.as_pointer_value(), i64t, "clo_tbl")
+                        .map_err(err)?;
+                    let offset = cx
+                        .builder
+                        .build_int_mul(fid_lo, i64t.const_int(8, false), "clo_off")
+                        .map_err(err)?;
+                    let addr = cx.builder.build_int_add(tbl_base, offset, "clo_addr").map_err(err)?;
+                    let elem = cx.builder.build_int_to_ptr(addr, ptr_t, "clo_ent").map_err(err)?;
+                    let fnp = cx
+                        .builder
+                        .build_load(ptr_t, elem, "clo_fn")
+                        .map_err(err)?
+                        .into_pointer_value();
+                    let mut fn_params: Vec<BasicMetadataTypeEnum> =
+                        Vec::with_capacity(args.len() + 1);
+                    for _ in 0..=args.len() {
+                        fn_params.push(i64t.into());
+                    }
+                    let fn_ty = i64t.fn_type(&fn_params, false);
+                    let mut cargs: Vec<inkwell::values::BasicMetadataValueEnum> =
+                        Vec::with_capacity(args.len() + 1);
+                    cargs.push(bv.into());
+                    cargs.extend(argvals.iter().cloned());
+                    let site = cx
+                        .builder
+                        .build_indirect_call(fn_ty, fnp, &cargs, "clo_call")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(r) => {
+                            if let Some(d) = dst {
+                                store(cx, *d, r)?;
+                                if matches!(
+                                    cx.ftypes.get(*d as usize),
+                                    Some(LirType::Obj(_))
+                                        | Some(LirType::Str)
+                                        | Some(LirType::Array(_))
+                                        | Some(LirType::Enum(_))
+                                        | Some(LirType::Any)
+                                        | Some(LirType::Closure)
+                                ) {
+                                    own(cx, *d);
+                                }
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: closure call returned void",
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
                 let mut cands: Vec<(usize, inkwell::values::FunctionValue, usize)> = Vec::new();
                 for (i, f) in lir.functions.iter().enumerate() {
                     if !f.is_closure {

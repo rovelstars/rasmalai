@@ -130,10 +130,14 @@ pub unsafe extern "C" fn rnx_note_array_kind(ptr: *mut u8, kind: u64, aux: u64) 
 }
 
 thread_local! {
-    static FIELDS_NOTE_CACHE: std::cell::Cell<[u64; 16]> =
-        const { std::cell::Cell::new([u64::MAX; 16]) };
-    static NAMESPACE_NOTE_CACHE: std::cell::Cell<[u64; 16]> =
-        const { std::cell::Cell::new([u64::MAX; 16]) };
+    static FIELDS_NOTE_CACHE: [std::cell::Cell<u64>; 128] =
+        const { [const { std::cell::Cell::new(u64::MAX) }; 128] };
+    static NAMESPACE_NOTE_CACHE: [std::cell::Cell<u64>; 128] =
+        const { [const { std::cell::Cell::new(u64::MAX) }; 128] };
+    static ENUM_NOTE_CACHE_U: [std::cell::Cell<u64>; 64] =
+        const { [const { std::cell::Cell::new(u64::MAX) }; 64] };
+    static ENUM_NOTE_CACHE_V: [std::cell::Cell<u64>; 64] =
+        const { [const { std::cell::Cell::new(u64::MAX) }; 64] };
 }
 
 #[unsafe(no_mangle)]
@@ -141,30 +145,20 @@ pub unsafe extern "C" fn rnx_note_fields(idx: u64, desc: *const u8) {
     if desc.is_null() {
         return;
     }
-    let cached = FIELDS_NOTE_CACHE.with(|c| c.get().contains(&idx));
-    if cached {
+    let slot = (idx as usize) & 127;
+    if FIELDS_NOTE_CACHE.with(|c| c[slot].get() == idx) {
         return;
     }
     {
         let table = CLASS_FIELDS.lock().unwrap_or_else(|e| e.into_inner());
         if table.contains_key(&idx) {
-            FIELDS_NOTE_CACHE.with(|c| {
-                let mut arr = c.get();
-                arr.rotate_right(1);
-                arr[0] = idx;
-                c.set(arr);
-            });
+            FIELDS_NOTE_CACHE.with(|c| c[slot].set(idx));
             return;
         }
     }
     let fields = parse_pairs(&native_str(desc));
     CLASS_FIELDS.lock().unwrap_or_else(|e| e.into_inner()).insert(idx, std::sync::Arc::from(fields));
-    FIELDS_NOTE_CACHE.with(|c| {
-        let mut arr = c.get();
-        arr.rotate_right(1);
-        arr[0] = idx;
-        c.set(arr);
-    });
+    FIELDS_NOTE_CACHE.with(|c| c[slot].set(idx));
 }
 
 #[unsafe(no_mangle)]
@@ -173,9 +167,17 @@ pub unsafe extern "C" fn rnx_note_enum(_ptr: *mut u8, enu: u64, variant: u64, de
         return;
     }
     let key = (enu, variant);
+    let slot = ((enu as usize) ^ (variant as usize).wrapping_mul(0x9E37_79B9)) & 63;
+    if ENUM_NOTE_CACHE_U.with(|c| c[slot].get()) == enu
+        && ENUM_NOTE_CACHE_V.with(|c| c[slot].get()) == variant
+    {
+        return;
+    }
     {
         let schema = ENUM_SCHEMA.lock().unwrap_or_else(|e| e.into_inner());
         if schema.contains_key(&key) {
+            ENUM_NOTE_CACHE_U.with(|c| c[slot].set(enu));
+            ENUM_NOTE_CACHE_V.with(|c| c[slot].set(variant));
             return;
         }
     }
@@ -188,6 +190,8 @@ pub unsafe extern "C" fn rnx_note_enum(_ptr: *mut u8, enu: u64, variant: u64, de
         key,
         std::sync::Arc::new((std::sync::Arc::from(name.as_str()), std::sync::Arc::from(kinds))),
     );
+    ENUM_NOTE_CACHE_U.with(|c| c[slot].set(enu));
+    ENUM_NOTE_CACHE_V.with(|c| c[slot].set(variant));
 }
 
 #[unsafe(no_mangle)]
@@ -195,19 +199,14 @@ pub unsafe extern "C" fn rnx_note_namespace(idx: u64, desc: *const u8) {
     if desc.is_null() {
         return;
     }
-    let cached = NAMESPACE_NOTE_CACHE.with(|c| c.get().contains(&idx));
-    if cached {
+    let slot = (idx as usize) & 127;
+    if NAMESPACE_NOTE_CACHE.with(|c| c[slot].get() == idx) {
         return;
     }
     {
         let table = NAMESPACES.lock().unwrap_or_else(|e| e.into_inner());
         if table.contains_key(&idx) {
-            NAMESPACE_NOTE_CACHE.with(|c| {
-                let mut arr = c.get();
-                arr.rotate_right(1);
-                arr[0] = idx;
-                c.set(arr);
-            });
+            NAMESPACE_NOTE_CACHE.with(|c| c[slot].set(idx));
             return;
         }
     }
@@ -233,12 +232,7 @@ pub unsafe extern "C" fn rnx_note_namespace(idx: u64, desc: *const u8) {
             std::sync::Arc::from(exports),
         )),
     );
-    NAMESPACE_NOTE_CACHE.with(|c| {
-        let mut arr = c.get();
-        arr.rotate_right(1);
-        arr[0] = idx;
-        c.set(arr);
-    });
+    NAMESPACE_NOTE_CACHE.with(|c| c[slot].set(idx));
 }
 
 fn split_escaped(s: &str, sep: char) -> Vec<String> {

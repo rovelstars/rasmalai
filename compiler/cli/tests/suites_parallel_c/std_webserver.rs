@@ -304,6 +304,59 @@ fn Main(): Int {{
 }
 
 #[test]
+fn parser_repeated_request_cache_isolated() {
+    let src = format!(
+        "{}{}",
+        PARSER_PRELUDE,
+        r#"
+fn Main(): Int {
+    let eol = "\u{D}\u{A}";
+    let wire = "GET /same?a=1 HTTP/1.1" + eol + "Host: example.test" + eol + "X-Test: one" + eol + eol;
+    let p = new HttpRequestParser();
+    let r1 = feedText(p, wire);
+    assert(r1.state == ParseState.Done, "first identical request done");
+    let req1 = r1.request;
+    assert(req1 != null, "first request present");
+    if req1 != null {
+        assert(req1.url.pathname() == "/same", "first path");
+        assert(req1.url.search() == "?a=1", "first query");
+    }
+    p.beginRequest(null);
+    let r2 = feedText(p, wire);
+    assert(r2.state == ParseState.Done, "second identical request done");
+    let req2 = r2.request;
+    assert(req2 != null, "second request present");
+    if req1 != null && req2 != null {
+        assert(req1 != req2, "cached request object must be fresh");
+        assert(req2.url.pathname() == "/same", "second path");
+        assert(req2.url.search() == "?a=1", "second query");
+        assert((req2.headers.get("x-test") ?? "") == "one", "second header");
+        req1.headers.set("X-New", "v");
+        req1.url.setPathname("/changed");
+        assert(req2.headers.get("x-new") == null, "headers are per request");
+        assert(req2.url.pathname() == "/same", "url is per request");
+    }
+    p.beginRequest(null);
+    let other = feedText(p, "GET /other HTTP/1.1" + eol + "Host: example.test" + eol + eol);
+    assert(other.state == ParseState.Done, "different request done");
+    let req3 = other.request;
+    if req3 != null {
+        assert(req3.url.pathname() == "/other", "different path");
+    }
+    let capped = new HttpRequestParser();
+    assert(feedText(capped, wire).state == ParseState.Done, "capped first done");
+    capped.options.maxHeadBytes = 8;
+    capped.beginRequest(null);
+    let cappedResult = feedText(capped, wire);
+    assert(cappedResult.state == ParseState.Error && cappedResult.errorStatus == 431, "cap still enforced");
+    return 0;
+}
+"#
+    );
+    check_all_backends(&src, 0, &[], "parser-repeat-cache");
+}
+
+#[test]
 fn parser_streaming_body_head_done_and_errors() {
     check_all_backends(
         &format!(
@@ -950,6 +1003,64 @@ println!("served", server.isShutdown());
         "sock-workers",
         &src,
         "port ok true\nr1 true\nr2 true\nr3 true\nr4 reuse true\nserved true\n",
+    );
+}
+
+#[test]
+fn socket_response_wire_cache_revalidates_headers() {
+    let src = format!(
+        r#"import {{ Server }} from "@std/webserver";
+import {{ Headers, Request, Response }} from "@std/web";
+
+{SOCK_HELPERS}
+let eol = "\u{{D}}\u{{A}}";
+async fn app(req: Request, sharedHeaders: Headers, sharedResponse: Response): Promise<Response> {{
+    let path = req.url.pathname();
+    if path == "/fresh" {{
+        let h = new Headers();
+        let search = req.url.search();
+        h.set("X-Mode", search.slice(1, search.length()));
+        return new Response(200, "OK", h, "same");
+    }}
+    if path == "/shared-one" {{
+        return sharedResponse;
+    }}
+    if path == "/shared-two" {{
+        sharedHeaders.valuesList[0] = "shared-two";
+        return sharedResponse;
+    }}
+    return new Response(404, "Not Found", new Headers(), "");
+}}
+
+let sharedHeaders = Headers.fromPairs([["X-Mode", "shared-one"]]);
+let sharedResponse = new Response(200, "OK", sharedHeaders, "same");
+let server = Server.listen("127.0.0.1", 0);
+let served = server.serve((req: Request): Promise<Response> => app(req, sharedHeaders, sharedResponse));
+let port = server.port();
+let c: TcpStream = await TcpStream.connect("127.0.0.1", port);
+
+await writeText(c, "GET /fresh?one HTTP/1.1" + eol + "Host: x" + eol + eol);
+let r1 = await readResponse(c);
+await writeText(c, "GET /fresh?two HTTP/1.1" + eol + "Host: x" + eol + eol);
+let r2 = await readResponse(c);
+println!("fresh", has(r1, "x-mode: one"), has(r2, "x-mode: two"), !has(r2, "x-mode: one"));
+
+await writeText(c, "GET /shared-one HTTP/1.1" + eol + "Host: x" + eol + eol);
+let r3 = await readResponse(c);
+await writeText(c, "GET /shared-two HTTP/1.1" + eol + "Host: x" + eol + eol);
+let r4 = await readResponse(c);
+println!("shared", has(r3, "x-mode: shared-one"), has(r4, "x-mode: shared-two"), !has(r4, "x-mode: shared-one"));
+
+c.close();
+server.shutdown();
+await served;
+println!("served", server.isShutdown());
+"#
+    );
+    expect_backends(
+        "sock-response-cache",
+        &src,
+        "fresh true true true\nshared true true true\nserved true\n",
     );
 }
 

@@ -123,6 +123,8 @@ class TcpStream {
     * and the one the reactor matches readiness events against.
     */
     let handle: Int;
+    let _lastWriteLen: Int;
+    let _lastWritePromise: Promise<Int>?;
 
     /**
     * Wrap an existing handle.
@@ -136,6 +138,8 @@ class TcpStream {
     */
     init(handle: Int) {
         this.handle = handle;
+        this._lastWriteLen = -1;
+        this._lastWritePromise = null;
     }
 
     /**
@@ -275,22 +279,22 @@ class TcpStream {
         if step > MAX_CHUNK {
             step = MAX_CHUNK;
         }
-        let wr = Promise.withResolvers<Int>();
+        let p: Promise<Int> = new Promise<Int>(0, null, "", Promise.freshId());
         let done = (result: Any, flag: Int): Void => {
             let n = __rnx_any_unbox(result);
             if flag != 0 || n < 0 {
                 if n == -3 {
-                    wr.reject(__rnx_net_error_text(h));
+                    p.rejectWith(__rnx_net_error_text(h));
                     return;
                 }
-                wr.reject("recv failed: " + __rnx_net_error_text(h));
+                p.rejectWith("recv failed: " + __rnx_net_error_text(h));
                 return;
             }
             if n > buf.length() - off {
-                wr.reject("recv failed: byte buffer out of bounds");
+                p.rejectWith("recv failed: byte buffer out of bounds");
                 return;
             }
-            wr.resolve(n);
+            p.fulfill(n);
         };
         let task = __rnx_sched_register(done);
         if task <= 0 {
@@ -300,7 +304,7 @@ class TcpStream {
             __rnx_sched_cancel(task);
             return Promise.reject<Int>("recv failed: " + __rnx_net_error_text(h));
         }
-        return wr.promise;
+        return p;
     }
 
     /**
@@ -325,22 +329,22 @@ class TcpStream {
         if step > MAX_CHUNK {
             step = MAX_CHUNK;
         }
-        let wr = Promise.withResolvers<Int>();
+        let p: Promise<Int> = new Promise<Int>(0, null, "", Promise.freshId());
         let done = (result: Any, flag: Int): Void => {
             let n = __rnx_any_unbox(result);
             if flag != 0 || n < 0 {
                 if n == -3 {
-                    wr.resolve(-3);
+                    p.fulfill(-3);
                     return;
                 }
-                wr.resolve(-1);
+                p.fulfill(-1);
                 return;
             }
             if n > buf.length() - off {
-                wr.resolve(-1);
+                p.fulfill(-1);
                 return;
             }
-            wr.resolve(n);
+            p.fulfill(n);
         };
         let task = __rnx_sched_register(done);
         if task <= 0 {
@@ -350,7 +354,7 @@ class TcpStream {
             __rnx_sched_cancel(task);
             return Promise.resolve(-1);
         }
-        return wr.promise;
+        return p;
     }
 
     /**
@@ -375,8 +379,26 @@ class TcpStream {
         if off < 0 || len < 0 || off > cap || len > cap - off {
             return Promise.reject<Int>("send failed: byte buffer out of bounds");
         }
+        if len == 0 {
+            return Promise.resolve<Int>(0);
+        }
+        let step = len;
+        if step > MAX_CHUNK {
+            step = MAX_CHUNK;
+        }
+        let direct = __rnx_reactor_bind_send_buf(this.handle, buf.handle, off, step, 0, timeoutMs);
+        if step == len && direct == step {
+            return Promise.resolve<Int>(len);
+        }
+        if direct == -1 {
+            return Promise.reject<Int>("send failed: " + __rnx_net_error_text(this.handle));
+        }
+        let written = 0;
+        if direct > 0 {
+            written = direct;
+        }
         let wr = Promise.withResolvers<Int>();
-        sendBufChunks(new BufSendState(this.handle, buf, off, len, timeoutMs, 0, wr, false));
+        sendBufChunks(new BufSendState(this.handle, buf, off, len - written, timeoutMs, written, wr, false));
         return wr.promise;
     }
 
@@ -397,8 +419,33 @@ class TcpStream {
         if off < 0 || len < 0 || off > cap || len > cap - off {
             return Promise.resolve(-1);
         }
+        if len == 0 {
+            return Promise.resolve<Int>(0);
+        }
+        let step = len;
+        if step > MAX_CHUNK {
+            step = MAX_CHUNK;
+        }
+        let direct = __rnx_reactor_bind_send_buf(this.handle, buf.handle, off, step, 0, timeoutMs);
+        if step == len && direct == step {
+            let cached = this._lastWritePromise;
+            if cached != null && this._lastWriteLen == len {
+                return cached;
+            }
+            let p = Promise.resolve<Int>(len);
+            this._lastWriteLen = len;
+            this._lastWritePromise = p;
+            return p;
+        }
+        if direct == -1 {
+            return Promise.resolve<Int>(-1);
+        }
+        let written = 0;
+        if direct > 0 {
+            written = direct;
+        }
         let wr = Promise.withResolvers<Int>();
-        sendBufChunks(new BufSendState(this.handle, buf, off, len, timeoutMs, 0, wr, true));
+        sendBufChunks(new BufSendState(this.handle, buf, off, len - written, timeoutMs, written, wr, true));
         return wr.promise;
     }
 

@@ -1,3 +1,19 @@
+pub(crate) fn notify_inline_poke() {}
+
+pub(crate) fn bind_owner(_owner: u64) {}
+
+pub(crate) fn notify_owner_poke(_owner: u64) {}
+
+pub(crate) fn notify_all_inline_pokes() {}
+
+pub(crate) fn reactor_thread_active() -> bool {
+    false
+}
+
+pub(crate) fn poll_inline(_max_wait: Option<std::time::Duration>) -> bool {
+    false
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_sched_register(_closure: u64) -> i64 {
     -1

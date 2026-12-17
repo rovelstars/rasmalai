@@ -1389,6 +1389,12 @@ pub(crate) fn str_ascii(ptr: *const u8) -> bool {
 
 #[cfg(feature = "freestanding")]
 pub(crate) fn str_chars(ptr: *const u8) -> usize {
+    if ptr.is_null() {
+        return 0;
+    }
+    if str_ascii(ptr) {
+        return str_len(ptr);
+    }
     String::from_utf8_lossy(str_bytes(ptr)).chars().count()
 }
 
@@ -1396,6 +1402,9 @@ pub(crate) fn str_chars(ptr: *const u8) -> usize {
 pub(crate) fn str_chars(ptr: *const u8) -> usize {
     if ptr.is_null() {
         return 0;
+    }
+    if str_ascii(ptr) {
+        return str_len(ptr);
     }
     unsafe {
         let cell = ptr.add(24) as *const AtomicU64;
