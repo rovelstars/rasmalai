@@ -41,13 +41,16 @@ setup = "test-env"
 #     --test rust_dev_hmr --test app_dev_hmr_ui
 # An explicit filter on the command line overrides this default.
 default-filter = "not (binary(rust_dev_hmr) | binary(app_dev_hmr_ui))"
-# Each test that uses `rust:` starts its own Cargo bridge build. Cargo locks
-# each shared bridge target directory, so duplicate keys serialize by
-# themselves. The setup script caps Cargo jobs at a quarter of online CPUs,
-# clamped to 1-8 (7 on the 28-core bench). Measured suite time was 421s with
-# this cap versus 513s uncapped. Nextest itself still runs at num-cpus.
+# Each test that uses `rust:` starts its own Cargo bridge build. Bridge
+# builds hold a shared-target lock across the Cargo phase, so only one
+# Cargo build runs at a time and it gets the whole machine's cores; the
+# setup script sizes CARGO_BUILD_JOBS from online CPUs and available RAM
+# instead of pinning one job. Nextest itself still runs at num-cpus.
 # RNX_TEST_CARGO_JOBS overrides the computed value.
-# Bridge LTO in validation stays thin; an explicit RNX_RUST_LTO_MODE wins.
+# Bridge LTO is off for test runs; tests validate semantics and the release
+# workflow validates fat-LTO links. The unwind probes override to thin LTO
+# while the non-LTO static linker does not carry panic=unwind bridges. An
+# explicit RNX_RUST_LTO_MODE in the caller wins.
 # Cargo LTO for test binaries is separate and is set by the Cargo profile,
 # not the caller: --cargo-profile ci-test (lto = false, debug = 0) replaces
 # the old CARGO_PROFILE_RELEASE_LTO=off env override CI used to carry. The
@@ -72,7 +75,6 @@ retries = 0
 [[profile.ci.overrides]]
 filter = 'binary(rust_cli_serial) & test(/^suites_serial::app_/)'
 test-group = "serial"
-slow-timeout = { period = "30m", terminate-after = 1 }
 
 # Local fast loop (tools/test-local.sh only, never CI): same semantics
 # as `ci` above (no fail-fast, no retries, same hmr exclusion) but the

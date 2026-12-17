@@ -441,9 +441,10 @@ const FASTPATH_INDEX_NAME: &str = "index.tsv";
 /// and rustc versions, host, profile, LTO, codegen units, used symbols,
 /// native trace, and every request's crate/source/version/features),
 /// plus the canonical generated `Cargo.lock` digest (resolved versions,
-/// checksums, and the dependency graph, with the bridge package key
-/// stripped by `canonical_lock_digest`). Path dependencies bypass the
-/// fast path entirely: their source contents are invisible to both
+/// checksums, and the dependency graph, with the generated bridge root
+/// package omitted by `canonical_lock_digest` so per-program inferred
+/// direct dependencies do not change the digest). Path dependencies bypass
+/// the fast path entirely: their source contents are invisible to both
 /// inputs, so they always take the full pipeline.
 fn bridge_fastpath_digest(
     key: &str,
@@ -883,6 +884,30 @@ pub fn build_bridge(
     let files = bridge::generate_bridge(root, key, inputs)
         .map_err(|e| Diagnostic::new(Code::E108, format!("cannot generate Rust bridge: {e}")))?;
     timing_point("rustdoc bridge-generate", bridge_started);
+    if !files.cargo_lock_path().is_file() {
+        // Resolve the bridge lockfile before cache lookups. Rustdoc cache
+        // fingerprints and fast-path digests include the resolved lock, and
+        // a fresh bridge directory has none until Cargo runs. Letting Cargo
+        // rustdoc create it later turns every fresh app test into a cache
+        // miss and re-runs rustdoc for the whole dependency graph.
+        let lock_started = std::time::Instant::now();
+        let output = Command::new(&toolchain.cargo_path)
+            .arg("metadata")
+            .arg("--format-version")
+            .arg("1")
+            .arg("--manifest-path")
+            .arg(&files.manifest_path)
+            .output()
+            .map_err(|e| Diagnostic::new(Code::E108, format!("cannot run cargo metadata for the Rust bridge: {e}")))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(Diagnostic::new(
+                Code::E108,
+                format!("cargo could not resolve rust dependencies: {}", if err.is_empty() { "non-zero exit status" } else { &err }),
+            ));
+        }
+        timing_point("build cargo-metadata", lock_started);
+    }
     if let Some(digest) = bridge_fastpath_digest(key, inputs, &files)
         && let Some(artifact) = bridge_fastpath_restore(root, key, &files, &digest)
     {

@@ -129,12 +129,21 @@ fn generated_text(app: &Path, suffix: &str, marker: &str) -> String {
         .unwrap_or_default()
 }
 
+fn rnx_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rnx"));
+    // The non-LTO static linker resolves the runtime's panic=abort symbols,
+    // so panic=unwind bridges stay on the thin-LTO lld path in these probes.
+    command
+        .env_remove("RNX_RUST_LTO")
+        .env("RNX_RUST_LTO_MODE", "thin");
+    command
+}
+
 #[test]
 fn rust_async_fns_settle_promises_and_cancel() {
     let base = make_project("rust-dep-async-promise", "async_promise_dep", RUST_CRATE, MAIN);
     let app = base.join("app");
-    let rnx = env!("CARGO_BIN_EXE_rnx");
-    let lock = Command::new(rnx).arg("lock").current_dir(&app).output().unwrap();
+    let lock = rnx_command().arg("lock").current_dir(&app).output().unwrap();
     assert!(lock.status.success(), "lock failed: {}", String::from_utf8_lossy(&lock.stderr));
 
     let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/probe.rnx")).unwrap();
@@ -147,7 +156,7 @@ fn rust_async_fns_settle_promises_and_cancel() {
     assert!(wrapper.contains("fn makeToken(seed: Int): Promise<Token>"), "{wrapper}");
     assert!(wrapper.contains("Token.wrap(payload as Int)"), "{wrapper}");
 
-    let build = Command::new(rnx).arg("build").current_dir(&app).output().unwrap();
+    let build = rnx_command().arg("build").current_dir(&app).output().unwrap();
     assert!(build.status.success(), "build failed: {}", String::from_utf8_lossy(&build.stderr));
 
     let bridge = generated_text(&app, "src/lib.rs", "rnx_future_probe_double");
@@ -164,7 +173,7 @@ fn rust_async_fns_settle_promises_and_cancel() {
     assert!(!bridge.contains("rnx_block_on"), "{bridge}");
 
     for backend in ["interpreter", "cranelift", "llvm"] {
-        let output = Command::new(rnx)
+        let output = rnx_command()
             .args(["run", "--backend", backend])
             .arg(app.join("src/main.rnx"))
             .current_dir(&app)
@@ -194,8 +203,7 @@ fn rust_async_fns_settle_promises_and_cancel() {
 fn rust_async_fns_lift_string_arguments_into_promises() {
     let base = make_project("rust-dep-async-promise-echo", "async_promise_echo_dep", ECHO_CRATE, ECHO_MAIN);
     let app = base.join("app");
-    let rnx = env!("CARGO_BIN_EXE_rnx");
-    let lock = Command::new(rnx).arg("lock").current_dir(&app).output().unwrap();
+    let lock = rnx_command().arg("lock").current_dir(&app).output().unwrap();
     assert!(lock.status.success(), "lock failed: {}", String::from_utf8_lossy(&lock.stderr));
 
     let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/probe.rnx")).unwrap();
@@ -207,7 +215,7 @@ fn rust_async_fns_lift_string_arguments_into_promises() {
     assert!(wrapper.contains("fn checkedEcho(text: String): Promise<String>"), "{wrapper}");
     assert!(wrapper.contains("rustCheckedEcho(text_ptr, text_len, done)"), "{wrapper}");
 
-    let build = Command::new(rnx).arg("build").current_dir(&app).output().unwrap();
+    let build = rnx_command().arg("build").current_dir(&app).output().unwrap();
     assert!(build.status.success(), "build failed: {}", String::from_utf8_lossy(&build.stderr));
 
     let bridge = generated_text(&app, "src/lib.rs", "rnx_future_probe_json_echo");
@@ -216,7 +224,7 @@ fn rust_async_fns_lift_string_arguments_into_promises() {
     assert!(bridge.contains("rnx_future_probe_checked_echo"), "{bridge}");
 
     for backend in ["cranelift", "llvm"] {
-        let output = Command::new(rnx)
+        let output = rnx_command()
             .args(["run", "--backend", backend])
             .arg(app.join("src/main.rnx"))
             .current_dir(&app)
@@ -264,13 +272,12 @@ fn unused_rust_import_does_not_bind_a_missing_foreign_symbol() {
         "export default {\n    project: { name: \"async-unused-app\", version: \"0.1.0\" },\n    entries: { main: \"src/main.rnx\" },\n    permissions: [\"term:write\", \"c-ffi:rnx_rust_bridge\", \"raw-pointers\"],\n    dependencies: { probe: { rust: { path: \"crate\" }, package: \"async_unused_dep\", \"async\": \"promise\" } }\n}\n",
     );
     write(&app.join("src/main.rnx"), UNUSED_MAIN);
-    let rnx = env!("CARGO_BIN_EXE_rnx");
-    let lock = Command::new(rnx).arg("lock").current_dir(&app).output().unwrap();
+    let lock = rnx_command().arg("lock").current_dir(&app).output().unwrap();
     assert!(lock.status.success(), "lock failed: {}", String::from_utf8_lossy(&lock.stderr));
 
     let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/probe.rnx")).unwrap();
     assert!(wrapper.contains("rustUnusedSix("), "{wrapper}");
-    let build = Command::new(rnx).arg("build").current_dir(&app).output().unwrap();
+    let build = rnx_command().arg("build").current_dir(&app).output().unwrap();
     assert!(build.status.success(), "build failed: {}", String::from_utf8_lossy(&build.stderr));
 
     let bridge = generated_text(&app, "src/lib.rs", "rnx_future_probe_double");
@@ -278,7 +285,7 @@ fn unused_rust_import_does_not_bind_a_missing_foreign_symbol() {
     assert!(!bridge.contains("rnx_future_probe_unused_six"), "{bridge}");
 
     for backend in ["cranelift", "llvm"] {
-        let output = Command::new(rnx)
+        let output = rnx_command()
             .args(["run", "--backend", backend])
             .arg(app.join("src/main.rnx"))
             .current_dir(&app)

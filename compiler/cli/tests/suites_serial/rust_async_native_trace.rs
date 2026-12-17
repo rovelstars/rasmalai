@@ -62,19 +62,28 @@ fn generated_text(app: &Path, suffix: &str, marker: &str) -> String {
         .unwrap_or_default()
 }
 
+fn rnx_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rnx"));
+    // The non-LTO static linker resolves the runtime's panic=abort symbols,
+    // so panic=unwind bridges stay on the thin-LTO lld path in these probes.
+    command
+        .env_remove("RNX_RUST_LTO")
+        .env("RNX_RUST_LTO_MODE", "thin");
+    command
+}
+
 #[test]
 fn async_panic_appends_native_frames_and_keeps_string_reason() {
     let base = make_project("rust-async-native-trace", MAIN);
     let app = base.join("app");
-    let rnx = env!("CARGO_BIN_EXE_rnx");
-    let lock = Command::new(rnx).arg("lock").current_dir(&app).output().unwrap();
+    let lock = rnx_command().arg("lock").current_dir(&app).output().unwrap();
     assert!(lock.status.success(), "lock failed: {}", String::from_utf8_lossy(&lock.stderr));
 
     let wrapper = std::fs::read_to_string(app.join(".rnx-cache/rust-bridge/wrappers/probe.rnx")).unwrap();
     assert!(wrapper.contains("let done = (payload: Any, flag: Int, error: Int): Void =>"), "{wrapper}");
     assert!(wrapper.contains("settle.rejectForeign(payload as String, error)"), "{wrapper}");
 
-    let build = Command::new(rnx).arg("build").current_dir(&app).output().unwrap();
+    let build = rnx_command().arg("build").current_dir(&app).output().unwrap();
     assert!(build.status.success(), "build failed: {}", String::from_utf8_lossy(&build.stderr));
 
     let bridge = generated_text(&app, "src/lib.rs", "(*out).error = rnx_ingest_panic");
@@ -83,7 +92,7 @@ fn async_panic_appends_native_frames_and_keeps_string_reason() {
     assert!(bridge.contains("Backtrace::force_capture()"), "{bridge}");
 
     for backend in ["cranelift", "llvm"] {
-        let output = Command::new(rnx)
+        let output = rnx_command()
             .args(["run", "--backend", backend])
             .arg(app.join("src/main.rnx"))
             .current_dir(&app)
@@ -113,14 +122,13 @@ fn async_panic_appends_native_frames_and_keeps_string_reason() {
 fn caught_rust_panic_keeps_the_original_string_reason() {
     let base = make_project("rust-async-native-trace-caught", CAUGHT_MAIN);
     let app = base.join("app");
-    let rnx = env!("CARGO_BIN_EXE_rnx");
-    let lock = Command::new(rnx).arg("lock").current_dir(&app).output().unwrap();
+    let lock = rnx_command().arg("lock").current_dir(&app).output().unwrap();
     assert!(lock.status.success(), "lock failed: {}", String::from_utf8_lossy(&lock.stderr));
-    let build = Command::new(rnx).arg("build").current_dir(&app).output().unwrap();
+    let build = rnx_command().arg("build").current_dir(&app).output().unwrap();
     assert!(build.status.success(), "build failed: {}", String::from_utf8_lossy(&build.stderr));
 
     for backend in ["cranelift", "llvm"] {
-        let output = Command::new(rnx)
+        let output = rnx_command()
             .args(["run", "--backend", backend])
             .arg(app.join("src/main.rnx"))
             .current_dir(&app)

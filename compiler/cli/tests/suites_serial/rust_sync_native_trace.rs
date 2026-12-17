@@ -45,7 +45,11 @@ fn command(app: &Path, native_trace: bool) -> Command {
     if native_trace {
         cmd.env("RNX_NATIVE_TRACE", "1");
     }
-    cmd.current_dir(app);
+    // The non-LTO static linker resolves the runtime's panic=abort symbols,
+    // so panic=unwind bridges stay on the thin-LTO lld path in these probes.
+    cmd.current_dir(app)
+        .env_remove("RNX_RUST_LTO")
+        .env("RNX_RUST_LTO_MODE", "thin");
     cmd
 }
 

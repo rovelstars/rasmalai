@@ -555,7 +555,15 @@ pub(crate) fn resolve_lock_version(
 }
 
 fn dependency_pin(name: &str, version: &str) -> String {
-    format!("{} = {{ version = {} }}", toml_key(name), toml_string(version))
+    // Inferred externals are already compiled as transitive dependencies of
+    // the declared requests. Keep them feature-neutral so adding a direct
+    // reference does not unify extra default features and force Cargo to
+    // rebuild the whole graph between projects.
+    format!(
+        "{} = {{ version = {}, default-features = false }}",
+        toml_key(name),
+        toml_string(version)
+    )
 }
 
 pub(crate) fn merge_dependencies(manifest: &str, extra: &BTreeMap<String, String>) -> String {
@@ -1656,7 +1664,12 @@ version = "2.0.0"
         .collect();
         let merged = merge_dependencies(manifest, &extra);
         assert_eq!(merged.matches("[dependencies]").count(), 1);
-        assert!(merged.contains("bitflags = { version = \"2.13.2\" }\ndpi = { version = \"0.1.2\" }\nwinit = \"0.30\"\n"), "{merged}");
+        assert!(
+            merged.contains(
+                "bitflags = { version = \"2.13.2\", default-features = false }\ndpi = { version = \"0.1.2\", default-features = false }\nwinit = \"0.30\"\n"
+            ),
+            "{merged}"
+        );
         assert!(merged.contains("[profile.dev]\npanic = \"abort\"\n"), "{merged}");
         assert_eq!(merge_dependencies(manifest, &BTreeMap::new()), manifest);
     }

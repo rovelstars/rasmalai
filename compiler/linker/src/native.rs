@@ -971,7 +971,21 @@ fn static_link_inner(
                     )));
                 }
                 None => {
-                    let path = find_shlib_in(&opts.lib_dirs, sysroot, &opts.target, lib)?;
+                    let path = match find_shlib_in(&opts.lib_dirs, sysroot, &opts.target, lib) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            if let Some(path) = find_static_archive_in(&opts.lib_dirs, lib) {
+                                if seen_files.insert(path.display().to_string()) {
+                                    archives.extend(tphase!(
+                                        "link-archread",
+                                        load_archive_path_in(sysroot, &opts.target, family, &path)?
+                                    ));
+                                }
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    };
                     if !shared.early.iter().any(|l| l.path == path) {
                         shared.early.push(tphase!("link-dynparse", parse_dyn_lib(&path)?));
                     }
@@ -2161,6 +2175,16 @@ fn find_shlib_in(lib_dirs: &[PathBuf], sysroot: &Sysroot, triple: &str, name: &s
     )))
 }
 
+fn find_static_archive_in(lib_dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    for dir in lib_dirs {
+        let path = dir.join(format!("lib{name}.a"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
 pub fn native_link_dynamic(
     objects: &[LinkInput],
     output: &Path,
@@ -2913,5 +2937,21 @@ mod pack_link_tests {
         let mut archives: Vec<ArchiveInput<'_>> = Vec::new();
         push_builtins(&mut archives, &sysroot, triple, Family::Gnu, true, Some(&link)).unwrap();
         assert!(archives.is_empty());
+    }
+
+    #[test]
+    fn static_archive_lookup_finds_build_script_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let archive = out.join("libmozjpeg62.a");
+        std::fs::write(&archive, b"archive").unwrap();
+        assert_eq!(
+            find_static_archive_in(&[empty.clone(), out], "mozjpeg62"),
+            Some(archive)
+        );
+        assert_eq!(find_static_archive_in(&[empty], "mozjpeg62"), None);
     }
 }

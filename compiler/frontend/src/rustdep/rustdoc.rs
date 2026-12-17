@@ -3892,9 +3892,7 @@ fn bridge_worker_count(jobs: usize, module_count: usize) -> usize {
     if jobs <= 1 || module_count < 2 {
         return 1;
     }
-    // Each worker clones a module's items and builds its lowered module;
-    // four concurrent workers bound that peak to a few hundred MiB.
-    jobs.min(4).max(1)
+    jobs.min(module_count).max(1)
 }
 
 #[allow(clippy::too_many_arguments)]

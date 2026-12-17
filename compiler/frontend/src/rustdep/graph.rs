@@ -92,36 +92,24 @@ pub fn decode_opaque_methods(text: &str) -> OpaqueMethods {
 
 pub(crate) fn canonical_lock_digest(_key: &str, lock_bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(lock_bytes);
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_ref();
-    while let Some(at) = rest.find("rnx_bridge_") {
-        out.push_str(&rest[..at]);
-        rest = &rest[at + "rnx_bridge_".len()..];
-        let run = rest.bytes().take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)).count();
-        if run >= 16 {
-            out.push_str("rnx_bridge");
-            rest = &rest[run..];
-        } else {
-            out.push_str("rnx_bridge_");
-        }
-    }
-    out.push_str(rest);
-    let text = out;
     let mut canonical = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("0.0.0-") {
-        let tail = &rest[at + "0.0.0-".len()..];
-        let run = tail.bytes().take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)).count();
-        if run >= 16 {
-            canonical.push_str(&rest[..at]);
-            canonical.push_str("0.0.0");
-            rest = &tail[run..];
-        } else {
-            canonical.push_str(&rest[..at + "0.0.0-".len()]);
-            rest = tail;
+    let mut blocks = text.split("[[package]]");
+    canonical.push_str(blocks.next().unwrap_or(""));
+    for block in blocks {
+        let name = block
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("name = "))
+            .map(|value| value.trim().trim_matches('"'))
+            .unwrap_or_default();
+        let is_bridge_root = name.starts_with("rnx_bridge_")
+            && name
+                .strip_prefix("rnx_bridge_")
+                .is_some_and(|key| key.len() >= 16 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        if !is_bridge_root {
+            canonical.push_str("[[package]]");
+            canonical.push_str(block);
         }
     }
-    canonical.push_str(rest);
     format!("sha256:{}", Sha256::hexdigest(canonical.as_bytes()))
 }
 
@@ -1046,6 +1034,16 @@ mod tests {
         assert_eq!(
             canonical_lock_digest("0123456789abcdef0123", tagged_a),
             canonical_lock_digest("0123456789abcdef0123", untagged)
+        );
+    }
+
+    #[test]
+    fn lock_digest_ignores_bridge_root_dependency_list() {
+        let lock = b"version = 4\n\n[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0-bbbbbbbbbbbbbbbbbbbb\"\ndependencies = [\n \"winit\",\n]\n\n[[package]]\nname = \"winit\"\nversion = \"0.30.0\"\n";
+        let other = b"version = 4\n\n[[package]]\nname = \"rnx_bridge_0123456789abcdef0123\"\nversion = \"0.0.0-aaaaaaaaaaaaaaaaaaaa\"\ndependencies = [\n \"dpi\",\n \"wgpu-types\",\n \"winit\",\n]\n\n[[package]]\nname = \"winit\"\nversion = \"0.30.0\"\n";
+        assert_eq!(
+            canonical_lock_digest("0123456789abcdef0123", lock),
+            canonical_lock_digest("0123456789abcdef0123", other)
         );
     }
 }
