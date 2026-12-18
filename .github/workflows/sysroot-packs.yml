@@ -29,7 +29,7 @@ on:
         description: Which pack leg to run
         type: choice
         default: all
-        options: [all, musl, uefi, wasi, consume]
+        options: [all, musl, uefi, wasi, none, consume]
 
 permissions:
   contents: read
@@ -296,6 +296,105 @@ jobs:
           pack: ${{ runner.temp }}/uefi-pack
         run: ./target/release/rnx sysroot publish "$pack"
 
+  none:
+    name: x86_64-unknown-none
+    if: github.event_name != 'workflow_dispatch' || inputs.leg == 'all' || inputs.leg == 'none'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Reclaim runner disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get clean
+          df -h /
+
+      - name: Install LLVM 23 and QEMU
+        run: |
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 23
+          sudo apt-get install -y llvm-23 llvm-23-dev libpolly-23-dev lld-23 qemu-system-x86
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sysroot-packs-none
+
+      - name: Build the release compiler
+        run: cargo build --release -p cli
+
+      - name: Build the freestanding runtime archive
+        run: |
+          cargo build \
+            --manifest-path compiler/runtime/bundle/Cargo.toml \
+            --target x86_64-unknown-none \
+            --profile release \
+            --features native-bundle,freestanding \
+            --config 'profile.release.opt-level=3' \
+            --config 'profile.release.codegen-units=1' \
+            --config 'profile.release.panic="abort"'
+
+      - name: Build, install, and boot the freestanding pack
+        env:
+          RNX_CACHE_HOME: ${{ runner.temp }}/rnx-cache-none
+        run: |
+          set -euo pipefail
+          triple=x86_64-unknown-none
+          archive=compiler/runtime/bundle/target/$triple/release/libruntime_native.a
+          [ -f "$archive" ] || { echo "no runtime archive at $archive"; exit 1; }
+
+          pack="$RUNNER_TEMP/none-pack"
+          ./target/release/rnx sysroot build "$triple" \
+            --runtime "$archive" \
+            --out "$pack" \
+            --force
+          ./target/release/rnx sysroot add --local "$pack"
+          ./target/release/rnx sysroot verify "$triple"
+
+          project="$RUNNER_TEMP/none-project"
+          rm -rf "$project"
+          mkdir -p "$project/src"
+          cat > "$project/Project.config" <<'EOF'
+          export default {
+              project: { name: "none-hello", version: "0.1.0", targets: ["x86_64-unknown-none"] }
+          }
+          EOF
+          cat > "$project/src/main.rnx" <<'EOF'
+          fn Main(): Int {
+              return 0;
+          }
+          EOF
+          out="$(./target/release/rnx --no-color build --release --target "$triple" "$project/src/main.rnx")"
+          app="$(printf '%s\n' "$out" | sed -n 's/^artifact: //p' | tail -1 | sed 's/ (fresh)$//')"
+          [ -n "$app" ] && [ -f "$app" ] || { echo "no freestanding ELF emitted"; printf '%s\n' "$out"; exit 1; }
+
+          serial="$RUNNER_TEMP/none-serial.log"
+          set +e
+          timeout 30 qemu-system-x86_64 -machine pc -display none -serial file:"$serial" -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel "$app"
+          qemu_rc=$?
+          set -e
+          cat "$serial" || true
+          [ "$qemu_rc" -eq 1 ] || { echo "expected QEMU debug-exit 1, got $qemu_rc"; exit 1; }
+          grep -q "rnx-fs: main -> 00000000" "$serial" || {
+            echo "the freestanding image did not print its return trace"
+            cat "$serial" || true
+            exit 1
+          }
+          echo "booted $app"
+
+      - name: Push the freestanding pack
+        if: github.event_name != 'pull_request'
+        env:
+          pack: ${{ runner.temp }}/none-pack
+        run: ./target/release/rnx sysroot publish "$pack"
+
   wasi:
     name: wasm32-unknown-wasi
     if: github.event_name != 'workflow_dispatch' || inputs.leg == 'all' || inputs.leg == 'wasi'
@@ -400,7 +499,7 @@ jobs:
   consume:
     name: pull from GHCR
     if: always() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.leg == 'all' || inputs.leg == 'consume')
-    needs: [musl, uefi, wasi]
+    needs: [musl, uefi, wasi, none]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -428,7 +527,7 @@ jobs:
           RNX_CACHE_HOME: ${{ runner.temp }}/rnx-cache-consume
         run: |
           set -euo pipefail
-          for triple in x86_64-unknown-linux-musl x86_64-unknown-uefi wasm32-unknown-wasi; do
+          for triple in x86_64-unknown-linux-musl x86_64-unknown-uefi wasm32-unknown-wasi x86_64-unknown-none; do
             ./target/release/rnx sysroot add "$triple"
             ./target/release/rnx sysroot verify "$triple"
           done
