@@ -94,6 +94,7 @@ impl<'x> Lower<'x> {
                         f.is_unsafe,
                         None,
                         &f.type_params,
+                        &f.attrs,
                     ));
                     if f.access == A::Access::Export && !f.is_macro {
                         self.out.functions[id].is_pub = true;
@@ -143,6 +144,7 @@ impl<'x> Lower<'x> {
                                     f.is_unsafe,
                                     Some(name.to_string()),
                                     &f.type_params,
+                                    &f.attrs,
                                 ));
                                 self.out.fn_index.insert(Arc::from(q.as_str()), id);
                                 self.ret_tys.insert(
@@ -208,6 +210,7 @@ impl<'x> Lower<'x> {
                                     false,
                                     Some(name.to_string()),
                                     &[] as &[String],
+                                    &[],
                                 ));
                                 self.out.fn_index.insert(Arc::from(q.as_str()), id);
                                 if let Err(d) = self.record_params(&q, params) {
@@ -226,6 +229,7 @@ impl<'x> Lower<'x> {
                                     false,
                                     Some(name.to_string()),
                                     &[] as &[String],
+                                    &[],
                                 );
                                 f.ret = LirType::Void;
                                 self.out.functions.push(f);
@@ -244,6 +248,7 @@ impl<'x> Lower<'x> {
                                     false,
                                     Some(name.to_string()),
                                     &[] as &[String],
+                                    &[],
                                 ));
                                 self.out.fn_index.insert(Arc::from(q), id);
                             }
@@ -382,6 +387,7 @@ impl<'x> Lower<'x> {
                 f.is_unsafe,
                 None,
                 &all_tparams,
+                &f.attrs,
             );
             shell_fn.locals.insert(0, target_ty.clone());
             shell_fn.params = Arc::from(

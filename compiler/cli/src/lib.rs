@@ -1204,7 +1204,7 @@ mod run_lir_cache {
     use std::sync::Arc;
 
     const MAGIC: &[u8; 8] = b"RNXLIR01";
-    const FORMAT_VERSION: u32 = 1;
+    const FORMAT_VERSION: u32 = 2;
     const MAX_ENTRIES: usize = 1 << 20;
     const MAX_BLOB: usize = 256 << 20;
     const MAX_TYPE_DEPTH: usize = 64;
@@ -2776,6 +2776,7 @@ mod run_lir_cache {
         put_bool(out, f.method_self);
         put_bool(out, f.is_pub);
         put_bool(out, f.is_closure);
+        put_strs(out, &f.target_features);
         put_tys(out, &f.locals);
         put_count(out, f.blocks.len());
         for b in &f.blocks {
@@ -2797,6 +2798,7 @@ mod run_lir_cache {
         let method_self = c.boolv()?;
         let is_pub = c.boolv()?;
         let is_closure = c.boolv()?;
+        let target_features: Arc<[_]> = c.strs()?.into_iter().map(Arc::from).collect();
         let locals = c.tys()?;
         let nb = c.count()?;
         let mut blocks = Vec::with_capacity(nb.min(64));
@@ -2819,6 +2821,7 @@ mod run_lir_cache {
             method_self,
             is_pub,
             is_closure,
+            target_features,
             locals,
             blocks,
         })
@@ -3524,6 +3527,7 @@ mod run_lir_cache {
                 method_self: true,
                 is_pub: true,
                 is_closure: true,
+                target_features: Arc::from(Vec::new()),
                 locals: all_tys(),
                 blocks: vec![
                     Block { instrs, term: switch },

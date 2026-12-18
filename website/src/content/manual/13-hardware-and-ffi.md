@@ -239,6 +239,38 @@ fn cpuid7Ebx(): Int {
 
 Instruction calls execute only through the LLVM backend, which lowers them to inline assembly. The Cranelift backend and the interpreter diagnose them with `E108` instead, so code that uses this tier needs LLVM. RISC-V has no instruction-call catalog yet, because there is no RISC-V backend to lower one to.
 
+### Per-function CPU features
+
+A function can ask for CPU features beyond the baseline of the build target with `#[TargetFeature(...)]`. Each argument is a feature name as a string, such as `"avx2"` or `"fma"`, and several arguments enable several features for that one function. The names are validated for the target architecture before lowering. An unknown name fails with `E108` and the diagnostic names the feature. In the LLVM backend the attribute becomes a target-features setting on the function, so instructions that need those features (for example the `ymm` registers in the second tier above) compile inside that function while the rest of the program stays at the baseline level. That is the usual reason to use it: a baseline build rejects `ymm` operands, and the attributed function compiles.
+
+Execution splits by backend. The Cranelift backend rejects a function that carries the attribute with `E108`, so attributed code needs LLVM. The interpreter ignores the attribute for ordinary code and runs the function as written. Tier-2 assembly is still diagnosed with `E108` there, because the interpreter does not execute instruction calls at all.
+
+The attribute changes what the compiler may emit. It does not check the machine the program runs on, and it inserts no runtime dispatch. Calling an attributed function on a machine without the feature faults, so guard the call yourself. `CPU.tier()` reports the running machine (see [Macros and Comptime](/manual/19-macros-and-comptime)): on x86_64, tier 2 is the x86-64-v3 class, which includes AVX2. Check the tier first, then call:
+
+<!-- rnx-example: fragment freestanding x86_64 code; it needs a none target with the hardware capability, so the standalone checker does not run it -->
+```rnx
+import { X86Asm, Reg } from "@std/hardware/asm/x86_64";
+
+#[TargetFeature("avx2")]
+fn addVectorBytes(): Int {
+    unsafe {
+        X86Asm.vmovdqu(Reg.Ymm0, Reg.Ymm1);
+        X86Asm.vpaddb(Reg.Ymm0, Reg.Ymm0, Reg.Ymm0);
+        X86Asm.mov(Reg.Rax, 41);
+        return X86Asm.read(Reg.Rax);
+    }
+}
+
+fn Main(): Int {
+    if CPU.tier() < 2 {
+        return 0;
+    }
+    return addVectorBytes();
+}
+```
+
+When every function needs the feature, a per-function attribute on each one is the wrong tool. Put the feature in the target descriptor instead. The descriptor's CPU features set `Target.level` for the whole build, and every function compiles with them from the start.
+
 ## Shipping C-compatible libraries
 
 The reverse direction, calling Rasmalai from C, is `rnx build --lib`. It compiles the manifest's C surface to a static archive plus a `<basename>.h` header, instead of an executable. Normal builds never provide C symbols.

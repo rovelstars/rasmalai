@@ -23,6 +23,7 @@ fn tiny_module() -> lir::instr::Module {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: Vec::new(),
             blocks: vec![Block { instrs: Vec::new(), term: Terminator::Ret(Vec::new()) }],
         });
@@ -232,6 +233,7 @@ fn named_module(names: &[&str]) -> lir::instr::Module {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: Vec::new(),
             blocks: vec![Block { instrs: Vec::new(), term: Terminator::Ret(Vec::new()) }],
         });

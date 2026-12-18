@@ -2409,6 +2409,7 @@ mod arc_fast_path_tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::Obj("C".into()), LirType::I64, LirType::I64],
             blocks: vec![Block {
                 instrs: vec![
@@ -2473,6 +2474,7 @@ mod arc_fast_path_tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::Any, LirType::I64],
             blocks: vec![Block {
                 instrs: vec![

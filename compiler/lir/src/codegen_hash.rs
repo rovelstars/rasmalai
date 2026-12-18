@@ -1096,6 +1096,10 @@ impl H {
         self.bool(f.method_self);
         self.bool(f.is_pub);
         self.bool(f.is_closure);
+        self.usize_(f.target_features.len());
+        for feature in &*f.target_features {
+            self.str(feature);
+        }
         self.usize_(f.locals.len());
         for t in &f.locals {
             self.ty(t);
@@ -1282,6 +1286,10 @@ pub fn module_salt(m: &Module) -> String {
         }
         h.ty(&f.ret);
         h.bool(f.is_closure);
+        h.usize_(f.target_features.len());
+        for feature in &*f.target_features {
+            h.str(feature);
+        }
     }
     h.usize_(m.classes.len());
     for c in &m.classes {
@@ -1357,6 +1365,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: Vec::new(),
             blocks: vec![Block {
                 instrs: Vec::new(),
@@ -1394,6 +1403,9 @@ mod tests {
         assert_ne!(base, fn_hash(&f));
         let mut f = one_fn();
         f.throws = true;
+        assert_ne!(base, fn_hash(&f));
+        let mut f = one_fn();
+        f.target_features = std::sync::Arc::from(vec![std::sync::Arc::from("avx2")]);
         assert_ne!(base, fn_hash(&f));
     }
 

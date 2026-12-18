@@ -964,6 +964,7 @@ fn verify_rejects_spanless_unreachable() {
         method_self: false,
         is_pub: false,
         is_closure: false,
+        target_features: std::sync::Arc::from(Vec::new()),
         locals: vec![],
         blocks: vec![Block {
             instrs: vec![],
@@ -976,6 +977,16 @@ fn verify_rejects_spanless_unreachable() {
     };
     let diags = verify::verify(&m);
     assert!(diags.iter().any(|d| d.code == diagnostics::Code::E108));
+}
+
+#[test]
+fn target_feature_attrs_accumulate_in_order() {
+    let m = compile(
+        "#[TargetFeature(\"avx2\", \"fma\")]\n#[TargetFeature(\"bmi2\")]\nfn F(): Int { return 1 }",
+    );
+    let f = m.functions.iter().find(|f| &*f.name == "F").expect("F");
+    let got: Vec<&str> = f.target_features.iter().map(|s| &**s).collect();
+    assert_eq!(got, vec!["avx2", "fma", "bmi2"]);
 }
 
 #[test]

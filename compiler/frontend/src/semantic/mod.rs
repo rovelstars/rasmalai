@@ -1004,6 +1004,7 @@ fn run_scope_check_with<'m>(
         let file = decl_file(files, decl.span);
         match &decl.node {
             Decl::Fn(f) => {
+                checker.check_target_feature_attrs(&f.attrs);
                 check_returns_for_fn(&mut checker, &f.params, &f.ret, &f.body, false, f.is_async, decl.span);
             }
             Decl::Class { name, members, .. } | Decl::Struct { name, members, .. } => {
@@ -1029,6 +1030,7 @@ fn run_scope_check_with<'m>(
                 for m in members {
                     match &m.node {
                         ClassMember::Method(f) => {
+                            checker.check_target_feature_attrs(&f.attrs);
                             check_returns_for_fn(&mut checker, &f.params, &f.ret, &f.body, true, f.is_async, m.span);
                         }
                         ClassMember::Field(fd) => {
@@ -1072,6 +1074,15 @@ fn run_scope_check_with<'m>(
                 for m in members {
                     for p in &m.payload {
                         checker.deny_removed_ty(p, decl.span);
+                    }
+                }
+            }
+            Decl::Trait { members, .. }
+            | Decl::Interface { members, .. }
+            | Decl::Extension { members, .. } => {
+                for m in members {
+                    if let ClassMember::Method(f) = &m.node {
+                        checker.check_target_feature_attrs(&f.attrs);
                     }
                 }
             }

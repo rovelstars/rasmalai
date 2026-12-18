@@ -734,6 +734,21 @@ struct Capture {
     ret: Option<LirType>,
 }
 
+fn target_features(attrs: &[A::Attr]) -> Arc<[Arc<str>]> {
+    let mut out: Vec<Arc<str>> = Vec::new();
+    for attr in attrs {
+        if &*attr.name != "TargetFeature" {
+            continue;
+        }
+        for arg in &attr.args {
+            if let Some(s) = frontend::macros::as_str_lit(&arg.node) {
+                out.push(Arc::from(s.as_str()));
+            }
+        }
+    }
+    Arc::from(out)
+}
+
 fn closure_function(out: &Module, p: &PendingClosure) -> Function {
     let mut params: Vec<LirType> = p
         .params
@@ -768,6 +783,7 @@ fn closure_function(out: &Module, p: &PendingClosure) -> Function {
         method_self: false,
         is_pub: false,
         is_closure: false,
+        target_features: Arc::from(Vec::<Arc<str>>::new()),
         locals: params,
         blocks: vec![],
     }
@@ -782,6 +798,7 @@ fn shell(
     is_unsafe: bool,
     self_class: Option<String>,
     fn_tparams: &[impl AsRef<str>],
+    attrs: &[A::Attr],
 ) -> Function {
     let mut locals = Vec::new();
     let mut lparams = Vec::new();
@@ -817,6 +834,7 @@ fn shell(
         method_self,
         is_pub: false,
         is_closure: false,
+        target_features: target_features(attrs),
         locals,
         blocks: vec![],
     }
@@ -1737,6 +1755,7 @@ impl<'x> Lower<'x> {
                 method_self: false,
                 is_pub: false,
                 is_closure: false,
+                target_features: Arc::from(Vec::<Arc<str>>::new()),
                 locals,
                 blocks: vec![crate::instr::Block {
                     instrs,
@@ -1845,6 +1864,7 @@ impl<'x> Lower<'x> {
                 method_self: false,
                 is_pub: false,
                 is_closure: false,
+                target_features: Arc::from(Vec::<Arc<str>>::new()),
                 locals,
                 blocks,
             });
@@ -1915,6 +1935,7 @@ impl<'x> Lower<'x> {
                 method_self: false,
                 is_pub: false,
                 is_closure: false,
+                target_features: Arc::from(Vec::<Arc<str>>::new()),
                 locals,
                 blocks: vec![body],
             });
@@ -2279,6 +2300,7 @@ fn empty_function() -> Function {
         method_self: false,
         is_pub: false,
         is_closure: false,
+        target_features: Arc::from(Vec::<Arc<str>>::new()),
         locals: Vec::new(),
         blocks: Vec::new(),
     }

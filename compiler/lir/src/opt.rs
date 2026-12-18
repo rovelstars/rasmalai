@@ -1354,6 +1354,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::I64; 8],
             blocks: vec![
                 Block {
@@ -1491,6 +1492,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::I64; 8],
             blocks: vec![Block {
                 instrs: vec![
@@ -1602,6 +1604,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::I64; 20],
             blocks: vec![Block {
                 instrs,
@@ -1630,6 +1633,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::F64(FloatKind::Fast); 9],
             blocks: vec![Block {
                 instrs: vec![
@@ -1695,6 +1699,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::F64(FloatKind::Fast); 9],
             blocks: vec![Block {
                 instrs: vec![
@@ -1785,6 +1790,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::F64(FloatKind::Fast); 7],
             blocks: vec![
                 Block {
@@ -1879,6 +1885,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::Bool, LirType::I64, LirType::I64],
             blocks: vec![
                 Block {
@@ -1946,6 +1953,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::I64; 8],
             blocks,
         }
@@ -2167,7 +2175,7 @@ mod tests {
 }
 
 pub fn is_inline_candidate(func: &Function) -> bool {
-    if func.throws {
+    if func.throws || !func.target_features.is_empty() {
         return false;
     }
     let mut count = 0;
@@ -3694,6 +3702,7 @@ mod dce_tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: Vec::new(),
             blocks: vec![Block {
                 instrs,
@@ -3777,6 +3786,7 @@ mod dce_tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::Obj("K".into())],
             blocks: vec![Block {
                 instrs: vec![
@@ -4003,6 +4013,7 @@ mod single_exit_tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::I64, LirType::I64],
             blocks: Vec::new(),
         };
@@ -4120,6 +4131,7 @@ mod rpo_tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: Vec::new(),
             blocks: vec![
                 block(Terminator::Br(2)),
@@ -4150,6 +4162,7 @@ mod rpo_tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: Vec::new(),
             blocks: vec![
                 block(Terminator::Br(1)),

@@ -204,6 +204,7 @@ const KNOWN_ATTRS: &[&str] = &[
     "Monomorph",
     "RustSpecialization",
     "Target",
+    "TargetFeature",
     "Deprecated",
     "MustUse",
     "InferFrom",

@@ -595,6 +595,12 @@ impl Jit {
             } else {
                 user_linkage
             };
+            if !f.target_features.is_empty() {
+                return Err(Diagnostic::new(
+                    Code::E108,
+                    "`#[TargetFeature]` requires the LLVM backend",
+                ));
+            }
             if linkage != Linkage::Import {
                 check_supported(lir, f)?;
             }
@@ -2304,6 +2310,12 @@ impl Jit {
 }
 
 pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Diagnostic> {
+    if !f.target_features.is_empty() {
+        return Err(Diagnostic::new(
+            Code::E108,
+            "`#[TargetFeature]` requires the LLVM backend",
+        ));
+    }
     let bad = |what: &str| Diagnostic::new(Code::E108, format!("jit subset: {what} in `{}`", f.name));
     for t in f.params.iter().chain(f.locals.iter()) {
         if !matches!(t, LirType::I64 | LirType::U64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::F32(_) | LirType::Null | LirType::Obj(_) | LirType::GenRef(_) | LirType::Pointer(_) | LirType::Pool | LirType::Vec4f | LirType::Vec4i | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Any | LirType::Closure | LirType::Tuple(_) | LirType::Range | LirType::Error) {

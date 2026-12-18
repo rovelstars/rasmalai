@@ -65,3 +65,4 @@ mod generic_conformance;
 mod generics_extensions_bits;
 mod git_vendor;
 mod target_cfg_e2e;
+mod target_feature_e2e;

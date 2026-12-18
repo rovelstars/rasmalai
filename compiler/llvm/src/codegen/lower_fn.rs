@@ -21,6 +21,19 @@ fn rodata_section(index: usize) -> String {
     }
 }
 
+fn target_features_value(f: &Function) -> Option<String> {
+    if f.target_features.is_empty() {
+        return None;
+    }
+    Some(
+        f.target_features
+            .iter()
+            .map(|feat| format!("+{feat}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
 pub(super) fn build_module<'ctx>(
     context: &'ctx Context,
     lir: &Module,
@@ -116,6 +129,10 @@ pub(super) fn build_module_subset<'ctx>(
         fv.add_attribute(inkwell::attributes::AttributeLoc::Function, contract);
         let no_tco = context.create_string_attribute("disable-tail-calls", "true");
         fv.add_attribute(inkwell::attributes::AttributeLoc::Function, no_tco);
+        if let Some(value) = target_features_value(f) {
+            let feats = context.create_string_attribute("target-features", &value);
+            fv.add_attribute(inkwell::attributes::AttributeLoc::Function, feats);
+        }
         if release {
             fv.set_section(Some(&text_section(&f.name)));
         }
@@ -136,6 +153,10 @@ pub(super) fn build_module_subset<'ctx>(
                 if let Some(cpu_name) = cpu {
                     let tier = context.create_string_attribute("target-cpu", cpu_name);
                     vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, tier);
+                }
+                if let Some(value) = target_features_value(f) {
+                    let feats = context.create_string_attribute("target-features", &value);
+                    vfv.add_attribute(inkwell::attributes::AttributeLoc::Function, feats);
                 }
                 let noinline = context.create_enum_attribute(
                     inkwell::attributes::Attribute::get_named_enum_kind_id("noinline"),

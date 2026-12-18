@@ -870,6 +870,7 @@ pub struct Function {
     pub method_self: bool,
     pub is_pub: bool,
     pub is_closure: bool,
+    pub target_features: Arc<[Arc<str>]>,
     pub locals: Vec<LirType>,
     pub blocks: Vec<Block>,
 }

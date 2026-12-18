@@ -124,7 +124,14 @@ fn const_imm(lir: &Module, fname: &str, mut local: Local) -> Option<i64> {
     None
 }
 
-fn load_as<'ctx>(cx: &mut FnCx<'ctx>, src: Local, t: Ty) -> Result<BasicValueEnum<'ctx>, Diagnostic> {
+fn has_ymm_feature(lir: &Module, fname: &str) -> bool {
+    let Some(f) = lir.fn_index.get(fname).and_then(|i| lir.functions.get(*i)) else {
+        return false;
+    };
+    f.target_features.iter().any(|feat| feat.starts_with("avx"))
+}
+
+fn load_as<'ctx>(cx: &mut FnCx<'ctx>, src: Local, t: Ty, ymm_ok: bool) -> Result<BasicValueEnum<'ctx>, Diagnostic> {
     match t {
         Ty::I64 => Ok(load(cx, src)?.into()),
         Ty::I32 => Ok(cx
@@ -161,10 +168,54 @@ fn load_as<'ctx>(cx: &mut FnCx<'ctx>, src: Local, t: Ty) -> Result<BasicValueEnu
                     .into())
             }
         }
-        Ty::Vec256 => Err(Diagnostic::new(
-            Code::E108,
-            "inline asm: ymm register operands need a 256-bit local, which LIR vector locals (128-bit) cannot hold; use xmm operands or wait for a 256-bit vector type",
-        )),
+        Ty::Vec256 => {
+            if !ymm_ok {
+                return Err(Diagnostic::new(
+                    Code::E108,
+                    "inline asm: ymm register operands need a 256-bit local, which LIR vector locals (128-bit) cannot hold; use xmm operands or wait for a 256-bit vector type",
+                ));
+            }
+            if matches!(
+                cx.ftypes.get(src as usize),
+                Some(LirType::Vec4f) | Some(LirType::Vec4i)
+            ) {
+                let v = load_vec(cx, src)?;
+                let low = cx
+                    .builder
+                    .build_bit_cast(v, cx.context.i8_type().vec_type(16), "asmv")
+                    .map_err(err)?
+                    .into_vector_value();
+                let mut wide = cx.context.i8_type().vec_type(32).const_zero();
+                for i in 0..16u64 {
+                    let idx = cx.context.i32_type().const_int(i, false);
+                    let elem = cx
+                        .builder
+                        .build_extract_element(low, idx, "asmlo")
+                        .map_err(err)?;
+                    wide = cx
+                        .builder
+                        .build_insert_element(wide, elem, idx, "asmhi")
+                        .map_err(err)?;
+                }
+                Ok(wide.into())
+            } else {
+                let bits = cx
+                    .builder
+                    .build_int_truncate(load(cx, src)?, cx.context.i8_type(), "asmb")
+                    .map_err(err)?;
+                let zero = cx.context.i8_type().vec_type(32).const_zero();
+                let one = cx
+                    .builder
+                    .build_insert_element(zero, bits, cx.context.i32_type().const_int(0, false), "asm1")
+                    .map_err(err)?;
+                let mask = cx.context.i32_type().vec_type(32).const_zero();
+                Ok(cx
+                    .builder
+                    .build_shuffle_vector(one, one, mask, "asmsp")
+                    .map_err(err)?
+                    .into())
+            }
+        }
     }
 }
 
@@ -179,6 +230,7 @@ pub(super) fn lower_asm(
     };
     let arch = &*data.arch;
     let mnemonic = &*data.mnemonic;
+    let ymm_ok = has_ymm_feature(lir, fname);
     let is_cpuid = arch == "x86_64" && mnemonic == "cpuid";
     let template_raw: String = if is_cpuid {
         "cpuid".to_string()
@@ -276,7 +328,7 @@ pub(super) fn lower_asm(
                 llvm_num.push(out_pos);
                 out_pos += 1;
                 n_in += 1;
-                let v = load_as(cx, *src, ty)?;
+                let v = load_as(cx, *src, ty, ymm_ok)?;
                 in_tys.push(ty_of(cx, ty));
                 in_args.push(v.into());
             }
@@ -387,10 +439,52 @@ pub(super) fn lower_asm(
                 }
             },
             Ty::Vec256 => {
-                return Err(Diagnostic::new(
-                    Code::E108,
-                    "inline asm: ymm register output needs a 256-bit local, which LIR vector locals (128-bit) cannot hold",
-                ))
+                if !ymm_ok {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "inline asm: ymm register output needs a 256-bit local, which LIR vector locals (128-bit) cannot hold",
+                    ));
+                }
+                match cx.ftypes.get(o.dst as usize) {
+                    Some(LirType::Vec4i) | Some(LirType::Vec4f) => {
+                        let rawv = raw.into_vector_value();
+                        let mut low = cx.context.i8_type().vec_type(16).const_zero();
+                        for i in 0..16u64 {
+                            let idx = cx.context.i32_type().const_int(i, false);
+                            let elem = cx
+                                .builder
+                                .build_extract_element(rawv, idx, "asmlo")
+                                .map_err(err)?;
+                            low = cx
+                                .builder
+                                .build_insert_element(low, elem, idx, "asmc")
+                                .map_err(err)?;
+                        }
+                        let lowv: BasicValueEnum = low.into();
+                        if matches!(cx.ftypes.get(o.dst as usize), Some(LirType::Vec4i)) {
+                            cx.builder
+                                .build_bit_cast(lowv, cx.context.i32_type().vec_type(4), "asmc")
+                                .map_err(err)?
+                                .into()
+                        } else {
+                            cx.builder
+                                .build_bit_cast(lowv, cx.context.f32_type().vec_type(4), "asmc")
+                                .map_err(err)?
+                                .into()
+                        }
+                    }
+                    _ => {
+                        let v2 = cx
+                            .builder
+                            .build_bit_cast(raw, cx.context.i64_type().vec_type(4), "asmc")
+                            .map_err(err)?
+                            .into_vector_value();
+                        cx.builder
+                            .build_extract_element(v2, cx.context.i32_type().const_int(0, false), "asmlo")
+                            .map_err(err)?
+                            .into()
+                    }
+                }
             }
         };
         store(cx, o.dst, stored)?;

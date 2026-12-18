@@ -1026,6 +1026,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: Vec::new(),
             blocks: vec![Block { instrs, term }],
         }

@@ -89,6 +89,38 @@ fn int_literal_value(e: &Expr) -> Option<i128> {
     }
 }
 
+fn str_literal_value(e: &Expr) -> Option<String> {
+    let Expr::Interp(parts) = e else {
+        return None;
+    };
+    let mut text = String::new();
+    for part in parts {
+        match part {
+            InterpPart::Text(t) => text.push_str(t),
+            InterpPart::Expr(_) => return None,
+        }
+    }
+    Some(text)
+}
+
+fn target_feature_allowlist(arch: sysroot::target::Arch) -> &'static [&'static str] {
+    match arch {
+        sysroot::target::Arch::X86_64 => &[
+            "sse", "sse2", "ssse3", "sse4.1", "sse4.2", "avx", "avx2", "avx512f",
+            "avx512bw", "avx512cd", "avx512dq", "avx512vl", "avx512vbmi", "avx512vbmi2",
+            "avx512vnni", "avx512bitalg", "avx512ifma", "fma", "f16c", "bmi", "bmi2",
+            "aes", "sha", "pclmul", "vaes", "vpclmulqdq", "gfni", "popcnt", "lzcnt",
+            "movbe", "rdrand", "rdseed", "adx", "xsave", "xsaveopt", "avx512fp16",
+            "amx-tile", "amx-bf16", "amx-int8",
+        ],
+        sysroot::target::Arch::Aarch64 => &[
+            "aes", "sha2", "sha3", "sm4", "fp16", "dotprod", "sve", "sve2", "sme", "rng",
+            "lse", "crc",
+        ],
+        sysroot::target::Arch::Wasm32 => &["simd128", "relaxed-simd"],
+    }
+}
+
 fn body_return_type(ret: Option<&Type>, is_async: bool) -> Option<String> {
     let ty = ret.and_then(ty_name)?;
     if is_async {
@@ -1346,6 +1378,47 @@ impl<'a> ScopeCheck<'a> {
             );
         }
         true
+    }
+
+    pub(super) fn check_target_feature_attrs(&mut self, attrs: &[Attr]) {
+        let arch = sysroot::target::active_target().arch;
+        let allowlist = target_feature_allowlist(arch);
+        for attr in attrs {
+            if &*attr.name != "TargetFeature" {
+                continue;
+            }
+            if attr.args.is_empty() {
+                self.diags.push(
+                    Diagnostic::new(Code::E108, "`#[TargetFeature]` needs at least one feature name")
+                        .with_span(self.span(attr.span)),
+                );
+                continue;
+            }
+            for arg in &attr.args {
+                match str_literal_value(&arg.node) {
+                    Some(feature) => {
+                        if !allowlist.contains(&feature.as_str()) {
+                            self.diags.push(
+                                Diagnostic::new(
+                                    Code::E108,
+                                    format!("unknown target feature `{feature}` for {arch}"),
+                                )
+                                .with_span(self.span(arg.span)),
+                            );
+                        }
+                    }
+                    None => {
+                        self.diags.push(
+                            Diagnostic::new(
+                                Code::E108,
+                                "`#[TargetFeature]` arguments must be string literals",
+                            )
+                            .with_span(self.span(arg.span)),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn check_regex_literal(&mut self, value: &Spanned<Expr>) {

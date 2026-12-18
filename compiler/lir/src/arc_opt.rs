@@ -594,6 +594,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::Obj("C".into()), LirType::I64],
             blocks: vec![Block {
                 instrs: vec![
@@ -671,6 +672,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::Obj("C".into()), LirType::I64],
             blocks: vec![
                 Block {
@@ -721,6 +723,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::Obj("C".into()), LirType::I64],
             blocks: vec![
                 Block {
@@ -769,6 +772,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals,
             blocks,
         }

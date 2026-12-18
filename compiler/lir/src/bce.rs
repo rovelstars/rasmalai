@@ -3123,6 +3123,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![LirType::I64; 6],
             blocks: vec![
                 Block {
@@ -3479,6 +3480,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![
                 LirType::Array(std::sync::Arc::new(LirType::I64)),
                 LirType::I64,
@@ -3618,6 +3620,7 @@ mod tests {
             method_self: false,
             is_pub: false,
             is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
             locals: vec![
                 arr,
                 LirType::I64,
