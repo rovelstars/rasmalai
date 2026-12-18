@@ -25,6 +25,9 @@ pub(super) struct FnLower<'a, M> {
     pub(super) int_to_str: FuncId,
     pub(super) uint_to_str: FuncId,
     pub(super) float_to_str: FuncId,
+    pub(super) float32_to_bits: FuncId,
+    pub(super) float32_from_bits: FuncId,
+    pub(super) float32_to_str: FuncId,
     pub(super) bool_to_str: FuncId,
     pub(super) any_to_str: FuncId,
     pub(super) eq_any_str: FuncId,
@@ -227,6 +230,7 @@ pub(super) struct FnLower<'a, M> {
     pub(super) vars: Vec<cranelift_frontend::Variable>,
     pub(super) ftypes: Vec<LirType>,
     pub(super) ret_slots: usize,
+    pub(super) ret_tys: Vec<LirType>,
     pub(super) stack: BTreeSet<Local>,
     pub(super) owned: BTreeSet<Local>,
     pub(super) ever_owned: BTreeSet<Local>,
@@ -362,20 +366,122 @@ impl<M: Module> FnLower<'_, M> {
         Ok(b.ins().symbol_value(types::I64, gv))
     }
 
-    pub(super) fn f64_of(&mut self, b: &mut FunctionBuilder<'_>, l: Local) -> Result<cranelift_codegen::ir::Value, String> {
-        let v = self.val(b, l);
+    pub(super) fn float_want_for(&self, l: Local) -> cranelift_codegen::ir::Type {
         match self.ftypes.get(l as usize) {
-            Some(LirType::F64(_)) => Ok(b.ins().bitcast(types::F64, MemFlagsData::new(), v)),
+            Some(LirType::F32(_)) => types::F32,
+            _ => types::F64,
+        }
+    }
+
+    pub(super) fn float_of(&mut self, b: &mut FunctionBuilder<'_>, l: Local, want: cranelift_codegen::ir::Type) -> Result<cranelift_codegen::ir::Value, String> {
+        let v = self.val(b, l);
+        match (self.ftypes.get(l as usize), want) {
+            (Some(LirType::F32(_)), t) if t == types::F32 => Ok(v),
+            (Some(LirType::F32(_)), _) => Ok(b.ins().fpromote(types::F64, v)),
+            (Some(LirType::F64(_)), t) if t == types::F32 => {
+                let f = b.ins().bitcast(types::F64, MemFlagsData::new(), v);
+                Ok(b.ins().fdemote(types::F32, f))
+            }
+            (Some(LirType::F64(_)), _) => Ok(b.ins().bitcast(types::F64, MemFlagsData::new(), v)),
+            (_, t) if t == types::F32 => Ok(b.ins().fcvt_from_sint(types::F32, v)),
             _ => Ok(b.ins().fcvt_from_sint(types::F64, v)),
         }
+    }
+
+    pub(super) fn f64_of(&mut self, b: &mut FunctionBuilder<'_>, l: Local) -> Result<cranelift_codegen::ir::Value, String> {
+        self.float_of(b, l, types::F64)
     }
 
     pub(super) fn bits_of_f64(&mut self, b: &mut FunctionBuilder<'_>, v: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
         b.ins().bitcast(types::I64, MemFlagsData::new(), v)
     }
 
+    pub(super) fn f32_from_i64_bits(&mut self, b: &mut FunctionBuilder<'_>, v: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        let t = b.ins().ireduce(types::I32, v);
+        b.ins().bitcast(types::F32, MemFlagsData::new(), t)
+    }
+
+    pub(super) fn i64_from_f32(&mut self, b: &mut FunctionBuilder<'_>, v: cranelift_codegen::ir::Value) -> cranelift_codegen::ir::Value {
+        let t = b.ins().bitcast(types::I32, MemFlagsData::new(), v);
+        b.ins().uextend(types::I64, t)
+    }
+
+    pub(super) fn copy_float_value(&mut self, b: &mut FunctionBuilder<'_>, dst: Local, src: Local) -> Option<cranelift_codegen::ir::Value> {
+        let dty = self.ftypes.get(dst as usize);
+        let sty = self.ftypes.get(src as usize);
+        match (dty, sty) {
+            (Some(LirType::F32(_)), Some(LirType::F32(_))) => None,
+            (Some(LirType::F32(_)), Some(LirType::F64(_))) => {
+                let v = self.val(b, src);
+                let f = b.ins().bitcast(types::F64, MemFlagsData::new(), v);
+                Some(b.ins().fdemote(types::F32, f))
+            }
+            (Some(LirType::F32(_)), _) => {
+                let v = self.val(b, src);
+                Some(b.ins().fcvt_from_sint(types::F32, v))
+            }
+            (Some(LirType::F64(_)), Some(LirType::F32(_))) => {
+                let v = self.val(b, src);
+                let f = b.ins().fpromote(types::F64, v);
+                Some(self.bits_of_f64(b, f))
+            }
+            (Some(LirType::F64(_)), Some(LirType::F64(_))) => None,
+            (_, Some(LirType::F32(_))) => {
+                let v = self.val(b, src);
+                Some(self.i64_from_f32(b, v))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_float(&mut self, b: &mut FunctionBuilder<'_>, dst: Local, v: cranelift_codegen::ir::Value, want: cranelift_codegen::ir::Type) -> Result<(), String> {
+        if want == types::F32 {
+            self.set(b, dst, v)
+        } else {
+            let r = self.bits_of_f64(b, v);
+            self.set(b, dst, r)
+        }
+    }
+
+    pub(super) fn zero_for_local(&mut self, b: &mut FunctionBuilder<'_>, l: Local) -> cranelift_codegen::ir::Value {
+        match self.ftypes.get(l as usize) {
+            Some(LirType::F32(_)) => b.ins().f32const(0.0),
+            Some(LirType::Vec4f) => {
+                let z = b.ins().f32const(0.0);
+                b.ins().splat(types::F32X4, z)
+            }
+            Some(LirType::Vec4i) => {
+                let z = b.ins().iconst(types::I32, 0);
+                b.ins().splat(types::I32X4, z)
+            }
+            _ => b.ins().iconst(types::I64, 0),
+        }
+    }
+
+    pub(super) fn ret_zeros(&mut self, b: &mut FunctionBuilder<'_>) -> Vec<cranelift_codegen::ir::Value> {
+        let mut rs = Vec::with_capacity(self.ret_slots.max(1));
+        for i in 0..self.ret_slots.max(1) {
+            rs.push(match self.ret_tys.get(i) {
+                Some(LirType::F32(_)) => b.ins().f32const(0.0),
+                Some(LirType::Vec4f) => {
+                    let z = b.ins().f32const(0.0);
+                    b.ins().splat(types::F32X4, z)
+                }
+                Some(LirType::Vec4i) => {
+                    let z = b.ins().iconst(types::I32, 0);
+                    b.ins().splat(types::I32X4, z)
+                }
+                _ => b.ins().iconst(types::I64, 0),
+            });
+        }
+        rs
+    }
+
     pub(super) fn f32_of_lane(&mut self, b: &mut FunctionBuilder<'_>, l: Local) -> Result<cranelift_codegen::ir::Value, String> {
         let v = self.val(b, l);
+        if matches!(self.ftypes.get(l as usize), Some(LirType::F32(_))) {
+            return Ok(v);
+        }
         let f = b.ins().bitcast(types::F64, MemFlagsData::new(), v);
         Ok(b.ins().fdemote(types::F32, f))
     }

@@ -131,6 +131,8 @@ fn starts_uppercase(name: &str) -> bool {
 fn canon_ty<'a>(name: &'a str) -> Cow<'a, str> {
     match crate::prelude::short_name(name) {
         "Char" => Cow::Borrowed("String"),
+        "Float64" => Cow::Borrowed("Float"),
+        "FastFloat64" => Cow::Borrowed("FastFloat"),
         short => Cow::Borrowed(short),
     }
 }
@@ -205,6 +207,26 @@ fn builtin_method_sig(base_ty: &str, method: &str) -> Option<(usize, Cow<'static
         ("Float", "toBits") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
         ("Float", "asFast") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("FastFloat"))),
         ("Float", "asStrict") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Float"))),
+        ("Float64", "toString") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("String"))),
+        ("Float64", "toBits") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
+        ("Float64", "asFast") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("FastFloat"))),
+        ("Float64", "asStrict") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Float"))),
+        ("FastFloat", "toString") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("String"))),
+        ("FastFloat", "toBits") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
+        ("FastFloat", "asFast") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("FastFloat"))),
+        ("FastFloat", "asStrict") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Float"))),
+        ("FastFloat64", "toString") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("String"))),
+        ("FastFloat64", "toBits") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
+        ("FastFloat64", "asFast") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("FastFloat"))),
+        ("FastFloat64", "asStrict") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Float"))),
+        ("Float32", "toString") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("String"))),
+        ("Float32", "toBits") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
+        ("Float32", "asFast") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("FastFloat32"))),
+        ("Float32", "asStrict") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Float32"))),
+        ("FastFloat32", "toString") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("String"))),
+        ("FastFloat32", "toBits") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
+        ("FastFloat32", "asFast") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("FastFloat32"))),
+        ("FastFloat32", "asStrict") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Float32"))),
         ("Bool", "toString") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("String"))),
         ("Array", "length") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
         ("Array", "len") => (0, Cow::Borrowed(&[]), Some(Cow::Borrowed("Int"))),
@@ -1194,7 +1216,8 @@ fn check_export_cabi(
                     );
                 }
                 Some(t) => match CABI::of_ast(t) {
-                    Some(CABI::Int) | Some(CABI::Float) | Some(CABI::Bool) | Some(CABI::Void) => {}
+                    Some(CABI::Int) | Some(CABI::Float) | Some(CABI::Float32) | Some(CABI::Bool)
+                    | Some(CABI::Void) => {}
                     _ => {
                         let shown = ty_name(t).unwrap_or_else(|| "unknown".to_string());
                         let mut d = Diagnostic::new(

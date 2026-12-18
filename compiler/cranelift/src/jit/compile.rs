@@ -156,6 +156,9 @@ impl Jit {
         builder.symbol("rnx_float_to_bits", runtime::native::rnx_float_to_bits as *const u8);
         builder.symbol("rnx_float_from_bits", runtime::native::rnx_float_from_bits as *const u8);
         builder.symbol("rnx_float_fma", runtime::native::rnx_float_fma as *const u8);
+        builder.symbol("rnx_float32_to_bits", runtime::native::rnx_float32_to_bits as *const u8);
+        builder.symbol("rnx_float32_from_bits", runtime::native::rnx_float32_from_bits as *const u8);
+        builder.symbol("rnx_float32_to_str", runtime::native::rnx_float32_to_str as *const u8);
         builder.symbol("rnx_release_str", runtime::native::rnx_release_str as *const u8);
         builder.symbol("rnx_print_str", runtime::native::rnx_print_str as *const u8);
         builder.symbol("rnx_array_new", runtime::native::rnx_array_new as *const u8);
@@ -655,6 +658,24 @@ impl Jit {
         let float_to_str = module
             .declare_function("rnx_float_to_str", Linkage::Import, &float_to_str_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_float_to_str: {e}")))?;
+        let mut float32_to_bits_sig = Signature::new(host_call_conv());
+        float32_to_bits_sig.params.push(AbiParam::new(types::F32));
+        float32_to_bits_sig.returns.push(AbiParam::new(types::I64));
+        let float32_to_bits = module
+            .declare_function("rnx_float32_to_bits", Linkage::Import, &float32_to_bits_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_float32_to_bits: {e}")))?;
+        let mut float32_from_bits_sig = Signature::new(host_call_conv());
+        float32_from_bits_sig.params.push(AbiParam::new(types::I64));
+        float32_from_bits_sig.returns.push(AbiParam::new(types::F32));
+        let float32_from_bits = module
+            .declare_function("rnx_float32_from_bits", Linkage::Import, &float32_from_bits_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_float32_from_bits: {e}")))?;
+        let mut float32_to_str_sig = Signature::new(host_call_conv());
+        float32_to_str_sig.params.push(AbiParam::new(types::F32));
+        float32_to_str_sig.returns.push(AbiParam::new(types::I64));
+        let float32_to_str = module
+            .declare_function("rnx_float32_to_str", Linkage::Import, &float32_to_str_sig)
+            .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_float32_to_str: {e}")))?;
         let mut bool_to_str_sig = Signature::new(host_call_conv());
         bool_to_str_sig.params.push(AbiParam::new(types::I64));
         bool_to_str_sig.returns.push(AbiParam::new(types::I64));
@@ -1813,6 +1834,9 @@ impl Jit {
             int_to_str,
             uint_to_str,
             float_to_str,
+            float32_to_bits,
+            float32_from_bits,
+            float32_to_str,
             bool_to_str,
             any_to_str,
             eq_any_str,
@@ -2191,11 +2215,11 @@ impl Jit {
 pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Diagnostic> {
     let bad = |what: &str| Diagnostic::new(Code::E108, format!("jit subset: {what} in `{}`", f.name));
     for t in f.params.iter().chain(f.locals.iter()) {
-        if !matches!(t, LirType::I64 | LirType::U64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::Null | LirType::Obj(_) | LirType::GenRef(_) | LirType::Pointer(_) | LirType::Pool | LirType::Vec4f | LirType::Vec4i | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Any | LirType::Closure | LirType::Tuple(_) | LirType::Range | LirType::Error) {
+        if !matches!(t, LirType::I64 | LirType::U64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::F32(_) | LirType::Null | LirType::Obj(_) | LirType::GenRef(_) | LirType::Pointer(_) | LirType::Pool | LirType::Vec4f | LirType::Vec4i | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Any | LirType::Closure | LirType::Tuple(_) | LirType::Range | LirType::Error) {
             return Err(bad("non-scalar local"));
         }
     }
-    if !matches!(f.ret, LirType::I64 | LirType::U64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::Any | LirType::Void | LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Vec4f | LirType::Vec4i | LirType::Closure | LirType::Tuple(_) | LirType::Range | LirType::Error) {
+    if !matches!(f.ret, LirType::I64 | LirType::U64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::F32(_) | LirType::Any | LirType::Void | LirType::Obj(_) | LirType::Str | LirType::Array(_) | LirType::Enum(_) | LirType::Vec4f | LirType::Vec4i | LirType::Closure | LirType::Tuple(_) | LirType::Range | LirType::Error) {
         return Err(bad("non-scalar return"));
     }
     for b in &f.blocks {
@@ -2287,13 +2311,13 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
                 Instr::ArrayNew { .. } | Instr::ArrayPush { .. } | Instr::ArrayGet { .. } | Instr::ArraySet { .. } | Instr::ArrayLen { .. } => {}
                 Instr::PtrLoad { dst, .. } => {
                     match f.locals.get(*dst as usize) {
-                        Some(LirType::I64) | Some(LirType::I8) | Some(LirType::F64(_)) | Some(LirType::Bool) => {}
+                        Some(LirType::I64) | Some(LirType::I8) | Some(LirType::F64(_)) | Some(LirType::F32(_)) | Some(LirType::Bool) => {}
                         _ => return Err(bad("pointer load needs an Int, Float, Byte, or Bool slot")),
                     }
                 }
                 Instr::PtrStore { val, .. } => {
                     match f.locals.get(*val as usize) {
-                        Some(LirType::I64) | Some(LirType::I8) | Some(LirType::F64(_)) | Some(LirType::Bool) => {}
+                        Some(LirType::I64) | Some(LirType::I8) | Some(LirType::F64(_)) | Some(LirType::F32(_)) | Some(LirType::Bool) => {}
                         _ => return Err(bad("pointer store needs an Int, Float, Byte, or Bool value")),
                     }
                 }
@@ -2373,7 +2397,7 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
             Terminator::Throw { src, catch, .. } => {
                 if catch.is_some() {
                     match f.locals.get(*src as usize) {
-                        Some(LirType::Str) | Some(LirType::Error) | Some(LirType::I64) | Some(LirType::F64(_)) | Some(LirType::Bool) | Some(LirType::Obj(_)) => {}
+                        Some(LirType::Str) | Some(LirType::Error) | Some(LirType::I64) | Some(LirType::F64(_)) | Some(LirType::F32(_)) | Some(LirType::Bool) | Some(LirType::Obj(_)) => {}
                         _ => return Err(bad("throw payload")),
                     }
                 }
@@ -2580,12 +2604,14 @@ pub(super) fn lower_fn<M: Module>(
             match t {
                 LirType::Vec4f => types::F32X4,
                 LirType::Vec4i => types::I32X4,
+                LirType::F32(_) => types::F32,
                 _ => types::I64,
             }
         } else {
             match f.params.get(n) {
                 Some(LirType::Vec4f) => types::F32X4,
                 Some(LirType::Vec4i) => types::I32X4,
+                Some(LirType::F32(_)) => types::F32,
                 _ => types::I64,
             }
         };
@@ -2636,6 +2662,9 @@ pub(super) fn lower_fn<M: Module>(
         int_to_str: rt.int_to_str,
         uint_to_str: rt.uint_to_str,
         float_to_str: rt.float_to_str,
+        float32_to_bits: rt.float32_to_bits,
+        float32_from_bits: rt.float32_from_bits,
+        float32_to_str: rt.float32_to_str,
         bool_to_str: rt.bool_to_str,
         any_to_str: rt.any_to_str,
         eq_any_str: rt.eq_any_str,
@@ -2838,6 +2867,7 @@ pub(super) fn lower_fn<M: Module>(
         vars,
         ftypes: f.locals.clone(),
         ret_slots: lir::instr::flat_sig(&f.ret).len().max(1),
+        ret_tys: lir::instr::flat_sig(&f.ret).iter().cloned().collect(),
         stack: stack_locals(f)
             .into_iter()
             .enumerate()
@@ -2970,7 +3000,7 @@ impl<M: Module> FnLower<'_, M> {
                 self.ever_owned = saved_ever;
                 let mut rs: Vec<cranelift_codegen::ir::Value> = Vec::with_capacity(ret_locals.len().max(1));
                 if ret_locals.is_empty() {
-                    rs.push(b.ins().iconst(types::I64, 0));
+                    rs = self.ret_zeros(b);
                 } else {
                     for l in &ret_locals {
                         rs.push(self.val(b, *l));
@@ -3009,6 +3039,12 @@ impl<M: Module> FnLower<'_, M> {
                         let inst = b.ins().call(callee, &[v]);
                         b.inst_results(inst)[0]
                     }
+                    LirType::F32(_) => {
+                        let callee = self.module.declare_func_in_func(self.float32_to_str, &mut b.func);
+                        let v = self.val(b, *src);
+                        let inst = b.ins().call(callee, &[v]);
+                        b.inst_results(inst)[0]
+                    }
                     LirType::Bool => {
                         let callee = self.module.declare_func_in_func(self.bool_to_str, &mut b.func);
                         let v = self.val(b, *src);
@@ -3029,10 +3065,7 @@ impl<M: Module> FnLower<'_, M> {
                 }
                 let callee = self.module.declare_func_in_func(self.error_set, &mut b.func);
                 b.ins().call(callee, &[payload]);
-                let mut rs = Vec::with_capacity(self.ret_slots);
-                for _ in 0..self.ret_slots {
-                    rs.push(b.ins().iconst(types::I64, 0));
-                }
+                let rs = self.ret_zeros(b);
                 b.ins().return_(&rs);
             }
             Terminator::BrErr { err: _, catch_bb, catch_bind, next_bb, depth, .. } => {

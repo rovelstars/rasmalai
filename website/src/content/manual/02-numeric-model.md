@@ -111,7 +111,7 @@ println!((-1) >>> 1);
 
 ## Floats: strict by default, fast by consent
 
-`Float` is IEEE-754 double precision with strict evaluation order: `0.1 + 0.2` behaves exactly as the standard says, identically on every backend. `FastFloat` is the same 64 bits with the optimizer permitted to reassociate, which can change the last bit of a result.
+`Float` is IEEE-754 double precision with strict evaluation order: `0.1 + 0.2` behaves exactly as the standard says, identically on every backend. `FastFloat` is the same 64 bits with the optimizer permitted to reassociate, which can change the last bit of a result. Both widths come in both flavors: `Float32` and `FastFloat32` are IEEE-754 single precision (4 bytes in an `Array<Float32>`), and `Float64`/`FastFloat64` are explicit spellings of the 64-bit types. Mixing widths in one expression widens to `Float` (a float literal takes the other operand's width instead), and assigning a wider value to a `Float32` variable rounds it to single precision at the assignment.
 
 The type system enforces the distinction: mixing `Float` and `FastFloat` in one expression without an explicit conversion is a compile error.
 
@@ -138,6 +138,8 @@ let fast = strict.asFast();
 println!(fast * 2.0.asFast());
 println!(Math.sqrt(2.0) > 1.4);
 println!(Float(7) / 2.0);
+let single: Float32 = 16777217.0;
+println!(single, single.toString());
 ```
 
 ## Interop lanes
@@ -158,6 +160,6 @@ println!(buf.readInt32BE(8));
 
 - `Int`: 64-bit signed, wrapping overflow, fatal divide-by-zero, `Int(x)` truncates.
 - `UInt`: 64-bit unsigned with `UInt8`/`UInt16`/`UInt32` width tags. Unsigned division and comparisons use the full range. `E306` covers range errors and implicit mixing.
-- `Float`: strict IEEE-754 double. `FastFloat`: reassociation allowed, explicit `.asFast()` boundary required.
+- `Float`: strict IEEE-754 double. `FastFloat`: reassociation allowed, explicit `.asFast()` boundary required. `Float32`/`FastFloat32`: the same rules at single precision, 4 bytes per array element. `Float64` is `Float` spelled out.
 - Bitwise ops on `Int` or `UInt` with C precedence; literal bases `0x`/`0b` with `_` separators.
 - Bit-level reinterpretation goes through `ByteBuffer` lanes.

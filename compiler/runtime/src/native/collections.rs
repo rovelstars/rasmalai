@@ -5285,6 +5285,13 @@ pub unsafe extern "C" fn rnx_array_sync_from_any(
         return;
     }
     let is_str = tag == TAG_STR as i64;
+    let narrow = |raw: u64| -> u64 {
+        if tag == TAG_FLOAT as i64 && elem_size == 4 {
+            (f64::from_bits(raw) as f32).to_bits() as u64
+        } else {
+            raw
+        }
+    };
     unsafe {
         let slen = arr_len(src);
         let dlen = arr_len(dst);
@@ -5298,12 +5305,12 @@ pub unsafe extern "C" fn rnx_array_sync_from_any(
             };
             if is_str {
                 let old = rnx_array_get_unchecked(dst, i, elem_size);
-                rnx_array_set_unchecked(dst, i, raw, elem_size);
+                rnx_array_set_unchecked(dst, i, narrow(raw), elem_size);
                 if old != 0 {
                     rnx_release_str(old as *mut u8);
                 }
             } else {
-                rnx_array_set_unchecked(dst, i, raw, elem_size);
+                rnx_array_set_unchecked(dst, i, narrow(raw), elem_size);
             }
         }
         if slen > dlen {
@@ -5314,7 +5321,7 @@ pub unsafe extern "C" fn rnx_array_sync_from_any(
                 } else {
                     rnx_any_unbox(boxed)
                 };
-                rnx_array_push(dst, raw, elem_size);
+                rnx_array_push(dst, narrow(raw), elem_size);
             }
         } else if dlen > slen {
             for _ in slen..dlen {
@@ -6951,6 +6958,13 @@ pub mod freestanding_floor {
             return;
         }
         let is_str = tag == TAG_STR as i64;
+        let narrow = |raw: u64| -> u64 {
+            if tag == TAG_FLOAT as i64 && elem_size == 4 {
+                (f64::from_bits(raw) as f32).to_bits() as u64
+            } else {
+                raw
+            }
+        };
         unsafe {
             let slen = arr_len(src);
             let dlen = arr_len(dst);
@@ -6963,12 +6977,12 @@ pub mod freestanding_floor {
                 }
                 if is_str {
                     let old = rnx_array_get_unchecked(dst, i, elem_size);
-                    rnx_array_set_unchecked(dst, i, raw, elem_size);
+                    rnx_array_set_unchecked(dst, i, narrow(raw), elem_size);
                     if old != 0 {
                         rnx_release_str(old as *mut u8);
                     }
                 } else {
-                    rnx_array_set_unchecked(dst, i, raw, elem_size);
+                    rnx_array_set_unchecked(dst, i, narrow(raw), elem_size);
                 }
             }
             if slen > dlen {
@@ -6978,7 +6992,7 @@ pub mod freestanding_floor {
                     if is_str && raw != 0 {
                         rnx_retain(raw as *mut u8);
                     }
-                    rnx_array_push(dst, raw, elem_size);
+                    rnx_array_push(dst, narrow(raw), elem_size);
                 }
             } else if dlen > slen {
                 for _ in slen..dlen {

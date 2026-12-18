@@ -43,6 +43,10 @@ impl H {
                 self.u8(3);
                 self.float_kind(k);
             }
+            LirType::F32(k) => {
+                self.u8(22);
+                self.float_kind(k);
+            }
             LirType::Bool => self.u8(4),
             LirType::Str => self.u8(5),
             LirType::Null => self.u8(6),
@@ -167,6 +171,8 @@ impl H {
                 self.float_kind(f);
             }
             ConvertKind::FloatToInt => self.u8(1),
+            ConvertKind::F32ToF64 => self.u8(2),
+            ConvertKind::F64ToF32 => self.u8(3),
         }
     }
     fn vec_kind(&mut self, k: &VecKind) {

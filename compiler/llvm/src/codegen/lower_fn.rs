@@ -166,6 +166,7 @@ pub(super) fn build_module_subset<'ctx>(
         let i64t = context.i64_type();
         let i8t = context.i8_type();
         let f64t = context.f64_type();
+        let f32t = context.f32_type();
         let ptr_t = context.ptr_type(inkwell::AddressSpace::default());
         let void_t = context.void_type();
         let mut cparams: Vec<BasicMetadataTypeEnum> = Vec::with_capacity(f.params.len());
@@ -174,6 +175,7 @@ pub(super) fn build_module_subset<'ctx>(
                 LirType::I64 | LirType::U64 | LirType::Any => i64t.into(),
                 LirType::I8 | LirType::Bool => i8t.into(),
                 LirType::F64(_) => f64t.into(),
+                LirType::F32(_) => f32t.into(),
                 LirType::Pointer(_) => ptr_t.into(),
                 _ => {
                     return Err(Diagnostic::new(
@@ -188,6 +190,7 @@ pub(super) fn build_module_subset<'ctx>(
             LirType::I64 | LirType::U64 => i64t.fn_type(&cparams, false),
             LirType::I8 | LirType::Bool => i8t.fn_type(&cparams, false),
             LirType::F64(_) => f64t.fn_type(&cparams, false),
+            LirType::F32(_) => f32t.fn_type(&cparams, false),
             LirType::Pointer(_) => ptr_t.fn_type(&cparams, false),
             _ => {
                 return Err(Diagnostic::new(
@@ -203,6 +206,7 @@ pub(super) fn build_module_subset<'ctx>(
     }
     let ptr_t = context.ptr_type(inkwell::AddressSpace::default());
     let i64t = context.i64_type();
+    let f32t = context.f32_type();
     let void_t = context.void_type();
     module.add_function(
         "rnx_alloc",
@@ -323,6 +327,11 @@ pub(super) fn build_module_subset<'ctx>(
     module.add_function(
         "rnx_float_to_str",
         ptr_t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_float32_to_str",
+        ptr_t.fn_type(&[f32t.into()], false),
         None,
     );
     module.add_function(
@@ -1821,6 +1830,16 @@ pub(super) fn build_module_subset<'ctx>(
         None,
     );
     module.add_function(
+        "rnx_float32_to_bits",
+        i64t.fn_type(&[f32t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_float32_from_bits",
+        f32t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
         "rnx_genref_create",
         i64t.fn_type(&[i64t.into()], false),
         None,
@@ -1971,6 +1990,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                 | LirType::Bool
                 | LirType::I8
                 | LirType::F64(_)
+                | LirType::F32(_)
                 | LirType::Null
                 | LirType::Obj(_)
                 | LirType::GenRef(_)
@@ -1996,6 +2016,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
             | LirType::Bool
             | LirType::I8
             | LirType::F64(_)
+            | LirType::F32(_)
             | LirType::Any
             | LirType::Void
             | LirType::Obj(_)
@@ -2131,6 +2152,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                     | Some(LirType::U64)
                     | Some(LirType::I8)
                     | Some(LirType::F64(_))
+                    | Some(LirType::F32(_))
                     | Some(LirType::Bool) => {}
                     _ => return Err(bad("pointer load needs an Int, Float, or Bool slot")),
                 },
@@ -2139,6 +2161,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                     | Some(LirType::U64)
                     | Some(LirType::I8)
                     | Some(LirType::F64(_))
+                    | Some(LirType::F32(_))
                     | Some(LirType::Bool) => {}
                     _ => return Err(bad("pointer store needs an Int, Float, or Bool value")),
                 },
@@ -2248,6 +2271,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                         | Some(LirType::I64)
                         | Some(LirType::I8)
                         | Some(LirType::F64(_))
+                        | Some(LirType::F32(_))
                         | Some(LirType::Bool)
                         | Some(LirType::Obj(_)) => {}
                         _ => return Err(bad("throw payload")),
@@ -2472,11 +2496,14 @@ const ARENA_FNS: [&str; 8] = [
     "rnx_arena_free_fn",
 ];
 
-const FLOAT_FNS: [&str; 4] = [
+const FLOAT_FNS: [&str; 7] = [
     "rnx_float_nan",
     "rnx_float_to_bits",
     "rnx_float_from_bits",
     "rnx_float_fma",
+    "rnx_float32_to_bits",
+    "rnx_float32_from_bits",
+    "rnx_float32_to_str",
 ];
 
 const REGEX_FNS: [&str; 13] = [
@@ -2527,6 +2554,9 @@ struct RuntimeSymbols<'a> {
     int_to_str: FunctionValue<'a>,
     uint_to_str: FunctionValue<'a>,
     float_to_str: FunctionValue<'a>,
+    float32_to_str: FunctionValue<'a>,
+    float32_to_bits: FunctionValue<'a>,
+    float32_from_bits: FunctionValue<'a>,
     bool_to_str: FunctionValue<'a>,
     any_to_str: FunctionValue<'a>,
     eq_any_str: FunctionValue<'a>,
@@ -2829,6 +2859,9 @@ fn resolve_runtime_symbols<'a>(
     let int_to_str = runtime_fn("rnx_int_to_str")?;
     let uint_to_str = runtime_fn("rnx_uint_to_str")?;
     let float_to_str = runtime_fn("rnx_float_to_str")?;
+    let float32_to_str = runtime_fn("rnx_float32_to_str")?;
+    let float32_to_bits = runtime_fn("rnx_float32_to_bits")?;
+    let float32_from_bits = runtime_fn("rnx_float32_from_bits")?;
     let bool_to_str = runtime_fn("rnx_bool_to_str")?;
     let any_to_str = runtime_fn("rnx_any_to_str")?;
     let eq_any_str = runtime_fn("rnx_eq_any_str")?;
@@ -3120,6 +3153,9 @@ fn resolve_runtime_symbols<'a>(
         int_to_str,
         uint_to_str,
         float_to_str,
+        float32_to_str,
+        float32_to_bits,
+        float32_from_bits,
         bool_to_str,
         any_to_str,
         eq_any_str,
@@ -3627,7 +3663,7 @@ fn lower_fn<'a>(
     let entry = context.append_basic_block(fv, "entry");
     let RuntimeSymbols {
         alloc, release, genref_create, genref_get, genref_get_borrowed, genref_invalidate, retain, concat, string_split,
-        streq, strcmp, int_to_str, uint_to_str, float_to_str, bool_to_str,
+        streq, strcmp, int_to_str, uint_to_str, float_to_str, float32_to_str, float32_to_bits, float32_from_bits, bool_to_str,
         any_to_str, eq_any_str, eq_any, release_str, array_new, array_push, array_get, array_set,
         array_get_unchecked, array_set_unchecked, array_len, string_len, string_slice, string_index_of, string_index_of_from, string_trim,
         string_char_code_at, string_from_char_code, array_pop_fn, any_box, any_unbox, any_unbox_heap, any_retain, any_release_box,
@@ -3704,10 +3740,20 @@ fn lower_fn<'a>(
             Intrinsic::find("llvm.sqrt")
                 .and_then(|i| i.get_declaration(module, &[context.f64_type().into()]))
         },
+        sqrt32_fn: {
+            use inkwell::intrinsics::Intrinsic;
+            Intrinsic::find("llvm.sqrt")
+                .and_then(|i| i.get_declaration(module, &[context.f32_type().into()]))
+        },
         fma_fn: {
             use inkwell::intrinsics::Intrinsic;
             Intrinsic::find("llvm.fma")
                 .and_then(|i| i.get_declaration(module, &[context.f64_type().into()]))
+        },
+        fma32_fn: {
+            use inkwell::intrinsics::Intrinsic;
+            Intrinsic::find("llvm.fma")
+                .and_then(|i| i.get_declaration(module, &[context.f32_type().into()]))
         },
         tbaa_kind: context.get_kind_id("tbaa"),
         tbaa_header: {
@@ -3762,6 +3808,9 @@ fn lower_fn<'a>(
         int_to_str,
         uint_to_str,
         float_to_str,
+        float32_to_str,
+        float32_to_bits,
+        float32_from_bits,
         bool_to_str,
         any_to_str,
         eq_any_str,
@@ -4192,7 +4241,7 @@ fn lower_fn<'a>(
             cx.cur_instr = ii;
             lower_instr(&mut cx, lir, ins, &f.name)?;
         }
-        lower_term(&mut cx, lir, &block.term)?;
+        lower_term(&mut cx, lir, &block.term, &f.ret)?;
     }
     tag_loop_facts(&cx, f, loops, exact_loops)?;
     if !(cfg!(debug_assertions) || llvm_verify_env()) {
@@ -4218,7 +4267,12 @@ fn llvm_verify_env() -> bool {
     })
 }
 
-fn lower_term(cx: &mut FnCx, lir: &Module, term: &Terminator) -> Result<(), Diagnostic> {
+fn lower_term(
+    cx: &mut FnCx,
+    lir: &Module,
+    term: &Terminator,
+    ret_ty: &LirType,
+) -> Result<(), Diagnostic> {
     match term {
         Terminator::Ret(v) => {
             let ret_locals = v.clone();
@@ -4275,7 +4329,16 @@ fn lower_term(cx: &mut FnCx, lir: &Module, term: &Terminator) -> Result<(), Diag
             cx.ever_owned = saved_ever;
             let r = match ret_locals.as_slice() {
                 [] => cx.context.i64_type().const_zero().into(),
-                [l] => load_value(cx, *l)?,
+                [l] => {
+                    let src_ty = cx.ftypes.get(*l as usize).cloned();
+                    match src_ty {
+                        Some(s) => match float_width_target(&s, ret_ty) {
+                            Some(to_f32) => float_slot_bits(&cx, *l, to_f32)?.into(),
+                            None => load_value(&cx, *l)?,
+                        },
+                        None => load_value(&cx, *l)?,
+                    }
+                }
                 ls => {
                     let fields: Vec<BasicTypeEnum> = ls
                         .iter()
@@ -4369,6 +4432,27 @@ fn lower_term(cx: &mut FnCx, lir: &Module, term: &Terminator) -> Result<(), Diag
                     let site = cx
                         .builder
                         .build_call(cx.float_to_str, &[v.into()], "")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(x) => {
+                            let ptr = x.into_pointer_value();
+                            cx.builder
+                                .build_ptr_to_int(ptr, cx.context.i64_type(), "")
+                                .map_err(err)?
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: throw float convert",
+                            ));
+                        }
+                    }
+                }
+                LirType::F32(_) => {
+                    let v = float_of(cx, *src, true)?;
+                    let site = cx
+                        .builder
+                        .build_call(cx.float32_to_str, &[v.into()], "")
                         .map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(x) => {

@@ -117,6 +117,16 @@ pub unsafe extern "C" fn rnx_float_from_bits(bits: u64) -> u64 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_float32_to_bits(v: f32) -> i64 {
+    v.to_bits() as i64
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_float32_from_bits(bits: i64) -> f32 {
+    f32::from_bits(bits as u32)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_float_fma(a_bits: u64, b_bits: u64, c_bits: u64) -> u64 {
     f64::from_bits(a_bits)
         .mul_add(f64::from_bits(b_bits), f64::from_bits(c_bits))

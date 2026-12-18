@@ -279,6 +279,10 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_float_to_str as *const () as usize,
             ),
             (
+                "rnx_float32_to_str",
+                runtime::native::rnx_float32_to_str as *const () as usize,
+            ),
+            (
                 "rnx_release_str",
                 runtime::native::rnx_release_str as *const () as usize,
             ),
@@ -1763,6 +1767,14 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_float_fma as *const () as usize,
             ),
             (
+                "rnx_float32_to_bits",
+                runtime::native::rnx_float32_to_bits as *const () as usize,
+            ),
+            (
+                "rnx_float32_from_bits",
+                runtime::native::rnx_float32_from_bits as *const () as usize,
+            ),
+            (
                 "rnx_genref_create",
                 runtime::native::rnx_genref_create as *const () as usize,
             ),
@@ -1957,6 +1969,8 @@ const RT_NONE_TOTAL: &[&str] = &[
     "rnx_float_to_bits",
     "rnx_float_from_bits",
     "rnx_float_fma",
+    "rnx_float32_to_bits",
+    "rnx_float32_from_bits",
     "rnx_error_unbox",
 ];
 
@@ -2045,6 +2059,7 @@ const RT_READWRITE_NOFREE: &[&str] = &[
     "rnx_closure_register",
     "rnx_eq_any",
     "rnx_eq_any_str",
+    "rnx_float32_to_str",
     "rnx_process_pid",
 ];
 
@@ -3523,7 +3538,7 @@ fn validate_c_export(f: &Function, short: &str) -> Result<(), Diagnostic> {
     for (i, p) in f.params.iter().enumerate() {
         let ok = matches!(
             p,
-            LirType::I64 | LirType::U64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Str
+            LirType::I64 | LirType::U64 | LirType::I8 | LirType::F64(_) | LirType::F32(_) | LirType::Bool | LirType::Str
         ) || matches!(p, LirType::Pointer(inner) if matches!(inner.as_ref(), LirType::I8));
         if !ok {
             return Err(Diagnostic::new(
@@ -3534,7 +3549,7 @@ fn validate_c_export(f: &Function, short: &str) -> Result<(), Diagnostic> {
     }
     if !matches!(
         f.ret,
-        LirType::I64 | LirType::U64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Void
+        LirType::I64 | LirType::U64 | LirType::I8 | LirType::F64(_) | LirType::F32(_) | LirType::Bool | LirType::Void
     ) {
         return Err(Diagnostic::new(
             Code::E108,
@@ -3568,6 +3583,7 @@ fn emit_c_wrapper<'ctx>(
 ) -> Result<(), Diagnostic> {
     let i64t = context.i64_type();
     let f64t = context.f64_type();
+    let f32t = context.f32_type();
     let i8t = context.i8_type();
     let ptr_t = context.ptr_type(inkwell::AddressSpace::default());
     let void_t = context.void_type();
@@ -3576,6 +3592,7 @@ fn emit_c_wrapper<'ctx>(
         cparams.push(match p {
             LirType::I64 | LirType::U64 | LirType::I8 => i64t.into(),
             LirType::F64(_) => f64t.into(),
+            LirType::F32(_) => f32t.into(),
             LirType::Bool => i8t.into(),
             LirType::Str => ptr_t.into(),
             LirType::Pointer(inner) if matches!(inner.as_ref(), LirType::I8) => ptr_t.into(),
@@ -3590,6 +3607,7 @@ fn emit_c_wrapper<'ctx>(
     let cty = match ret {
         LirType::I64 | LirType::U64 | LirType::I8 => i64t.fn_type(&cparams, false),
         LirType::F64(_) => f64t.fn_type(&cparams, false),
+        LirType::F32(_) => f32t.fn_type(&cparams, false),
         LirType::Bool => i8t.fn_type(&cparams, false),
         LirType::Void => void_t.fn_type(&cparams, false),
         _ => {
@@ -3630,6 +3648,14 @@ fn emit_c_wrapper<'ctx>(
                 let b = builder
                     .build_bit_cast(pv.into_float_value(), i64t, "b")
                     .map_err(err)?;
+                args.push(b.into());
+            }
+            LirType::F32(_) => {
+                let w = builder
+                    .build_bit_cast(pv.into_float_value(), context.i32_type(), "b")
+                    .map_err(err)?
+                    .into_int_value();
+                let b = builder.build_int_z_extend(w, i64t, "b").map_err(err)?;
                 args.push(b.into());
             }
             LirType::Bool => {
@@ -3762,6 +3788,22 @@ fn emit_c_wrapper<'ctx>(
             let d = builder.build_bit_cast(v, f64t, "d").map_err(err)?;
             builder.build_return(Some(&d)).map_err(err)?;
         }
+        LirType::F32(_) => {
+            let v = match site.try_as_basic_value() {
+                ValueKind::Basic(v) => v.into_int_value(),
+                ValueKind::Instruction(_) => {
+                    return Err(Diagnostic::new(
+                        Code::E108,
+                        "llvm subset: call returned void",
+                    ));
+                }
+            };
+            let w = builder
+                .build_int_truncate(v, context.i32_type(), "w")
+                .map_err(err)?;
+            let d = builder.build_bit_cast(w, f32t, "d").map_err(err)?;
+            builder.build_return(Some(&d)).map_err(err)?;
+        }
         LirType::Bool => {
             let v = match site.try_as_basic_value() {
                 ValueKind::Basic(v) => v.into_int_value(),
@@ -3792,6 +3834,10 @@ fn emit_c_wrapper<'ctx>(
         }
         LirType::F64(_) => {
             let nan = f64t.const_float(f64::NAN);
+            builder.build_return(Some(&nan)).map_err(err)?;
+        }
+        LirType::F32(_) => {
+            let nan = f32t.const_float(f64::NAN);
             builder.build_return(Some(&nan)).map_err(err)?;
         }
         LirType::Bool => {
@@ -3913,7 +3959,7 @@ fn vector_shape(
                 } => {
                     let prim = matches!(
                         cx.ftypes.get(*value as usize),
-                        Some(LirType::I64) | Some(LirType::I8) | Some(LirType::F64(_))
+                        Some(LirType::I64) | Some(LirType::I8) | Some(LirType::F64(_)) | Some(LirType::F32(_))
                     );
                     if prim
                         && array_inline_elem(cx, *arr, *elem_size).is_some()
@@ -4170,28 +4216,175 @@ fn load_value<'a>(cx: &FnCx<'a>, l: Local) -> Result<BasicValueEnum<'a>, Diagnos
 }
 
 fn double_of<'a>(cx: &FnCx<'a>, l: Local) -> Result<FloatValue<'a>, Diagnostic> {
+    float_of(cx, l, false)
+}
+
+fn float_of<'a>(cx: &FnCx<'a>, l: Local, to_f32: bool) -> Result<FloatValue<'a>, Diagnostic> {
     let bits = load(cx, l)?;
     let f64t = cx.context.f64_type();
+    let f32t = cx.context.f32_type();
     match cx.ftypes.get(l as usize) {
-        Some(LirType::F64(_)) => cx
-            .builder
-            .build_bit_cast(bits, f64t, "f")
-            .map_err(err)
-            .map(|v| v.into_float_value()),
-        _ => cx
-            .builder
-            .build_signed_int_to_float(bits, f64t, "f")
-            .map_err(err),
+        Some(LirType::F64(_)) => {
+            let d = cx
+                .builder
+                .build_bit_cast(bits, f64t, "f")
+                .map_err(err)?
+                .into_float_value();
+            if to_f32 {
+                cx.builder.build_float_trunc(d, f32t, "f").map_err(err)
+            } else {
+                Ok(d)
+            }
+        }
+        Some(LirType::F32(_)) => {
+            let i32t = cx.context.i32_type();
+            let w = cx
+                .builder
+                .build_int_truncate(bits, i32t, "w")
+                .map_err(err)?;
+            let f = cx
+                .builder
+                .build_bit_cast(w, f32t, "f")
+                .map_err(err)?
+                .into_float_value();
+            if to_f32 {
+                Ok(f)
+            } else {
+                cx.builder.build_float_ext(f, f64t, "f").map_err(err)
+            }
+        }
+        _ => {
+            if to_f32 {
+                cx.builder.build_signed_int_to_float(bits, f32t, "f").map_err(err)
+            } else {
+                cx.builder.build_signed_int_to_float(bits, f64t, "f").map_err(err)
+            }
+        }
     }
 }
 
-fn store_double(cx: &mut FnCx, dst: Local, v: FloatValue) -> Result<(), Diagnostic> {
-    let bits = cx
-        .builder
-        .build_bit_cast(v, cx.context.i64_type(), "b")
-        .map_err(err)?
-        .into_int_value();
+fn store_float(cx: &mut FnCx, dst: Local, v: FloatValue) -> Result<(), Diagnostic> {
+    let f64t = cx.context.f64_type();
+    let f32t = cx.context.f32_type();
+    let want_f32 = matches!(cx.ftypes.get(dst as usize), Some(LirType::F32(_)));
+    let width = v.get_type().get_bit_width();
+    let f = match (want_f32, width) {
+        (true, 32) => v,
+        (true, _) => cx
+            .builder
+            .build_float_trunc(v, f32t, "t")
+            .map_err(err)?,
+        (false, 64) => v,
+        (false, _) => cx.builder.build_float_ext(v, f64t, "e").map_err(err)?,
+    };
+    let bits = if want_f32 {
+        let w = cx
+            .builder
+            .build_bit_cast(f, cx.context.i32_type(), "b")
+            .map_err(err)?
+            .into_int_value();
+        cx.builder
+            .build_int_z_extend(w, cx.context.i64_type(), "b")
+            .map_err(err)?
+    } else {
+        cx.builder
+            .build_bit_cast(f, cx.context.i64_type(), "b")
+            .map_err(err)?
+            .into_int_value()
+    };
     store(cx, dst, bits.into())
+}
+
+fn float_width_target(src: &LirType, dst: &LirType) -> Option<bool> {
+    match (src, dst) {
+        (LirType::F64(_), LirType::F32(_)) => Some(true),
+        (LirType::F32(_), LirType::F64(_)) => Some(false),
+        _ => None,
+    }
+}
+
+fn float_slot_bits<'a>(
+    cx: &FnCx<'a>,
+    l: Local,
+    to_f32: bool,
+) -> Result<IntValue<'a>, Diagnostic> {
+    let f = float_of(cx, l, to_f32)?;
+    if to_f32 {
+        let w = cx
+            .builder
+            .build_bit_cast(f, cx.context.i32_type(), "b")
+            .map_err(err)?
+            .into_int_value();
+        cx.builder
+            .build_int_z_extend(w, cx.context.i64_type(), "b")
+            .map_err(err)
+    } else {
+        cx.builder
+            .build_bit_cast(f, cx.context.i64_type(), "b")
+            .map_err(err)
+            .map(|v| v.into_int_value())
+    }
+}
+
+fn convert_float_bits_value<'a>(
+    cx: &FnCx<'a>,
+    bits: IntValue<'a>,
+    src_f32: bool,
+    dst_f32: bool,
+) -> Result<IntValue<'a>, Diagnostic> {
+    if src_f32 && dst_f32 || !src_f32 && !dst_f32 {
+        return Ok(bits);
+    }
+    if src_f32 {
+        let w = cx
+            .builder
+            .build_int_truncate(bits, cx.context.i32_type(), "w")
+            .map_err(err)?;
+        let f = cx
+            .builder
+            .build_bit_cast(w, cx.context.f32_type(), "f")
+            .map_err(err)?
+            .into_float_value();
+        let d = cx
+            .builder
+            .build_float_ext(f, cx.context.f64_type(), "f")
+            .map_err(err)?;
+        cx.builder
+            .build_bit_cast(d, cx.context.i64_type(), "b")
+            .map_err(err)
+            .map(|v| v.into_int_value())
+    } else {
+        let d = cx
+            .builder
+            .build_bit_cast(bits, cx.context.f64_type(), "f")
+            .map_err(err)?
+            .into_float_value();
+        let f = cx
+            .builder
+            .build_float_trunc(d, cx.context.f32_type(), "f")
+            .map_err(err)?;
+        let w = cx
+            .builder
+            .build_bit_cast(f, cx.context.i32_type(), "b")
+            .map_err(err)?
+            .into_int_value();
+        cx.builder
+            .build_int_z_extend(w, cx.context.i64_type(), "b")
+            .map_err(err)
+    }
+}
+
+fn dst_is_f32(cx: &FnCx, dst: Local, fallback: &[Local]) -> bool {
+    match cx.ftypes.get(dst as usize) {
+        Some(LirType::F32(_)) => true,
+        Some(LirType::F64(_)) => false,
+        _ => fallback
+            .iter()
+            .any(|l| matches!(cx.ftypes.get(*l as usize), Some(LirType::F32(_))))
+            && !fallback
+                .iter()
+                .any(|l| matches!(cx.ftypes.get(*l as usize), Some(LirType::F64(_)))),
+    }
 }
 
 fn fast_flags(_cx: &FnCx, v: FloatValue, fast: bool) -> Result<(), Diagnostic> {
@@ -4691,11 +4884,7 @@ fn f32_of_lane<'a>(cx: &FnCx<'a>, l: Local) -> Result<FloatValue<'a>, Diagnostic
 }
 
 fn store_f32(cx: &mut FnCx, dst: Local, v: FloatValue) -> Result<(), Diagnostic> {
-    let d = cx
-        .builder
-        .build_float_ext(v, cx.context.f64_type(), "e")
-        .map_err(err)?;
-    store_double(cx, dst, d)
+    store_float(cx, dst, v)
 }
 
 fn i32_of_lane<'a>(cx: &FnCx<'a>, l: Local) -> Result<IntValue<'a>, Diagnostic> {
@@ -4834,6 +5023,7 @@ fn llvm_array_capturable(inner: &LirType) -> bool {
             | LirType::U64
             | LirType::Bool
             | LirType::F64(_)
+            | LirType::F32(_)
             | LirType::Null
             | LirType::Str
             | LirType::Closure
@@ -5443,6 +5633,30 @@ fn try_sqrt_intrinsic<'a>(
     cx: &'a FnCx<'a>,
     arg: Local,
 ) -> Result<Option<IntValue<'a>>, Diagnostic> {
+    if matches!(cx.ftypes.get(arg as usize), Some(LirType::F32(_))) {
+        let decl = match cx.sqrt32_fn {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+        let d = float_of(cx, arg, true)?;
+        let site = cx.builder.build_call(decl, &[d.into()], "").map_err(err)?;
+        return match site.try_as_basic_value() {
+            ValueKind::Basic(v) => {
+                let f = v.into_float_value();
+                let w = cx
+                    .builder
+                    .build_bit_cast(f, cx.context.i32_type(), "")
+                    .map_err(err)?
+                    .into_int_value();
+                let back = cx
+                    .builder
+                    .build_int_z_extend(w, cx.context.i64_type(), "")
+                    .map_err(err)?;
+                Ok(Some(back))
+            }
+            ValueKind::Instruction(_) => Ok(None),
+        };
+    }
     let decl = match cx.sqrt_fn {
         Some(f) => f,
         None => return Ok(None),

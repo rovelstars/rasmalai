@@ -80,6 +80,7 @@ pub fn lir_ty_matches(want: &LirType, have: &LirType) -> bool {
                 || w.rsplit('.').next().unwrap_or(&**w) == h.rsplit('.').next().unwrap_or(&**h)
         }
         (LirType::F64(_), LirType::F64(_)) => true,
+        (LirType::F32(_), LirType::F32(_)) => true,
         (LirType::Array(w), LirType::Array(h)) => lir_ty_matches(w, h),
         (LirType::Pointer(w), LirType::Pointer(h)) => lir_ty_matches(w, h),
         (LirType::Tuple(w), LirType::Tuple(h)) => {
@@ -103,7 +104,7 @@ fn prim_tag_of(ty: &LirType) -> Option<i64> {
     match ty {
         LirType::I64 | LirType::U64 => Some(0),
         LirType::Bool => Some(1),
-        LirType::F64(_) => Some(2),
+        LirType::F64(_) | LirType::F32(_) => Some(2),
         LirType::Str => Some(3),
         _ => None,
     }
@@ -266,6 +267,7 @@ pub enum LirType {
     U64,
     I8,
     F64(FloatKind),
+    F32(FloatKind),
     Bool,
     Str,
     Null,
@@ -331,6 +333,8 @@ pub enum NumKind {
 pub enum ConvertKind {
     IntToFloat(FloatKind),
     FloatToInt,
+    F32ToF64,
+    F64ToF32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1011,6 +1015,7 @@ pub fn is_c_abi(ty: &LirType) -> bool {
 pub fn elem_size(ty: &LirType) -> usize {
     match ty {
         LirType::Array(inner) => elem_size(inner),
+        LirType::F32(_) => 4,
         _ => 8,
     }
 }
@@ -1023,7 +1028,7 @@ pub fn pretty_kind(ty: &LirType) -> std::borrow::Cow<'static, str> {
         LirType::I64 | LirType::I8 => std::borrow::Cow::Borrowed("int"),
         LirType::U64 => std::borrow::Cow::Borrowed("uint"),
         LirType::Bool => std::borrow::Cow::Borrowed("bool"),
-        LirType::F64(_) => std::borrow::Cow::Borrowed("float"),
+        LirType::F64(_) | LirType::F32(_) => std::borrow::Cow::Borrowed("float"),
         LirType::Str => std::borrow::Cow::Borrowed("str"),
         LirType::Any => std::borrow::Cow::Borrowed("any"),
         LirType::Array(_) => std::borrow::Cow::Borrowed("array"),
@@ -1215,6 +1220,7 @@ pub fn type_key(ty: &LirType) -> String {
         LirType::U64 => "u64".to_string(),
         LirType::I8 => "i8".to_string(),
         LirType::F64(k) => format!("f64:{k:?}"),
+        LirType::F32(k) => format!("f32:{k:?}"),
         LirType::Bool => "bool".to_string(),
         LirType::Str => "str".to_string(),
         LirType::Null => "null".to_string(),

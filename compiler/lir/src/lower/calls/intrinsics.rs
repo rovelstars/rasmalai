@@ -729,10 +729,16 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         field: &str,
         args: &impl ArgList<'ast>,
         span: Span,
+        is32: bool,
     ) -> Result<(Local, Simple), Diagnostic> {
+        let static_ty = if is32 {
+            LirType::F32(FloatKind::Strict)
+        } else {
+            LirType::F64(FloatKind::Strict)
+        };
         let float_arg = |this: &mut Self, a: ArgView<'ast>| -> Result<Local, Diagnostic> {
             let (v, _) = a.lower(this)?;
-            if !matches!(this.func.locals[v as usize], LirType::F64(_)) {
+            if !matches!(this.func.locals[v as usize], LirType::F64(_) | LirType::F32(_)) {
                 return this.fail(this.err(
                     Code::E108,
                     format!("`Float.{field}` needs a Float argument"),
@@ -742,7 +748,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             Ok(v)
         };
         let builtin = |this: &mut Self, name: &str, argv: Vec<Local>| {
-            let dst = this.local(LirType::F64(FloatKind::Strict));
+            let dst = this.local(static_ty.clone());
             this.emit(Instr::Call(Box::new(CallData {
                 span,
                 dsts: vec![dst],
@@ -750,7 +756,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 target: CallTarget::Builtin(name.into()),
                 args: argv,
             })));
-            (dst, Simple::Strict)
+            (dst, simple_of(&static_ty))
         };
         match field {
             "isNaN" => {
@@ -773,6 +779,15 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 if !args.is_empty() {
                     return self.fail(self.err(Code::E108, "`Float.nan` takes no args", span));
                 }
+                if is32 {
+                    let dst = self.local(static_ty.clone());
+                    self.emit(Instr::Const {
+                        span,
+                        dst,
+                        lit: Lit::Float(f64::NAN, FloatKind::Strict),
+                    });
+                    return Ok((dst, Simple::Strict32));
+                }
                 Ok(builtin(self, "__rnx_float_nan", Vec::new()))
             }
             "fma" => {
@@ -783,6 +798,17 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 for i in 0..args.len() {
             let a = args.view(i);
                     argv.push(float_arg(self, a)?);
+                }
+                if is32 {
+                    let dst = self.local(static_ty.clone());
+                    self.emit(Instr::Fma {
+                        span,
+                        dst,
+                        a: argv[0],
+                        b: argv[1],
+                        c: argv[2],
+                    });
+                    return Ok((dst, Simple::Strict32));
                 }
                 Ok(builtin(self, "__rnx_float_fma", argv))
             }
@@ -798,7 +824,12 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         args.view(0).span(),
                     ));
                 }
-                Ok(builtin(self, "__rnx_float_from_bits", vec![v]))
+                let name = if is32 {
+                    "__rnx_float32_from_bits"
+                } else {
+                    "__rnx_float_from_bits"
+                };
+                Ok(builtin(self, name, vec![v]))
             }
             _ => self.fail(self.err(Code::E108, format!("unknown static `Float.{field}`"), span)),
         }
@@ -1223,7 +1254,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         if field == "toBits" {
-            if !matches!(ty, LirType::F64(_)) {
+            if !matches!(ty, LirType::F64(_) | LirType::F32(_)) {
                 return self.fail(self.err(Code::E108, format!("unknown method `{field}`"), span));
             }
             if !argv.is_empty() {
@@ -1234,7 +1265,13 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 span,
                 dsts: vec![dst],
                 err: None,
-                target: CallTarget::Builtin("__rnx_float_to_bits".into()),
+                target: CallTarget::Builtin(
+                    if matches!(ty, LirType::F32(_)) {
+                        "__rnx_float32_to_bits".into()
+                    } else {
+                        "__rnx_float_to_bits".into()
+                    },
+                ),
                 args: vec![obj],
             })));
             return Ok((dst, Simple::Other));
@@ -1249,6 +1286,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             LirType::I64 => "__rnx_int_to_str",
             LirType::U64 => "__rnx_uint_to_str",
             LirType::F64(_) => "__rnx_float_to_str",
+            LirType::F32(_) => "__rnx_float32_to_str",
             LirType::Bool => "__rnx_bool_to_str",
             _ => return self.fail(self.err(Code::E108, format!("unknown method `{field}`"), span)),
         };

@@ -59,6 +59,9 @@ These types resolve from the prelude in every file:
 | `Int` | 64-bit signed integer. |
 | `Float` | Strict IEEE-754 double. |
 | `FastFloat` | Same 64 bits with reassociation permitted. |
+| `Float64` | Explicit spelling of `Float`. |
+| `Float32` | Strict IEEE-754 single precision (4 bytes per array element). |
+| `FastFloat32` | Single precision with reassociation permitted. |
 | `Bool` | `true` or `false`. |
 | `String` | UTF-8 text; literals are immortal. |
 | `Char` | Single scalar view into a `String`. |

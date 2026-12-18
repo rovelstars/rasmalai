@@ -3900,6 +3900,79 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
+                if &**n == "__rnx_float32_to_bits"
+                    || &**n == "__rnx_float32_from_bits"
+                    || &**n == "__rnx_float32_to_str"
+                {
+                    if &**n == "__rnx_float32_to_bits" {
+                        let v = float_of(cx, args[0], true)?;
+                        let site = cx
+                            .builder
+                            .build_call(cx.float32_to_bits, &[v.into()], "")
+                            .map_err(err)?;
+                        match site.try_as_basic_value() {
+                            ValueKind::Basic(v) => {
+                                if let Some(d) = dst {
+                                    store(cx, *d, v)?;
+                                }
+                            }
+                            ValueKind::Instruction(_) => {
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    "llvm subset: float32_to_bits returned void",
+                                ));
+                            }
+                        }
+                    } else if &**n == "__rnx_float32_from_bits" {
+                        let v = load(cx, args[0])?;
+                        let site = cx
+                            .builder
+                            .build_call(cx.float32_from_bits, &[v.into()], "")
+                            .map_err(err)?;
+                        match site.try_as_basic_value() {
+                            ValueKind::Basic(v) => {
+                                if let Some(d) = dst {
+                                    store_float(cx, *d, v.into_float_value())?;
+                                }
+                            }
+                            ValueKind::Instruction(_) => {
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    "llvm subset: float32_from_bits returned void",
+                                ));
+                            }
+                        }
+                    } else {
+                        let v = float_of(cx, args[0], true)?;
+                        let site = cx
+                            .builder
+                            .build_call(cx.float32_to_str, &[v.into()], "")
+                            .map_err(err)?;
+                        match site.try_as_basic_value() {
+                            ValueKind::Basic(bv) => {
+                                if let Some(d) = dst {
+                                    let h = cx
+                                        .builder
+                                        .build_ptr_to_int(
+                                            bv.into_pointer_value(),
+                                            cx.context.i64_type(),
+                                            "",
+                                        )
+                                        .map_err(err)?;
+                                    store(cx, *d, h.into())?;
+                                    own(cx, *d);
+                                }
+                            }
+                            ValueKind::Instruction(_) => {
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    "llvm subset: float32_to_str returned void",
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 if n.starts_with("__rnx_float_") {
                     let sym = format!("rnx_{}", &n[6..]);
                     let callee = cx.bytes_fns.get(sym.as_str()).copied().ok_or_else(|| {
@@ -4341,11 +4414,8 @@ pub(super) fn lower_calls(
                                 .build_int_truncate(v, cx.context.i8_type(), "")
                                 .map_err(err)?
                                 .into(),
-                            LirType::F64(_) => cx
-                                .builder
-                                .build_bit_cast(v, cx.context.f64_type(), "")
-                                .map_err(err)?
-                                .into(),
+                            LirType::F64(_) => float_of(cx, *a, false)?.into(),
+                            LirType::F32(_) => float_of(cx, *a, true)?.into(),
                             LirType::Pointer(_) => as_ptr(cx, v)?.into(),
                             _ => v.into(),
                         };
@@ -4385,6 +4455,27 @@ pub(super) fn lower_calls(
                                 ));
                             }
                         },
+                        LirType::F32(_) => match site.try_as_basic_value() {
+                            ValueKind::Basic(v) => {
+                                let w = cx
+                                    .builder
+                                    .build_bit_cast(v, cx.context.i32_type(), "")
+                                    .map_err(err)?
+                                    .into_int_value();
+                                Some(
+                                    cx.builder
+                                        .build_int_z_extend(w, cx.context.i64_type(), "")
+                                        .map_err(err)?
+                                        .into(),
+                                )
+                            }
+                            ValueKind::Instruction(_) => {
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    "llvm subset: foreign returned void",
+                                ));
+                            }
+                        },
                         LirType::Pointer(_) => match site.try_as_basic_value() {
                             ValueKind::Basic(v) => Some(
                                 cx.builder
@@ -4414,6 +4505,15 @@ pub(super) fn lower_calls(
                         },
                     };
                     if let (Some(d), Some(r)) = (dst, ret) {
+                        let r = match (cx.ftypes.get(*d as usize), &fdecl.ret) {
+                            (Some(LirType::F32(_)), LirType::F64(_)) => {
+                                convert_float_bits_value(cx, r.into_int_value(), false, true)?.into()
+                            }
+                            (Some(LirType::F64(_)), LirType::F32(_)) => {
+                                convert_float_bits_value(cx, r.into_int_value(), true, false)?.into()
+                            }
+                            _ => r,
+                        };
                         store(cx, *d, r)?;
                     }
                     return Ok(());
@@ -4438,9 +4538,18 @@ pub(super) fn lower_calls(
             let callee = cx.func_get(name).ok_or_else(|| {
                 Diagnostic::new(Code::E108, format!("llvm subset: unknown callee `{name}`"))
             })?;
+            let callee_params = &lir.functions[id].params;
             let argv: Vec<_> = args
                 .iter()
-                .map(|a| {
+                .enumerate()
+                .map(|(i, a)| {
+                    let want = callee_params.get(i).cloned();
+                    let have = cx.ftypes.get(*a as usize).cloned();
+                    if let (Some(have_ty), Some(want_ty)) = (&have, &want) {
+                        if let Some(to_f32) = float_width_target(have_ty, want_ty) {
+                            return Ok(float_slot_bits(cx, *a, to_f32)?.into());
+                        }
+                    }
                     let v = load_value(cx, *a).map(|x| x.into())?;
                     if matches!(cx.ftypes.get(*a as usize), Some(LirType::Any)) {
                         if let inkwell::values::BasicMetadataValueEnum::IntValue(iv) = v {
@@ -4487,6 +4596,15 @@ pub(super) fn lower_calls(
             } else if let Some(d) = dst {
                 match site.try_as_basic_value() {
                     ValueKind::Basic(v) => {
+                        let v = match (cx.ftypes.get(*d as usize), &callee_ret) {
+                            (Some(LirType::F32(_)), LirType::F64(_)) => {
+                                convert_float_bits_value(cx, v.into_int_value(), false, true)?.into()
+                            }
+                            (Some(LirType::F64(_)), LirType::F32(_)) => {
+                                convert_float_bits_value(cx, v.into_int_value(), true, false)?.into()
+                            }
+                            _ => v,
+                        };
                         store(cx, *d, v)?;
                         if matches!(
                             cx.ftypes.get(*d as usize),

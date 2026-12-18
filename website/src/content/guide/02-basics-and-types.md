@@ -69,9 +69,9 @@ Both print as you would expect: `2` and `-2`.
 > [!WARNING]
 > `Int()` on a `String` is an error, not a parse. Convert explicitly before doing arithmetic on CLI arguments or parsed text. There is no silent string-to-number coercion anywhere in the language.
 
-## Two float types, on purpose
+## Float types, strict and fast
 
-`Float` is an IEEE-754 double, the strict, predictable default. `FastFloat` is the same storage with relaxed optimization rules for hot numeric code. You opt in explicitly, and the two never mix in one expression:
+`Float` is an IEEE-754 double, the strict, predictable default. `FastFloat` is the same storage with relaxed optimization rules for hot numeric code. You opt in explicitly, and the two never mix in one expression. `Float32` is the same pair at single precision (4 bytes per array element) for dense numeric data, and `Float64` spells the double width out:
 
 ```rnx
 let c: Float = 10.5 * 2.0 + 20.25;

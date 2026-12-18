@@ -162,7 +162,7 @@ fn vec_entry<'a, T: Default>(v: &'a mut Vec<Option<T>>, l: Local) -> &'a mut T {
 fn is_scalar_field(ty: &LirType) -> bool {
     matches!(
         ty,
-        LirType::I64 | LirType::U64 | LirType::I8 | LirType::F64(_) | LirType::Bool | LirType::Null
+        LirType::I64 | LirType::U64 | LirType::I8 | LirType::F64(_) | LirType::F32(_) | LirType::Bool | LirType::Null
     )
 }
 
@@ -170,7 +170,7 @@ fn zero_lit(ty: &LirType) -> Option<Lit> {
     match ty {
         LirType::I64 | LirType::I8 => Some(Lit::Int(0)),
         LirType::U64 => Some(Lit::UInt(0)),
-        LirType::F64(kind) => Some(Lit::Float(0.0, *kind)),
+        LirType::F64(kind) | LirType::F32(kind) => Some(Lit::Float(0.0, *kind)),
         LirType::Bool => Some(Lit::Bool(false)),
         LirType::Null => Some(Lit::Null),
         _ => None,

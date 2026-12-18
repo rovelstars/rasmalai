@@ -5,6 +5,7 @@ use std::sync::Arc;
 pub enum CABI {
     Int,
     Float,
+    Float32,
     Bool,
     Void,
     Str,
@@ -24,6 +25,7 @@ impl CABI {
         match self {
             CABI::Int => "int64_t",
             CABI::Float => "double",
+            CABI::Float32 => "float",
             CABI::Bool => "bool",
             CABI::Void => "void",
             CABI::Str => "const char*",
@@ -43,7 +45,8 @@ impl CABI {
             Some("Int") | Some("Int64") | Some("Int32") | Some("Int16") | Some("Int8")
             | Some("UInt") | Some("UInt64") | Some("UInt32") | Some("UInt16") | Some("UInt8")
             | Some("Byte") | Some("Short") => Some(CABI::Int),
-            Some("Float") | Some("Float32") | Some("FastFloat") | Some("FastFloat32") => {
+            Some("Float32") | Some("FastFloat32") => Some(CABI::Float32),
+            Some("Float") | Some("Float64") | Some("FastFloat") | Some("FastFloat64") => {
                 Some(CABI::Float)
             }
             Some("Bool") => Some(CABI::Bool),

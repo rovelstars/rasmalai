@@ -121,6 +121,21 @@ pub unsafe extern "C" fn rnx_release_str(ptr: *mut u8) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_float32_to_str(v: f32) -> *mut u8 {
+    let text = format!("{}", v);
+    let bytes = text.as_bytes();
+    let out = str_alloc(bytes.len());
+    if out.is_null() {
+        return out;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(STR_HEADER), bytes.len());
+        out.add(STR_HEADER).add(bytes.len()).write(0);
+        out
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_float_to_str(bits: u64) -> *mut u8 {
     let text = fmt_float(f64::from_bits(bits));
     let bytes = text.as_bytes();
@@ -990,6 +1005,21 @@ pub mod freestanding_floor {
                 core::ptr::copy_nonoverlapping(b.add(STR_HEADER), dst.add(la), lb);
             }
             dst.add(la.wrapping_add(lb)).write(0);
+            out
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_float32_to_str(v: f32) -> *mut u8 {
+        let text = alloc::format!("{}", v);
+        let bytes = text.as_bytes();
+        let out = str_alloc(bytes.len());
+        if out.is_null() {
+            return out;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(STR_HEADER), bytes.len());
+            out.add(STR_HEADER).add(bytes.len()).write(0);
             out
         }
     }

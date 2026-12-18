@@ -66,6 +66,9 @@ struct RtIds {
     int_to_str: FuncId,
     uint_to_str: FuncId,
     float_to_str: FuncId,
+    float32_to_bits: FuncId,
+    float32_from_bits: FuncId,
+    float32_to_str: FuncId,
     bool_to_str: FuncId,
     any_to_str: FuncId,
     eq_any_str: FuncId,
@@ -300,6 +303,7 @@ fn fn_sig(f: &LirFunction) -> Signature {
         sig.params.push(AbiParam::new(match t {
             LirType::Vec4f => types::F32X4,
             LirType::Vec4i => types::I32X4,
+            LirType::F32(_) => types::F32,
             _ => types::I64,
         }));
     }
@@ -307,6 +311,7 @@ fn fn_sig(f: &LirFunction) -> Signature {
         sig.returns.push(AbiParam::new(match t {
             LirType::Vec4f => types::F32X4,
             LirType::Vec4i => types::I32X4,
+            LirType::F32(_) => types::F32,
             _ => types::I64,
         }));
     }
@@ -319,6 +324,7 @@ fn foreign_sig(f: &ForeignFn) -> Signature {
         sig.params.push(AbiParam::new(match t {
             LirType::I8 | LirType::Bool => types::I8,
             LirType::F64(_) => types::F64,
+            LirType::F32(_) => types::F32,
             _ => types::I64,
         }));
     }
@@ -326,6 +332,7 @@ fn foreign_sig(f: &ForeignFn) -> Signature {
         LirType::Void => {}
         LirType::I8 | LirType::Bool => sig.returns.push(AbiParam::new(types::I8)),
         LirType::F64(_) => sig.returns.push(AbiParam::new(types::F64)),
+        LirType::F32(_) => sig.returns.push(AbiParam::new(types::F32)),
         _ => sig.returns.push(AbiParam::new(types::I64)),
     }
     sig
@@ -717,6 +724,7 @@ fn array_capturable(inner: &LirType) -> bool {
         LirType::I64
             | LirType::Bool
             | LirType::F64(_)
+            | LirType::F32(_)
             | LirType::Null
             | LirType::Str
             | LirType::Closure
@@ -1073,5 +1081,19 @@ mod perf_map_tests {
         let entries = jit.perf_entries();
         assert!(entries.iter().any(|(name, _, _)| &**name == "Main"));
         assert!(entries.iter().all(|(name, addr, _)| names.contains(&**name) && *addr != 0), "{entries:?}");
+    }
+
+    #[test]
+    fn float32_arith_cmp_and_convert() {
+        let src = "fn add32(a: Float32, b: Float32): Float32 { return a + b; } fn Main(): Int { let c: Float32 = add32(1.5, 2.25); let arr: Array<Float32> = []; arr.push(c); let e: Float32 = arr[0]; if e > 3.0 { let d: Float = e; if d > 3.5 { return 7; } return 1; } return 0; }";
+        let mut module = frontend::modules::ModuleGraph::from_source(src).unwrap();
+        assert!(frontend::desugar::desugar(&mut module).is_empty());
+        let lir = lir::lower::lower(&module).unwrap();
+        assert!(
+            lir.functions.iter().any(|f| f.locals.iter().any(|t| matches!(t, LirType::F32(_)))),
+            "expected an F32 local in lowered Main"
+        );
+        let mut jit = Jit::compile(&lir).unwrap();
+        assert_eq!(jit.call("Main", &[]).unwrap(), 7);
     }
 }

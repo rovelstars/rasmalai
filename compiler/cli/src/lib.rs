@@ -1475,6 +1475,10 @@ mod run_lir_cache {
                 put_u8(out, 4);
                 put_float_kind(out, *k);
             }
+            LirType::F32(k) => {
+                put_u8(out, 22);
+                put_float_kind(out, *k);
+            }
             LirType::Bool => put_u8(out, 5),
             LirType::Str => put_u8(out, 6),
             LirType::Null => put_u8(out, 7),
@@ -1679,6 +1683,7 @@ mod run_lir_cache {
                 2 => LirType::U64,
                 3 => LirType::I8,
                 4 => LirType::F64(self.float_kind()?),
+                22 => LirType::F32(self.float_kind()?),
                 5 => LirType::Bool,
                 6 => LirType::Str,
                 7 => LirType::Null,
@@ -1839,6 +1844,8 @@ mod run_lir_cache {
                 put_float_kind(out, fk);
             }
             ConvertKind::FloatToInt => put_u8(out, 1),
+            ConvertKind::F32ToF64 => put_u8(out, 2),
+            ConvertKind::F64ToF32 => put_u8(out, 3),
         }
     }
 
@@ -1846,6 +1853,8 @@ mod run_lir_cache {
         Some(match c.u8v()? {
             0 => ConvertKind::IntToFloat(c.float_kind()?),
             1 => ConvertKind::FloatToInt,
+            2 => ConvertKind::F32ToF64,
+            3 => ConvertKind::F64ToF32,
             _ => return None,
         })
     }

@@ -127,7 +127,8 @@ impl<M: Module> FnLower<'_, M> {
                             self.any_retain_val(b, v);
                         }
                     }
-                    b.ins().store(MemFlagsData::trusted(), v, ptr, (24 + i * SLOT_SIZE) as i32);
+                    let sv = if matches!(ty, LirType::F32(_)) { self.i64_from_f32(b, v) } else { v };
+                    b.ins().store(MemFlagsData::trusted(), sv, ptr, (24 + i * SLOT_SIZE) as i32);
                 }
                 for i in payload.len()..max {
                     b.ins().store(MemFlagsData::trusted(), zero64, ptr, (24 + i * SLOT_SIZE) as i32);
@@ -169,7 +170,12 @@ impl<M: Module> FnLower<'_, M> {
                     return Err("enum payload out of bounds".to_string());
                 }
                 let ptr = self.val(b, *scrut);
-                let v = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, (24 + index * SLOT_SIZE) as i32);
+                let raw = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, (24 + index * SLOT_SIZE) as i32);
+                let v = if matches!(self.ftypes.get(*dst as usize), Some(LirType::F32(_))) {
+                    self.f32_from_i64_bits(b, raw)
+                } else {
+                    raw
+                };
                 self.set(b, *dst, v)?;
                 if matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)) {
                     if self.erased_obj(*dst) {
@@ -209,7 +215,12 @@ impl<M: Module> FnLower<'_, M> {
                 let recv = self.val(b, *obj);
                 self.trap_if_null(b, *span, "field of null", recv)?;
                 let (ptr, off) = self.indexed_field(b, *obj, *field)?;
-                let v = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, off as i32);
+                let raw = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, off as i32);
+                let v = if matches!(self.ftypes.get(*dst as usize), Some(LirType::F32(_))) {
+                    self.f32_from_i64_bits(b, raw)
+                } else {
+                    raw
+                };
                 self.set(b, *dst, v)?;
                 if matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)) {
                     if self.erased_obj(*dst) {
@@ -247,7 +258,12 @@ impl<M: Module> FnLower<'_, M> {
                     self.any_retain_val(b, v);
                 }
                 let old = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, off as i32);
-                b.ins().store(MemFlagsData::trusted(), v, ptr, off as i32);
+                let sv = if matches!(self.ftypes.get(*value as usize), Some(LirType::F32(_))) {
+                    self.i64_from_f32(b, v)
+                } else {
+                    v
+                };
+                b.ins().store(MemFlagsData::trusted(), sv, ptr, off as i32);
                 let ci = self.field_class(*obj, *field)?;
                 let fty = self.lir.classes[ci].fields[*field].ty.clone();
                 if matches!(fty, LirType::Any) {
@@ -297,7 +313,12 @@ impl<M: Module> FnLower<'_, M> {
                 let recv = self.val(b, *obj);
                 self.trap_if_null(b, *span, "field of null", recv)?;
                 let (ptr, off) = self.field_addr(b, *obj, field)?;
-                let v = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, off as i32);
+                let raw = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, off as i32);
+                let v = if matches!(self.ftypes.get(*dst as usize), Some(LirType::F32(_))) {
+                    self.f32_from_i64_bits(b, raw)
+                } else {
+                    raw
+                };
                 self.set(b, *dst, v)?;
                 if matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)) {
                     if self.erased_obj(*dst) {
@@ -335,7 +356,12 @@ impl<M: Module> FnLower<'_, M> {
                     self.any_retain_val(b, v);
                 }
                 let old = b.ins().load(types::I64, MemFlagsData::trusted(), ptr, off as i32);
-                b.ins().store(MemFlagsData::trusted(), v, ptr, off as i32);
+                let sv = if matches!(self.ftypes.get(*value as usize), Some(LirType::F32(_))) {
+                    self.i64_from_f32(b, v)
+                } else {
+                    v
+                };
+                b.ins().store(MemFlagsData::trusted(), sv, ptr, off as i32);
                 let name = match self.ftypes.get(*obj as usize) {
                     Some(LirType::Obj(name)) => name.clone(),
                     _ => return Err("field of non-object".to_string()),
@@ -674,7 +700,12 @@ impl<M: Module> FnLower<'_, M> {
                 }
                 let callee = self.module.declare_func_in_func(self.array_push, &mut b.func);
                 let a = self.val(b, *arr);
-                let v = self.val(b, *value);
+                let raw = self.val(b, *value);
+                let v = if matches!(self.ftypes.get(*value as usize), Some(LirType::F32(_))) {
+                    self.i64_from_f32(b, raw)
+                } else {
+                    raw
+                };
                 let e = b.ins().iconst(types::I64, *elem_size as i64);
                 b.ins().call(callee, &[a, v, e]);
         Ok(())
@@ -690,7 +721,12 @@ impl<M: Module> FnLower<'_, M> {
                 let i = self.val(b, *index);
                 let e = b.ins().iconst(types::I64, *elem_size as i64);
                 let inst = b.ins().call(callee, &[a, i, e]);
-                let v = b.inst_results(inst)[0];
+                let raw = b.inst_results(inst)[0];
+                let v = if matches!(self.ftypes.get(*dst as usize), Some(LirType::F32(_))) {
+                    self.f32_from_i64_bits(b, raw)
+                } else {
+                    raw
+                };
                 self.set(b, *dst, v)?;
                 if matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure)) {
                     if self.erased_obj(*dst) {
@@ -730,7 +766,12 @@ impl<M: Module> FnLower<'_, M> {
                 let callee = self.module.declare_func_in_func(fid, &mut b.func);
                 let a = self.val(b, *arr);
                 let i = self.val(b, *index);
-                let v = self.val(b, *value);
+                let raw = self.val(b, *value);
+                let v = if matches!(self.ftypes.get(*value as usize), Some(LirType::F32(_))) {
+                    self.i64_from_f32(b, raw)
+                } else {
+                    raw
+                };
                 let e = b.ins().iconst(types::I64, *elem_size as i64);
                 b.ins().call(callee, &[a, i, v, e]);
                 self.release_array_elem(b, *arr, old)?;
@@ -758,6 +799,14 @@ impl<M: Module> FnLower<'_, M> {
                 let p = self.val(b, *ptr);
                 let flags = MemFlagsData::new();
                 let v = match self.ftypes.get(*dst as usize) {
+                    Some(LirType::F32(_)) => {
+                        if *volatile {
+                            let bits = b.ins().atomic_load(types::I32, flags, p);
+                            b.ins().bitcast(types::F32, MemFlagsData::new(), bits)
+                        } else {
+                            b.ins().load(types::F32, flags, p, 0)
+                        }
+                    }
                     Some(LirType::Bool) | Some(LirType::I8) => {
                         let byte = if *volatile {
                             b.ins().atomic_load(types::I8, flags, p)
@@ -786,6 +835,14 @@ impl<M: Module> FnLower<'_, M> {
                 let v = self.val(b, *val);
                 let flags = MemFlagsData::new();
                 match self.ftypes.get(*val as usize) {
+                    Some(LirType::F32(_)) => {
+                        if *volatile {
+                            let bits = b.ins().bitcast(types::I32, MemFlagsData::new(), v);
+                            b.ins().atomic_store(flags, bits, p);
+                        } else {
+                            b.ins().store(flags, v, p, 0);
+                        }
+                    }
                     Some(LirType::Bool) | Some(LirType::I8) => {
                         let byte = b.ins().ireduce(types::I8, v);
                         if *volatile {
@@ -814,7 +871,12 @@ impl<M: Module> FnLower<'_, M> {
         let addr = b.ins().symbol_value(types::I64, gv);
         let flags = MemFlagsData::new();
         let raw = b.ins().load(types::I64, flags, addr, 0);
-        self.set(b, *dst, raw)?;
+        let v = if matches!(self.ftypes.get(*dst as usize), Some(LirType::F32(_))) {
+            self.f32_from_i64_bits(b, raw)
+        } else {
+            raw
+        };
+        self.set(b, *dst, v)?;
         Ok(())
     }
 
@@ -826,7 +888,12 @@ impl<M: Module> FnLower<'_, M> {
         let gv = self.module.declare_data_in_func(id, &mut b.func);
         let addr = b.ins().symbol_value(types::I64, gv);
         let flags = MemFlagsData::new();
-        let raw = self.val(b, *src);
+        let raw0 = self.val(b, *src);
+        let raw = if matches!(self.ftypes.get(*src as usize), Some(LirType::F32(_))) {
+            self.i64_from_f32(b, raw0)
+        } else {
+            raw0
+        };
         b.ins().store(flags, raw, addr, 0);
         Ok(())
     }
@@ -841,12 +908,12 @@ impl<M: Module> FnLower<'_, M> {
                     let dtor = self.dtor_addr(b, *obj)?;
                     self.release_obj_local(b, ptr, size, dtor);
                     self.owned.remove(obj);
-                    let z = b.ins().iconst(types::I64, 0);
+                    let z = self.zero_for_local(b, *obj);
                     b.def_var(self.vars[*obj as usize], z);
                     return Ok(());
                 }
                 self.release_any(b, *obj, None)?;
-                let z = b.ins().iconst(types::I64, 0);
+                let z = self.zero_for_local(b, *obj);
                 b.def_var(self.vars[*obj as usize], z);
         Ok(())
     }
@@ -866,7 +933,7 @@ impl<M: Module> FnLower<'_, M> {
                     b.ins().call(callee, &[ptr, n, dtor]);
                 }
                 self.owned.remove(obj);
-                let z = b.ins().iconst(types::I64, 0);
+                let z = self.zero_for_local(b, *obj);
                 b.def_var(self.vars[*obj as usize], z);
         Ok(())
     }

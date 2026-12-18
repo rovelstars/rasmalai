@@ -19,10 +19,7 @@ impl<M: Module> FnLower<'_, M> {
         let start = b.ins().iconst(types::I64, span.start as i64);
         let end = b.ins().iconst(types::I64, span.end as i64);
         b.ins().call(callee, &[m, start, end]);
-        let mut rs = Vec::with_capacity(self.ret_slots);
-        for _ in 0..self.ret_slots {
-            rs.push(b.ins().iconst(types::I64, 0));
-        }
+        let rs = self.ret_zeros(b);
         b.ins().return_(&rs);
         b.switch_to_block(ok_bb);
         b.seal_block(trap_bb);
@@ -75,6 +72,14 @@ impl<M: Module> FnLower<'_, M> {
                     }
                     Some(LirType::F64(_)) => {
                         let callee = self.module.declare_func_in_func(self.float_to_str, &mut b.func);
+                        let v = self.val(b, *src);
+                        let inst = b.ins().call(callee, &[v]);
+                        let r = b.inst_results(inst)[0];
+                        self.set(b, *dst, r)?;
+                        self.own(*dst);
+                    }
+                    Some(LirType::F32(_)) => {
+                        let callee = self.module.declare_func_in_func(self.float32_to_str, &mut b.func);
                         let v = self.val(b, *src);
                         let inst = b.ins().call(callee, &[v]);
                         let r = b.inst_results(inst)[0];
@@ -456,6 +461,7 @@ impl<M: Module> FnLower<'_, M> {
                             || &**n == "__rnx_int_to_str"
                             || &**n == "__rnx_uint_to_str"
                             || &**n == "__rnx_float_to_str"
+                            || &**n == "__rnx_float32_to_str"
                             || &**n == "__rnx_bool_to_str"
                             || &**n == "__rnx_string_char_code_at"
                             || &**n == "__rnx_string_from_char_code" =>
@@ -472,6 +478,7 @@ impl<M: Module> FnLower<'_, M> {
                             "__rnx_int_to_str" => self.int_to_str,
                             "__rnx_uint_to_str" => self.uint_to_str,
                             "__rnx_float_to_str" => self.float_to_str,
+                            "__rnx_float32_to_str" => self.float32_to_str,
                             "__rnx_bool_to_str" => self.bool_to_str,
                             _ => self.string_char_code_at,
                         };
@@ -498,6 +505,7 @@ impl<M: Module> FnLower<'_, M> {
                                 | "__rnx_int_to_str"
                                 | "__rnx_uint_to_str"
                                 | "__rnx_float_to_str"
+                                | "__rnx_float32_to_str"
                                 | "__rnx_bool_to_str"
                         );
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
@@ -606,7 +614,15 @@ impl<M: Module> FnLower<'_, M> {
                     }
                     CallTarget::Builtin(n) if &**n == "__rnx_any_box" => {
                         let callee = self.module.declare_func_in_func(self.any_box, &mut b.func);
-                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let mut argv = Vec::with_capacity(args.len());
+                        for a in args.iter() {
+                            if matches!(self.ftypes.get(*a as usize), Some(LirType::F32(_))) {
+                                let f = self.float_of(b, *a, types::F64)?;
+                                argv.push(self.bits_of_f64(b, f));
+                            } else {
+                                argv.push(self.val(b, *a));
+                            }
+                        }
                         let inst = b.ins().call(callee, &argv);
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
@@ -1492,6 +1508,38 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
+                    CallTarget::Builtin(n) if &**n == "__rnx_float32_to_bits" => {
+                        let callee = self.module.declare_func_in_func(self.float32_to_bits, &mut b.func);
+                        let a = args.first().ok_or("float32_to_bits arg".to_string())?;
+                        let v = self.float_of(b, *a, types::F32)?;
+                        let inst = b.ins().call(callee, &[v]);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, r)?;
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if &**n == "__rnx_float32_from_bits" => {
+                        let callee = self.module.declare_func_in_func(self.float32_from_bits, &mut b.func);
+                        let a = args.first().ok_or("float32_from_bits arg".to_string())?;
+                        let av = self.val(b, *a);
+                        let v = if matches!(self.ftypes.get(*a as usize), Some(LirType::F32(_))) {
+                            self.i64_from_f32(b, av)
+                        } else {
+                            av
+                        };
+                        let inst = b.ins().call(callee, &[v]);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            if matches!(self.ftypes.get(*d as usize), Some(LirType::F32(_))) {
+                                self.set(b, *d, r)?;
+                            } else {
+                                let w = self.i64_from_f32(b, r);
+                                self.set(b, *d, w)?;
+                            }
+                        }
+                        return Ok(());
+                    }
                     CallTarget::Builtin(n) if n.starts_with("__rnx_float_") => {
                         let sym = format!("rnx_{}", &n[6..]);
                         let fid = *self.bytes_fns.get(&sym).ok_or_else(|| {
@@ -1588,6 +1636,7 @@ impl<M: Module> FnLower<'_, M> {
                             Some(d) => match self.ftypes.get(*d as usize) {
                                 Some(LirType::Vec4f) => types::F32X4,
                                 Some(LirType::Vec4i) => types::I32X4,
+                                Some(LirType::F32(_)) => types::F32,
                                 _ => types::I64,
                             },
                             None => types::I64,
@@ -1756,6 +1805,7 @@ impl<M: Module> FnLower<'_, M> {
                             let cv = match want {
                                 LirType::I8 | LirType::Bool => b.ins().ireduce(types::I8, av),
                                 LirType::F64(_) => b.ins().bitcast(types::F64, MemFlagsData::new(), av),
+                                LirType::F32(_) => self.float_of(b, *a, types::F32)?,
                                 _ => av,
                             };
                             callargs.push(cv);
@@ -1775,6 +1825,17 @@ impl<M: Module> FnLower<'_, M> {
                                     let r = b.inst_results(inst)[0];
                                     let w = b.ins().bitcast(types::I64, MemFlagsData::new(), r);
                                     self.set(b, *d, w)?;
+                                }
+                            }
+                            LirType::F32(_) => {
+                                if let Some(d) = dst {
+                                    let r = b.inst_results(inst)[0];
+                                    if matches!(self.ftypes.get(*d as usize), Some(LirType::F32(_))) {
+                                        self.set(b, *d, r)?;
+                                    } else {
+                                        let w = self.i64_from_f32(b, r);
+                                        self.set(b, *d, w)?;
+                                    }
                                 }
                             }
                             _ => {

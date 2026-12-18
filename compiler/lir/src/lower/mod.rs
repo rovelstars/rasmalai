@@ -320,6 +320,8 @@ enum Simple {
     UInt,
     Strict,
     Fast,
+    Strict32,
+    Fast32,
     Other,
 }
 
@@ -437,7 +439,7 @@ fn result_tag(ty: &LirType) -> Option<u32> {
     match ty {
         LirType::I64 => Some(0),
         LirType::Bool => Some(1),
-        LirType::F64(_) => Some(2),
+        LirType::F64(_) | LirType::F32(_) => Some(2),
         LirType::Str => Some(3),
         LirType::Void | LirType::Null | LirType::Any => Some(6),
         _ => None,
@@ -461,6 +463,7 @@ fn lane_ty_name(kind: VecKind) -> &'static str {
 fn ty_name(ty: &LirType) -> String {
     match ty {
         LirType::F64(_) => "Float".to_string(),
+        LirType::F32(_) => "Float32".to_string(),
         LirType::I64 => "Int".to_string(),
         LirType::Vec4f => "Vec4f".to_string(),
         LirType::Vec4i => "Vec4i".to_string(),
@@ -472,6 +475,7 @@ fn switch_ty_name(ty: &LirType) -> String {
     match ty {
         LirType::I64 => "Int".to_string(),
         LirType::F64(_) => "Float".to_string(),
+        LirType::F32(_) => "Float32".to_string(),
         LirType::Bool => "Bool".to_string(),
         LirType::Str => "String".to_string(),
         LirType::Null => "Null".to_string(),
@@ -526,8 +530,10 @@ fn map_ty(t: &A::Type) -> LirType {
             LirType::U64
         }
         Some("Byte") => LirType::I8,
-        Some("Float") | Some("Float32") => LirType::F64(FloatKind::Strict),
-        Some("FastFloat") | Some("FastFloat32") => LirType::F64(FloatKind::Fast),
+        Some("Float") | Some("Float64") => LirType::F64(FloatKind::Strict),
+        Some("Float32") => LirType::F32(FloatKind::Strict),
+        Some("FastFloat") | Some("FastFloat64") => LirType::F64(FloatKind::Fast),
+        Some("FastFloat32") => LirType::F32(FloatKind::Fast),
         Some("Bool") => LirType::Bool,
         Some("Vec4f") => LirType::Vec4f,
         Some("Vec4i") => LirType::Vec4i,
@@ -667,7 +673,8 @@ fn intrin_sig(n: &str) -> Option<(usize, LirType, Simple)> {
         "Bool" => LirType::Bool,
         "String" => LirType::Str,
         "Void" => LirType::Null,
-        "Float" => LirType::F64(FloatKind::Strict),
+        "Float" | "Float64" => LirType::F64(FloatKind::Strict),
+        "Float32" => LirType::F32(FloatKind::Strict),
         "Array<Int>" => LirType::Array(Arc::new(LirType::I64)),
         "Array<String>" => LirType::Array(Arc::new(LirType::Str)),
         "Array<Any>" => LirType::Array(Arc::new(LirType::Any)),
@@ -689,6 +696,8 @@ fn simple_of(ty: &LirType) -> Simple {
         LirType::U64 => Simple::UInt,
         LirType::F64(FloatKind::Strict) => Simple::Strict,
         LirType::F64(FloatKind::Fast) => Simple::Fast,
+        LirType::F32(FloatKind::Strict) => Simple::Strict32,
+        LirType::F32(FloatKind::Fast) => Simple::Fast32,
         _ => Simple::Other,
     }
 }
@@ -2784,7 +2793,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 .cloned()
                 .unwrap_or(LirType::Any);
             match vt {
-                LirType::I64 | LirType::Bool | LirType::F64(_) => {
+                LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::F32(_) => {
                     let dst = self.local(vt);
                     self.nub_box(dst, v, span);
                     return Ok(vec![dst]);

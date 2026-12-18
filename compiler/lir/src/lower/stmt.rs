@@ -680,17 +680,21 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 .cloned()
                 .unwrap_or(LirType::Any);
             if matches!(vt, LirType::Null)
-                && matches!(t, LirType::I64 | LirType::Bool | LirType::F64(_))
+                && matches!(t, LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::F32(_))
                 && !ty.as_ref().is_some_and(|at| nub_ty(at))
             {
                 let lit = match &t {
                     LirType::Bool => Lit::Bool(false),
-                    LirType::F64(k) => Lit::Float(0.0, *k),
+                    LirType::F64(k) | LirType::F32(k) => Lit::Float(0.0, *k),
                     _ => Lit::Int(0),
                 };
                 let zv = self.local(t.clone());
                 self.emit(Instr::Const { span, dst: zv, lit });
                 zv
+            } else if matches!(t, LirType::F32(_)) && vt != t {
+                self.coerce_to_slot(v, &t, value.span)
+            } else if matches!((&vt, &t), (LirType::Array(a), LirType::Array(b)) if matches!((&**a, &**b), (LirType::F64(_), LirType::F32(_)) | (LirType::F32(_), LirType::F64(_)))) {
+                self.coerce_to_slot(v, &t, value.span)
             } else {
                 v
             }
@@ -1112,6 +1116,15 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         }
                     } else {
                         let v = self.nub_use(v, span);
+                        let dt = self.func.locals.get(dst as usize).cloned().unwrap_or(LirType::Any);
+                        let vt = self.func.locals.get(v as usize).cloned().unwrap_or(LirType::Any);
+                        let v = if matches!(dt, LirType::F32(_)) && vt != dt {
+                            self.coerce_to_slot(v, &dt, span)
+                        } else if matches!((&vt, &dt), (LirType::Array(a), LirType::Array(b)) if matches!((&**a, &**b), (LirType::F64(_), LirType::F32(_)) | (LirType::F32(_), LirType::F64(_)))) {
+                            self.coerce_to_slot(v, &dt, span)
+                        } else {
+                            v
+                        };
                         self.emit_copy(dst, v, span);
                     }
                     if let (Some(slot), Some(old)) = (backing_slot, backing_old) {

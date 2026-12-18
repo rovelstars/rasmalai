@@ -390,3 +390,68 @@ fn generic_array_mutation_propagates_to_caller() {
         );
     }
 }
+
+const FLOAT32_SRC: &str = r#"fn Main(): Int {
+    let a: Float32 = 1.5;
+    let b: Float32 = 2.25;
+    let c: Float32 = a * b + 1.0;
+    let big: Float32 = 16777217.0;
+    let widened: Float = Float(big);
+    let narrowed: Float32 = 0.1;
+    let arr: Array<Float32> = [1.5, 2.5, 3.5];
+    arr.push(4.5);
+    arr[0] = 9.5;
+    let bits = c.toBits();
+    let back = Float32.fromBits(bits);
+    let fast: FastFloat32 = a.asFast() * b.asFast();
+    let mixed: Float = Float(a) + 2.5;
+    let casted: Float32 = Float32(3);
+    let from_int: Float32 = 7;
+    println!("c:", c, c.toString());
+    println!("big:", big, widened == 16777216.0);
+    println!("narrowed:", narrowed > 0.09 && narrowed < 0.11, Float(narrowed) > 0.1);
+    println!("arr:", arr.length(), arr[0], arr[3]);
+    println!("bits:", back == c, Float32.isNaN(c), Float32.nan() != Float32.nan());
+    println!("fast:", fast.asStrict(), fast.asStrict() == 3.375);
+    println!("mixed:", mixed, casted, from_int, Int(from_int));
+    if c == 4.375 && big == 16777216.0 && arr[0] == 9.5 && back == c && fast.asStrict() == 3.375 && mixed == 4.0 && casted == 3.0 {
+        return 42;
+    }
+    return 1;
+}
+"#;
+
+#[test]
+fn float32_semantics_agree_across_backends() {
+    let (path, _dir) = write_src("float32-parity", FLOAT32_SRC);
+    for backend in BACKENDS {
+        let out = run(&path, backend);
+        assert_status(&out, 42, backend);
+        assert_eq!(
+            stdout(&out),
+            "c: 4.375 4.375\nbig: 16777216.0 true\nnarrowed: true true\narr: 4 9.5 4.5\nbits: true false true\nfast: 3.375 true\nmixed: 4.0 3.0 7.0 7\n",
+            "{backend} float32 semantics"
+        );
+    }
+}
+
+const FLOAT32_MIX_SRC: &str = r#"fn Main(): Int {
+    let a: Float32 = 1.5;
+    let b = a.asFast() + 2.5;
+    println!(b);
+    return 42;
+}
+"#;
+
+#[test]
+fn float32_strict_fast_mix_is_e305() {
+    let (path, _dir) = write_src("float32-mix", FLOAT32_MIX_SRC);
+    for backend in BACKENDS {
+        let out = run(&path, backend);
+        let combined = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(
+            combined.contains("E305"),
+            "{backend}: expected E305 for Float32/FastFloat32 mix, got: {combined}"
+        );
+    }
+}

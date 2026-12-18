@@ -1,5 +1,26 @@
 use super::*;
 
+fn width_copy(cx: &mut FnCx, dst: Local, src: Local) -> Result<bool, Diagnostic> {
+    if dst == src {
+        return Ok(false);
+    }
+    let (s, d) = (
+        cx.ftypes.get(src as usize).cloned(),
+        cx.ftypes.get(dst as usize).cloned(),
+    );
+    let (Some(s), Some(d)) = (s, d) else {
+        return Ok(false);
+    };
+    match float_width_target(&s, &d) {
+        Some(to_f32) => {
+            let f = float_of(cx, src, to_f32)?;
+            store_float(cx, dst, f)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 pub(super) fn lower_casts(
     cx: &mut FnCx,
     lir: &Module,
@@ -20,7 +41,15 @@ pub(super) fn lower_casts(
                     Lit::UInt(i) => cx.context.i64_type().const_int(*i, false),
                     Lit::Bool(b) => cx.context.i64_type().const_int(*b as u64, false),
                     Lit::Null => cx.context.i64_type().const_zero(),
-                    Lit::Float(f, _) => cx.context.i64_type().const_int(f.to_bits(), false),
+                    Lit::Float(f, _) => {
+                        if matches!(cx.ftypes.get(*dst as usize), Some(LirType::F32(_))) {
+                            cx.context
+                                .i64_type()
+                                .const_int((*f as f32).to_bits() as u64, false)
+                        } else {
+                            cx.context.i64_type().const_int(f.to_bits(), false)
+                        }
+                    }
                     _ => return Err(Diagnostic::new(Code::E108, "llvm subset: non-scalar const")),
                 };
                 store(cx, *dst, v.into())?;
@@ -36,7 +65,8 @@ pub(super) fn lower_casts(
                     | Some(LirType::Closure)
                     | Some(LirType::Error)
             );
-            if dst_hold && *dst != *src {
+            if width_copy(cx, *dst, *src)? {
+            } else if dst_hold && *dst != *src {
                 let v = load(cx, *src)?;
                 store(cx, *dst, v.into())?;
                 let retained = cx
@@ -86,7 +116,8 @@ pub(super) fn lower_casts(
                     | Some(LirType::Error)
             );
             let dst_any = matches!(cx.ftypes.get(*dst as usize), Some(LirType::Any));
-            if dst_any && *dst != *src {
+            if width_copy(cx, *dst, *src)? {
+            } else if dst_any && *dst != *src {
                 let v = load(cx, *src)?;
                 let slot_move = cx
                     .copy_retain_ok
@@ -163,21 +194,22 @@ pub(super) fn lower_casts(
         }
         Instr::Convert { dst, src, kind, .. } => {
             let f64t = cx.context.f64_type();
+            let f32t = cx.context.f32_type();
             match kind {
                 ConvertKind::IntToFloat(_) => {
-                    let bits = load(cx, *src)?;
-                    let f = match cx.ftypes.get(*src as usize) {
-                        Some(LirType::F64(_)) => cx
-                            .builder
-                            .build_bit_cast(bits, f64t, "f")
-                            .map_err(err)?
-                            .into_float_value(),
-                        _ => cx
-                            .builder
-                            .build_signed_int_to_float(bits, f64t, "f")
-                            .map_err(err)?,
-                    };
-                    store_double(cx, *dst, f)?;
+                    let want_f32 = dst_is_f32(cx, *dst, &[*src]);
+                    let f = float_of(cx, *src, want_f32)?;
+                    store_float(cx, *dst, f)?;
+                }
+                ConvertKind::F32ToF64 => {
+                    let f = float_of(cx, *src, true)?;
+                    let d = cx.builder.build_float_ext(f, f64t, "f").map_err(err)?;
+                    store_float(cx, *dst, d)?;
+                }
+                ConvertKind::F64ToF32 => {
+                    let f = float_of(cx, *src, false)?;
+                    let d = cx.builder.build_float_trunc(f, f32t, "f").map_err(err)?;
+                    store_float(cx, *dst, d)?;
                 }
                 ConvertKind::FloatToInt => {
                     let f = double_of(cx, *src)?;
@@ -283,6 +315,12 @@ pub(super) fn lower_casts(
                     let v = load(cx, *src)?;
                     cx.builder
                         .build_call(cx.float_to_str, &[v.into()], "")
+                        .map_err(err)?
+                }
+                Some(LirType::F32(_)) => {
+                    let v = float_of(cx, *src, true)?;
+                    cx.builder
+                        .build_call(cx.float32_to_str, &[v.into()], "")
                         .map_err(err)?
                 }
                 _ => {

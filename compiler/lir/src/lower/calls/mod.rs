@@ -17,6 +17,7 @@ pub(super) fn child_type_name(ty: &LirType) -> String {
         LirType::U64 => "UInt".to_string(),
         LirType::I8 => "Byte".to_string(),
         LirType::F64(_) => "Float".to_string(),
+        LirType::F32(_) => "Float32".to_string(),
         LirType::Bool => "Bool".to_string(),
         LirType::Str => "String".to_string(),
         LirType::Null => "Null".to_string(),
@@ -458,7 +459,11 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         short,
                         "Int"
                             | "Float"
+                            | "Float64"
+                            | "Float32"
                             | "FastFloat"
+                            | "FastFloat64"
+                            | "FastFloat32"
                             | "Bool"
                             | "String"
                             | "Char"
@@ -569,38 +574,39 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 self.emit_copy(dst, v, span);
                 return Ok((dst, Simple::UInt));
             }
-            if short_name(n) == "Float"
-                || short_name(n) == "FastFloat"
-                || short_name(n) == "Int"
-            {
+            if matches!(
+                short_name(n),
+                "Float" | "Float64" | "FastFloat" | "FastFloat64" | "Float32" | "FastFloat32" | "Int"
+            ) {
                 if args.len() != 1 {
                     return self.fail(self.err(Code::E108, format!("`{n}` takes 1 arg"), span));
                 }
                 let (v, _) = args.view(0).lower(self)?;
                 let sty = self.func.locals[v as usize].clone();
                 let want_float = short_name(n) != "Int";
-                let want_kind = if short_name(n) == "FastFloat" {
-                    FloatKind::Fast
-                } else {
-                    FloatKind::Strict
+                let want_ty = match short_name(n) {
+                    "FastFloat" | "FastFloat64" => LirType::F64(FloatKind::Fast),
+                    "FastFloat32" => LirType::F32(FloatKind::Fast),
+                    "Float32" => LirType::F32(FloatKind::Strict),
+                    "Int" => LirType::I64,
+                    _ => LirType::F64(FloatKind::Strict),
+                };
+                let want_kind = match &want_ty {
+                    LirType::F64(k) | LirType::F32(k) => *k,
+                    _ => FloatKind::Strict,
                 };
                 match (&sty, want_float) {
-                    (LirType::I64, true) => {
-                        let dst = self.local(LirType::F64(want_kind));
+                    (LirType::I64 | LirType::U64, true) => {
+                        let dst = self.local(want_ty.clone());
                         self.emit(Instr::Convert {
                             span,
                             dst,
                             src: v,
                             kind: ConvertKind::IntToFloat(want_kind),
                         });
-                        let s = if want_kind == FloatKind::Fast {
-                            Simple::Fast
-                        } else {
-                            Simple::Strict
-                        };
-                        return Ok((dst, s));
+                        return Ok((dst, simple_of(&want_ty)));
                     }
-                    (LirType::F64(_), false) => {
+                    (LirType::F64(_) | LirType::F32(_), false) => {
                         let dst = self.local(LirType::I64);
                         self.emit(Instr::Convert {
                             span,
@@ -615,15 +621,28 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         self.emit_copy(dst, v, span);
                         return Ok((dst, Simple::Int));
                     }
-                    (LirType::F64(_), true) => {
-                        let dst = self.local(LirType::F64(want_kind));
-                        self.emit_copy(dst, v, span);
-                        let s = if want_kind == FloatKind::Fast {
-                            Simple::Fast
+                    (LirType::F64(_) | LirType::F32(_), true) => {
+                        let dst = self.local(want_ty.clone());
+                        let same_width = matches!(
+                            (&sty, &want_ty),
+                            (LirType::F32(_), LirType::F32(_)) | (LirType::F64(_), LirType::F64(_))
+                        );
+                        if same_width {
+                            self.emit_copy(dst, v, span);
                         } else {
-                            Simple::Strict
-                        };
-                        return Ok((dst, s));
+                            let kind = if matches!(sty, LirType::F32(_)) {
+                                ConvertKind::F32ToF64
+                            } else {
+                                ConvertKind::F64ToF32
+                            };
+                            self.emit(Instr::Convert {
+                                span,
+                                dst,
+                                src: v,
+                                kind,
+                            });
+                        }
+                        return Ok((dst, simple_of(&want_ty)));
                     }
                     _ => {
                         return self.fail(self.err(
@@ -753,6 +772,16 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                             argv.push(dst);
                         }
                         LirType::F64(_) => argv.push(v),
+                        LirType::F32(_) => {
+                            let dst = self.local(LirType::F64(FloatKind::Strict));
+                            self.emit(Instr::Convert {
+                                span,
+                                dst,
+                                src: v,
+                                kind: ConvertKind::F32ToF64,
+                            });
+                            argv.push(dst);
+                        }
                         _ => {
                             return self.fail(self.err(
                                 Code::E108,
@@ -844,8 +873,15 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 if let Some(kind) = vec_name(root) {
                     return self.lower_vec_static(kind, field, args, span);
                 }
-                if &**root == "Float" || root.ends_with(".Float") {
-                    return self.lower_float_static(field, args, span);
+                if &**root == "Float"
+                    || root.ends_with(".Float")
+                    || &**root == "Float64"
+                    || root.ends_with(".Float64")
+                {
+                    return self.lower_float_static(field, args, span, false);
+                }
+                if &**root == "Float32" || root.ends_with(".Float32") {
+                    return self.lower_float_static(field, args, span, true);
                 }
                 if self.module.class_index.contains_key(&**root) {
                     if (field == "parse" || field == "decode")
@@ -1265,15 +1301,14 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     FloatKind::Strict
                 };
                 match &ty {
-                    LirType::F64(_) => {
-                        let dst = self.local(LirType::F64(want));
-                        self.emit_copy(dst, obj, span);
-                        let s = if want == FloatKind::Fast {
-                            Simple::Fast
-                        } else {
-                            Simple::Strict
+                    LirType::F64(_) | LirType::F32(_) => {
+                        let dst_ty = match ty {
+                            LirType::F32(_) => LirType::F32(want),
+                            _ => LirType::F64(want),
                         };
-                        return Ok((dst, s));
+                        let dst = self.local(dst_ty.clone());
+                        self.emit_copy(dst, obj, span);
+                        return Ok((dst, simple_of(&dst_ty)));
                     }
                     _ => {
                         return self.fail(self.err(
@@ -1361,7 +1396,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             }
             if matches!(
                 ty,
-                LirType::I64 | LirType::U64 | LirType::F64(_) | LirType::Bool
+                LirType::I64 | LirType::U64 | LirType::F64(_) | LirType::F32(_) | LirType::Bool
             ) {
                 if let Some(eid) = self.find_extension(&ty, field) {
                     return self.lower_ext_call(eid, obj, args, &argv, targs, span);

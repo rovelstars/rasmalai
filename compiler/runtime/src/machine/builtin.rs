@@ -543,6 +543,9 @@ enum BuiltinId {
     RnxFloatNan,
     RnxFloatToBits,
     RnxFloatFromBits,
+    RnxFloat32ToBits,
+    RnxFloat32FromBits,
+    RnxFloat32ToStr,
     RnxFloatFma,
     RnxPrngSeed,
     RnxPrngNext,
@@ -879,6 +882,9 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_float_nan", BuiltinId::RnxFloatNan),
     ("__rnx_float_to_bits", BuiltinId::RnxFloatToBits),
     ("__rnx_float_from_bits", BuiltinId::RnxFloatFromBits),
+    ("__rnx_float32_to_bits", BuiltinId::RnxFloat32ToBits),
+    ("__rnx_float32_from_bits", BuiltinId::RnxFloat32FromBits),
+    ("__rnx_float32_to_str", BuiltinId::RnxFloat32ToStr),
     ("__rnx_float_fma", BuiltinId::RnxFloatFma),
     ("__rnx_prng_seed", BuiltinId::RnxPrngSeed),
     ("__rnx_prng_next", BuiltinId::RnxPrngNext),
@@ -3584,6 +3590,26 @@ impl<'a> Machine<'a> {
                 )),
                 _ => Err(ExecError::Fatal("`Float.fromBits` needs an Int argument".to_string())),
             },
+            Some(BuiltinId::RnxFloat32ToBits) => match args.as_slice() {
+                [Value::Float(f, _)] => Ok(Value::Int((*f as f32).to_bits() as i64)),
+                _ => Err(ExecError::Fatal("`toBits` needs a Float32 receiver".to_string())),
+            },
+            Some(BuiltinId::RnxFloat32FromBits) => match args.as_slice() {
+                [Value::Int(b)] => Ok(Value::Float(
+                    f32::from_bits(*b as u32) as f64,
+                    lir::instr::FloatKind::Strict,
+                )),
+                _ => {
+                    Err(ExecError::Fatal("`Float32.fromBits` needs an Int argument".to_string()))
+                }
+            },
+            Some(BuiltinId::RnxFloat32ToStr) => match args.as_slice() {
+                [Value::Float(f, _)] => Ok(Value::Str(std::sync::Arc::from(format!(
+                    "{}",
+                    *f as f32
+                )))),
+                _ => Err(ExecError::Fatal("`toString` needs a Float32 receiver".to_string())),
+            },
             Some(BuiltinId::RnxFloatFma) => match args.as_slice() {
                 [Value::Float(a, _), Value::Float(b, _), Value::Float(c, _)] => Ok(Value::Float(
                     a.mul_add(*b, *c),
@@ -3713,7 +3739,7 @@ mod tests {
 
     #[test]
     fn builtin_table_resolves_every_builtin_name() {
-        assert_eq!(BUILTIN_NAMES.len(), 333);
+        assert_eq!(BUILTIN_NAMES.len(), 336);
         for (name, id) in BUILTIN_NAMES {
             assert_eq!(builtin_id(name), Some(*id), "builtin {name}");
             assert_eq!(

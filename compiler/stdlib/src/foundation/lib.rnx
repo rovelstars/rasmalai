@@ -50,6 +50,48 @@ pub class Float {}
  */
 pub class FastFloat {}
 
+/** Single-precision float type: an IEEE-754 float with a 32-bit
+ * representation. Storage in an `Array<Float32>` takes 4 bytes per
+ * element, so large numeric data stays dense. Method names mirror
+ * `Float`: `toString(): String`, `toBits(): Int`, `asFast():
+ * FastFloat32`, `asStrict(): Float32`. Statics: `Float32.nan()`,
+ * `Float32.isNaN(x)`, `Float32.fma(a, b, c)`, `Float32.fromBits(bits)`.
+ * Mixing widths in one expression widens to `Float` instead of
+ * narrowing, so a `Float32` result assigned from wider math converts
+ * back explicitly.
+ * @example
+ * let c: Float32 = 10.5;
+ * println!(c * 2.0, Float32.fromBits(c.toBits()) == c);
+ */
+pub class Float32 {}
+
+/** Relaxed single-precision float type. Same relaxation rules as
+ * `FastFloat`, at 32-bit width. Produced by `Float32.asFast()` and
+ * read back with `asStrict()`.
+ * @example
+ * let c: Float32 = 10.5;
+ * let scaled = c.asFast() * c.asFast();
+ * println!(scaled.asStrict());
+ */
+pub class FastFloat32 {}
+
+/** Explicit spelling of the 64-bit float type. `Float64` is the same
+ * type as `Float`; the longer name exists for code that wants the
+ * width stated at the declaration site.
+ * @example
+ * let c: Float64 = 10.5;
+ * println!(c.asStrict());
+ */
+pub class Float64 {}
+
+/** Explicit spelling of the relaxed 64-bit float type. Same type as
+ * `FastFloat`.
+ * @example
+ * let c: FastFloat64 = 10.5.asFast();
+ * println!(c.asStrict());
+ */
+pub class FastFloat64 {}
+
 /** Foundation boolean type: `true` or `false`.
  *
  * Methods: `toString(): String`, which prints `true` or `false`.

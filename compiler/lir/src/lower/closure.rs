@@ -51,6 +51,9 @@ pub(super) fn infer_simple(
                 infer_simple(&lhs.node, params, hints, resolve),
                 infer_simple(&rhs.node, params, hints, resolve),
             ) {
+                (Some(LirType::F32(_)), Some(LirType::F32(_))) => {
+                    Some(LirType::F32(FloatKind::Strict))
+                }
                 (Some(LirType::F64(_)), _) | (_, Some(LirType::F64(_))) => {
                     Some(LirType::F64(FloatKind::Strict))
                 }
@@ -67,7 +70,7 @@ pub(super) fn infer_simple(
         A::Expr::Call { callee, .. } => match &callee.node {
             A::Expr::Member { base, field } => {
                 let base_ty = infer_simple(&base.node, params, hints, resolve)?;
-                if matches!(base_ty, LirType::I64 | LirType::F64(_) | LirType::Bool)
+                if matches!(base_ty, LirType::I64 | LirType::F64(_) | LirType::F32(_) | LirType::Bool)
                     && &**field == "toString"
                 {
                     return Some(LirType::Str);

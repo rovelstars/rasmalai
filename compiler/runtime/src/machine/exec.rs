@@ -24,10 +24,14 @@ impl<'a> Machine<'a> {
         }
         match ins {
             Instr::Const { dst, lit , ..} => {
+                let dst32 = matches!(self.local_ty(fr, *dst), LirType::F32(_));
                 fr.locals[*dst as usize] = match lit {
                     Lit::Int(i) => Value::Int(*i),
                     Lit::UInt(i) => Value::UInt(*i),
-                    Lit::Float(f, k) => Value::Float(*f, *k),
+                    Lit::Float(f, k) => Value::Float(
+                        if dst32 { *f as f32 as f64 } else { *f },
+                        *k,
+                    ),
                     Lit::Bool(b) => Value::Bool(*b),
                     Lit::Str(s) => Value::Str(self.lit_str(s)),
                     Lit::Null => Value::Null,
@@ -54,16 +58,29 @@ impl<'a> Machine<'a> {
                         if fr.owned.contains(dst) {
                             self.drop_local(fr, *dst)?;
                         }
-                        let v = fr.locals[*src as usize].clone();
+                        let mut v = fr.locals[*src as usize].clone();
+                        if matches!(self.local_ty(fr, *dst), LirType::F32(_)) {
+                            if let Value::Float(f, k) = v {
+                                v = Value::Float(f as f32 as f64, k);
+                            }
+                        }
                         fr.locals[*dst as usize] = self.shared(v);
                     }
                 }
             }
             Instr::Convert { dst, src, kind , ..} => {
+                let dst32 = matches!(self.local_ty(fr, *dst), LirType::F32(_));
+                let narrow = |f: f64, k: FloatKind| -> Value {
+                    if dst32 {
+                        Value::Float(f as f32 as f64, k)
+                    } else {
+                        Value::Float(f, k)
+                    }
+                };
                 let r = match kind {
                     ConvertKind::IntToFloat(k) => match &fr.locals[*src as usize] {
-                        Value::Int(i) => Value::Float(*i as f64, *k),
-                        Value::Float(f, _) => Value::Float(*f, *k),
+                        Value::Int(i) => narrow(*i as f64, *k),
+                        Value::Float(f, _) => narrow(*f, *k),
                         _ => return Err(ExecError::Fatal("int-to-float of non-number".to_string())),
                     },
                     ConvertKind::FloatToInt => match &fr.locals[*src as usize] {
@@ -71,16 +88,44 @@ impl<'a> Machine<'a> {
                         Value::Int(i) => Value::Int(*i),
                         _ => return Err(ExecError::Fatal("float-to-int of non-number".to_string())),
                     },
+                    ConvertKind::F32ToF64 => match &fr.locals[*src as usize] {
+                        Value::Float(f, k) => Value::Float(*f, *k),
+                        _ => return Err(ExecError::Fatal("float-to-float of non-number".to_string())),
+                    },
+                    ConvertKind::F64ToF32 => match &fr.locals[*src as usize] {
+                        Value::Float(f, k) => narrow(*f, *k),
+                        _ => return Err(ExecError::Fatal("float-to-float of non-number".to_string())),
+                    },
                 };
                 fr.locals[*dst as usize] = r;
             }
             Instr::Arith { op, kind, dst, lhs, rhs, .. } => {
-                let r = arith(
-                    *op,
-                    *kind,
-                    &fr.locals[*lhs as usize],
-                    &fr.locals[*rhs as usize],
-                )?;
+                let dst32 = matches!(self.local_ty(fr, *dst), LirType::F32(_));
+                let r = if dst32 {
+                    let (a, ak) = num(&fr.locals[*lhs as usize])?;
+                    let (b, _) = num(&fr.locals[*rhs as usize])?;
+                    let (x, y) = (a as f32, b as f32);
+                    let v = match op {
+                        ArithOp::Add => x + y,
+                        ArithOp::Sub => x - y,
+                        ArithOp::Mul => x * y,
+                        ArithOp::Div => x / y,
+                        ArithOp::Mod => x % y,
+                        _ => {
+                            return Err(ExecError::Fatal(
+                                "bitwise operations need `Int` operands".to_string(),
+                            ))
+                        }
+                    };
+                    Value::Float(v as f64, ak)
+                } else {
+                    arith(
+                        *op,
+                        *kind,
+                        &fr.locals[*lhs as usize],
+                        &fr.locals[*rhs as usize],
+                    )?
+                };
                 fr.locals[*dst as usize] = r;
             }
             Instr::Fma { dst, a, b, c, .. } => {
@@ -89,7 +134,11 @@ impl<'a> Machine<'a> {
                 let (z, zk) = num(&fr.locals[*c as usize])?;
                 let fast = xk == FloatKind::Fast || yk == FloatKind::Fast || zk == FloatKind::Fast;
                 let k = if fast { FloatKind::Fast } else { FloatKind::Strict };
-                let r = x.mul_add(y, z);
+                let r = if matches!(self.local_ty(fr, *dst), LirType::F32(_)) {
+                    (x as f32).mul_add(y as f32, z as f32) as f64
+                } else {
+                    x.mul_add(y, z)
+                };
                 fr.locals[*dst as usize] = Value::Float(r, k);
             }
             Instr::Cmp { op, kind, dst, lhs, rhs, .. } => {

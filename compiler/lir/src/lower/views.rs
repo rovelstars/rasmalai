@@ -7,13 +7,25 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             LirType::I64 | LirType::I8 => Some(0),
             LirType::U64 => Some(10),
             LirType::Bool => Some(1),
-            LirType::F64(_) => Some(2),
+            LirType::F64(_) | LirType::F32(_) => Some(2),
             LirType::Str => Some(3),
             _ => None,
         }
     }
 
     pub(super) fn emit_any_box(&mut self, dst: Local, tag: i64, src: Local, span: Span) {
+        let src = if matches!(self.func.locals.get(src as usize), Some(LirType::F32(_))) {
+            let wide = self.local(LirType::F64(FloatKind::Strict));
+            self.emit(Instr::Convert {
+                span,
+                dst: wide,
+                src,
+                kind: ConvertKind::F32ToF64,
+            });
+            wide
+        } else {
+            src
+        };
         let tag_local = self.local(LirType::I64);
         self.emit(Instr::Const {
             span,
@@ -30,6 +42,17 @@ impl<'a, 'ast> Builder<'a, 'ast> {
     }
 
     pub(super) fn emit_any_unbox(&mut self, dst: Local, src: Local, span: Span) {
+        if matches!(self.func.locals.get(dst as usize), Some(LirType::F32(_))) {
+            let wide = self.local(LirType::F64(FloatKind::Strict));
+            self.emit_any_unbox(wide, src, span);
+            self.emit(Instr::Convert {
+                span,
+                dst,
+                src: wide,
+                kind: ConvertKind::F64ToF32,
+            });
+            return;
+        }
         let target = if self.func.locals.get(dst as usize) == Some(&LirType::Str) {
             // A string unbox must hand the destination its own reference:
             // the `Any` source may be a temporary that dies before the
@@ -137,7 +160,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             .cloned()
             .unwrap_or(LirType::Any);
         match at {
-            LirType::I64 | LirType::Bool | LirType::F64(_) => {
+            LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::F32(_) => {
                 let dst = self.local(at);
                 self.nub_box(dst, a, span);
                 dst
@@ -285,7 +308,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         }
         if st == LirType::Any {
             match &dt {
-                LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str => {
+                LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::F32(_) | LirType::Str => {
                     self.emit_any_unbox(dst, src, span);
                     return true;
                 }
@@ -394,6 +417,17 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     return self.erase_any_array(v, want, span);
                 }
             }
+            if matches!((&**have, &**want), (LirType::F64(_), LirType::F32(_)))
+                || matches!((&**have, &**want), (LirType::F32(_), LirType::F64(_)))
+            {
+                if self.empty_arrays.contains(&v) {
+                    self.func.locals[v as usize] = slot.clone();
+                    return v;
+                }
+                let have_elem = (**have).clone();
+                let want_elem = (**want).clone();
+                return self.convert_float_array(v, &have_elem, &want_elem, span);
+            }
             if !matches!(**have, LirType::Any)
                 && matches!(**want, LirType::Any)
                 && Self::array_boxed_elem(have)
@@ -403,6 +437,38 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     return v;
                 }
                 return self.box_any_array(v, have, span);
+            }
+        }
+        if matches!((&vt, slot), (LirType::F32(_), LirType::F64(_))) {
+            let dst = self.local(slot.clone());
+            self.emit(Instr::Convert {
+                span,
+                dst,
+                src: v,
+                kind: ConvertKind::F32ToF64,
+            });
+            return dst;
+        }
+        if matches!((&vt, slot), (LirType::F64(_), LirType::F32(_))) {
+            let dst = self.local(slot.clone());
+            self.emit(Instr::Convert {
+                span,
+                dst,
+                src: v,
+                kind: ConvertKind::F64ToF32,
+            });
+            return dst;
+        }
+        if let LirType::F32(k) = slot {
+            if matches!(vt, LirType::I64 | LirType::U64) {
+            let dst = self.local(slot.clone());
+            self.emit(Instr::Convert {
+                span,
+                dst,
+                src: v,
+                kind: ConvertKind::IntToFloat(*k),
+            });
+            return dst;
             }
         }
         if slot == &LirType::Any {
@@ -472,6 +538,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 | LirType::I8
                 | LirType::Bool
                 | LirType::F64(_)
+                | LirType::F32(_)
                 | LirType::Str => {
                     let dst = self.local(slot.clone());
                     self.emit_any_unbox(dst, v, span);
@@ -576,6 +643,86 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         Ok(())
     }
 
+
+    pub(super) fn convert_float_array(
+        &mut self,
+        src: Local,
+        have: &LirType,
+        want: &LirType,
+        span: Span,
+    ) -> Local {
+        let out = self.local(LirType::Array(Arc::new(want.clone())));
+        let es_want = elem_size(want);
+        self.emit(Instr::ArrayNew {
+            span,
+            dst: out,
+            cap: 0,
+            elem_size: es_want,
+        });
+        let len = self.local(LirType::I64);
+        self.emit(Instr::ArrayLen {
+            span,
+            dst: len,
+            arr: src,
+        });
+        let i = self.local(LirType::I64);
+        self.emit(Instr::Const {
+            span,
+            dst: i,
+            lit: Lit::Int(0),
+        });
+        let head = self.new_block();
+        let body = self.new_block();
+        let exit = self.new_block();
+        self.set_term(Terminator::Br(head));
+        self.set_current(head);
+        let cond = self.local(LirType::Bool);
+        self.emit(Instr::Cmp {
+            span,
+            op: CmpOp::Lt,
+            kind: NumKind::Int,
+            dst: cond,
+            lhs: i,
+            rhs: len,
+        });
+        self.set_term(Terminator::BrIf {
+            span,
+            cond,
+            then_bb: body,
+            else_bb: exit,
+        });
+        self.set_current(body);
+        let raw = self.local(have.clone());
+        self.emit(Instr::ArrayGet {
+            span,
+            dst: raw,
+            arr: src,
+            index: i,
+            elem_size: elem_size(have),
+            unchecked: true,
+        });
+        let converted = self.coerce_to_slot(raw, want, span);
+        self.emit(Instr::ArrayPush {
+            span,
+            arr: out,
+            value: converted,
+            elem_size: es_want,
+        });
+        let one = self.const_int(1, span);
+        let next = self.local(LirType::I64);
+        self.emit(Instr::Arith {
+            span,
+            op: ArithOp::Add,
+            kind: NumKind::Int,
+            dst: next,
+            lhs: i,
+            rhs: one,
+        });
+        self.emit_copy(i, next, span);
+        self.set_term(Terminator::Br(head));
+        self.set_current(exit);
+        out
+    }
     pub(super) fn erase_any_array(&mut self, src: Local, elem: &LirType, span: Span) -> Local {
         let out = self.local(LirType::Array(Arc::new(elem.clone())));
         let es = elem_size(elem);
@@ -812,7 +959,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
     pub(super) fn array_boxed_elem(elem: &LirType) -> bool {
         matches!(
             elem,
-            LirType::I64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::Str
+            LirType::I64 | LirType::I8 | LirType::Bool | LirType::F64(_) | LirType::F32(_) | LirType::Str
         )
     }
 
@@ -873,6 +1020,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             LirType::I64 => Some("Int".to_string()),
             LirType::Bool => Some("Bool".to_string()),
             LirType::F64(_) => Some("Float".to_string()),
+            LirType::F32(_) => Some("Float32".to_string()),
             LirType::Str => Some("String".to_string()),
             LirType::Null => Some("Null".to_string()),
             LirType::Array(_) => Some("Array".to_string()),
@@ -1082,6 +1230,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             LirType::Bool => "Bool".to_string(),
             LirType::F64(FloatKind::Strict) => "Float".to_string(),
             LirType::F64(FloatKind::Fast) => "FastFloat".to_string(),
+            LirType::F32(FloatKind::Strict) => "Float32".to_string(),
+            LirType::F32(FloatKind::Fast) => "FastFloat32".to_string(),
             LirType::Array(_) => "Array".to_string(),
             LirType::Enum(ei) => short_name(&self.module.enums.get(*ei)?.name).to_string(),
             LirType::Obj(n) => {
@@ -1099,9 +1249,15 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         {
             return Some(id);
         }
-        if matches!(ty, LirType::F64(_)) {
-            let alt = if target == "Float" {
-                "FastFloat"
+        if matches!(ty, LirType::F64(_) | LirType::F32(_)) {
+            let alt = if target == "Float" || target == "Float32" {
+                if target == "Float32" {
+                    "FastFloat32"
+                } else {
+                    "FastFloat"
+                }
+            } else if target == "FastFloat32" {
+                "Float32"
             } else {
                 "Float"
             };

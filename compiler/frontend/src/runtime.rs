@@ -262,6 +262,9 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_float_nan", "math", &[], "Float", &[]),
     d("__rnx_float_to_bits", "math", &["Float"], "Int", &[]),
     d("__rnx_float_to_str", "core", &["Float"], "String", &[]),
+    d("__rnx_float32_from_bits", "math", &["Int"], "Float32", &[]),
+    d("__rnx_float32_to_bits", "math", &["Float32"], "Int", &[]),
+    d("__rnx_float32_to_str", "core", &["Float32"], "String", &[]),
     d("__rnx_fs_chmod_err", "fs", &["String", "Int"], "String", &[Sink::FsWriteArg(0)]),
     d(
         "__rnx_fs_copy_err",

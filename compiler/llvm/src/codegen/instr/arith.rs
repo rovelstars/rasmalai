@@ -386,8 +386,9 @@ pub(super) fn lower_arith(
             }
             if let NumKind::Float(k) = kind {
                 let fast = *k == FloatKind::Fast;
-                let a = double_of(cx, *lhs)?;
-                let b = double_of(cx, *rhs)?;
+                let want_f32 = dst_is_f32(cx, *dst, &[*lhs, *rhs]);
+                let a = float_of(cx, *lhs, want_f32)?;
+                let b = float_of(cx, *rhs, want_f32)?;
                 let v = match op {
                     ArithOp::Add => cx.builder.build_float_add(a, b, "add"),
                     ArithOp::Sub => cx.builder.build_float_sub(a, b, "sub"),
@@ -413,7 +414,7 @@ pub(super) fn lower_arith(
                 }
                 .map_err(err)?;
                 fast_flags(cx, v, fast)?;
-                store_double(cx, *dst, v)?;
+                store_float(cx, *dst, v)?;
                 return Ok(());
             }
             let a = load(cx, *lhs)?;
@@ -452,11 +453,11 @@ pub(super) fn lower_arith(
             store(cx, *dst, v.into())?;
         }
         Instr::Fma { dst, a, b, c, .. } => {
-            let x = double_of(cx, *a)?;
-            let y = double_of(cx, *b)?;
-            let z = double_of(cx, *c)?;
-            let decl = cx
-                .fma_fn
+            let want_f32 = dst_is_f32(cx, *dst, &[*a, *b, *c]);
+            let x = float_of(cx, *a, want_f32)?;
+            let y = float_of(cx, *b, want_f32)?;
+            let z = float_of(cx, *c, want_f32)?;
+            let decl = if want_f32 { cx.fma32_fn } else { cx.fma_fn }
                 .ok_or_else(|| Diagnostic::new(Code::E108, "llvm subset: missing llvm.fma"))?;
             let site = cx
                 .builder
@@ -471,7 +472,7 @@ pub(super) fn lower_arith(
                     ));
                 }
             };
-            store_double(cx, *dst, v)?;
+            store_float(cx, *dst, v)?;
             return Ok(());
         }
         Instr::Cmp {
@@ -483,8 +484,9 @@ pub(super) fn lower_arith(
             ..
         } => {
             if matches!(kind, NumKind::Float(_)) {
-                let a = double_of(cx, *lhs)?;
-                let b = double_of(cx, *rhs)?;
+                let want_f32 = dst_is_f32(cx, *dst, &[*lhs, *rhs]);
+                let a = float_of(cx, *lhs, want_f32)?;
+                let b = float_of(cx, *rhs, want_f32)?;
                 let pred = match op {
                     CmpOp::Eq => FloatPredicate::OEQ,
                     CmpOp::NotEq => FloatPredicate::UNE,
@@ -545,10 +547,11 @@ pub(super) fn lower_arith(
         Instr::Neg { kind, dst, src, .. } => {
             if let NumKind::Float(k) = kind {
                 let fast = *k == FloatKind::Fast;
-                let a = double_of(cx, *src)?;
+                let want_f32 = dst_is_f32(cx, *dst, &[*src]);
+                let a = float_of(cx, *src, want_f32)?;
                 let v = cx.builder.build_float_neg(a, "neg").map_err(err)?;
                 fast_flags(cx, v, fast)?;
-                store_double(cx, *dst, v)?;
+                store_float(cx, *dst, v)?;
                 return Ok(());
             }
             let a = load(cx, *src)?;

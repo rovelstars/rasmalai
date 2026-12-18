@@ -11,7 +11,13 @@ impl<M: Module> FnLower<'_, M> {
                     Lit::Bool(v) => b.ins().iconst(types::I64, *v as i64),
                     Lit::Null => b.ins().iconst(types::I64, 0),
                     Lit::Str(text) => self.str_addr(b, text)?,
-                    Lit::Float(f, _) => b.ins().iconst(types::I64, f.to_bits() as i64),
+                    Lit::Float(f, _) => {
+                        if matches!(self.ftypes.get(*dst as usize), Some(LirType::F32(_))) {
+                            b.ins().f32const(*f as f32)
+                        } else {
+                            b.ins().iconst(types::I64, f.to_bits() as i64)
+                        }
+                    }
                 };
                 self.set(b, *dst, v)?;
         Ok(())
@@ -31,7 +37,7 @@ impl<M: Module> FnLower<'_, M> {
                         .copied();
                     if retained == Some(false) && !self.stack.contains(src) {
                         self.owned.remove(src);
-                        let z = b.ins().iconst(types::I64, 0);
+                        let z = self.zero_for_local(b, *src);
                         b.def_var(self.vars[*src as usize], z);
                     } else if retained.is_none() && !self.stack.contains(src) {
                         self.owned.remove(src);
@@ -48,6 +54,8 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         self.own(*dst);
                     }
+                } else if let Some(v) = self.copy_float_value(b, *dst, *src) {
+                    self.set(b, *dst, v)?;
                 } else {
                     let v = self.val(b, *src);
                     self.set(b, *dst, v)?;
@@ -63,7 +71,10 @@ impl<M: Module> FnLower<'_, M> {
                 let dst_hold = matches!(self.ftypes.get(*dst as usize), Some(LirType::Obj(_)) | Some(LirType::Str) | Some(LirType::Array(_)) | Some(LirType::Enum(_)) | Some(LirType::Closure) | Some(LirType::Error));
                 let dst_any = matches!(self.ftypes.get(*dst as usize), Some(LirType::Any));
                 if dst_any && *dst != *src {
-                    let v = self.val(b, *src);
+                    let v = match self.copy_float_value(b, *dst, *src) {
+                        Some(cv) => cv,
+                        None => self.val(b, *src),
+                    };
                     let slot_move = self
                         .copy_retain_ok
                         .get(&(self.cur_block, self.cur_instr))
@@ -72,7 +83,7 @@ impl<M: Module> FnLower<'_, M> {
                     if slot_move {
                         self.set(b, *dst, v)?;
                         self.owned.remove(src);
-                        let z = b.ins().iconst(types::I64, 0);
+                        let z = self.zero_for_local(b, *src);
                         b.def_var(self.vars[*src as usize], z);
                     } else {
                         self.any_retain_val(b, v);
@@ -92,7 +103,7 @@ impl<M: Module> FnLower<'_, M> {
                         let borrowed = retained.unwrap_or_else(|| !self.owned.contains(src));
                         if retained == Some(false) {
                             self.owned.remove(src);
-                            let z = b.ins().iconst(types::I64, 0);
+                            let z = self.zero_for_local(b, *src);
                             b.def_var(self.vars[*src as usize], z);
                         } else if retained.is_none() {
                             self.owned.remove(src);
@@ -126,6 +137,8 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         self.own(*dst);
                     }
+                } else if let Some(v) = self.copy_float_value(b, *dst, *src) {
+                    self.set(b, *dst, v)?;
                 } else {
                     let v = self.val(b, *src);
                     self.set(b, *dst, v)?;
@@ -138,8 +151,9 @@ impl<M: Module> FnLower<'_, M> {
             return Err("unreachable".to_string());
         };
                 if matches!(kind, NumKind::Float(_)) {
-                    let a = self.f64_of(b, *lhs)?;
-                    let c = self.f64_of(b, *rhs)?;
+                    let want = self.float_want_for(*dst);
+                    let a = self.float_of(b, *lhs, want)?;
+                    let c = self.float_of(b, *rhs, want)?;
                     let v = match op {
                         ArithOp::Add => b.ins().fadd(a, c),
                         ArithOp::Sub => b.ins().fsub(a, c),
@@ -150,8 +164,7 @@ impl<M: Module> FnLower<'_, M> {
                             return Err("bitwise operations need `Int` operands".to_string())
                         }
                     };
-                    let r = self.bits_of_f64(b, v);
-                    self.set(b, *dst, r)?;
+                    self.set_float(b, *dst, v, want)?;
                     return Ok(());
                 }
                 let a = self.val(b, *lhs);
@@ -203,10 +216,7 @@ impl<M: Module> FnLower<'_, M> {
         let start = b.ins().iconst(types::I64, span.start as i64);
         let end = b.ins().iconst(types::I64, span.end as i64);
         b.ins().call(callee, &[msg, start, end]);
-        let mut rs = Vec::with_capacity(self.ret_slots);
-        for _ in 0..self.ret_slots {
-            rs.push(b.ins().iconst(types::I64, 0));
-        }
+        let rs = self.ret_zeros(b);
         b.ins().return_(&rs);
         b.switch_to_block(ok_bb);
         b.seal_block(trap_bb);
@@ -243,12 +253,12 @@ impl<M: Module> FnLower<'_, M> {
         let Instr::Fma { dst, a, b: bb, c, .. } = ins else {
             return Err("unreachable".to_string());
         };
-                let x = self.f64_of(b, *a)?;
-                let y = self.f64_of(b, *bb)?;
-                let z = self.f64_of(b, *c)?;
+                let want = self.float_want_for(*dst);
+                let x = self.float_of(b, *a, want)?;
+                let y = self.float_of(b, *bb, want)?;
+                let z = self.float_of(b, *c, want)?;
                 let v = b.ins().fma(x, y, z);
-                let r = self.bits_of_f64(b, v);
-                self.set(b, *dst, r)?;
+                self.set_float(b, *dst, v, want)?;
         Ok(())
     }
 
@@ -258,8 +268,19 @@ impl<M: Module> FnLower<'_, M> {
         };
                 if matches!(kind, NumKind::Float(_)) {
                     use cranelift_codegen::ir::condcodes::FloatCC;
-                    let a = self.f64_of(b, *lhs)?;
-                    let c = self.f64_of(b, *rhs)?;
+                    let want = if matches!(self.ftypes.get(*lhs as usize), Some(LirType::F64(_)))
+                        || matches!(self.ftypes.get(*rhs as usize), Some(LirType::F64(_)))
+                    {
+                        types::F64
+                    } else if matches!(self.ftypes.get(*lhs as usize), Some(LirType::F32(_)))
+                        || matches!(self.ftypes.get(*rhs as usize), Some(LirType::F32(_)))
+                    {
+                        types::F32
+                    } else {
+                        types::F64
+                    };
+                    let a = self.float_of(b, *lhs, want)?;
+                    let c = self.float_of(b, *rhs, want)?;
                     let cc = match op {
                         CmpOp::Eq => FloatCC::Equal,
                         CmpOp::NotEq => FloatCC::NotEqual,
@@ -314,10 +335,10 @@ impl<M: Module> FnLower<'_, M> {
             return Err("unreachable".to_string());
         };
                 if matches!(kind, NumKind::Float(_)) {
-                    let a = self.f64_of(b, *src)?;
+                    let want = self.float_want_for(*src);
+                    let a = self.float_of(b, *src, want)?;
                     let v = b.ins().fneg(a);
-                    let r = self.bits_of_f64(b, v);
-                    self.set(b, *dst, r)?;
+                    self.set_float(b, *dst, v, want)?;
                     return Ok(());
                 }
                 let a = self.val(b, *src);
@@ -333,31 +354,65 @@ impl<M: Module> FnLower<'_, M> {
                 let v = self.val(b, *src);
                 match kind {
                     ConvertKind::IntToFloat(_) => {
-                        let f = match self.ftypes.get(*src as usize) {
-                            Some(LirType::F64(_)) => b.ins().bitcast(types::F64, MemFlagsData::new(), v),
-                            _ => b.ins().fcvt_from_sint(types::F64, v),
+                        let want = self.float_want_for(*dst);
+                        let f = self.float_of(b, *src, want)?;
+                        self.set_float(b, *dst, f, want)?;
+                    }
+                    ConvertKind::FloatToInt => {
+                        use cranelift_codegen::ir::condcodes::FloatCC;
+                        if matches!(self.ftypes.get(*src as usize), Some(LirType::F32(_))) {
+                            let f = v;
+                            let upper = b.ins().f32const(9223372036854775808.0_f32);
+                            let lower = b.ins().f32const(-9223372036854775808.0_f32);
+                            let zero_f = b.ins().f32const(0.0);
+                            let nan = b.ins().fcmp(FloatCC::Unordered, f, f);
+                            let high = b.ins().fcmp(FloatCC::GreaterThanOrEqual, f, upper);
+                            let low = b.ins().fcmp(FloatCC::LessThan, f, lower);
+                            let nan_or_high = b.ins().bor(nan, high);
+                            let oob = b.ins().bor(nan_or_high, low);
+                            let safe = b.ins().select(oob, zero_f, f);
+                            let converted = b.ins().fcvt_to_sint(types::I64, safe);
+                            let max_i = b.ins().iconst(types::I64, i64::MAX);
+                            let min_i = b.ins().iconst(types::I64, i64::MIN);
+                            let sat_high = b.ins().select(high, max_i, converted);
+                            let i = b.ins().select(low, min_i, sat_high);
+                            self.set(b, *dst, i)?;
+                        } else {
+                            let f = b.ins().bitcast(types::F64, MemFlagsData::new(), v);
+                            let upper = b.ins().f64const(9223372036854775808.0_f64);
+                            let lower = b.ins().f64const(-9223372036854775808.0_f64);
+                            let zero_f = b.ins().f64const(0.0);
+                            let nan = b.ins().fcmp(FloatCC::Unordered, f, f);
+                            let high = b.ins().fcmp(FloatCC::GreaterThanOrEqual, f, upper);
+                            let low = b.ins().fcmp(FloatCC::LessThan, f, lower);
+                            let nan_or_high = b.ins().bor(nan, high);
+                            let oob = b.ins().bor(nan_or_high, low);
+                            let safe = b.ins().select(oob, zero_f, f);
+                            let converted = b.ins().fcvt_to_sint(types::I64, safe);
+                            let max_i = b.ins().iconst(types::I64, i64::MAX);
+                            let min_i = b.ins().iconst(types::I64, i64::MIN);
+                            let sat_high = b.ins().select(high, max_i, converted);
+                            let i = b.ins().select(low, min_i, sat_high);
+                            self.set(b, *dst, i)?;
+                        }
+                    }
+                    ConvertKind::F32ToF64 => {
+                        let f = if matches!(self.ftypes.get(*src as usize), Some(LirType::F32(_))) {
+                            b.ins().fpromote(types::F64, v)
+                        } else {
+                            b.ins().bitcast(types::F64, MemFlagsData::new(), v)
                         };
                         let r = self.bits_of_f64(b, f);
                         self.set(b, *dst, r)?;
                     }
-                    ConvertKind::FloatToInt => {
-                        use cranelift_codegen::ir::condcodes::FloatCC;
-                        let f = b.ins().bitcast(types::F64, MemFlagsData::new(), v);
-                        let upper = b.ins().f64const(9223372036854775808.0_f64);
-                        let lower = b.ins().f64const(-9223372036854775808.0_f64);
-                        let zero_f = b.ins().f64const(0.0);
-                        let nan = b.ins().fcmp(FloatCC::Unordered, f, f);
-                        let high = b.ins().fcmp(FloatCC::GreaterThanOrEqual, f, upper);
-                        let low = b.ins().fcmp(FloatCC::LessThan, f, lower);
-                        let nan_or_high = b.ins().bor(nan, high);
-                        let oob = b.ins().bor(nan_or_high, low);
-                        let safe = b.ins().select(oob, zero_f, f);
-                        let converted = b.ins().fcvt_to_sint(types::I64, safe);
-                        let max_i = b.ins().iconst(types::I64, i64::MAX);
-                        let min_i = b.ins().iconst(types::I64, i64::MIN);
-                        let sat_high = b.ins().select(high, max_i, converted);
-                        let i = b.ins().select(low, min_i, sat_high);
-                        self.set(b, *dst, i)?;
+                    ConvertKind::F64ToF32 => {
+                        let f = if matches!(self.ftypes.get(*src as usize), Some(LirType::F32(_))) {
+                            v
+                        } else {
+                            let d = b.ins().bitcast(types::F64, MemFlagsData::new(), v);
+                            b.ins().fdemote(types::F32, d)
+                        };
+                        self.set(b, *dst, f)?;
                     }
                 }
         Ok(())
@@ -433,10 +488,7 @@ impl<M: Module> FnLower<'_, M> {
                 let start = b.ins().iconst(types::I64, span.start as i64);
                 let end = b.ins().iconst(types::I64, span.end as i64);
                 b.ins().call(callee, &[msg, start, end]);
-                let mut rs = Vec::with_capacity(self.ret_slots);
-                for _ in 0..self.ret_slots {
-                    rs.push(b.ins().iconst(types::I64, 0));
-                }
+                let rs = self.ret_zeros(b);
                 b.ins().return_(&rs);
                 b.switch_to_block(ok_bb);
                 b.seal_block(trap_bb);

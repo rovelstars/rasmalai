@@ -285,6 +285,8 @@ impl<'x> Lower<'x> {
             LirType::Bool => Ok("Bool".to_string()),
             LirType::F64(FloatKind::Strict) => Ok("Float".to_string()),
             LirType::F64(FloatKind::Fast) => Ok("FastFloat".to_string()),
+            LirType::F32(FloatKind::Strict) => Ok("Float32".to_string()),
+            LirType::F32(FloatKind::Fast) => Ok("FastFloat32".to_string()),
             LirType::Array(_) => Ok("Array".to_string()),
             LirType::Obj(n) => {
                 if crate::instr::class_idx_by_name(&self.out, n).is_ok() {

@@ -984,7 +984,7 @@ pub(super) fn lower_mem(
         } => {
             let prim_value = matches!(
                 cx.ftypes.get(*value as usize),
-                Some(LirType::I64) | Some(LirType::I8) | Some(LirType::F64(_))
+                Some(LirType::I64) | Some(LirType::I8) | Some(LirType::F64(_)) | Some(LirType::F32(_))
             );
             if prim_value && array_inline_elem(cx, *arr, *elem_size).is_some() {
                 inline_array_set(cx, *arr, *index, *value, !*unchecked)?;
@@ -1063,6 +1063,31 @@ pub(super) fn lower_mem(
             let at = as_ptr(cx, p)?;
             let i64t = cx.context.i64_type();
             let loaded = match cx.ftypes.get(*dst as usize) {
+                Some(LirType::F32(_)) => {
+                    let v = cx
+                        .builder
+                        .build_load(cx.context.i32_type(), at, "")
+                        .map_err(err)?;
+                    let ext = cx
+                        .builder
+                        .build_int_z_extend(v.into_int_value(), i64t, "")
+                        .map_err(err)?;
+                    if *volatile {
+                        v.as_instruction_value()
+                            .ok_or_else(|| {
+                                Diagnostic::new(
+                                    Code::E108,
+                                    "llvm subset: volatile load has no instruction",
+                                )
+                            })?
+                            .set_volatile(true)
+                            .map_err(|_| {
+                                Diagnostic::new(Code::E108, "llvm subset: cannot mark load volatile")
+                            })?;
+                    }
+                    store(cx, *dst, ext.into())?;
+                    None
+                }
                 Some(LirType::Bool) | Some(LirType::I8) => {
                     let v = cx
                         .builder
@@ -1123,6 +1148,11 @@ pub(super) fn lower_mem(
                 Some(LirType::Bool) | Some(LirType::I8) => cx
                     .builder
                     .build_int_truncate(v, cx.context.i8_type(), "")
+                    .map_err(err)?
+                    .into(),
+                Some(LirType::F32(_)) => cx
+                    .builder
+                    .build_int_truncate(v, cx.context.i32_type(), "")
                     .map_err(err)?
                     .into(),
                 _ => v.into(),

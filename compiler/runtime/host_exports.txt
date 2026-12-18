@@ -143,6 +143,9 @@ rnx_float_from_bits
 rnx_float_nan
 rnx_float_to_bits
 rnx_float_to_str
+rnx_float32_from_bits
+rnx_float32_to_bits
+rnx_float32_to_str
 rnx_free
 rnx_freelist_alloc_fn
 rnx_freelist_free_fn

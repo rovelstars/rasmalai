@@ -844,8 +844,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 let kind = match s {
                     Simple::Int => NumKind::Int,
                     Simple::UInt => NumKind::UInt,
-                    Simple::Strict => NumKind::Float(FloatKind::Strict),
-                    Simple::Fast => NumKind::Float(FloatKind::Fast),
+                    Simple::Strict | Simple::Strict32 => NumKind::Float(FloatKind::Strict),
+                    Simple::Fast | Simple::Fast32 => NumKind::Float(FloatKind::Fast),
                     Simple::Other => NumKind::Int,
                 };
                 self.emit(Instr::Neg {
@@ -1915,7 +1915,9 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         span: Span,
     ) -> Result<NumKind, Diagnostic> {
         let unsigned = |t: &LirType| *t == LirType::U64;
-        let other_num = |t: &LirType| matches!(t, LirType::I64 | LirType::I8 | LirType::F64(_));
+        let other_num = |t: &LirType| {
+            matches!(t, LirType::I64 | LirType::I8 | LirType::F64(_) | LirType::F32(_))
+        };
         if (unsigned(lt) && other_num(rt)) || (unsigned(rt) && other_num(lt)) {
             return self.fail(self.err(
                 Code::E306,
@@ -1927,11 +1929,11 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             return Ok(NumKind::UInt);
         }
         let lk = match lt {
-            LirType::F64(k) => Some(*k),
+            LirType::F64(k) | LirType::F32(k) => Some(*k),
             _ => None,
         };
         let rk = match rt {
-            LirType::F64(k) => Some(*k),
+            LirType::F64(k) | LirType::F32(k) => Some(*k),
             _ => None,
         };
         match (lk, rk) {
@@ -1960,7 +1962,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             .cloned()
             .unwrap_or(LirType::Any);
         let eff = match want {
-            LirType::F64(_) | LirType::I64 | LirType::U64 | LirType::I8 | LirType::Pointer(_) => {
+            LirType::F64(_) | LirType::F32(_) | LirType::I64 | LirType::U64 | LirType::I8 | LirType::Pointer(_) => {
                 want.clone()
             }
             _ => cty.clone(),
@@ -1992,21 +1994,22 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 });
                 Ok((dst, Simple::Other))
             }
-            LirType::F64(k) => {
+            LirType::F64(k) | LirType::F32(k) => {
                 let k = *k;
-                let curf = self.local(LirType::F64(k));
+                let fty = eff.clone();
+                let curf = self.local(fty.clone());
                 if cty == LirType::Any {
                     self.emit_any_unbox(curf, cur, span);
                 } else {
                     self.emit_copy(curf, cur, span);
                 }
-                let one = self.local(LirType::F64(k));
+                let one = self.local(fty.clone());
                 self.emit(Instr::Const {
                     span,
                     dst: one,
                     lit: Lit::Float(1.0, k),
                 });
-                let dst = self.local(LirType::F64(k));
+                let dst = self.local(fty.clone());
                 self.emit(Instr::Arith {
                     span,
                     op: arith,
@@ -2015,7 +2018,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     lhs: curf,
                     rhs: one,
                 });
-                Ok((dst, simple_of(&LirType::F64(k))))
+                Ok((dst, simple_of(&fty)))
             }
             LirType::I64 | LirType::I8 | LirType::Any => {
                 let curi = self.unbox_operand(cur, span);
@@ -2294,8 +2297,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         }
         self.deny_tuple(l, "in a binary operation", span)?;
         self.deny_tuple(r, "in a binary operation", span)?;
-        let lty = self.func.locals[l as usize].clone();
-        let rty = self.func.locals[r as usize].clone();
+        let mut lty = self.func.locals[l as usize].clone();
+        let mut rty = self.func.locals[r as usize].clone();
         let ls = match ls {
             Simple::Other => simple_of(&lty),
             _ => ls,
@@ -2311,10 +2314,17 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             op,
             A::BinOp::Add | A::BinOp::Sub | A::BinOp::Mul | A::BinOp::Div | A::BinOp::Mod
         );
-        if matches!(
-            (ls, rs),
-            (Simple::Strict, Simple::Fast) | (Simple::Fast, Simple::Strict)
-        ) {
+        let lkind = match ls {
+            Simple::Strict | Simple::Strict32 => Some(FloatKind::Strict),
+            Simple::Fast | Simple::Fast32 => Some(FloatKind::Fast),
+            _ => None,
+        };
+        let rkind = match rs {
+            Simple::Strict | Simple::Strict32 => Some(FloatKind::Strict),
+            Simple::Fast | Simple::Fast32 => Some(FloatKind::Fast),
+            _ => None,
+        };
+        if lkind.is_some() && rkind.is_some() && lkind != rkind {
             return self.fail(self.err(
                 Code::E305,
                 "implicit Float/FastFloat mix; use `.asFast()`/`.asStrict()`",
@@ -2360,8 +2370,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         }
         if matches!(
             (ls, rs),
-            (Simple::UInt, Simple::Strict | Simple::Fast)
-                | (Simple::Strict | Simple::Fast, Simple::UInt)
+            (Simple::UInt, Simple::Strict | Simple::Fast | Simple::Strict32 | Simple::Fast32)
+                | (Simple::Strict | Simple::Fast | Simple::Strict32 | Simple::Fast32, Simple::UInt)
         ) {
             return self.fail(self.err(
                 Code::E306,
@@ -2371,9 +2381,13 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         }
         let kind = if ls == Simple::UInt || rs == Simple::UInt {
             NumKind::UInt
-        } else if ls == Simple::Fast || rs == Simple::Fast {
+        } else if matches!(ls, Simple::Fast | Simple::Fast32)
+            || matches!(rs, Simple::Fast | Simple::Fast32)
+        {
             NumKind::Float(FloatKind::Fast)
-        } else if ls == Simple::Strict || rs == Simple::Strict {
+        } else if matches!(ls, Simple::Strict | Simple::Strict32)
+            || matches!(rs, Simple::Strict | Simple::Strict32)
+        {
             NumKind::Float(FloatKind::Strict)
         } else {
             NumKind::Int
@@ -2407,15 +2421,25 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             let u = self.unbox_operand(r, span);
             self.nub_use(u, span)
         };
+        let (l, r, new_lty, new_rty) =
+            self.promote_float_pair(l, r, &lty, &rty, lhs, rhs, span);
+        lty = new_lty;
+        rty = new_rty;
         if is_cmp {
             return self.lower_binary_compare(op, l, r, &lty, &rty, kind, span);
         }
         let out_ty = match kind {
             NumKind::Int => LirType::I64,
             NumKind::UInt => LirType::U64,
-            NumKind::Float(k) => LirType::F64(k),
+            NumKind::Float(k) => {
+                if matches!(lty, LirType::F32(_)) || matches!(rty, LirType::F32(_)) {
+                    LirType::F32(k)
+                } else {
+                    LirType::F64(k)
+                }
+            }
         };
-        let dst = self.local(out_ty);
+        let dst = self.local(out_ty.clone());
         let op = match op {
             A::BinOp::Add => ArithOp::Add,
             A::BinOp::Sub => ArithOp::Sub,
@@ -2437,12 +2461,67 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         let s = match kind {
             NumKind::Int => Simple::Int,
             NumKind::UInt => Simple::UInt,
-            NumKind::Float(FloatKind::Strict) => Simple::Strict,
-            NumKind::Float(FloatKind::Fast) => Simple::Fast,
+            NumKind::Float(_) => simple_of(&out_ty),
         };
         Ok((dst, s))
     }
 
+
+    pub(super) fn promote_float_pair(
+        &mut self,
+        l: Local,
+        r: Local,
+        lty: &LirType,
+        rty: &LirType,
+        lhs: &'ast A::Spanned<A::Expr>,
+        rhs: &'ast A::Spanned<A::Expr>,
+        span: Span,
+    ) -> (Local, Local, LirType, LirType) {
+        let desc = |t: &LirType| match t {
+            LirType::F64(k) => Some((false, *k)),
+            LirType::F32(k) => Some((true, *k)),
+            _ => None,
+        };
+        let (Some((l32, lk)), Some((r32, _))) = (desc(lty), desc(rty)) else {
+            return (l, r, lty.clone(), rty.clone());
+        };
+        if l32 == r32 {
+            return (l, r, lty.clone(), rty.clone());
+        }
+        let is_float_lit = |e: &'ast A::Spanned<A::Expr>| matches!(e.node, A::Expr::Float(_));
+        let target32 = if is_float_lit(lhs) {
+            r32
+        } else if is_float_lit(rhs) {
+            l32
+        } else {
+            l32 && r32
+        };
+        let target = if target32 {
+            LirType::F32(lk)
+        } else {
+            LirType::F64(lk)
+        };
+        let conv = |this: &mut Self, v: Local, from: &LirType| -> Local {
+            if *from == target {
+                return v;
+            }
+            let dst = this.local(target.clone());
+            let kind = match (from, &target) {
+                (LirType::F32(_), LirType::F64(_)) => ConvertKind::F32ToF64,
+                _ => ConvertKind::F64ToF32,
+            };
+            this.emit(Instr::Convert {
+                span,
+                dst,
+                src: v,
+                kind,
+            });
+            dst
+        };
+        let l2 = conv(self, l, lty);
+        let r2 = conv(self, r, rty);
+        (l2, r2, target.clone(), target)
+    }
     pub(super) fn lower_binary_compare(
         &mut self,
         op: A::BinOp,

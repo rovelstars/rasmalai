@@ -712,6 +712,19 @@ impl<'a> ScopeCheck<'a> {
                     match (l.as_deref(), r.as_deref()) {
                         (Some("Vec4f"), Some("Vec4f")) => Some(Cow::Borrowed("Vec4f")),
                         (Some("Vec4i"), Some("Vec4i")) => Some(Cow::Borrowed("Vec4i")),
+                        (Some("Float32"), Some("Float32")) => Some(Cow::Borrowed("Float32")),
+                        (Some("FastFloat32"), Some("FastFloat32")) => {
+                            Some(Cow::Borrowed("FastFloat32"))
+                        }
+                        (Some("Float32"), Some("Float")) if matches!(rhs.node, Expr::Float(_)) => {
+                            Some(Cow::Borrowed("Float32"))
+                        }
+                        (Some("Float"), Some("Float32")) if matches!(lhs.node, Expr::Float(_)) => {
+                            Some(Cow::Borrowed("Float32"))
+                        }
+                        (Some("Float32"), Some("Int")) | (Some("Int"), Some("Float32")) => {
+                            Some(Cow::Borrowed("Float32"))
+                        }
                         (Some("Float"), _) | (_, Some("Float")) => Some(Cow::Borrowed("Float")),
                         (Some("Int"), Some("Int")) => Some(Cow::Borrowed("Int")),
                         _ => None,
@@ -750,7 +763,10 @@ impl<'a> ScopeCheck<'a> {
                         }
                         match crate::prelude::short_name(n) {
                             "Int" => Some(Cow::Borrowed("Int")),
-                            "Float" => Some(Cow::Borrowed("Float")),
+                            "Float" | "Float64" => Some(Cow::Borrowed("Float")),
+                            "Float32" => Some(Cow::Borrowed("Float32")),
+                            "FastFloat" | "FastFloat64" => Some(Cow::Borrowed("FastFloat")),
+                            "FastFloat32" => Some(Cow::Borrowed("FastFloat32")),
                             "Bool" => Some(Cow::Borrowed("Bool")),
                             "String" => Some(Cow::Borrowed("String")),
                             _ => None,
@@ -815,6 +831,9 @@ impl<'a> ScopeCheck<'a> {
             return true;
         }
         if target == "Float" && val == "Int" {
+            return true;
+        }
+        if target == "Float32" && (val == "Int" || val == "Float") {
             return true;
         }
         let target_short = crate::prelude::short_name(&target);
@@ -924,6 +943,12 @@ impl<'a> ScopeCheck<'a> {
             return;
         }
         if exp == "Float" && got == "Int" {
+            return;
+        }
+        if matches!(exp.as_ref(), "Float32") && got == "Int" {
+            return;
+        }
+        if matches!(exp.as_ref(), "Float32") && got == "Float" {
             return;
         }
         let got_short = crate::prelude::short_name(&got);
@@ -1121,8 +1146,9 @@ impl<'a> ScopeCheck<'a> {
                             let primitive_stub = n.starts_with("std.prelude.")
                                 && matches!(
                                     short,
-                                    "Int" | "Float" | "FastFloat" | "Bool" | "String" | "Char"
-                                        | "Array" | "GenRef"
+                                    "Int" | "Float" | "Float64" | "Float32" | "FastFloat"
+                                        | "FastFloat64" | "FastFloat32" | "Bool" | "String"
+                                        | "Char" | "Array" | "GenRef"
                                 );
                             if !primitive_stub {
                                 self.diags.push(
@@ -1171,7 +1197,15 @@ impl<'a> ScopeCheck<'a> {
                         }
                         self.walk_expr(base);
                         if let Expr::Ident(root) = &base.node {
-                            if &**root == "Float" || root.ends_with(".Float") {
+                            if &**root == "Float"
+                                || root.ends_with(".Float")
+                                || &**root == "Float64"
+                                || root.ends_with(".Float64")
+                                || &**root == "Float32"
+                                || root.ends_with(".Float32")
+                                || &**root == "FastFloat"
+                                || &**root == "FastFloat32"
+                            {
                                 self.check_float_static(field, args, callee.span);
                             }
                             if crate::prelude::short_name(root) == "Pattern"
@@ -1189,6 +1223,11 @@ impl<'a> ScopeCheck<'a> {
                                 || short == "Option"
                                 || short == "Result"
                                 || short == "Float"
+                                || short == "Float64"
+                                || short == "Float32"
+                                || short == "FastFloat"
+                                || short == "FastFloat64"
+                                || short == "FastFloat32"
                             {
                                 if !self.used_prelude.contains(short) {
                                     self.used_prelude.insert(Arc::from(short));
