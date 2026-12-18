@@ -4,17 +4,26 @@
 //! `Asm` is a catalog stub: the methods listed on the class are
 //! compiler builtins, so the class has no members here.
 
-/** CPU wait, yield, and ordering helpers. Catalog stub: every method
- * is compiler-lowered to the target instruction, so the class has no
- * members here.
+/** CPU wait, yield, counter, and ordering helpers. Catalog stub:
+ * every method is compiler-lowered to the target instruction, so
+ * the class has no members here.
  *
- * Statics: `waitForInterrupt(): Void`, `pause(): Void`, and
- * `memoryBarrier(): Void`.
+ * Statics: `waitForInterrupt(): Void`, `pause(): Void`,
+ * `memoryBarrier(): Void`, `rdtsc(): Int`, `dsb(): Void`,
+ * `dmb(): Void`, and `isb(): Void`.
  *
  * `waitForInterrupt` stops the core until the next interrupt arrives:
  * `hlt` on x86_64, `wfi` on AArch64. `pause` yields briefly inside a
  * spin loop: `pause` on x86_64, `yield` on AArch64. `memoryBarrier`
  * orders loads and stores either side of the call: `mfence` on
  * x86_64, `dsb sy` on AArch64.
+ *
+ * `rdtsc` reads the timestamp counter: `rdtsc` on x86_64, a read of
+ * `CNTVCT_EL0` on AArch64. `dsb` is a data synchronization barrier
+ * (`dsb sy` on AArch64, `mfence` on x86_64) and `dmb` is a data
+ * memory barrier (`dmb sy` on AArch64, `mfence` on x86_64). `isb` is
+ * an instruction synchronization barrier (`isb` on AArch64, `lfence`
+ * on x86_64), flushing the pipeline so later instructions fetch
+ * after it.
  */
 pub class Asm {}

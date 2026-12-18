@@ -439,6 +439,18 @@ impl Jit {
         builder.symbol("__rnx_asm_barrier", runtime::native::__rnx_asm_barrier as *const u8);
         builder.symbol("__rnx_sysreg_read", runtime::native::__rnx_sysreg_read as *const u8);
         builder.symbol("__rnx_sysreg_write", runtime::native::__rnx_sysreg_write as *const u8);
+        builder.symbol("__rnx_msr_read", runtime::native::__rnx_msr_read as *const u8);
+        builder.symbol("__rnx_msr_write", runtime::native::__rnx_msr_write as *const u8);
+        builder.symbol("__rnx_cpuid", runtime::native::__rnx_cpuid as *const u8);
+        builder.symbol("__rnx_rdtsc", runtime::native::__rnx_rdtsc as *const u8);
+        builder.symbol("__rnx_cr3_read", runtime::native::__rnx_cr3_read as *const u8);
+        builder.symbol("__rnx_cr3_write", runtime::native::__rnx_cr3_write as *const u8);
+        builder.symbol("__rnx_invlpg", runtime::native::__rnx_invlpg as *const u8);
+        builder.symbol("__rnx_dc_cvac", runtime::native::__rnx_dc_cvac as *const u8);
+        builder.symbol("__rnx_ic_ivau", runtime::native::__rnx_ic_ivau as *const u8);
+        builder.symbol("__rnx_asm_dsb", runtime::native::__rnx_asm_dsb as *const u8);
+        builder.symbol("__rnx_asm_dmb", runtime::native::__rnx_asm_dmb as *const u8);
+        builder.symbol("__rnx_asm_isb", runtime::native::__rnx_asm_isb as *const u8);
         builder.symbol("rnx_map_new", runtime::native::rnx_map_new as *const u8);
         builder.symbol("rnx_map_set", runtime::native::rnx_map_set as *const u8);
         builder.symbol("rnx_map_get", runtime::native::rnx_map_get as *const u8);
@@ -1294,6 +1306,11 @@ impl Jit {
         hw2_sig.params.push(AbiParam::new(types::I64));
         hw2_sig.params.push(AbiParam::new(types::I64));
         hw2_sig.returns.push(AbiParam::new(types::I64));
+        let mut hw3_sig = Signature::new(host_call_conv());
+        hw3_sig.params.push(AbiParam::new(types::I64));
+        hw3_sig.params.push(AbiParam::new(types::I64));
+        hw3_sig.params.push(AbiParam::new(types::I64));
+        hw3_sig.returns.push(AbiParam::new(types::I64));
         let proc_decl = |module: &mut M, name: &str, sig: &Signature| {
             module
                 .declare_function(name, Linkage::Import, sig)
@@ -1339,6 +1356,18 @@ impl Jit {
         let asm_barrier = proc_decl(&mut *module, "__rnx_asm_barrier", &hw_void0_sig)?;
         let sysreg_read = proc_decl(&mut *module, "__rnx_sysreg_read", &hw1_sig)?;
         let sysreg_write = proc_decl(&mut *module, "__rnx_sysreg_write", &void2_sig)?;
+        let msr_read = proc_decl(&mut *module, "__rnx_msr_read", &hw1_sig)?;
+        let msr_write = proc_decl(&mut *module, "__rnx_msr_write", &void2_sig)?;
+        let cpuid = proc_decl(&mut *module, "__rnx_cpuid", &hw3_sig)?;
+        let rdtsc = proc_decl(&mut *module, "__rnx_rdtsc", &proc0_sig)?;
+        let cr3_read = proc_decl(&mut *module, "__rnx_cr3_read", &proc0_sig)?;
+        let cr3_write = proc_decl(&mut *module, "__rnx_cr3_write", &void1_sig)?;
+        let invlpg = proc_decl(&mut *module, "__rnx_invlpg", &void1_sig)?;
+        let dc_cvac = proc_decl(&mut *module, "__rnx_dc_cvac", &void1_sig)?;
+        let ic_ivau = proc_decl(&mut *module, "__rnx_ic_ivau", &void1_sig)?;
+        let asm_dsb = proc_decl(&mut *module, "__rnx_asm_dsb", &hw_void0_sig)?;
+        let asm_dmb = proc_decl(&mut *module, "__rnx_asm_dmb", &hw_void0_sig)?;
+        let asm_isb = proc_decl(&mut *module, "__rnx_asm_isb", &hw_void0_sig)?;
         let mut map_new_sig = Signature::new(host_call_conv());
         map_new_sig.returns.push(AbiParam::new(types::I64));
         let map_new = module
@@ -1981,6 +2010,18 @@ impl Jit {
             asm_barrier,
             sysreg_read,
             sysreg_write,
+            msr_read,
+            msr_write,
+            cpuid,
+            rdtsc,
+            cr3_read,
+            cr3_write,
+            invlpg,
+            dc_cvac,
+            ic_ivau,
+            asm_dsb,
+            asm_dmb,
+            asm_isb,
             map_new,
             map_set,
             map_get,
@@ -2421,7 +2462,7 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || &**n == "__rnx_msr_read" || &**n == "__rnx_msr_write" || &**n == "__rnx_cpuid" || &**n == "__rnx_rdtsc" || &**n == "__rnx_cr3_read" || &**n == "__rnx_cr3_write" || &**n == "__rnx_invlpg" || &**n == "__rnx_dc_cvac" || &**n == "__rnx_ic_ivau" || &**n == "__rnx_asm_dsb" || &**n == "__rnx_asm_dmb" || &**n == "__rnx_asm_isb" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(
@@ -2823,6 +2864,18 @@ pub(super) fn lower_fn<M: Module>(
         asm_barrier: rt.asm_barrier,
         sysreg_read: rt.sysreg_read,
         sysreg_write: rt.sysreg_write,
+        msr_read: rt.msr_read,
+        msr_write: rt.msr_write,
+        cpuid: rt.cpuid,
+        rdtsc: rt.rdtsc,
+        cr3_read: rt.cr3_read,
+        cr3_write: rt.cr3_write,
+        invlpg: rt.invlpg,
+        dc_cvac: rt.dc_cvac,
+        ic_ivau: rt.ic_ivau,
+        asm_dsb: rt.asm_dsb,
+        asm_dmb: rt.asm_dmb,
+        asm_isb: rt.asm_isb,
         cur_func: lir.functions.iter().position(|x| x.name == f_raw.name).unwrap_or(usize::MAX),
         map_new: rt.map_new,
         map_set: rt.map_set,

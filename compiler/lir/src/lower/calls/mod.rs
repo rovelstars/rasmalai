@@ -876,11 +876,29 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 if &**root == "Asm" || root.ends_with(".Asm") {
                     return self.lower_hw("Asm", field, args, span);
                 }
+                if &**root == "X86Asm" || root.ends_with(".X86Asm") {
+                    return self.lower_hw("X86Asm", field, args, span);
+                }
+                if &**root == "A64Asm" || root.ends_with(".A64Asm") {
+                    return self.lower_hw("A64Asm", field, args, span);
+                }
                 if &**root == "Ports" || root.ends_with(".Ports") {
                     return self.lower_hw("Ports", field, args, span);
                 }
                 if &**root == "SysRegs" || root.ends_with(".SysRegs") {
                     return self.lower_hw("SysRegs", field, args, span);
+                }
+                if &**root == "Msrs" || root.ends_with(".Msrs") {
+                    return self.lower_hw("Msrs", field, args, span);
+                }
+                if &**root == "Cpuid" || root.ends_with(".Cpuid") {
+                    return self.lower_hw("Cpuid", field, args, span);
+                }
+                if &**root == "Paging" || root.ends_with(".Paging") {
+                    return self.lower_hw("Paging", field, args, span);
+                }
+                if &**root == "Cache" || root.ends_with(".Cache") {
+                    return self.lower_hw("Cache", field, args, span);
                 }
                 if &**root == "Pointer" || root.ends_with(".Pointer") {
                     return self.lower_pointer_from_address(field, targs, args, span);

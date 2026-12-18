@@ -1016,6 +1016,18 @@ pub(crate) fn instr_reads(ins: &Instr, out: &mut Vec<Local>) {
             }
         }
         Instr::StaticStore { src, .. } => out.push(*src),
+        Instr::InlineAsm(data) => {
+            for op in &data.operands {
+                match op {
+                    AsmOperand::Reg { idx, src, .. } => {
+                        out.push(*idx);
+                        out.push(*src);
+                    }
+                    AsmOperand::Imm { src } => out.push(*src),
+                    AsmOperand::Mem { addr } => out.push(*addr),
+                }
+            }
+        }
         Instr::StaticLoad { .. } => {}
         Instr::RunDefers { .. }
         | Instr::ThreadSpawn { .. }
@@ -2767,6 +2779,32 @@ fn remap_instr(ins: &Instr, base: Local) -> Instr {
             dst: r(*dst),
             slot: *slot,
         },
+        Instr::InlineAsm(data) => Instr::InlineAsm(Box::new(InlineAsmData {
+            span: data.span,
+            arch: data.arch.clone(),
+            mnemonic: data.mnemonic.clone(),
+            operands: data
+                .operands
+                .iter()
+                .map(|op| match op {
+                    AsmOperand::Reg {
+                        idx,
+                        reg,
+                        src,
+                        out,
+                        kind,
+                    } => AsmOperand::Reg {
+                        idx: r(*idx),
+                        reg: *reg,
+                        src: r(*src),
+                        out: r(*out),
+                        kind: *kind,
+                    },
+                    AsmOperand::Imm { src } => AsmOperand::Imm { src: r(*src) },
+                    AsmOperand::Mem { addr } => AsmOperand::Mem { addr: r(*addr) },
+                })
+                .collect(),
+        })),
         Instr::StaticStore { span, slot, src } => Instr::StaticStore {
             span: *span,
             slot: *slot,

@@ -995,7 +995,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                                     is_test: false,
                                     is_bench: false,
                                     is_macro: false,
-                                    body: FnBody::Block(Block { stmts: Vec::new() }),
+                                    body: FnBody::Block(Block { attrs: Vec::new(), stmts: Vec::new() }),
                                     attrs: Vec::new(),
                                 }),
                                 Span { start: s, end: e },
@@ -2302,7 +2302,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             }
         }
         self.expect(&TokenKind::RBrace, "`}`")?;
-        Ok(Block { stmts })
+        Ok(Block { attrs: Vec::new(), stmts })
     }
 
     fn slot_ahead(&self) -> bool {
@@ -2491,6 +2491,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
             _ => {}
         }
         Ok(Block {
+            attrs: Vec::new(),
             stmts: vec![sp(st, span)],
         })
     }
@@ -2507,6 +2508,25 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
     }
 
     fn stmt_inner(&mut self) -> PR<Stmt> {
+        if self.at(&TokenKind::Hash) {
+            let attrs = self.outer_attrs()?;
+            return match self.peek() {
+                TokenKind::Unsafe => {
+                    self.bump();
+                    let mut body = self.block()?;
+                    body.attrs = attrs;
+                    Ok(Stmt::UnsafeBlock(body))
+                }
+                TokenKind::If => self.if_stmt(attrs),
+                TokenKind::While => self.while_stmt(attrs),
+                TokenKind::For => self.for_stmt_attrs(attrs),
+                _ => Err(Diagnostic::new(
+                    Code::E108,
+                    "attributes before a statement are only supported on `unsafe`, `if`, `while`, and `for` blocks",
+                )
+                .with_span(self.peek_span())),
+            };
+        }
         if self.at(&TokenKind::Pass) {
             self.bump();
             self.eat_semi();
@@ -2582,48 +2602,9 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     value: sp(v, Span { start: s, end: e }),
                 })
             }
-            TokenKind::If => {
-                self.bump();
-                let cond = if self.eat(&TokenKind::Let) {
-                    return Err(Diagnostic::new(Code::E108, "`if let` was removed; compare against `null` (`if x != null`) or use `guard let ... else`")
-                        .with_span(self.peek_span()));
-                } else {
-                    let s = self.peek_span().start;
-                    let v = self.cond()?;
-                    let e = self.peek_span().start;
-                    IfCond::Expr(sp(v, Span { start: s, end: e }))
-                };
-                let then = self.single_or_block()?;
-                let otherwise = if self.eat(&TokenKind::Else) {
-                    if self.at(&TokenKind::If) {
-                        let s = self.peek_span().start;
-                        let st = self.stmt()?;
-                        let e = self.peek_span().start;
-                        Some(Else::If(Box::new(sp(st, Span { start: s, end: e }))))
-                    } else {
-                        Some(Else::Block(self.single_or_block()?))
-                    }
-                } else {
-                    None
-                };
-                Ok(Stmt::If {
-                    cond,
-                    then,
-                    otherwise,
-                })
-            }
-            TokenKind::For => self.for_stmt(),
-            TokenKind::While => {
-                self.bump();
-                let s = self.peek_span().start;
-                let c = self.cond()?;
-                let e = self.peek_span().start;
-                let body = self.block()?;
-                Ok(Stmt::While {
-                    cond: sp(c, Span { start: s, end: e }),
-                    body,
-                })
-            }
+            TokenKind::If => self.if_stmt(Vec::new()),
+            TokenKind::For => self.for_stmt_attrs(Vec::new()),
+            TokenKind::While => self.while_stmt(Vec::new()),
             TokenKind::Do => {
                 self.bump();
                 let body = self.block()?;
@@ -2760,6 +2741,7 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
                     let st = self.stmt()?;
                     let e = self.peek_span().start;
                     Ok(Stmt::Defer(Block {
+                        attrs: Vec::new(),
                         stmts: vec![sp(st, Span { start: s, end: e })],
                     }))
                 }
@@ -2874,7 +2856,52 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         }
     }
 
-    fn for_stmt(&mut self) -> PR<Stmt> {
+    fn if_stmt(&mut self, attrs: Vec<Attr>) -> PR<Stmt> {
+        self.expect(&TokenKind::If, "`if`")?;
+        let cond = if self.eat(&TokenKind::Let) {
+            return Err(Diagnostic::new(Code::E108, "`if let` was removed; compare against `null` (`if x != null`) or use `guard let ... else`")
+                .with_span(self.peek_span()));
+        } else {
+            let s = self.peek_span().start;
+            let v = self.cond()?;
+            let e = self.peek_span().start;
+            IfCond::Expr(sp(v, Span { start: s, end: e }))
+        };
+        let mut then = self.single_or_block()?;
+        then.attrs = attrs;
+        let otherwise = if self.eat(&TokenKind::Else) {
+            if self.at(&TokenKind::If) {
+                let s = self.peek_span().start;
+                let st = self.stmt()?;
+                let e = self.peek_span().start;
+                Some(Else::If(Box::new(sp(st, Span { start: s, end: e }))))
+            } else {
+                Some(Else::Block(self.single_or_block()?))
+            }
+        } else {
+            None
+        };
+        Ok(Stmt::If {
+            cond,
+            then,
+            otherwise,
+        })
+    }
+
+    fn while_stmt(&mut self, attrs: Vec<Attr>) -> PR<Stmt> {
+        self.expect(&TokenKind::While, "`while`")?;
+        let s = self.peek_span().start;
+        let c = self.cond()?;
+        let e = self.peek_span().start;
+        let mut body = self.block()?;
+        body.attrs = attrs;
+        Ok(Stmt::While {
+            cond: sp(c, Span { start: s, end: e }),
+            body,
+        })
+    }
+
+    fn for_stmt_attrs(&mut self, attrs: Vec<Attr>) -> PR<Stmt> {
         self.expect(&TokenKind::For, "`for`")?;
         if self.at(&TokenKind::LParen) {
             let s = self.peek_span();
@@ -2934,7 +2961,8 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         if paren_single {
             self.eat(&TokenKind::RParen);
         }
-        let body = self.block()?;
+        let mut body = self.block()?;
+        body.attrs = attrs;
         Ok(Stmt::For {
             binding,
             iter: sp(it, Span { start: s, end: e }),
@@ -4047,6 +4075,19 @@ fn attach_member_docs(m: &mut ClassMember, docs: &str) {
         }
         if self.at(&TokenKind::Switch) {
             return self.switch_expr();
+        }
+        if self.at(&TokenKind::Hash) {
+            let attrs = self.outer_attrs()?;
+            if !self.eat(&TokenKind::Unsafe) {
+                return Err(Diagnostic::new(
+                    Code::E108,
+                    "attributes before an expression are only supported on `unsafe` blocks",
+                )
+                .with_span(self.peek_span()));
+            }
+            let mut body = self.block()?;
+            body.attrs = attrs;
+            return Ok(Expr::UnsafeBlock(body));
         }
         match self.peek() {
             TokenKind::Import => {

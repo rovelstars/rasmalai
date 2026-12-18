@@ -491,9 +491,8 @@ const WASI_CAPABILITIES: &[Capability] = &[
     Capability::Random,
 ];
 
-const FREESTANDING_CAPABILITIES: &[Capability] = &[Capability::Alloc];
+const FREESTANDING_CAPABILITIES: &[Capability] = &[Capability::Alloc, Capability::Hardware];
 
-const X86_NONE_CAPABILITIES: &[Capability] = &[Capability::Alloc, Capability::Hardware];
 
 const NATIVE_FACILITIES: &[Facility] = &[
     Facility::Alloc,
@@ -529,9 +528,8 @@ const WASI_FACILITIES: &[Facility] = &[
     Facility::Fs,
 ];
 
-const FREESTANDING_FACILITIES: &[Facility] = &[Facility::Alloc];
+const FREESTANDING_FACILITIES: &[Facility] = &[Facility::Alloc, Facility::Hardware];
 
-const X86_NONE_FACILITIES: &[Facility] = &[Facility::Alloc, Facility::Hardware];
 
 static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
     let mut targets = vec![
@@ -678,8 +676,8 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::Elf,
             Libc::None,
             Tier::Three,
-            X86_NONE_FACILITIES,
-            X86_NONE_CAPABILITIES,
+            FREESTANDING_FACILITIES,
+            FREESTANDING_CAPABILITIES,
             "x86-64",
             "-red-zone",
             None,
@@ -1081,7 +1079,7 @@ mod tests {
                 .iter()
                 .map(|f| f.as_str())
                 .collect::<Vec<_>>(),
-            vec!["alloc"]
+            vec!["alloc", "hardware"]
         );
         assert_eq!(
             arm_none
@@ -1089,7 +1087,7 @@ mod tests {
                 .iter()
                 .map(|c| c.as_str())
                 .collect::<Vec<_>>(),
-            vec!["alloc"]
+            vec!["alloc", "hardware"]
         );
     }
 

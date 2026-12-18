@@ -182,6 +182,110 @@ pub unsafe extern "C" fn __rnx_sysreg_read(_reg: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_sysreg_write(_reg: i64, _value: i64) {}
 
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_msr_read(_index: i64) -> i64 {
+    0
+}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_msr_write(_index: i64, _value: i64) {}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_cpuid(_leaf: i64, _subleaf: i64, _which: i64) -> i64 {
+    0
+}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_rdtsc() -> i64 {
+    0
+}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_cr3_read() -> i64 {
+    0
+}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_cr3_write(_value: i64) {}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_invlpg(_addr: i64) {}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_dc_cvac(_addr: i64) {}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_ic_ivau(_addr: i64) {}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_asm_dsb() {}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_asm_dmb() {}
+
+#[cfg(all(
+    feature = "freestanding",
+    not(all(target_arch = "x86_64", target_os = "none")),
+    not(all(target_arch = "aarch64", target_os = "none"))
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_asm_isb() {}
+
 #[cfg(all(feature = "freestanding", target_arch = "x86_64", target_os = "none"))]
 mod x86_impl {
     use super::{fid_lookup, fid_store};
@@ -449,6 +553,95 @@ mod x86_impl {
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn __rnx_sysreg_write(_reg: i64, _value: i64) {}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_msr_read(index: i64) -> i64 {
+        let lo: u32;
+        let hi: u32;
+        unsafe {
+            core::arch::asm!("rdmsr", in("ecx") index as u32, out("eax") lo, out("edx") hi, options(nostack, preserves_flags));
+        }
+        (((hi as u64) << 32) | lo as u64) as i64
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_msr_write(index: i64, value: i64) {
+        unsafe {
+            core::arch::asm!("wrmsr", in("ecx") index as u32, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_cpuid(leaf: i64, subleaf: i64, which: i64) -> i64 {
+        let result = core::arch::x86_64::__cpuid_count(leaf as u32, subleaf as u32);
+        match which {
+            0 => result.eax as i64,
+            1 => result.ebx as i64,
+            2 => result.ecx as i64,
+            3 => result.edx as i64,
+            _ => 0,
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_rdtsc() -> i64 {
+        let lo: u32;
+        let hi: u32;
+        unsafe {
+            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack, preserves_flags));
+        }
+        (((hi as u64) << 32) | lo as u64) as i64
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_cr3_read() -> i64 {
+        let value: u64;
+        unsafe {
+            core::arch::asm!("mov {}, cr3", out(reg) value, options(nostack, preserves_flags));
+        }
+        value as i64
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_cr3_write(value: i64) {
+        unsafe {
+            core::arch::asm!("mov cr3, {}", in(reg) value as u64, options(nostack, preserves_flags));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_invlpg(addr: i64) {
+        unsafe {
+            core::arch::asm!("invlpg [{}]", in(reg) addr as u64, options(nostack, preserves_flags));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_dc_cvac(_addr: i64) {}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_ic_ivau(_addr: i64) {}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_asm_dsb() {
+        unsafe {
+            core::arch::asm!("mfence", options(nostack, preserves_flags));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_asm_dmb() {
+        unsafe {
+            core::arch::asm!("mfence", options(nostack, preserves_flags));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_asm_isb() {
+        unsafe {
+            core::arch::asm!("lfence", options(nostack, preserves_flags));
+        }
+    }
 }
 
 #[cfg(all(feature = "freestanding", target_arch = "x86_64", target_os = "none"))]
@@ -588,10 +781,42 @@ mod a64_impl {
             core::arch::asm!("msr VBAR_EL1, {}", in(reg) base, options(nostack, preserves_flags));
             core::arch::asm!("dsb sy", options(nostack, preserves_flags));
             core::arch::asm!("isb", options(nostack, preserves_flags));
+            // GICv3 on QEMU virt: distributor at 0x0800_0000,
+            // primary redistributor at 0x080a_0000.
+            core::arch::asm!("msr ICC_SRE_EL1, {}", in(reg) 0xfu64, options(nostack, preserves_flags));
+            core::arch::asm!("msr ICC_CTLR_EL1, {}", in(reg) 0u64, options(nostack, preserves_flags));
+            core::arch::asm!("msr ICC_PMR_EL1, {}", in(reg) 0xffu64, options(nostack, preserves_flags));
+            core::arch::asm!("isb", options(nostack, preserves_flags));
+            core::ptr::write_volatile(0x0800_0000usize as *mut u32, 1 << 4);
+            core::ptr::write_volatile(0x080a_0014usize as *mut u32, 0);
+            let mut spins = 0u32;
+            while core::ptr::read_volatile(0x080a_0014usize as *const u32) & (1 << 4) != 0
+                && spins < 100_000_000
+            {
+                spins += 1;
+            }
+            core::ptr::write_volatile(
+                0x080b_0080usize as *mut u32,
+                core::ptr::read_volatile(0x080b_0080usize as *const u32) | (1 << 14),
+            );
+            core::ptr::write_volatile(0x0800_0000usize as *mut u32, 0x17);
+            for _ in 0..1_000_000u32 {
+                core::ptr::write_volatile(0x080b_0100usize as *mut u32, 1 << 14);
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+                if core::ptr::read_volatile(0x080b_0100usize as *const u32) & (1 << 14) != 0 {
+                    break;
+                }
+            }
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            core::arch::asm!("isb", options(nostack, preserves_flags));
         }
     }
 
     fn serial_puts(bytes: &[u8]) {
+        unsafe {
+            core::ptr::write_volatile(0x0900_0024usize as *mut u8, 1);
+            core::ptr::write_volatile(0x0900_0025usize as *mut u8, 3);
+        }
         for &b in bytes {
             unsafe {
                 core::ptr::write_volatile(0x0900_0000usize as *mut u8, b);
@@ -672,7 +897,7 @@ mod a64_impl {
         unsafe {
             core::arch::asm!("mrs {}, DAIF", out(reg) daif, options(nostack, preserves_flags));
         }
-        ((daif >> 7) & 1) as i64
+        (((daif >> 7) & 1) ^ 1) as i64
     }
 
     #[unsafe(no_mangle)]
@@ -765,6 +990,46 @@ mod a64_impl {
                 unsafe { core::arch::asm!("mrs {}, CONTEXTIDR_EL1", out(reg) v, options(nostack, preserves_flags)) };
                 v
             }
+            10 => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, CNTP_CTL_EL0", out(reg) v, options(nostack, preserves_flags)) };
+                v
+            }
+            11 => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, CNTP_TVAL_EL0", out(reg) v, options(nostack, preserves_flags)) };
+                v
+            }
+            12 => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, CNTP_CVAL_EL0", out(reg) v, options(nostack, preserves_flags)) };
+                v
+            }
+            13 => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, CNTFRQ_EL0", out(reg) v, options(nostack, preserves_flags)) };
+                v
+            }
+            14 => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, CNTVCT_EL0", out(reg) v, options(nostack, preserves_flags)) };
+                v
+            }
+            15 => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, TTBR0_EL1", out(reg) v, options(nostack, preserves_flags)) };
+                v
+            }
+            16 => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, TTBR1_EL1", out(reg) v, options(nostack, preserves_flags)) };
+                v
+            }
+            17 => {
+                let v: u64;
+                unsafe { core::arch::asm!("mrs {}, SCTLR_EL1", out(reg) v, options(nostack, preserves_flags)) };
+                v
+            }
             _ => 0,
         };
         value as i64
@@ -785,8 +1050,83 @@ mod a64_impl {
                 7 => core::arch::asm!("msr ICC_EOIR1_EL1, {}", in(reg) v, options(nostack, preserves_flags)),
                 8 => core::arch::asm!("msr TPIDR_EL1, {}", in(reg) v, options(nostack, preserves_flags)),
                 9 => core::arch::asm!("msr CONTEXTIDR_EL1, {}", in(reg) v, options(nostack, preserves_flags)),
+                10 => core::arch::asm!("msr CNTP_CTL_EL0, {}", in(reg) v, options(nostack, preserves_flags)),
+                11 => core::arch::asm!("msr CNTP_TVAL_EL0, {}", in(reg) v, options(nostack, preserves_flags)),
+                12 => core::arch::asm!("msr CNTP_CVAL_EL0, {}", in(reg) v, options(nostack, preserves_flags)),
+                13 | 14 => {}
+                15 => core::arch::asm!("msr TTBR0_EL1, {}", in(reg) v, options(nostack, preserves_flags)),
+                16 => core::arch::asm!("msr TTBR1_EL1, {}", in(reg) v, options(nostack, preserves_flags)),
+                17 => core::arch::asm!("msr SCTLR_EL1, {}", in(reg) v, options(nostack, preserves_flags)),
                 _ => {}
             }
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_msr_read(_index: i64) -> i64 {
+        0
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_msr_write(_index: i64, _value: i64) {}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_cpuid(_leaf: i64, _subleaf: i64, _which: i64) -> i64 {
+        0
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_rdtsc() -> i64 {
+        let value: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, CNTVCT_EL0", out(reg) value, options(nostack, preserves_flags));
+        }
+        value as i64
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_cr3_read() -> i64 {
+        0
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_cr3_write(_value: i64) {}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_invlpg(_addr: i64) {}
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_dc_cvac(addr: i64) {
+        unsafe {
+            core::arch::asm!("dc cvac, {}", in(reg) addr as u64, options(nostack, preserves_flags));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_ic_ivau(addr: i64) {
+        unsafe {
+            core::arch::asm!("ic ivau, {}", in(reg) addr as u64, options(nostack, preserves_flags));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_asm_dsb() {
+        unsafe {
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_asm_dmb() {
+        unsafe {
+            core::arch::asm!("dmb sy", options(nostack, preserves_flags));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn __rnx_asm_isb() {
+        unsafe {
+            core::arch::asm!("isb", options(nostack, preserves_flags));
         }
     }
 }

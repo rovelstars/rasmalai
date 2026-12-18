@@ -7,6 +7,7 @@ pub(crate) mod test_support;
 
 pub mod accum;
 pub mod arc_opt;
+pub mod asm_table;
 pub mod bce;
 pub mod codegen_hash;
 pub mod escape;

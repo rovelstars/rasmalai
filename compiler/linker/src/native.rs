@@ -1068,6 +1068,11 @@ fn static_link_inner(
             static_interp(&opts.target)?
         },
         opts.runpath.as_deref(),
+        if opts.target == "aarch64-unknown-none" {
+            0x4000_0000
+        } else {
+            layout::BASE_ADDR
+        },
     )
 }
 
@@ -1191,6 +1196,7 @@ fn link_all<'a>(
     opts_desc: &str,
     interp_path: &str,
     runpath: Option<&str>,
+    base: u64,
 ) -> Result<NativeStats, LinkError> {
     let owned_bytes: Vec<Box<[u8]>> =
         objects.iter().map(|input| input.storage.bytes().into()).collect();
@@ -1419,7 +1425,7 @@ fn link_all<'a>(
     }
     let pie_targets = if pie { tphase!("link-pie", pie_targets(&parsed, &g, &db, target)?) } else { Vec::new() };
     let synth = synth_list(&g, &dyn_info, target, pie_targets.len(), strip);
-    let base = if pie { 0 } else { layout::BASE_ADDR };
+    let base = if pie { 0 } else { base };
     let mut layout = tphase!("link-layout", layout::layout(&mut g, &parsed, &synth, base)?);
     if dyn_info.interp.is_none() {
         for (i, slot) in g.got.iter().enumerate() {

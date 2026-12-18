@@ -1,6 +1,7 @@
 use super::*;
 
 mod arith;
+mod asm;
 mod calls;
 mod casts;
 mod control;
@@ -228,6 +229,18 @@ pub(super) struct FnCx<'ctx> {
     pub(super) asm_barrier: FunctionValue<'ctx>,
     pub(super) sysreg_read: FunctionValue<'ctx>,
     pub(super) sysreg_write: FunctionValue<'ctx>,
+    pub(super) msr_read: FunctionValue<'ctx>,
+    pub(super) msr_write: FunctionValue<'ctx>,
+    pub(super) cpuid: FunctionValue<'ctx>,
+    pub(super) rdtsc: FunctionValue<'ctx>,
+    pub(super) cr3_read: FunctionValue<'ctx>,
+    pub(super) cr3_write: FunctionValue<'ctx>,
+    pub(super) invlpg: FunctionValue<'ctx>,
+    pub(super) dc_cvac: FunctionValue<'ctx>,
+    pub(super) ic_ivau: FunctionValue<'ctx>,
+    pub(super) asm_dsb: FunctionValue<'ctx>,
+    pub(super) asm_dmb: FunctionValue<'ctx>,
+    pub(super) asm_isb: FunctionValue<'ctx>,
     pub(super) map_new: FunctionValue<'ctx>,
     pub(super) map_set: FunctionValue<'ctx>,
     pub(super) map_get: FunctionValue<'ctx>,
@@ -432,6 +445,7 @@ pub(super) fn lower_instr(
         Instr::Concat { .. } => casts::lower_casts(cx, lir, ins, fname)?,
         Instr::ToStr { .. } => casts::lower_casts(cx, lir, ins, fname)?,
         Instr::Call(_) => calls::lower_calls(cx, lir, ins, fname)?,
+        Instr::InlineAsm(_) => asm::lower_asm(cx, lir, ins, fname)?,
         Instr::Defer { .. } => control::lower_control(cx, lir, ins, fname)?,
         Instr::RunDefers { .. } => control::lower_control(cx, lir, ins, fname)?,
         Instr::StaticLoad { .. } | Instr::StaticStore { .. } => {

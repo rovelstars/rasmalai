@@ -44,6 +44,91 @@ pub enum Irq {
     AtaSecondary
 }
 
+/** General-purpose and vector registers for `X86Asm` instruction
+ * calls, in register-number order. The variant index is the
+ * register number the compiler uses, so the order here is part of
+ * the contract and does not change: `Rax` is register 0, `R15` is
+ * register 15, `Ymm0` is register 16, and `Ymm15` is register 31.
+ * `None` is last and is a sentinel, not a real register: it marks
+ * an absent index operand in `mem(...)`.
+ *
+ * Registers 0 to 15 are the 64-bit general-purpose registers in
+ * encoding order. Registers 16 to 31 are the vector registers
+ * `Ymm0` to `Ymm15`.
+ *
+ * Both architecture modules name this enum `Reg`. Code that imports
+ * both modules aliases one on import, for example `Reg as XReg`.
+ */
+pub enum Reg {
+    /** Register 0. */
+    Rax,
+    /** Register 1. */
+    Rcx,
+    /** Register 2. */
+    Rdx,
+    /** Register 3. */
+    Rbx,
+    /** Register 4. */
+    Rsp,
+    /** Register 5. */
+    Rbp,
+    /** Register 6. */
+    Rsi,
+    /** Register 7. */
+    Rdi,
+    /** Register 8. */
+    R8,
+    /** Register 9. */
+    R9,
+    /** Register 10. */
+    R10,
+    /** Register 11. */
+    R11,
+    /** Register 12. */
+    R12,
+    /** Register 13. */
+    R13,
+    /** Register 14. */
+    R14,
+    /** Register 15. */
+    R15,
+    /** Register 16: vector register Ymm0. */
+    Ymm0,
+    /** Register 17: vector register Ymm1. */
+    Ymm1,
+    /** Register 18: vector register Ymm2. */
+    Ymm2,
+    /** Register 19: vector register Ymm3. */
+    Ymm3,
+    /** Register 20: vector register Ymm4. */
+    Ymm4,
+    /** Register 21: vector register Ymm5. */
+    Ymm5,
+    /** Register 22: vector register Ymm6. */
+    Ymm6,
+    /** Register 23: vector register Ymm7. */
+    Ymm7,
+    /** Register 24: vector register Ymm8. */
+    Ymm8,
+    /** Register 25: vector register Ymm9. */
+    Ymm9,
+    /** Register 26: vector register Ymm10. */
+    Ymm10,
+    /** Register 27: vector register Ymm11. */
+    Ymm11,
+    /** Register 28: vector register Ymm12. */
+    Ymm12,
+    /** Register 29: vector register Ymm13. */
+    Ymm13,
+    /** Register 30: vector register Ymm14. */
+    Ymm14,
+    /** Register 31: vector register Ymm15. */
+    Ymm15,
+    /** Register 32: sentinel for an absent index operand. Not a
+     * real register. */
+    None
+}
+
 /** x86 port input and output. Catalog stub: `in` and `out` are
  * compiler builtins that emit `in` and `out` instructions, so the
  * class has no members here. x86_64 only.
@@ -55,3 +140,67 @@ pub enum Irq {
  * instruction, and only the low byte of `value` is written.
  */
 pub class Ports {}
+
+/** x86_64 model-specific register access. Catalog stub: `read` and
+ * `write` are compiler builtins lowered to `rdmsr` and `wrmsr`
+ * instructions, so the class has no members here. x86_64 only.
+ *
+ * Statics: `read(index: Int): Int` and `write(index: Int, value:
+ * Int): Void`. The index is the raw MSR number, so common indices
+ * belong in named constants in caller code. `write` is `unsafe`:
+ * the call sits inside an `unsafe` block.
+ */
+pub class Msrs {}
+
+/** x86_64 CPU identification. Catalog stub: the four accessors are
+ * compiler builtins lowered to the `cpuid` instruction, so the class
+ * has no members here. x86_64 only.
+ *
+ * Statics: `eax(leaf: Int, subleaf: Int): Int`,
+ * `ebx(leaf: Int, subleaf: Int): Int`, `ecx(leaf: Int, subleaf:
+ * Int): Int`, and `edx(leaf: Int, subleaf: Int): Int`. Each returns
+ * the corresponding register for the leaf, zero-extended to a full
+ * `Int`. Pass `subleaf` 0 for most leaves; leaves that use a subleaf
+ * select it there. Executing `cpuid` with an unsupported leaf raises
+ * a general protection fault, so check the maximum leaf first.
+ */
+pub class Cpuid {}
+
+/** x86_64 paging control. Catalog stub: the three methods are
+ * compiler builtins lowered to moves to and from `cr3` and the
+ * `invlpg` instruction, so the class has no members here. x86_64
+ * only.
+ *
+ * Statics: `cr3Read(): Int`, `cr3Write(value: Int): Void`, and
+ * `invlpg(addr: Int): Void`. `cr3Read` returns the current CR3
+ * value. CR3 holds the physical address of the page-table root, so
+ * `cr3Write` switches to a different set of page tables and every
+ * virtual address is then translated through the new tables.
+ * `invlpg` invalidates the translation cache entry for `addr`.
+ * `cr3Write` and `invlpg` are `unsafe`: the calls sit inside an
+ * `unsafe` block. Writing a root that does not describe valid
+ * tables faults on the next memory access, and the caller owns
+ * that choice.
+ */
+pub class Paging {}
+
+/** x86_64 assembly instruction calls. Catalog stub: the instruction
+ * names are compiler-claimed instruction calls, so the class has
+ * no members here. x86_64 only.
+ *
+ * An instruction call names an instruction from the compiler's
+ * instruction table (`mov`, `add`, `cpuid`, and the rest of the
+ * table; see the manual) and takes typed operands: `Reg` values,
+ * `Int` immediates, or the `Int` result of `mem(...)` used as a
+ * memory operand. There are no template strings. The calls sit
+ * inside an `unsafe` block.
+ *
+ * `read` and `mem` are special forms rather than ordinary
+ * instruction names: `read(reg: Reg): Int` reads a register after
+ * the instructions in the same asm scope, and `mem(base: Reg,
+ * index: Reg, scale: Int, disp: Int): Int` computes an effective
+ * address. In `mem`, `index` may be `Reg.None` when there is no
+ * index register, and `scale` must be 1, 2, 4, or 8. The value
+ * `mem` returns is an `Int` address used as a memory operand.
+ */
+pub class X86Asm {}

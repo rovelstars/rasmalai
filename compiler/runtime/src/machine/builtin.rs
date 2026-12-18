@@ -415,6 +415,18 @@ enum BuiltinId {
     RnxAsmBarrier,
     RnxSysregRead,
     RnxSysregWrite,
+    RnxMsrRead,
+    RnxMsrWrite,
+    RnxCpuid,
+    RnxRdtsc,
+    RnxCr3Read,
+    RnxCr3Write,
+    RnxInvlpg,
+    RnxDcCvac,
+    RnxIcIvau,
+    RnxAsmDsb,
+    RnxAsmDmb,
+    RnxAsmIsb,
     RnxStringLen,
     RnxStringSlice,
     RnxStringIndexOf,
@@ -768,6 +780,18 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_asm_barrier", BuiltinId::RnxAsmBarrier),
     ("__rnx_sysreg_read", BuiltinId::RnxSysregRead),
     ("__rnx_sysreg_write", BuiltinId::RnxSysregWrite),
+    ("__rnx_msr_read", BuiltinId::RnxMsrRead),
+    ("__rnx_msr_write", BuiltinId::RnxMsrWrite),
+    ("__rnx_cpuid", BuiltinId::RnxCpuid),
+    ("__rnx_rdtsc", BuiltinId::RnxRdtsc),
+    ("__rnx_cr3_read", BuiltinId::RnxCr3Read),
+    ("__rnx_cr3_write", BuiltinId::RnxCr3Write),
+    ("__rnx_invlpg", BuiltinId::RnxInvlpg),
+    ("__rnx_dc_cvac", BuiltinId::RnxDcCvac),
+    ("__rnx_ic_ivau", BuiltinId::RnxIcIvau),
+    ("__rnx_asm_dsb", BuiltinId::RnxAsmDsb),
+    ("__rnx_asm_dmb", BuiltinId::RnxAsmDmb),
+    ("__rnx_asm_isb", BuiltinId::RnxAsmIsb),
     ("__rnx_string_len", BuiltinId::RnxStringLen),
     ("__rnx_string_slice", BuiltinId::RnxStringSlice),
     ("__rnx_string_index_of", BuiltinId::RnxStringIndexOf),
@@ -2452,6 +2476,105 @@ impl<'a> Machine<'a> {
                 },
                 _ => Err(self.native_value_error(span)),
             },
+            Some(BuiltinId::RnxMsrRead) => match args.as_slice() {
+                [i] => match int_arg(i) {
+                    Some(i) => Ok(Value::Int(unsafe { crate::native::__rnx_msr_read(i) })),
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxMsrWrite) => match args.as_slice() {
+                [i, v] => match (int_arg(i), int_arg(v)) {
+                    (Some(i), Some(v)) => {
+                        unsafe { crate::native::__rnx_msr_write(i, v) };
+                        Ok(Value::Null)
+                    }
+                    _ => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxCpuid) => match args.as_slice() {
+                [leaf, sub, which] => match (int_arg(leaf), int_arg(sub), int_arg(which)) {
+                    (Some(leaf), Some(sub), Some(which)) => {
+                        Ok(Value::Int(unsafe { crate::native::__rnx_cpuid(leaf, sub, which) }))
+                    }
+                    _ => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxRdtsc) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                Ok(Value::Int(unsafe { crate::native::__rnx_rdtsc() }))
+            }
+            Some(BuiltinId::RnxCr3Read) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                Ok(Value::Int(unsafe { crate::native::__rnx_cr3_read() }))
+            }
+            Some(BuiltinId::RnxCr3Write) => match args.as_slice() {
+                [v] => match int_arg(v) {
+                    Some(v) => {
+                        unsafe { crate::native::__rnx_cr3_write(v) };
+                        Ok(Value::Null)
+                    }
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxInvlpg) => match args.as_slice() {
+                [a] => match int_arg(a) {
+                    Some(a) => {
+                        unsafe { crate::native::__rnx_invlpg(a) };
+                        Ok(Value::Null)
+                    }
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxDcCvac) => match args.as_slice() {
+                [a] => match int_arg(a) {
+                    Some(a) => {
+                        unsafe { crate::native::__rnx_dc_cvac(a) };
+                        Ok(Value::Null)
+                    }
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxIcIvau) => match args.as_slice() {
+                [a] => match int_arg(a) {
+                    Some(a) => {
+                        unsafe { crate::native::__rnx_ic_ivau(a) };
+                        Ok(Value::Null)
+                    }
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxAsmDsb) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                unsafe { crate::native::__rnx_asm_dsb() };
+                Ok(Value::Null)
+            }
+            Some(BuiltinId::RnxAsmDmb) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                unsafe { crate::native::__rnx_asm_dmb() };
+                Ok(Value::Null)
+            }
+            Some(BuiltinId::RnxAsmIsb) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                unsafe { crate::native::__rnx_asm_isb() };
+                Ok(Value::Null)
+            }
             Some(BuiltinId::RnxStringLen) => match args.as_slice() {
                 [Value::Str(s)] => Ok(Value::Int(s.chars().count() as i64)),
                 _ => Err(self.native_value_error(span)),
@@ -3883,7 +4006,7 @@ mod tests {
 
     #[test]
     fn builtin_table_resolves_every_builtin_name() {
-        assert_eq!(BUILTIN_NAMES.len(), 350);
+        assert_eq!(BUILTIN_NAMES.len(), 362);
         for (name, id) in BUILTIN_NAMES {
             assert_eq!(builtin_id(name), Some(*id), "builtin {name}");
             assert_eq!(

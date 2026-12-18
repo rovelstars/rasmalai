@@ -206,6 +206,7 @@ const KNOWN_ATTRS: &[&str] = &[
     "Target",
     "Deprecated",
     "MustUse",
+    "InferFrom",
 ];
 
 pub fn is_syntax_macro(name: &str) -> bool {
@@ -1724,6 +1725,7 @@ fn debug_method(shape: &TypeShape, use_span: Span) -> A::FnDecl {
         is_bench: false,
         is_macro: false,
         body: A::FnBody::Block(A::Block {
+            attrs: Vec::new(),
             stmts: vec![A::sp(
                 A::Stmt::Return(Some(A::sp(A::Expr::Interp(parts), use_span))),
                 use_span,
@@ -1784,6 +1786,7 @@ fn clone_method(shape: &TypeShape, use_span: Span, is_class: bool) -> A::FnDecl 
         is_bench: false,
         is_macro: false,
         body: A::FnBody::Block(A::Block {
+            attrs: Vec::new(),
             stmts: vec![A::sp(
                 A::Stmt::Return(Some(A::sp(ctor, use_span))),
                 use_span,
@@ -3399,6 +3402,282 @@ fn eval_target_attr(
     }
 }
 
+#[derive(Clone)]
+struct InferMethod {
+    name: String,
+    kinds: Vec<&'static str>,
+    reg_enum: Option<String>,
+}
+
+#[derive(Clone)]
+enum InferCtx {
+    Catalog { name: String, methods: Vec<InferMethod> },
+    EnumVar { enum_name: String },
+}
+
+type InferStack = Vec<Vec<InferCtx>>;
+
+const PHASE1_CATALOGS: &[(&str, &[&str])] = &[
+    (
+        "Asm",
+        &[
+            "waitForInterrupt",
+            "pause",
+            "memoryBarrier",
+            "rdtsc",
+            "dsb",
+            "dmb",
+            "isb",
+        ],
+    ),
+    ("Ports", &["in", "out"]),
+    ("SysRegs", &["read", "write"]),
+    ("Msrs", &["read", "write"]),
+    ("Cpuid", &["eax", "ebx", "ecx", "edx"]),
+    ("Paging", &["cr3Read", "cr3Write", "invlpg"]),
+    ("Cache", &["dcCvac", "icIvau"]),
+    (
+        "Interrupts",
+        &["register", "enable", "disable", "enabled", "end"],
+    ),
+];
+
+fn phase1_catalog(name: &str) -> Option<InferCtx> {
+    PHASE1_CATALOGS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(n, methods)| InferCtx::Catalog {
+            name: (*n).to_string(),
+            methods: methods
+                .iter()
+                .map(|m| InferMethod {
+                    name: (*m).to_string(),
+                    kinds: Vec::new(),
+                    reg_enum: None,
+                })
+                .collect(),
+        })
+}
+
+fn asm_catalog_ctx(info: &crate::asm_names::AsmCatalogInfo) -> InferCtx {
+    let mut methods: Vec<InferMethod> = info
+        .methods
+        .iter()
+        .map(|m| InferMethod {
+            name: m.name.to_string(),
+            kinds: m.kinds.to_vec(),
+            reg_enum: Some(info.reg_enum.to_string()),
+        })
+        .collect();
+    if !methods.iter().any(|m| m.name == "mem") {
+        methods.push(InferMethod {
+            name: "mem".to_string(),
+            kinds: vec!["reg", "reg", "imm", "imm"],
+            reg_enum: Some(info.reg_enum.to_string()),
+        });
+    }
+    if !methods.iter().any(|m| m.name == "read") {
+        methods.push(InferMethod {
+            name: "read".to_string(),
+            kinds: vec!["reg"],
+            reg_enum: Some(info.reg_enum.to_string()),
+        });
+    }
+    InferCtx::Catalog {
+        name: info.catalog.to_string(),
+        methods,
+    }
+}
+
+fn arch_infer_ctxs(arch: &str) -> Vec<InferCtx> {
+    let mut out = Vec::new();
+    if let Some(asm) = phase1_catalog("Asm") {
+        out.push(asm);
+    }
+    if let Some(info) = crate::asm_names::ASM_CATALOGS.iter().find(|c| c.arch == arch) {
+        out.push(asm_catalog_ctx(info));
+        out.push(InferCtx::EnumVar {
+            enum_name: info.reg_enum.to_string(),
+        });
+    }
+    out
+}
+
+fn dotted_expr_name(expr: &A::Expr) -> Option<String> {
+    match expr {
+        A::Expr::Ident(n) => Some(n.to_string()),
+        A::Expr::Member { base, field } => {
+            let b = dotted_expr_name(&base.node)?;
+            Some(format!("{b}.{field}"))
+        }
+        _ => None,
+    }
+}
+
+fn infer_arg_name(expr: &A::Expr) -> Option<String> {
+    match expr {
+        A::Expr::ImplicitMember(path) if path.len() == 1 => Some(path[0].to_string()),
+        _ => dotted_expr_name(expr).map(|p| p.rsplit('.').next().unwrap_or(&p).to_string()),
+    }
+}
+
+fn resolve_infer_arg(arg: &A::Spanned<A::Expr>, diags: &mut Vec<Diagnostic>) -> Vec<InferCtx> {
+    let Some(name) = infer_arg_name(&arg.node) else {
+        diags.push(
+            Diagnostic::new(Code::E108, "`InferFrom` argument must name an arch, catalog, or enum")
+                .with_span(arg.span)
+                .with_hint("use an arch variant (`.X86_64`, `.Aarch64`, `.Wasm32`), a catalog name, or an enum name"),
+        );
+        return Vec::new();
+    };
+    match name.as_str() {
+        "X86_64" => return arch_infer_ctxs("x86_64"),
+        "Aarch64" => return arch_infer_ctxs("aarch64"),
+        "Wasm32" => return arch_infer_ctxs("wasm32"),
+        "Reg" | "SysReg" | "Irq" => {
+            return vec![InferCtx::EnumVar { enum_name: name }];
+        }
+        _ => {}
+    }
+    if let Some(info) = crate::asm_names::ASM_CATALOGS
+        .iter()
+        .find(|c| c.catalog == name)
+    {
+        return vec![asm_catalog_ctx(info)];
+    }
+    if let Some(cat) = phase1_catalog(&name) {
+        return vec![cat];
+    }
+    diags.push(
+        Diagnostic::new(
+            Code::E108,
+            format!("`InferFrom` argument `{name}` does not name a known arch, catalog, or enum"),
+        )
+        .with_span(arg.span)
+        .with_hint("use `.X86_64`, `.Aarch64`, a catalog such as `X86Asm` or `Ports`, or an enum such as `Reg`"),
+    );
+    Vec::new()
+}
+
+fn infer_level(attrs: &[A::Attr], diags: &mut Vec<Diagnostic>) -> Vec<InferCtx> {
+    let mut out = Vec::new();
+    for a in attrs.iter().filter(|a| &*a.name == "InferFrom") {
+        for arg in &a.args {
+            out.extend(resolve_infer_arg(arg, diags));
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+enum InferMatch {
+    Catalog { name: String, method: InferMethod },
+    Enum { name: String },
+}
+
+impl InferMatch {
+    fn qualifier(&self) -> &str {
+        match self {
+            InferMatch::Catalog { name, .. } => name,
+            InferMatch::Enum { name } => name,
+        }
+    }
+}
+
+fn infer_matches_at_level(level: &[InferCtx], name: &str, callee: bool) -> Vec<InferMatch> {
+    let mut out: Vec<InferMatch> = Vec::new();
+    for ctx in level {
+        if let InferCtx::Catalog {
+            name: cat,
+            methods,
+        } = ctx
+            && let Some(m) = methods.iter().find(|m| m.name == name)
+            && !out.iter().any(|e: &InferMatch| e.qualifier() == cat.as_str())
+        {
+            out.push(InferMatch::Catalog {
+                name: cat.clone(),
+                method: m.clone(),
+            });
+        }
+    }
+    if !callee && out.is_empty() {
+        for ctx in level {
+            if let InferCtx::EnumVar { enum_name } = ctx {
+                out.push(InferMatch::Enum {
+                    name: enum_name.clone(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn infer_search(stack: &InferStack, name: &str, callee: bool) -> Option<Vec<InferMatch>> {
+    for level in stack.iter().rev() {
+        let m = infer_matches_at_level(level, name, callee);
+        if !m.is_empty() {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn infer_ambiguous_diag(
+    name: &str,
+    matches: &[InferMatch],
+    span: Span,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let cands: Vec<&str> = matches.iter().map(|m| m.qualifier()).collect();
+    diags.push(
+        Diagnostic::new(
+            Code::E108,
+            format!(
+                "`{name}` is ambiguous in this `InferFrom` context: it matches {}",
+                cands.join(", ")
+            ),
+        )
+        .with_span(span)
+        .with_hint(format!("qualify as `{}.{name}(...)`", cands[0])),
+    );
+}
+
+fn qualified_member(span: Span, qualifier: &str, field: &str) -> A::Expr {
+    A::Expr::Member {
+        base: Box::new(A::sp(A::Expr::Ident(Arc::from(qualifier)), span)),
+        field: Arc::from(field),
+    }
+}
+
+fn strip_block_stmts(
+    block: &mut A::Block,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+    ctx: &mut InferStack,
+) {
+    for a in &block.attrs {
+        if &*a.name != "InferFrom" {
+            diags.push(
+                Diagnostic::new(
+                    Code::E108,
+                    format!("attribute `#[{}]` is not supported on a block", a.name),
+                )
+                .with_span(a.span)
+                .with_hint("use `#[InferFrom(...)]` before `unsafe`, `if`, `while`, or `for`"),
+            );
+        }
+    }
+    let level = infer_level(&block.attrs, diags);
+    let pushed = !level.is_empty();
+    if pushed {
+        ctx.push(level);
+    }
+    block.stmts = strip_stmts(std::mem::take(&mut block.stmts), facts, diags, ctx);
+    if pushed {
+        ctx.pop();
+    }
+}
+
 fn strip_target_attrs(
     attrs: &mut Vec<A::Attr>,
     facts: &TargetFacts,
@@ -3424,6 +3703,7 @@ fn strip_target_attrs(
 
 pub fn strip_target(module: &mut A::Module, facts: &TargetFacts) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
+    let mut ctx: InferStack = Vec::new();
     let old: Vec<Arc<A::Spanned<A::Decl>>> = module.decls.iter().cloned().collect();
     let mut kept: Vec<Arc<A::Spanned<A::Decl>>> = Vec::new();
     for arc in old {
@@ -3449,7 +3729,7 @@ pub fn strip_target(module: &mut A::Module, facts: &TargetFacts) -> Vec<Diagnost
         let owned = std::mem::replace(&mut decl.node, A::Decl::ExportList(Vec::new()));
         match owned {
             A::Decl::Stmt(inner) => {
-                let (stmts, _) = strip_stmt(*inner, facts, &mut diags);
+                let (stmts, _) = strip_stmt(*inner, facts, &mut diags, &mut ctx);
                 for s in stmts {
                     let span = s.span;
                     kept.push(Arc::new(A::sp(
@@ -3460,7 +3740,7 @@ pub fn strip_target(module: &mut A::Module, facts: &TargetFacts) -> Vec<Diagnost
             }
             other => {
                 decl.node = other;
-                strip_decl_body(&mut decl.node, facts, &mut diags);
+                strip_decl_body(&mut decl.node, facts, &mut diags, &mut ctx);
                 kept.push(Arc::new(decl));
             }
         }
@@ -3469,19 +3749,28 @@ pub fn strip_target(module: &mut A::Module, facts: &TargetFacts) -> Vec<Diagnost
     diags
 }
 
-fn strip_decl_body(node: &mut A::Decl, facts: &TargetFacts, diags: &mut Vec<Diagnostic>) {
+fn strip_decl_body(node: &mut A::Decl, facts: &TargetFacts, diags: &mut Vec<Diagnostic>, ctx: &mut InferStack) {
     match node {
-        A::Decl::Fn(f) => strip_fn(f, facts, diags),
+        A::Decl::Fn(f) => strip_fn(f, facts, diags, ctx),
         A::Decl::Const { value, .. } => {
             let span = value.span;
-            strip_expr(&mut value.node, span, facts, diags);
+            strip_expr(&mut value.node, span, facts, diags, ctx);
         }
-        A::Decl::Class { members, .. }
-        | A::Decl::Struct { members, .. }
-        | A::Decl::Trait { members, .. }
+        A::Decl::Class { attrs, members, .. } | A::Decl::Struct { attrs, members, .. } => {
+            let level = infer_level(attrs, diags);
+            let pushed = !level.is_empty();
+            if pushed {
+                ctx.push(level);
+            }
+            strip_members(members, facts, diags, ctx);
+            if pushed {
+                ctx.pop();
+            }
+        }
+        A::Decl::Trait { members, .. }
         | A::Decl::Interface { members, .. }
         | A::Decl::Extension { members, .. } => {
-            strip_members(members, facts, diags);
+            strip_members(members, facts, diags, ctx);
         }
         _ => {}
     }
@@ -3491,6 +3780,7 @@ fn strip_members(
     members: &mut Vec<A::Spanned<A::ClassMember>>,
     facts: &TargetFacts,
     diags: &mut Vec<Diagnostic>,
+    ctx: &mut InferStack,
 ) {
     let old = std::mem::take(members);
     let mut kept = Vec::new();
@@ -3511,14 +3801,14 @@ fn strip_members(
             A::ClassMember::Field(f) => {
                 if let Some(v) = f.value.as_mut() {
                     let span = v.span;
-                    strip_expr(&mut v.node, span, facts, diags);
+                    strip_expr(&mut v.node, span, facts, diags, ctx);
                 }
             }
-            A::ClassMember::Method(f) => strip_fn(f, facts, diags),
+            A::ClassMember::Method(f) => strip_fn(f, facts, diags, ctx),
             A::ClassMember::Init { body, .. }
             | A::ClassMember::Deinit(body)
             | A::ClassMember::OnReload { body, .. } => {
-                body.stmts = strip_stmts(std::mem::take(&mut body.stmts), facts, diags);
+                strip_block_stmts(body, facts, diags, ctx);
             }
         }
         kept.push(m);
@@ -3526,21 +3816,29 @@ fn strip_members(
     *members = kept;
 }
 
-fn strip_fn(f: &mut A::FnDecl, facts: &TargetFacts, diags: &mut Vec<Diagnostic>) {
+fn strip_fn(f: &mut A::FnDecl, facts: &TargetFacts, diags: &mut Vec<Diagnostic>, ctx: &mut InferStack) {
+    let level = infer_level(&f.attrs, diags);
+    let pushed = !level.is_empty();
+    if pushed {
+        ctx.push(level);
+    }
     for p in &mut f.params {
         if let Some(d) = p.default.as_mut() {
             let span = d.span;
-            strip_expr(&mut d.node, span, facts, diags);
+            strip_expr(&mut d.node, span, facts, diags, ctx);
         }
     }
     match &mut f.body {
         A::FnBody::Block(b) => {
-            b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+            strip_block_stmts(b, facts, diags, ctx);
         }
         A::FnBody::Expr(e) => {
             let span = e.span;
-            strip_expr(&mut e.node, span, facts, diags);
+            strip_expr(&mut e.node, span, facts, diags, ctx);
         }
+    }
+    if pushed {
+        ctx.pop();
     }
 }
 
@@ -3625,10 +3923,11 @@ fn strip_stmts(
     stmts: Vec<A::Spanned<A::Stmt>>,
     facts: &TargetFacts,
     diags: &mut Vec<Diagnostic>,
+    ctx: &mut InferStack,
 ) -> Vec<A::Spanned<A::Stmt>> {
     let mut out = Vec::new();
     for s in stmts {
-        let (stmts, fold_diverged) = strip_stmt(s, facts, diags);
+        let (stmts, fold_diverged) = strip_stmt(s, facts, diags, ctx);
         out.extend(stmts);
         if fold_diverged {
             break;
@@ -3641,23 +3940,24 @@ fn rebuild_else(
     otherwise: Option<A::Else>,
     facts: &TargetFacts,
     diags: &mut Vec<Diagnostic>,
+    ctx: &mut InferStack,
 ) -> Option<A::Else> {
     match otherwise {
         None => None,
         Some(A::Else::Block(mut b)) => {
-            b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+            strip_block_stmts(&mut b, facts, diags, ctx);
             Some(A::Else::Block(b))
         }
         Some(A::Else::If(inner)) => {
-            let (stripped, _) = strip_stmt(*inner, facts, diags);
+            let (stripped, _) = strip_stmt(*inner, facts, diags, ctx);
             if stripped.len() == 1 {
                 let mut it = stripped.into_iter();
                 match it.next() {
                     Some(s) => Some(A::Else::If(Box::new(s))),
-                    None => Some(A::Else::Block(A::Block { stmts: Vec::new() })),
+                    None => Some(A::Else::Block(A::Block { attrs: Vec::new(), stmts: Vec::new() })),
                 }
             } else {
-                Some(A::Else::Block(A::Block { stmts: stripped }))
+                Some(A::Else::Block(A::Block { attrs: Vec::new(), stmts: stripped }))
             }
         }
     }
@@ -3667,13 +3967,15 @@ fn else_stmts(
     otherwise: Option<A::Else>,
     facts: &TargetFacts,
     diags: &mut Vec<Diagnostic>,
+    ctx: &mut InferStack,
 ) -> Vec<A::Spanned<A::Stmt>> {
     match otherwise {
         None => Vec::new(),
         Some(A::Else::Block(mut b)) => {
-            strip_stmts(std::mem::take(&mut b.stmts), facts, diags)
+            strip_block_stmts(&mut b, facts, diags, ctx);
+            b.stmts
         }
-        Some(A::Else::If(inner)) => strip_stmt(*inner, facts, diags).0,
+        Some(A::Else::If(inner)) => strip_stmt(*inner, facts, diags, ctx).0,
     }
 }
 
@@ -3681,6 +3983,7 @@ fn strip_stmt(
     spanned: A::Spanned<A::Stmt>,
     facts: &TargetFacts,
     diags: &mut Vec<Diagnostic>,
+    ctx: &mut InferStack,
 ) -> (Vec<A::Spanned<A::Stmt>>, bool) {
     let A::Spanned { node, span } = spanned;
     match node {
@@ -3694,11 +3997,8 @@ fn strip_stmt(
                     match eval_pred_bool(&e.node, facts) {
                         Ok(true) => {
                             let declares = branch_declares(&then_block.stmts);
-                            let taken = strip_stmts(
-                                std::mem::take(&mut then_block.stmts),
-                                facts,
-                                diags,
-                            );
+                            strip_block_stmts(&mut then_block, facts, diags, ctx);
+                            let taken = std::mem::take(&mut then_block.stmts);
                             let diverges = stmts_diverge(&taken);
                             if declares {
                                 let lit = A::sp(A::Expr::Bool(true), e.span);
@@ -3706,7 +4006,7 @@ fn strip_stmt(
                                     vec![A::sp(
                                         A::Stmt::If {
                                             cond: A::IfCond::Expr(lit),
-                                            then: A::Block { stmts: taken },
+                                            then: A::Block { attrs: then_block.attrs, stmts: taken },
                                             otherwise: None,
                                         },
                                         span,
@@ -3719,13 +4019,13 @@ fn strip_stmt(
                         Ok(false) => {
                             let declares = else_branch_declares(&otherwise);
                             if declares {
-                                let otherwise = rebuild_else(otherwise, facts, diags);
+                                let otherwise = rebuild_else(otherwise, facts, diags, ctx);
                                 let lit = A::sp(A::Expr::Bool(false), e.span);
                                 return (
                                     vec![A::sp(
                                         A::Stmt::If {
                                             cond: A::IfCond::Expr(lit),
-                                            then: A::Block { stmts: Vec::new() },
+                                            then: A::Block { attrs: then_block.attrs, stmts: Vec::new() },
                                             otherwise,
                                         },
                                         span,
@@ -3733,7 +4033,7 @@ fn strip_stmt(
                                     false,
                                 );
                             }
-                            let taken = else_stmts(otherwise, facts, diags);
+                            let taken = else_stmts(otherwise, facts, diags, ctx);
                             let diverges = stmts_diverge(&taken);
                             return (taken, diverges);
                         }
@@ -3745,17 +4045,17 @@ fn strip_stmt(
                     }
                 }
             }
-            then_block.stmts = strip_stmts(std::mem::take(&mut then_block.stmts), facts, diags);
-            let otherwise = rebuild_else(otherwise, facts, diags);
+            strip_block_stmts(&mut then_block, facts, diags, ctx);
+            let otherwise = rebuild_else(otherwise, facts, diags, ctx);
             let mut cond = cond;
             match &mut cond {
                 A::IfCond::Expr(e) => {
                     let s = e.span;
-                    strip_expr(&mut e.node, s, facts, diags);
+                    strip_expr(&mut e.node, s, facts, diags, ctx);
                 }
                 A::IfCond::Let { value, .. } => {
                     let s = value.span;
-                    strip_expr(&mut value.node, s, facts, diags);
+                    strip_expr(&mut value.node, s, facts, diags, ctx);
                 }
             }
             (
@@ -3774,9 +4074,9 @@ fn strip_stmt(
             scrutinee,
             cases,
             default,
-        } => strip_stmt_switch(scrutinee, cases, default, span, facts, diags),
+        } => strip_stmt_switch(scrutinee, cases, default, span, facts, diags, ctx),
         mut other => {
-            strip_stmt_inner(&mut other, facts, diags);
+            strip_stmt_inner(&mut other, facts, diags, ctx);
             (vec![A::sp(other, span)], false)
         }
     }
@@ -3789,12 +4089,13 @@ fn strip_stmt_switch(
     span: Span,
     facts: &TargetFacts,
     diags: &mut Vec<Diagnostic>,
+    ctx: &mut InferStack,
 ) -> (Vec<A::Spanned<A::Stmt>>, bool) {
     for c in &mut cases {
-        c.body = strip_stmts(std::mem::take(&mut c.body), facts, diags);
+        c.body = strip_stmts(std::mem::take(&mut c.body), facts, diags, ctx);
     }
     if let Some(d) = default.as_mut() {
-        *d = strip_stmts(std::mem::take(d), facts, diags);
+        *d = strip_stmts(std::mem::take(d), facts, diags, ctx);
     }
     if is_target_scrutinee(&scrutinee.node) {
         match eval_pred(&scrutinee.node, facts) {
@@ -3840,11 +4141,11 @@ fn strip_stmt_switch(
         }
     }
     let s = scrutinee.span;
-    strip_expr(&mut scrutinee.node, s, facts, diags);
+    strip_expr(&mut scrutinee.node, s, facts, diags, ctx);
     for c in &mut cases {
         if let Some(g) = c.guard.as_mut() {
             let gs = g.span;
-            strip_expr(&mut g.node, gs, facts, diags);
+            strip_expr(&mut g.node, gs, facts, diags, ctx);
         }
     }
     (
@@ -3860,27 +4161,27 @@ fn strip_stmt_switch(
     )
 }
 
-fn strip_stmt_inner(stmt: &mut A::Stmt, facts: &TargetFacts, diags: &mut Vec<Diagnostic>) {
+fn strip_stmt_inner(stmt: &mut A::Stmt, facts: &TargetFacts, diags: &mut Vec<Diagnostic>, ctx: &mut InferStack) {
     match stmt {
         A::Stmt::Var { value, .. } => {
             let s = value.span;
-            strip_expr(&mut value.node, s, facts, diags);
+            strip_expr(&mut value.node, s, facts, diags, ctx);
         }
         A::Stmt::DestructureTuple { value, .. }
         | A::Stmt::DestructureRecord { value, .. }
         | A::Stmt::DestructureArray { value, .. } => {
             let s = value.span;
-            strip_expr(&mut value.node, s, facts, diags);
+            strip_expr(&mut value.node, s, facts, diags, ctx);
         }
         A::Stmt::Assign { target, value, .. } => {
             let s = target.span;
-            strip_expr(&mut target.node, s, facts, diags);
+            strip_expr(&mut target.node, s, facts, diags, ctx);
             let s = value.span;
-            strip_expr(&mut value.node, s, facts, diags);
+            strip_expr(&mut value.node, s, facts, diags, ctx);
         }
         A::Stmt::Expr(e) | A::Stmt::Assert(e) => {
             let s = e.span;
-            strip_expr(&mut e.node, s, facts, diags);
+            strip_expr(&mut e.node, s, facts, diags, ctx);
         }
         A::Stmt::If {
             cond,
@@ -3890,27 +4191,27 @@ fn strip_stmt_inner(stmt: &mut A::Stmt, facts: &TargetFacts, diags: &mut Vec<Dia
             match cond {
                 A::IfCond::Expr(e) => {
                     let s = e.span;
-                    strip_expr(&mut e.node, s, facts, diags);
+                    strip_expr(&mut e.node, s, facts, diags, ctx);
                 }
                 A::IfCond::Let { value, .. } => {
                     let s = value.span;
-                    strip_expr(&mut value.node, s, facts, diags);
+                    strip_expr(&mut value.node, s, facts, diags, ctx);
                 }
             }
-            then_block.stmts = strip_stmts(std::mem::take(&mut then_block.stmts), facts, diags);
+            strip_block_stmts(then_block, facts, diags, ctx);
             if let Some(other) = otherwise {
-                *other = rebuild_else(Some(std::mem::replace(other, A::Else::Block(A::Block { stmts: Vec::new() }))), facts, diags).unwrap_or(A::Else::Block(A::Block { stmts: Vec::new() }));
+                *other = rebuild_else(Some(std::mem::replace(other, A::Else::Block(A::Block { attrs: Vec::new(), stmts: Vec::new() }))), facts, diags, ctx).unwrap_or(A::Else::Block(A::Block { attrs: Vec::new(), stmts: Vec::new() }));
             }
         }
         A::Stmt::For { iter, body, .. } => {
             let s = iter.span;
-            strip_expr(&mut iter.node, s, facts, diags);
-            body.stmts = strip_stmts(std::mem::take(&mut body.stmts), facts, diags);
+            strip_expr(&mut iter.node, s, facts, diags, ctx);
+            strip_block_stmts(body, facts, diags, ctx);
         }
         A::Stmt::While { cond, body } | A::Stmt::DoWhile { cond, body } => {
             let s = cond.span;
-            strip_expr(&mut cond.node, s, facts, diags);
-            body.stmts = strip_stmts(std::mem::take(&mut body.stmts), facts, diags);
+            strip_expr(&mut cond.node, s, facts, diags, ctx);
+            strip_block_stmts(body, facts, diags, ctx);
         }
         A::Stmt::Switch {
             scrutinee,
@@ -3920,51 +4221,51 @@ fn strip_stmt_inner(stmt: &mut A::Stmt, facts: &TargetFacts, diags: &mut Vec<Dia
             for c in cases.iter_mut() {
                 if let Some(g) = c.guard.as_mut() {
                     let s = g.span;
-                    strip_expr(&mut g.node, s, facts, diags);
+                    strip_expr(&mut g.node, s, facts, diags, ctx);
                 }
-                c.body = strip_stmts(std::mem::take(&mut c.body), facts, diags);
+                c.body = strip_stmts(std::mem::take(&mut c.body), facts, diags, ctx);
             }
             if let Some(d) = default {
-                *d = strip_stmts(std::mem::take(d), facts, diags);
+                *d = strip_stmts(std::mem::take(d), facts, diags, ctx);
             }
             let s = scrutinee.span;
-            strip_expr(&mut scrutinee.node, s, facts, diags);
+            strip_expr(&mut scrutinee.node, s, facts, diags, ctx);
         }
         A::Stmt::Return(e) | A::Stmt::Throw(e) => {
             if let Some(e) = e {
                 let s = e.span;
-                strip_expr(&mut e.node, s, facts, diags);
+                strip_expr(&mut e.node, s, facts, diags, ctx);
             }
         }
         A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => {
-            b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+            strip_block_stmts(b, facts, diags, ctx);
         }
         A::Stmt::Guard {
             value, otherwise, ..
         } => {
             let s = value.span;
-            strip_expr(&mut value.node, s, facts, diags);
-            otherwise.stmts = strip_stmts(std::mem::take(&mut otherwise.stmts), facts, diags);
+            strip_expr(&mut value.node, s, facts, diags, ctx);
+            strip_block_stmts(otherwise, facts, diags, ctx);
         }
         A::Stmt::Try {
             body,
             catch,
             finally,
         } => {
-            body.stmts = strip_stmts(std::mem::take(&mut body.stmts), facts, diags);
+            strip_block_stmts(body, facts, diags, ctx);
             if let Some((_, b)) = catch {
-                b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+                strip_block_stmts(b, facts, diags, ctx);
             }
             if let Some(b) = finally {
-                b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+                strip_block_stmts(b, facts, diags, ctx);
             }
         }
         A::Stmt::Slot { body, .. } => {
-            body.stmts = strip_stmts(std::mem::take(&mut body.stmts), facts, diags);
+            strip_block_stmts(body, facts, diags, ctx);
         }
         A::Stmt::Spread { value, .. } => {
             let s = value.span;
-            strip_expr(&mut value.node, s, facts, diags);
+            strip_expr(&mut value.node, s, facts, diags, ctx);
         }
         _ => {}
     }
@@ -3974,57 +4275,144 @@ fn strip_switch_expr_body(
     body: &mut A::SwitchExprBody,
     facts: &TargetFacts,
     diags: &mut Vec<Diagnostic>,
+    ctx: &mut InferStack,
 ) {
     match body {
         A::SwitchExprBody::Expr(e) => {
             let s = e.span;
-            strip_expr(&mut e.node, s, facts, diags);
+            strip_expr(&mut e.node, s, facts, diags, ctx);
         }
         A::SwitchExprBody::Block(b) => {
-            b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+            strip_block_stmts(b, facts, diags, ctx);
         }
     }
 }
 
-fn strip_expr(expr: &mut A::Expr, span: Span, facts: &TargetFacts, diags: &mut Vec<Diagnostic>) {
+fn strip_expr(expr: &mut A::Expr, span: Span, facts: &TargetFacts, diags: &mut Vec<Diagnostic>, ctx: &mut InferStack) {
     if matches!(expr, A::Expr::Switch { .. }) {
-        strip_switch_expr(expr, span, facts, diags);
+        strip_switch_expr(expr, span, facts, diags, ctx);
+        return;
+    }
+    let implicit_callee: Option<(String, Span)> = match expr {
+        A::Expr::Call { callee, .. } => match &callee.node {
+            A::Expr::ImplicitMember(path) if path.len() == 1 => {
+                Some((path[0].to_string(), callee.span))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((name, cspan)) = implicit_callee {
+        let found = infer_search(ctx, &name, true);
+        let resolved: Option<(String, InferMethod)> = match &found {
+            Some(m) if m.len() == 1 => match &m[0] {
+                InferMatch::Catalog {
+                    name: cat,
+                    method,
+                } => Some((cat.clone(), method.clone())),
+                InferMatch::Enum { .. } => None,
+            },
+            _ => None,
+        };
+        if let Some(matches) = &found
+            && matches.len() > 1
+        {
+            infer_ambiguous_diag(&name, matches, cspan, diags);
+        }
+        if let A::Expr::Call {
+            callee,
+            args,
+            trailing,
+            ..
+        } = expr
+        {
+            if let Some((cat, method)) = &resolved {
+                callee.node = qualified_member(cspan, cat, &name);
+                for (i, a) in args.iter_mut().enumerate() {
+                    let reg_enum = method
+                        .reg_enum
+                        .clone()
+                        .filter(|_| method.kinds.get(i).is_some_and(|k| *k == "reg" || *k == "vreg"));
+                    let arg_implicit: Option<String> = if reg_enum.is_some() {
+                        match &a.value.node {
+                            A::Expr::ImplicitMember(path) if path.len() == 1 => {
+                                Some(path[0].to_string())
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let (Some(reg), Some(argname)) = (reg_enum, &arg_implicit) {
+                        a.value.node = qualified_member(a.value.span, &reg, argname);
+                    } else {
+                        let s = a.value.span;
+                        strip_expr(&mut a.value.node, s, facts, diags, ctx);
+                    }
+                }
+            } else {
+                for a in args.iter_mut() {
+                    let s = a.value.span;
+                    strip_expr(&mut a.value.node, s, facts, diags, ctx);
+                }
+            }
+            if let Some(b) = trailing {
+                strip_block_stmts(b, facts, diags, ctx);
+            }
+        }
+        return;
+    }
+    let implicit_name: Option<String> = match expr {
+        A::Expr::ImplicitMember(path) if path.len() == 1 => Some(path[0].to_string()),
+        _ => None,
+    };
+    if let Some(name) = implicit_name {
+        if !is_target_field(&name)
+            && let Some(matches) = infer_search(ctx, &name, false)
+        {
+            if matches.len() == 1 {
+                let q = matches[0].qualifier().to_string();
+                *expr = qualified_member(span, &q, &name);
+            } else {
+                infer_ambiguous_diag(&name, &matches, span, diags);
+            }
+        }
         return;
     }
     match expr {
         A::Expr::Array(items) => {
             for i in items {
                 let s = i.expr.span;
-                strip_expr(&mut i.expr.node, s, facts, diags);
+                strip_expr(&mut i.expr.node, s, facts, diags, ctx);
             }
         }
         A::Expr::Record(entries) => {
             for e in entries {
                 let v = e.value_mut();
                 let s = v.span;
-                strip_expr(&mut v.node, s, facts, diags);
+                strip_expr(&mut v.node, s, facts, diags, ctx);
             }
         }
         A::Expr::MapLiteral(entries) => {
             for e in entries {
                 let v = e.value_mut();
                 let s = v.span;
-                strip_expr(&mut v.node, s, facts, diags);
+                strip_expr(&mut v.node, s, facts, diags, ctx);
             }
         }
         A::Expr::Binary { lhs, rhs, .. } => {
             let s = lhs.span;
-            strip_expr(&mut lhs.node, s, facts, diags);
+            strip_expr(&mut lhs.node, s, facts, diags, ctx);
             let s = rhs.span;
-            strip_expr(&mut rhs.node, s, facts, diags);
+            strip_expr(&mut rhs.node, s, facts, diags, ctx);
         }
         A::Expr::Unary { rhs, .. } => {
             let s = rhs.span;
-            strip_expr(&mut rhs.node, s, facts, diags);
+            strip_expr(&mut rhs.node, s, facts, diags, ctx);
         }
         A::Expr::Postfix { expr: e, .. } => {
             let s = e.span;
-            strip_expr(&mut e.node, s, facts, diags);
+            strip_expr(&mut e.node, s, facts, diags, ctx);
         }
         A::Expr::Ternary {
             cond,
@@ -4032,23 +4420,23 @@ fn strip_expr(expr: &mut A::Expr, span: Span, facts: &TargetFacts, diags: &mut V
             otherwise,
         } => {
             let s = cond.span;
-            strip_expr(&mut cond.node, s, facts, diags);
+            strip_expr(&mut cond.node, s, facts, diags, ctx);
             let s = then.span;
-            strip_expr(&mut then.node, s, facts, diags);
+            strip_expr(&mut then.node, s, facts, diags, ctx);
             let s = otherwise.span;
-            strip_expr(&mut otherwise.node, s, facts, diags);
+            strip_expr(&mut otherwise.node, s, facts, diags, ctx);
         }
         A::Expr::Coalesce { lhs, rhs } => {
             let s = lhs.span;
-            strip_expr(&mut lhs.node, s, facts, diags);
+            strip_expr(&mut lhs.node, s, facts, diags, ctx);
             let s = rhs.span;
-            strip_expr(&mut rhs.node, s, facts, diags);
+            strip_expr(&mut rhs.node, s, facts, diags, ctx);
         }
         A::Expr::Range { lo, hi, .. } => {
             let s = lo.span;
-            strip_expr(&mut lo.node, s, facts, diags);
+            strip_expr(&mut lo.node, s, facts, diags, ctx);
             let s = hi.span;
-            strip_expr(&mut hi.node, s, facts, diags);
+            strip_expr(&mut hi.node, s, facts, diags, ctx);
         }
         A::Expr::Call {
             callee,
@@ -4057,85 +4445,85 @@ fn strip_expr(expr: &mut A::Expr, span: Span, facts: &TargetFacts, diags: &mut V
             ..
         } => {
             let s = callee.span;
-            strip_expr(&mut callee.node, s, facts, diags);
+            strip_expr(&mut callee.node, s, facts, diags, ctx);
             for a in args {
                 let s = a.value.span;
-                strip_expr(&mut a.value.node, s, facts, diags);
+                strip_expr(&mut a.value.node, s, facts, diags, ctx);
             }
             if let Some(b) = trailing {
-                b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+                strip_block_stmts(b, facts, diags, ctx);
             }
         }
         A::Expr::New { args, .. } => {
             for a in args {
                 let s = a.value.span;
-                strip_expr(&mut a.value.node, s, facts, diags);
+                strip_expr(&mut a.value.node, s, facts, diags, ctx);
             }
         }
         A::Expr::Index { base, index } => {
             let s = base.span;
-            strip_expr(&mut base.node, s, facts, diags);
+            strip_expr(&mut base.node, s, facts, diags, ctx);
             let s = index.span;
-            strip_expr(&mut index.node, s, facts, diags);
+            strip_expr(&mut index.node, s, facts, diags, ctx);
         }
         A::Expr::Member { base, .. } => {
             let s = base.span;
-            strip_expr(&mut base.node, s, facts, diags);
+            strip_expr(&mut base.node, s, facts, diags, ctx);
         }
         A::Expr::Cast { expr: e, .. } | A::Expr::Is { base: e, .. } => {
             let s = e.span;
-            strip_expr(&mut e.node, s, facts, diags);
+            strip_expr(&mut e.node, s, facts, diags, ctx);
         }
         A::Expr::Macro { args, .. } => {
             for a in args {
                 let s = a.span;
-                strip_expr(&mut a.node, s, facts, diags);
+                strip_expr(&mut a.node, s, facts, diags, ctx);
             }
         }
         A::Expr::Closure { body, .. } => match body {
             A::FnBody::Block(b) => {
-                b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+                strip_block_stmts(b, facts, diags, ctx);
             }
             A::FnBody::Expr(e) => {
                 let s = e.span;
-                strip_expr(&mut e.node, s, facts, diags);
+                strip_expr(&mut e.node, s, facts, diags, ctx);
             }
         },
         A::Expr::Interp(parts) => {
             for p in parts {
                 if let A::InterpPart::Expr(e) = p {
                     let s = e.span;
-                    strip_expr(&mut e.node, s, facts, diags);
+                    strip_expr(&mut e.node, s, facts, diags, ctx);
                 }
             }
         }
         A::Expr::Tuple(items) => {
             for i in items {
                 let s = i.span;
-                strip_expr(&mut i.node, s, facts, diags);
+                strip_expr(&mut i.node, s, facts, diags, ctx);
             }
         }
         A::Expr::TupleGet { base, .. } => {
             let s = base.span;
-            strip_expr(&mut base.node, s, facts, diags);
+            strip_expr(&mut base.node, s, facts, diags, ctx);
         }
         A::Expr::Await(e) | A::Expr::Propagate(e) => {
             let s = e.span;
-            strip_expr(&mut e.node, s, facts, diags);
+            strip_expr(&mut e.node, s, facts, diags, ctx);
         }
         A::Expr::UnsafeBlock(b) => {
-            b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+            strip_block_stmts(b, facts, diags, ctx);
         }
         A::Expr::OptChain { base, .. } => {
             let s = base.span;
-            strip_expr(&mut base.node, s, facts, diags);
+            strip_expr(&mut base.node, s, facts, diags, ctx);
         }
         A::Expr::OptCall { base, args, .. } => {
             let s = base.span;
-            strip_expr(&mut base.node, s, facts, diags);
+            strip_expr(&mut base.node, s, facts, diags, ctx);
             for a in args {
                 let s = a.value.span;
-                strip_expr(&mut a.value.node, s, facts, diags);
+                strip_expr(&mut a.value.node, s, facts, diags, ctx);
             }
         }
         _ => {}
@@ -4164,6 +4552,7 @@ fn strip_switch_expr(
     span: Span,
     facts: &TargetFacts,
     diags: &mut Vec<Diagnostic>,
+    ctx: &mut InferStack,
 ) {
     let owned = std::mem::replace(expr, A::Expr::Bool(true));
     let A::Expr::Switch {
@@ -4177,10 +4566,10 @@ fn strip_switch_expr(
     };
     let mut scrutinee = scrutinee;
     for c in &mut cases {
-        strip_switch_expr_body(&mut c.body, facts, diags);
+        strip_switch_expr_body(&mut c.body, facts, diags, ctx);
     }
     if let Some(d) = default.as_mut() {
-        strip_switch_expr_body(d, facts, diags);
+        strip_switch_expr_body(d, facts, diags, ctx);
     }
     let mut replacement: Option<A::Expr> = None;
     let mut fallback = true;
@@ -4229,11 +4618,11 @@ fn strip_switch_expr(
     }
     if fallback {
         let s = scrutinee.span;
-        strip_expr(&mut scrutinee.node, s, facts, diags);
+        strip_expr(&mut scrutinee.node, s, facts, diags, ctx);
         for c in &mut cases {
             if let Some(g) = c.guard.as_mut() {
                 let gs = g.span;
-                strip_expr(&mut g.node, gs, facts, diags);
+                strip_expr(&mut g.node, gs, facts, diags, ctx);
             }
         }
     }
@@ -4407,5 +4796,104 @@ mod target_strip_tests {
             "{diags:?}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn call_parts<'a>(e: &'a A::Expr) -> (&'a A::Spanned<A::Expr>, &'a [A::CallArg]) {
+        match e {
+            A::Expr::Call { callee, args, .. } => (callee, args),
+            other => panic!("expected call, got {other:?}"),
+        }
+    }
+
+    fn qualified(e: &A::Expr) -> (String, String) {
+        match e {
+            A::Expr::Member { base, field } => match &base.node {
+                A::Expr::Ident(root) => (root.to_string(), field.to_string()),
+                other => panic!("expected ident base, got {other:?}"),
+            },
+            other => panic!("expected qualified member, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn infer_from_fn_level_rewrites_implicit_call() {
+        let mut m = parse(
+            "#[InferFrom(.X86_64)] fn F(): Int { .mov(.Rax, 7); return 0; }\n",
+        );
+        let diags = strip_target(&mut m, &facts());
+        assert!(diags.is_empty(), "{diags:?}");
+        let stmts = block_stmts(fn_decl(&m, "F"));
+        let expr = match &stmts[0].node {
+            A::Stmt::Expr(e) => &e.node,
+            other => panic!("expected expr stmt, got {other:?}"),
+        };
+        let (callee, args) = call_parts(expr);
+        assert_eq!(qualified(&callee.node), ("X86Asm".to_string(), "mov".to_string()));
+        assert_eq!(
+            qualified(&args[0].value.node),
+            ("Reg".to_string(), "Rax".to_string())
+        );
+    }
+
+    #[test]
+    fn infer_from_unsafe_block_rewrites_implicit_call() {
+        let mut m = parse(
+            "fn F(): Int { #[InferFrom(.X86_64)] unsafe { .mov(.Rax, 7); } return 0; }\n",
+        );
+        let diags = strip_target(&mut m, &facts());
+        assert!(diags.is_empty(), "{diags:?}");
+        let stmts = block_stmts(fn_decl(&m, "F"));
+        let b = match &stmts[0].node {
+            A::Stmt::UnsafeBlock(b) => b,
+            other => panic!("expected unsafe block, got {other:?}"),
+        };
+        assert_eq!(b.attrs.len(), 1);
+        assert_eq!(&*b.attrs[0].name, "InferFrom");
+        let expr = match &b.stmts[0].node {
+            A::Stmt::Expr(e) => &e.node,
+            other => panic!("expected expr stmt, got {other:?}"),
+        };
+        let (callee, args) = call_parts(expr);
+        assert_eq!(qualified(&callee.node), ("X86Asm".to_string(), "mov".to_string()));
+        assert_eq!(
+            qualified(&args[0].value.node),
+            ("Reg".to_string(), "Rax".to_string())
+        );
+    }
+
+    #[test]
+    fn unsupported_block_attr_is_e108() {
+        let mut m = parse("fn F(): Int { #[Bogus] unsafe { } return 0; }\n");
+        let diags = strip_target(&mut m, &facts());
+        assert!(
+            diags.iter().any(|d| d.code == Code::E108),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn infer_from_ambiguous_name_is_e108() {
+        let mut m = parse(
+            "#[InferFrom(Msrs, SysRegs)] fn F(): Int { .read(1); return 0; }\n",
+        );
+        let diags = strip_target(&mut m, &facts());
+        assert!(
+            diags.iter().any(|d| d.code == Code::E108
+                && d.message.contains("ambiguous")
+                && d.message.contains("Msrs")
+                && d.message.contains("SysRegs")),
+            "{diags:?}"
+        );
+        let stmts = block_stmts(fn_decl(&m, "F"));
+        let expr = match &stmts[0].node {
+            A::Stmt::Expr(e) => &e.node,
+            other => panic!("expected expr stmt, got {other:?}"),
+        };
+        let (callee, _) = call_parts(expr);
+        assert!(
+            matches!(&callee.node, A::Expr::ImplicitMember(path) if path.len() == 1 && &*path[0] == "read"),
+            "{:?}",
+            callee.node
+        );
     }
 }

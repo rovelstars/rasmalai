@@ -2342,6 +2342,537 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         }
         Ok(())
     }
+    fn asm_arch(cat: &str) -> &'static str {
+        if cat == "A64Asm" { "aarch64" } else { "x86_64" }
+    }
+    fn asm_reg_count(arch: &str) -> i64 {
+        if arch == "aarch64" { 48 } else { 32 }
+    }
+    fn asm_is_vreg(arch: &str, reg: i64) -> bool {
+        if arch == "aarch64" { (32..48).contains(&reg) } else { (16..32).contains(&reg) }
+    }
+    fn asm_tracked_regs(&self) -> BTreeMap<i64, Local> {
+        let mut map = BTreeMap::new();
+        for block in &self.blocks {
+            for ins in block {
+                if let Instr::InlineAsm(data) = ins {
+                    for op in &data.operands {
+                        if let AsmOperand::Reg { reg, out, .. } = op {
+                            if *reg >= 0 {
+                                map.insert(*reg, *out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        map
+    }
+    fn asm_literal_reg(&self, arg: &ArgView<'ast>, arch: &str) -> Option<i64> {
+        fn path_of(e: &A::Expr) -> Vec<String> {
+            match e {
+                A::Expr::Ident(n) => vec![short_name(n).to_string()],
+                A::Expr::Member { base, field } => {
+                    let mut p = path_of(&base.node);
+                    p.push(field.to_string());
+                    p
+                }
+                _ => Vec::new(),
+            }
+        }
+        let node = arg.node()?;
+        let path = path_of(node);
+        let vname = path.last()?;
+        let mut fallback = None;
+        for e in &self.module.enums {
+            if short_name(&e.name) != "Reg" {
+                continue;
+            }
+            let Some(&vi) = e.variant_index.get(vname.as_str()) else {
+                continue;
+            };
+            if e.name.contains(arch) {
+                return Some(vi as i64);
+            }
+            if fallback.is_none() {
+                fallback = Some(vi as i64);
+            }
+        }
+        fallback
+    }
+    fn asm_const_local(&self, mut local: Local) -> Option<i64> {
+        enum Chase {
+            Value(i64),
+            Local(Local),
+            Unknown,
+        }
+        for _ in 0..16 {
+            let mut found = Chase::Unknown;
+            for block in &self.blocks {
+                for ins in block {
+                    match ins {
+                        Instr::Const {
+                            dst,
+                            lit: Lit::Int(v),
+                            ..
+                        } if *dst == local => found = Chase::Value(*v),
+                        Instr::Const { dst, .. } if *dst == local => found = Chase::Unknown,
+                        Instr::EnumNew {
+                            dst, variant, ..
+                        } if *dst == local => found = Chase::Value(*variant as i64),
+                        Instr::Copy { dst, src, .. } | Instr::Cast { dst, src, .. }
+                            if *dst == local =>
+                        {
+                            found = Chase::Local(*src);
+                        }
+                        Instr::EnumTag { dst, scrut, .. } if *dst == local => {
+                            found = Chase::Local(*scrut);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            match found {
+                Chase::Value(v) => return Some(v),
+                Chase::Local(next) if next != local => local = next,
+                _ => return None,
+            }
+        }
+        None
+    }
+    fn asm_zero_value(&mut self, arch: &str, reg: i64, span: Span) -> Local {
+        if Self::asm_is_vreg(arch, reg) {
+            let dst = self.local(LirType::Vec4i);
+            let z = self.const_int(0, span);
+            self.emit(Instr::VecNew {
+                span,
+                dst,
+                kind: VecKind::I,
+                x: z,
+                y: z,
+                z,
+                w: z,
+            });
+            dst
+        } else {
+            self.const_int(0, span)
+        }
+    }
+    fn asm_tracked_value(&mut self, arch: &str, reg: i64, span: Span) -> Local {
+        match self.asm_tracked_regs().get(&reg).copied() {
+            Some(v) => v,
+            None => self.asm_zero_value(arch, reg, span),
+        }
+    }
+    fn asm_reg_operand(
+        &mut self,
+        args: &impl ArgList<'ast>,
+        idx: usize,
+        arch: &str,
+        _span: Span,
+    ) -> Result<(i64, Local), Diagnostic> {
+        let a = args.view(idx);
+        if let Some(vi) = self.asm_literal_reg(&a, arch) {
+            let idx_local = self.const_int(vi, a.span());
+            return Ok((vi, idx_local));
+        }
+        let (v, _) = a.lower(self)?;
+        if let Some(vi) = self.asm_const_local(v) {
+            if (0..=Self::asm_reg_count(arch)).contains(&vi) {
+                let idx_local = self.const_int(vi, a.span());
+                return Ok((vi, idx_local));
+            }
+            return self.fail(self.err(
+                Code::E108,
+                format!("`{idx}` register index {vi} is out of range for {arch}"),
+                a.span(),
+            ));
+        }
+        self.fail(self.err(
+            Code::E108,
+            "register operand must be a literal `Reg` name (for example `Reg.Rax`)",
+            a.span(),
+        ))
+    }
+    fn asm_int_value(
+        &mut self,
+        args: &impl ArgList<'ast>,
+        idx: usize,
+        literal_reg_ok: bool,
+        arch: &str,
+        _span: Span,
+    ) -> Result<Local, Diagnostic> {
+        let a = args.view(idx);
+        if literal_reg_ok {
+            if let Some(vi) = self.asm_literal_reg(&a, arch) {
+                let tracked = self.asm_tracked_regs().get(&vi).copied();
+                return Ok(match tracked {
+                    Some(v) => v,
+                    None => self.asm_zero_value(arch, vi, a.span()),
+                });
+            }
+        }
+        let (v, _) = a.lower(self)?;
+        self.deny_tuple(v, "in an asm call", a.span())?;
+        let ty = self
+            .func
+            .locals
+            .get(v as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
+        if let LirType::Enum(_) = ty {
+            if literal_reg_ok {
+                if let Some(vi) = self.asm_const_local(v) {
+                    let tracked = self.asm_tracked_regs().get(&vi).copied();
+                    return Ok(match tracked {
+                        Some(t) => t,
+                        None => self.asm_zero_value(arch, vi, a.span()),
+                    });
+                }
+                return self.fail(self.err(
+                    Code::E108,
+                    "register operand must be a literal `Reg` name",
+                    a.span(),
+                ));
+            }
+            let dst = self.local(LirType::I64);
+            self.emit(Instr::EnumTag {
+                span: a.span(),
+                dst,
+                scrut: v,
+            });
+            return Ok(dst);
+        }
+        Ok(self.coerce_to_slot(v, &LirType::I64, a.span()))
+    }
+    fn asm_null(&mut self, span: Span) -> (Local, Simple) {
+        let dst = self.local(LirType::Null);
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Null,
+        });
+        (dst, Simple::Other)
+    }
+    fn lower_asm_table(
+        &mut self,
+        cat: &str,
+        field: &str,
+        args: &impl ArgList<'ast>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        let arch = Self::asm_arch(cat);
+        if self.unsafe_depth == 0 {
+            return self.fail(self.err(
+                Code::E202,
+                format!("`{cat}.{field}` requires unsafe block"),
+                span,
+            ));
+        }
+        match field {
+            "read" => {
+                self.hw_arity(cat, field, args, 1, span)?;
+                let (reg, _) = self.asm_reg_operand(args, 0, arch, span)?;
+                if reg == Self::asm_reg_count(arch) {
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{cat}.read` cannot read `Reg.None`"),
+                        args.view(0).span(),
+                    ));
+                }
+                let dst = self.local(LirType::I64);
+                match self.asm_tracked_regs().get(&reg).copied() {
+                    Some(src) if !Self::asm_is_vreg(arch, reg) => {
+                        self.emit_copy(dst, src, span);
+                    }
+                    Some(src) => {
+                        let lane = self.const_int(0, span);
+                        self.emit(Instr::VecExtract {
+                            span,
+                            dst,
+                            vec: src,
+                            lane,
+                        });
+                    }
+                    None => {
+                        self.emit(Instr::Const {
+                            span,
+                            dst,
+                            lit: Lit::Int(0),
+                        });
+                    }
+                }
+                Ok((dst, Simple::Int))
+            }
+            "mem" => {
+                if args.len() != 4 && args.len() != 3 {
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("`{cat}.mem` takes 4 args (base, index, scale, disp)"),
+                        span,
+                    ));
+                }
+                let base = self.asm_int_value(args, 0, true, arch, span)?;
+                let mut addr = base;
+                let idx_lit = self.asm_literal_reg(&args.view(1), arch);
+                if idx_lit != Some(Self::asm_reg_count(arch)) {
+                    let index = self.asm_int_value(args, 1, true, arch, span)?;
+                    let (scale, scale_lit) = if args.len() >= 3 {
+                        let s = self.hw_int_arg(args, 2, false, false)?;
+                        (s, self.asm_const_local(s))
+                    } else {
+                        (self.const_int(1, span), Some(1))
+                    };
+                    if let Some(sv) = scale_lit {
+                        if !matches!(sv, 1 | 2 | 4 | 8) {
+                            return self.fail(self.err(
+                                Code::E108,
+                                format!("`{cat}.mem` scale must be 1, 2, 4, or 8, got {sv}"),
+                                span,
+                            ));
+                        }
+                    }
+                    let term = if scale_lit == Some(1) {
+                        index
+                    } else {
+                        let t = self.local(LirType::I64);
+                        self.emit(Instr::Arith {
+                            span,
+                            op: ArithOp::Mul,
+                            kind: NumKind::Int,
+                            dst: t,
+                            lhs: index,
+                            rhs: scale,
+                        });
+                        t
+                    };
+                    let summed = self.local(LirType::I64);
+                    self.emit(Instr::Arith {
+                        span,
+                        op: ArithOp::Add,
+                        kind: NumKind::Int,
+                        dst: summed,
+                        lhs: addr,
+                        rhs: term,
+                    });
+                    addr = summed;
+                } else if args.len() >= 3 {
+                    let s = self.hw_int_arg(args, 2, false, false)?;
+                    if let Some(sv) = self.asm_const_local(s) {
+                        if !matches!(sv, 1 | 2 | 4 | 8) {
+                            return self.fail(self.err(
+                                Code::E108,
+                                format!("`{cat}.mem` scale must be 1, 2, 4, or 8, got {sv}"),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                if args.len() == 4 {
+                    let disp = self.hw_int_arg(args, 3, false, false)?;
+                    if self.asm_const_local(disp) != Some(0) {
+                        let summed = self.local(LirType::I64);
+                        self.emit(Instr::Arith {
+                            span,
+                            op: ArithOp::Add,
+                            kind: NumKind::Int,
+                            dst: summed,
+                            lhs: addr,
+                            rhs: disp,
+                        });
+                        addr = summed;
+                    }
+                }
+                Ok((addr, Simple::Int))
+            }
+            "cpuid" if arch == "x86_64" => {
+                self.hw_arity(cat, field, args, 0, span)?;
+                let mut operands = Vec::with_capacity(4);
+                for reg in [0i64, 1, 2, 3] {
+                    let idx_local = self.const_int(reg, span);
+                    let src = self.asm_tracked_value(arch, reg, span);
+                    let out = self.local(LirType::I64);
+                    operands.push(AsmOperand::Reg {
+                        idx: idx_local,
+                        reg,
+                        src,
+                        out,
+                        kind: AsmRegKind::Reg,
+                    });
+                }
+                self.emit(Instr::InlineAsm(Box::new(InlineAsmData {
+                    span,
+                    arch: Arc::from(arch),
+                    mnemonic: Arc::from("cpuid"),
+                    operands,
+                })));
+                Ok(self.asm_null(span))
+            }
+            _ => {
+                let forms: Vec<&'static crate::asm_table::AsmInstr> =
+                    crate::asm_table::lookup_all(arch, field);
+                if forms.is_empty() {
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("unknown `{cat}.{field}` instruction for {arch}"),
+                        span,
+                    ));
+                }
+                enum Cls {
+                    RegLit(i64),
+                    MemCall,
+                    IntOther,
+                }
+                fn is_mem_call(node: Option<&A::Expr>, cat: &str) -> bool {
+                    let Some(A::Expr::Call { callee, .. }) = node else {
+                        return false;
+                    };
+                    let A::Expr::Member { base, field } = &callee.node else {
+                        return false;
+                    };
+                    if &**field != "mem" {
+                        return false;
+                    }
+                    match &base.node {
+                        A::Expr::Ident(root) => {
+                            short_name(root) == cat || root.ends_with(&format!(".{cat}"))
+                        }
+                        _ => false,
+                    }
+                }
+                let mut classes: Vec<Cls> = Vec::with_capacity(args.len());
+                for i in 0..args.len() {
+                    let a = args.view(i);
+                    if let Some(vi) = self.asm_literal_reg(&a, arch) {
+                        classes.push(Cls::RegLit(vi));
+                    } else if is_mem_call(a.node(), cat) {
+                        classes.push(Cls::MemCall);
+                    } else {
+                        classes.push(Cls::IntOther);
+                    }
+                }
+                let mut best: Option<(usize, &'static crate::asm_table::AsmInstr)> = None;
+                for e in &forms {
+                    if e.kinds.len() != args.len() {
+                        continue;
+                    }
+                    let mut score = 0usize;
+                    let mut ok = true;
+                    for (cls, want) in classes.iter().zip(e.kinds.iter()) {
+                        let m = match (cls, *want) {
+                            (Cls::RegLit(vi), "vreg") if Self::asm_is_vreg(arch, *vi) => Some(0),
+                            (Cls::RegLit(vi), "reg") if !Self::asm_is_vreg(arch, *vi) => Some(0),
+                            (Cls::RegLit(vi), "wreg") if !Self::asm_is_vreg(arch, *vi) => Some(1),
+                            (Cls::MemCall, "mem") => Some(0),
+                            (Cls::IntOther, "imm") | (Cls::IntOther, "mem") => Some(0),
+                            _ => None,
+                        };
+                        match m {
+                            Some(s2) => score += s2,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && best.is_none_or(|(bs, _)| score < bs) {
+                        best = Some((score, e));
+                    }
+                }
+                let Some((_, entry)) = best else {
+                    let avail = forms
+                        .iter()
+                        .map(|e| format!("[{}]", e.kinds.join(", ")))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!(
+                            "`{cat}.{field}` has no form for these operands; available forms: {avail}"
+                        ),
+                        span,
+                    ));
+                };
+                let kinds: &'static [&'static str] = entry.kinds;
+                let mut operands = Vec::with_capacity(args.len());
+                for (i, want) in kinds.iter().enumerate() {
+                    let a = args.view(i);
+                    match *want {
+                        "mem" => {
+                            let addr = self.hw_int_arg(args, i, true, false)?;
+                            operands.push(AsmOperand::Mem { addr });
+                        }
+                        "imm" => {
+                            let (v, _) = a.lower(self)?;
+                            self.deny_tuple(v, "in an asm instruction", a.span())?;
+                            let ty = self
+                                .func
+                                .locals
+                                .get(v as usize)
+                                .cloned()
+                                .unwrap_or(LirType::Any);
+                            let src = if matches!(ty, LirType::Enum(_)) {
+                                if self.asm_const_local(v).is_none() {
+                                    return self.fail(self.err(
+                                        Code::E108,
+                                        "register operand must be a literal `Reg` name",
+                                        a.span(),
+                                    ));
+                                }
+                                self.hw_int_arg(args, i, true, false)?
+                            } else {
+                                self.coerce_to_slot(v, &LirType::I64, a.span())
+                            };
+                            operands.push(AsmOperand::Imm { src });
+                        }
+                        "reg" | "wreg" | "vreg" => {
+                            let (vi, idx_local) = self.asm_reg_operand(args, i, arch, span)?;
+                            if vi == Self::asm_reg_count(arch) {
+                                return self.fail(self.err(
+                                    Code::E108,
+                                    format!("`Reg.None` is not a `{field}` operand"),
+                                    a.span(),
+                                ));
+                            }
+                            let kind = if *want == "vreg" || Self::asm_is_vreg(arch, vi) {
+                                AsmRegKind::VReg
+                            } else if *want == "wreg" {
+                                AsmRegKind::WReg
+                            } else {
+                                AsmRegKind::Reg
+                            };
+                            let src = self.asm_tracked_value(arch, vi, a.span());
+                            let out = self.local(match kind {
+                                AsmRegKind::VReg => LirType::Vec4i,
+                                _ => LirType::I64,
+                            });
+                            operands.push(AsmOperand::Reg {
+                                idx: idx_local,
+                                reg: vi,
+                                src,
+                                out,
+                                kind,
+                            });
+                        }
+                        other => {
+                            return self.fail(self.err(
+                                Code::E108,
+                                format!("unknown operand kind `{other}` for `{field}`"),
+                                span,
+                            ));
+                        }
+                    }
+                }
+                self.emit(Instr::InlineAsm(Box::new(InlineAsmData {
+                    span,
+                    arch: Arc::from(arch),
+                    mnemonic: Arc::from(field),
+                    operands,
+                })));
+                Ok(self.asm_null(span))
+            }
+        }
+    }
     pub(super) fn lower_hw(
         &mut self,
         cat: &str,
@@ -2350,6 +2881,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
         match cat {
+            "X86Asm" | "A64Asm" => self.lower_asm_table(cat, field, args, span),
             "Interrupts" => match field {
                 "register" => {
                     self.hw_arity(cat, field, args, 2, span)?;
@@ -2471,6 +3003,30 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     self.hw_arity(cat, field, args, 0, span)?;
                     self.hw_void_call("__rnx_asm_barrier", vec![], span)
                 }
+                "rdtsc" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    let dst = self.local(LirType::I64);
+                    self.emit(Instr::Call(Box::new(CallData {
+                        span,
+                        dsts: vec![dst],
+                        err: None,
+                        target: CallTarget::Builtin("__rnx_rdtsc".into()),
+                        args: vec![],
+                    })));
+                    Ok((dst, Simple::Int))
+                }
+                "dsb" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    self.hw_void_call("__rnx_asm_dsb", vec![], span)
+                }
+                "dmb" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    self.hw_void_call("__rnx_asm_dmb", vec![], span)
+                }
+                "isb" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    self.hw_void_call("__rnx_asm_isb", vec![], span)
+                }
                 _ => self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
             },
             "Ports" => match field {
@@ -2522,6 +3078,123 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     let reg = self.hw_int_arg(args, 0, true, false)?;
                     let value = self.hw_int_arg(args, 1, false, false)?;
                     self.hw_void_call("__rnx_sysreg_write", vec![reg, value], span)
+                }
+                _ => self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
+            },
+            "Msrs" => match field {
+                "read" => {
+                    self.hw_arity(cat, field, args, 1, span)?;
+                    let index = self.hw_int_arg(args, 0, false, false)?;
+                    let dst = self.local(LirType::I64);
+                    self.emit(Instr::Call(Box::new(CallData {
+                        span,
+                        dsts: vec![dst],
+                        err: None,
+                        target: CallTarget::Builtin("__rnx_msr_read".into()),
+                        args: vec![index],
+                    })));
+                    Ok((dst, Simple::Int))
+                }
+                "write" => {
+                    self.hw_arity(cat, field, args, 2, span)?;
+                    if self.unsafe_depth == 0 {
+                        return self.fail(self.err(
+                            Code::E202,
+                            format!("`Msrs.{field}` requires unsafe block"),
+                            span,
+                        ));
+                    }
+                    let index = self.hw_int_arg(args, 0, false, false)?;
+                    let value = self.hw_int_arg(args, 1, false, false)?;
+                    self.hw_void_call("__rnx_msr_write", vec![index, value], span)
+                }
+                _ => self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
+            },
+            "Cpuid" => {
+                let which = match field {
+                    "eax" => 0,
+                    "ebx" => 1,
+                    "ecx" => 2,
+                    "edx" => 3,
+                    _ => return self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
+                };
+                self.hw_arity(cat, field, args, 2, span)?;
+                let leaf = self.hw_int_arg(args, 0, false, false)?;
+                let subleaf = self.hw_int_arg(args, 1, false, false)?;
+                let which_local = self.const_int(which, span);
+                let dst = self.local(LirType::I64);
+                self.emit(Instr::Call(Box::new(CallData {
+                    span,
+                    dsts: vec![dst],
+                    err: None,
+                    target: CallTarget::Builtin("__rnx_cpuid".into()),
+                    args: vec![leaf, subleaf, which_local],
+                })));
+                Ok((dst, Simple::Int))
+            }
+            "Paging" => match field {
+                "cr3Read" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    let dst = self.local(LirType::I64);
+                    self.emit(Instr::Call(Box::new(CallData {
+                        span,
+                        dsts: vec![dst],
+                        err: None,
+                        target: CallTarget::Builtin("__rnx_cr3_read".into()),
+                        args: vec![],
+                    })));
+                    Ok((dst, Simple::Int))
+                }
+                "cr3Write" => {
+                    self.hw_arity(cat, field, args, 1, span)?;
+                    if self.unsafe_depth == 0 {
+                        return self.fail(self.err(
+                            Code::E202,
+                            format!("`Paging.{field}` requires unsafe block"),
+                            span,
+                        ));
+                    }
+                    let value = self.hw_int_arg(args, 0, false, false)?;
+                    self.hw_void_call("__rnx_cr3_write", vec![value], span)
+                }
+                "invlpg" => {
+                    self.hw_arity(cat, field, args, 1, span)?;
+                    if self.unsafe_depth == 0 {
+                        return self.fail(self.err(
+                            Code::E202,
+                            format!("`Paging.{field}` requires unsafe block"),
+                            span,
+                        ));
+                    }
+                    let addr = self.hw_int_arg(args, 0, false, false)?;
+                    self.hw_void_call("__rnx_invlpg", vec![addr], span)
+                }
+                _ => self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
+            },
+            "Cache" => match field {
+                "dcCvac" => {
+                    self.hw_arity(cat, field, args, 1, span)?;
+                    if self.unsafe_depth == 0 {
+                        return self.fail(self.err(
+                            Code::E202,
+                            format!("`Cache.{field}` requires unsafe block"),
+                            span,
+                        ));
+                    }
+                    let addr = self.hw_int_arg(args, 0, false, false)?;
+                    self.hw_void_call("__rnx_dc_cvac", vec![addr], span)
+                }
+                "icIvau" => {
+                    self.hw_arity(cat, field, args, 1, span)?;
+                    if self.unsafe_depth == 0 {
+                        return self.fail(self.err(
+                            Code::E202,
+                            format!("`Cache.{field}` requires unsafe block"),
+                            span,
+                        ));
+                    }
+                    let addr = self.hw_int_arg(args, 0, false, false)?;
+                    self.hw_void_call("__rnx_ic_ivau", vec![addr], span)
                 }
                 _ => self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
             },

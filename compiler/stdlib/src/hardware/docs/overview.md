@@ -78,3 +78,47 @@ line is registered by that ID as a raw `Int`. The `SysReg` enum in
 `@std/hardware/asm/aarch64` names the system registers the floor can
 read and write, in a fixed order. Reading `IccIar1El1` claims the
 pending interrupt, so that read consumes the interrupt it acknowledges.
+
+## Instruction building blocks
+
+`Asm` also carries the shared instructions `rdtsc` (the timestamp
+counter: `rdtsc` on x86_64, a `CNTVCT_EL0` read on AArch64),
+`dsb` and `dmb` (the data barriers, both `mfence` on x86_64), and
+`isb` (the instruction barrier, `lfence` on x86_64).
+
+The x86_64 module adds three catalogs. `Msrs` reads and writes model
+specific registers by raw index. `Cpuid` returns the four registers
+for a leaf and subleaf. `Paging` reads and writes CR3 and invalidates
+one translation with `invlpg`.
+
+The AArch64 module adds `Cache`, which cleans the data cache and
+invalidates the instruction cache at a virtual address. The `SysReg`
+enum also names the physical timer registers, the counter registers,
+`TTBR0_EL1`, `TTBR1_EL1`, and `SCTLR_EL1`, in a fixed order.
+
+These are mechanisms, not policy. How to set up paging, arm a timer,
+or initialize a device is a sequence the caller writes; the catalogs
+only emit the single instructions the sequence is built from.
+
+## Instruction calls
+
+The architecture modules also declare an instruction-call catalog:
+`X86Asm` in the x86_64 module and `A64Asm` in the AArch64 module.
+Both are catalog stubs. The instruction names are compiler-claimed
+calls, resolved through an `#[InferFrom(...)]` context in the
+enclosing scope, and each call takes typed operands instead of a
+template string: a `Reg` value, an `Int` immediate, or the `Int`
+result of `mem(...)` used as a memory operand. The `Reg` enum in
+each module lists the registers in a fixed order, and the variant
+index is the register number the compiler uses.
+
+Two special forms sit alongside the instruction names. `read(reg)`
+returns the value of a register after the instructions in the same
+asm scope, so register state does not carry across scopes. `mem(base,
+index, scale, disp)` computes an effective address: pass `Reg.None`
+as the index when there is no index register, and `scale` must be
+1, 2, 4, or 8.
+
+Instruction calls execute only on the LLVM backend. On the
+Cranelift backend and in the interpreter they fail with an `E108`
+diagnostic, so freestanding code that uses them needs LLVM.

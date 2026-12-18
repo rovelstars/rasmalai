@@ -2708,6 +2708,32 @@ fn remap_instr(ins: &Instr, map: &[Option<Local>]) -> Instr {
             dst: r(*dst),
             slot: *slot,
         },
+        Instr::InlineAsm(data) => Instr::InlineAsm(Box::new(InlineAsmData {
+            span: data.span,
+            arch: data.arch.clone(),
+            mnemonic: data.mnemonic.clone(),
+            operands: data
+                .operands
+                .iter()
+                .map(|op| match op {
+                    AsmOperand::Reg {
+                        idx,
+                        reg,
+                        src,
+                        out,
+                        kind,
+                    } => AsmOperand::Reg {
+                        idx: r(*idx),
+                        reg: *reg,
+                        src: r(*src),
+                        out: r(*out),
+                        kind: *kind,
+                    },
+                    AsmOperand::Imm { src } => AsmOperand::Imm { src: r(*src) },
+                    AsmOperand::Mem { addr } => AsmOperand::Mem { addr: r(*addr) },
+                })
+                .collect(),
+        })),
         Instr::StaticStore { span, slot, src } => Instr::StaticStore {
             span: *span,
             slot: *slot,

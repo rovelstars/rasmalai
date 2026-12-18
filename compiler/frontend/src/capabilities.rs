@@ -3333,7 +3333,7 @@ mod tests {
     }
 
     fn resolver_analyzer() -> Analyzer<'static> {
-        let body: &'static FnBody = Box::leak(Box::new(FnBody::Block(Block { stmts: Vec::new() })));
+        let body: &'static FnBody = Box::leak(Box::new(FnBody::Block(Block { attrs: Vec::new(), stmts: Vec::new() })));
         let mut fns: BTreeMap<usize, BTreeMap<String, FnInfo<'static>>> = BTreeMap::new();
         for (idx, (file, name)) in [
             (0, "Holder.run"),

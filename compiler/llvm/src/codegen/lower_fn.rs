@@ -1259,6 +1259,18 @@ pub(super) fn build_module_subset<'ctx>(
     module.add_function("__rnx_asm_barrier", void_t.fn_type(&[], false), None);
     module.add_function("__rnx_sysreg_read", i64t.fn_type(&[i64t.into()], false), None);
     module.add_function("__rnx_sysreg_write", void_t.fn_type(&[i64t.into(), i64t.into()], false), None);
+    module.add_function("__rnx_msr_read", i64t.fn_type(&[i64t.into()], false), None);
+    module.add_function("__rnx_msr_write", void_t.fn_type(&[i64t.into(), i64t.into()], false), None);
+    module.add_function("__rnx_cpuid", i64t.fn_type(&[i64t.into(), i64t.into(), i64t.into()], false), None);
+    module.add_function("__rnx_rdtsc", i64t.fn_type(&[], false), None);
+    module.add_function("__rnx_cr3_read", i64t.fn_type(&[], false), None);
+    module.add_function("__rnx_cr3_write", void_t.fn_type(&[i64t.into()], false), None);
+    module.add_function("__rnx_invlpg", void_t.fn_type(&[i64t.into()], false), None);
+    module.add_function("__rnx_dc_cvac", void_t.fn_type(&[i64t.into()], false), None);
+    module.add_function("__rnx_ic_ivau", void_t.fn_type(&[i64t.into()], false), None);
+    module.add_function("__rnx_asm_dsb", void_t.fn_type(&[], false), None);
+    module.add_function("__rnx_asm_dmb", void_t.fn_type(&[], false), None);
+    module.add_function("__rnx_asm_isb", void_t.fn_type(&[], false), None);
     module.add_function("rnx_map_new", ptr_t.fn_type(&[], false), None);
     module.add_function(
         "rnx_map_set",
@@ -2252,7 +2264,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || &**n == "__rnx_msr_read" || &**n == "__rnx_msr_write" || &**n == "__rnx_cpuid" || &**n == "__rnx_rdtsc" || &**n == "__rnx_cr3_read" || &**n == "__rnx_cr3_write" || &**n == "__rnx_invlpg" || &**n == "__rnx_dc_cvac" || &**n == "__rnx_ic_ivau" || &**n == "__rnx_asm_dsb" || &**n == "__rnx_asm_dmb" || &**n == "__rnx_asm_isb" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(
@@ -2266,6 +2278,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                     }
                 }
                 Instr::Defer { .. } | Instr::RunDefers { .. } => {}
+                Instr::InlineAsm(_) => {}
                 Instr::StaticLoad { slot, .. } | Instr::StaticStore { slot, .. } => {
                     if *slot >= lir.statics.len() {
                         return Err(bad("static slot out of range"));
@@ -2759,6 +2772,18 @@ struct RuntimeSymbols<'a> {
     asm_barrier: FunctionValue<'a>,
     sysreg_read: FunctionValue<'a>,
     sysreg_write: FunctionValue<'a>,
+    msr_read: FunctionValue<'a>,
+    msr_write: FunctionValue<'a>,
+    cpuid: FunctionValue<'a>,
+    rdtsc: FunctionValue<'a>,
+    cr3_read: FunctionValue<'a>,
+    cr3_write: FunctionValue<'a>,
+    invlpg: FunctionValue<'a>,
+    dc_cvac: FunctionValue<'a>,
+    ic_ivau: FunctionValue<'a>,
+    asm_dsb: FunctionValue<'a>,
+    asm_dmb: FunctionValue<'a>,
+    asm_isb: FunctionValue<'a>,
     map_new: FunctionValue<'a>,
     map_set: FunctionValue<'a>,
     map_get: FunctionValue<'a>,
@@ -3078,6 +3103,18 @@ fn resolve_runtime_symbols<'a>(
     let asm_barrier = runtime_fn("__rnx_asm_barrier")?;
     let sysreg_read = runtime_fn("__rnx_sysreg_read")?;
     let sysreg_write = runtime_fn("__rnx_sysreg_write")?;
+    let msr_read = runtime_fn("__rnx_msr_read")?;
+    let msr_write = runtime_fn("__rnx_msr_write")?;
+    let cpuid = runtime_fn("__rnx_cpuid")?;
+    let rdtsc = runtime_fn("__rnx_rdtsc")?;
+    let cr3_read = runtime_fn("__rnx_cr3_read")?;
+    let cr3_write = runtime_fn("__rnx_cr3_write")?;
+    let invlpg = runtime_fn("__rnx_invlpg")?;
+    let dc_cvac = runtime_fn("__rnx_dc_cvac")?;
+    let ic_ivau = runtime_fn("__rnx_ic_ivau")?;
+    let asm_dsb = runtime_fn("__rnx_asm_dsb")?;
+    let asm_dmb = runtime_fn("__rnx_asm_dmb")?;
+    let asm_isb = runtime_fn("__rnx_asm_isb")?;
     let map_new = runtime_fn("rnx_map_new")?;
     let map_set = runtime_fn("rnx_map_set")?;
     let map_get = runtime_fn("rnx_map_get")?;
@@ -3386,6 +3423,18 @@ fn resolve_runtime_symbols<'a>(
         asm_barrier,
         sysreg_read,
         sysreg_write,
+        msr_read,
+        msr_write,
+        cpuid,
+        rdtsc,
+        cr3_read,
+        cr3_write,
+        invlpg,
+        dc_cvac,
+        ic_ivau,
+        asm_dsb,
+        asm_dmb,
+        asm_isb,
         map_new,
         map_set,
         map_get,
@@ -3744,7 +3793,7 @@ fn lower_fn<'a>(
         tls_handshake_wait, tls_recv_wait, tls_send_wait, tls_recv_get, tls_error_text, tls_close, proc_pid, proc_remove_env,
         proc_all_env_count, proc_all_env_get, proc_chdir, proc_spawn, proc_run, proc_pid_of, proc_write_stdin, proc_read_stdout,
         proc_read_stderr, proc_close_stdin, proc_wait, proc_try_wait, proc_kill, proc_take_stdout, proc_take_stderr, proc_exit_code,
-        proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime, cpu_tier, hw_register, hw_register_code, hw_enable, hw_disable, hw_enabled, hw_end, port_in, port_out, asm_wait, asm_pause, asm_barrier, sysreg_read, sysreg_write,
+        proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime, cpu_tier, hw_register, hw_register_code, hw_enable, hw_disable, hw_enabled, hw_end, port_in, port_out, asm_wait, asm_pause, asm_barrier, sysreg_read, sysreg_write, msr_read, msr_write, cpuid, rdtsc, cr3_read, cr3_write, invlpg, dc_cvac, ic_ivau, asm_dsb, asm_dmb, asm_isb,
         map_new, map_set, map_get, map_has, map_delete, map_len, map_clear, map_keys,
         map_values, gmap_new, gmap_free, gmap_set, gmap_get, gmap_has, gmap_delete, gmap_len,
         gmap_clear, gmap_keys, gmap_values, gmap_next_key, gmap_key_at, json_parse, json_parse_typed, json_stringify_into, json_stringify, json_unwrap,
@@ -4055,6 +4104,18 @@ fn lower_fn<'a>(
         asm_barrier,
         sysreg_read,
         sysreg_write,
+        msr_read,
+        msr_write,
+        cpuid,
+        rdtsc,
+        cr3_read,
+        cr3_write,
+        invlpg,
+        dc_cvac,
+        ic_ivau,
+        asm_dsb,
+        asm_dmb,
+        asm_isb,
         math_sqrt,
         math_sin,
         math_cos,

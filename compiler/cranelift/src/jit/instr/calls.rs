@@ -1006,7 +1006,9 @@ impl<M: Module> FnLower<'_, M> {
                             || &**n == "__rnx_os_cpu_count"
                             || &**n == "__rnx_os_uptime"
                             || &**n == "__rnx_cpu_tier"
-                            || &**n == "__rnx_hw_enabled" =>
+                            || &**n == "__rnx_hw_enabled"
+                            || &**n == "__rnx_rdtsc"
+                            || &**n == "__rnx_cr3_read" =>
                     {
                         let fid = match &**n {
                             "__rnx_process_pid" => self.proc_pid,
@@ -1014,6 +1016,8 @@ impl<M: Module> FnLower<'_, M> {
                             "__rnx_os_cpu_count" => self.os_cpu_count,
                             "__rnx_cpu_tier" => self.cpu_tier,
                             "__rnx_hw_enabled" => self.hw_enabled,
+                            "__rnx_rdtsc" => self.rdtsc,
+                            "__rnx_cr3_read" => self.cr3_read,
                             _ => self.os_uptime,
                         };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
@@ -1052,13 +1056,19 @@ impl<M: Module> FnLower<'_, M> {
                             || &**n == "__rnx_hw_disable"
                             || &**n == "__rnx_asm_wait"
                             || &**n == "__rnx_asm_pause"
-                            || &**n == "__rnx_asm_barrier" =>
+                            || &**n == "__rnx_asm_barrier"
+                            || &**n == "__rnx_asm_dsb"
+                            || &**n == "__rnx_asm_dmb"
+                            || &**n == "__rnx_asm_isb" =>
                     {
                         let fid = match &**n {
                             "__rnx_hw_enable" => self.hw_enable,
                             "__rnx_hw_disable" => self.hw_disable,
                             "__rnx_asm_wait" => self.asm_wait,
                             "__rnx_asm_pause" => self.asm_pause,
+                            "__rnx_asm_dsb" => self.asm_dsb,
+                            "__rnx_asm_dmb" => self.asm_dmb,
+                            "__rnx_asm_isb" => self.asm_isb,
                             _ => self.asm_barrier,
                         };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
@@ -1066,9 +1076,9 @@ impl<M: Module> FnLower<'_, M> {
                         return Ok(());
                     }
                     CallTarget::Builtin(n)
-                        if &**n == "__rnx_port_in" || &**n == "__rnx_sysreg_read" =>
+                        if &**n == "__rnx_port_in" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_msr_read" =>
                     {
-                        let fid = if &**n == "__rnx_port_in" { self.port_in } else { self.sysreg_read };
+                        let fid = if &**n == "__rnx_port_in" { self.port_in } else if &**n == "__rnx_msr_read" { self.msr_read } else { self.sysreg_read };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         let inst = b.ins().call(callee, &argv);
@@ -1078,8 +1088,21 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
-                    CallTarget::Builtin(n) if &**n == "__rnx_hw_end" => {
-                        let callee = self.module.declare_func_in_func(self.hw_end, &mut b.func);
+                    CallTarget::Builtin(n)
+                        if &**n == "__rnx_hw_end"
+                            || &**n == "__rnx_cr3_write"
+                            || &**n == "__rnx_invlpg"
+                            || &**n == "__rnx_dc_cvac"
+                            || &**n == "__rnx_ic_ivau" =>
+                    {
+                        let fid = match &**n {
+                            "__rnx_cr3_write" => self.cr3_write,
+                            "__rnx_invlpg" => self.invlpg,
+                            "__rnx_dc_cvac" => self.dc_cvac,
+                            "__rnx_ic_ivau" => self.ic_ivau,
+                            _ => self.hw_end,
+                        };
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
                         let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
                         b.ins().call(callee, &argv);
                         return Ok(());
@@ -1087,11 +1110,13 @@ impl<M: Module> FnLower<'_, M> {
                     CallTarget::Builtin(n)
                         if &**n == "__rnx_hw_register"
                             || &**n == "__rnx_port_out"
-                            || &**n == "__rnx_sysreg_write" =>
+                            || &**n == "__rnx_sysreg_write"
+                            || &**n == "__rnx_msr_write" =>
                     {
                         let fid = match &**n {
                             "__rnx_hw_register" => self.hw_register,
                             "__rnx_port_out" => self.port_out,
+                            "__rnx_msr_write" => self.msr_write,
                             _ => self.sysreg_write,
                         };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
@@ -1100,6 +1125,16 @@ impl<M: Module> FnLower<'_, M> {
                         if dst.is_some() {
                             let r = b.inst_results(inst)[0];
                             self.set(b, *dst.unwrap(), r)?;
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if &**n == "__rnx_cpuid" => {
+                        let callee = self.module.declare_func_in_func(self.cpuid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, r)?;
                         }
                         return Ok(());
                     }

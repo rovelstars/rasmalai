@@ -33,7 +33,152 @@ pub enum SysReg {
     /** Register 8: thread pointer register, exception level 1. */
     TpidrEl1,
     /** Register 9: context ID register, exception level 1. */
-    ContextidrEl1
+    ContextidrEl1,
+    /** Register 10: physical timer control register, exception
+     * level 0. Bit 0 enables the timer, bit 1 masks its interrupt,
+     * bit 2 reports whether the compare value has been reached. */
+    CntpCtlEl0,
+    /** Register 11: physical timer compare value offset. Writing
+     * sets the compare value relative to the current counter. */
+    CntpTvalEl0,
+    /** Register 12: physical timer compare value. The timer
+     * interrupt is level-triggered on the counter reaching it. */
+    CntpCvalEl0,
+    /** Register 13: physical counter frequency in hertz. Read-only:
+     * writes are ignored by the floor. */
+    CntfrqEl0,
+    /** Register 14: physical counter value. Read-only: writes are
+     * ignored by the floor. */
+    CntvctEl0,
+    /** Register 15: translation table base register 0, exception
+     * level 1. Holds the address of the level 1 page tables used
+     * for the lower virtual address range. */
+    Ttbr0El1,
+    /** Register 16: translation table base register 1, exception
+     * level 1. Holds the address of the level 1 page tables used
+     * for the upper virtual address range. */
+    Ttbr1El1,
+    /** Register 17: system control register, exception level 1.
+     * Controls the MMU, caches, and related translation state. */
+    SctlrEl1
+}
+
+/** General-purpose, stack pointer, and vector registers for
+ * `A64Asm` instruction calls, in register-number order. The
+ * variant index is the register number the compiler uses, so the
+ * order here is part of the contract and does not change: `X0` is
+ * register 0, `X30` is register 30, `Sp` is register 31, `V0` is
+ * register 32, and `V15` is register 47. `None` is last and is a
+ * sentinel, not a real register: it marks an absent index operand
+ * in `mem(...)`.
+ *
+ * Registers 0 to 30 are the 64-bit general-purpose registers
+ * `X0` to `X30`. Register 31 is the stack pointer `Sp`. Registers
+ * 32 to 47 are the vector registers `V0` to `V15`.
+ *
+ * Both architecture modules name this enum `Reg`. Code that imports
+ * both modules aliases one on import, for example `Reg as XReg`.
+ */
+pub enum Reg {
+    /** Register 0. */
+    X0,
+    /** Register 1. */
+    X1,
+    /** Register 2. */
+    X2,
+    /** Register 3. */
+    X3,
+    /** Register 4. */
+    X4,
+    /** Register 5. */
+    X5,
+    /** Register 6. */
+    X6,
+    /** Register 7. */
+    X7,
+    /** Register 8. */
+    X8,
+    /** Register 9. */
+    X9,
+    /** Register 10. */
+    X10,
+    /** Register 11. */
+    X11,
+    /** Register 12. */
+    X12,
+    /** Register 13. */
+    X13,
+    /** Register 14. */
+    X14,
+    /** Register 15. */
+    X15,
+    /** Register 16. */
+    X16,
+    /** Register 17. */
+    X17,
+    /** Register 18. */
+    X18,
+    /** Register 19. */
+    X19,
+    /** Register 20. */
+    X20,
+    /** Register 21. */
+    X21,
+    /** Register 22. */
+    X22,
+    /** Register 23. */
+    X23,
+    /** Register 24. */
+    X24,
+    /** Register 25. */
+    X25,
+    /** Register 26. */
+    X26,
+    /** Register 27. */
+    X27,
+    /** Register 28. */
+    X28,
+    /** Register 29. */
+    X29,
+    /** Register 30. */
+    X30,
+    /** Register 31: the stack pointer. */
+    Sp,
+    /** Register 32: vector register V0. */
+    V0,
+    /** Register 33: vector register V1. */
+    V1,
+    /** Register 34: vector register V2. */
+    V2,
+    /** Register 35: vector register V3. */
+    V3,
+    /** Register 36: vector register V4. */
+    V4,
+    /** Register 37: vector register V5. */
+    V5,
+    /** Register 38: vector register V6. */
+    V6,
+    /** Register 39: vector register V7. */
+    V7,
+    /** Register 40: vector register V8. */
+    V8,
+    /** Register 41: vector register V9. */
+    V9,
+    /** Register 42: vector register V10. */
+    V10,
+    /** Register 43: vector register V11. */
+    V11,
+    /** Register 44: vector register V12. */
+    V12,
+    /** Register 45: vector register V13. */
+    V13,
+    /** Register 46: vector register V14. */
+    V14,
+    /** Register 47: vector register V15. */
+    V15,
+    /** Register 48: sentinel for an absent index operand. Not a
+     * real register. */
+    None
 }
 
 /** AArch64 system register read and write. Catalog stub: `read` and
@@ -41,8 +186,46 @@ pub enum SysReg {
  * instructions, so the class has no members here. AArch64 only.
  *
  * Statics: `read(reg: SysReg): Int` and `write(reg: SysReg, value:
- * Int): Void`. Both are `unsafe`: the call sits inside an `unsafe`
- * block. The register is named by the `SysReg` enum, never by a raw
- * encoding.
+ * Int): Void`. The register is named by the `SysReg` enum, never
+ * by a raw encoding.
  */
 pub class SysRegs {}
+
+/** AArch64 cache maintenance by virtual address. Catalog stub:
+ * `dcCvac` and `icIvau` are compiler builtins lowered to `dc cvac`
+ * and `ic ivau` instructions, so the class has no members here.
+ * AArch64 only.
+ *
+ * Statics: `dcCvac(addr: Int): Void` and `icIvau(addr: Int): Void`.
+ * `dcCvac` cleans the data cache line holding `addr` to the point
+ * of coherence. `icIvau` invalidates the instruction cache line
+ * holding `addr` to the point of unification. Both are `unsafe`:
+ * the calls sit inside an `unsafe` block. The intended use is
+ * after loading code into memory and before executing it, so the
+ * instruction fetch sees the new bytes.
+ */
+pub class Cache {}
+
+/** AArch64 assembly instruction calls. Catalog stub: the
+ * instruction names are compiler-claimed instruction calls, so the
+ * class has no members here. AArch64 only.
+ *
+ * An instruction call names an instruction from the compiler's
+ * instruction table and takes typed operands: `Reg` values, `Int`
+ * immediates, or the `Int` result of `mem(...)` used as a memory
+ * operand. There are no template strings. The calls sit inside an
+ * `unsafe` block.
+ *
+ * `read` and `mem` are special forms rather than ordinary
+ * instruction names: `read(reg: Reg): Int` reads a register after
+ * the instructions in the same asm scope, and `mem(base: Reg,
+ * index: Reg, scale: Int, disp: Int): Int` computes an effective
+ * address. In `mem`, `index` may be `Reg.None` when there is no
+ * index register, and `scale` must be 1, 2, 4, or 8. The value
+ * `mem` returns is an `Int` address used as a memory operand.
+ *
+ * There are no 32-bit W registers in this version. `W0` to `W30`
+ * are not variants of `Reg`, and 32-bit forms of an instruction
+ * are not supported yet.
+ */
+pub class A64Asm {}

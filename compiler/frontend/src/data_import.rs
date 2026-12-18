@@ -334,6 +334,7 @@ pub fn synthesize_data_imports(
             is_bench: false,
             is_macro: false,
             body: A::FnBody::Block(A::Block {
+                attrs: Vec::new(),
                 stmts: vec![
                     A::sp(
                         A::Stmt::Var {

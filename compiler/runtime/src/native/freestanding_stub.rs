@@ -74,6 +74,42 @@ core::arch::global_asm!(
     "#
 );
 
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+core::arch::global_asm!(
+    r#"
+    .section .text.entry, "ax", @progbits
+    .balign 4
+    .global _start
+    .type _start, @function
+_start:
+    mov x0, #0x300000
+    mrs x1, CPACR_EL1
+    orr x1, x1, x0
+    msr CPACR_EL1, x1
+    mov x0, #0xf
+    msr ICC_SRE_EL1, x0
+    isb
+    mrs x0, CurrentEL
+    cmp x0, #8
+    b.lt rnx_a64_at_el1
+    mov x0, #0x3c5
+    msr SPSR_EL2, x0
+    adr x0, rnx_a64_at_el1
+    msr ELR_EL2, x0
+    eret
+rnx_a64_at_el1:
+    adrp x0, rnx_a64_stack_top
+    add x0, x0, :lo12:rnx_a64_stack_top
+    mov sp, x0
+    b rnx_a64_start
+    .section .bss.rnx_stack, "aw", @nobits
+    .balign 16
+rnx_a64_stack:
+    .zero 16384
+rnx_a64_stack_top:
+    "#
+);
+
 pub mod bump {
     pub(crate) use alloc::alloc::{GlobalAlloc, Layout};
     pub(crate) use core::sync::atomic::{AtomicUsize, Ordering};
@@ -153,8 +189,9 @@ pub mod bump {
         }
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn _start() -> ! {
+    #[cfg_attr(all(target_arch = "aarch64", target_os = "none"), unsafe(export_name = "rnx_a64_start"))]
+    #[cfg_attr(not(all(target_arch = "aarch64", target_os = "none")), unsafe(export_name = "_start"))]
+    pub extern "C" fn boot_entry() -> ! {
         unsafe {
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             serial_puts(b"rnx-fs: _start\n");

@@ -1247,6 +1247,12 @@ impl<'a> Machine<'a> {
                     message: self.to_pretty(&m),
                 }))));
             }
+            Instr::InlineAsm(data) => {
+                return Err(ExecError::Fatal(format!(
+                    "E108: inline assembly (`{}` on {}) cannot run on the interpreter; use the LLVM backend",
+                    data.mnemonic, data.arch
+                )));
+            }
         }
         Ok(())
     }

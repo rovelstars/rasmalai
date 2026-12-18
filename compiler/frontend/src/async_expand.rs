@@ -941,7 +941,7 @@ fn convert_returns_vec_in(
                         if !convert_returns_vec_in(&mut tmp, wr, inline, box_tag, in_try, diags) {
                             return false;
                         }
-                        Some(Else::Block(Block { stmts: tmp }))
+                        Some(Else::Block(Block { attrs: Vec::new(), stmts: tmp }))
                     }
                 };
                 out.push(sp(Stmt::If { cond, then, otherwise }, span));
@@ -1752,6 +1752,7 @@ impl<'a> FrameContext<'a> {
                 vec![member(ident(&held), "_reason")],
             );
             let suspend_assigns = Block {
+                attrs: Vec::new(),
                 stmts: vec![
                     assign(member(ident(&self.frame), "held"), ident(&held)),
                     assign(member(ident(&self.frame), "pc"), int_lit(next as i64)),
@@ -1759,12 +1760,12 @@ impl<'a> FrameContext<'a> {
             };
             let inner = Stmt::If {
                 cond: IfCond::Expr(state2),
-                then: Block { stmts: vec![mk_stmt(Stmt::Expr(reject_call))] },
+                then: Block { attrs: Vec::new(), stmts: vec![mk_stmt(Stmt::Expr(reject_call))] },
                 otherwise: Some(Else::Block(suspend_assigns)),
             };
             let outer = Stmt::If {
                 cond: IfCond::Expr(state1),
-                then: Block { stmts: vec![call_next] },
+                then: Block { attrs: Vec::new(), stmts: vec![call_next] },
                 otherwise: Some(Else::If(Box::new(sp(inner, Z)))),
             };
             self.push(mk_stmt(outer));
@@ -1853,8 +1854,8 @@ impl<'a> FrameContext<'a> {
         } else {
             &[]
         };
-        let then_block = Block { stmts: vec![self.call_resume_with(then_idx, then_extra)] };
-        let otherwise = else_idx.map(|idx| Else::Block(Block { stmts: vec![self.call_resume(idx)] }));
+        let then_block = Block { attrs: Vec::new(), stmts: vec![self.call_resume_with(then_idx, then_extra)] };
+        let otherwise = else_idx.map(|idx| Else::Block(Block { attrs: Vec::new(), stmts: vec![self.call_resume(idx)] }));
         self.push(sp(Stmt::If { cond, then: then_block, otherwise }, Z));
         self.segments[self.current].forked = true;
     }
@@ -1988,8 +1989,8 @@ impl<'a> FrameContext<'a> {
             Some(c) => self.push(sp(
                 Stmt::If {
                     cond: IfCond::Expr(c),
-                    then: Block { stmts: vec![body_call] },
-                    otherwise: Some(Else::Block(Block { stmts: vec![after_call.clone()] })),
+                    then: Block { attrs: Vec::new(), stmts: vec![body_call] },
+                    otherwise: Some(Else::Block(Block { attrs: Vec::new(), stmts: vec![after_call.clone()] })),
                 },
                 Z,
             )),
@@ -2026,8 +2027,8 @@ impl<'a> FrameContext<'a> {
             self.push(sp(
                 Stmt::If {
                     cond: IfCond::Expr(c),
-                    then: Block { stmts: vec![head_call.clone()] },
-                    otherwise: Some(Else::Block(Block { stmts: vec![after_call.clone()] })),
+                    then: Block { attrs: Vec::new(), stmts: vec![head_call.clone()] },
+                    otherwise: Some(Else::Block(Block { attrs: Vec::new(), stmts: vec![after_call.clone()] })),
                 },
                 Z,
             ));
@@ -2146,8 +2147,8 @@ impl<'a> FrameContext<'a> {
         let catch_call = self.call_segment(catch_seg, &catch_args);
         self.push(sp(
             Stmt::Try {
-                body: Block { stmts: vec![try_body_call] },
-                catch: Some((ex_name.into(), Block { stmts: vec![catch_call] })),
+                body: Block { attrs: Vec::new(), stmts: vec![try_body_call] },
+                catch: Some((ex_name.into(), Block { attrs: Vec::new(), stmts: vec![catch_call] })),
                 finally: None,
             },
             Z,
@@ -2231,7 +2232,7 @@ impl<'a> FrameContext<'a> {
                     let call = self.loops.last().map(|l| self.call_segment(l.after, &l.args));
                     match call {
                         Some(call) => self.push(sp(
-                            Stmt::UnsafeBlock(Block { stmts: vec![call, ret_stmt()] }),
+                            Stmt::UnsafeBlock(Block { attrs: Vec::new(), stmts: vec![call, ret_stmt()] }),
                             Z,
                         )),
                         None => self.push(sp(Stmt::Break, span)),
@@ -2241,7 +2242,7 @@ impl<'a> FrameContext<'a> {
                     let call = self.loops.last().map(|l| self.call_segment(l.cont, &l.args));
                     match call {
                         Some(call) => self.push(sp(
-                            Stmt::UnsafeBlock(Block { stmts: vec![call, ret_stmt()] }),
+                            Stmt::UnsafeBlock(Block { attrs: Vec::new(), stmts: vec![call, ret_stmt()] }),
                             Z,
                         )),
                         None => self.push(sp(Stmt::Continue, span)),
@@ -2256,11 +2257,11 @@ impl<'a> FrameContext<'a> {
 fn rewrite_loop_control(s: &mut Spanned<Stmt>, cont: &Spanned<Stmt>, after: &Spanned<Stmt>) {
     match &mut s.node {
         Stmt::Break => {
-            s.node = Stmt::UnsafeBlock(Block { stmts: vec![after.clone(), ret_stmt()] });
+            s.node = Stmt::UnsafeBlock(Block { attrs: Vec::new(), stmts: vec![after.clone(), ret_stmt()] });
             s.span = Z;
         }
         Stmt::Continue => {
-            s.node = Stmt::UnsafeBlock(Block { stmts: vec![cont.clone(), ret_stmt()] });
+            s.node = Stmt::UnsafeBlock(Block { attrs: Vec::new(), stmts: vec![cont.clone(), ret_stmt()] });
             s.span = Z;
         }
         Stmt::If { then, otherwise, .. } => {
@@ -2523,7 +2524,7 @@ fn settle_segment_returns(
                         if !settle_segment_returns(&mut v, frame, box_tag, in_try, return_via, diags) {
                             return false;
                         }
-                        Some(Else::Block(Block { stmts: v }))
+                        Some(Else::Block(Block { attrs: Vec::new(), stmts: v }))
                     }
                 };
                 out.push(sp(Stmt::If { cond, then, otherwise }, span));
@@ -2690,6 +2691,7 @@ fn build_frame_class(name: &str, t: &Type) -> Spanned<Decl> {
                 by_mut: false,
             }],
             body: Block {
+                attrs: Vec::new(),
                 stmts: vec![
                     assign(member(ex(Expr::This), "wr"), ident("wr")),
                     assign(member(ex(Expr::This), "pc"), int_lit(0)),
@@ -2739,6 +2741,7 @@ fn build_starter(f: FnDecl, frame: &str, t: &Type, first: &Segment) -> Spanned<D
     let mut resume_args = vec![ident(frame)];
     resume_args.extend(first.params.iter().map(|n| ident(n)));
     let body = Block {
+        attrs: Vec::new(),
         stmts: vec![
             mk_stmt(Stmt::Var {
                 mutable: false,
@@ -2800,6 +2803,7 @@ fn build_attach(
         ret: Some(Box::new(ty_void())),
         throws: false,
         body: FnBody::Block(Block {
+            attrs: Vec::new(),
             stmts: vec![mk_stmt(Stmt::Expr(call(ident(&next.name), args)))],
         }),
     });
@@ -2818,6 +2822,7 @@ fn build_attach(
         ret: Some(Box::new(ty_void())),
         throws: false,
         body: FnBody::Block(Block {
+            attrs: Vec::new(),
             stmts: vec![mk_stmt(Stmt::Expr(frame_reject(frame, ident("e"))))],
         }),
     });
@@ -2869,7 +2874,7 @@ fn build_resume(frame: &str, seg: Segment) -> Spanned<Decl> {
             is_test: false,
             is_bench: false,
             is_macro: false,
-            body: FnBody::Block(Block { stmts }),
+            body: FnBody::Block(Block { attrs: Vec::new(), stmts }),
             attrs: Vec::new(),
         }),
         Z,
@@ -2915,7 +2920,7 @@ fn expand_v2(
                         });
                         Some(vec![mk_stmt(Stmt::If {
                             cond: IfCond::Expr(cond),
-                            then: Block { stmts },
+                            then: Block { attrs: Vec::new(), stmts },
                             otherwise: None,
                         })])
                     } else {
@@ -2949,10 +2954,10 @@ fn expand_v2(
         }
         seg.stmts.extend(std::mem::take(&mut attaches[i]));
         if let Some((ex_name, catch_call)) = wraps[i].take() {
-            let body = Block { stmts: std::mem::take(&mut seg.stmts) };
+            let body = Block { attrs: Vec::new(), stmts: std::mem::take(&mut seg.stmts) };
             seg.stmts = vec![mk_stmt(Stmt::Try {
                 body,
-                catch: Some((ex_name.into(), Block { stmts: vec![catch_call] })),
+                catch: Some((ex_name.into(), Block { attrs: Vec::new(), stmts: vec![catch_call] })),
                 finally: None,
             })];
         }
@@ -2988,7 +2993,7 @@ fn empty_fn_decl() -> FnDecl {
         is_test: false,
         is_bench: false,
         is_macro: false,
-        body: FnBody::Block(Block { stmts: Vec::new() }),
+        body: FnBody::Block(Block { attrs: Vec::new(), stmts: Vec::new() }),
         attrs: Vec::new(),
     }
 }
@@ -3015,11 +3020,12 @@ fn expand_promise_fn(
         Decl::Fn(fd) => {
             let taken = std::mem::replace(
                 &mut fd.body,
-                FnBody::Block(Block { stmts: Vec::new() }),
+                FnBody::Block(Block { attrs: Vec::new(), stmts: Vec::new() }),
             );
             let body = match taken {
                 FnBody::Block(b) => b,
                 FnBody::Expr(e) => Block {
+                    attrs: Vec::new(),
                     stmts: vec![mk_stmt(Stmt::Return(Some(*e)))],
                 },
             };
@@ -3109,7 +3115,7 @@ fn expand_promise_fn(
         body,
         catch: Some((
             "__er".into(),
-            Block { stmts: vec![reject_call(wr, ident("__er"))] },
+            Block { attrs: Vec::new(), stmts: vec![reject_call(wr, ident("__er"))] },
         )),
         finally: None,
     });
@@ -3132,7 +3138,7 @@ fn expand_promise_fn(
             tuple: Vec::new(),
             union: Vec::new(),        })),
         throws: false,
-        body: FnBody::Block(Block { stmts: vec![try_stmt] }),
+        body: FnBody::Block(Block { attrs: Vec::new(), stmts: vec![try_stmt] }),
     });
     let tok = "__tok";
     let spawn_call = call(
@@ -3153,6 +3159,7 @@ fn expand_promise_fn(
             rhs: Box::new(int_lit(0)),
         })),
         then: Block {
+            attrs: Vec::new(),
             stmts: vec![reject_call(
                 wr,
                 ex(Expr::Interp(vec![InterpPart::Text(
@@ -3191,7 +3198,7 @@ fn expand_promise_fn(
         fd.name = name.into();
         fd.is_async = false;
         fd.ret = Some(ty_promise(t));
-        fd.body = FnBody::Block(Block { stmts: outer });
+        fd.body = FnBody::Block(Block { attrs: Vec::new(), stmts: outer });
     }
     next
 }
@@ -3232,7 +3239,7 @@ fn inline_entry_body(
         fd.name = name.into();
         fd.is_async = false;
         fd.ret = Some(ty_promise(t));
-        fd.body = FnBody::Block(Block { stmts: outer });
+        fd.body = FnBody::Block(Block { attrs: Vec::new(), stmts: outer });
     }
 }
 
@@ -3266,6 +3273,7 @@ fn expand_entry_driver(module: &mut Module, entry: &str) {
             })),
         }),
         body: Block {
+            attrs: Vec::new(),
             stmts: vec![
                 mk_stmt(Stmt::Expr(call(
                     ident("__rnx_sched_drain"),
@@ -3294,6 +3302,7 @@ fn expand_entry_driver(module: &mut Module, entry: &str) {
         is_bench: false,
         is_macro: false,
         body: FnBody::Block(Block {
+            attrs: Vec::new(),
             stmts: vec![
                 mk_stmt(Stmt::Var {
                     mutable: false,

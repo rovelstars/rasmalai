@@ -221,8 +221,8 @@ fn if_else(
 ) -> A::Spanned<A::Stmt> {
     stmt(A::Stmt::If {
         cond: A::IfCond::Expr(cond),
-        then: A::Block { stmts: then },
-        otherwise: Some(A::Else::Block(A::Block { stmts: otherwise })),
+        then: A::Block { attrs: Vec::new(), stmts: then },
+        otherwise: Some(A::Else::Block(A::Block { attrs: Vec::new(), stmts: otherwise })),
     })
 }
 
@@ -371,7 +371,7 @@ fn synthesize_wrapper(
             is_test: false,
             is_bench: false,
             is_macro: false,
-            body: A::FnBody::Block(A::Block { stmts }),
+            body: A::FnBody::Block(A::Block { attrs: Vec::new(), stmts }),
             attrs: Vec::new(),
         }),
         Z,
@@ -485,6 +485,7 @@ fn synthesize_main_inner(names: &[String], prefix: &str) -> A::Spanned<A::Decl> 
         stmt(A::Stmt::While {
             cond: binop(A::BinOp::Lt, ident("i"), intlit(total)),
             body: A::Block {
+                attrs: Vec::new(),
                 stmts: vec![
                     stmt(A::Stmt::Assign {
                         target: ident("failed"),
@@ -551,7 +552,7 @@ fn synthesize_main_inner(names: &[String], prefix: &str) -> A::Spanned<A::Decl> 
             is_test: false,
             is_bench: false,
             is_macro: false,
-            body: A::FnBody::Block(A::Block { stmts }),
+            body: A::FnBody::Block(A::Block { attrs: Vec::new(), stmts }),
             attrs: Vec::new(),
         }),
         Z,

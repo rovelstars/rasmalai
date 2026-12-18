@@ -737,7 +737,8 @@ impl<'a> ScopeCheck<'a> {
 
     fn check_asm_static(&mut self, method: &str, args: &[CallArg], span: Span) {
         match method {
-            "waitForInterrupt" | "pause" | "memoryBarrier" => {
+            "waitForInterrupt" | "pause" | "memoryBarrier" | "rdtsc" | "dsb" | "dmb"
+            | "isb" => {
                 self.check_hw_arity("Asm", method, args, 0, span);
             }
             _ => self.check_hw_unknown("Asm", method, span),
@@ -785,6 +786,124 @@ impl<'a> ScopeCheck<'a> {
             }
             _ => self.check_hw_unknown("SysRegs", method, span),
         }
+    }
+
+    fn check_msrs_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        if sysroot::target::active_target().arch != sysroot::target::Arch::X86_64 {
+            self.diags.push(
+                Diagnostic::new(Code::E108, "`Msrs` is only available on x86_64 targets")
+                    .with_span(self.span(span)),
+            );
+            return;
+        }
+        match method {
+            "read" => {
+                self.check_hw_arity("Msrs", method, args, 1, span);
+            }
+            "write" => {
+                self.check_hw_arity("Msrs", method, args, 2, span);
+            }
+            _ => self.check_hw_unknown("Msrs", method, span),
+        }
+    }
+
+    fn check_cpuid_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        if sysroot::target::active_target().arch != sysroot::target::Arch::X86_64 {
+            self.diags.push(
+                Diagnostic::new(Code::E108, "`Cpuid` is only available on x86_64 targets")
+                    .with_span(self.span(span)),
+            );
+            return;
+        }
+        match method {
+            "eax" | "ebx" | "ecx" | "edx" => {
+                self.check_hw_arity("Cpuid", method, args, 2, span);
+            }
+            _ => self.check_hw_unknown("Cpuid", method, span),
+        }
+    }
+
+    fn check_paging_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        if sysroot::target::active_target().arch != sysroot::target::Arch::X86_64 {
+            self.diags.push(
+                Diagnostic::new(Code::E108, "`Paging` is only available on x86_64 targets")
+                    .with_span(self.span(span)),
+            );
+            return;
+        }
+        match method {
+            "cr3Read" => {
+                self.check_hw_arity("Paging", method, args, 0, span);
+            }
+            "cr3Write" | "invlpg" => {
+                self.check_hw_arity("Paging", method, args, 1, span);
+            }
+            _ => self.check_hw_unknown("Paging", method, span),
+        }
+    }
+
+    fn check_cache_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        if sysroot::target::active_target().arch != sysroot::target::Arch::Aarch64 {
+            self.diags.push(
+                Diagnostic::new(Code::E108, "`Cache` is only available on aarch64 targets")
+                    .with_span(self.span(span)),
+            );
+            return;
+        }
+        match method {
+            "dcCvac" | "icIvau" => {
+                self.check_hw_arity("Cache", method, args, 1, span);
+            }
+            _ => self.check_hw_unknown("Cache", method, span),
+        }
+    }
+
+    fn check_asm_catalog_static(&mut self, catalog: &str, method: &str, args: &[CallArg], span: Span) {
+        let (required, label) = match catalog {
+            "X86Asm" => (sysroot::target::Arch::X86_64, "x86_64"),
+            "A64Asm" => (sysroot::target::Arch::Aarch64, "aarch64"),
+            _ => return,
+        };
+        if sysroot::target::active_target().arch != required {
+            self.diags.push(
+                Diagnostic::new(Code::E108, format!("`{catalog}` is only available on {label} targets"))
+                    .with_span(self.span(span)),
+            );
+            return;
+        }
+        if method == "mem" {
+            if !(3..=4).contains(&args.len()) {
+                self.diags.push(
+                    Diagnostic::new(Code::E108, format!("`{catalog}.mem` takes 3 or 4 args"))
+                        .with_span(self.span(span)),
+                );
+            }
+            return;
+        }
+        if method == "read" {
+            self.check_hw_arity(catalog, method, args, 1, span);
+            return;
+        }
+        let Some(info) = crate::asm_names::ASM_CATALOGS
+            .iter()
+            .find(|c| c.catalog == catalog)
+        else {
+            self.check_hw_unknown(catalog, method, span);
+            return;
+        };
+        let Some(m) = info.methods.iter().find(|m| m.name == method) else {
+            self.check_hw_unknown(catalog, method, span);
+            return;
+        };
+        self.check_hw_arity(catalog, method, args, m.kinds.len(), span);
+    }
+
+    fn check_x86asm_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        self.check_asm_catalog_static("X86Asm", method, args, span);
+    }
+
+    fn check_a64asm_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        self.check_asm_catalog_static("A64Asm", method, args, span);
     }
 
     fn deprecated_diag(&mut self, display: &str, msg: &str, span: Span) {
@@ -1077,6 +1196,36 @@ impl<'a> ScopeCheck<'a> {
                                 .is_some_and(|p| p.rsplit('.').next() == Some("Interrupts"))
                         {
                             return Some(Cow::Borrowed("Bool"));
+                        }
+                        if let Some(path) = dotted_ident_path(&base.node) {
+                            let root = path.rsplit('.').next().unwrap_or(path.as_str());
+                            if matches!(
+                                (root, &**field),
+                                ("Msrs", "read")
+                                    | ("Cpuid", "eax")
+                                    | ("Cpuid", "ebx")
+                                    | ("Cpuid", "ecx")
+                                    | ("Cpuid", "edx")
+                                    | ("Paging", "cr3Read")
+                                    | ("Asm", "rdtsc")
+                                    | ("X86Asm", "read")
+                                    | ("A64Asm", "read")
+                            ) {
+                                return Some(Cow::Borrowed("Int"));
+                            }
+                            if matches!(
+                                (root, &**field),
+                                ("Msrs", "write")
+                                    | ("Paging", "cr3Write")
+                                    | ("Paging", "invlpg")
+                                    | ("Cache", "dcCvac")
+                                    | ("Cache", "icIvau")
+                                    | ("Asm", "dsb")
+                                    | ("Asm", "dmb")
+                                    | ("Asm", "isb")
+                            ) {
+                                return Some(Cow::Borrowed("Void"));
+                            }
                         }
                         if let Some(base_ty) = self.infer(&base.node) {
                             if let Some((_, _, ret)) = builtin_method_sig(&base_ty, field) {
@@ -1534,6 +1683,24 @@ impl<'a> ScopeCheck<'a> {
                             if &**root == "SysRegs" || root.ends_with(".SysRegs") {
                                 self.check_sysregs_static(field, args, callee.span);
                             }
+                            if &**root == "Msrs" || root.ends_with(".Msrs") {
+                                self.check_msrs_static(field, args, callee.span);
+                            }
+                            if &**root == "Cpuid" || root.ends_with(".Cpuid") {
+                                self.check_cpuid_static(field, args, callee.span);
+                            }
+                            if &**root == "Paging" || root.ends_with(".Paging") {
+                                self.check_paging_static(field, args, callee.span);
+                            }
+                            if &**root == "Cache" || root.ends_with(".Cache") {
+                                self.check_cache_static(field, args, callee.span);
+                            }
+                            if &**root == "X86Asm" || root.ends_with(".X86Asm") {
+                                self.check_x86asm_static(field, args, callee.span);
+                            }
+                            if &**root == "A64Asm" || root.ends_with(".A64Asm") {
+                                self.check_a64asm_static(field, args, callee.span);
+                            }
                             if crate::prelude::short_name(root) == "Pattern"
                                 && matches!(&**field, "compile" | "tryCompile")
                                 && !self.shadowed_local(root)
@@ -1554,6 +1721,12 @@ impl<'a> ScopeCheck<'a> {
                                 "SysRegs" => {
                                     self.check_sysregs_static(field, args, callee.span)
                                 }
+                                "Msrs" => self.check_msrs_static(field, args, callee.span),
+                                "Cpuid" => self.check_cpuid_static(field, args, callee.span),
+                                "Paging" => self.check_paging_static(field, args, callee.span),
+                                "Cache" => self.check_cache_static(field, args, callee.span),
+                                "X86Asm" => self.check_x86asm_static(field, args, callee.span),
+                                "A64Asm" => self.check_a64asm_static(field, args, callee.span),
                                 _ => {}
                             }
                         }

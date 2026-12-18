@@ -270,6 +270,7 @@ pub struct Param {
 
 #[derive(Clone, Debug)]
 pub struct Block {
+    pub attrs: Vec<Attr>,
     pub stmts: Vec<Spanned<Stmt>>,
 }
 
@@ -589,7 +590,7 @@ pub enum Expr {
     },
 }
 
-const _: () = assert!(std::mem::size_of::<Expr>() <= 80);
+const _: () = assert!(std::mem::size_of::<Expr>() <= 104);
 
 #[derive(Clone, Debug)]
 pub enum InterpPart {

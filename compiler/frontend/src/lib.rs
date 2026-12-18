@@ -2,6 +2,7 @@
 #[path = "../../testkit/scratch.rs"]
 mod scratch;
 
+pub mod asm_names;
 pub mod ast;
 pub mod async_expand;
 pub mod bindgen;

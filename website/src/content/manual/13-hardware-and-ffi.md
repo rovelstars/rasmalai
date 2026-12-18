@@ -178,6 +178,67 @@ The two architectures name lines differently. On x86_64 the sixteen PC/AT IRQ li
 
 The `x86_64-unknown-none` descriptor carries `-red-zone` in its CPU features. Once interrupts are enabled, a handler can land at any point, so compiled code must not use the SysV red zone below the stack pointer. AArch64 has no red zone and needs no equivalent flag.
 
+### More assembly intrinsics
+
+`Asm` in `@std/hardware/asm` also offers `rdtsc()`, which reads the timestamp counter (`rdtsc` on x86_64, `CNTVCT_EL0` on AArch64), plus three barriers: `dsb()` and `dmb()` for data ordering (`dsb sy` and `dmb sy` on AArch64, both `mfence` on x86_64) and `isb()` for instruction ordering (`isb` on AArch64, `lfence` on x86_64).
+
+The x86_64 module (`@std/hardware/asm/x86_64`) holds three more catalogs. `Msrs.read(index)` and `Msrs.write(index, value)` read and write a model specific register by its raw MSR number, so common indices belong in named constants in caller code. `Cpuid.eax`, `ebx`, `ecx`, and `edx` each take a leaf and a subleaf (0 for most leaves) and return that register zero-extended; an unsupported leaf faults, so check the maximum leaf first. `Paging.cr3Read()` returns CR3, `Paging.cr3Write(value)` loads a new page-table root, and `Paging.invlpg(addr)` invalidates one translation entry. The writes and `invlpg` are `unsafe`. CR3 holds the physical address of the page-table root, so writing it switches tables and the caller owns the consequences.
+
+<!-- rnx-example: fragment freestanding x86_64 code; it needs a none target with the hardware capability, so the standalone checker does not run it -->
+```rnx
+import { Cpuid, Msrs } from "@std/hardware/asm/x86_64";
+
+const IA32_EFER: Int = 0xC0000080;
+
+fn maxLeaf(): Int {
+    return Cpuid.eax(0, 0);
+}
+
+fn efer(): Int {
+    return Msrs.read(IA32_EFER);
+}
+```
+
+The AArch64 module (`@std/hardware/asm/aarch64`) adds `Cache.dcCvac(addr)`, which cleans the data cache by virtual address to the point of coherence, and `Cache.icIvau(addr)`, which invalidates the instruction cache by virtual address to the point of unification. Both are `unsafe`. Run them after loading code into memory and before executing it, so instruction fetch sees the new bytes. The `SysReg` enum there also names the physical timer and counter registers, `Ttbr0El1`, `Ttbr1El1`, and `SctlrEl1`; `CntfrqEl0` and `CntvctEl0` are read-only.
+
+<!-- rnx-example: fragment freestanding AArch64 code; it needs a none target with the hardware capability, so the standalone checker does not run it -->
+```rnx
+import { Asm } from "@std/hardware/asm";
+import { Cache } from "@std/hardware/asm/aarch64";
+
+fn makeExecutable(addr: Int): Void {
+    unsafe {
+        Cache.dcCvac(addr);
+        Cache.icIvau(addr);
+    }
+    Asm.isb();
+}
+```
+
+These catalogs are mechanisms only. Paging setup, timer arming, and device initialization sequences live in caller code, built out of these single instructions.
+
+### Writing assembly instructions
+
+The catalogs above are the first tier. Each one names a small set of instructions as ordinary statics, such as `Ports.in` or `SysRegs.read`, and the compiler lowers those calls to the target instruction. The second tier is instruction calls: a leading-dot call such as `.mov(...)` or `.cpuid()` names an instruction from the compiler's instruction table and takes typed operands. Operands are `Reg` values (from the `Reg` enum in the architecture module, used with `X86Asm` on x86_64 and `A64Asm` on AArch64), `Int` immediates, or a memory operand built with `mem(base, index, scale, disp)`, which returns an `Int` address. Pass `Reg.None` as the index when there is no index register; `scale` must be 1, 2, 4, or 8. `read(reg)` is a special form alongside the instruction names: it returns a register's value after the instructions earlier in the same asm scope. There are no template strings at either tier, and instruction calls sit inside an `unsafe` block.
+
+An instruction call resolves through an `#[InferFrom(...)]` context. The argument is an architecture variant such as `.X86_64` or a type name, and several arguments form a set for the scope. An inner `#[InferFrom(...)]` shadows any outer one instead of adding to it. If a leading-dot call matches more than one member of the set, the compiler reports `E108` rather than guessing. The context also determines which `Reg` enum the leading-dot operands read against, so `.Rax` in an x86_64 context and `.X0` in an AArch64 context name registers of different types. On AArch64 there are no 32-bit W registers in this version, and 32-bit instruction forms are not supported.
+
+<!-- rnx-example: fragment freestanding x86_64 code; it needs a none target with the hardware capability and the instruction-call catalog, so the standalone checker does not run it -->
+```rnx
+#[Target(.isX86_64)]
+#[InferFrom(.X86_64)]
+fn cpuid7Ebx(): Int {
+    unsafe {
+        .mov(.Rax, 7);
+        .mov(.Rcx, 0);
+        .cpuid();
+        return .read(.Rbx);
+    }
+}
+```
+
+Instruction calls execute only through the LLVM backend, which lowers them to inline assembly. The Cranelift backend and the interpreter diagnose them with `E108` instead, so code that uses this tier needs LLVM. RISC-V has no instruction-call catalog yet, because there is no RISC-V backend to lower one to.
+
 ## Shipping C-compatible libraries
 
 The reverse direction, calling Rasmalai from C, is `rnx build --lib`. It compiles the manifest's C surface to a static archive plus a `<basename>.h` header, instead of an executable. Normal builds never provide C symbols.

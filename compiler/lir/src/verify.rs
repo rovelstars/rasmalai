@@ -371,6 +371,19 @@ fn check_instr(
                 diags.push(Diagnostic::new(Code::E108, "static slot out of range"));
             }
         }
+        Instr::InlineAsm(data) => {
+            for op in &data.operands {
+                match op {
+                    AsmOperand::Reg { idx, src, out, .. } => {
+                        local_ok(nlocals, *idx, "", fname, diags);
+                        local_ok(nlocals, *src, "", fname, diags);
+                        local_ok(nlocals, *out, "", fname, diags);
+                    }
+                    AsmOperand::Imm { src } => local_ok(nlocals, *src, "", fname, diags),
+                    AsmOperand::Mem { addr } => local_ok(nlocals, *addr, "", fname, diags),
+                }
+            }
+        }
     }
 }
 

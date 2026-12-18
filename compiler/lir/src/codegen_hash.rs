@@ -1,7 +1,8 @@
 use super::instr::{
-    ArithOp, Block, CallTarget, ClassDesc, CmpOp, ConvertKind, EnumDesc, FloatKind, ForeignFn,
-    Function, IfaceMethod, Instr, InterfaceDesc, IsDecision, LirType, Lit, MethodRef, Module,
-    NamespaceDesc, NsKind, NumKind, SwitchPat, Terminator, VecKind, VecOp, VecUnaryOp,
+    ArithOp, AsmOperand, AsmRegKind, Block, CallTarget, ClassDesc, CmpOp, ConvertKind, EnumDesc,
+    FloatKind, ForeignFn, Function, IfaceMethod, Instr, InterfaceDesc, IsDecision, LirType, Lit,
+    MethodRef, Module, NamespaceDesc, NsKind, NumKind, SwitchPat, Terminator, VecKind, VecOp,
+    VecUnaryOp,
 };
 use sha2::{Digest, Sha256};
 
@@ -943,6 +944,43 @@ impl H {
                 self.span(span);
                 self.usize_(*slot);
                 self.local(*src);
+            }
+            Instr::InlineAsm(data) => {
+                self.u8(66);
+                self.span(&data.span);
+                self.str(&data.arch);
+                self.str(&data.mnemonic);
+                self.usize_(data.operands.len());
+                for op in &data.operands {
+                    match op {
+                        AsmOperand::Reg {
+                            idx,
+                            reg,
+                            src,
+                            out,
+                            kind,
+                        } => {
+                            self.u8(1);
+                            self.local(*idx);
+                            self.i64(*reg);
+                            self.local(*src);
+                            self.local(*out);
+                            self.u8(match kind {
+                                AsmRegKind::Reg => 1,
+                                AsmRegKind::WReg => 2,
+                                AsmRegKind::VReg => 3,
+                            });
+                        }
+                        AsmOperand::Imm { src } => {
+                            self.u8(2);
+                            self.local(*src);
+                        }
+                        AsmOperand::Mem { addr } => {
+                            self.u8(3);
+                            self.local(*addr);
+                        }
+                    }
+                }
             }
         }
     }

@@ -1191,10 +1191,10 @@ fn load_program_cfg_inner(
 mod run_lir_cache {
     use diagnostics::{Code, Diagnostic, Span};
     use lir::instr::{
-        ArithOp, Block, CallData, CallTarget, ClassDesc, CmpOp, ConvertKind, EnumDesc, FieldDesc,
-        FloatKind, ForeignFn, Function, IfaceMethod, Instr, InterfaceDesc, IsDecision, LirType,
-        Lit, MethodRef, Module, NamespaceDesc, NsExport, NsKind, NumKind, SwitchPat, Terminator,
-        VariantDesc, VecKind, VecOp, VecUnaryOp,
+        ArithOp, AsmOperand, AsmRegKind, Block, CallData, CallTarget, ClassDesc, CmpOp, ConvertKind,
+        EnumDesc, FieldDesc, FloatKind, ForeignFn, Function, IfaceMethod, InlineAsmData, Instr,
+        InterfaceDesc, IsDecision, LirType, Lit, MethodRef, Module, NamespaceDesc, NsExport, NsKind,
+        NumKind, SwitchPat, Terminator, VariantDesc, VecKind, VecOp, VecUnaryOp,
     };
     use lir::perflint::{
         MissedReason, MissedReduction, PerfCode, PerfLint, ReceiptKind, TransformReceipt,
@@ -2430,6 +2430,49 @@ mod run_lir_cache {
                 put_usize(out, *slot);
                 put_u32(out, *src);
             }
+            Instr::InlineAsm(data) => {
+                let span = data.span;
+                head!(66, span);
+                put_str(out, &data.arch);
+                put_str(out, &data.mnemonic);
+                put_count(out, {
+                    let n = data.operands.len();
+                    n
+                });
+                for op in &data.operands {
+                    match op {
+                        AsmOperand::Reg {
+                            idx,
+                            reg,
+                            src,
+                            out: dst,
+                            kind,
+                        } => {
+                            put_u8(out, 1);
+                            put_u32(out, *idx);
+                            put_i64(out, *reg);
+                            put_u32(out, *src);
+                            put_u32(out, *dst);
+                            put_u8(
+                                out,
+                                match kind {
+                                    AsmRegKind::Reg => 1,
+                                    AsmRegKind::WReg => 2,
+                                    AsmRegKind::VReg => 3,
+                                },
+                            );
+                        }
+                        AsmOperand::Imm { src } => {
+                            put_u8(out, 2);
+                            put_u32(out, *src);
+                        }
+                        AsmOperand::Mem { addr } => {
+                            put_u8(out, 3);
+                            put_u32(out, *addr);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2520,6 +2563,37 @@ mod run_lir_cache {
             63 => Instr::Panic { span, message: c.u32v()? },
             64 => Instr::StaticLoad { span, dst: c.u32v()?, slot: c.usizev()? },
             65 => Instr::StaticStore { span, slot: c.usizev()?, src: c.u32v()? },
+            66 => {
+                let arch: Arc<str> = Arc::from(c.strv()?.as_str());
+                let mnemonic: Arc<str> = Arc::from(c.strv()?.as_str());
+                let n = c.usizev()?;
+                let mut operands = Vec::with_capacity(n);
+                for _ in 0..n {
+                    operands.push(match c.u8v()? {
+                        1 => AsmOperand::Reg {
+                            idx: c.u32v()?,
+                            reg: c.i64v()?,
+                            src: c.u32v()?,
+                            out: c.u32v()?,
+                            kind: match c.u8v()? {
+                                1 => AsmRegKind::Reg,
+                                2 => AsmRegKind::WReg,
+                                3 => AsmRegKind::VReg,
+                                _ => return None,
+                            },
+                        },
+                        2 => AsmOperand::Imm { src: c.u32v()? },
+                        3 => AsmOperand::Mem { addr: c.u32v()? },
+                        _ => return None,
+                    });
+                }
+                Instr::InlineAsm(Box::new(InlineAsmData {
+                    span,
+                    arch,
+                    mnemonic,
+                    operands,
+                }))
+            }
             _ => return None,
         })
     }

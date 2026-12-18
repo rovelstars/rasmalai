@@ -333,6 +333,11 @@ impl<'a> EscapeCtx<'a> {
             Instr::PtrLoad { ptr: src, .. } => member(*src),
             Instr::PtrStore { val, .. } => member(*val),
             Instr::StaticStore { src, .. } => member(*src),
+            Instr::InlineAsm(data) => data.operands.iter().any(|op| match op {
+                AsmOperand::Reg { idx, src, .. } => member(*src) || member(*idx),
+                AsmOperand::Imm { src } => member(*src),
+                AsmOperand::Mem { addr } => member(*addr),
+            }),
             Instr::ThreadSpawn { closure, .. } => closure.is_some_and(|c| member(c)),
             Instr::PoolSubmit { arg, closure, .. } => {
                 arg.is_some_and(|a| member(a)) || closure.is_some_and(|c| member(c))
@@ -449,6 +454,18 @@ impl<'a> EscapeCtx<'a> {
             Instr::AddrOf { src, .. } => escape(*src),
             Instr::PtrStore { val, .. } => escape(*val),
             Instr::StaticStore { src, .. } => escape(*src),
+            Instr::InlineAsm(data) => {
+                for op in &data.operands {
+                    match op {
+                        AsmOperand::Reg { idx, src, .. } => {
+                            escape(*idx);
+                            escape(*src);
+                        }
+                        AsmOperand::Imm { src } => escape(*src),
+                        AsmOperand::Mem { addr } => escape(*addr),
+                    }
+                }
+            }
             Instr::ThreadSpawn { closure, .. } => {
                 if let Some(c) = closure {
                     escape(*c);

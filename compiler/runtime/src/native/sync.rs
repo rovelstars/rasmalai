@@ -2998,3 +2998,47 @@ pub unsafe extern "C" fn __rnx_sysreg_read(_reg: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __rnx_sysreg_write(_reg: i64, _value: i64) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_msr_read(_index: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_msr_write(_index: i64, _value: i64) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_cpuid(_leaf: i64, _subleaf: i64, _which: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_rdtsc() -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_cr3_read() -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_cr3_write(_value: i64) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_invlpg(_addr: i64) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_dc_cvac(_addr: i64) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_ic_ivau(_addr: i64) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_asm_dsb() {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_asm_dmb() {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_asm_isb() {}

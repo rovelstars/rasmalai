@@ -136,7 +136,7 @@ fn literal_token_and_expr_have_no_i128_payload() {
     assert!(std::mem::size_of::<Token>() <= 40, "Token grew: {}", std::mem::size_of::<Token>());
     assert_eq!(std::mem::align_of::<TokenKind>(), 8);
     assert_eq!(std::mem::align_of::<Expr>(), 8);
-    assert!(std::mem::size_of::<Expr>() <= 80);
+    assert!(std::mem::size_of::<Expr>() <= 104);
 }
 
 #[test]

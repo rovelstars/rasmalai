@@ -1281,7 +1281,7 @@ fn synthesize_entry_main(module: &mut Module, diags: &mut Vec<Diagnostic>, files
             is_test: false,
             is_bench: false,
             is_macro: false,
-            body: FnBody::Block(Block { stmts: vec![sp(Stmt::Return(Some(sp(Expr::Int(0), span))), span)] }),
+            body: FnBody::Block(Block { attrs: Vec::new(), stmts: vec![sp(Stmt::Return(Some(sp(Expr::Int(0), span))), span)] }),
             attrs: Vec::new(),
         });
         let mut decls = module.decls.to_vec();
@@ -1340,7 +1340,7 @@ fn synthesize_entry_main(module: &mut Module, diags: &mut Vec<Diagnostic>, files
         is_test: false,
         is_bench: false,
         is_macro: false,
-        body: FnBody::Block(Block { stmts: top }),
+        body: FnBody::Block(Block { attrs: Vec::new(), stmts: top }),
         attrs: Vec::new(),
     });
     let mut decls = module.decls.to_vec();
@@ -1454,8 +1454,8 @@ fn desugar_block(block: &mut Block, diags: &mut Vec<Diagnostic>) {
                     let mut then_block = None;
                     if may_complete && !fin_empty {
                         then_block = Some(match &helper {
-                            Some(name) => Block { stmts: vec![fin_call(name, span)] },
-                            None => Block { stmts: std::mem::take(&mut fin.stmts) },
+                            Some(name) => Block { attrs: Vec::new(), stmts: vec![fin_call(name, span)] },
+                            None => Block { attrs: Vec::new(), stmts: std::mem::take(&mut fin.stmts) },
                         });
                     }
                     if let Some(name) = helper {
@@ -2040,12 +2040,12 @@ fn descend_exits(st: &mut Spanned<Stmt>, fin: &FinUse, throw_escapes: bool, loop
         }
         Stmt::Switch { cases, default, .. } => {
             for c in cases {
-                let mut b = Block { stmts: std::mem::take(&mut c.body) };
+                let mut b = Block { attrs: Vec::new(), stmts: std::mem::take(&mut c.body) };
                 rewrite_exits(&mut b, fin, throw_escapes, loop_depth);
                 c.body = b.stmts;
             }
             if let Some(d) = default {
-                let mut b = Block { stmts: std::mem::take(d) };
+                let mut b = Block { attrs: Vec::new(), stmts: std::mem::take(d) };
                 rewrite_exits(&mut b, fin, throw_escapes, loop_depth);
                 *d = b.stmts;
             }
@@ -2125,12 +2125,12 @@ fn rewrite_propagates_stmt(st: &mut Stmt, fin: &FinUse) {
                 if let Some(g) = &mut c.guard {
                     rewrite_propagates_expr(&mut g.node, fin, g.span);
                 }
-                let mut b = Block { stmts: std::mem::take(&mut c.body) };
+                let mut b = Block { attrs: Vec::new(), stmts: std::mem::take(&mut c.body) };
                 rewrite_propagates(&mut b, fin);
                 c.body = b.stmts;
             }
             if let Some(d) = default {
-                let mut b = Block { stmts: std::mem::take(d) };
+                let mut b = Block { attrs: Vec::new(), stmts: std::mem::take(d) };
                 rewrite_propagates(&mut b, fin);
                 *d = b.stmts;
             }
@@ -2325,7 +2325,7 @@ fn guard_propagate(inner: Expr, span: Span, fin: &FinUse) -> Expr {
                 SwitchExprCase {
                     pattern: err_pattern,
                     guard: None,
-                    body: SwitchExprBody::Block(Block { stmts }),
+                    body: SwitchExprBody::Block(Block { attrs: Vec::new(), stmts }),
                 },
             ],
             default: None,
@@ -2424,6 +2424,7 @@ fn desugar_stmt(st: &mut Stmt, diags: &mut Vec<Diagnostic>) {
                     desugar_expr(&mut g.node, diags);
                 }
                 let mut b = Block {
+                    attrs: Vec::new(),
                     stmts: std::mem::take(&mut c.body),
                 };
                 desugar_block(&mut b, diags);
@@ -2431,6 +2432,7 @@ fn desugar_stmt(st: &mut Stmt, diags: &mut Vec<Diagnostic>) {
             }
             if let Some(d) = default {
                 let mut b = Block {
+                    attrs: Vec::new(),
                     stmts: std::mem::take(d),
                 };
                 desugar_block(&mut b, diags);

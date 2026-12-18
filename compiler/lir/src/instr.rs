@@ -738,6 +738,39 @@ pub enum Instr {
         slot: usize,
         src: Local,
     },
+    InlineAsm(Box<InlineAsmData>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmRegKind {
+    Reg,
+    WReg,
+    VReg,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AsmOperand {
+    Reg {
+        idx: Local,
+        reg: i64,
+        src: Local,
+        out: Local,
+        kind: AsmRegKind,
+    },
+    Imm {
+        src: Local,
+    },
+    Mem {
+        addr: Local,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineAsmData {
+    pub span: Span,
+    pub arch: Arc<str>,
+    pub mnemonic: Arc<str>,
+    pub operands: Vec<AsmOperand>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1312,6 +1345,7 @@ impl Instr {
             | Instr::StaticStore { span, .. }
             | Instr::Panic { span, .. } => *span,
             Instr::Call(call) => call.span,
+            Instr::InlineAsm(data) => data.span,
         }
     }
 }

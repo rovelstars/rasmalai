@@ -75,3 +75,45 @@ fn savedStatus(): Int {
 The AArch64 snippet needs the `hardware` capability on an AArch64
 target. Until the AArch64 descriptor provides it, building it there
 fails at the capability gate rather than at the register access.
+
+## Reading a model specific register
+
+On x86_64 the `Msrs` catalog reads a model specific register by its
+raw index. Keep the index in a named constant in your own code, since
+the catalog does not name the registers:
+
+<!-- rnx-example: fragment freestanding x86_64 code; it needs a none target with the hardware capability, so the standalone checker does not run it -->
+```rnx
+import { Msrs } from "@std/hardware/asm/x86_64";
+
+const IA32_EFER: Int = 0xC0000080;
+
+fn efer(): Int {
+    return Msrs.read(IA32_EFER);
+}
+```
+
+`Msrs.write` then sets the register, inside an `unsafe` block, with
+the same raw index and the new value.
+
+## Writing assembly instructions
+
+On x86_64, instruction calls such as `.mov` and `.cpuid` resolve
+through the `#[InferFrom(.X86_64)]` context on the declaration, and
+`.read` returns a register after the instructions in the same scope.
+The example below is a fragment: the catalog implementation it uses
+is still landing, so the standalone checker does not run it.
+
+<!-- rnx-example: fragment freestanding x86_64 code; it needs a none target with the hardware capability and the instruction-call catalog, so the standalone checker does not run it -->
+```rnx
+#[Target(.isX86_64)]
+#[InferFrom(.X86_64)]
+fn cpuid7Ebx(): Int {
+    unsafe {
+        .mov(.Rax, 7);
+        .mov(.Rcx, 0);
+        .cpuid();
+        return .read(.Rbx);
+    }
+}
+```

@@ -1294,6 +1294,7 @@ impl ReplSession {
 
     fn getter_decl(&self, getter: &str, init: A::Expr) -> A::Spanned<A::Decl> {
         let body = A::Block {
+            attrs: Vec::new(),
             stmts: vec![spanned(A::Stmt::Return(Some(spanned(init))))],
         };
         spanned(A::Decl::Fn(A::FnDecl {
@@ -1436,6 +1437,7 @@ impl ReplSession {
                             eval_taken = true;
                             eval_off = e.span.start.checked_sub(block_off as u32).map(|o| o as usize);
                             let body = A::Block {
+                                attrs: Vec::new(),
                                 stmts: vec![spanned(A::Stmt::Return(Some(spanned(e.node.clone()))))],
                             };
                             keep.push(std::sync::Arc::new(self.eval_decl(body, eval_name)));

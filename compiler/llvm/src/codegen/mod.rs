@@ -1227,6 +1227,54 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::__rnx_sysreg_write as *const () as usize,
             ),
             (
+                "__rnx_msr_read",
+                runtime::native::__rnx_msr_read as *const () as usize,
+            ),
+            (
+                "__rnx_msr_write",
+                runtime::native::__rnx_msr_write as *const () as usize,
+            ),
+            (
+                "__rnx_cpuid",
+                runtime::native::__rnx_cpuid as *const () as usize,
+            ),
+            (
+                "__rnx_rdtsc",
+                runtime::native::__rnx_rdtsc as *const () as usize,
+            ),
+            (
+                "__rnx_cr3_read",
+                runtime::native::__rnx_cr3_read as *const () as usize,
+            ),
+            (
+                "__rnx_cr3_write",
+                runtime::native::__rnx_cr3_write as *const () as usize,
+            ),
+            (
+                "__rnx_invlpg",
+                runtime::native::__rnx_invlpg as *const () as usize,
+            ),
+            (
+                "__rnx_dc_cvac",
+                runtime::native::__rnx_dc_cvac as *const () as usize,
+            ),
+            (
+                "__rnx_ic_ivau",
+                runtime::native::__rnx_ic_ivau as *const () as usize,
+            ),
+            (
+                "__rnx_asm_dsb",
+                runtime::native::__rnx_asm_dsb as *const () as usize,
+            ),
+            (
+                "__rnx_asm_dmb",
+                runtime::native::__rnx_asm_dmb as *const () as usize,
+            ),
+            (
+                "__rnx_asm_isb",
+                runtime::native::__rnx_asm_isb as *const () as usize,
+            ),
+            (
                 "rnx_map_new",
                 runtime::native::rnx_map_new as *const () as usize,
             ),

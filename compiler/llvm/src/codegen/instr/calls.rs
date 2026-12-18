@@ -2698,6 +2698,8 @@ pub(super) fn lower_calls(
                     || &**n == "__rnx_os_uptime"
                     || &**n == "__rnx_cpu_tier"
                     || &**n == "__rnx_hw_enabled"
+                    || &**n == "__rnx_rdtsc"
+                    || &**n == "__rnx_cr3_read"
                 {
                     let callee = match &**n {
                         "__rnx_process_pid" => cx.proc_pid,
@@ -2705,6 +2707,8 @@ pub(super) fn lower_calls(
                         "__rnx_os_cpu_count" => cx.os_cpu_count,
                         "__rnx_cpu_tier" => cx.cpu_tier,
                         "__rnx_hw_enabled" => cx.hw_enabled,
+                        "__rnx_rdtsc" => cx.rdtsc,
+                        "__rnx_cr3_read" => cx.cr3_read,
                         _ => cx.os_uptime,
                     };
                     let site = cx.builder.build_call(callee, &[], "").map_err(err)?;
@@ -2765,20 +2769,28 @@ pub(super) fn lower_calls(
                     || &**n == "__rnx_asm_wait"
                     || &**n == "__rnx_asm_pause"
                     || &**n == "__rnx_asm_barrier"
+                    || &**n == "__rnx_asm_dsb"
+                    || &**n == "__rnx_asm_dmb"
+                    || &**n == "__rnx_asm_isb"
                 {
                     let callee = match &**n {
                         "__rnx_hw_enable" => cx.hw_enable,
                         "__rnx_hw_disable" => cx.hw_disable,
                         "__rnx_asm_wait" => cx.asm_wait,
                         "__rnx_asm_pause" => cx.asm_pause,
+                        "__rnx_asm_dsb" => cx.asm_dsb,
+                        "__rnx_asm_dmb" => cx.asm_dmb,
+                        "__rnx_asm_isb" => cx.asm_isb,
                         _ => cx.asm_barrier,
                     };
                     cx.builder.build_call(callee, &[], "").map_err(err)?;
                     return Ok(());
                 }
-                if &**n == "__rnx_port_in" || &**n == "__rnx_sysreg_read" {
+                if &**n == "__rnx_port_in" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_msr_read" {
                     let callee = if &**n == "__rnx_port_in" {
                         cx.port_in
+                    } else if &**n == "__rnx_msr_read" {
+                        cx.msr_read
                     } else {
                         cx.sysreg_read
                     };
@@ -2799,17 +2811,30 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if &**n == "__rnx_hw_end" {
+                if &**n == "__rnx_hw_end"
+                    || &**n == "__rnx_cr3_write"
+                    || &**n == "__rnx_invlpg"
+                    || &**n == "__rnx_dc_cvac"
+                    || &**n == "__rnx_ic_ivau"
+                {
+                    let callee = match &**n {
+                        "__rnx_cr3_write" => cx.cr3_write,
+                        "__rnx_invlpg" => cx.invlpg,
+                        "__rnx_dc_cvac" => cx.dc_cvac,
+                        "__rnx_ic_ivau" => cx.ic_ivau,
+                        _ => cx.hw_end,
+                    };
                     let a = load(cx, args[0])?;
                     cx.builder
-                        .build_call(cx.hw_end, &[a.into()], "")
+                        .build_call(callee, &[a.into()], "")
                         .map_err(err)?;
                     return Ok(());
                 }
-                if &**n == "__rnx_hw_register" || &**n == "__rnx_port_out" || &**n == "__rnx_sysreg_write" {
+                if &**n == "__rnx_hw_register" || &**n == "__rnx_port_out" || &**n == "__rnx_sysreg_write" || &**n == "__rnx_msr_write" {
                     let callee = match &**n {
                         "__rnx_hw_register" => cx.hw_register,
                         "__rnx_port_out" => cx.port_out,
+                        "__rnx_msr_write" => cx.msr_write,
                         _ => cx.sysreg_write,
                     };
                     let a = load(cx, args[0])?;
@@ -2831,6 +2856,29 @@ pub(super) fn lower_calls(
                                     "llvm subset: hw_register returned void",
                                 ));
                             }
+                        }
+                    }
+                    return Ok(());
+                }
+                if &**n == "__rnx_cpuid" {
+                    let a = load(cx, args[0])?;
+                    let b = load(cx, args[1])?;
+                    let c = load(cx, args[2])?;
+                    let site = cx
+                        .builder
+                        .build_call(cx.cpuid, &[a.into(), b.into(), c.into()], "")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                store(cx, *d, v)?;
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: cpuid call returned void",
+                            ));
                         }
                     }
                     return Ok(());

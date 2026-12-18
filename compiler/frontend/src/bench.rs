@@ -80,13 +80,13 @@ fn expr_stmt(e: A::Spanned<A::Expr>) -> A::Spanned<A::Stmt> {
 }
 
 fn while_stmt(cond: A::Spanned<A::Expr>, body: Vec<A::Spanned<A::Stmt>>) -> A::Spanned<A::Stmt> {
-    stmt(A::Stmt::While { cond, body: A::Block { stmts: body } })
+    stmt(A::Stmt::While { cond, body: A::Block { attrs: Vec::new(), stmts: body } })
 }
 
 fn if_stmt(cond: A::Spanned<A::Expr>, body: Vec<A::Spanned<A::Stmt>>) -> A::Spanned<A::Stmt> {
     stmt(A::Stmt::If {
         cond: A::IfCond::Expr(cond),
-        then: A::Block { stmts: body },
+        then: A::Block { attrs: Vec::new(), stmts: body },
         otherwise: None,
     })
 }
@@ -253,7 +253,7 @@ pub fn generate_bench_harness(
         is_test: false,
         is_bench: false,
         is_macro: false,
-        body: A::FnBody::Block(A::Block { stmts }),
+        body: A::FnBody::Block(A::Block { attrs: Vec::new(), stmts }),
         attrs: Vec::new(),
     });
     decls.push(std::sync::Arc::new(sp(main, Z)));

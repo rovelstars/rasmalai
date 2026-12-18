@@ -136,6 +136,18 @@ pub(super) struct FnLower<'a, M> {
     pub(super) asm_barrier: FuncId,
     pub(super) sysreg_read: FuncId,
     pub(super) sysreg_write: FuncId,
+    pub(super) msr_read: FuncId,
+    pub(super) msr_write: FuncId,
+    pub(super) cpuid: FuncId,
+    pub(super) rdtsc: FuncId,
+    pub(super) cr3_read: FuncId,
+    pub(super) cr3_write: FuncId,
+    pub(super) invlpg: FuncId,
+    pub(super) dc_cvac: FuncId,
+    pub(super) ic_ivau: FuncId,
+    pub(super) asm_dsb: FuncId,
+    pub(super) asm_dmb: FuncId,
+    pub(super) asm_isb: FuncId,
     pub(super) cur_func: usize,
     pub(super) map_new: FuncId,
     pub(super) map_set: FuncId,
@@ -990,6 +1002,12 @@ impl<M: Module> FnLower<'_, M> {
             Instr::Concat { .. } => self.lower_concat(b, ins)?,
             Instr::ToStr { .. } => self.lower_to_str(b, ins)?,
             Instr::Call(_) => self.lower_call(b, ins)?,
+            Instr::InlineAsm(data) => {
+                return Err(format!(
+                    "E108: inline assembly (`{}` on {}) is not supported on the Cranelift backend; use the LLVM backend",
+                    data.mnemonic, data.arch
+                ));
+            }
             Instr::Defer { .. } => self.lower_defer(b, ins)?,
             Instr::RunDefers { .. } => self.lower_run_defers(b, ins)?,
             Instr::StaticLoad { .. } => self.lower_static_load(b, ins)?,

@@ -10,7 +10,7 @@ pub(crate) use std::io::Write;
 #[cfg(not(feature = "freestanding"))]
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 #[cfg(feature = "freestanding")]
-pub(crate) use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+pub(crate) use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 #[cfg(not(feature = "freestanding"))]
 pub(crate) use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 #[cfg(not(feature = "freestanding"))]
@@ -1605,13 +1605,13 @@ fn detect_cpu_tier() -> u8 {
     probe_cpu_tier()
 }
 
-#[cfg(all(target_arch = "x86_64", not(feature = "freestanding")))]
+#[cfg(target_arch = "x86_64")]
 fn probe_cpu_tier() -> u8 {
-    let max_leaf = std::arch::x86_64::__cpuid(0).eax;
+    let max_leaf = core::arch::x86_64::__cpuid(0).eax;
     if max_leaf < 1 {
         return 0;
     }
-    let l1 = std::arch::x86_64::__cpuid(1);
+    let l1 = core::arch::x86_64::__cpuid(1);
     let ecx1 = l1.ecx;
     let has = |b: u32| ecx1 & (1 << b) != 0;
     let sse3 = has(0);
@@ -1625,7 +1625,7 @@ fn probe_cpu_tier() -> u8 {
     let osxsave = has(27);
     let xsave = has(26);
     let xcr0: u64 = if avx_hw && osxsave && xsave {
-        unsafe { std::arch::x86_64::_xgetbv(0) }
+        unsafe { core::arch::x86_64::_xgetbv(0) }
     } else {
         0
     };
@@ -1634,7 +1634,7 @@ fn probe_cpu_tier() -> u8 {
     let (mut avx512f, mut avx512dq, mut avx512cd, mut avx512bw, mut avx512vl) =
         (false, false, false, false, false);
     if max_leaf >= 7 {
-        let l7 = std::arch::x86_64::__cpuid_count(7, 0);
+        let l7 = core::arch::x86_64::__cpuid_count(7, 0);
         avx2 = l7.ebx & (1 << 5) != 0;
         bmi1 = l7.ebx & (1 << 3) != 0;
         bmi2 = l7.ebx & (1 << 8) != 0;
@@ -1644,11 +1644,11 @@ fn probe_cpu_tier() -> u8 {
         avx512bw = l7.ebx & (1 << 30) != 0;
         avx512vl = l7.ebx & (1u32 << 31) != 0;
     }
-    let ext = std::arch::x86_64::__cpuid(0x8000_0000);
+    let ext = core::arch::x86_64::__cpuid(0x8000_0000);
     let mut sahf = false;
     let mut lzcnt = false;
     if ext.eax >= 0x8000_0001 {
-        let e = std::arch::x86_64::__cpuid(0x8000_0001);
+        let e = core::arch::x86_64::__cpuid(0x8000_0001);
         sahf = e.edx & (1 << 29) != 0;
         lzcnt = e.ecx & (1 << 5) != 0;
     }
@@ -1678,7 +1678,20 @@ fn probe_cpu_tier() -> u8 {
     }
 }
 
-#[cfg(all(not(any(target_arch = "x86_64", target_arch = "aarch64")), not(feature = "freestanding")))]
+#[cfg(all(target_arch = "aarch64", feature = "freestanding"))]
+fn probe_cpu_tier() -> u8 {
+    let pfr0: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, ID_AA64PFR0_EL1", out(reg) pfr0, options(nomem, nostack, preserves_flags));
+    }
+    if (pfr0 >> 32) & 0xf != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn probe_cpu_tier() -> u8 {
     0
 }
@@ -1689,8 +1702,23 @@ pub fn cpu_tier() -> u8 {
 }
 
 #[cfg(feature = "freestanding")]
+static CPU_TIER_FS: AtomicU8 = AtomicU8::new(u8::MAX);
+
+#[cfg(feature = "freestanding")]
 pub fn cpu_tier() -> u8 {
-    0
+    loop {
+        let cur = CPU_TIER_FS.load(Ordering::SeqCst);
+        if cur != u8::MAX {
+            return cur;
+        }
+        let detected = probe_cpu_tier();
+        if CPU_TIER_FS
+            .compare_exchange(cur, detected, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return detected;
+        }
+    }
 }
 
 #[cfg(not(feature = "freestanding"))]
@@ -1702,7 +1730,7 @@ pub unsafe extern "C" fn rnx_cpu_tier() -> i64 {
 #[cfg(feature = "freestanding")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_cpu_tier() -> i64 {
-    0
+    cpu_tier() as i64
 }
 
 #[cfg(all(test, not(feature = "freestanding")))]
