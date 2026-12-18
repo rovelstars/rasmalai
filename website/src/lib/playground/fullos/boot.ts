@@ -7,10 +7,13 @@ import {
 	DISTRO_SIZE,
 	DISTRO_URL,
 	RNX_GUEST_BIN,
-	RNX_INSTALLER_URL,
 	RNX_MUSL_LATEST_URL,
+	installRnxCommand,
+	installRnxStdlibCommand,
 	planSync,
-	shellQuote
+	shellQuote,
+	stripLocalVendorWarning,
+	versionTagFromRnxVersion
 } from './sync';
 import type { VmSettings } from './settings';
 import { isReadyState, type BootState } from './status';
@@ -66,6 +69,7 @@ export class FullOsBoot {
 	error = '';
 	rnxProbeStatus: number | null = null;
 	rnxAssetFound = false;
+	rnxReleaseTag = '';
 	rnxInstalled = false;
 	netConfigured = false;
 	storageNotices: string[] = [];
@@ -170,6 +174,7 @@ export class FullOsBoot {
 		if (!this.vm || this.disposed) return;
 		this.set('checking-rnx');
 		const ok = await this.probeRnx();
+		await this.probeGuestRnx();
 		this.set(ok ? 'ready-with-rnx' : 'ready-no-rnx', this.rnxProbeNote());
 	}
 
@@ -391,6 +396,7 @@ export class FullOsBoot {
 		}
 		this.set('checking-rnx');
 		const ok = await this.probeRnx();
+		await this.probeGuestRnx();
 		const note = this.storageNotices.length ? ` VM disk notice: ${this.storageNotices.join(' ')}` : '';
 		this.set(
 			ok ? 'ready-with-rnx' : 'ready-no-rnx',
@@ -501,18 +507,45 @@ export class FullOsBoot {
 			this.rnxProbeStatus = res.status;
 			if (!res.ok) {
 				this.rnxAssetFound = false;
+				this.rnxReleaseTag = '';
 				return false;
 			}
-			const data = (await res.json()) as { assets?: { name: string }[] };
+			const data = (await res.json()) as {
+				tag_name?: string;
+				assets?: { name: string }[];
+			};
 			const assetName = RNX_MUSL_LATEST_URL.split('/').pop() ?? '';
 			this.rnxAssetFound = (data.assets ?? []).some((a) => a.name === assetName);
+			const tag = typeof data.tag_name === 'string' ? data.tag_name.trim() : '';
+			this.rnxReleaseTag = /^[A-Za-z0-9._-]+$/.test(tag) ? tag : '';
 		} catch {
 			this.rnxProbeStatus = null;
 			this.rnxAssetFound = false;
+			this.rnxReleaseTag = '';
 		} finally {
 			clearTimeout(timer);
 		}
 		return this.rnxAvailable;
+	}
+
+	private async probeGuestRnx(): Promise<void> {
+		if (!this.vm) {
+			this.rnxInstalled = false;
+			return;
+		}
+		try {
+			const res = await this.execShell(
+				`[ -x ${RNX_GUEST_BIN} ] && [ -f /data/rnx/stdlib/prelude/Project.config ] && ${RNX_GUEST_BIN} --version`,
+				15000
+			);
+			const installedTag = versionTagFromRnxVersion(res.stdout);
+			this.rnxInstalled =
+				res.exitCode === 0 &&
+				res.stdout.trim().length > 0 &&
+				(!this.rnxReleaseTag || !installedTag || installedTag === this.rnxReleaseTag);
+		} catch {
+			this.rnxInstalled = false;
+		}
 	}
 
 	syncedSnapshot(): Record<string, string> {
@@ -557,22 +590,58 @@ export class FullOsBoot {
 
 	async installRnx(): Promise<boolean> {
 		if (!this.vm) return false;
-		const prev = this.state;
 		this.set('installing-rnx');
 		try {
-			await this.execShell(
-				`mkdir -p /data && curl -fsSL ${RNX_INSTALLER_URL} | RNX_PREFIX=/data/rnx sh`,
-				300000
+			let v = await this.execShell(`${RNX_GUEST_BIN} --version`, 15000).catch(() => null);
+			const existingTag = v ? versionTagFromRnxVersion(v.stdout) : '';
+			const versionOk = Boolean(v && v.exitCode === 0 && v.stdout.trim().length > 0);
+			const stale = Boolean(
+				this.rnxReleaseTag && existingTag && existingTag !== this.rnxReleaseTag
 			);
+			if (!versionOk || stale) {
+				const res = await this.execShell(installRnxCommand(), 300000);
+				if (res.exitCode !== 0) {
+					const output = `${res.stdout}\n${res.stderr}`.trim();
+					throw new Error(
+						output
+							? `rnx download from GitHub failed: ${output.slice(-600)}`
+							: `rnx download from GitHub failed (exit ${res.exitCode})`
+					);
+				}
+				v = await this.execShell(`${RNX_GUEST_BIN} --version`, 60000).catch(() => null);
+			}
+			if (!v || v.exitCode !== 0 || v.stdout.trim().length === 0) {
+				const output = v ? `${v.stdout}\n${v.stderr}`.trim() : '';
+				throw new Error(
+					output
+						? `rnx --version failed in guest: ${output.slice(-300)}`
+						: 'rnx --version failed in guest'
+				);
+			}
+			const tag = this.rnxReleaseTag || versionTagFromRnxVersion(v.stdout);
+			if (!tag) throw new Error('cannot determine the rnx release tag for stdlib download');
+			const std = await this.execShell(installRnxStdlibCommand(tag), 300000);
+			if (std.exitCode !== 0) {
+				const output = `${std.stdout}\n${std.stderr}`.trim();
+				throw new Error(
+					output
+						? `rnx stdlib download from GitHub failed: ${output.slice(-600)}`
+						: `rnx stdlib download from GitHub failed (exit ${std.exitCode})`
+				);
+			}
 			await this.execShell('apk add --no-cache build-base', 300000).catch(() => null);
-			const v = await this.execShell(`${RNX_GUEST_BIN} --version`, 60000).catch(() => null);
-			this.rnxInstalled = Boolean(v && v.exitCode === 0 && v.stdout.trim().length > 0);
-			this.set('ready-with-rnx', this.rnxInstalled ? v!.stdout.trim().split('\n')[0] : 'rnx --version failed in guest');
-			return this.rnxInstalled;
+			this.rnxInstalled = true;
+			this.error = '';
+			const versionLine =
+				v.stdout
+					.replace(/\x1b\[[0-9;]*m/g, '')
+					.trim()
+					.split('\n')[0] ?? '';
+			this.set('ready-with-rnx', versionLine);
+			return true;
 		} catch (e) {
 			this.error = e instanceof Error ? e.message : String(e);
 			this.set('ready-with-rnx', `rnx install failed: ${this.error}`);
-			void prev;
 			return false;
 		}
 	}
@@ -582,9 +651,13 @@ export class FullOsBoot {
 		await this.sync(files);
 		if (!this.rnxInstalled) {
 			const ok = await this.installRnx();
-			if (!ok) throw new Error('rnx is not available in the guest yet.');
+			if (!ok) throw new Error(this.error || 'rnx is not available in the guest yet.');
 		}
-		return this.execShell(`cd /work && ${RNX_GUEST_BIN} run ${shellQuote(entry)}`, 120000);
+		const res = await this.execShell(
+			`cd /work && RNX_VENDOR_DIR=/data/rnx/stdlib ${RNX_GUEST_BIN} run ${shellQuote(entry)}`,
+			120000
+		);
+		return { ...res, stderr: stripLocalVendorWarning(res.stderr) };
 	}
 
 	snapshotWork(): Record<string, string> {

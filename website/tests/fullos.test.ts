@@ -7,9 +7,14 @@ import {
 	RNX_GUEST_BIN,
 	RNX_MUSL_LATEST_URL,
 	filesFromProject,
+	installRnxCommand,
+	installRnxStdlibCommand,
 	mergeSnapshots,
 	planSync,
-	shellQuote
+	rnxStdlibArchiveUrl,
+	shellQuote,
+	stripLocalVendorWarning,
+	versionTagFromRnxVersion
 } from '../src/lib/playground/fullos/sync.ts';
 import {
 	bootStatusLine,
@@ -144,6 +149,36 @@ describe('fullos pins and status lines', () => {
 		assert.equal(DISTRO_SIZE, 4046848);
 		assert.ok(RNX_MUSL_LATEST_URL.endsWith('/rnx-aarch64-linux-musl.tar.gz'));
 		assert.equal(RNX_GUEST_BIN, '/data/rnx/bin/rnx');
+	});
+
+	it('installs guest rnx directly from the GitHub release asset', () => {
+		const cmd = installRnxCommand();
+		assert.ok(cmd.includes(RNX_MUSL_LATEST_URL));
+		assert.ok(!cmd.includes('install.sh'));
+		assert.ok(!cmd.includes('--retry'));
+		assert.ok(cmd.includes('tar -xzf'));
+		assert.ok(cmd.includes('chmod +x /data/rnx/bin/rnx'));
+	});
+
+	it('installs matching stdlib sources from the GitHub release tag', () => {
+		const url = rnxStdlibArchiveUrl('v0.5.0');
+		assert.equal(
+			url,
+			'https://github.com/rovelstars/rasmalai/archive/refs/tags/v0.5.0.tar.gz'
+		);
+		const cmd = installRnxStdlibCommand('v0.5.0');
+		assert.ok(cmd.includes(url));
+		assert.ok(cmd.includes('/tmp/rnx-src/*/compiler/stdlib/src/.'));
+		assert.ok(cmd.includes('/data/rnx/stdlib'));
+		assert.equal(versionTagFromRnxVersion('rnx \x1b[38;5;141m0.5.0\x1b[0m\n'), 'v0.5.0');
+		assert.equal(versionTagFromRnxVersion('garbage'), '');
+	});
+
+	it('drops the expected local package notice from guest stderr', () => {
+		const stderr =
+			'\x1b[38;5;216mwarning:\x1b[0m using local packages from /data/rnx/stdlib: @std/prelude@0.5.0\nreal error';
+		assert.equal(stripLocalVendorWarning(stderr), 'real error');
+		assert.equal(stripLocalVendorWarning('using local packages from /data/rnx/stdlib'), '');
 	});
 
 	it('maps boot states to popup status lines', () => {
