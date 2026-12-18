@@ -984,7 +984,14 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             if let LirType::Pointer(inner) = &ty {
                 if matches!(
                     field,
-                    "read" | "readVolatile" | "write" | "writeVolatile"
+                    "read"
+                        | "readVolatile"
+                        | "write"
+                        | "writeVolatile"
+                        | "atomicLoad"
+                        | "atomicStore"
+                        | "atomicFetchAdd"
+                        | "atomicCas"
                 ) {
                     return self.lower_pointer_method(
                         obj,

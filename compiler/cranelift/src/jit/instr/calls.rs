@@ -1409,6 +1409,56 @@ impl<M: Module> FnLower<'_, M> {
                         }
                         return Ok(());
                     }
+                    CallTarget::Builtin(n)
+                        if &**n == "__rnx_ptr_atomic_load_i64"
+                            || &**n == "__rnx_ptr_atomic_load_i8"
+                            || &**n == "__rnx_ptr_atomic_fetch_add_i64"
+                            || &**n == "__rnx_ptr_atomic_fetch_add_i8" =>
+                    {
+                        let fid = *self
+                            .ids
+                            .get(&**n)
+                            .ok_or("unknown ptr atomic builtin")?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, r)?;
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n)
+                        if &**n == "__rnx_ptr_atomic_store_i64"
+                            || &**n == "__rnx_ptr_atomic_store_i8" =>
+                    {
+                        let fid = *self
+                            .ids
+                            .get(&**n)
+                            .ok_or("unknown ptr atomic builtin")?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        b.ins().call(callee, &argv);
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n)
+                        if &**n == "__rnx_ptr_atomic_cas_i64"
+                            || &**n == "__rnx_ptr_atomic_cas_i8" =>
+                    {
+                        let fid = *self
+                            .ids
+                            .get(&**n)
+                            .ok_or("unknown ptr atomic builtin")?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let r8 = b.inst_results(inst)[0];
+                        let r = b.ins().uextend(types::I64, r8);
+                        if let Some(d) = dst {
+                            self.set(b, *d, r)?;
+                        }
+                        return Ok(());
+                    }
                     CallTarget::Builtin(n) if n.starts_with("__rnx_math_") => {
                         let fid = match &**n {
                             "__rnx_math_sqrt" => self.math_sqrt,

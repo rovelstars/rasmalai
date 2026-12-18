@@ -2957,6 +2957,8 @@ pub(super) fn lower_calls(
                     return Ok(());
                 }
                 if &**n == "__rnx_black_box"
+                    || &**n == "__rnx_ptr_atomic_load_i64"
+                    || &**n == "__rnx_ptr_atomic_load_i8"
                     || &**n == "__rnx_sync_atomic_get"
                     || &**n == "__rnx_sync_channel_recv"
                     || &**n == "__rnx_sync_channel_try_recv"
@@ -2966,6 +2968,8 @@ pub(super) fn lower_calls(
                     let callee = match &**n {
                         "__rnx_black_box" => cx.black_box,
                         "__rnx_sync_atomic_get" => cx.sync_atomic_get,
+                        "__rnx_ptr_atomic_load_i64" => cx.ptr_atomic_load_i64,
+                        "__rnx_ptr_atomic_load_i8" => cx.ptr_atomic_load_i8,
                         "__rnx_sync_channel_recv" => cx.sync_channel_recv,
                         "__rnx_sync_channel_try_recv" => cx.sync_channel_try_recv,
                         "__rnx_fs_pool_depth" => cx.fs_pool_depth,
@@ -2996,12 +3000,20 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if &**n == "__rnx_sync_atomic_fetch_add" {
+                if &**n == "__rnx_sync_atomic_fetch_add"
+                    || &**n == "__rnx_ptr_atomic_fetch_add_i64"
+                    || &**n == "__rnx_ptr_atomic_fetch_add_i8"
+                {
+                    let callee = match &**n {
+                        "__rnx_ptr_atomic_fetch_add_i64" => cx.ptr_atomic_fetch_add_i64,
+                        "__rnx_ptr_atomic_fetch_add_i8" => cx.ptr_atomic_fetch_add_i8,
+                        _ => cx.sync_atomic_fetch_add,
+                    };
                     let id = load(cx, args[0])?;
                     let delta = load(cx, args[1])?;
                     let site = cx
                         .builder
-                        .build_call(cx.sync_atomic_fetch_add, &[id.into(), delta.into()], "")
+                        .build_call(callee, &[id.into(), delta.into()], "")
                         .map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {
@@ -3018,13 +3030,18 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if &**n == "__rnx_sync_atomic_set" || &**n == "__rnx_sync_channel_send" {
+                if &**n == "__rnx_sync_atomic_set"
+                    || &**n == "__rnx_ptr_atomic_store_i64"
+                    || &**n == "__rnx_ptr_atomic_store_i8"
+                    || &**n == "__rnx_sync_channel_send"
+                {
                     let id = load(cx, args[0])?;
                     let val = load(cx, args[1])?;
-                    let callee = if &**n == "__rnx_sync_atomic_set" {
-                        cx.sync_atomic_set
-                    } else {
-                        cx.sync_channel_send
+                    let callee = match &**n {
+                        "__rnx_sync_atomic_set" => cx.sync_atomic_set,
+                        "__rnx_ptr_atomic_store_i64" => cx.ptr_atomic_store_i64,
+                        "__rnx_ptr_atomic_store_i8" => cx.ptr_atomic_store_i8,
+                        _ => cx.sync_channel_send,
                     };
                     cx.builder
                         .build_call(callee, &[id.into(), val.into()], "")
@@ -3269,13 +3286,21 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
-                if &**n == "__rnx_sync_atomic_cas" {
+                if &**n == "__rnx_sync_atomic_cas"
+                    || &**n == "__rnx_ptr_atomic_cas_i64"
+                    || &**n == "__rnx_ptr_atomic_cas_i8"
+                {
+                    let callee = match &**n {
+                        "__rnx_ptr_atomic_cas_i64" => cx.ptr_atomic_cas_i64,
+                        "__rnx_ptr_atomic_cas_i8" => cx.ptr_atomic_cas_i8,
+                        _ => cx.sync_atomic_cas,
+                    };
                     let id = load(cx, args[0])?;
                     let exp = load(cx, args[1])?;
                     let nxt = load(cx, args[2])?;
                     let site = cx
                         .builder
-                        .build_call(cx.sync_atomic_cas, &[id.into(), exp.into(), nxt.into()], "")
+                        .build_call(callee, &[id.into(), exp.into(), nxt.into()], "")
                         .map_err(err)?;
                     match site.try_as_basic_value() {
                         ValueKind::Basic(v) => {

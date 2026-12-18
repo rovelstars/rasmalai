@@ -259,3 +259,117 @@ fn volatile_scalar_widths() {
     );
     check_all_backends(&src, 0, &["vol-widths".to_string()], "volwidths");
 }
+
+#[test]
+fn atomic_int_ops() {
+    let src = format!(
+        "{PRELUDE}\nfn Main(): Int {{\n\
+        let buf = ByteBuffer.allocate(32);\n\
+        unsafe {{\n\
+        let ptr: Pointer<Int> = Pointer.fromAddress<Int>(buf.address());\n\
+        ptr.atomicStore(40);\n\
+        assert(ptr.atomicLoad() == 40, \"atomic load\");\n\
+        assert(ptr.atomicFetchAdd(2) == 40, \"fetchAdd returns previous\");\n\
+        assert(ptr.atomicLoad() == 42, \"fetchAdd stores sum\");\n\
+        assert(ptr.atomicCas(42, 7) == true, \"cas swaps on match\");\n\
+        assert(ptr.atomicLoad() == 7, \"cas stored new value\");\n\
+        assert(ptr.atomicCas(42, 9) == false, \"cas refuses on mismatch\");\n\
+        assert(ptr.atomicLoad() == 7, \"failed cas leaves value\");\n\
+        println!(\"atomic-int-ok\");\n\
+        }}\n\
+        return 0;\n\
+        }}\n"
+    );
+    check_all_backends(&src, 0, &["atomic-int-ok".to_string()], "atomicint");
+}
+
+#[test]
+fn atomic_byte_ops() {
+    let src = format!(
+        "{PRELUDE}\nfn Main(): Int {{\n\
+        let buf = ByteBuffer.allocate(32);\n\
+        unsafe {{\n\
+        let bp: Pointer<Byte> = Pointer.fromAddress<Byte>(buf.address() + 8);\n\
+        bp.atomicStore(250);\n\
+        assert(bp.atomicLoad() == 250, \"byte atomic load\");\n\
+        assert(bp.atomicFetchAdd(10) == 250, \"byte fetchAdd returns previous\");\n\
+        assert(bp.atomicLoad() == 4, \"byte fetchAdd wraps at 256\");\n\
+        assert(bp.atomicCas(4, 200) == true, \"byte cas swaps on match\");\n\
+        assert(bp.atomicCas(4, 1) == false, \"byte cas refuses on mismatch\");\n\
+        assert(bp.atomicLoad() == 200, \"byte failed cas leaves value\");\n\
+        println!(\"atomic-byte-ok\");\n\
+        }}\n\
+        return 0;\n\
+        }}\n"
+    );
+    check_all_backends(&src, 0, &["atomic-byte-ok".to_string()], "atomicbyte");
+}
+
+#[test]
+fn atomic_float_pointee_is_e108() {
+    let err = lower_err(
+        "fn Main(): Int {\n\
+        let buf_addr = 8;\n\
+        unsafe {\n\
+        let ptr: Pointer<Float> = Pointer.fromAddress<Float>(buf_addr);\n\
+        let v = ptr.atomicLoad();\n\
+        }\n\
+        return 0;\n\
+        }\n",
+        "atomicfloat",
+    );
+    assert_eq!(err.code, diagnostics::Code::E108, "{err:?}");
+    assert!(err.message.contains("atomicLoad"), "{err:?}");
+}
+
+#[test]
+fn atomic_outside_unsafe_is_e202() {
+    let err = lower_err(
+        "fn Main(): Int {\n\
+        let p: Pointer<Int>;\n\
+        unsafe {\n\
+        p = Pointer.fromAddress<Int>(8);\n\
+        }\n\
+        let v = p.atomicLoad();\n\
+        return 0;\n\
+        }\n",
+        "atomice202",
+    );
+    assert_eq!(err.code, diagnostics::Code::E202, "{err:?}");
+}
+
+#[test]
+fn atomic_threaded_fetch_add() {
+    let src = "import { ByteBuffer } from \"@std/bytes\";\n\
+        import { Thread } from \"@std/sync\";\n\
+        fn bump(addr: Int): Int {\n\
+        unsafe {\n\
+        let ptr: Pointer<Int> = Pointer.fromAddress<Int>(addr);\n\
+        let i = 0;\n\
+        while i < 1000 {\n\
+        ptr.atomicFetchAdd(1);\n\
+        i = i + 1;\n\
+        }\n\
+        }\n\
+        return 0;\n\
+        }\n\
+        fn Main(): Int {\n\
+        let buf = ByteBuffer.allocate(32);\n\
+        let addr = buf.address();\n\
+        unsafe {\n\
+        let ptr: Pointer<Int> = Pointer.fromAddress<Int>(addr);\n\
+        ptr.atomicStore(0);\n\
+        }\n\
+        let h1 = Thread.spawn((): Int => bump(addr));\n\
+        let h2 = Thread.spawn((): Int => bump(addr));\n\
+        h1.join();\n\
+        h2.join();\n\
+        unsafe {\n\
+        let ptr: Pointer<Int> = Pointer.fromAddress<Int>(addr);\n\
+        assert(ptr.atomicLoad() == 2000, \"threaded fetchAdd total\");\n\
+        }\n\
+        println!(\"atomic-threads-ok\");\n\
+        return 0;\n\
+        }\n";
+    check_all_backends(src, 0, &["atomic-threads-ok".to_string()], "atomicthreads");
+}

@@ -1391,6 +1391,50 @@ pub(super) fn build_module_subset<'ctx>(
         None,
     );
     module.add_function(
+        "rnx_ptr_atomic_load_i64",
+        i64t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_ptr_atomic_load_i8",
+        i64t.fn_type(&[i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_ptr_atomic_store_i64",
+        void_t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_ptr_atomic_store_i8",
+        void_t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_ptr_atomic_fetch_add_i64",
+        i64t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_ptr_atomic_fetch_add_i8",
+        i64t.fn_type(&[i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_ptr_atomic_cas_i64",
+        context
+            .bool_type()
+            .fn_type(&[i64t.into(), i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
+        "rnx_ptr_atomic_cas_i8",
+        context
+            .bool_type()
+            .fn_type(&[i64t.into(), i64t.into(), i64t.into()], false),
+        None,
+    );
+    module.add_function(
         "rnx_sync_channel_send",
         void_t.fn_type(&[i64t.into(), i64t.into()], false),
         None,
@@ -2683,6 +2727,14 @@ struct RuntimeSymbols<'a> {
     sync_atomic_set: FunctionValue<'a>,
     sync_atomic_fetch_add: FunctionValue<'a>,
     sync_atomic_cas: FunctionValue<'a>,
+    ptr_atomic_load_i64: FunctionValue<'a>,
+    ptr_atomic_store_i64: FunctionValue<'a>,
+    ptr_atomic_fetch_add_i64: FunctionValue<'a>,
+    ptr_atomic_cas_i64: FunctionValue<'a>,
+    ptr_atomic_load_i8: FunctionValue<'a>,
+    ptr_atomic_store_i8: FunctionValue<'a>,
+    ptr_atomic_fetch_add_i8: FunctionValue<'a>,
+    ptr_atomic_cas_i8: FunctionValue<'a>,
     sync_channel_send: FunctionValue<'a>,
     sync_channel_send_str: FunctionValue<'a>,
     sync_channel_send_obj: FunctionValue<'a>,
@@ -2976,6 +3028,14 @@ fn resolve_runtime_symbols<'a>(
     let sync_atomic_set = runtime_fn("rnx_sync_atomic_set")?;
     let sync_atomic_fetch_add = runtime_fn("rnx_sync_atomic_fetch_add")?;
     let sync_atomic_cas = runtime_fn("rnx_sync_atomic_cas")?;
+    let ptr_atomic_load_i64 = runtime_fn("rnx_ptr_atomic_load_i64")?;
+    let ptr_atomic_store_i64 = runtime_fn("rnx_ptr_atomic_store_i64")?;
+    let ptr_atomic_fetch_add_i64 = runtime_fn("rnx_ptr_atomic_fetch_add_i64")?;
+    let ptr_atomic_cas_i64 = runtime_fn("rnx_ptr_atomic_cas_i64")?;
+    let ptr_atomic_load_i8 = runtime_fn("rnx_ptr_atomic_load_i8")?;
+    let ptr_atomic_store_i8 = runtime_fn("rnx_ptr_atomic_store_i8")?;
+    let ptr_atomic_fetch_add_i8 = runtime_fn("rnx_ptr_atomic_fetch_add_i8")?;
+    let ptr_atomic_cas_i8 = runtime_fn("rnx_ptr_atomic_cas_i8")?;
     let sync_channel_send = runtime_fn("rnx_sync_channel_send")?;
     let sync_channel_send_str = runtime_fn("rnx_sync_channel_send_str")?;
     let sync_channel_send_obj = runtime_fn("rnx_sync_channel_send_obj")?;
@@ -3258,6 +3318,14 @@ fn resolve_runtime_symbols<'a>(
         sync_atomic_set,
         sync_atomic_fetch_add,
         sync_atomic_cas,
+        ptr_atomic_load_i64,
+        ptr_atomic_store_i64,
+        ptr_atomic_fetch_add_i64,
+        ptr_atomic_cas_i64,
+        ptr_atomic_load_i8,
+        ptr_atomic_store_i8,
+        ptr_atomic_fetch_add_i8,
+        ptr_atomic_cas_i8,
         sync_channel_send,
         sync_channel_send_str,
         sync_channel_send_obj,
@@ -3577,7 +3645,7 @@ fn lower_fn<'a>(
         map_values, gmap_new, gmap_free, gmap_set, gmap_get, gmap_has, gmap_delete, gmap_len,
         gmap_clear, gmap_keys, gmap_values, gmap_next_key, gmap_key_at, json_parse, json_parse_typed, json_stringify_into, json_stringify, json_unwrap,
         dns_lookup_start, dns_lookup_wait, dns_lookup_get, dns_lookup_error, sync_atomic_get, black_box, sync_atomic_set, sync_atomic_fetch_add,
-        sync_atomic_cas, sync_channel_send, sync_channel_send_str, sync_channel_send_obj, sync_channel_send_array, sync_channel_recv, sync_channel_try_recv, sync_channel_len,
+        sync_atomic_cas, ptr_atomic_load_i64, ptr_atomic_store_i64, ptr_atomic_fetch_add_i64, ptr_atomic_cas_i64, ptr_atomic_load_i8, ptr_atomic_store_i8, ptr_atomic_fetch_add_i8, ptr_atomic_cas_i8, sync_channel_send, sync_channel_send_str, sync_channel_send_obj, sync_channel_send_array, sync_channel_recv, sync_channel_try_recv, sync_channel_len,
         fs_pool_depth, sync_channel_drop, debug_live, defer_push, defer_pop, defer_len, any_tag, obj_class,
         error_set, error_take, error_class, error_unbox, error_str, error_release,
         note_type, type_name, typeof_any, io_pretty, note_array_kind, note_fields, note_enum, note_namespace,
@@ -3901,6 +3969,14 @@ fn lower_fn<'a>(
         sync_atomic_set,
         sync_atomic_fetch_add,
         sync_atomic_cas,
+        ptr_atomic_load_i64,
+        ptr_atomic_store_i64,
+        ptr_atomic_fetch_add_i64,
+        ptr_atomic_cas_i64,
+        ptr_atomic_load_i8,
+        ptr_atomic_store_i8,
+        ptr_atomic_fetch_add_i8,
+        ptr_atomic_cas_i8,
         sync_channel_send,
         sync_channel_send_str,
         sync_channel_send_obj,

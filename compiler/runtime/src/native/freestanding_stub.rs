@@ -730,6 +730,134 @@ pub unsafe extern "C" fn rnx_sync_atomic_fetch_add(id: i64, delta: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sync_atomic_cas(id: i64, expected: i64, new_val: i64) -> bool { false }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_load_i64(addr: i64) -> i64 {
+    #[cfg(target_has_atomic = "64")]
+    {
+        unsafe {
+            core::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+                .load(core::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        let _ = addr;
+        0
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_store_i64(addr: i64, val: i64) {
+    #[cfg(target_has_atomic = "64")]
+    unsafe {
+        core::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+            .store(val, core::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        let _ = (addr, val);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_fetch_add_i64(addr: i64, delta: i64) -> i64 {
+    #[cfg(target_has_atomic = "64")]
+    {
+        unsafe {
+            core::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+                .fetch_add(delta, core::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        let _ = (addr, delta);
+        0
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_cas_i64(addr: i64, expected: i64, new_val: i64) -> bool {
+    #[cfg(target_has_atomic = "64")]
+    {
+        unsafe {
+            core::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+                .compare_exchange(
+                    expected,
+                    new_val,
+                    core::sync::atomic::Ordering::SeqCst,
+                    core::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+        }
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        let _ = (addr, expected, new_val);
+        false
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_load_i8(addr: i64) -> i64 {
+    #[cfg(target_has_atomic = "8")]
+    {
+        unsafe {
+            let v = core::sync::atomic::AtomicI8::from_ptr(addr as *mut i8)
+                .load(core::sync::atomic::Ordering::SeqCst);
+            (v as u8) as i64
+        }
+    }
+    #[cfg(not(target_has_atomic = "8"))]
+    {
+        let _ = addr;
+        0
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_store_i8(addr: i64, val: i64) {
+    #[cfg(target_has_atomic = "8")]
+    unsafe {
+        core::sync::atomic::AtomicI8::from_ptr(addr as *mut i8)
+            .store(val as i8, core::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(target_has_atomic = "8"))]
+    {
+        let _ = (addr, val);
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_fetch_add_i8(addr: i64, delta: i64) -> i64 {
+    #[cfg(target_has_atomic = "8")]
+    {
+        unsafe {
+            let prev = core::sync::atomic::AtomicI8::from_ptr(addr as *mut i8)
+                .fetch_add(delta as i8, core::sync::atomic::Ordering::SeqCst);
+            (prev as u8) as i64
+        }
+    }
+    #[cfg(not(target_has_atomic = "8"))]
+    {
+        let _ = (addr, delta);
+        0
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_cas_i8(addr: i64, expected: i64, new_val: i64) -> bool {
+    #[cfg(target_has_atomic = "8")]
+    {
+        unsafe {
+            core::sync::atomic::AtomicI8::from_ptr(addr as *mut i8)
+                .compare_exchange(
+                    expected as i8,
+                    new_val as i8,
+                    core::sync::atomic::Ordering::SeqCst,
+                    core::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+        }
+    }
+    #[cfg(not(target_has_atomic = "8"))]
+    {
+        let _ = (addr, expected, new_val);
+        false
+    }
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sync_channel_send(id: i64, val: i64) {}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sync_channel_send_str(id: i64, ptr: *mut u8) {}

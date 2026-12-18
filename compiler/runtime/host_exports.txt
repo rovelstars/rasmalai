@@ -279,6 +279,14 @@ rnx_path_exists
 rnx_path_remove
 rnx_pool_new
 rnx_print_i64
+rnx_ptr_atomic_cas_i64
+rnx_ptr_atomic_cas_i8
+rnx_ptr_atomic_fetch_add_i64
+rnx_ptr_atomic_fetch_add_i8
+rnx_ptr_atomic_load_i64
+rnx_ptr_atomic_load_i8
+rnx_ptr_atomic_store_i64
+rnx_ptr_atomic_store_i8
 rnx_print_str
 rnx_print_val
 rnx_prng_next

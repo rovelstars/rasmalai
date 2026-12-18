@@ -96,6 +96,21 @@ rnx bindgen --header /usr/include/sqlite3.h --native-lib sqlite3 \
 
 A `Pointer<T>` is a raw 64-bit address (`Int`/`Float`/`Byte`/`Bool` pointees; `Byte` accesses are exactly one byte wide). Mint one from real memory with `Pointer.fromAddress<T>(addr)`, for example `buf.address()` on a `ByteBuffer`, which must outlive the pointer. Inside `unsafe`, `ptr.read()` loads `T`, `ptr.write(v)` stores it, `readVolatile`/`writeVolatile` mark the access volatile on every backend, and `*ptr` / `*ptr = v` sugar works the same. Pointer arithmetic is raw byte addition.
 
+On `Pointer<Int>` and `Pointer<Byte>`, four atomic operations work on the pointee directly. All of them are sequentially consistent, so a store by one thread is visible to the next load by any thread. `atomicLoad()` reads the value, `atomicStore(v)` replaces it, `atomicFetchAdd(delta)` adds `delta` and returns the value from before the add, and `atomicCas(expected, newVal)` stores `newVal` only if the current value equals `expected` and returns whether it swapped. A failed `atomicCas` leaves the value untouched. These operations exist only for `Int` and `Byte` pointees; using one on any other pointee is an `E108` error. Like every other pointer operation on this page, they require an `unsafe` block.
+
+```rnx
+import { ByteBuffer } from "@std/bytes";
+
+let buf = ByteBuffer.allocate(8);
+unsafe {
+    let p = Pointer.fromAddress<Int>(buf.address());
+    p.atomicStore(41);
+    println!(p.atomicFetchAdd(1), p.atomicLoad());
+    println!(p.atomicCas(42, 7), p.atomicLoad());
+    println!(p.atomicCas(42, 9), p.atomicLoad());
+}
+```
+
 Taking `&local` yields an opaque token, not a readable address: dereferencing it fails cleanly at runtime, and native backends reject `&local` at compile time. For real memory, use `fromAddress`.
 
 ## unsafe and pointer reference
@@ -107,6 +122,7 @@ Taking `&local` yields an opaque token, not a readable address: dereferencing it
 | pointer arithmetic | `ptr + n` (raw byte addition) | `E202` error |
 | load / store | `ptr.read()` / `ptr.write(v)` | `E202` error |
 | volatile access | `readVolatile` / `writeVolatile` | `E202` error; every backend issues a volatile access |
+| atomic access | `atomicLoad` / `atomicStore` / `atomicFetchAdd` / `atomicCas` | `E202` error; `Int` and `Byte` pointees only, other pointees are `E108` |
 | deref sugar | `*ptr` / `*ptr = v` | `E202` error |
 | mint from memory | `Pointer.fromAddress<T>(addr)` | `E202` error |
 

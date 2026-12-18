@@ -1018,8 +1018,109 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 span,
             ));
         }
+        if matches!(
+            field,
+            "atomicLoad" | "atomicStore" | "atomicFetchAdd" | "atomicCas"
+        ) && !matches!(pointee, LirType::I64 | LirType::I8)
+        {
+            return self.fail(self.err(
+                Code::E108,
+                format!("`{field}` needs a `Pointer<Int>` or `Pointer<Byte>` pointee"),
+                span,
+            ));
+        }
         let scalar = self.pointer_scalar(&LirType::Pointer(Arc::new(pointee)), span)?;
+        let atomic_arg = |this: &mut Self, idx: usize| -> Result<Local, Diagnostic> {
+            let (v, _) = args.view(idx).lower(this)?;
+            this.deny_tuple(v, "in a pointer atomic op", args.view(idx).span())?;
+            Ok(this.coerce_to_slot(v, &scalar, args.view(idx).span()))
+        };
         match field {
+            "atomicLoad" => {
+                if !args.is_empty() {
+                    return self.fail(self.err(
+                        Code::E108,
+                        "`atomicLoad` takes no args".to_string(),
+                        span,
+                    ));
+                }
+                let name = match &scalar {
+                    LirType::I64 => "__rnx_ptr_atomic_load_i64",
+                    _ => "__rnx_ptr_atomic_load_i8",
+                };
+                let dst = self.local(scalar.clone());
+                self.emit(Instr::Call(Box::new(CallData {
+                    span,
+                    dsts: vec![dst],
+                    err: None,
+                    target: CallTarget::Builtin(name.into()),
+                    args: vec![obj],
+                })));
+                Ok((dst, simple_of(&scalar)))
+            }
+            "atomicStore" => {
+                if args.len() != 1 {
+                    return self.fail(self.err(Code::E108, "`atomicStore` takes 1 arg", span));
+                }
+                let v = atomic_arg(self, 0)?;
+                let name = match &scalar {
+                    LirType::I64 => "__rnx_ptr_atomic_store_i64",
+                    _ => "__rnx_ptr_atomic_store_i8",
+                };
+                self.emit(Instr::Call(Box::new(CallData {
+                    span,
+                    dsts: vec![],
+                    err: None,
+                    target: CallTarget::Builtin(name.into()),
+                    args: vec![obj, v],
+                })));
+                let dst = self.local(LirType::Null);
+                self.emit(Instr::Const {
+                    span,
+                    dst,
+                    lit: Lit::Null,
+                });
+                Ok((dst, Simple::Other))
+            }
+            "atomicFetchAdd" => {
+                if args.len() != 1 {
+                    return self.fail(self.err(Code::E108, "`atomicFetchAdd` takes 1 arg", span));
+                }
+                let v = atomic_arg(self, 0)?;
+                let name = match &scalar {
+                    LirType::I64 => "__rnx_ptr_atomic_fetch_add_i64",
+                    _ => "__rnx_ptr_atomic_fetch_add_i8",
+                };
+                let dst = self.local(scalar.clone());
+                self.emit(Instr::Call(Box::new(CallData {
+                    span,
+                    dsts: vec![dst],
+                    err: None,
+                    target: CallTarget::Builtin(name.into()),
+                    args: vec![obj, v],
+                })));
+                Ok((dst, simple_of(&scalar)))
+            }
+            "atomicCas" => {
+                if args.len() != 2 {
+                    return self.fail(self.err(Code::E108, "`atomicCas` takes 2 args", span));
+                }
+                let expected = atomic_arg(self, 0)?;
+                let new_val = atomic_arg(self, 1)?;
+                let name = match &scalar {
+                    LirType::I64 => "__rnx_ptr_atomic_cas_i64",
+                    _ => "__rnx_ptr_atomic_cas_i8",
+                };
+                let dst = self.local(LirType::Bool);
+                self.emit(Instr::Call(Box::new(CallData {
+                    span,
+                    dsts: vec![dst],
+                    err: None,
+                    target: CallTarget::Builtin(name.into()),
+                    args: vec![obj, expected, new_val],
+                })));
+                Ok((dst, Simple::Other))
+            }
             "read" | "readVolatile" => {
                 if !args.is_empty() {
                     return self.fail(self.err(

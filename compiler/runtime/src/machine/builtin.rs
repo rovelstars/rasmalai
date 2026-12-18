@@ -480,6 +480,14 @@ enum BuiltinId {
     RnxSyncAtomicSet,
     RnxSyncAtomicFetchAdd,
     RnxSyncAtomicCas,
+    RnxPtrAtomicLoadI64,
+    RnxPtrAtomicStoreI64,
+    RnxPtrAtomicFetchAddI64,
+    RnxPtrAtomicCasI64,
+    RnxPtrAtomicLoadI8,
+    RnxPtrAtomicStoreI8,
+    RnxPtrAtomicFetchAddI8,
+    RnxPtrAtomicCasI8,
     RnxSyncChannelSend,
     RnxSyncChannelSendStr,
     RnxSyncChannelSendObj,
@@ -807,6 +815,14 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_sync_atomic_set", BuiltinId::RnxSyncAtomicSet),
     ("__rnx_sync_atomic_fetch_add", BuiltinId::RnxSyncAtomicFetchAdd),
     ("__rnx_sync_atomic_cas", BuiltinId::RnxSyncAtomicCas),
+    ("__rnx_ptr_atomic_load_i64", BuiltinId::RnxPtrAtomicLoadI64),
+    ("__rnx_ptr_atomic_store_i64", BuiltinId::RnxPtrAtomicStoreI64),
+    ("__rnx_ptr_atomic_fetch_add_i64", BuiltinId::RnxPtrAtomicFetchAddI64),
+    ("__rnx_ptr_atomic_cas_i64", BuiltinId::RnxPtrAtomicCasI64),
+    ("__rnx_ptr_atomic_load_i8", BuiltinId::RnxPtrAtomicLoadI8),
+    ("__rnx_ptr_atomic_store_i8", BuiltinId::RnxPtrAtomicStoreI8),
+    ("__rnx_ptr_atomic_fetch_add_i8", BuiltinId::RnxPtrAtomicFetchAddI8),
+    ("__rnx_ptr_atomic_cas_i8", BuiltinId::RnxPtrAtomicCasI8),
     ("__rnx_sync_channel_send", BuiltinId::RnxSyncChannelSend),
     ("__rnx_sync_channel_send_str", BuiltinId::RnxSyncChannelSendStr),
     ("__rnx_sync_channel_send_obj", BuiltinId::RnxSyncChannelSendObj),
@@ -905,6 +921,27 @@ static BUILTIN_TABLE: LazyLock<BuiltinTable> = LazyLock::new(|| {
 
 fn builtin_id(name: &str) -> Option<BuiltinId> {
     BUILTIN_TABLE.get(name)
+}
+
+fn ptr_addr(v: &Value) -> Result<i64, ExecError> {
+    match v {
+        Value::Pointer(a) | Value::Int(a) => Ok(*a),
+        Value::StackToken(_) => Err(ExecError::Fatal(
+            "cannot perform atomic op through a stack-local token; use `Pointer.fromAddress` with a real address"
+                .to_string(),
+        )),
+        o => Err(ExecError::Fatal(format!(
+            "pointer atomic op of {}",
+            o.display()
+        ))),
+    }
+}
+
+fn int_arg(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        _ => None,
+    }
 }
 
 fn math_builtin(name: &str, args: &[Value]) -> Result<Value, ExecError> {
@@ -2961,6 +2998,74 @@ impl<'a> Machine<'a> {
                 }
                 _ => Err(self.native_value_error(span)),
             },
+            Some(BuiltinId::RnxPtrAtomicLoadI64) => match args.as_slice() {
+                [a] => Ok(Value::Int(unsafe {
+                    crate::native::rnx_ptr_atomic_load_i64(ptr_addr(a)?)
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxPtrAtomicStoreI64) => match args.as_slice() {
+                [a, v] => match int_arg(v) {
+                    Some(v) => {
+                        unsafe { crate::native::rnx_ptr_atomic_store_i64(ptr_addr(a)?, v) };
+                        Ok(Value::Null)
+                    }
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxPtrAtomicFetchAddI64) => match args.as_slice() {
+                [a, v] => match int_arg(v) {
+                    Some(d) => Ok(Value::Int(unsafe {
+                        crate::native::rnx_ptr_atomic_fetch_add_i64(ptr_addr(a)?, d)
+                    })),
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxPtrAtomicCasI64) => match args.as_slice() {
+                [a, e, n] => match (int_arg(e), int_arg(n)) {
+                    (Some(e), Some(n)) => Ok(Value::Bool(unsafe {
+                        crate::native::rnx_ptr_atomic_cas_i64(ptr_addr(a)?, e, n)
+                    })),
+                    _ => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxPtrAtomicLoadI8) => match args.as_slice() {
+                [a] => Ok(Value::Int(unsafe {
+                    crate::native::rnx_ptr_atomic_load_i8(ptr_addr(a)?)
+                })),
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxPtrAtomicStoreI8) => match args.as_slice() {
+                [a, v] => match int_arg(v) {
+                    Some(v) => {
+                        unsafe { crate::native::rnx_ptr_atomic_store_i8(ptr_addr(a)?, v) };
+                        Ok(Value::Null)
+                    }
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxPtrAtomicFetchAddI8) => match args.as_slice() {
+                [a, v] => match int_arg(v) {
+                    Some(d) => Ok(Value::Int(unsafe {
+                        crate::native::rnx_ptr_atomic_fetch_add_i8(ptr_addr(a)?, d)
+                    })),
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxPtrAtomicCasI8) => match args.as_slice() {
+                [a, e, n] => match (int_arg(e), int_arg(n)) {
+                    (Some(e), Some(n)) => Ok(Value::Bool(unsafe {
+                        crate::native::rnx_ptr_atomic_cas_i8(ptr_addr(a)?, e, n)
+                    })),
+                    _ => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
             Some(BuiltinId::RnxSyncChannelSend) => match args.as_slice() {
                 [Value::Int(id), v] => {
                     crate::ichan::send(*id, v.clone(), self.heaps());
@@ -3550,7 +3655,7 @@ mod tests {
 
     #[test]
     fn builtin_table_resolves_every_builtin_name() {
-        assert_eq!(BUILTIN_NAMES.len(), 324);
+        assert_eq!(BUILTIN_NAMES.len(), 332);
         for (name, id) in BUILTIN_NAMES {
             assert_eq!(builtin_id(name), Some(*id), "builtin {name}");
             assert_eq!(

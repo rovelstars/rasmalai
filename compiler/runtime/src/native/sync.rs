@@ -237,6 +237,84 @@ pub unsafe extern "C" fn rnx_sync_atomic_cas(id: i64, expected: i64, new_val: i6
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_load_i64(addr: i64) -> i64 {
+    unsafe {
+        std::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_store_i64(addr: i64, val: i64) {
+    unsafe {
+        std::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+            .store(val, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_fetch_add_i64(addr: i64, delta: i64) -> i64 {
+    unsafe {
+        std::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+            .fetch_add(delta, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_cas_i64(addr: i64, expected: i64, new_val: i64) -> bool {
+    unsafe {
+        std::sync::atomic::AtomicI64::from_ptr(addr as *mut i64)
+            .compare_exchange(
+                expected,
+                new_val,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_load_i8(addr: i64) -> i64 {
+    unsafe {
+        let v = std::sync::atomic::AtomicI8::from_ptr(addr as *mut i8)
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (v as u8) as i64
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_store_i8(addr: i64, val: i64) {
+    unsafe {
+        std::sync::atomic::AtomicI8::from_ptr(addr as *mut i8)
+            .store(val as i8, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_fetch_add_i8(addr: i64, delta: i64) -> i64 {
+    unsafe {
+        let prev = std::sync::atomic::AtomicI8::from_ptr(addr as *mut i8)
+            .fetch_add(delta as i8, std::sync::atomic::Ordering::SeqCst);
+        (prev as u8) as i64
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_ptr_atomic_cas_i8(addr: i64, expected: i64, new_val: i64) -> bool {
+    unsafe {
+        std::sync::atomic::AtomicI8::from_ptr(addr as *mut i8)
+            .compare_exchange(
+                expected as i8,
+                new_val as i8,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_sync_channel_send(id: i64, val: i64) {
     unsafe { rnx_any_retain(val as u64) };
     let ch = sync_channel(id);

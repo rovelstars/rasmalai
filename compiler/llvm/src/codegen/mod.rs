@@ -1311,6 +1311,38 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_sync_atomic_cas as *const () as usize,
             ),
             (
+                "rnx_ptr_atomic_load_i64",
+                runtime::native::rnx_ptr_atomic_load_i64 as *const () as usize,
+            ),
+            (
+                "rnx_ptr_atomic_store_i64",
+                runtime::native::rnx_ptr_atomic_store_i64 as *const () as usize,
+            ),
+            (
+                "rnx_ptr_atomic_fetch_add_i64",
+                runtime::native::rnx_ptr_atomic_fetch_add_i64 as *const () as usize,
+            ),
+            (
+                "rnx_ptr_atomic_cas_i64",
+                runtime::native::rnx_ptr_atomic_cas_i64 as *const () as usize,
+            ),
+            (
+                "rnx_ptr_atomic_load_i8",
+                runtime::native::rnx_ptr_atomic_load_i8 as *const () as usize,
+            ),
+            (
+                "rnx_ptr_atomic_store_i8",
+                runtime::native::rnx_ptr_atomic_store_i8 as *const () as usize,
+            ),
+            (
+                "rnx_ptr_atomic_fetch_add_i8",
+                runtime::native::rnx_ptr_atomic_fetch_add_i8 as *const () as usize,
+            ),
+            (
+                "rnx_ptr_atomic_cas_i8",
+                runtime::native::rnx_ptr_atomic_cas_i8 as *const () as usize,
+            ),
+            (
                 "rnx_sync_channel_send",
                 runtime::native::rnx_sync_channel_send as *const () as usize,
             ),
@@ -1985,6 +2017,14 @@ const RT_READWRITE_NOFREE: &[&str] = &[
     "rnx_sync_atomic_set",
     "rnx_sync_atomic_fetch_add",
     "rnx_sync_atomic_cas",
+    "rnx_ptr_atomic_load_i64",
+    "rnx_ptr_atomic_store_i64",
+    "rnx_ptr_atomic_fetch_add_i64",
+    "rnx_ptr_atomic_cas_i64",
+    "rnx_ptr_atomic_load_i8",
+    "rnx_ptr_atomic_store_i8",
+    "rnx_ptr_atomic_fetch_add_i8",
+    "rnx_ptr_atomic_cas_i8",
     "rnx_defer_len",
     "rnx_defer_push",
     "rnx_defer_pop",
