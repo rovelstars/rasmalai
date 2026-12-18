@@ -382,6 +382,8 @@ pub fn explain(code: &str) -> Option<(String, String)> {
         Code::W204 => "replace `pub`/`public` with `export`",
         Code::W205 => "declare entries.cabi and move the surface there",
         Code::W206 => "declare entries.cabi to pin the C surface",
+        Code::W207 => "follow the deprecation message and migrate to the replacement",
+        Code::W208 => "assign, return, or otherwise use the result",
         Code::W108 => "make one side `GenRef` or add `#[Allow(CyclicReference)]`",
         Code::W109 => "set the field to `null` in `deinit` or a `clear*`/`close*`/`reset*` method",
         Code::W110 => "open the `.unsupported.md` files named in the warning and adjust or remove the listed Rust items",

@@ -138,6 +138,71 @@ fn Main(): Int {
 
 `rnx check` folds literals and arithmetic over literals. A call to a `#[CompTime]` function folds too, but only where the command has a build-time runner: `rnx build` and `rnx run` do, while `rnx check` does not execute code.
 
+## Target attributes and target facts
+
+`Target` names facts about the build target: `arch` and `os` (the `Arch` and `OS` enums), `pointerBits`, `level`, `isX86_64`, `isAarch64`, `isTest`, and `hasThreads`. These are comptime facts, not fields you can read at runtime. The compiler rewrites a live `Target.arch` read to the matching enum member, such as `Arch.X86_64`, and replaces the other facts with their values before it checks your code. `CPU.tier()` is different: it is a runtime call that returns 0 to 3 for the machine the program runs on (0 baseline, 1 is the x86-64-v2 class, 2 is v3, and 3 is v4; on AArch64, 1 means SVE is present). A freestanding program gets 0 today, and that is temporary.
+
+`#[Target(predicate)]` keeps a declaration only when the predicate holds for the active target. A declaration whose predicate is false is removed before typechecking, so its body is not checked against APIs the target lacks. Inside a predicate, `.X86_64` means the `Arch` member and `.macOS` means the `OS` member:
+
+```rnx
+#[Target(arch == .X86_64)]
+fn blockSize(): Int {
+  return 64
+}
+```
+
+A `switch` on `Target.arch` or `Target.os` works inline. The compiler keeps the one matching case and removes the rest before typechecking, so a case can call target-specific code safely:
+
+```rnx
+fn blockSize(): Int {
+  switch Target.arch {
+    case .X86_64: return 64;
+    case .Aarch64: return 64;
+    default: return 16;
+  }
+}
+```
+
+## Deprecated and MustUse
+
+`#[Deprecated("message")]` marks a declaration as deprecated. Each use warns with your message and the place where the name was used. The build still succeeds:
+
+```rnx
+#[Deprecated("use blockSize instead")]
+fn oldBlockSize(): Int {
+  return 64
+}
+
+fn Main(): Int {
+  println!(oldBlockSize());
+  return 0;
+}
+```
+
+`#[MustUse]` on a function means the caller should use the return value. Throwing the result away warns at the call site; assigning it does not:
+
+```rnx
+#[MustUse]
+fn scaled(x: Int): Int {
+  return x * 2
+}
+
+fn Main(): Int {
+  let y = scaled(21);
+  println!(y);
+  return 0;
+}
+```
+
+## EmbedString!
+
+`EmbedString!("path")` reads a text file at build time and inserts its contents as a string literal. It follows the same path rules as `EmbedBytes!`: the path is crate-relative, absolute paths and `..` are rejected, and a missing file fails the build.
+
+<!-- rnx-example: host-example EmbedString! reads assets/message.txt at build time; that asset is not in the standalone checker project -->
+```rnx
+let banner = EmbedString!("assets/message.txt");
+```
+
 ## User-defined derives
 
 A derive name other than `Clone` or `Debug` resolves to a crate-local `#[CompTime]` function. It receives the type info as an array of strings (the type name first, then one `field:Type` entry per field, sorted) and returns an array of method source strings, which are parsed, hygiene-renamed, and attached to the type:

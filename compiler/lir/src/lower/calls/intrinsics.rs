@@ -2236,6 +2236,28 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         });
         Ok((dst, Simple::Other))
     }
+    pub(super) fn lower_cpu(
+        &mut self,
+        field: &str,
+        args: &impl ArgList<'ast>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        if field != "tier" {
+            return self.fail(self.err(Code::E108, format!("unknown `CPU.{field}`"), span));
+        }
+        if !args.is_empty() {
+            return self.fail(self.err(Code::E108, "`CPU.tier` takes no args", span));
+        }
+        let dst = self.local(LirType::I64);
+        self.emit(Instr::Call(Box::new(CallData {
+            span,
+            dsts: vec![dst],
+            err: None,
+            target: CallTarget::Builtin("__rnx_cpu_tier".into()),
+            args: vec![],
+        })));
+        Ok((dst, Simple::Int))
+    }
     pub(super) fn pool_task_target(
         &mut self,
         arg: ArgView<'ast>,

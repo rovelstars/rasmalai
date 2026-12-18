@@ -53,6 +53,22 @@ impl ExpandSession {
             run(&mut self.opts)
         }
     }
+
+    pub fn strip_target(
+        &mut self,
+        module: &mut frontend::ast::Module,
+        profiler: Option<&mut frontend::profiler::PassProfiler>,
+    ) -> Vec<Diagnostic> {
+        let facts = frontend::macros::TargetFacts::current();
+        if let Some(p) = profiler {
+            p.start("target_strip");
+            let out = frontend::macros::strip_target(module, &facts);
+            p.stop();
+            out
+        } else {
+            frontend::macros::strip_target(module, &facts)
+        }
+    }
 }
 
 fn reborrow<'a, 'b>(
@@ -73,6 +89,10 @@ pub fn expand_all(
         return diags;
     }
     diags.extend(session.expand_comptime(module, reborrow(profiler.as_mut())));
+    if diags.iter().any(|d| !d.code.is_warning()) {
+        return diags;
+    }
+    diags.extend(session.strip_target(module, reborrow(profiler.as_mut())));
     diags
 }
 

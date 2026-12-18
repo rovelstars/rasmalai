@@ -2696,11 +2696,13 @@ pub(super) fn lower_calls(
                     || &**n == "__rnx_process_all_env_count"
                     || &**n == "__rnx_os_cpu_count"
                     || &**n == "__rnx_os_uptime"
+                    || &**n == "__rnx_cpu_tier"
                 {
                     let callee = match &**n {
                         "__rnx_process_pid" => cx.proc_pid,
                         "__rnx_process_all_env_count" => cx.proc_all_env_count,
                         "__rnx_os_cpu_count" => cx.os_cpu_count,
+                        "__rnx_cpu_tier" => cx.cpu_tier,
                         _ => cx.os_uptime,
                     };
                     let site = cx.builder.build_call(callee, &[], "").map_err(err)?;

@@ -28,6 +28,8 @@ fn check_parsed_module(
     path: Option<&Path>,
 ) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
     let mut diags = module.warnings.to_vec();
+    let facts = crate::macros::TargetFacts::current();
+    diags.extend(crate::macros::strip_target(module, &facts));
     diags.extend(desugar(module));
     diags.extend(semantic::check(module));
     let allowed = path.is_some_and(crate::security::runtime_import_allowed);
@@ -116,6 +118,8 @@ pub fn check_source_at(
         Err(e) => return Err(vec![e]),
     };
     let mut diags = module.warnings.to_vec();
+    let facts = crate::macros::TargetFacts::current();
+    diags.extend(crate::macros::strip_target(&mut module, &facts));
     diags.extend(desugar(&mut module));
     diags.extend(semantic::check(&module));
     let allowed = path.is_some_and(crate::security::runtime_import_allowed);
@@ -281,6 +285,10 @@ fn check_package_inner(
         };
     }
     diags.extend(crate::macros::expand_comptime(&mut module, &mut opts, None));
+    if diags.iter().all(|d| d.code.is_warning()) {
+        let facts = crate::macros::TargetFacts::current();
+        diags.extend(crate::macros::strip_target(&mut module, &facts));
+    }
     diags.extend(surface_diags);
     diags.extend(crate::desugar::desugar_with_files(&mut module, &files));
     diags.extend(semantic::check_with_files_surface_misuse(

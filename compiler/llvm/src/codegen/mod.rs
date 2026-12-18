@@ -1171,6 +1171,10 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_os_uptime as *const () as usize,
             ),
             (
+                "rnx_cpu_tier",
+                runtime::native::rnx_cpu_tier as *const () as usize,
+            ),
+            (
                 "rnx_map_new",
                 runtime::native::rnx_map_new as *const () as usize,
             ),

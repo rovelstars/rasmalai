@@ -1245,6 +1245,7 @@ pub(super) fn build_module_subset<'ctx>(
     module.add_function("rnx_os_homedir", ptr_t.fn_type(&[], false), None);
     module.add_function("rnx_os_cpu_count", i64t.fn_type(&[], false), None);
     module.add_function("rnx_os_uptime", i64t.fn_type(&[], false), None);
+    module.add_function("rnx_cpu_tier", i64t.fn_type(&[], false), None);
     module.add_function("rnx_map_new", ptr_t.fn_type(&[], false), None);
     module.add_function(
         "rnx_map_set",
@@ -1939,11 +1940,15 @@ pub(super) fn build_module_subset<'ctx>(
             let tier_fn = match tier_decl {
                 Some(decl) => decl,
                 None => {
-                    let decl = module.add_function(
-                        "rnx_cpu_tier",
-                        context.i64_type().fn_type(&[], false),
-                        None,
-                    );
+                    let decl = module
+                        .get_function("rnx_cpu_tier")
+                        .unwrap_or_else(|| {
+                            module.add_function(
+                                "rnx_cpu_tier",
+                                context.i64_type().fn_type(&[], false),
+                                None,
+                            )
+                        });
                     tier_decl = Some(decl);
                     decl
                 }
@@ -2234,7 +2239,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(
@@ -2727,6 +2732,7 @@ struct RuntimeSymbols<'a> {
     os_homedir: FunctionValue<'a>,
     os_cpu_count: FunctionValue<'a>,
     os_uptime: FunctionValue<'a>,
+    cpu_tier: FunctionValue<'a>,
     map_new: FunctionValue<'a>,
     map_set: FunctionValue<'a>,
     map_get: FunctionValue<'a>,
@@ -3032,6 +3038,7 @@ fn resolve_runtime_symbols<'a>(
     let os_homedir = runtime_fn("rnx_os_homedir")?;
     let os_cpu_count = runtime_fn("rnx_os_cpu_count")?;
     let os_uptime = runtime_fn("rnx_os_uptime")?;
+    let cpu_tier = runtime_fn("rnx_cpu_tier")?;
     let map_new = runtime_fn("rnx_map_new")?;
     let map_set = runtime_fn("rnx_map_set")?;
     let map_get = runtime_fn("rnx_map_get")?;
@@ -3326,6 +3333,7 @@ fn resolve_runtime_symbols<'a>(
         os_homedir,
         os_cpu_count,
         os_uptime,
+        cpu_tier,
         map_new,
         map_set,
         map_get,
@@ -3684,7 +3692,7 @@ fn lower_fn<'a>(
         tls_handshake_wait, tls_recv_wait, tls_send_wait, tls_recv_get, tls_error_text, tls_close, proc_pid, proc_remove_env,
         proc_all_env_count, proc_all_env_get, proc_chdir, proc_spawn, proc_run, proc_pid_of, proc_write_stdin, proc_read_stdout,
         proc_read_stderr, proc_close_stdin, proc_wait, proc_try_wait, proc_kill, proc_take_stdout, proc_take_stderr, proc_exit_code,
-        proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime,
+        proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime, cpu_tier,
         map_new, map_set, map_get, map_has, map_delete, map_len, map_clear, map_keys,
         map_values, gmap_new, gmap_free, gmap_set, gmap_get, gmap_has, gmap_delete, gmap_len,
         gmap_clear, gmap_keys, gmap_values, gmap_next_key, gmap_key_at, json_parse, json_parse_typed, json_stringify_into, json_stringify, json_unwrap,
@@ -3981,6 +3989,7 @@ fn lower_fn<'a>(
         os_homedir,
         os_cpu_count,
         os_uptime,
+        cpu_tier,
         math_sqrt,
         math_sin,
         math_cos,

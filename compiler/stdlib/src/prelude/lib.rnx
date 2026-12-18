@@ -2,8 +2,9 @@
 //!
 //! Foundation declarations come from `@std/foundation` and are re-exported
 //! here, so `Int`, `Float`, `FastFloat`, `Bool`, `String`, `Char`, `Array`,
-//! `Map`, `Set`, `Error`, `Any`, `Void`, `GenRef`, `Result`, `Iterator`,
-//! `Iterable`, and `ArrayIter` stay ambient. An explicit declaration or an
+//! `Map`, `Set`, `Error`, `Any`, `Void`, `GenRef`, `Arch`, `OS`, `CPU`,
+//! `Target`, `Result`, `Iterator`, `Iterable`, and `ArrayIter` stay
+//! ambient. An explicit declaration or an
 //! import always shadows a prelude name.
 //!
 //! `Date`, `Promise`, `PromiseWithResolvers`, `PromiseResult`, and `RnxHost`
@@ -36,7 +37,11 @@ export {
     Result,
     Iterator,
     Iterable,
-    ArrayIter
+    ArrayIter,
+    Arch,
+    OS,
+    CPU,
+    Target
 } from "@std/foundation";
 export { Date } from "@std/time";
 export {

@@ -203,6 +203,7 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_condvar_wait", "sync", &["Int", "Int"], "Void", &[]),
     d("__rnx_condvar_wait_timeout", "sync", &["Int", "Int", "Int"], "Bool", &[]),
     d("__rnx_crypto_random_u64", "random", &[], "Int", &[Sink::Random]),
+    d("__rnx_cpu_tier", "core", &[], "Int", &[]),
     d("__rnx_debug_live_count", "testing", &[], "Int", &[]),
     d("__rnx_dns_lookup_error", "net", &["Int"], "String", &[]),
     d("__rnx_dns_lookup_get", "net", &["Int"], "String", &[]),

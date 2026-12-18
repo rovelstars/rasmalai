@@ -155,6 +155,21 @@ impl<'a> ScopeCheck<'a> {
     }
 
     pub(super) fn deny_removed_ty(&mut self, t: &Type, span: Span) {
+        if let Some(last) = t.path.last() {
+            let short = crate::prelude::short_name(last);
+            let msg = if t.path.len() > 1 {
+                let joined = t.path.iter().map(|s| &**s).collect::<Vec<_>>().join(".");
+                self.deprecated_types
+                    .get(joined.as_str())
+                    .cloned()
+                    .or_else(|| self.deprecated_types.get(short).cloned())
+            } else {
+                self.deprecated_types.get(short).cloned()
+            };
+            if let Some(msg) = msg {
+                self.deprecated_diag(short, &msg, span);
+            }
+        }
         if let Some(head) = t.path.first() {
             if &**head == "Option" && !self.shadowed(head) {
                 self.diags.push(
@@ -585,6 +600,113 @@ impl<'a> ScopeCheck<'a> {
         }
     }
 
+    fn check_cpu_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        if method != "tier" {
+            self.diags.push(
+                Diagnostic::new(Code::E108, format!("unknown static `CPU.{method}`"))
+                    .with_span(self.span(span)),
+            );
+            return;
+        }
+        if !args.is_empty() {
+            self.diags.push(
+                Diagnostic::new(Code::E108, "`CPU.tier` takes 0 args")
+                    .with_span(self.span(span)),
+            );
+        }
+    }
+
+    fn deprecated_diag(&mut self, display: &str, msg: &str, span: Span) {
+        let message = if msg.is_empty() {
+            format!("`{display}` is deprecated")
+        } else {
+            format!("`{display}` is deprecated: {msg}")
+        };
+        self.diags.push(
+            Diagnostic::new(Code::W207, message).with_span(self.span(span)),
+        );
+    }
+
+    fn check_deprecated_fn(&mut self, name: &str, span: Span) {
+        if let Some(msg) = self.deprecated_fns.get(name).cloned() {
+            self.deprecated_diag(name, &msg, span);
+        }
+    }
+
+    fn check_deprecated_type(&mut self, name: &str, span: Span) {
+        let short = crate::prelude::short_name(name);
+        let msg = self
+            .deprecated_types
+            .get(name)
+            .cloned()
+            .or_else(|| self.deprecated_types.get(short).cloned());
+        if let Some(msg) = msg {
+            self.deprecated_diag(short, &msg, span);
+        }
+    }
+
+    fn check_deprecated_member(&mut self, ty: &str, member: &str, span: Span) {
+        let key = format!("{ty}.{member}");
+        let msg = self
+            .deprecated_methods
+            .get(&key)
+            .cloned()
+            .or_else(|| self.deprecated_fields.get(&key).cloned());
+        if let Some(msg) = msg {
+            self.deprecated_diag(&key, &msg, span);
+        }
+    }
+
+    fn check_deprecated_member_ref(&mut self, base: &Expr, member: &str, span: Span) {
+        if let Some(ty) = self.member_receiver_ty(base) {
+            let short = crate::prelude::short_name(&ty);
+            self.check_deprecated_member(short, member, span);
+            return;
+        }
+        if let Expr::Ident(root) = base {
+            if !self.shadowed_local(root) {
+                let short = crate::prelude::short_name(root);
+                self.check_deprecated_member(short, member, span);
+            }
+        }
+    }
+
+    fn check_must_use_call(&mut self, callee: &Expr, span: Span) {
+        let display = match callee {
+            Expr::Ident(n) => {
+                if self.shadowed_local(n) || !self.must_use_fns.contains(&**n) {
+                    return;
+                }
+                n.to_string()
+            }
+            Expr::Member { base, field } => {
+                let ty = match &base.node {
+                    Expr::Ident(root) if !self.shadowed_local(root) => {
+                        crate::prelude::short_name(root).to_string()
+                    }
+                    _ => match self.member_receiver_ty(&base.node) {
+                        Some(t) => crate::prelude::short_name(&t).to_string(),
+                        None => return,
+                    },
+                };
+                let key = format!("{ty}.{field}");
+                if !self.must_use_methods.contains(&key) && !self.must_use_fns.contains(key.as_str()) {
+                    return;
+                }
+                key
+            }
+            _ => return,
+        };
+        self.diags.push(
+            Diagnostic::new(
+                Code::W208,
+                format!("result of `{display}` is unused; `{display}` is marked #[MustUse]"),
+            )
+            .with_span(self.span(span))
+            .with_hint("assign, return, or otherwise use the result"),
+        );
+    }
+
     fn check_closure_arg(&mut self, base: &str, method: &str, args: &[CallArg], span: Span, expect_bool: bool) {
         let _ = span;
         match &args[0].value.node {
@@ -638,6 +760,12 @@ impl<'a> ScopeCheck<'a> {
                 );
             }
             return;
+        }
+        if !self.shadowed_local(name) {
+            self.check_deprecated_fn(name, span);
+            if starts_uppercase(name) {
+                self.check_deprecated_type(name, span);
+            }
         }
         // UpperCamel names are types from the prelude or sibling modules;
         // single-file checks cannot resolve sibling modules, so only
@@ -1141,6 +1269,12 @@ impl<'a> ScopeCheck<'a> {
                         } else if !self.use_name(n) {
                             self.err_undefined(n, callee.span);
                         }
+                        if !self.shadowed_local(n) {
+                            self.check_deprecated_fn(n, callee.span);
+                            if starts_uppercase(n) {
+                                self.check_deprecated_type(n, callee.span);
+                            }
+                        }
                         if self.classes.contains(&**n) && !self.structs.contains(&**n) && !self.shadowed_local(n) {
                             let short = crate::prelude::short_name(n);
                             let primitive_stub = n.starts_with("std.prelude.")
@@ -1208,6 +1342,9 @@ impl<'a> ScopeCheck<'a> {
                             {
                                 self.check_float_static(field, args, callee.span);
                             }
+                            if &**root == "CPU" || root.ends_with(".CPU") {
+                                self.check_cpu_static(field, args, callee.span);
+                            }
                             if crate::prelude::short_name(root) == "Pattern"
                                 && matches!(&**field, "compile" | "tryCompile")
                                 && !self.shadowed_local(root)
@@ -1216,6 +1353,7 @@ impl<'a> ScopeCheck<'a> {
                                 self.check_regex_literal(&first.value);
                             }
                         }
+                        self.check_deprecated_member_ref(&base.node, field, callee.span);
                         if let Some(base_ty) = self.member_receiver_ty(&base.node) {
                             let short = crate::prelude::short_name(&base_ty);
                             if short == "String"
@@ -1294,6 +1432,9 @@ impl<'a> ScopeCheck<'a> {
                 if starts_uppercase(target) {
                     self.use_name(target);
                 }
+                if !self.shadowed_local(target) {
+                    self.check_deprecated_type(target, e.span);
+                }
                 self.check_ctor_arity(target, args, e.span);
                 let short = crate::prelude::short_name(target);
                 self.walk_args_with(
@@ -1339,6 +1480,7 @@ impl<'a> ScopeCheck<'a> {
                     return;
                 }
                 self.walk_expr(base);
+                self.check_deprecated_member_ref(&base.node, field, e.span);
                 if &**field == "length" || &**field == "len" {
                     if let Some(base_ty) = self.infer(&base.node) {
                         let short = crate::prelude::short_name(&base_ty);
@@ -1354,8 +1496,9 @@ impl<'a> ScopeCheck<'a> {
                 self.walk_expr(lhs);
                 self.walk_expr(rhs);
             }
-            Expr::OptChain { base, .. } => {
+            Expr::OptChain { base, field } => {
                 self.walk_expr(base);
+                self.check_deprecated_member_ref(&base.node, field, e.span);
             }
             Expr::OptCall { base, field, args } => {
                 if &**field == "poll" {
@@ -1366,6 +1509,7 @@ impl<'a> ScopeCheck<'a> {
                     return;
                 }
                 self.walk_expr(base);
+                self.check_deprecated_member_ref(&base.node, field, e.span);
                 let mut oparams: Option<Vec<Option<String>>> = None;
                 if let Some(base_ty) = self.member_receiver_ty(&base.node) {
                     let short = crate::prelude::short_name(&base_ty);
@@ -1706,7 +1850,12 @@ impl<'a> ScopeCheck<'a> {
                     }
                 }
             }
-            Stmt::Expr(e) => self.walk_expr(e),
+            Stmt::Expr(e) => {
+                if let Expr::Call { callee, .. } = &e.node {
+                    self.check_must_use_call(&callee.node, e.span);
+                }
+                self.walk_expr(e);
+            }
             Stmt::If { cond, then, otherwise } => {
                 match cond {
                     IfCond::Expr(e) => {

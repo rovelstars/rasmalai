@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) fn run_test(filter: Option<String>, package: Option<String>, opt_level: String, backend: String, exact: bool, nocapture: bool, jobs: Option<usize>, memory_cap: Option<u64>, verbose: bool, quiet: bool, no_color: bool) {
+            frontend::macros::set_test_mode(true);
             let opt_level = parse_opt_level(&opt_level);
             let backend = match backend.as_str() {
                 "interpreter" => cli::TestBackend::Interpreter,

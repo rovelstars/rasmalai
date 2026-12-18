@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const FUEL_STEPS: u64 = 1_000_000;
 pub const CALL_DEPTH_MAX: u32 = 64;
@@ -28,6 +28,16 @@ pub fn note_comptime_run() {
 
 pub fn reset_comptime_runs() {
     COMPTIME_RUNS.store(0, Ordering::SeqCst);
+}
+
+static IS_TEST_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_test_mode(on: bool) {
+    IS_TEST_MODE.store(on, Ordering::SeqCst);
+}
+
+pub fn test_mode() -> bool {
+    IS_TEST_MODE.load(Ordering::SeqCst)
 }
 
 pub fn content_hash(bytes: &[u8]) -> String {
@@ -193,10 +203,13 @@ const KNOWN_ATTRS: &[&str] = &[
     "Macro",
     "Monomorph",
     "RustSpecialization",
+    "Target",
+    "Deprecated",
+    "MustUse",
 ];
 
 pub fn is_syntax_macro(name: &str) -> bool {
-    matches!(name, "vec" | "EmbedBytes")
+    matches!(name, "vec" | "EmbedBytes" | "EmbedString")
 }
 
 #[derive(Clone, Copy)]
@@ -779,6 +792,10 @@ pub fn expand_module(module: &mut A::Module, base_dir: PathBuf) -> Vec<Diagnosti
         return diags;
     }
     diags.extend(expand_comptime(module, &mut opts, None));
+    if diags.iter().all(|d| d.code.is_warning()) {
+        let facts = TargetFacts::current();
+        diags.extend(strip_target(module, &facts));
+    }
     diags
 }
 
@@ -1431,31 +1448,31 @@ fn expand_builtin_a(
             );
             Ok(Some(expanded))
         }
-        "EmbedBytes" => {
+        "EmbedBytes" | "EmbedString" => {
             if args.len() != 1 {
                 return Err(Diagnostic::new(
                     Code::E122,
-                    "`EmbedBytes!` takes exactly one path literal",
+                    format!("`{name}!` takes exactly one path literal"),
                 )
                 .with_span(use_span)
-                .with_hint("example: EmbedBytes!(\"assets/icon.bin\")"));
+                .with_hint(format!("example: {name}!(\"assets/icon.bin\")")));
             }
             let path_text = match as_str_lit(&args[0].node) {
                 Some(s) => s,
                 None => {
                     return Err(Diagnostic::new(
                         Code::E122,
-                        "`EmbedBytes!` path must be a string literal",
+                        format!("`{name}!` path must be a string literal"),
                     )
                     .with_span(args[0].span)
-                    .with_hint("file bytes enter only through a literal path"));
+                    .with_hint("file contents enter only through a literal path"));
                 }
             };
             let rel = std::path::Path::new(&path_text);
             if rel.is_absolute() {
                 return Err(Diagnostic::new(
                     Code::E122,
-                    "`EmbedBytes!` rejects absolute paths",
+                    format!("`{name}!` rejects absolute paths"),
                 )
                 .with_span(args[0].span)
                 .with_hint("use a crate-relative path"));
@@ -1463,7 +1480,7 @@ fn expand_builtin_a(
             if path_text.contains("..") {
                 return Err(Diagnostic::new(
                     Code::E122,
-                    "`EmbedBytes!` rejects parent escapes",
+                    format!("`{name}!` rejects parent escapes"),
                 )
                 .with_span(args[0].span)
                 .with_hint("keep embedded files inside the crate directory"));
@@ -1472,7 +1489,7 @@ fn expand_builtin_a(
             let bytes = std::fs::read(&joined).map_err(|_| {
                 Diagnostic::new(
                     Code::E122,
-                    format!("`EmbedBytes!` cannot read `{path_text}`"),
+                    format!("`{name}!` cannot read `{path_text}`"),
                 )
                 .with_span(args[0].span)
                 .with_hint("the file must exist at build time")
@@ -1482,7 +1499,19 @@ fn expand_builtin_a(
             if let Some(hit) = opts.cache_get(&key).cloned() {
                 return Ok(Some(hit.expr));
             }
-            let expanded = A::Expr::Bytes(bytes);
+            let expanded = if name == "EmbedString" {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    Diagnostic::new(
+                        Code::E122,
+                        format!("`EmbedString!` file `{path_text}` is not valid UTF-8"),
+                    )
+                    .with_span(args[0].span)
+                    .with_hint("EmbedString! embeds text; use EmbedBytes! for binary files")
+                })?;
+                str_lit(&text, use_span).node
+            } else {
+                A::Expr::Bytes(bytes)
+            };
             opts.cache_insert(
                 key,
                 CachedExpansion { expr: expanded.clone(), span: use_span },
@@ -2769,16 +2798,26 @@ impl PhaseBCtx<'_> {
                     );
                 }
             },
-            Err(()) => {
-                self.diags.push(
-                    Diagnostic::new(
-                        Code::E123,
-                        format!("StaticAssert! condition is not constant: {msg}"),
-                    )
-                    .with_span(first.span)
-                    .with_hint("use literals and constant arithmetic"),
-                );
-            }
+            Err(()) => match eval_pred_bool(&first.node, &TargetFacts::current()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.diags.push(
+                        Diagnostic::new(Code::E123, format!("static assertion failed: {msg}"))
+                            .with_span(first.span)
+                            .with_hint("StaticAssert! evaluates at build time"),
+                    );
+                }
+                Err(_) => {
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E123,
+                            format!("StaticAssert! condition is not constant: {msg}"),
+                        )
+                        .with_span(first.span)
+                        .with_hint("use literals and constant arithmetic"),
+                    );
+                }
+            },
         }
     }
 
@@ -2868,5 +2907,1505 @@ impl PhaseBCtx<'_> {
                 .with_span(inner.span),
         );
         false
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetFacts {
+    pub arch: String,
+    pub os: String,
+    pub pointer_bits: i64,
+    pub level: i64,
+    pub has_threads: bool,
+    pub is_test: bool,
+}
+
+impl Default for TargetFacts {
+    fn default() -> TargetFacts {
+        TargetFacts {
+            arch: "X86_64".to_string(),
+            os: "Linux".to_string(),
+            pointer_bits: 64,
+            level: 0,
+            has_threads: false,
+            is_test: false,
+        }
+    }
+}
+
+impl TargetFacts {
+    pub fn current() -> TargetFacts {
+        TargetFacts::from_target(&sysroot::target::active_target())
+    }
+
+    pub fn from_target(t: &sysroot::target::Target) -> TargetFacts {
+        let arch = match t.arch {
+            sysroot::target::Arch::X86_64 => "X86_64",
+            sysroot::target::Arch::Aarch64 => "Aarch64",
+            sysroot::target::Arch::Wasm32 => "Wasm32",
+        }
+        .to_string();
+        let os = match t.os {
+            sysroot::target::Os::Linux => "Linux",
+            sysroot::target::Os::Windows => "Windows",
+            sysroot::target::Os::Macos => "macOS",
+            sysroot::target::Os::Uefi => "UEFI",
+            sysroot::target::Os::Wasi => "WASI",
+            sysroot::target::Os::FreeBsd => "FreeBSD",
+            sysroot::target::Os::None => "None",
+        }
+        .to_string();
+        let level = if t.cpu.features.contains("x86-64-v4") {
+            4
+        } else if t.cpu.features.contains("x86-64-v3") {
+            3
+        } else if t.cpu.features.contains("x86-64-v2") {
+            2
+        } else {
+            0
+        };
+        TargetFacts {
+            arch,
+            os,
+            pointer_bits: i64::from(t.pointer_width),
+            level,
+            has_threads: t.facilities.contains(&sysroot::target::Facility::Threads),
+            is_test: test_mode(),
+        }
+    }
+}
+
+const ARCH_VARIANTS: &[&str] = &["X86_64", "Aarch64", "Wasm32"];
+const OS_VARIANTS: &[&str] = &["Linux", "Windows", "macOS", "UEFI", "WASI", "FreeBSD", "None"];
+const TARGET_FIELDS: &[&str] = &[
+    "arch",
+    "os",
+    "pointerBits",
+    "level",
+    "hasThreads",
+    "isTest",
+    "isX86_64",
+    "isAarch64",
+    "isWasm32",
+];
+
+fn is_target_field(name: &str) -> bool {
+    TARGET_FIELDS.contains(&name)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PredVal {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Enum(String, String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum EvalErr {
+    NotConst,
+    Unknown(String),
+}
+
+fn is_catalog_root(name: &str, catalog: &str) -> bool {
+    name == catalog || name.ends_with(&format!(".{catalog}"))
+}
+
+fn target_member(field: &str, facts: &TargetFacts) -> Option<PredVal> {
+    match field {
+        "arch" => Some(PredVal::Enum("Arch".to_string(), facts.arch.clone())),
+        "os" => Some(PredVal::Enum("OS".to_string(), facts.os.clone())),
+        "pointerBits" => Some(PredVal::Int(facts.pointer_bits)),
+        "level" => Some(PredVal::Int(facts.level)),
+        "hasThreads" => Some(PredVal::Bool(facts.has_threads)),
+        "isTest" => Some(PredVal::Bool(facts.is_test)),
+        "isX86_64" => Some(PredVal::Bool(facts.arch == "X86_64")),
+        "isAarch64" => Some(PredVal::Bool(facts.arch == "Aarch64")),
+        "isWasm32" => Some(PredVal::Bool(facts.arch == "Wasm32")),
+        _ => None,
+    }
+}
+
+fn implicit_variant_name(expr: &A::Expr) -> Option<String> {
+    if let A::Expr::ImplicitMember(path) = expr
+        && path.len() == 1
+        && !is_target_field(&path[0])
+        && (ARCH_VARIANTS.contains(&&*path[0]) || OS_VARIANTS.contains(&&*path[0]))
+    {
+        return Some(path[0].to_string());
+    }
+    None
+}
+
+fn variant_typed_eq(other: &PredVal, variant: &str) -> Result<bool, EvalErr> {
+    match other {
+        PredVal::Enum(ty, v) => {
+            let known = if ty == "Arch" {
+                ARCH_VARIANTS.contains(&variant)
+            } else if ty == "OS" {
+                OS_VARIANTS.contains(&variant)
+            } else {
+                false
+            };
+            if !known {
+                return Err(EvalErr::NotConst);
+            }
+            Ok(v == variant)
+        }
+        PredVal::Str(s) => Ok(s == variant),
+        _ => Err(EvalErr::NotConst),
+    }
+}
+
+fn pred_eq(l: &PredVal, r: &PredVal) -> Result<bool, EvalErr> {
+    match (l, r) {
+        (PredVal::Enum(ty_a, va), PredVal::Enum(ty_b, vb)) => {
+            if ty_a != ty_b {
+                return Err(EvalErr::NotConst);
+            }
+            Ok(va == vb)
+        }
+        (PredVal::Enum(_, v), PredVal::Str(s)) | (PredVal::Str(s), PredVal::Enum(_, v)) => {
+            Ok(v == s)
+        }
+        _ => Ok(l == r),
+    }
+}
+
+fn eval_pred_bool(expr: &A::Expr, facts: &TargetFacts) -> Result<bool, EvalErr> {
+    eval_pred_bool_inner(expr, facts, false)
+}
+
+fn eval_pred_bool_inner(expr: &A::Expr, facts: &TargetFacts, bare: bool) -> Result<bool, EvalErr> {
+    match eval_pred_inner(expr, facts, bare)? {
+        PredVal::Bool(b) => Ok(b),
+        PredVal::Int(i) => Ok(i != 0),
+        _ => Err(EvalErr::NotConst),
+    }
+}
+
+fn eval_pred_inner(expr: &A::Expr, facts: &TargetFacts, bare: bool) -> Result<PredVal, EvalErr> {
+    match expr {
+        A::Expr::Bool(b) => Ok(PredVal::Bool(*b)),
+        A::Expr::Int(i) => Ok(PredVal::Int(*i)),
+        A::Expr::UInt(v) => i64::try_from(*v)
+            .map(PredVal::Int)
+            .map_err(|_| EvalErr::NotConst),
+        e if as_str_lit(e).is_some() => Ok(PredVal::Str(as_str_lit(e).unwrap_or_default())),
+        A::Expr::Ident(name) => match &**name {
+            "true" => Ok(PredVal::Bool(true)),
+            "false" => Ok(PredVal::Bool(false)),
+            _ if bare && is_target_field(name) => {
+                target_member(name, facts).ok_or_else(|| EvalErr::Unknown(name.to_string()))
+            }
+            _ => Err(EvalErr::NotConst),
+        },
+        A::Expr::Member { base, field } => {
+            if let A::Expr::Ident(name) = &base.node {
+                if is_catalog_root(name, "Target") {
+                    return target_member(field, facts)
+                        .ok_or_else(|| EvalErr::Unknown(field.to_string()));
+                }
+                if is_catalog_root(name, "Arch") {
+                    return if ARCH_VARIANTS.contains(&&**field) {
+                        Ok(PredVal::Enum("Arch".to_string(), field.to_string()))
+                    } else {
+                        Err(EvalErr::Unknown(field.to_string()))
+                    };
+                }
+                if is_catalog_root(name, "OS") {
+                    return if OS_VARIANTS.contains(&&**field) {
+                        Ok(PredVal::Enum("OS".to_string(), field.to_string()))
+                    } else {
+                        Err(EvalErr::Unknown(field.to_string()))
+                    };
+                }
+            }
+            Err(EvalErr::NotConst)
+        }
+        A::Expr::ImplicitMember(path) if path.len() == 1 => {
+            target_member(&path[0], facts)
+                .ok_or_else(|| EvalErr::Unknown(path[0].to_string()))
+        }
+        A::Expr::Unary { op, rhs } => {
+            let v = eval_pred_inner(&rhs.node, facts, bare)?;
+            match (op, v) {
+                (A::UnOp::Not, PredVal::Bool(b)) => Ok(PredVal::Bool(!b)),
+                (A::UnOp::Neg, PredVal::Int(i)) => Ok(PredVal::Int(i.wrapping_neg())),
+                _ => Err(EvalErr::NotConst),
+            }
+        }
+        A::Expr::Binary { op, lhs, rhs } => eval_pred_binary(*op, lhs, rhs, facts, bare),
+        A::Expr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            if eval_pred_bool_inner(&cond.node, facts, bare)? {
+                eval_pred_inner(&then.node, facts, bare)
+            } else {
+                eval_pred_inner(&otherwise.node, facts, bare)
+            }
+        }
+        A::Expr::Cast { expr: inner, .. } => eval_pred_inner(&inner.node, facts, bare),
+        _ => Err(EvalErr::NotConst),
+    }
+}
+
+fn eval_pred(expr: &A::Expr, facts: &TargetFacts) -> Result<PredVal, EvalErr> {
+    eval_pred_inner(expr, facts, false)
+}
+
+fn eval_pred_bool_bare(expr: &A::Expr, facts: &TargetFacts) -> Result<bool, EvalErr> {
+    eval_pred_bool_inner(expr, facts, true)
+}
+
+fn eval_pred_binary(
+    op: A::BinOp,
+    lhs: &A::Spanned<A::Expr>,
+    rhs: &A::Spanned<A::Expr>,
+    facts: &TargetFacts,
+    bare: bool,
+) -> Result<PredVal, EvalErr> {
+    match op {
+        A::BinOp::And => {
+            let l = eval_pred_bool_inner(&lhs.node, facts, bare)?;
+            let r = eval_pred_bool_inner(&rhs.node, facts, bare)?;
+            Ok(PredVal::Bool(l && r))
+        }
+        A::BinOp::Or => {
+            let l = eval_pred_bool_inner(&lhs.node, facts, bare)?;
+            let r = eval_pred_bool_inner(&rhs.node, facts, bare)?;
+            Ok(PredVal::Bool(l || r))
+        }
+        A::BinOp::Eq | A::BinOp::NotEq => {
+            let eq = if let Some(variant) = implicit_variant_name(&lhs.node) {
+                let other = eval_pred_inner(&rhs.node, facts, bare)?;
+                variant_typed_eq(&other, &variant)?
+            } else if let Some(variant) = implicit_variant_name(&rhs.node) {
+                let other = eval_pred_inner(&lhs.node, facts, bare)?;
+                variant_typed_eq(&other, &variant)?
+            } else {
+                let l = eval_pred_inner(&lhs.node, facts, bare)?;
+                let r = eval_pred_inner(&rhs.node, facts, bare)?;
+                pred_eq(&l, &r)?
+            };
+            Ok(PredVal::Bool(if op == A::BinOp::Eq { eq } else { !eq }))
+        }
+        A::BinOp::Lt | A::BinOp::LtEq | A::BinOp::Gt | A::BinOp::GtEq => {
+            let l = eval_pred_inner(&lhs.node, facts, bare)?;
+            let r = eval_pred_inner(&rhs.node, facts, bare)?;
+            let ord = match (&l, &r) {
+                (PredVal::Int(a), PredVal::Int(b)) => a.cmp(b),
+                (PredVal::Str(a), PredVal::Str(b)) => a.cmp(b),
+                _ => return Err(EvalErr::NotConst),
+            };
+            let v = match op {
+                A::BinOp::Lt => ord == std::cmp::Ordering::Less,
+                A::BinOp::LtEq => ord != std::cmp::Ordering::Greater,
+                A::BinOp::Gt => ord == std::cmp::Ordering::Greater,
+                _ => ord != std::cmp::Ordering::Less,
+            };
+            Ok(PredVal::Bool(v))
+        }
+        A::BinOp::Add | A::BinOp::Sub | A::BinOp::Mul | A::BinOp::Div | A::BinOp::Mod => {
+            let l = eval_pred_inner(&lhs.node, facts, bare)?;
+            let r = eval_pred_inner(&rhs.node, facts, bare)?;
+            match (op, l, r) {
+                (A::BinOp::Add, PredVal::Str(a), PredVal::Str(b)) => Ok(PredVal::Str(a + &b)),
+                (op, PredVal::Int(a), PredVal::Int(b)) => {
+                    let v = match op {
+                        A::BinOp::Add => a.wrapping_add(b),
+                        A::BinOp::Sub => a.wrapping_sub(b),
+                        A::BinOp::Mul => a.wrapping_mul(b),
+                        A::BinOp::Div => {
+                            if b == 0 {
+                                return Err(EvalErr::NotConst);
+                            }
+                            a.wrapping_div(b)
+                        }
+                        _ => {
+                            if b == 0 {
+                                return Err(EvalErr::NotConst);
+                            }
+                            a.wrapping_rem(b)
+                        }
+                    };
+                    Ok(PredVal::Int(v))
+                }
+                _ => Err(EvalErr::NotConst),
+            }
+        }
+        _ => Err(EvalErr::NotConst),
+    }
+}
+
+fn eval_err_diag(err: &EvalErr, span: Span, what: &str) -> Diagnostic {
+    match err {
+        EvalErr::Unknown(field) => Diagnostic::new(
+            Code::E123,
+            format!("unknown `Target.{field}` in {what}"),
+        )
+        .with_span(span)
+        .with_hint(
+            "use Target.arch, Target.os, Target.pointerBits, Target.level, Target.hasThreads, Target.isTest, Target.isX86_64, or Target.isAarch64",
+        ),
+        EvalErr::NotConst => Diagnostic::new(
+            Code::E123,
+            format!("{what} is not a constant predicate"),
+        )
+        .with_span(span)
+        .with_hint("use Target members, literals, comparisons, !, &&, and ||"),
+    }
+}
+
+fn target_literal_expr(field: &str, facts: &TargetFacts, span: Span) -> Option<A::Expr> {
+    match field {
+        "pointerBits" => Some(A::Expr::Int(facts.pointer_bits)),
+        "level" => Some(A::Expr::Int(facts.level)),
+        "hasThreads" => Some(A::Expr::Bool(facts.has_threads)),
+        "isTest" => Some(A::Expr::Bool(facts.is_test)),
+        "isX86_64" => Some(A::Expr::Bool(facts.arch == "X86_64")),
+        "isAarch64" => Some(A::Expr::Bool(facts.arch == "Aarch64")),
+        "isWasm32" => Some(A::Expr::Bool(facts.arch == "Wasm32")),
+        "arch" => Some(A::Expr::Member {
+            base: Box::new(A::sp(A::Expr::Ident("Arch".into()), span)),
+            field: facts.arch.clone().into(),
+        }),
+        "os" => Some(A::Expr::Member {
+            base: Box::new(A::sp(A::Expr::Ident("OS".into()), span)),
+            field: facts.os.clone().into(),
+        }),
+        _ => None,
+    }
+}
+
+fn is_target_scrutinee(expr: &A::Expr) -> bool {
+    match expr {
+        A::Expr::Member { base, .. } => {
+            matches!(&base.node, A::Expr::Ident(n) if is_catalog_root(n, "Target"))
+        }
+        A::Expr::ImplicitMember(path) => path.len() == 1 && is_target_field(&path[0]),
+        _ => false,
+    }
+}
+
+fn pattern_matches(
+    pattern: &A::Pattern,
+    value: &PredVal,
+    facts: &TargetFacts,
+) -> Option<bool> {
+    match pattern {
+        A::Pattern::Wildcard => Some(true),
+        A::Pattern::Literal(e) => match eval_pred(&e.node, facts) {
+            Ok(pv) => pred_eq(&pv, value).ok(),
+            Err(_) => None,
+        },
+        A::Pattern::Range {
+            lo,
+            hi,
+            inclusive,
+        } => {
+            let lo_v = eval_pred(&lo.node, facts).ok()?;
+            let hi_v = eval_pred(&hi.node, facts).ok()?;
+            match (value, lo_v, hi_v) {
+                (PredVal::Int(v), PredVal::Int(lo), PredVal::Int(hi)) => {
+                    Some(if *inclusive {
+                        *v >= lo && *v <= hi
+                    } else {
+                        *v >= lo && *v < hi
+                    })
+                }
+                _ => None,
+            }
+        }
+        A::Pattern::Enum { path, args } => {
+            if !args.is_empty() || path.is_empty() {
+                return None;
+            }
+            let variant = path.last()?;
+            match value {
+                PredVal::Enum(ty, v) => {
+                    if path.len() > 1 {
+                        let ty_seg = &path[path.len() - 2];
+                        if &**ty_seg != &**ty && !ty_seg.ends_with(&format!(".{ty}")) {
+                            return Some(false);
+                        }
+                    }
+                    Some(&**variant == v.as_str())
+                }
+                PredVal::Str(s) => Some(&**variant == s.as_str()),
+                _ => Some(false),
+            }
+        }
+        A::Pattern::Is(_) => None,
+    }
+}
+
+enum SwitchDecision {
+    Taken(usize),
+    Default,
+    Empty,
+    Fallback,
+}
+
+fn decide_switch(
+    value: &PredVal,
+    cases: &[(A::Pattern, Option<A::Spanned<A::Expr>>)],
+    has_default: bool,
+    facts: &TargetFacts,
+) -> SwitchDecision {
+    for (i, (pattern, guard)) in cases.iter().enumerate() {
+        match pattern_matches(pattern, value, facts) {
+            None => return SwitchDecision::Fallback,
+            Some(false) => continue,
+            Some(true) => match guard {
+                None => return SwitchDecision::Taken(i),
+                Some(g) => match eval_pred_bool(&g.node, facts) {
+                    Ok(true) => return SwitchDecision::Taken(i),
+                    Ok(false) => continue,
+                    Err(_) => return SwitchDecision::Fallback,
+                },
+            },
+        }
+    }
+    if has_default {
+        SwitchDecision::Default
+    } else {
+        SwitchDecision::Empty
+    }
+}
+
+fn eval_target_attr(
+    args: &[A::Spanned<A::Expr>],
+    span: Span,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    if args.len() != 1 {
+        diags.push(
+            Diagnostic::new(Code::E123, "`#[Target(...)]` needs exactly one predicate")
+                .with_span(span)
+                .with_hint("write #[Target(Target.isX86_64)]"),
+        );
+        return true;
+    }
+    match eval_pred_bool_bare(&args[0].node, facts) {
+        Ok(v) => v,
+        Err(e) => {
+            diags.push(eval_err_diag(&e, span, "`#[Target(...)]` predicate"));
+            true
+        }
+    }
+}
+
+fn strip_target_attrs(
+    attrs: &mut Vec<A::Attr>,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    let targets: Vec<(Span, Vec<A::Spanned<A::Expr>>)> = attrs
+        .iter()
+        .filter(|a| &*a.name == "Target")
+        .map(|a| (a.span, a.args.clone()))
+        .collect();
+    if targets.is_empty() {
+        return true;
+    }
+    let mut keep = true;
+    for (span, args) in &targets {
+        if !eval_target_attr(args, *span, facts, diags) {
+            keep = false;
+        }
+    }
+    attrs.retain(|a| &*a.name != "Target");
+    keep
+}
+
+pub fn strip_target(module: &mut A::Module, facts: &TargetFacts) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let old: Vec<Arc<A::Spanned<A::Decl>>> = module.decls.iter().cloned().collect();
+    let mut kept: Vec<Arc<A::Spanned<A::Decl>>> = Vec::new();
+    for arc in old {
+        let mut decl = match Arc::try_unwrap(arc) {
+            Ok(d) => d,
+            Err(a) => (*a).clone(),
+        };
+        let attrs: Option<&mut Vec<A::Attr>> = match &mut decl.node {
+            A::Decl::Class { attrs, .. }
+            | A::Decl::Struct { attrs, .. }
+            | A::Decl::Enum { attrs, .. }
+            | A::Decl::Record { attrs, .. } => Some(attrs),
+            A::Decl::Fn(f) => Some(&mut f.attrs),
+            _ => None,
+        };
+        let keep = match attrs {
+            Some(attrs) => strip_target_attrs(attrs, facts, &mut diags),
+            None => true,
+        };
+        if !keep {
+            continue;
+        }
+        let owned = std::mem::replace(&mut decl.node, A::Decl::ExportList(Vec::new()));
+        match owned {
+            A::Decl::Stmt(inner) => {
+                let (stmts, _) = strip_stmt(*inner, facts, &mut diags);
+                for s in stmts {
+                    let span = s.span;
+                    kept.push(Arc::new(A::sp(
+                        A::Decl::Stmt(Box::new(s)),
+                        span,
+                    )));
+                }
+            }
+            other => {
+                decl.node = other;
+                strip_decl_body(&mut decl.node, facts, &mut diags);
+                kept.push(Arc::new(decl));
+            }
+        }
+    }
+    module.decls = Arc::from(kept);
+    diags
+}
+
+fn strip_decl_body(node: &mut A::Decl, facts: &TargetFacts, diags: &mut Vec<Diagnostic>) {
+    match node {
+        A::Decl::Fn(f) => strip_fn(f, facts, diags),
+        A::Decl::Const { value, .. } => {
+            let span = value.span;
+            strip_expr(&mut value.node, span, facts, diags);
+        }
+        A::Decl::Class { members, .. }
+        | A::Decl::Struct { members, .. }
+        | A::Decl::Trait { members, .. }
+        | A::Decl::Interface { members, .. }
+        | A::Decl::Extension { members, .. } => {
+            strip_members(members, facts, diags);
+        }
+        _ => {}
+    }
+}
+
+fn strip_members(
+    members: &mut Vec<A::Spanned<A::ClassMember>>,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let old = std::mem::take(members);
+    let mut kept = Vec::new();
+    for mut m in old {
+        let attrs: Option<&mut Vec<A::Attr>> = match &mut m.node {
+            A::ClassMember::Field(f) => Some(&mut f.attrs),
+            A::ClassMember::Method(f) => Some(&mut f.attrs),
+            _ => None,
+        };
+        let keep = match attrs {
+            Some(attrs) => strip_target_attrs(attrs, facts, diags),
+            None => true,
+        };
+        if !keep {
+            continue;
+        }
+        match &mut m.node {
+            A::ClassMember::Field(f) => {
+                if let Some(v) = f.value.as_mut() {
+                    let span = v.span;
+                    strip_expr(&mut v.node, span, facts, diags);
+                }
+            }
+            A::ClassMember::Method(f) => strip_fn(f, facts, diags),
+            A::ClassMember::Init { body, .. }
+            | A::ClassMember::Deinit(body)
+            | A::ClassMember::OnReload { body, .. } => {
+                body.stmts = strip_stmts(std::mem::take(&mut body.stmts), facts, diags);
+            }
+        }
+        kept.push(m);
+    }
+    *members = kept;
+}
+
+fn strip_fn(f: &mut A::FnDecl, facts: &TargetFacts, diags: &mut Vec<Diagnostic>) {
+    for p in &mut f.params {
+        if let Some(d) = p.default.as_mut() {
+            let span = d.span;
+            strip_expr(&mut d.node, span, facts, diags);
+        }
+    }
+    match &mut f.body {
+        A::FnBody::Block(b) => {
+            b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+        }
+        A::FnBody::Expr(e) => {
+            let span = e.span;
+            strip_expr(&mut e.node, span, facts, diags);
+        }
+    }
+}
+
+
+fn expr_mentions_target(expr: &A::Expr) -> bool {
+    match expr {
+        A::Expr::Member { base, .. } => {
+            matches!(&base.node, A::Expr::Ident(n) if is_catalog_root(n, "Target"))
+                || expr_mentions_target(&base.node)
+        }
+        A::Expr::ImplicitMember(path) => path.len() == 1 && is_target_field(&path[0]),
+        A::Expr::Binary { lhs, rhs, .. } | A::Expr::Coalesce { lhs, rhs } => {
+            expr_mentions_target(&lhs.node) || expr_mentions_target(&rhs.node)
+        }
+        A::Expr::Unary { rhs, .. } => expr_mentions_target(&rhs.node),
+        A::Expr::Postfix { expr, .. } => expr_mentions_target(&expr.node),
+        A::Expr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            expr_mentions_target(&cond.node)
+                || expr_mentions_target(&then.node)
+                || expr_mentions_target(&otherwise.node)
+        }
+        A::Expr::OptChain { base, .. } => expr_mentions_target(&base.node),
+        A::Expr::OptCall { base, args, .. } => {
+            expr_mentions_target(&base.node)
+                || args.iter().any(|a| expr_mentions_target(&a.value.node))
+        }
+        A::Expr::Range { lo, hi, .. } => {
+            expr_mentions_target(&lo.node) || expr_mentions_target(&hi.node)
+        }
+        A::Expr::Call { callee, args, .. } => {
+            expr_mentions_target(&callee.node)
+                || args.iter().any(|a| expr_mentions_target(&a.value.node))
+        }
+        A::Expr::New { args, .. } => args.iter().any(|a| expr_mentions_target(&a.value.node)),
+        A::Expr::Index { base, index } => {
+            expr_mentions_target(&base.node) || expr_mentions_target(&index.node)
+        }
+        A::Expr::Cast { expr, .. } => expr_mentions_target(&expr.node),
+        A::Expr::Is { base, .. } => expr_mentions_target(&base.node),
+        A::Expr::Array(items) => items.iter().any(|i| expr_mentions_target(&i.expr.node)),
+        A::Expr::Macro { args, .. } => args.iter().any(|a| expr_mentions_target(&a.node)),
+        A::Expr::Interp(parts) => parts
+            .iter()
+            .any(|part| matches!(part, A::InterpPart::Expr(e) if expr_mentions_target(&e.node))),
+        A::Expr::Switch { scrutinee, .. } => expr_mentions_target(&scrutinee.node),
+        _ => false,
+    }
+}
+
+fn branch_declares(stmts: &[A::Spanned<A::Stmt>]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(
+            s.node,
+            A::Stmt::Var { .. }
+                | A::Stmt::DestructureTuple { .. }
+                | A::Stmt::DestructureRecord { .. }
+                | A::Stmt::DestructureArray { .. }
+        )
+    })
+}
+
+fn stmts_diverge(stmts: &[A::Spanned<A::Stmt>]) -> bool {
+    matches!(
+        stmts.last().map(|s| &s.node),
+        Some(A::Stmt::Return(_) | A::Stmt::Throw(_))
+    )
+}
+
+fn else_branch_declares(otherwise: &Option<A::Else>) -> bool {
+    match otherwise {
+        None => false,
+        Some(A::Else::Block(b)) => branch_declares(&b.stmts),
+        Some(A::Else::If(_)) => true,
+    }
+}
+
+fn strip_stmts(
+    stmts: Vec<A::Spanned<A::Stmt>>,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<A::Spanned<A::Stmt>> {
+    let mut out = Vec::new();
+    for s in stmts {
+        let (stmts, fold_diverged) = strip_stmt(s, facts, diags);
+        out.extend(stmts);
+        if fold_diverged {
+            break;
+        }
+    }
+    out
+}
+
+fn rebuild_else(
+    otherwise: Option<A::Else>,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+) -> Option<A::Else> {
+    match otherwise {
+        None => None,
+        Some(A::Else::Block(mut b)) => {
+            b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+            Some(A::Else::Block(b))
+        }
+        Some(A::Else::If(inner)) => {
+            let (stripped, _) = strip_stmt(*inner, facts, diags);
+            if stripped.len() == 1 {
+                let mut it = stripped.into_iter();
+                match it.next() {
+                    Some(s) => Some(A::Else::If(Box::new(s))),
+                    None => Some(A::Else::Block(A::Block { stmts: Vec::new() })),
+                }
+            } else {
+                Some(A::Else::Block(A::Block { stmts: stripped }))
+            }
+        }
+    }
+}
+
+fn else_stmts(
+    otherwise: Option<A::Else>,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+) -> Vec<A::Spanned<A::Stmt>> {
+    match otherwise {
+        None => Vec::new(),
+        Some(A::Else::Block(mut b)) => {
+            strip_stmts(std::mem::take(&mut b.stmts), facts, diags)
+        }
+        Some(A::Else::If(inner)) => strip_stmt(*inner, facts, diags).0,
+    }
+}
+
+fn strip_stmt(
+    spanned: A::Spanned<A::Stmt>,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+) -> (Vec<A::Spanned<A::Stmt>>, bool) {
+    let A::Spanned { node, span } = spanned;
+    match node {
+        A::Stmt::If {
+            cond,
+            then: mut then_block,
+            otherwise,
+        } => {
+            if let A::IfCond::Expr(e) = &cond {
+                if expr_mentions_target(&e.node) {
+                    match eval_pred_bool(&e.node, facts) {
+                        Ok(true) => {
+                            let declares = branch_declares(&then_block.stmts);
+                            let taken = strip_stmts(
+                                std::mem::take(&mut then_block.stmts),
+                                facts,
+                                diags,
+                            );
+                            let diverges = stmts_diverge(&taken);
+                            if declares {
+                                let lit = A::sp(A::Expr::Bool(true), e.span);
+                                return (
+                                    vec![A::sp(
+                                        A::Stmt::If {
+                                            cond: A::IfCond::Expr(lit),
+                                            then: A::Block { stmts: taken },
+                                            otherwise: None,
+                                        },
+                                        span,
+                                    )],
+                                    false,
+                                );
+                            }
+                            return (taken, diverges);
+                        }
+                        Ok(false) => {
+                            let declares = else_branch_declares(&otherwise);
+                            if declares {
+                                let otherwise = rebuild_else(otherwise, facts, diags);
+                                let lit = A::sp(A::Expr::Bool(false), e.span);
+                                return (
+                                    vec![A::sp(
+                                        A::Stmt::If {
+                                            cond: A::IfCond::Expr(lit),
+                                            then: A::Block { stmts: Vec::new() },
+                                            otherwise,
+                                        },
+                                        span,
+                                    )],
+                                    false,
+                                );
+                            }
+                            let taken = else_stmts(otherwise, facts, diags);
+                            let diverges = stmts_diverge(&taken);
+                            return (taken, diverges);
+                        }
+                        Err(err) => {
+                            if matches!(err, EvalErr::Unknown(_)) {
+                                diags.push(eval_err_diag(&err, e.span, "`if` condition"));
+                            }
+                        }
+                    }
+                }
+            }
+            then_block.stmts = strip_stmts(std::mem::take(&mut then_block.stmts), facts, diags);
+            let otherwise = rebuild_else(otherwise, facts, diags);
+            let mut cond = cond;
+            match &mut cond {
+                A::IfCond::Expr(e) => {
+                    let s = e.span;
+                    strip_expr(&mut e.node, s, facts, diags);
+                }
+                A::IfCond::Let { value, .. } => {
+                    let s = value.span;
+                    strip_expr(&mut value.node, s, facts, diags);
+                }
+            }
+            (
+                vec![A::sp(
+                    A::Stmt::If {
+                        cond,
+                        then: then_block,
+                        otherwise,
+                    },
+                    span,
+                )],
+                false,
+            )
+        }
+        A::Stmt::Switch {
+            scrutinee,
+            cases,
+            default,
+        } => strip_stmt_switch(scrutinee, cases, default, span, facts, diags),
+        mut other => {
+            strip_stmt_inner(&mut other, facts, diags);
+            (vec![A::sp(other, span)], false)
+        }
+    }
+}
+
+fn strip_stmt_switch(
+    mut scrutinee: A::Spanned<A::Expr>,
+    mut cases: Vec<A::SwitchCase>,
+    mut default: Option<Vec<A::Spanned<A::Stmt>>>,
+    span: Span,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+) -> (Vec<A::Spanned<A::Stmt>>, bool) {
+    for c in &mut cases {
+        c.body = strip_stmts(std::mem::take(&mut c.body), facts, diags);
+    }
+    if let Some(d) = default.as_mut() {
+        *d = strip_stmts(std::mem::take(d), facts, diags);
+    }
+    if is_target_scrutinee(&scrutinee.node) {
+        match eval_pred(&scrutinee.node, facts) {
+            Ok(value) => {
+                let keys: Vec<(A::Pattern, Option<A::Spanned<A::Expr>>)> = cases
+                    .iter()
+                    .map(|c| (c.pattern.clone(), c.guard.clone()))
+                    .collect();
+                match decide_switch(&value, &keys, default.is_some(), facts) {
+                    SwitchDecision::Taken(i) => {
+                        if !branch_declares(&cases[i].body) {
+                            let body = std::mem::take(&mut cases[i].body);
+                            let diverges = stmts_diverge(&body);
+                            return (body, diverges);
+                        }
+                        for (j, c) in cases.iter_mut().enumerate() {
+                            if j != i {
+                                c.body = Vec::new();
+                            }
+                        }
+                        default = Some(Vec::new());
+                    }
+                    SwitchDecision::Default => {
+                        let d = default.clone().unwrap_or_default();
+                        if !branch_declares(&d) {
+                            let diverges = stmts_diverge(&d);
+                            return (d, diverges);
+                        }
+                        for c in &mut cases {
+                            c.body = Vec::new();
+                        }
+                        default = Some(Vec::new());
+                    }
+                    SwitchDecision::Empty => {
+                        return (Vec::new(), false);
+                    }
+                    SwitchDecision::Fallback => {}
+                }
+            }
+            Err(err) => {
+                diags.push(eval_err_diag(&err, scrutinee.span, "switch scrutinee"));
+            }
+        }
+    }
+    let s = scrutinee.span;
+    strip_expr(&mut scrutinee.node, s, facts, diags);
+    for c in &mut cases {
+        if let Some(g) = c.guard.as_mut() {
+            let gs = g.span;
+            strip_expr(&mut g.node, gs, facts, diags);
+        }
+    }
+    (
+        vec![A::sp(
+            A::Stmt::Switch {
+                scrutinee,
+                cases,
+                default,
+            },
+            span,
+        )],
+        false,
+    )
+}
+
+fn strip_stmt_inner(stmt: &mut A::Stmt, facts: &TargetFacts, diags: &mut Vec<Diagnostic>) {
+    match stmt {
+        A::Stmt::Var { value, .. } => {
+            let s = value.span;
+            strip_expr(&mut value.node, s, facts, diags);
+        }
+        A::Stmt::DestructureTuple { value, .. }
+        | A::Stmt::DestructureRecord { value, .. }
+        | A::Stmt::DestructureArray { value, .. } => {
+            let s = value.span;
+            strip_expr(&mut value.node, s, facts, diags);
+        }
+        A::Stmt::Assign { target, value, .. } => {
+            let s = target.span;
+            strip_expr(&mut target.node, s, facts, diags);
+            let s = value.span;
+            strip_expr(&mut value.node, s, facts, diags);
+        }
+        A::Stmt::Expr(e) | A::Stmt::Assert(e) => {
+            let s = e.span;
+            strip_expr(&mut e.node, s, facts, diags);
+        }
+        A::Stmt::If {
+            cond,
+            then: then_block,
+            otherwise,
+        } => {
+            match cond {
+                A::IfCond::Expr(e) => {
+                    let s = e.span;
+                    strip_expr(&mut e.node, s, facts, diags);
+                }
+                A::IfCond::Let { value, .. } => {
+                    let s = value.span;
+                    strip_expr(&mut value.node, s, facts, diags);
+                }
+            }
+            then_block.stmts = strip_stmts(std::mem::take(&mut then_block.stmts), facts, diags);
+            if let Some(other) = otherwise {
+                *other = rebuild_else(Some(std::mem::replace(other, A::Else::Block(A::Block { stmts: Vec::new() }))), facts, diags).unwrap_or(A::Else::Block(A::Block { stmts: Vec::new() }));
+            }
+        }
+        A::Stmt::For { iter, body, .. } => {
+            let s = iter.span;
+            strip_expr(&mut iter.node, s, facts, diags);
+            body.stmts = strip_stmts(std::mem::take(&mut body.stmts), facts, diags);
+        }
+        A::Stmt::While { cond, body } | A::Stmt::DoWhile { cond, body } => {
+            let s = cond.span;
+            strip_expr(&mut cond.node, s, facts, diags);
+            body.stmts = strip_stmts(std::mem::take(&mut body.stmts), facts, diags);
+        }
+        A::Stmt::Switch {
+            scrutinee,
+            cases,
+            default,
+        } => {
+            for c in cases.iter_mut() {
+                if let Some(g) = c.guard.as_mut() {
+                    let s = g.span;
+                    strip_expr(&mut g.node, s, facts, diags);
+                }
+                c.body = strip_stmts(std::mem::take(&mut c.body), facts, diags);
+            }
+            if let Some(d) = default {
+                *d = strip_stmts(std::mem::take(d), facts, diags);
+            }
+            let s = scrutinee.span;
+            strip_expr(&mut scrutinee.node, s, facts, diags);
+        }
+        A::Stmt::Return(e) | A::Stmt::Throw(e) => {
+            if let Some(e) = e {
+                let s = e.span;
+                strip_expr(&mut e.node, s, facts, diags);
+            }
+        }
+        A::Stmt::Defer(b) | A::Stmt::UnsafeBlock(b) => {
+            b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+        }
+        A::Stmt::Guard {
+            value, otherwise, ..
+        } => {
+            let s = value.span;
+            strip_expr(&mut value.node, s, facts, diags);
+            otherwise.stmts = strip_stmts(std::mem::take(&mut otherwise.stmts), facts, diags);
+        }
+        A::Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            body.stmts = strip_stmts(std::mem::take(&mut body.stmts), facts, diags);
+            if let Some((_, b)) = catch {
+                b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+            }
+            if let Some(b) = finally {
+                b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+            }
+        }
+        A::Stmt::Slot { body, .. } => {
+            body.stmts = strip_stmts(std::mem::take(&mut body.stmts), facts, diags);
+        }
+        A::Stmt::Spread { value, .. } => {
+            let s = value.span;
+            strip_expr(&mut value.node, s, facts, diags);
+        }
+        _ => {}
+    }
+}
+
+fn strip_switch_expr_body(
+    body: &mut A::SwitchExprBody,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+) {
+    match body {
+        A::SwitchExprBody::Expr(e) => {
+            let s = e.span;
+            strip_expr(&mut e.node, s, facts, diags);
+        }
+        A::SwitchExprBody::Block(b) => {
+            b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+        }
+    }
+}
+
+fn strip_expr(expr: &mut A::Expr, span: Span, facts: &TargetFacts, diags: &mut Vec<Diagnostic>) {
+    if matches!(expr, A::Expr::Switch { .. }) {
+        strip_switch_expr(expr, span, facts, diags);
+        return;
+    }
+    match expr {
+        A::Expr::Array(items) => {
+            for i in items {
+                let s = i.expr.span;
+                strip_expr(&mut i.expr.node, s, facts, diags);
+            }
+        }
+        A::Expr::Record(entries) => {
+            for e in entries {
+                let v = e.value_mut();
+                let s = v.span;
+                strip_expr(&mut v.node, s, facts, diags);
+            }
+        }
+        A::Expr::MapLiteral(entries) => {
+            for e in entries {
+                let v = e.value_mut();
+                let s = v.span;
+                strip_expr(&mut v.node, s, facts, diags);
+            }
+        }
+        A::Expr::Binary { lhs, rhs, .. } => {
+            let s = lhs.span;
+            strip_expr(&mut lhs.node, s, facts, diags);
+            let s = rhs.span;
+            strip_expr(&mut rhs.node, s, facts, diags);
+        }
+        A::Expr::Unary { rhs, .. } => {
+            let s = rhs.span;
+            strip_expr(&mut rhs.node, s, facts, diags);
+        }
+        A::Expr::Postfix { expr: e, .. } => {
+            let s = e.span;
+            strip_expr(&mut e.node, s, facts, diags);
+        }
+        A::Expr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            let s = cond.span;
+            strip_expr(&mut cond.node, s, facts, diags);
+            let s = then.span;
+            strip_expr(&mut then.node, s, facts, diags);
+            let s = otherwise.span;
+            strip_expr(&mut otherwise.node, s, facts, diags);
+        }
+        A::Expr::Coalesce { lhs, rhs } => {
+            let s = lhs.span;
+            strip_expr(&mut lhs.node, s, facts, diags);
+            let s = rhs.span;
+            strip_expr(&mut rhs.node, s, facts, diags);
+        }
+        A::Expr::Range { lo, hi, .. } => {
+            let s = lo.span;
+            strip_expr(&mut lo.node, s, facts, diags);
+            let s = hi.span;
+            strip_expr(&mut hi.node, s, facts, diags);
+        }
+        A::Expr::Call {
+            callee,
+            args,
+            trailing,
+            ..
+        } => {
+            let s = callee.span;
+            strip_expr(&mut callee.node, s, facts, diags);
+            for a in args {
+                let s = a.value.span;
+                strip_expr(&mut a.value.node, s, facts, diags);
+            }
+            if let Some(b) = trailing {
+                b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+            }
+        }
+        A::Expr::New { args, .. } => {
+            for a in args {
+                let s = a.value.span;
+                strip_expr(&mut a.value.node, s, facts, diags);
+            }
+        }
+        A::Expr::Index { base, index } => {
+            let s = base.span;
+            strip_expr(&mut base.node, s, facts, diags);
+            let s = index.span;
+            strip_expr(&mut index.node, s, facts, diags);
+        }
+        A::Expr::Member { base, .. } => {
+            let s = base.span;
+            strip_expr(&mut base.node, s, facts, diags);
+        }
+        A::Expr::Cast { expr: e, .. } | A::Expr::Is { base: e, .. } => {
+            let s = e.span;
+            strip_expr(&mut e.node, s, facts, diags);
+        }
+        A::Expr::Macro { args, .. } => {
+            for a in args {
+                let s = a.span;
+                strip_expr(&mut a.node, s, facts, diags);
+            }
+        }
+        A::Expr::Closure { body, .. } => match body {
+            A::FnBody::Block(b) => {
+                b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+            }
+            A::FnBody::Expr(e) => {
+                let s = e.span;
+                strip_expr(&mut e.node, s, facts, diags);
+            }
+        },
+        A::Expr::Interp(parts) => {
+            for p in parts {
+                if let A::InterpPart::Expr(e) = p {
+                    let s = e.span;
+                    strip_expr(&mut e.node, s, facts, diags);
+                }
+            }
+        }
+        A::Expr::Tuple(items) => {
+            for i in items {
+                let s = i.span;
+                strip_expr(&mut i.node, s, facts, diags);
+            }
+        }
+        A::Expr::TupleGet { base, .. } => {
+            let s = base.span;
+            strip_expr(&mut base.node, s, facts, diags);
+        }
+        A::Expr::Await(e) | A::Expr::Propagate(e) => {
+            let s = e.span;
+            strip_expr(&mut e.node, s, facts, diags);
+        }
+        A::Expr::UnsafeBlock(b) => {
+            b.stmts = strip_stmts(std::mem::take(&mut b.stmts), facts, diags);
+        }
+        A::Expr::OptChain { base, .. } => {
+            let s = base.span;
+            strip_expr(&mut base.node, s, facts, diags);
+        }
+        A::Expr::OptCall { base, args, .. } => {
+            let s = base.span;
+            strip_expr(&mut base.node, s, facts, diags);
+            for a in args {
+                let s = a.value.span;
+                strip_expr(&mut a.value.node, s, facts, diags);
+            }
+        }
+        _ => {}
+    }
+    if let A::Expr::Member { base, field } = expr
+        && matches!(&base.node, A::Expr::Ident(n) if is_catalog_root(n, "Target"))
+    {
+        let field = field.to_string();
+        match target_literal_expr(&field, facts, span) {
+            Some(lit) => *expr = lit,
+            None => {
+                diags.push(
+                    Diagnostic::new(Code::E123, format!("unknown `Target.{field}`"))
+                        .with_span(span)
+                        .with_hint(
+                            "use Target.arch, Target.os, Target.pointerBits, Target.level, Target.hasThreads, Target.isTest, Target.isX86_64, or Target.isAarch64",
+                        ),
+                );
+            }
+        }
+    }
+}
+
+fn strip_switch_expr(
+    expr: &mut A::Expr,
+    span: Span,
+    facts: &TargetFacts,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let owned = std::mem::replace(expr, A::Expr::Bool(true));
+    let A::Expr::Switch {
+        scrutinee,
+        mut cases,
+        mut default,
+    } = owned
+    else {
+        *expr = owned;
+        return;
+    };
+    let mut scrutinee = scrutinee;
+    for c in &mut cases {
+        strip_switch_expr_body(&mut c.body, facts, diags);
+    }
+    if let Some(d) = default.as_mut() {
+        strip_switch_expr_body(d, facts, diags);
+    }
+    let mut replacement: Option<A::Expr> = None;
+    let mut fallback = true;
+    if is_target_scrutinee(&scrutinee.node) {
+        match eval_pred(&scrutinee.node, facts) {
+            Ok(value) => {
+                let keys: Vec<(A::Pattern, Option<A::Spanned<A::Expr>>)> = cases
+                    .iter()
+                    .map(|c| (c.pattern.clone(), c.guard.clone()))
+                    .collect();
+                match decide_switch(&value, &keys, default.is_some(), facts) {
+                    SwitchDecision::Taken(i) => {
+                        if let A::SwitchExprBody::Expr(e) = &cases[i].body {
+                            replacement = Some(e.node.clone());
+                            fallback = false;
+                        }
+                    }
+                    SwitchDecision::Default => {
+                        if let Some(A::SwitchExprBody::Expr(e)) = &default {
+                            replacement = Some(e.node.clone());
+                            fallback = false;
+                        }
+                    }
+                    SwitchDecision::Empty => {
+                        diags.push(
+                            Diagnostic::new(
+                                Code::E108,
+                                "switch on a `Target` value has no matching case",
+                            )
+                            .with_span(span)
+                            .with_hint("add a default case"),
+                        );
+                        fallback = false;
+                    }
+                    SwitchDecision::Fallback => {}
+                }
+            }
+            Err(err) => {
+                diags.push(eval_err_diag(&err, scrutinee.span, "switch scrutinee"));
+            }
+        }
+    }
+    if let Some(e) = replacement {
+        *expr = e;
+        return;
+    }
+    if fallback {
+        let s = scrutinee.span;
+        strip_expr(&mut scrutinee.node, s, facts, diags);
+        for c in &mut cases {
+            if let Some(g) = c.guard.as_mut() {
+                let gs = g.span;
+                strip_expr(&mut g.node, gs, facts, diags);
+            }
+        }
+    }
+    *expr = A::Expr::Switch {
+        scrutinee,
+        cases,
+        default,
+    };
+}
+
+#[cfg(test)]
+mod target_strip_tests {
+    use super::*;
+
+    fn facts() -> TargetFacts {
+        TargetFacts {
+            arch: "X86_64".to_string(),
+            os: "Linux".to_string(),
+            pointer_bits: 64,
+            level: 3,
+            has_threads: true,
+            is_test: false,
+        }
+    }
+
+    fn parse(src: &str) -> A::Module {
+        Parser::parse_module(src).expect("parse")
+    }
+
+    fn fn_decl<'a>(m: &'a A::Module, name: &str) -> &'a A::FnDecl {
+        for d in m.decls.iter() {
+            if let A::Decl::Fn(f) = &d.node
+                && &*f.name == name
+            {
+                return f;
+            }
+        }
+        panic!("fn {name} not found");
+    }
+
+    fn block_stmts<'a>(f: &'a A::FnDecl) -> &'a [A::Spanned<A::Stmt>] {
+        match &f.body {
+            A::FnBody::Block(b) => &b.stmts,
+            A::FnBody::Expr(_) => panic!("expected block body"),
+        }
+    }
+
+    #[test]
+    fn target_attr_drops_and_keeps() {
+        let mut m = parse(
+            "#[Target(Target.isAarch64)] fn Dead(): Int { return 1; }\n#[Target(.isX86_64 && Target.pointerBits == 64)] fn Live(): Int { return 2; }\nfn Main(): Int { return Live(); }\n",
+        );
+        let diags = strip_target(&mut m, &facts());
+        assert!(diags.is_empty(), "{diags:?}");
+        let names: Vec<String> = m
+            .decls
+            .iter()
+            .filter_map(|d| match &d.node {
+                A::Decl::Fn(f) => Some(f.name.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["Live".to_string(), "Main".to_string()]);
+        assert!(
+            fn_decl(&m, "Live")
+                .attrs
+                .iter()
+                .all(|a| &*a.name != "Target")
+        );
+    }
+
+    #[test]
+    fn if_splice_and_live_rewrite() {
+        let mut m = parse(
+            "fn F(): Int { if (.arch == .X86_64) { return 1; } else { return 2; } }\nfn G(): Int { return Target.pointerBits; }\nfn H(): Int { if (Target.level >= 2 && Target.isX86_64) { return 7; } return 0; }\nfn M(flag: Bool): Int { if (flag && Target.isX86_64) { return 1; } return 0; }\n",
+        );
+        let diags = strip_target(&mut m, &facts());
+        assert!(diags.is_empty(), "{diags:?}");
+        let f = block_stmts(fn_decl(&m, "F"));
+        assert_eq!(f.len(), 1);
+        assert!(matches!(&f[0].node, A::Stmt::Return(Some(e)) if matches!(e.node, A::Expr::Int(1))));
+        let g = block_stmts(fn_decl(&m, "G"));
+        assert!(matches!(&g[0].node, A::Stmt::Return(Some(e)) if matches!(e.node, A::Expr::Int(64))));
+        let h = block_stmts(fn_decl(&m, "H"));
+        assert_eq!(h.len(), 1);
+        assert!(matches!(&h[0].node, A::Stmt::Return(Some(e)) if matches!(e.node, A::Expr::Int(7))));
+        let mm = block_stmts(fn_decl(&m, "M"));
+        match &mm[0].node {
+            A::Stmt::If {
+                cond: A::IfCond::Expr(e),
+                ..
+            } => match &e.node {
+                A::Expr::Binary { rhs, .. } => {
+                    assert!(matches!(rhs.node, A::Expr::Bool(true)));
+                }
+                other => panic!("unexpected cond {other:?}"),
+            },
+            other => panic!("unexpected stmt {other:?}"),
+        }
+    }
+
+    #[test]
+    fn switch_stmt_and_expr_splice() {
+        let mut m = parse(
+            "fn F(): Int { let x = 0; switch (Target.os) { case .macOS: x = 2; case .Linux: x = 1; } return x; }\nfn G(): Int { return switch (Target.arch) { case .Aarch64: 2, case .X86_64: 1, default: 0 }; }\n",
+        );
+        let diags = strip_target(&mut m, &facts());
+        assert!(diags.is_empty(), "{diags:?}");
+        let f = block_stmts(fn_decl(&m, "F"));
+        assert_eq!(f.len(), 3, "{f:?}");
+        assert!(matches!(&f[1].node, A::Stmt::Assign { value, .. } if matches!(value.node, A::Expr::Int(1))));
+        let g = block_stmts(fn_decl(&m, "G"));
+        assert!(matches!(&g[0].node, A::Stmt::Return(Some(e)) if matches!(e.node, A::Expr::Int(1))));
+    }
+
+    #[test]
+    fn switch_expr_no_match_is_e108() {
+        let mut m = parse(
+            "fn Bad(): Int { return switch (Target.os) { case .macOS: 2 }; }\n",
+        );
+        let diags = strip_target(&mut m, &facts());
+        assert!(
+            diags.iter().any(|d| d.code == Code::E108),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_target_member_is_e123() {
+        let mut m = parse("#[Target(Target.nope)] fn F(): Int { return 1; }\n");
+        let diags = strip_target(&mut m, &facts());
+        assert!(
+            diags.iter().any(|d| d.code == Code::E123),
+            "{diags:?}"
+        );
+        let mut m = parse("fn F(): Int { return Target.nope; }\n");
+        let diags = strip_target(&mut m, &facts());
+        assert!(
+            diags.iter().any(|d| d.code == Code::E123),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn embed_string_expands_and_rejects_non_utf8() {
+        let dir = std::env::temp_dir().join(format!(
+            "rnx-embed-string-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "hello text").unwrap();
+        std::fs::write(dir.join("bad.bin"), [0xffu8, 0xfe]).unwrap();
+        let mut m = parse(
+            "fn F(): String { return EmbedString!(\"note.txt\"); }\nfn G(): String { return EmbedString!(\"bad.bin\"); }\n",
+        );
+        let mut opts = MacroOptions::new(dir.clone());
+        let diags = expand_syntax(&mut m, &mut opts);
+        let f = block_stmts(fn_decl(&m, "F"));
+        match &f[0].node {
+            A::Stmt::Return(Some(e)) => {
+                assert_eq!(as_str_lit(&e.node).as_deref(), Some("hello text"));
+            }
+            other => panic!("unexpected stmt {other:?}"),
+        }
+        assert!(
+            diags.iter().any(|d| d.code == Code::E122),
+            "{diags:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

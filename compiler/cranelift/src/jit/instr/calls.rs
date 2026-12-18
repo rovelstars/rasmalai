@@ -1004,12 +1004,14 @@ impl<M: Module> FnLower<'_, M> {
                         if &**n == "__rnx_process_pid"
                             || &**n == "__rnx_process_all_env_count"
                             || &**n == "__rnx_os_cpu_count"
-                            || &**n == "__rnx_os_uptime" =>
+                            || &**n == "__rnx_os_uptime"
+                            || &**n == "__rnx_cpu_tier" =>
                     {
                         let fid = match &**n {
                             "__rnx_process_pid" => self.proc_pid,
                             "__rnx_process_all_env_count" => self.proc_all_env_count,
                             "__rnx_os_cpu_count" => self.os_cpu_count,
+                            "__rnx_cpu_tier" => self.cpu_tier,
                             _ => self.os_uptime,
                         };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);

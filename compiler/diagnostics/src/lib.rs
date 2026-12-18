@@ -64,6 +64,8 @@ pub enum Code {
     W204,
     W205,
     W206,
+    W207,
+    W208,
     P101,
     P102,
     P201,
@@ -129,6 +131,8 @@ impl Code {
             Code::W204 => "W204",
             Code::W205 => "W205",
             Code::W206 => "W206",
+            Code::W207 => "W207",
+            Code::W208 => "W208",
             Code::P101 => "P101",
             Code::P102 => "P102",
             Code::P201 => "P201",
@@ -138,7 +142,7 @@ impl Code {
     }
 
     pub fn is_warning(self) -> bool {
-        matches!(self, Code::W104 | Code::W108 | Code::W109 | Code::W110 | Code::W201 | Code::W202 | Code::W204 | Code::W205 | Code::W206 | Code::P201 | Code::P202 | Code::P203)
+        matches!(self, Code::W104 | Code::W108 | Code::W109 | Code::W110 | Code::W201 | Code::W202 | Code::W204 | Code::W205 | Code::W206 | Code::W207 | Code::W208 | Code::P201 | Code::P202 | Code::P203)
     }
 
     pub fn is_perf_note(self) -> bool {
@@ -200,6 +204,8 @@ impl Code {
             Code::W204 => "deprecated `pub` visibility",
             Code::W205 => "legacy entries.lib C surface",
             Code::W206 => "implicit C surface fallback",
+            Code::W207 => "deprecated API use",
+            Code::W208 => "unused must-use result",
             Code::P101 => "compiler-restructured reduction nest",
             Code::P102 => "compiler-versioned bounds checks",
             Code::P201 => "missed reduction restructure",
@@ -259,6 +265,8 @@ impl Code {
             "W204" => Code::W204,
             "W205" => Code::W205,
             "W206" => Code::W206,
+            "W207" => Code::W207,
+            "W208" => Code::W208,
             "P101" => Code::P101,
             "P102" => Code::P102,
             "P201" => Code::P201,
@@ -325,6 +333,8 @@ pub const ALL: &[Code] = &[
     Code::W204,
     Code::W205,
     Code::W206,
+    Code::W207,
+    Code::W208,
     Code::P101,
     Code::P102,
     Code::P201,

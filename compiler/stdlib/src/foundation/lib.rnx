@@ -2,7 +2,8 @@
 //!
 //! This package declares `Int`, `Float`, `FastFloat`, `Bool`, `String`,
 //! `Char`, `Array`, `Map`, `Set`, `Error`, `Any`, `Void`, `GenRef`,
-//! `Result`, `Iterator`, `Iterable`, and `ArrayIter`, together with the
+//! `Arch`, `OS`, `CPU`, `Target`, `Result`, `Iterator`, `Iterable`, and
+//! `ArrayIter`, together with the
 //! `Array` and `String` extension methods. It imports only the native
 //! `runtime "bytes"` and `runtime "core"` shims, so a target prelude can
 //! provide the foundation catalog without pulling `@std/io` or
@@ -192,6 +193,54 @@ pub class Void {}
  * alive. ARC owns, `GenRef` points back; use `#[Allow(CyclicReference)]`
  * on a field for a strong cycle you mean to break yourself. */
 pub class GenRef {}
+
+/** Instruction set family of the active target. `Target.arch` is a
+ * comptime fact the compiler rewrites to a qualified member of this
+ * enum, so `Arch.X86_64` names the x86_64 family and `Arch.Aarch64`
+ * the AArch64 family. */
+pub enum Arch {
+    X86_64,
+    Aarch64,
+    Wasm32,
+}
+
+/** Operating system of the active target. `Target.os` is a comptime
+ * fact the compiler rewrites to a qualified member of this enum, so
+ * `OS.macOS` names macOS and `OS.None` names a target with no host
+ * operating system. */
+pub enum OS {
+    Linux,
+    Windows,
+    macOS,
+    UEFI,
+    WASI,
+    FreeBSD,
+    None,
+}
+
+/** CPU feature tier of the running machine. Catalog stub: `CPU.tier()`
+ * is compiler-claimed and lowered to the `rnx_cpu_tier` runtime probe,
+ * so the class has no members here.
+ *
+ * `CPU.tier()` returns 0..3: 0 is the baseline, 1 is the x86-64-v2
+ * class, 2 is x86-64-v3, and 3 is x86-64-v4. On AArch64, 1 means the
+ * machine is SVE-capable and 0 means it is not. On a freestanding
+ * target `CPU.tier()` returns 0 today; that is temporary.
+ */
+pub class CPU {}
+
+/** Build target facts. Catalog stub: `Target` is never instantiated
+ * and its members are comptime facts, not runtime fields, so the
+ * class has no members here. The compiler strips and rewrites these
+ * facts before code generation.
+ *
+ * Facts: `arch: Arch`, `os: OS`, `pointerBits: Int`, `level: Int`,
+ * `isX86_64: Bool`, `isAarch64: Bool`, `isTest: Bool`, and
+ * `hasThreads: Bool`. A live `Target.arch` read becomes the matching
+ * qualified enum member, such as `Arch.X86_64`, and `Target.os`
+ * becomes a member such as `OS.macOS`.
+ */
+pub class Target {}
 
 /** Success-or-error value: `Ok` carries a payload, `Err` carries an
  * error. Merged into every program as `std.prelude.Result`.

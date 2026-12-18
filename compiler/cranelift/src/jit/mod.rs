@@ -163,6 +163,7 @@ struct RtIds {
     os_homedir: FuncId,
     os_cpu_count: FuncId,
     os_uptime: FuncId,
+    cpu_tier: FuncId,
     map_new: FuncId,
     map_set: FuncId,
     map_get: FuncId,

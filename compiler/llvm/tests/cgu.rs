@@ -352,7 +352,7 @@ fn unit_hash_ignores_function_position() {
 #[test]
 fn heavy_bodies_below_fn_threshold_still_split() {
     let mut src = String::new();
-    for i in 0..20 {
+    for i in 0..19 {
         src.push_str(&format!("fn Heavy{i}(x: Int): Int {{ let a = x let k = 0 while k < 40 {{ "));
         for _ in 0..30 {
             src.push_str("a = a + k a = a * 3 + 1 ");
@@ -361,7 +361,7 @@ fn heavy_bodies_below_fn_threshold_still_split() {
     }
     src.push_str("fn Main(): Int { return Heavy0(1); } ");
     let lir = lowered(&src);
-    assert!(lir.functions.len() < 64, "fixture must sit below the old fn threshold");
+    assert!(lir.functions.len() < 64, "fixture must sit below the old fn threshold, count={}", lir.functions.len());
     let plan = plan_cgus(&lir, 8, OptLevel::Dev);
     assert!(plan.total_weight >= 512, "weight {} must clear the weight threshold", plan.total_weight);
     assert!(plan.units.len() > 1);

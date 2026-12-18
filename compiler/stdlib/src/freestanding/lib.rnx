@@ -41,7 +41,11 @@ export {
     Result,
     Iterator,
     Iterable,
-    ArrayIter
+    ArrayIter,
+    Arch,
+    OS,
+    CPU,
+    Target
 } from "@std/foundation";
 export { RnxHost } from "@std/env";
 

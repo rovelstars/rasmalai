@@ -3,6 +3,37 @@ use diagnostics::{decl_file, Code, DeclFiles, Diagnostic, Span};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+pub(super) fn deprecated_message(attrs: &[Attr]) -> Option<String> {
+    for a in attrs {
+        if &*a.name == "Deprecated" {
+            for arg in &a.args {
+                if let Expr::Interp(parts) = &arg.node {
+                    let mut text = String::new();
+                    let mut plain = true;
+                    for part in parts {
+                        match part {
+                            InterpPart::Text(t) => text.push_str(t),
+                            InterpPart::Expr(_) => {
+                                plain = false;
+                                break;
+                            }
+                        }
+                    }
+                    if plain {
+                        return Some(text);
+                    }
+                }
+            }
+            return Some(String::new());
+        }
+    }
+    None
+}
+
+pub(super) fn has_must_use(attrs: &[Attr]) -> bool {
+    attrs.iter().any(|a| &*a.name == "MustUse")
+}
+
 pub(super) fn check_w104(class: &str, members: &[Spanned<ClassMember>], diags: &mut Vec<Diagnostic>) {
     for m in members {
         let body = match &m.node {

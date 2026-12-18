@@ -122,6 +122,7 @@ pub(super) struct FnLower<'a, M> {
     pub(super) os_homedir: FuncId,
     pub(super) os_cpu_count: FuncId,
     pub(super) os_uptime: FuncId,
+    pub(super) cpu_tier: FuncId,
     pub(super) map_new: FuncId,
     pub(super) map_set: FuncId,
     pub(super) map_get: FuncId,

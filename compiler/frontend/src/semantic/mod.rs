@@ -8,7 +8,7 @@ use std::sync::Arc;
 mod lints;
 mod walker;
 
-use self::lints::{check_cyclic_defaults, check_w104, check_w108, check_w109};
+use self::lints::{check_cyclic_defaults, check_w104, check_w108, check_w109, deprecated_message, has_must_use};
 
 pub fn check(module: &Module) -> Vec<Diagnostic> {
     check_with_files(module, &DeclFiles::new())
@@ -111,6 +111,7 @@ pub(crate) const SCOPE_BUILTINS: &[&str] = &[
     "typeOf",
     "Pointer",
     "Address",
+    "CPU",
     "__testCheck",
 ];
 
@@ -351,6 +352,12 @@ struct ScopeCheck<'a> {
     union_members: BTreeMap<Arc<str>, Vec<String>>,
     async_fns: BTreeSet<Arc<str>>,
     async_methods: BTreeMap<Arc<str>, BTreeSet<Arc<str>>>,
+    deprecated_fns: BTreeMap<Arc<str>, String>,
+    deprecated_types: BTreeMap<Arc<str>, String>,
+    deprecated_methods: BTreeMap<String, String>,
+    deprecated_fields: BTreeMap<String, String>,
+    must_use_fns: BTreeSet<Arc<str>>,
+    must_use_methods: BTreeSet<String>,
     scopes: Vec<BTreeMap<Arc<str>, VarInfo>>,
     used_prelude: BTreeSet<Arc<str>>,
     allow_this: bool,
@@ -480,6 +487,47 @@ fn let_names_stmt(s: &Stmt, out: &mut BTreeSet<Arc<str>>) {
         _ => {}
     }
 }
+fn index_fn_attrs(
+    name: &str,
+    attrs: &[Attr],
+    deprecated: &mut BTreeMap<Arc<str>, String>,
+    must_use: &mut BTreeSet<Arc<str>>,
+) {
+    let short = name.rsplit('.').next().unwrap_or(name);
+    if let Some(msg) = deprecated_message(attrs) {
+        deprecated.insert(Arc::from(name), msg.clone());
+        deprecated.insert(Arc::from(short), msg);
+    }
+    if has_must_use(attrs) {
+        must_use.insert(Arc::from(name));
+        must_use.insert(Arc::from(short));
+    }
+}
+
+fn index_type_attrs(name: &str, attrs: &[Attr], deprecated: &mut BTreeMap<Arc<str>, String>) {
+    let short = crate::prelude::short_name(name);
+    if let Some(msg) = deprecated_message(attrs) {
+        deprecated.insert(Arc::from(name), msg.clone());
+        deprecated.insert(Arc::from(short), msg);
+    }
+}
+
+fn index_method_attrs(
+    type_short: &str,
+    f: &FnDecl,
+    deprecated: &mut BTreeMap<String, String>,
+    must_use: &mut BTreeSet<String>,
+) {
+    let short = f.name.rsplit('.').next().unwrap_or(&*f.name);
+    let key = format!("{type_short}.{short}");
+    if let Some(msg) = deprecated_message(&f.attrs) {
+        deprecated.insert(key.clone(), msg);
+    }
+    if has_must_use(&f.attrs) {
+        must_use.insert(key);
+    }
+}
+
 fn run_scope_check<'m>(module: &'m Module, files: &DeclFiles) -> ScopeCheck<'m> {
     run_scope_check_with(module, files, None)
 }
@@ -513,6 +561,12 @@ fn run_scope_check_with<'m>(
     let mut ctors: BTreeMap<Arc<str>, (usize, usize)> = BTreeMap::new();
     let mut ctor_params: BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>> = BTreeMap::new();
     let mut let_names: BTreeSet<Arc<str>> = BTreeSet::new();
+    let mut deprecated_fns: BTreeMap<Arc<str>, String> = BTreeMap::new();
+    let mut deprecated_types: BTreeMap<Arc<str>, String> = BTreeMap::new();
+    let mut deprecated_methods: BTreeMap<String, String> = BTreeMap::new();
+    let mut deprecated_fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut must_use_fns: BTreeSet<Arc<str>> = BTreeSet::new();
+    let mut must_use_methods: BTreeSet<String> = BTreeSet::new();
     let mut extensions: BTreeMap<Arc<str>, BTreeMap<Arc<str>, (usize, usize)>> = BTreeMap::new();
     let mut ext_params: BTreeMap<Arc<str>, BTreeMap<Arc<str>, Vec<(Arc<str>, Option<String>)>>> =
         BTreeMap::new();
@@ -538,8 +592,10 @@ fn run_scope_check_with<'m>(
                 if f.is_async {
                     async_fns.insert(f.name.clone());
                 }
+                index_fn_attrs(&f.name, &f.attrs, &mut deprecated_fns, &mut must_use_fns);
             }
-            Decl::Class { name, extends, with, .. } => {
+            Decl::Class { name, extends, with, attrs, .. } => {
+                index_type_attrs(name, attrs, &mut deprecated_types);
                 globals.insert(name.clone());
                 classes.insert(name.clone());
                 let cshort: Arc<str> = Arc::from(crate::prelude::short_name(name));
@@ -567,11 +623,13 @@ fn run_scope_check_with<'m>(
                     }
                 }
             }
-            Decl::Struct { name, .. } => {
+            Decl::Struct { name, attrs, .. } => {
                 globals.insert(name.clone());
                 structs.insert(name.clone());
+                index_type_attrs(name, attrs, &mut deprecated_types);
             }
-            Decl::Enum { name, members, .. } => {
+            Decl::Enum { name, members, attrs, .. } => {
+                index_type_attrs(name, attrs, &mut deprecated_types);
                 globals.insert(name.clone());
                 let eshort: Arc<str> = Arc::from(crate::prelude::short_name(name));
                 if eshort.starts_with("__rnx_union_") {
@@ -589,8 +647,9 @@ fn run_scope_check_with<'m>(
                     );
                 }
             }
-            Decl::Record { name, .. } => {
+            Decl::Record { name, attrs, .. } => {
                 globals.insert(name.clone());
+                index_type_attrs(name, attrs, &mut deprecated_types);
             }
             Decl::Const { name, .. } => {
                 globals.insert(name.clone());
@@ -732,8 +791,12 @@ fn run_scope_check_with<'m>(
                     if f.is_async {
                         async_methods.entry(cshort.clone()).or_default().insert(f.name.clone());
                     }
+                    index_method_attrs(&cshort, f, &mut deprecated_methods, &mut must_use_methods);
                 }
                 ClassMember::Field(f) => {
+                    if let Some(msg) = deprecated_message(&f.attrs) {
+                        deprecated_fields.insert(format!("{cshort}.{}", f.name), msg);
+                    }
                     fields.entry(cshort.clone()).or_default().insert(f.name.clone());
                     if let Some(t) = f.ty.as_ref().and_then(ty_name) {
                         field_types
@@ -782,6 +845,7 @@ fn run_scope_check_with<'m>(
                             .map(|p| (p.name.clone(), p.ty.as_ref().and_then(ty_name)))
                             .collect(),
                     );
+                    index_method_attrs(&tname, f, &mut deprecated_methods, &mut must_use_methods);
                 }
             }
             }
@@ -896,6 +960,12 @@ fn run_scope_check_with<'m>(
         union_members,
         async_fns,
         async_methods,
+        deprecated_fns,
+        deprecated_types,
+        deprecated_methods,
+        deprecated_fields,
+        must_use_fns,
+        must_use_methods,
         scopes: Vec::new(),
         used_prelude: BTreeSet::new(),
         allow_this: false,

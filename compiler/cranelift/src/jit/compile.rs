@@ -425,6 +425,7 @@ impl Jit {
         builder.symbol("rnx_os_homedir", runtime::native::rnx_os_homedir as *const u8);
         builder.symbol("rnx_os_cpu_count", runtime::native::rnx_os_cpu_count as *const u8);
         builder.symbol("rnx_os_uptime", runtime::native::rnx_os_uptime as *const u8);
+        builder.symbol("rnx_cpu_tier", runtime::native::rnx_cpu_tier as *const u8);
         builder.symbol("rnx_map_new", runtime::native::rnx_map_new as *const u8);
         builder.symbol("rnx_map_set", runtime::native::rnx_map_set as *const u8);
         builder.symbol("rnx_map_get", runtime::native::rnx_map_get as *const u8);
@@ -1303,6 +1304,7 @@ impl Jit {
         let os_homedir = proc_decl(&mut *module, "rnx_os_homedir", &proc0_sig)?;
         let os_cpu_count = proc_decl(&mut *module, "rnx_os_cpu_count", &proc0_sig)?;
         let os_uptime = proc_decl(&mut *module, "rnx_os_uptime", &proc0_sig)?;
+        let cpu_tier = proc_decl(&mut *module, "rnx_cpu_tier", &proc0_sig)?;
         let mut map_new_sig = Signature::new(host_call_conv());
         map_new_sig.returns.push(AbiParam::new(types::I64));
         let map_new = module
@@ -1931,6 +1933,7 @@ impl Jit {
             os_homedir,
             os_cpu_count,
             os_uptime,
+            cpu_tier,
             map_new,
             map_set,
             map_get,
@@ -2371,7 +2374,7 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(
@@ -2759,6 +2762,7 @@ pub(super) fn lower_fn<M: Module>(
         os_homedir: rt.os_homedir,
         os_cpu_count: rt.os_cpu_count,
         os_uptime: rt.os_uptime,
+        cpu_tier: rt.cpu_tier,
         map_new: rt.map_new,
         map_set: rt.map_set,
         map_get: rt.map_get,

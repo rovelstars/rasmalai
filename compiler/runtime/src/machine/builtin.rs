@@ -401,6 +401,7 @@ enum BuiltinId {
     RnxOsHomedir,
     RnxOsCpuCount,
     RnxOsUptime,
+    RnxCpuTier,
     RnxStringLen,
     RnxStringSlice,
     RnxStringIndexOf,
@@ -740,6 +741,7 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_os_homedir", BuiltinId::RnxOsHomedir),
     ("__rnx_os_cpu_count", BuiltinId::RnxOsCpuCount),
     ("__rnx_os_uptime", BuiltinId::RnxOsUptime),
+    ("__rnx_cpu_tier", BuiltinId::RnxCpuTier),
     ("__rnx_string_len", BuiltinId::RnxStringLen),
     ("__rnx_string_slice", BuiltinId::RnxStringSlice),
     ("__rnx_string_index_of", BuiltinId::RnxStringIndexOf),
@@ -2308,6 +2310,12 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Value::Float(f64::from_bits(unsafe { crate::native::rnx_os_uptime() }), lir::instr::FloatKind::Strict))
             }
+            Some(BuiltinId::RnxCpuTier) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                Ok(Value::Int(unsafe { crate::native::rnx_cpu_tier() }))
+            }
             Some(BuiltinId::RnxStringLen) => match args.as_slice() {
                 [Value::Str(s)] => Ok(Value::Int(s.chars().count() as i64)),
                 _ => Err(self.native_value_error(span)),
@@ -3739,7 +3747,7 @@ mod tests {
 
     #[test]
     fn builtin_table_resolves_every_builtin_name() {
-        assert_eq!(BUILTIN_NAMES.len(), 336);
+        assert_eq!(BUILTIN_NAMES.len(), 337);
         for (name, id) in BUILTIN_NAMES {
             assert_eq!(builtin_id(name), Some(*id), "builtin {name}");
             assert_eq!(

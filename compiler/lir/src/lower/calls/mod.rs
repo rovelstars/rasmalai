@@ -867,6 +867,9 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 if &**root == "ThreadPool" {
                     return self.lower_pool_init(field, args, span);
                 }
+                if &**root == "CPU" || root.ends_with(".CPU") {
+                    return self.lower_cpu(field, args, span);
+                }
                 if &**root == "Pointer" || root.ends_with(".Pointer") {
                     return self.lower_pointer_from_address(field, targs, args, span);
                 }

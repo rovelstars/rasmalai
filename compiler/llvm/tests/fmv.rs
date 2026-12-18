@@ -62,7 +62,7 @@ fn release_ir_stays_single_version_off_x86_64() {
     let lir = lir_of(LOOP_SRC, "irplain");
     let ir = release_ir(&lir, "fmv_plain", Some("aarch64-unknown-linux-gnu")).unwrap_or_else(|e| panic!("{e}"));
     assert!(!ir.contains(".v3"), "non-x86 target must stay single-version:\n{ir}");
-    assert!(!ir.contains("rnx_cpu_tier"), "no probe without versions:\n{ir}");
+    assert!(!ir.contains("call i64 @rnx_cpu_tier"), "no probe call without versions:\n{ir}");
 }
 
 #[test]
@@ -96,5 +96,5 @@ fn release_ir_leaves_loopless_functions_single_version() {
     let lir = lir_of(FLAT_SRC, "flat");
     let ir = release_ir(&lir, "fmv_flat", Some("x86_64-unknown-linux-gnu")).unwrap_or_else(|e| panic!("{e}"));
     assert!(!ir.contains(".v3"), "loopless code must stay single-version:\n{ir}");
-    assert!(!ir.contains("rnx_cpu_tier"), "no probe without versions:\n{ir}");
+    assert!(!ir.contains("call i64 @rnx_cpu_tier"), "no probe call without versions:\n{ir}");
 }

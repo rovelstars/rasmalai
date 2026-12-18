@@ -25,6 +25,7 @@ mod project_config;
 mod regex_literal;
 mod runtime_imports;
 mod syntax_modules;
+mod target_cfg;
 mod toplevel_script;
 mod type_safety;
 mod union_types;

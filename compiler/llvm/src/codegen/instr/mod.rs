@@ -214,6 +214,7 @@ pub(super) struct FnCx<'ctx> {
     pub(super) os_homedir: FunctionValue<'ctx>,
     pub(super) os_cpu_count: FunctionValue<'ctx>,
     pub(super) os_uptime: FunctionValue<'ctx>,
+    pub(super) cpu_tier: FunctionValue<'ctx>,
     pub(super) map_new: FunctionValue<'ctx>,
     pub(super) map_set: FunctionValue<'ctx>,
     pub(super) map_get: FunctionValue<'ctx>,
