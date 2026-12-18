@@ -2697,12 +2697,14 @@ pub(super) fn lower_calls(
                     || &**n == "__rnx_os_cpu_count"
                     || &**n == "__rnx_os_uptime"
                     || &**n == "__rnx_cpu_tier"
+                    || &**n == "__rnx_hw_enabled"
                 {
                     let callee = match &**n {
                         "__rnx_process_pid" => cx.proc_pid,
                         "__rnx_process_all_env_count" => cx.proc_all_env_count,
                         "__rnx_os_cpu_count" => cx.os_cpu_count,
                         "__rnx_cpu_tier" => cx.cpu_tier,
+                        "__rnx_hw_enabled" => cx.hw_enabled,
                         _ => cx.os_uptime,
                     };
                     let site = cx.builder.build_call(callee, &[], "").map_err(err)?;
@@ -2717,6 +2719,118 @@ pub(super) fn lower_calls(
                                 Code::E108,
                                 "llvm subset: process call returned void",
                             ));
+                        }
+                    }
+                    return Ok(());
+                }
+                if &**n == "__rnx_hw_register_code" {
+                    let fid = load(cx, args[0])?;
+                    let mut handler: Option<usize> = None;
+                    if let Some(cur) = lir.functions.iter().find(|f| &*f.name == fname) {
+                        for b in &cur.blocks {
+                            for ins in &b.instrs {
+                                if let Instr::ClosureNew { dst: cdst, func, .. } = ins
+                                    && *cdst == args[1]
+                                {
+                                    handler = Some(*func);
+                                }
+                            }
+                        }
+                    }
+                    let handler = handler.ok_or_else(|| {
+                        Diagnostic::new(
+                            Code::E108,
+                            "llvm subset: hw_register_code handler is not a function name",
+                        )
+                    })?;
+                    let hname = &lir.functions[handler].name;
+                    let fv = cx.func_get(hname).ok_or_else(|| {
+                        Diagnostic::new(
+                            Code::E108,
+                            format!("llvm subset: unknown hw handler `{hname}`"),
+                        )
+                    })?;
+                    let i64t = cx.context.i64_type();
+                    let addr = cx
+                        .builder
+                        .build_ptr_to_int(fv.as_global_value().as_pointer_value(), i64t, "")
+                        .map_err(err)?;
+                    cx.builder
+                        .build_call(cx.hw_register_code, &[fid.into(), addr.into()], "")
+                        .map_err(err)?;
+                    return Ok(());
+                }
+                if &**n == "__rnx_hw_enable"
+                    || &**n == "__rnx_hw_disable"
+                    || &**n == "__rnx_asm_wait"
+                    || &**n == "__rnx_asm_pause"
+                    || &**n == "__rnx_asm_barrier"
+                {
+                    let callee = match &**n {
+                        "__rnx_hw_enable" => cx.hw_enable,
+                        "__rnx_hw_disable" => cx.hw_disable,
+                        "__rnx_asm_wait" => cx.asm_wait,
+                        "__rnx_asm_pause" => cx.asm_pause,
+                        _ => cx.asm_barrier,
+                    };
+                    cx.builder.build_call(callee, &[], "").map_err(err)?;
+                    return Ok(());
+                }
+                if &**n == "__rnx_port_in" || &**n == "__rnx_sysreg_read" {
+                    let callee = if &**n == "__rnx_port_in" {
+                        cx.port_in
+                    } else {
+                        cx.sysreg_read
+                    };
+                    let a = load(cx, args[0])?;
+                    let site = cx.builder.build_call(callee, &[a.into()], "").map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                store(cx, *d, v)?;
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            return Err(Diagnostic::new(
+                                Code::E108,
+                                "llvm subset: hw call returned void",
+                            ));
+                        }
+                    }
+                    return Ok(());
+                }
+                if &**n == "__rnx_hw_end" {
+                    let a = load(cx, args[0])?;
+                    cx.builder
+                        .build_call(cx.hw_end, &[a.into()], "")
+                        .map_err(err)?;
+                    return Ok(());
+                }
+                if &**n == "__rnx_hw_register" || &**n == "__rnx_port_out" || &**n == "__rnx_sysreg_write" {
+                    let callee = match &**n {
+                        "__rnx_hw_register" => cx.hw_register,
+                        "__rnx_port_out" => cx.port_out,
+                        _ => cx.sysreg_write,
+                    };
+                    let a = load(cx, args[0])?;
+                    let b = load(cx, args[1])?;
+                    let site = cx
+                        .builder
+                        .build_call(callee, &[a.into(), b.into()], "")
+                        .map_err(err)?;
+                    match site.try_as_basic_value() {
+                        ValueKind::Basic(v) => {
+                            if let Some(d) = dst {
+                                store(cx, *d, v)?;
+                            }
+                        }
+                        ValueKind::Instruction(_) => {
+                            if &**n == "__rnx_hw_register" {
+                                return Err(Diagnostic::new(
+                                    Code::E108,
+                                    "llvm subset: hw_register returned void",
+                                ));
+                            }
                         }
                     }
                     return Ok(());

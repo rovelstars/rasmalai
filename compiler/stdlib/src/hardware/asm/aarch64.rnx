@@ -1,0 +1,48 @@
+//! AArch64 system register access.
+//!
+//! This module is AArch64 only. Importing it on another architecture
+//! fails instead of silently mapping the names onto different
+//! registers.
+
+/** System registers reachable through `SysRegs`, in the order the
+ * target runtime floor assigns them. The variant index is the
+ * register number the floor reads and writes, so the order here is
+ * part of the contract and does not change.
+ */
+pub enum SysReg {
+    /** Register 0: vector base address register, exception level 1. */
+    VbarEl1,
+    /** Register 1: interrupt mask flags. Bit 7 and bit 6 mask IRQ and
+     * FIQ delivery at exception level 1. */
+    Daif,
+    /** Register 2: saved program status, exception level 1. */
+    SpsrEl1,
+    /** Register 3: saved program counter, exception level 1. */
+    ElrEl1,
+    /** Register 4: exception syndrome register, exception level 1. */
+    EsrEl1,
+    /** Register 5: fault address register, exception level 1. */
+    FarEl1,
+    /** Register 6: interrupt controller acknowledge register. Reading
+     * it claims the pending interrupt and starts its handler, so the
+     * read consumes the interrupt. */
+    IccIar1El1,
+    /** Register 7: interrupt controller end-of-interrupt register.
+     * Writing the claimed ID back ends the interrupt. */
+    IccEoi1El1,
+    /** Register 8: thread pointer register, exception level 1. */
+    TpidrEl1,
+    /** Register 9: context ID register, exception level 1. */
+    ContextidrEl1
+}
+
+/** AArch64 system register read and write. Catalog stub: `read` and
+ * `write` are compiler builtins lowered to `mrs` and `msr`
+ * instructions, so the class has no members here. AArch64 only.
+ *
+ * Statics: `read(reg: SysReg): Int` and `write(reg: SysReg, value:
+ * Int): Void`. Both are `unsafe`: the call sits inside an `unsafe`
+ * block. The register is named by the `SysReg` enum, never by a raw
+ * encoding.
+ */
+pub class SysRegs {}

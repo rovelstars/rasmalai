@@ -426,6 +426,19 @@ impl Jit {
         builder.symbol("rnx_os_cpu_count", runtime::native::rnx_os_cpu_count as *const u8);
         builder.symbol("rnx_os_uptime", runtime::native::rnx_os_uptime as *const u8);
         builder.symbol("rnx_cpu_tier", runtime::native::rnx_cpu_tier as *const u8);
+        builder.symbol("__rnx_hw_register", runtime::native::__rnx_hw_register as *const u8);
+        builder.symbol("__rnx_hw_register_code", runtime::native::__rnx_hw_register_code as *const u8);
+        builder.symbol("__rnx_hw_enable", runtime::native::__rnx_hw_enable as *const u8);
+        builder.symbol("__rnx_hw_disable", runtime::native::__rnx_hw_disable as *const u8);
+        builder.symbol("__rnx_hw_enabled", runtime::native::__rnx_hw_enabled as *const u8);
+        builder.symbol("__rnx_hw_end", runtime::native::__rnx_hw_end as *const u8);
+        builder.symbol("__rnx_port_in", runtime::native::__rnx_port_in as *const u8);
+        builder.symbol("__rnx_port_out", runtime::native::__rnx_port_out as *const u8);
+        builder.symbol("__rnx_asm_wait", runtime::native::__rnx_asm_wait as *const u8);
+        builder.symbol("__rnx_asm_pause", runtime::native::__rnx_asm_pause as *const u8);
+        builder.symbol("__rnx_asm_barrier", runtime::native::__rnx_asm_barrier as *const u8);
+        builder.symbol("__rnx_sysreg_read", runtime::native::__rnx_sysreg_read as *const u8);
+        builder.symbol("__rnx_sysreg_write", runtime::native::__rnx_sysreg_write as *const u8);
         builder.symbol("rnx_map_new", runtime::native::rnx_map_new as *const u8);
         builder.symbol("rnx_map_set", runtime::native::rnx_map_set as *const u8);
         builder.symbol("rnx_map_get", runtime::native::rnx_map_get as *const u8);
@@ -1273,6 +1286,14 @@ impl Jit {
             proc7_sig.params.push(AbiParam::new(types::I64));
         }
         proc7_sig.returns.push(AbiParam::new(types::I64));
+        let mut hw_void0_sig = Signature::new(host_call_conv());
+        let mut hw1_sig = Signature::new(host_call_conv());
+        hw1_sig.params.push(AbiParam::new(types::I64));
+        hw1_sig.returns.push(AbiParam::new(types::I64));
+        let mut hw2_sig = Signature::new(host_call_conv());
+        hw2_sig.params.push(AbiParam::new(types::I64));
+        hw2_sig.params.push(AbiParam::new(types::I64));
+        hw2_sig.returns.push(AbiParam::new(types::I64));
         let proc_decl = |module: &mut M, name: &str, sig: &Signature| {
             module
                 .declare_function(name, Linkage::Import, sig)
@@ -1305,6 +1326,19 @@ impl Jit {
         let os_cpu_count = proc_decl(&mut *module, "rnx_os_cpu_count", &proc0_sig)?;
         let os_uptime = proc_decl(&mut *module, "rnx_os_uptime", &proc0_sig)?;
         let cpu_tier = proc_decl(&mut *module, "rnx_cpu_tier", &proc0_sig)?;
+        let hw_register = proc_decl(&mut *module, "__rnx_hw_register", &hw2_sig)?;
+        let hw_register_code = proc_decl(&mut *module, "__rnx_hw_register_code", &void2_sig)?;
+        let hw_enable = proc_decl(&mut *module, "__rnx_hw_enable", &hw_void0_sig)?;
+        let hw_disable = proc_decl(&mut *module, "__rnx_hw_disable", &hw_void0_sig)?;
+        let hw_enabled = proc_decl(&mut *module, "__rnx_hw_enabled", &proc0_sig)?;
+        let hw_end = proc_decl(&mut *module, "__rnx_hw_end", &void1_sig)?;
+        let port_in = proc_decl(&mut *module, "__rnx_port_in", &hw1_sig)?;
+        let port_out = proc_decl(&mut *module, "__rnx_port_out", &void2_sig)?;
+        let asm_wait = proc_decl(&mut *module, "__rnx_asm_wait", &hw_void0_sig)?;
+        let asm_pause = proc_decl(&mut *module, "__rnx_asm_pause", &hw_void0_sig)?;
+        let asm_barrier = proc_decl(&mut *module, "__rnx_asm_barrier", &hw_void0_sig)?;
+        let sysreg_read = proc_decl(&mut *module, "__rnx_sysreg_read", &hw1_sig)?;
+        let sysreg_write = proc_decl(&mut *module, "__rnx_sysreg_write", &void2_sig)?;
         let mut map_new_sig = Signature::new(host_call_conv());
         map_new_sig.returns.push(AbiParam::new(types::I64));
         let map_new = module
@@ -1934,6 +1968,19 @@ impl Jit {
             os_cpu_count,
             os_uptime,
             cpu_tier,
+            hw_register,
+            hw_register_code,
+            hw_enable,
+            hw_disable,
+            hw_enabled,
+            hw_end,
+            port_in,
+            port_out,
+            asm_wait,
+            asm_pause,
+            asm_barrier,
+            sysreg_read,
+            sysreg_write,
             map_new,
             map_set,
             map_get,
@@ -2374,7 +2421,7 @@ pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Di
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(
@@ -2763,6 +2810,20 @@ pub(super) fn lower_fn<M: Module>(
         os_cpu_count: rt.os_cpu_count,
         os_uptime: rt.os_uptime,
         cpu_tier: rt.cpu_tier,
+        hw_register: rt.hw_register,
+        hw_register_code: rt.hw_register_code,
+        hw_enable: rt.hw_enable,
+        hw_disable: rt.hw_disable,
+        hw_enabled: rt.hw_enabled,
+        hw_end: rt.hw_end,
+        port_in: rt.port_in,
+        port_out: rt.port_out,
+        asm_wait: rt.asm_wait,
+        asm_pause: rt.asm_pause,
+        asm_barrier: rt.asm_barrier,
+        sysreg_read: rt.sysreg_read,
+        sysreg_write: rt.sysreg_write,
+        cur_func: lir.functions.iter().position(|x| x.name == f_raw.name).unwrap_or(usize::MAX),
         map_new: rt.map_new,
         map_set: rt.map_set,
         map_get: rt.map_get,

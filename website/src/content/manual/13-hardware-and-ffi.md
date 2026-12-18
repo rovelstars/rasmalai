@@ -141,6 +141,43 @@ unsafe {
 
 `buf` must outlive the pointer: the address borrows the buffer's memory, and using it after the buffer drops reads freed memory.
 
+## Interrupts on freestanding targets
+
+Kernel code for a none target uses `@std/hardware`. The package declares the `hardware` capability, so the import builds only where the target descriptor provides that facility. `x86_64-unknown-none` provides it. `aarch64-unknown-none` does not yet, and a host target never does, so importing the package there fails with `E108` naming `hardware`.
+
+`Interrupts.register` installs a handler on a line, `enable` and `disable` control delivery, `enabled` reports the current state, and `end` acknowledges a line so it can fire again. `Asm` in `@std/hardware/asm` holds `waitForInterrupt`, `pause`, and `memoryBarrier`, which lower to `hlt`/`wfi`, `pause`/`yield`, and `mfence`/`dsb sy` per architecture.
+
+<!-- rnx-example: fragment freestanding kernel code; it needs a none target with the hardware capability, so the standalone checker does not run it -->
+```rnx
+import { Interrupts } from "@std/hardware";
+import { Asm } from "@std/hardware/asm";
+import { Irq } from "@std/hardware/asm/x86_64";
+
+let ticks = 0;
+
+fn onTimer(): Void {
+    ticks = ticks + 1;
+}
+
+fn Main(): Int {
+    if Interrupts.register(Irq.Timer0, onTimer) == false {
+        return 1;
+    }
+    Interrupts.enable();
+    while ticks < 10 {
+        Asm.waitForInterrupt();
+    }
+    Interrupts.disable();
+    return ticks;
+}
+```
+
+A handler runs in interrupt context. Keep it short: count, set a flag, or drop a value in a buffer, then return. Do not allocate, take a lock, block, or throw inside a handler, and do not call code that can do any of those things. The interrupted code may hold the allocator or the lock, so waiting in the handler would wait forever. Ordinary code picks the work up after the handler returns.
+
+The two architectures name lines differently. On x86_64 the sixteen PC/AT IRQ lines are the `Irq` enum in `@std/hardware/asm/x86_64`, and the CPU vector for a line is `32 + IRQ`. `register` accepts an `Irq` variant or a raw vector `Int`. Port input and output (`Ports.in`, `Ports.out`) live in the same module and stay inside `unsafe` blocks. On AArch64 there are no fixed lines: a handler registers by its interrupt ID (INTID) as a raw `Int`, and `@std/hardware/asm/aarch64` provides system register access through `SysRegs.read` and `SysRegs.write` with the `SysReg` enum. Reading `SysReg.IccIar1El1` claims the pending interrupt, so that read consumes it.
+
+The `x86_64-unknown-none` descriptor carries `-red-zone` in its CPU features. Once interrupts are enabled, a handler can land at any point, so compiled code must not use the SysV red zone below the stack pointer. AArch64 has no red zone and needs no equivalent flag.
+
 ## Shipping C-compatible libraries
 
 The reverse direction, calling Rasmalai from C, is `rnx build --lib`. It compiles the manifest's C surface to a static archive plus a `<basename>.h` header, instead of an executable. Normal builds never provide C symbols.

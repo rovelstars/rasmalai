@@ -2258,6 +2258,276 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         })));
         Ok((dst, Simple::Int))
     }
+    fn hw_int_arg(
+        &mut self,
+        args: &impl ArgList<'ast>,
+        idx: usize,
+        enum_tag_ok: bool,
+        irq_vector: bool,
+    ) -> Result<Local, Diagnostic> {
+        let a = args.view(idx);
+        let (v, _) = a.lower(self)?;
+        self.deny_tuple(v, "in a hardware call", a.span())?;
+        let ty = self
+            .func
+            .locals
+            .get(v as usize)
+            .cloned()
+            .unwrap_or(LirType::Any);
+        let ty = if ty == LirType::Any {
+            self.precise.get(&v).cloned().unwrap_or(ty)
+        } else {
+            ty
+        };
+        if enum_tag_ok && let LirType::Enum(ei) = ty {
+            let dst = self.local(LirType::I64);
+            self.emit(Instr::EnumTag {
+                span: a.span(),
+                dst,
+                scrut: v,
+            });
+            if irq_vector && short_name(&self.module.enums[ei].name) == "Irq" {
+                let base = self.const_int(32, a.span());
+                let shifted = self.local(LirType::I64);
+                self.emit(Instr::Arith {
+                    span: a.span(),
+                    op: ArithOp::Add,
+                    kind: NumKind::Int,
+                    dst: shifted,
+                    lhs: dst,
+                    rhs: base,
+                });
+                return Ok(shifted);
+            }
+            return Ok(dst);
+        }
+        Ok(self.coerce_to_slot(v, &LirType::I64, a.span()))
+    }
+    fn hw_void_call(
+        &mut self,
+        name: &str,
+        argv: Vec<Local>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        self.emit(Instr::Call(Box::new(CallData {
+            span,
+            dsts: vec![],
+            err: None,
+            target: CallTarget::Builtin(name.into()),
+            args: argv,
+        })));
+        let dst = self.local(LirType::Null);
+        self.emit(Instr::Const {
+            span,
+            dst,
+            lit: Lit::Null,
+        });
+        Ok((dst, Simple::Other))
+    }
+    fn hw_arity(
+        &mut self,
+        cat: &str,
+        field: &str,
+        args: &impl ArgList<'ast>,
+        want: usize,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if args.len() != want {
+            let msg = if want == 0 {
+                format!("`{cat}.{field}` takes no args")
+            } else {
+                format!("`{cat}.{field}` takes {want} args")
+            };
+            return self.fail(self.err(Code::E108, msg, span));
+        }
+        Ok(())
+    }
+    pub(super) fn lower_hw(
+        &mut self,
+        cat: &str,
+        field: &str,
+        args: &impl ArgList<'ast>,
+        span: Span,
+    ) -> Result<(Local, Simple), Diagnostic> {
+        match cat {
+            "Interrupts" => match field {
+                "register" => {
+                    self.hw_arity(cat, field, args, 2, span)?;
+                    let name = args.view(1).ident_name().ok_or_else(|| {
+                        self.err(
+                            Code::E108,
+                            "`Interrupts.register` needs a function name",
+                            args.view(1).span(),
+                        )
+                    })?;
+                    let id = match self.module.fn_index.get(&*name).copied() {
+                        Some(id) => id,
+                        None => {
+                            let suffix = format!(".{name}");
+                            let mut found: Vec<usize> = self
+                                .module
+                                .fn_index
+                                .iter()
+                                .filter(|(k, _)| k.ends_with(&suffix))
+                                .map(|(_, id)| *id)
+                                .collect();
+                            match found.len() {
+                                1 => found.pop().unwrap(),
+                                0 => {
+                                    return self.fail(self.err(
+                                        Code::E108,
+                                        format!("unknown function `{name}`"),
+                                        args.view(1).span(),
+                                    ));
+                                }
+                                _ => {
+                                    return self.fail(self.err(
+                                        Code::E108,
+                                        format!("ambiguous function `{name}`"),
+                                        args.view(1).span(),
+                                    ));
+                                }
+                            }
+                        }
+                    };
+                    let target = &self.module.functions[id];
+                    if !target.params.is_empty() || target.throws {
+                        return self.fail(self.err(
+                            Code::E108,
+                            "`Interrupts.register` needs a zero-arg non-throwing function",
+                            args.view(1).span(),
+                        ));
+                    }
+                    let vector = self.hw_int_arg(args, 0, true, true)?;
+                    let fid = self.local(LirType::I64);
+                    self.emit(Instr::Const {
+                        span,
+                        dst: fid,
+                        lit: Lit::Int(id as i64),
+                    });
+                    let clo = self.local(LirType::Closure);
+                    self.emit(Instr::ClosureNew {
+                        span,
+                        dst: clo,
+                        func: id,
+                        captures: vec![],
+                        decay: false,
+                        decay_this: false,
+                    });
+                    self.emit(Instr::Call(Box::new(CallData {
+                        span,
+                        dsts: vec![],
+                        err: None,
+                        target: CallTarget::Builtin("__rnx_hw_register_code".into()),
+                        args: vec![fid, clo],
+                    })));
+                    let dst = self.local(LirType::Bool);
+                    self.emit(Instr::Call(Box::new(CallData {
+                        span,
+                        dsts: vec![dst],
+                        err: None,
+                        target: CallTarget::Builtin("__rnx_hw_register".into()),
+                        args: vec![vector, fid],
+                    })));
+                    Ok((dst, Simple::Other))
+                }
+                "enable" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    self.hw_void_call("__rnx_hw_enable", vec![], span)
+                }
+                "disable" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    self.hw_void_call("__rnx_hw_disable", vec![], span)
+                }
+                "enabled" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    let dst = self.local(LirType::Bool);
+                    self.emit(Instr::Call(Box::new(CallData {
+                        span,
+                        dsts: vec![dst],
+                        err: None,
+                        target: CallTarget::Builtin("__rnx_hw_enabled".into()),
+                        args: vec![],
+                    })));
+                    Ok((dst, Simple::Other))
+                }
+                "end" => {
+                    self.hw_arity(cat, field, args, 1, span)?;
+                    let vector = self.hw_int_arg(args, 0, true, true)?;
+                    self.hw_void_call("__rnx_hw_end", vec![vector], span)
+                }
+                _ => self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
+            },
+            "Asm" => match field {
+                "waitForInterrupt" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    self.hw_void_call("__rnx_asm_wait", vec![], span)
+                }
+                "pause" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    self.hw_void_call("__rnx_asm_pause", vec![], span)
+                }
+                "memoryBarrier" => {
+                    self.hw_arity(cat, field, args, 0, span)?;
+                    self.hw_void_call("__rnx_asm_barrier", vec![], span)
+                }
+                _ => self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
+            },
+            "Ports" => match field {
+                "in" | "out" => {
+                    let want = if field == "in" { 1 } else { 2 };
+                    self.hw_arity(cat, field, args, want, span)?;
+                    if self.unsafe_depth == 0 {
+                        return self.fail(self.err(
+                            Code::E202,
+                            format!("`Ports.{field}` requires unsafe block"),
+                            span,
+                        ));
+                    }
+                    if field == "in" {
+                        let port = self.hw_int_arg(args, 0, false, false)?;
+                        let dst = self.local(LirType::I64);
+                        self.emit(Instr::Call(Box::new(CallData {
+                            span,
+                            dsts: vec![dst],
+                            err: None,
+                            target: CallTarget::Builtin("__rnx_port_in".into()),
+                            args: vec![port],
+                        })));
+                        Ok((dst, Simple::Int))
+                    } else {
+                        let port = self.hw_int_arg(args, 0, false, false)?;
+                        let value = self.hw_int_arg(args, 1, false, false)?;
+                        self.hw_void_call("__rnx_port_out", vec![port, value], span)
+                    }
+                }
+                _ => self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
+            },
+            "SysRegs" => match field {
+                "read" => {
+                    self.hw_arity(cat, field, args, 1, span)?;
+                    let reg = self.hw_int_arg(args, 0, true, false)?;
+                    let dst = self.local(LirType::I64);
+                    self.emit(Instr::Call(Box::new(CallData {
+                        span,
+                        dsts: vec![dst],
+                        err: None,
+                        target: CallTarget::Builtin("__rnx_sysreg_read".into()),
+                        args: vec![reg],
+                    })));
+                    Ok((dst, Simple::Int))
+                }
+                "write" => {
+                    self.hw_arity(cat, field, args, 2, span)?;
+                    let reg = self.hw_int_arg(args, 0, true, false)?;
+                    let value = self.hw_int_arg(args, 1, false, false)?;
+                    self.hw_void_call("__rnx_sysreg_write", vec![reg, value], span)
+                }
+                _ => self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
+            },
+            _ => self.fail(self.err(Code::E108, format!("unknown `{cat}.{field}`"), span)),
+        }
+    }
     pub(super) fn pool_task_target(
         &mut self,
         arg: ArgView<'ast>,

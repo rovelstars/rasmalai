@@ -60,7 +60,11 @@ fn none_packs_are_freestanding_and_self_contained() {
         assert_eq!(manifest.prelude, "@std/freestanding");
         assert_eq!(manifest.libc, "none");
         assert_eq!(manifest.object, "elf");
-        assert_eq!(manifest.capabilities, ["alloc"]);
+        if triple == "x86_64-unknown-none" {
+            assert_eq!(manifest.capabilities, ["alloc", "hardware"]);
+        } else {
+            assert_eq!(manifest.capabilities, ["alloc"]);
+        }
         assert_eq!(manifest.tier, 3);
         assert_eq!(manifest.pointer_width, 64);
         assert!(manifest.link.crt.is_empty());

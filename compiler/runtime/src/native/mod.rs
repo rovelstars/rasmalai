@@ -64,6 +64,7 @@ pub mod string;
 #[cfg(not(feature = "freestanding"))]
 pub mod sync;
 pub mod collections;
+pub mod interrupt;
 #[cfg(not(feature = "freestanding"))]
 pub mod pretty;
 #[cfg(not(feature = "freestanding"))]

@@ -1,6 +1,17 @@
+__rnx_asm_barrier
+__rnx_asm_pause
+__rnx_asm_wait
 __rnx_future_cancel
 __rnx_future_poll
 __rnx_future_start
+__rnx_hw_disable
+__rnx_hw_enable
+__rnx_hw_enabled
+__rnx_hw_end
+__rnx_hw_register
+__rnx_hw_register_code
+__rnx_port_in
+__rnx_port_out
 __rnx_reactor_bind_accept
 __rnx_reactor_bind_connect
 __rnx_reactor_bind_dns
@@ -22,6 +33,9 @@ __rnx_sched_signal
 __rnx_sched_signal_error
 __rnx_sched_wait_activity
 __rnx_sync_evict
+__rnx_sysreg_read
+__rnx_sysreg_write
+rnx_a64_exception
 rnx_alloc
 rnx_any_box
 rnx_any_release
@@ -218,6 +232,7 @@ rnx_io_read_line
 rnx_io_set_raw
 rnx_io_warn_missing_arg
 rnx_io_winsize
+rnx_irq_dispatch
 rnx_json_parse
 rnx_json_parse_typed
 rnx_json_proxy_release

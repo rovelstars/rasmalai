@@ -1175,6 +1175,58 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_cpu_tier as *const () as usize,
             ),
             (
+                "__rnx_hw_register",
+                runtime::native::__rnx_hw_register as *const () as usize,
+            ),
+            (
+                "__rnx_hw_register_code",
+                runtime::native::__rnx_hw_register_code as *const () as usize,
+            ),
+            (
+                "__rnx_hw_enable",
+                runtime::native::__rnx_hw_enable as *const () as usize,
+            ),
+            (
+                "__rnx_hw_disable",
+                runtime::native::__rnx_hw_disable as *const () as usize,
+            ),
+            (
+                "__rnx_hw_enabled",
+                runtime::native::__rnx_hw_enabled as *const () as usize,
+            ),
+            (
+                "__rnx_hw_end",
+                runtime::native::__rnx_hw_end as *const () as usize,
+            ),
+            (
+                "__rnx_port_in",
+                runtime::native::__rnx_port_in as *const () as usize,
+            ),
+            (
+                "__rnx_port_out",
+                runtime::native::__rnx_port_out as *const () as usize,
+            ),
+            (
+                "__rnx_asm_wait",
+                runtime::native::__rnx_asm_wait as *const () as usize,
+            ),
+            (
+                "__rnx_asm_pause",
+                runtime::native::__rnx_asm_pause as *const () as usize,
+            ),
+            (
+                "__rnx_asm_barrier",
+                runtime::native::__rnx_asm_barrier as *const () as usize,
+            ),
+            (
+                "__rnx_sysreg_read",
+                runtime::native::__rnx_sysreg_read as *const () as usize,
+            ),
+            (
+                "__rnx_sysreg_write",
+                runtime::native::__rnx_sysreg_write as *const () as usize,
+            ),
+            (
                 "rnx_map_new",
                 runtime::native::rnx_map_new as *const () as usize,
             ),

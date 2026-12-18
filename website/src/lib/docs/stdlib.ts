@@ -385,6 +385,14 @@ export const STD_MODULES: StdModuleMeta[] = [
 			'import { FrameArena } from "@std/alloc";\n\nfn Main(): Int {\n    let scratch = new FrameArena(4096);\n    let p = scratch.alloc(16, 8);\n    scratch.reset();\n    println!(scratch.alloc(16, 8) == p);\n    return 0;\n}\n'
 	},
 	{
+		name: 'hardware',
+		tagline: 'Interrupts, port I/O, and per-architecture assembly intrinsics for freestanding targets.',
+		primaryExport: 'Interrupts',
+		whenToUse:
+			'Reach for @std/hardware on x86_64-unknown-none when a kernel needs interrupt handlers, port input and output, or system register access. It requires the hardware capability, which hosted targets do not provide.',
+		capabilities: ['Interrupt registration and end-of-interrupt', 'x86 port I/O via Ports', 'AArch64 system registers via SysRegs']
+	},
+	{
 		name: 'freestanding',
 		tagline: 'Prelude for none targets with no clock, console, or log packages.',
 		primaryExport: 'String',

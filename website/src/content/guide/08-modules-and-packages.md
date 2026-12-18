@@ -101,6 +101,7 @@ import { fn __rnx_clock_mono(): Int } from runtime "time";
 | `@std/ui` | Declarative View values, layout, controls, text, themes, and accessibility |
 | `@std/app` | Native window, frame clock, input, routing, and the headless Driver |
 | `@std/alloc` | `FrameArena` bump allocation and the optional global arena |
+| `@std/hardware` | Freestanding interrupts, port I/O, and per-architecture assembly intrinsics |
 | `@std/freestanding` | Prelude for none targets with no OS packages |
 | `@std/prelude` | Foundation types (auto-imported) |
 

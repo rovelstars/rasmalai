@@ -54,6 +54,41 @@ fn short_ty_name(t: &Type) -> Option<String> {
     })
 }
 
+fn dotted_ident_path(e: &Expr) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cur = e;
+    loop {
+        match cur {
+            Expr::Ident(n) => {
+                parts.push(n);
+                parts.reverse();
+                return Some(parts.join("."));
+            }
+            Expr::Member { base, field } => {
+                parts.push(field);
+                cur = &base.node;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn int_literal_value(e: &Expr) -> Option<i128> {
+    let mut cur = e;
+    let mut neg = false;
+    loop {
+        match cur {
+            Expr::Int(v) => return Some(if neg { -(*v as i128) } else { *v as i128 }),
+            Expr::UInt(v) => return Some(if neg { -(*v as i128) } else { *v as i128 }),
+            Expr::Unary { op: UnOp::Neg, rhs } => {
+                neg = !neg;
+                cur = &rhs.node;
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn body_return_type(ret: Option<&Type>, is_async: bool) -> Option<String> {
     let ty = ret.and_then(ty_name)?;
     if is_async {
@@ -616,6 +651,142 @@ impl<'a> ScopeCheck<'a> {
         }
     }
 
+    fn check_hw_arity(
+        &mut self,
+        cat: &str,
+        method: &str,
+        args: &[CallArg],
+        arity: usize,
+        span: Span,
+    ) -> bool {
+        if args.len() == arity {
+            return true;
+        }
+        self.diags.push(
+            Diagnostic::new(Code::E108, format!("`{cat}.{method}` takes {arity} args"))
+                .with_span(self.span(span)),
+        );
+        false
+    }
+
+    fn check_hw_int_literal(&mut self, cat: &str, method: &str, arg: &CallArg, max: i64) {
+        let Some(v) = int_literal_value(&arg.value.node) else {
+            return;
+        };
+        if v < 0 || v > max as i128 {
+            self.diags.push(
+                Diagnostic::new(
+                    Code::E108,
+                    format!("`{cat}.{method}` needs an integer literal in 0..={max}, got `{v}`"),
+                )
+                .with_span(self.span(arg.value.span)),
+            );
+        }
+    }
+
+    fn check_hw_register_handler(&mut self, arg: &CallArg) {
+        let ok = dotted_ident_path(&arg.value.node).is_some_and(|full| {
+            let last = full.rsplit('.').next().unwrap_or(full.as_str());
+            !self.shadowed_local(last)
+                && !self.shadowed_local(full.as_str())
+                && self.module.decls.iter().any(|d| {
+                    matches!(&d.node, Decl::Fn(f)
+                        if (&*f.name == full.as_str()
+                            || f.name.rsplit('.').next() == Some(last))
+                            && f.params.is_empty()
+                            && f.ret.as_ref().is_none_or(|t| ty_name(t).as_deref() == Some("Void")))
+                })
+        });
+        if !ok {
+            self.diags.push(
+                Diagnostic::new(
+                    Code::E108,
+                    "`register` handler must be a plain fn name with signature fn name(): Void",
+                )
+                .with_span(self.span(arg.value.span)),
+            );
+        }
+    }
+
+    fn check_hw_unknown(&mut self, cat: &str, method: &str, span: Span) {
+        self.diags.push(
+            Diagnostic::new(Code::E108, format!("unknown static `{cat}.{method}`"))
+                .with_span(self.span(span)),
+        );
+    }
+
+    fn check_interrupts_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        match method {
+            "register" => {
+                if self.check_hw_arity("Interrupts", method, args, 2, span) {
+                    self.check_hw_int_literal("Interrupts", method, &args[0], 255);
+                    self.check_hw_register_handler(&args[1]);
+                }
+            }
+            "enable" | "disable" | "enabled" => {
+                self.check_hw_arity("Interrupts", method, args, 0, span);
+            }
+            "end" => {
+                if self.check_hw_arity("Interrupts", method, args, 1, span) {
+                    self.check_hw_int_literal("Interrupts", method, &args[0], 255);
+                }
+            }
+            _ => self.check_hw_unknown("Interrupts", method, span),
+        }
+    }
+
+    fn check_asm_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        match method {
+            "waitForInterrupt" | "pause" | "memoryBarrier" => {
+                self.check_hw_arity("Asm", method, args, 0, span);
+            }
+            _ => self.check_hw_unknown("Asm", method, span),
+        }
+    }
+
+    fn check_ports_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        if sysroot::target::active_target().arch != sysroot::target::Arch::X86_64 {
+            self.diags.push(
+                Diagnostic::new(Code::E108, "`Ports` is only available on x86_64 targets")
+                    .with_span(self.span(span)),
+            );
+            return;
+        }
+        match method {
+            "in" => {
+                if self.check_hw_arity("Ports", method, args, 1, span) {
+                    self.check_hw_int_literal("Ports", method, &args[0], 65535);
+                }
+            }
+            "out" => {
+                if self.check_hw_arity("Ports", method, args, 2, span) {
+                    self.check_hw_int_literal("Ports", method, &args[0], 65535);
+                    self.check_hw_int_literal("Ports", method, &args[1], 255);
+                }
+            }
+            _ => self.check_hw_unknown("Ports", method, span),
+        }
+    }
+
+    fn check_sysregs_static(&mut self, method: &str, args: &[CallArg], span: Span) {
+        if sysroot::target::active_target().arch != sysroot::target::Arch::Aarch64 {
+            self.diags.push(
+                Diagnostic::new(Code::E108, "`SysRegs` is only available on aarch64 targets")
+                    .with_span(self.span(span)),
+            );
+            return;
+        }
+        match method {
+            "read" => {
+                self.check_hw_arity("SysRegs", method, args, 1, span);
+            }
+            "write" => {
+                self.check_hw_arity("SysRegs", method, args, 2, span);
+            }
+            _ => self.check_hw_unknown("SysRegs", method, span),
+        }
+    }
+
     fn deprecated_diag(&mut self, display: &str, msg: &str, span: Span) {
         let message = if msg.is_empty() {
             format!("`{display}` is deprecated")
@@ -901,6 +1072,12 @@ impl<'a> ScopeCheck<'a> {
                         }
                     }
                     Expr::Member { base, field } => {
+                        if matches!(&**field, "enabled" | "register")
+                            && dotted_ident_path(&base.node)
+                                .is_some_and(|p| p.rsplit('.').next() == Some("Interrupts"))
+                        {
+                            return Some(Cow::Borrowed("Bool"));
+                        }
                         if let Some(base_ty) = self.infer(&base.node) {
                             if let Some((_, _, ret)) = builtin_method_sig(&base_ty, field) {
                                 return ret;
@@ -1345,12 +1522,39 @@ impl<'a> ScopeCheck<'a> {
                             if &**root == "CPU" || root.ends_with(".CPU") {
                                 self.check_cpu_static(field, args, callee.span);
                             }
+                            if &**root == "Interrupts" || root.ends_with(".Interrupts") {
+                                self.check_interrupts_static(field, args, callee.span);
+                            }
+                            if &**root == "Asm" || root.ends_with(".Asm") {
+                                self.check_asm_static(field, args, callee.span);
+                            }
+                            if &**root == "Ports" || root.ends_with(".Ports") {
+                                self.check_ports_static(field, args, callee.span);
+                            }
+                            if &**root == "SysRegs" || root.ends_with(".SysRegs") {
+                                self.check_sysregs_static(field, args, callee.span);
+                            }
                             if crate::prelude::short_name(root) == "Pattern"
                                 && matches!(&**field, "compile" | "tryCompile")
                                 && !self.shadowed_local(root)
                                 && let Some(first) = args.first()
                             {
                                 self.check_regex_literal(&first.value);
+                            }
+                        }
+                        if matches!(&base.node, Expr::Member { .. })
+                            && let Some(path) = dotted_ident_path(&base.node)
+                        {
+                            match path.rsplit('.').next().unwrap_or(path.as_str()) {
+                                "Interrupts" => {
+                                    self.check_interrupts_static(field, args, callee.span)
+                                }
+                                "Asm" => self.check_asm_static(field, args, callee.span),
+                                "Ports" => self.check_ports_static(field, args, callee.span),
+                                "SysRegs" => {
+                                    self.check_sysregs_static(field, args, callee.span)
+                                }
+                                _ => {}
                             }
                         }
                         self.check_deprecated_member_ref(&base.node, field, callee.span);

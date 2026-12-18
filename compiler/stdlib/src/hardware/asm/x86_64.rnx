@@ -1,0 +1,57 @@
+//! x86_64 port I/O and the PC/AT IRQ lines.
+//!
+//! This module is x86_64 only. Importing it on another architecture
+//! fails instead of silently mapping the names onto different lines.
+
+/** PC/AT IRQ lines, in line order. The variant index is the IRQ
+ * number: `Timer0` is IRQ 0 and `AtaSecondary` is IRQ 15. The CPU
+ * vector for a line is `32 + index`, which is what an `Irq` variant
+ * registers when passed to `Interrupts.register`.
+ */
+pub enum Irq {
+    /** IRQ 0: programmable interval timer channel 0. */
+    Timer0,
+    /** IRQ 1: keyboard controller. */
+    Keyboard,
+    /** IRQ 2: cascade line from the second PIC. Never routed to a
+     * device directly. */
+    Cascade,
+    /** IRQ 3: serial port COM2. */
+    Serial0,
+    /** IRQ 4: serial port COM1. */
+    Serial1,
+    /** IRQ 5: parallel port LPT1. */
+    Parallel1,
+    /** IRQ 6: floppy disk controller. */
+    Floppy,
+    /** IRQ 7: parallel port LPT2. */
+    Parallel2,
+    /** IRQ 8: real-time clock. */
+    Rtc,
+    /** IRQ 9: ACPI system control interrupt. */
+    Acpi,
+    /** IRQ 10: free line, commonly a network interface card. */
+    Unused1,
+    /** IRQ 11: free line, commonly a network interface card. */
+    Unused2,
+    /** IRQ 12: PS/2 mouse. */
+    Mouse,
+    /** IRQ 13: math coprocessor. */
+    Coprocessor,
+    /** IRQ 14: primary ATA channel. */
+    AtaPrimary,
+    /** IRQ 15: secondary ATA channel. */
+    AtaSecondary
+}
+
+/** x86 port input and output. Catalog stub: `in` and `out` are
+ * compiler builtins that emit `in` and `out` instructions, so the
+ * class has no members here. x86_64 only.
+ *
+ * Statics: `in(port: Int): Int` reads one byte from `port`, and
+ * `out(port: Int, value: Int): Void` writes one byte to `port`. Both
+ * are `unsafe`: the call sits inside an `unsafe` block. The port
+ * number is the raw I/O port, truncated to 16 bits by the
+ * instruction, and only the low byte of `value` is written.
+ */
+pub class Ports {}

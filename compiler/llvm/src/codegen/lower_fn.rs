@@ -1246,6 +1246,19 @@ pub(super) fn build_module_subset<'ctx>(
     module.add_function("rnx_os_cpu_count", i64t.fn_type(&[], false), None);
     module.add_function("rnx_os_uptime", i64t.fn_type(&[], false), None);
     module.add_function("rnx_cpu_tier", i64t.fn_type(&[], false), None);
+    module.add_function("__rnx_hw_register", i64t.fn_type(&[i64t.into(), i64t.into()], false), None);
+    module.add_function("__rnx_hw_register_code", void_t.fn_type(&[i64t.into(), i64t.into()], false), None);
+    module.add_function("__rnx_hw_enable", void_t.fn_type(&[], false), None);
+    module.add_function("__rnx_hw_disable", void_t.fn_type(&[], false), None);
+    module.add_function("__rnx_hw_enabled", i64t.fn_type(&[], false), None);
+    module.add_function("__rnx_hw_end", void_t.fn_type(&[i64t.into()], false), None);
+    module.add_function("__rnx_port_in", i64t.fn_type(&[i64t.into()], false), None);
+    module.add_function("__rnx_port_out", void_t.fn_type(&[i64t.into(), i64t.into()], false), None);
+    module.add_function("__rnx_asm_wait", void_t.fn_type(&[], false), None);
+    module.add_function("__rnx_asm_pause", void_t.fn_type(&[], false), None);
+    module.add_function("__rnx_asm_barrier", void_t.fn_type(&[], false), None);
+    module.add_function("__rnx_sysreg_read", i64t.fn_type(&[i64t.into()], false), None);
+    module.add_function("__rnx_sysreg_write", void_t.fn_type(&[i64t.into(), i64t.into()], false), None);
     module.add_function("rnx_map_new", ptr_t.fn_type(&[], false), None);
     module.add_function(
         "rnx_map_set",
@@ -2239,7 +2252,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                     let supported = matches!(target, CallTarget::Fn(_))
                         || matches!(target, CallTarget::Foreign { .. })
                         || matches!(target, CallTarget::Value(_))
-                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || frontend::runtime::is_runtime_symbol(n));
+                        || matches!(target, CallTarget::Builtin(n) if &**n == "streq" || &**n == "strcmp" || &**n == "assert" || &**n == "__testCheck" || &**n == "__rnx_cpu_tier" || &**n == "__rnx_hw_register" || &**n == "__rnx_hw_register_code" || &**n == "__rnx_hw_enable" || &**n == "__rnx_hw_disable" || &**n == "__rnx_hw_enabled" || &**n == "__rnx_hw_end" || &**n == "__rnx_port_in" || &**n == "__rnx_port_out" || &**n == "__rnx_asm_wait" || &**n == "__rnx_asm_pause" || &**n == "__rnx_asm_barrier" || &**n == "__rnx_sysreg_read" || &**n == "__rnx_sysreg_write" || frontend::runtime::is_runtime_symbol(n));
                     if !supported {
                         return Err(match target {
                             CallTarget::Dyn { method, .. } => Diagnostic::new(
@@ -2733,6 +2746,19 @@ struct RuntimeSymbols<'a> {
     os_cpu_count: FunctionValue<'a>,
     os_uptime: FunctionValue<'a>,
     cpu_tier: FunctionValue<'a>,
+    hw_register: FunctionValue<'a>,
+    hw_register_code: FunctionValue<'a>,
+    hw_enable: FunctionValue<'a>,
+    hw_disable: FunctionValue<'a>,
+    hw_enabled: FunctionValue<'a>,
+    hw_end: FunctionValue<'a>,
+    port_in: FunctionValue<'a>,
+    port_out: FunctionValue<'a>,
+    asm_wait: FunctionValue<'a>,
+    asm_pause: FunctionValue<'a>,
+    asm_barrier: FunctionValue<'a>,
+    sysreg_read: FunctionValue<'a>,
+    sysreg_write: FunctionValue<'a>,
     map_new: FunctionValue<'a>,
     map_set: FunctionValue<'a>,
     map_get: FunctionValue<'a>,
@@ -3039,6 +3065,19 @@ fn resolve_runtime_symbols<'a>(
     let os_cpu_count = runtime_fn("rnx_os_cpu_count")?;
     let os_uptime = runtime_fn("rnx_os_uptime")?;
     let cpu_tier = runtime_fn("rnx_cpu_tier")?;
+    let hw_register = runtime_fn("__rnx_hw_register")?;
+    let hw_register_code = runtime_fn("__rnx_hw_register_code")?;
+    let hw_enable = runtime_fn("__rnx_hw_enable")?;
+    let hw_disable = runtime_fn("__rnx_hw_disable")?;
+    let hw_enabled = runtime_fn("__rnx_hw_enabled")?;
+    let hw_end = runtime_fn("__rnx_hw_end")?;
+    let port_in = runtime_fn("__rnx_port_in")?;
+    let port_out = runtime_fn("__rnx_port_out")?;
+    let asm_wait = runtime_fn("__rnx_asm_wait")?;
+    let asm_pause = runtime_fn("__rnx_asm_pause")?;
+    let asm_barrier = runtime_fn("__rnx_asm_barrier")?;
+    let sysreg_read = runtime_fn("__rnx_sysreg_read")?;
+    let sysreg_write = runtime_fn("__rnx_sysreg_write")?;
     let map_new = runtime_fn("rnx_map_new")?;
     let map_set = runtime_fn("rnx_map_set")?;
     let map_get = runtime_fn("rnx_map_get")?;
@@ -3334,6 +3373,19 @@ fn resolve_runtime_symbols<'a>(
         os_cpu_count,
         os_uptime,
         cpu_tier,
+        hw_register,
+        hw_register_code,
+        hw_enable,
+        hw_disable,
+        hw_enabled,
+        hw_end,
+        port_in,
+        port_out,
+        asm_wait,
+        asm_pause,
+        asm_barrier,
+        sysreg_read,
+        sysreg_write,
         map_new,
         map_set,
         map_get,
@@ -3692,7 +3744,7 @@ fn lower_fn<'a>(
         tls_handshake_wait, tls_recv_wait, tls_send_wait, tls_recv_get, tls_error_text, tls_close, proc_pid, proc_remove_env,
         proc_all_env_count, proc_all_env_get, proc_chdir, proc_spawn, proc_run, proc_pid_of, proc_write_stdin, proc_read_stdout,
         proc_read_stderr, proc_close_stdin, proc_wait, proc_try_wait, proc_kill, proc_take_stdout, proc_take_stderr, proc_exit_code,
-        proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime, cpu_tier,
+        proc_forget, os_platform, os_arch, os_hostname, os_tmpdir, os_homedir, os_cpu_count, os_uptime, cpu_tier, hw_register, hw_register_code, hw_enable, hw_disable, hw_enabled, hw_end, port_in, port_out, asm_wait, asm_pause, asm_barrier, sysreg_read, sysreg_write,
         map_new, map_set, map_get, map_has, map_delete, map_len, map_clear, map_keys,
         map_values, gmap_new, gmap_free, gmap_set, gmap_get, gmap_has, gmap_delete, gmap_len,
         gmap_clear, gmap_keys, gmap_values, gmap_next_key, gmap_key_at, json_parse, json_parse_typed, json_stringify_into, json_stringify, json_unwrap,
@@ -3990,6 +4042,19 @@ fn lower_fn<'a>(
         os_cpu_count,
         os_uptime,
         cpu_tier,
+        hw_register,
+        hw_register_code,
+        hw_enable,
+        hw_disable,
+        hw_enabled,
+        hw_end,
+        port_in,
+        port_out,
+        asm_wait,
+        asm_pause,
+        asm_barrier,
+        sysreg_read,
+        sysreg_write,
         math_sqrt,
         math_sin,
         math_cos,

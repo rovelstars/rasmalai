@@ -2951,3 +2951,50 @@ mod sync_tests {
         });
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_hw_register(_vector: i64, _fid: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_hw_register_code(_fid: i64, _addr: i64) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_hw_enable() {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_hw_disable() {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_hw_enabled() -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_hw_end(_vector: i64) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_port_in(_port: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_port_out(_port: i64, _value: i64) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_asm_wait() {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_asm_pause() {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_asm_barrier() {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sysreg_read(_reg: i64) -> i64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __rnx_sysreg_write(_reg: i64, _value: i64) {}

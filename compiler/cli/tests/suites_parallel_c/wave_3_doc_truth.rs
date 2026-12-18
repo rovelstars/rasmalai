@@ -170,6 +170,7 @@ const EXPECTED_MODULES: &[&str] = &[
     "prelude", "foundation", "async", "simd", "math", "collections", "config", "fs", "bytes",
     "time", "random", "sync", "env", "process", "os", "testing", "web", "webserver", "json",
     "regex", "net", "io", "log", "uefi", "wasi", "ui", "app", "alloc", "freestanding",
+    "hardware",
 ];
 
 #[test]
@@ -192,8 +193,8 @@ fn stdlib_module_list_matches_docs() {
         assert!(manual.contains(m), "manual/16 must list @std/{m}");
     }
     assert!(
-        manual.contains("Twenty-nine modules"),
-        "manual/16 must count twenty-nine"
+        manual.contains("Thirty modules"),
+        "manual/16 must count thirty"
     );
     let stdlib_ts =
         std::fs::read_to_string(crate_dir().join("../../website/src/lib/docs/stdlib.ts")).unwrap();

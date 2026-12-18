@@ -55,10 +55,10 @@ core::arch::global_asm!(
     or eax, 0x100
     wrmsr
     mov eax, cr4
-    or eax, 0x20
+    or eax, 0x620
     mov cr4, eax
     mov eax, cr0
-    or eax, 0x80000001
+    or eax, 0x80000021
     mov cr0, eax
     push 0x8
     lea eax, [rnx_pvh_start64]
@@ -68,6 +68,7 @@ core::arch::global_asm!(
     .code64
     lea rsp, [rnx_pvh_stack_top]
     xor ebp, ebp
+    fninit
     call _start
     hlt
     "#
@@ -132,14 +133,14 @@ pub mod bump {
 
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
     #[inline(always)]
-    fn outb(port: u16, value: u8) {
+    pub(crate) fn outb(port: u16, value: u8) {
         unsafe {
             core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nostack, preserves_flags));
         }
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    fn serial_puts(bytes: &[u8]) {
+    pub(crate) fn serial_puts(bytes: &[u8]) {
         for &b in bytes {
             outb(0x3f8, b);
         }
@@ -157,6 +158,7 @@ pub mod bump {
         unsafe {
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             serial_puts(b"rnx-fs: _start\n");
+            crate::interrupt::install();
             crate::io::rnx_init(0, core::ptr::null());
             #[cfg(all(target_arch = "x86_64", target_os = "none"))]
             serial_puts(b"rnx-fs: init -> main\n");

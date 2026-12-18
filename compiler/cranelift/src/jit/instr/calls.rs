@@ -1005,13 +1005,15 @@ impl<M: Module> FnLower<'_, M> {
                             || &**n == "__rnx_process_all_env_count"
                             || &**n == "__rnx_os_cpu_count"
                             || &**n == "__rnx_os_uptime"
-                            || &**n == "__rnx_cpu_tier" =>
+                            || &**n == "__rnx_cpu_tier"
+                            || &**n == "__rnx_hw_enabled" =>
                     {
                         let fid = match &**n {
                             "__rnx_process_pid" => self.proc_pid,
                             "__rnx_process_all_env_count" => self.proc_all_env_count,
                             "__rnx_os_cpu_count" => self.os_cpu_count,
                             "__rnx_cpu_tier" => self.cpu_tier,
+                            "__rnx_hw_enabled" => self.hw_enabled,
                             _ => self.os_uptime,
                         };
                         let callee = self.module.declare_func_in_func(fid, &mut b.func);
@@ -1019,6 +1021,85 @@ impl<M: Module> FnLower<'_, M> {
                         let r = b.inst_results(inst)[0];
                         if let Some(d) = dst {
                             self.set(b, *d, r)?;
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if &**n == "__rnx_hw_register_code" => {
+                        let mut handler: Option<usize> = None;
+                        if self.cur_func != usize::MAX {
+                            for b in &self.lir.functions[self.cur_func].blocks {
+                                for ins in &b.instrs {
+                                    if let Instr::ClosureNew { dst: cdst, func, .. } = ins
+                                        && *cdst == args[1]
+                                    {
+                                        handler = Some(*func);
+                                    }
+                                }
+                            }
+                        }
+                        let handler = handler.ok_or("hw_register_code handler is not a function name")?;
+                        let hname = &self.lir.functions[handler].name;
+                        let hid = *self.ids.get(&**hname).ok_or("unknown hw handler")?;
+                        let fr = self.module.declare_func_in_func(hid, &mut b.func);
+                        let addr = b.ins().func_addr(types::I64, fr);
+                        let fidv = self.val(b, args[0]);
+                        let callee = self.module.declare_func_in_func(self.hw_register_code, &mut b.func);
+                        b.ins().call(callee, &[fidv, addr]);
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n)
+                        if &**n == "__rnx_hw_enable"
+                            || &**n == "__rnx_hw_disable"
+                            || &**n == "__rnx_asm_wait"
+                            || &**n == "__rnx_asm_pause"
+                            || &**n == "__rnx_asm_barrier" =>
+                    {
+                        let fid = match &**n {
+                            "__rnx_hw_enable" => self.hw_enable,
+                            "__rnx_hw_disable" => self.hw_disable,
+                            "__rnx_asm_wait" => self.asm_wait,
+                            "__rnx_asm_pause" => self.asm_pause,
+                            _ => self.asm_barrier,
+                        };
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        b.ins().call(callee, &[]);
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n)
+                        if &**n == "__rnx_port_in" || &**n == "__rnx_sysreg_read" =>
+                    {
+                        let fid = if &**n == "__rnx_port_in" { self.port_in } else { self.sysreg_read };
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        let r = b.inst_results(inst)[0];
+                        if let Some(d) = dst {
+                            self.set(b, *d, r)?;
+                        }
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n) if &**n == "__rnx_hw_end" => {
+                        let callee = self.module.declare_func_in_func(self.hw_end, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        b.ins().call(callee, &argv);
+                        return Ok(());
+                    }
+                    CallTarget::Builtin(n)
+                        if &**n == "__rnx_hw_register"
+                            || &**n == "__rnx_port_out"
+                            || &**n == "__rnx_sysreg_write" =>
+                    {
+                        let fid = match &**n {
+                            "__rnx_hw_register" => self.hw_register,
+                            "__rnx_port_out" => self.port_out,
+                            _ => self.sysreg_write,
+                        };
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        let inst = b.ins().call(callee, &argv);
+                        if dst.is_some() {
+                            let r = b.inst_results(inst)[0];
+                            self.set(b, *dst.unwrap(), r)?;
                         }
                         return Ok(());
                     }

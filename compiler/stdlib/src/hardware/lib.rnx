@@ -1,0 +1,47 @@
+//! Interrupt registration for freestanding targets.
+//!
+//! `Interrupts` is a catalog stub: the methods listed on the class are
+//! compiler builtins lowered by the target runtime floor, so the class
+//! has no members here. The package declares the `hardware` capability,
+//! so importing it on a target whose descriptor does not provide that
+//! facility fails with `E108` naming `hardware`.
+//!
+//! ```rnx
+//! import { Interrupts } from "@std/hardware";
+//! import { Irq } from "@std/hardware/asm/x86_64";
+//!
+//! fn onTimer(): Void {}
+//!
+//! fn Main(): Int {
+//!     if Interrupts.register(Irq.Timer0, onTimer) {
+//!         Interrupts.enable();
+//!     }
+//!     return 0;
+//! }
+//! ```
+
+/** Interrupt handler registration and control. Catalog stub: every
+ * method is compiler-lowered to the target runtime floor, so the class
+ * has no members here.
+ *
+ * Statics:
+ * `register(vector: Int, handler: fn(): Void): Bool` and
+ * `register(irq: Irq, handler: fn(): Void): Bool`, where `Irq` is the
+ * enum in `@std/hardware/asm/x86_64`;
+ * `enable(): Void`, `disable(): Void`, `enabled(): Bool`, and
+ * `end(vectorOrIrq: Int): Void`.
+ *
+ * On x86_64 a raw vector is the CPU interrupt vector (IRQ lines sit at
+ * `32 + IRQ`, so `Irq.Timer0` registers vector 32). On AArch64 a raw
+ * vector is the interrupt ID (INTID) the platform routes to this core.
+ * `register` returns `false` when the vector or IRQ is out of range for
+ * the target, when no handler can be installed, or when that line
+ * already has a handler. It returns `true` once the handler owns the
+ * line. `end` acknowledges the interrupt so the line can fire again.
+ *
+ * A handler runs with interrupts in the state the hardware delivered
+ * it. Keep it short: record that something happened and return. Do not
+ * allocate, take a lock, block, throw, or call code that can do any of
+ * those things from inside a handler.
+ */
+pub class Interrupts {}

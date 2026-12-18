@@ -402,6 +402,19 @@ enum BuiltinId {
     RnxOsCpuCount,
     RnxOsUptime,
     RnxCpuTier,
+    RnxHwRegister,
+    RnxHwRegisterCode,
+    RnxHwEnable,
+    RnxHwDisable,
+    RnxHwEnabled,
+    RnxHwEnd,
+    RnxPortIn,
+    RnxPortOut,
+    RnxAsmWait,
+    RnxAsmPause,
+    RnxAsmBarrier,
+    RnxSysregRead,
+    RnxSysregWrite,
     RnxStringLen,
     RnxStringSlice,
     RnxStringIndexOf,
@@ -742,6 +755,19 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_os_cpu_count", BuiltinId::RnxOsCpuCount),
     ("__rnx_os_uptime", BuiltinId::RnxOsUptime),
     ("__rnx_cpu_tier", BuiltinId::RnxCpuTier),
+    ("__rnx_hw_register", BuiltinId::RnxHwRegister),
+    ("__rnx_hw_register_code", BuiltinId::RnxHwRegisterCode),
+    ("__rnx_hw_enable", BuiltinId::RnxHwEnable),
+    ("__rnx_hw_disable", BuiltinId::RnxHwDisable),
+    ("__rnx_hw_enabled", BuiltinId::RnxHwEnabled),
+    ("__rnx_hw_end", BuiltinId::RnxHwEnd),
+    ("__rnx_port_in", BuiltinId::RnxPortIn),
+    ("__rnx_port_out", BuiltinId::RnxPortOut),
+    ("__rnx_asm_wait", BuiltinId::RnxAsmWait),
+    ("__rnx_asm_pause", BuiltinId::RnxAsmPause),
+    ("__rnx_asm_barrier", BuiltinId::RnxAsmBarrier),
+    ("__rnx_sysreg_read", BuiltinId::RnxSysregRead),
+    ("__rnx_sysreg_write", BuiltinId::RnxSysregWrite),
     ("__rnx_string_len", BuiltinId::RnxStringLen),
     ("__rnx_string_slice", BuiltinId::RnxStringSlice),
     ("__rnx_string_index_of", BuiltinId::RnxStringIndexOf),
@@ -2316,6 +2342,116 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Value::Int(unsafe { crate::native::rnx_cpu_tier() }))
             }
+            Some(BuiltinId::RnxHwRegister) => match args.as_slice() {
+                [v, f] => match (int_arg(v), int_arg(f)) {
+                    (Some(v), Some(f)) => Ok(Value::Bool(unsafe {
+                        crate::native::__rnx_hw_register(v, f) != 0
+                    })),
+                    _ => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxHwRegisterCode) => match args.as_slice() {
+                [f, a] => {
+                    let addr = match a {
+                        Value::Closure(c) => Some(c.func as i64),
+                        _ => int_arg(a),
+                    };
+                    match (int_arg(f), addr) {
+                        (Some(f), Some(addr)) => {
+                            unsafe { crate::native::__rnx_hw_register_code(f, addr) };
+                            Ok(Value::Null)
+                        }
+                        _ => Err(self.native_value_error(span)),
+                    }
+                }
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxHwEnable) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                unsafe { crate::native::__rnx_hw_enable() };
+                Ok(Value::Null)
+            }
+            Some(BuiltinId::RnxHwDisable) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                unsafe { crate::native::__rnx_hw_disable() };
+                Ok(Value::Null)
+            }
+            Some(BuiltinId::RnxHwEnabled) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                Ok(Value::Bool(unsafe { crate::native::__rnx_hw_enabled() != 0 }))
+            }
+            Some(BuiltinId::RnxHwEnd) => match args.as_slice() {
+                [v] => match int_arg(v) {
+                    Some(v) => {
+                        unsafe { crate::native::__rnx_hw_end(v) };
+                        Ok(Value::Null)
+                    }
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxPortIn) => match args.as_slice() {
+                [p] => match int_arg(p) {
+                    Some(p) => Ok(Value::Int(unsafe { crate::native::__rnx_port_in(p) })),
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxPortOut) => match args.as_slice() {
+                [p, v] => match (int_arg(p), int_arg(v)) {
+                    (Some(p), Some(v)) => {
+                        unsafe { crate::native::__rnx_port_out(p, v) };
+                        Ok(Value::Null)
+                    }
+                    _ => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxAsmWait) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                unsafe { crate::native::__rnx_asm_wait() };
+                Ok(Value::Null)
+            }
+            Some(BuiltinId::RnxAsmPause) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                unsafe { crate::native::__rnx_asm_pause() };
+                Ok(Value::Null)
+            }
+            Some(BuiltinId::RnxAsmBarrier) => {
+                if !args.is_empty() {
+                    return Err(self.native_arity_error(span));
+                }
+                unsafe { crate::native::__rnx_asm_barrier() };
+                Ok(Value::Null)
+            }
+            Some(BuiltinId::RnxSysregRead) => match args.as_slice() {
+                [r] => match int_arg(r) {
+                    Some(r) => Ok(Value::Int(unsafe { crate::native::__rnx_sysreg_read(r) })),
+                    None => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
+            Some(BuiltinId::RnxSysregWrite) => match args.as_slice() {
+                [r, v] => match (int_arg(r), int_arg(v)) {
+                    (Some(r), Some(v)) => {
+                        unsafe { crate::native::__rnx_sysreg_write(r, v) };
+                        Ok(Value::Null)
+                    }
+                    _ => Err(self.native_value_error(span)),
+                },
+                _ => Err(self.native_value_error(span)),
+            },
             Some(BuiltinId::RnxStringLen) => match args.as_slice() {
                 [Value::Str(s)] => Ok(Value::Int(s.chars().count() as i64)),
                 _ => Err(self.native_value_error(span)),
@@ -3747,7 +3883,7 @@ mod tests {
 
     #[test]
     fn builtin_table_resolves_every_builtin_name() {
-        assert_eq!(BUILTIN_NAMES.len(), 337);
+        assert_eq!(BUILTIN_NAMES.len(), 350);
         for (name, id) in BUILTIN_NAMES {
             assert_eq!(builtin_id(name), Some(*id), "builtin {name}");
             assert_eq!(

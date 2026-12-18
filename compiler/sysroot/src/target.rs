@@ -200,6 +200,7 @@ pub enum Capability {
     Random,
     Threads,
     Firmware,
+    Hardware,
 }
 
 impl Capability {
@@ -215,6 +216,7 @@ impl Capability {
             Capability::Random => "random",
             Capability::Threads => "threads",
             Capability::Firmware => "firmware",
+            Capability::Hardware => "hardware",
         }
     }
 }
@@ -237,6 +239,7 @@ impl Capability {
             Capability::Random => &[Facility::Random],
             Capability::Threads => &[Facility::Threads],
             Capability::Firmware => &[Facility::Firmware],
+            Capability::Hardware => &[Facility::Hardware],
         }
     }
 }
@@ -262,6 +265,7 @@ impl std::str::FromStr for Capability {
             "random" => Ok(Capability::Random),
             "threads" => Ok(Capability::Threads),
             "firmware" => Ok(Capability::Firmware),
+            "hardware" => Ok(Capability::Hardware),
             _ => Err(format!("unknown capability `{s}`")),
         }
     }
@@ -281,6 +285,7 @@ pub enum Facility {
     Process,
     Threads,
     Firmware,
+    Hardware,
     Dom,
     CFfi,
     RawPointers,
@@ -303,6 +308,7 @@ impl Facility {
             Facility::Process => "process",
             Facility::Threads => "threads",
             Facility::Firmware => "firmware",
+            Facility::Hardware => "hardware",
             Facility::Dom => "dom",
             Facility::CFfi => "c-ffi",
             Facility::RawPointers => "raw-pointers",
@@ -335,6 +341,7 @@ impl std::str::FromStr for Facility {
             "process" => Ok(Facility::Process),
             "threads" => Ok(Facility::Threads),
             "firmware" => Ok(Facility::Firmware),
+            "hardware" => Ok(Facility::Hardware),
             "dom" => Ok(Facility::Dom),
             "c-ffi" => Ok(Facility::CFfi),
             "raw-pointers" => Ok(Facility::RawPointers),
@@ -486,6 +493,8 @@ const WASI_CAPABILITIES: &[Capability] = &[
 
 const FREESTANDING_CAPABILITIES: &[Capability] = &[Capability::Alloc];
 
+const X86_NONE_CAPABILITIES: &[Capability] = &[Capability::Alloc, Capability::Hardware];
+
 const NATIVE_FACILITIES: &[Facility] = &[
     Facility::Alloc,
     Facility::Console,
@@ -522,6 +531,8 @@ const WASI_FACILITIES: &[Facility] = &[
 
 const FREESTANDING_FACILITIES: &[Facility] = &[Facility::Alloc];
 
+const X86_NONE_FACILITIES: &[Facility] = &[Facility::Alloc, Facility::Hardware];
+
 static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
     let mut targets = vec![
         descriptor(
@@ -535,6 +546,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             NATIVE_FACILITIES,
             MACOS_CAPABILITIES,
             "generic",
+            "",
             None,
             &["System"],
         ),
@@ -549,6 +561,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             NATIVE_FACILITIES,
             LINUX_CAPABILITIES,
             "generic",
+            "",
             Some("/lib/ld-linux-aarch64.so.1"),
             &["c", "m", "pthread", "dl", "rt"],
         ),
@@ -563,6 +576,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             NATIVE_FACILITIES,
             LINUX_CAPABILITIES,
             "generic",
+            "",
             Some("/lib/ld-musl-aarch64.so.1"),
             &["c", "m", "pthread", "dl", "rt"],
         ),
@@ -577,6 +591,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             FREESTANDING_FACILITIES,
             FREESTANDING_CAPABILITIES,
             "generic",
+            "",
             None,
             &[],
         ),
@@ -591,6 +606,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             WASI_FACILITIES,
             WASI_CAPABILITIES,
             "generic",
+            "",
             None,
             &[],
         ),
@@ -605,6 +621,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             NATIVE_FACILITIES,
             MACOS_CAPABILITIES,
             "x86-64",
+            "",
             None,
             &["System"],
         ),
@@ -619,6 +636,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             NATIVE_FACILITIES,
             WINDOWS_CAPABILITIES,
             "x86-64",
+            "",
             None,
             &["mingw32", "mingwex", "msvcrt", "ucrt", "kernel32"],
         ),
@@ -633,6 +651,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             NATIVE_FACILITIES,
             LINUX_CAPABILITIES,
             "x86-64",
+            "",
             Some("/lib64/ld-linux-x86-64.so.2"),
             &["c", "m", "pthread", "dl", "rt"],
         ),
@@ -647,6 +666,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             NATIVE_FACILITIES,
             LINUX_CAPABILITIES,
             "x86-64",
+            "",
             Some("/lib/ld-musl-x86_64.so.1"),
             &["c", "m", "pthread", "dl", "rt"],
         ),
@@ -658,9 +678,10 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             ObjectFormat::Elf,
             Libc::None,
             Tier::Three,
-            FREESTANDING_FACILITIES,
-            FREESTANDING_CAPABILITIES,
+            X86_NONE_FACILITIES,
+            X86_NONE_CAPABILITIES,
             "x86-64",
+            "-red-zone",
             None,
             &[],
         ),
@@ -675,6 +696,7 @@ static ALL: LazyLock<Vec<Target>> = LazyLock::new(|| {
             UEFI_FACILITIES,
             UEFI_CAPABILITIES,
             "x86-64",
+            "",
             None,
             &[],
         ),
@@ -708,6 +730,7 @@ fn descriptor(
     facilities: &[Facility],
     capabilities: &[Capability],
     cpu: &str,
+    cpu_features: &str,
     loader: Option<&str>,
     libs: &[&str],
 ) -> Target {
@@ -736,7 +759,7 @@ fn descriptor(
         loader: loader.map(str::to_string),
         cpu: CpuSpec {
             model: cpu.to_string(),
-            features: String::new(),
+            features: cpu_features.to_string(),
         },
         kernel_min: None,
         glibc_baseline: None,
@@ -1032,32 +1055,51 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["alloc", "console", "clock", "fs", "log", "random"]
         );
-        for triple in ["x86_64-unknown-none", "aarch64-unknown-none"] {
-            let none = Target::parse(triple).unwrap();
-            assert_eq!(none.tier, Tier::Three, "{triple}");
-            assert_eq!(
-                none.facilities
-                    .iter()
-                    .map(|f| f.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["alloc"],
-                "{triple}"
-            );
-            assert_eq!(
-                none.capabilities
-                    .iter()
-                    .map(|c| c.as_str())
-                    .collect::<Vec<_>>(),
-                vec!["alloc"],
-                "{triple}"
-            );
-        }
+        let x86_none = Target::parse("x86_64-unknown-none").unwrap();
+        assert_eq!(x86_none.tier, Tier::Three);
+        assert_eq!(
+            x86_none
+                .facilities
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alloc", "hardware"]
+        );
+        assert_eq!(
+            x86_none
+                .capabilities
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alloc", "hardware"]
+        );
+        let arm_none = Target::parse("aarch64-unknown-none").unwrap();
+        assert_eq!(arm_none.tier, Tier::Three);
+        assert_eq!(
+            arm_none
+                .facilities
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alloc"]
+        );
+        assert_eq!(
+            arm_none
+                .capabilities
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alloc"]
+        );
     }
 
     #[test]
     fn facility_and_capability_names() {
         assert_eq!("net-client".parse::<Facility>().unwrap(), Facility::NetClient);
         assert_eq!("c-ffi".parse::<Facility>().unwrap(), Facility::CFfi);
+        assert_eq!("hardware".parse::<Facility>().unwrap(), Facility::Hardware);
+        assert_eq!("hardware".parse::<Capability>().unwrap(), Capability::Hardware);
+        assert_eq!(Capability::Hardware.facilities(), &[Facility::Hardware]);
         assert_eq!(
             Capability::Net.facilities(),
             &[Facility::NetClient, Facility::Sockets, Facility::ListenHost, Facility::Dns]
@@ -1077,6 +1119,7 @@ mod tests {
         assert_eq!(x86.endian, Endian::Little);
         assert_eq!(x86.loader, None);
         assert_eq!(x86.cpu.model, "x86-64");
+        assert_eq!(x86.cpu.features, "-red-zone");
         assert!(x86.link.libs.is_empty());
         assert!(x86.link.crt.is_empty());
         assert!(x86.link.crt_end.is_empty());
@@ -1094,6 +1137,7 @@ mod tests {
         assert_eq!(arm.endian, Endian::Little);
         assert_eq!(arm.loader, None);
         assert_eq!(arm.cpu.model, "generic");
+        assert_eq!(arm.cpu.features, "");
         assert!(arm.link.libs.is_empty());
         assert!(arm.link.crt.is_empty());
         assert!(arm.link.crt_end.is_empty());

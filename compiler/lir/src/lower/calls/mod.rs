@@ -870,6 +870,18 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 if &**root == "CPU" || root.ends_with(".CPU") {
                     return self.lower_cpu(field, args, span);
                 }
+                if &**root == "Interrupts" || root.ends_with(".Interrupts") {
+                    return self.lower_hw("Interrupts", field, args, span);
+                }
+                if &**root == "Asm" || root.ends_with(".Asm") {
+                    return self.lower_hw("Asm", field, args, span);
+                }
+                if &**root == "Ports" || root.ends_with(".Ports") {
+                    return self.lower_hw("Ports", field, args, span);
+                }
+                if &**root == "SysRegs" || root.ends_with(".SysRegs") {
+                    return self.lower_hw("SysRegs", field, args, span);
+                }
                 if &**root == "Pointer" || root.ends_with(".Pointer") {
                     return self.lower_pointer_from_address(field, targs, args, span);
                 }

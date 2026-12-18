@@ -1,0 +1,20 @@
+//! Small instruction helpers shared by every target with the
+//! `hardware` capability.
+//!
+//! `Asm` is a catalog stub: the methods listed on the class are
+//! compiler builtins, so the class has no members here.
+
+/** CPU wait, yield, and ordering helpers. Catalog stub: every method
+ * is compiler-lowered to the target instruction, so the class has no
+ * members here.
+ *
+ * Statics: `waitForInterrupt(): Void`, `pause(): Void`, and
+ * `memoryBarrier(): Void`.
+ *
+ * `waitForInterrupt` stops the core until the next interrupt arrives:
+ * `hlt` on x86_64, `wfi` on AArch64. `pause` yields briefly inside a
+ * spin loop: `pause` on x86_64, `yield` on AArch64. `memoryBarrier`
+ * orders loads and stores either side of the call: `mfence` on
+ * x86_64, `dsb sy` on AArch64.
+ */
+pub class Asm {}
