@@ -385,6 +385,16 @@ export const STD_MODULES: StdModuleMeta[] = [
 			'import { FrameArena } from "@std/alloc";\n\nfn Main(): Int {\n    let scratch = new FrameArena(4096);\n    let p = scratch.alloc(16, 8);\n    scratch.reset();\n    println!(scratch.alloc(16, 8) == p);\n    return 0;\n}\n'
 	},
 	{
+		name: 'realm',
+		tagline: 'Loaded-instance lifecycles: scoped realms, typed emitters, containers, and seam versions.',
+		primaryExport: 'Realm',
+		whenToUse:
+			'Reach for @std/realm when a host loads plugins or drivers as live instances. A Realm scopes registrations and grants to one instance and unwinds them together on unload; Emitter<T> delivers typed events to scoped subscriptions; ContainerWriter and ContainerReader frame project-chosen module bytes; SeamRegistry resolves seam providers by semver range with several versions registered at once; verifySha256 checks a buffer against an expected digest.',
+		capabilities: ['Scoped unload steps in reverse order', 'Smooth realm replacement', 'Typed events with scoped subscriptions', 'Project-configured containers and semver seam resolution'],
+		quickstart:
+			'import { Realm } from "@std/realm";\n\nfn Main(): Int {\n    let realm = Realm.create();\n    realm.onUnload(() => println!("cleaned up"));\n    try {\n        realm.unload();\n    } catch (err) {\n        return 1;\n    }\n    return 0;\n}\n'
+	},
+	{
 		name: 'hardware',
 		tagline: 'Interrupts, port I/O, and per-architecture assembly intrinsics for freestanding targets.',
 		primaryExport: 'Interrupts',

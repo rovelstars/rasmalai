@@ -23,6 +23,7 @@ const STD_TOPS = [
 	'bytes',
 	'time',
 	'random',
+	'realm',
 	'sync',
 	'env',
 	'process',

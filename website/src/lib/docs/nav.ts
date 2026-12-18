@@ -191,6 +191,7 @@ export const STDLIB = [
 	'bytes',
 	'time',
 	'random',
+	'realm',
 	'sync',
 	'env',
 	'process',

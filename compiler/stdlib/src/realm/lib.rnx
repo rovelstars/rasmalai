@@ -1,0 +1,1529 @@
+//! Scoped registrations: delivery handles and one instance lifecycle.
+//!
+//! A `Realm` is one live instance of a plugin or driver: its object graph,
+//! its capability scope, and the registrations that belong to it. Handlers
+//! are added with `onUnload`, which hands back a `Subscription`, and
+//! `unload` runs the registered steps in reverse order, newest first, so a
+//! step can rely on everything registered before it still being in place.
+//! `Emitter<T>` is a typed event source with the same scoped shape: `on`
+//! and `once` return the `Subscription` that stops delivery.
+//!
+//! Registration order is the order everywhere here. Listeners run in the
+//! order they were added, and unload steps run in the opposite order.
+//! The same file also carries the bytes side of loading code: a
+//! sectioned container whose magic and layout are the project's own
+//! config (`ContainerWriter`/`ContainerReader`), a semver seam
+//! registry where several provider versions coexist
+//! (`SeamRegistry`), and a SHA-256 digest check (`verifySha256`).
+//! Whether a digest or signature is required before loading is the
+//! loader program's policy; the mechanisms live here.
+import { ByteBuffer } from "@std/bytes";
+
+/**
+ * A scoped handle to one registration.
+ *
+ * A subscription wraps one cleanup action. `dispose` runs that action the
+ * first time it is called and does nothing after that, so disposal is safe
+ * to call repeatedly and safe to call from more than one place. In this
+ * module the cleanup removes a listener from its `Emitter` or an unload
+ * step from its `Realm`; a subscription built by hand runs whatever action
+ * it was given.
+ *
+ * Subscriptions normally come from `Emitter.on`, `Emitter.once`, and
+ * `Realm.onUnload`. Disposing one stops delivery or cancels an unload
+ * step. Letting the handle go does neither: the registration stays in
+ * place until it is disposed, cleared, or unloaded.
+ * @example
+ * import { Emitter } from "@std/realm";
+ *
+ * let e = new Emitter<String>();
+ * let sub = e.on((v: String): Void => println!(v));
+ * e.emit("one");
+ * sub.dispose();
+ * println!(sub.isDisposed(), e.listenerCount());
+ */
+export class Subscription {
+    /**
+     * Cleanup run by the first `dispose` call. Internal to this module:
+     * read it through `dispose` and `isDisposed` rather than calling it
+     * directly.
+     */
+    let _cleanup: fn(): Void;
+
+    /** Set by the first `dispose` call, before the cleanup runs. */
+    let _disposed: Bool;
+
+    /**
+     * Wrap one cleanup action.
+     *
+     * The action runs at most once, on the first `dispose` call. Most
+     * subscriptions are made by `on`, `once`, and `onUnload`; build one by
+     * hand only when a registration needs a cleanup of its own.
+     * @param cleanup action run once, on the first `dispose` call.
+     * @example
+     * import { Subscription } from "@std/realm";
+     *
+     * let calls: Array<Int> = [];
+     * let sub = new Subscription((): Void => calls.push(1));
+     * sub.dispose();
+     * sub.dispose();
+     * println!(calls.length(), sub.isDisposed());
+     */
+    init(cleanup: fn(): Void) {
+        this._cleanup = cleanup;
+        this._disposed = false;
+    }
+
+    /**
+     * Run the cleanup once and mark this subscription disposed.
+     *
+     * Later calls do nothing. The disposed flag is set before the cleanup
+     * runs, so a cleanup that throws still leaves the subscription
+     * disposed.
+     * @example
+     * import { Subscription } from "@std/realm";
+     *
+     * let sub = new Subscription((): Void => {});
+     * println!(sub.isDisposed());
+     * sub.dispose();
+     * println!(sub.isDisposed());
+     */
+    fn dispose(): Void {
+        if this._disposed {
+            return;
+        }
+        this._disposed = true;
+        this._cleanup();
+    }
+
+    /**
+     * Whether `dispose` has run.
+     * @returns `true` once this subscription has been disposed.
+     * @example
+     * import { Subscription } from "@std/realm";
+     *
+     * let sub = new Subscription((): Void => {});
+     * sub.dispose();
+     * println!(sub.isDisposed());
+     */
+    fn isDisposed(): Bool {
+        return this._disposed;
+    }
+}
+
+/**
+ * One listener registration inside an `Emitter`. Internal to this module:
+ * users hold the matching `Subscription`, never an entry.
+ */
+class ListenerEntry<T> {
+    /** Handler called with each emitted value. */
+    let _handler: fn(T): Void;
+    /** Whether the handler is removed before its first call. */
+    let _once: Bool;
+    /** Subscription handed to the caller, held weakly so the entry does
+     * not cycle through the subscription back to this emitter. Set right
+     * after construction. */
+    let _subRef: GenRef<Subscription>?;
+
+    init(handler: fn(T): Void, once: Bool) {
+        this._handler = handler;
+        this._once = once;
+        this._subRef = null;
+    }
+}
+
+/**
+ * A typed event source.
+ *
+ * `Emitter<T>` carries values of one type `T` to the handlers registered
+ * on it, in registration order. `on` registers a handler that runs for
+ * every value until its subscription is disposed. `once` registers a
+ * handler that is removed before its first call, so it runs at most once,
+ * even if it emits on this same emitter while it runs.
+ *
+ * `emit` works from a snapshot of the listeners taken at the start of the
+ * call. A handler registered during an emit is not called for that emit.
+ * A handler disposed during an emit still runs for that emit if its turn
+ * has not come yet, because the snapshot was already taken; disposing it
+ * stops later emits. If a handler throws, the remaining handlers in the
+ * snapshot still run, and the first error is thrown again after the last
+ * handler returns. Emitting with no listeners does nothing.
+ *
+ * An emitter is for one thread at a time, like the registrations on it.
+ * @example
+ * import { Emitter } from "@std/realm";
+ *
+ * let e = new Emitter<String>();
+ * e.on((v: String): Void => println!("got " + v));
+ * e.emit("hello");
+ */
+export class Emitter<T> {
+    /** Live listeners in registration order. */
+    let _listeners: Array<ListenerEntry<T>>;
+
+    /**
+     * Create an emitter with no listeners.
+     * @example
+     * import { Emitter } from "@std/realm";
+     *
+     * let e = new Emitter<Int>();
+     * println!(e.listenerCount());
+     */
+    init() {
+        this._listeners = [];
+    }
+
+    /**
+     * Register `handler` for every emitted value.
+     *
+     * Handlers run in registration order. The returned subscription stops
+     * delivery when disposed; disposing it more than once is harmless.
+     * @param handler called with each emitted value, in registration order.
+     * @returns a subscription that removes this handler when disposed.
+     * @example
+     * import { Emitter } from "@std/realm";
+     *
+     * let e = new Emitter<String>();
+     * let sub = e.on((v: String): Void => println!(v));
+     * e.emit("one");
+     * sub.dispose();
+     * e.emit("two");
+     */
+    fn on(handler: fn(T): Void): Subscription {
+        return this._add(handler, false);
+    }
+
+    /**
+     * Register `handler` for the next emitted value only.
+     *
+     * The handler is removed before it is invoked, so it runs at most
+     * once. Its subscription reports disposed from that point on, and a
+     * re-entrant emit from inside the handler does not call it again.
+     * @param handler called with the next emitted value, then removed.
+     * @returns a subscription that removes this handler when disposed.
+     * @example
+     * import { Emitter } from "@std/realm";
+     *
+     * let e = new Emitter<String>();
+     * e.once((v: String): Void => println!(v));
+     * e.emit("one");
+     * e.emit("two");
+     * println!(e.listenerCount());
+     */
+    fn once(handler: fn(T): Void): Subscription {
+        return this._add(handler, true);
+    }
+
+    /**
+     * Deliver `value` to the snapshot of listeners taken at entry.
+     *
+     * Listeners run in registration order. A `once` listener is removed
+     * before it is invoked. If a listener throws, the rest still run, and
+     * the first error is rethrown after the last listener returns. With no
+     * listeners this call does nothing.
+     * @param value passed to each handler in the snapshot.
+     * @throws the first handler error, after every handler in the snapshot
+     * has run.
+     * @example
+     * import { Emitter } from "@std/realm";
+     *
+     * let e = new Emitter<Int>();
+     * let seen: Array<Int> = [];
+     * e.on((v: Int): Void => seen.push(v));
+     * e.emit(41);
+     * println!(seen.length(), seen[0]);
+     */
+    fn emit(value: T): Void throws {
+        let snapshot: Array<ListenerEntry<T>> = [];
+        let i = 0;
+        while i < this._listeners.length() {
+            snapshot.push(this._listeners[i]);
+            i = i + 1;
+        }
+        let hasError = false;
+        let firstError = "";
+        i = 0;
+        while i < snapshot.length() {
+            let entry = snapshot[i];
+            if entry._once {
+                let subRef = entry._subRef;
+                if subRef == null {
+                    this._remove(entry);
+                } else {
+                    let sub = subRef.get();
+                    if sub == null {
+                        this._remove(entry);
+                    } else {
+                        sub.dispose();
+                    }
+                }
+            }
+            try {
+                this._invoke(entry._handler, value);
+            } catch (e) {
+                if hasError == false {
+                    hasError = true;
+                    firstError = e as String;
+                }
+            }
+            i = i + 1;
+        }
+        if hasError {
+            throw firstError;
+        }
+    }
+
+    /**
+     * Remove every listener and dispose every outstanding subscription.
+     *
+     * The emitter stays usable: listeners registered later work as usual.
+     * A snapshot already being delivered by an `emit` call in progress is
+     * not affected.
+     * @example
+     * import { Emitter } from "@std/realm";
+     *
+     * let e = new Emitter<Int>();
+     * let sub = e.on((v: Int): Void => println!(v));
+     * e.clear();
+     * println!(e.listenerCount(), sub.isDisposed());
+     */
+    fn clear(): Void {
+        let gone = this._listeners;
+        this._listeners = [];
+        let i = 0;
+        while i < gone.length() {
+            let subRef = gone[i]._subRef;
+            if subRef != null {
+                let sub = subRef.get();
+                if sub != null {
+                    sub.dispose();
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    /**
+     * Number of live listeners, including `once` listeners that have not
+     * fired yet.
+     * @returns the live listener count; 0 for an empty emitter.
+     * @example
+     * import { Emitter } from "@std/realm";
+     *
+     * let e = new Emitter<Int>();
+     * e.on((v: Int): Void => println!(v));
+     * e.once((v: Int): Void => println!(v));
+     * println!(e.listenerCount());
+     */
+    fn listenerCount(): Int {
+        return this._listeners.length();
+    }
+
+    fn _invoke(handler: fn(T): Void, value: T): Void throws {
+        handler(value);
+    }
+
+    fn _add(handler: fn(T): Void, once: Bool): Subscription {
+        let entry = new ListenerEntry<T>(handler, once);
+        this._listeners.push(entry);
+        let sub = new Subscription((): Void => {
+            this._remove(entry);
+        });
+        entry._subRef = GenRef.of(sub);
+        return sub;
+    }
+
+    fn _remove(entry: ListenerEntry<T>): Void {
+        let kept: Array<ListenerEntry<T>> = [];
+        let i = 0;
+        while i < this._listeners.length() {
+            if this._listeners[i] != entry {
+                kept.push(this._listeners[i]);
+            }
+            i = i + 1;
+        }
+        this._listeners = kept;
+    }
+}
+
+/**
+ * One unload step registered on a `Realm`. Internal to this module: users
+ * hold the matching `Subscription`, never a step record.
+ */
+class UnloadEntry {
+    /** Step run by `Realm.unload`. */
+    let _step: fn(): Void;
+    /** Subscription handed to the caller, held weakly so the step record
+     * does not cycle through the subscription back to its realm. Set right
+     * after construction. */
+    let _subRef: GenRef<Subscription>?;
+
+    init(step: fn(): Void) {
+        this._step = step;
+        this._subRef = null;
+    }
+}
+
+/**
+ * The lifecycle domain of one live instance.
+ *
+ * A realm owns the registrations made while one instance of a plugin or
+ * driver is live: object graph pieces, capability holders, listeners, and
+ * teardown steps. Code registers teardown with `onUnload` and receives a
+ * `Subscription` for it. `unload` marks the realm inactive, then runs
+ * the registered steps in reverse registration order (newest first), so a
+ * step can rely on everything registered before it still being in place.
+ * Disposing a step's subscription before unload cancels that step.
+ *
+ * Replacing an instance should go through `replace`, which builds the new
+ * realm before unloading the old one. Unloading first and loading after
+ * leaves a gap with no live instance; `replace` exists so that gap never
+ * appears.
+ *
+ * A realm is for one thread at a time, like the registrations on it.
+ * @example
+ * import { Realm } from "@std/realm";
+ *
+ * let realm = Realm.create();
+ * realm.onUnload((): Void => println!("closing"));
+ * realm.unload();
+ * println!(realm.isActive());
+ */
+export class Realm {
+    /** Live unload steps in registration order. */
+    let _steps: Array<UnloadEntry>;
+    /** Set false by the first `unload` call, before any step runs. */
+    let _active: Bool;
+
+    init() {
+        this._steps = [];
+        this._active = true;
+    }
+
+    /**
+     * Create an active realm with no registered steps.
+     * @returns a new active realm.
+     * @example
+     * import { Realm } from "@std/realm";
+     *
+     * let realm = Realm.create();
+     * println!(realm.isActive());
+     */
+    static fn create(): Realm {
+        return new Realm();
+    }
+
+    /**
+     * Whether this realm is still live.
+     *
+     * The flag drops at the first `unload` call, before any unload step
+     * runs, so a step that checks `isActive` already sees `false`.
+     * @returns `true` until the first `unload` call, `false` from then on.
+     * @example
+     * import { Realm } from "@std/realm";
+     *
+     * let realm = Realm.create();
+     * realm.unload();
+     * println!(realm.isActive());
+     */
+    fn isActive(): Bool {
+        return this._active;
+    }
+
+    /**
+     * Register `step` to run when this realm unloads.
+     *
+     * Steps run in reverse registration order during `unload`. Disposing
+     * the returned subscription before unload cancels the step. Registering
+     * on a realm that has started unloading, or has finished, is an error.
+     * @param step teardown action, run at most once, during `unload`.
+     * @returns a subscription that cancels this step when disposed.
+     * @throws when this realm is no longer active.
+     * @example
+     * import { Realm } from "@std/realm";
+     *
+     * let realm = Realm.create();
+     * let sub = realm.onUnload((): Void => println!("step ran"));
+     * sub.dispose();
+     * realm.unload();
+     */
+    fn onUnload(step: fn(): Void): Subscription throws {
+        if this._active == false {
+            throw "Realm.onUnload: realm has already unloaded";
+        }
+        let entry = new UnloadEntry(step);
+        this._steps.push(entry);
+        let sub = new Subscription((): Void => {
+            this._removeStep(entry);
+        });
+        entry._subRef = GenRef.of(sub);
+        return sub;
+    }
+
+    /**
+     * Unload this realm: run every registered step, newest first.
+     *
+     * The realm is marked inactive before the first step runs. Each step
+     * is isolated: a step that throws does not stop the steps after it,
+     * every registration ends up disposed, and the first error met in run
+     * order is thrown again after the last step returns. Every step runs
+     * at most once. Calling `unload` again after the first call does
+     * nothing, including after a first call that ended in an error.
+     * @throws the first unload step error, after every step has run.
+     * @example
+     * import { Realm } from "@std/realm";
+     *
+     * let realm = Realm.create();
+     * realm.onUnload((): Void => println!("first registered"));
+     * realm.onUnload((): Void => println!("second registered"));
+     * realm.unload();
+     */
+    fn unload(): Void throws {
+        if this._active == false {
+            return;
+        }
+        this._active = false;
+        let steps = this._steps;
+        this._steps = [];
+        let hasError = false;
+        let firstError = "";
+        let i = steps.length() - 1;
+        while i >= 0 {
+            let entry = steps[i];
+            let subRef = entry._subRef;
+            if subRef != null {
+                let sub = subRef.get();
+                if sub != null {
+                    sub.dispose();
+                }
+            }
+            try {
+                Realm._runStep(entry._step);
+            } catch (e) {
+                if hasError == false {
+                    hasError = true;
+                    firstError = e as String;
+                }
+            }
+            i = i - 1;
+        }
+        if hasError {
+            throw firstError;
+        }
+    }
+
+    /**
+     * Hand over from `old` to a freshly made realm, with no gap.
+     *
+     * `makeNew` runs first and its realm is fully built before `old`
+     * unloads, so the new instance can take over from the old one while
+     * the old one tears down. If `makeNew` throws, `old` is left active
+     * and untouched. If unloading `old` throws, the error propagates and
+     * the new realm is not returned, even though it was already created;
+     * its own steps are the caller's to unload when that happens.
+     * @param old realm being replaced; unloaded after the new one exists.
+     * @param makeNew builds the replacement realm.
+     * @returns the realm built by `makeNew`.
+     * @throws whatever `makeNew` throws, or the first unload error from
+     * `old`.
+     * @example
+     * import { Realm } from "@std/realm";
+     *
+     * let log: Array<String> = [];
+     * let old = Realm.create();
+     * old.onUnload((): Void => log.push("old unloaded"));
+     * let fresh = Realm.replace(old, (): Realm => {
+     *     log.push("new created");
+     *     return Realm.create();
+     * });
+     * println!(log.join(","), fresh.isActive(), old.isActive());
+     */
+    static fn replace(old: Realm, makeNew: fn(): Realm): Realm throws {
+        let fresh: Realm = Realm._makeNew(makeNew);
+        old.unload();
+        return fresh;
+    }
+
+    static fn _makeNew(makeNew: fn(): Realm): Realm throws {
+        return makeNew();
+    }
+
+    static fn _runStep(step: fn(): Void): Void throws {
+        step();
+    }
+
+    /**
+     * Clear `emitter` when this realm unloads.
+     *
+     * This registers one unload step that calls `emitter.clear()`, which
+     * disposes every listener subscription on the emitter. Registering it
+     * on an inactive realm throws, exactly as `onUnload` does.
+     * @param emitter emitter to clear at unload.
+     * @throws when this realm is no longer active.
+     * @example
+     * import { Emitter, Realm } from "@std/realm";
+     *
+     * let realm = Realm.create();
+     * let e = new Emitter<Int>();
+     * e.on((v: Int): Void => println!(v));
+     * realm.trackEmitter<Int>(e);
+     * realm.unload();
+     * println!(e.listenerCount());
+     */
+    fn trackEmitter<U>(emitter: Emitter<U>): Void throws {
+        this.onUnload((): Void => {
+            emitter.clear();
+        });
+    }
+
+    fn _removeStep(entry: UnloadEntry): Void {
+        let kept: Array<UnloadEntry> = [];
+        let i = 0;
+        while i < this._steps.length() {
+            if this._steps[i] != entry {
+                kept.push(this._steps[i]);
+            }
+            i = i + 1;
+        }
+        this._steps = kept;
+    }
+}
+
+/**
+ * Builds a container buffer section by section.
+ *
+ * Wire layout, byte for byte. Every integer is an unsigned 32-bit
+ * little-endian value.
+ *
+ * ```text
+ * offset  size  field
+ * 0       4     magic bytes (must be exactly 4 ASCII characters)
+ * 4       4     format version (1)
+ * 8       4     section count
+ * 12      ...   sections, back to back
+ * ```
+ *
+ * Each section is one entry: a 4-byte kind, a 4-byte payload length,
+ * then the payload. Kind 0 is reserved for named sections. A named
+ * section payload is a 4-byte name length, the name bytes, then the
+ * data. Integer-kind sections carry their payload raw.
+ *
+ * Create a writer with `ContainerWriter.create(magic)`, add sections in
+ * the order they should appear in the file, then call `build()`.
+ * `build()` returns a fresh buffer each time it is called, so a writer
+ * can be built, extended, and built again.
+ *
+ * @example
+ * import { ContainerWriter } from "@std/realm";
+ * import { ByteBuffer } from "@std/bytes";
+ *
+ * let w = ContainerWriter.create("DMOD");
+ * w.addSection(1, ByteBuffer.fromString("text"));
+ * w.addNamedSection("meta", ByteBuffer.fromString("v1"));
+ * let bytes = w.build();
+ * println!(bytes.length());
+ */
+export class ContainerWriter {
+    let magicText: String = "";
+    let entryKinds: Array<Int> = [];
+    let entryPayloads: Array<ByteBuffer> = [];
+
+    /**
+     * Start a writer with a 4-character ASCII magic.
+     *
+     * The magic is the project's own format name. It is written as the
+     * first four bytes of every container this writer builds, and read
+     * back through `ContainerReader.magic()`.
+     *
+     * @param magic exactly 4 ASCII characters.
+     * @throws when the magic is not exactly 4 ASCII characters.
+     * @example
+     * import { ContainerWriter } from "@std/realm";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * println!(w.build().length());
+     */
+    static fn create(magic: String): ContainerWriter throws {
+        if magic.length() != 4 {
+            throw "container magic must be exactly 4 ASCII characters";
+        }
+        let i = 0;
+        while i < 4 {
+            if magic.charCodeAt(i) >= 128 {
+                throw "container magic must be exactly 4 ASCII characters";
+            }
+            i = i + 1;
+        }
+        let w = new ContainerWriter();
+        w.magicText = magic;
+        return w;
+    }
+
+    /**
+     * Append a raw section with an integer kind.
+     *
+     * Kind 0 is reserved for named sections, so callers pass kinds from
+     * 1 to 4294967295. The kind is stored as a 32-bit value. The payload
+     * is copied at add time: later writes to `data` do not change what
+     * `build()` produces.
+     *
+     * @param kind section kind, from 1 to 4294967295.
+     * @param data raw payload bytes.
+     * @example
+     * import { ContainerWriter } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * w.addSection(7, ByteBuffer.fromArray([1, 2, 3]));
+     * println!(w.build().length());
+     */
+    fn addSection(kind: Int, data: ByteBuffer): Void {
+        this.entryKinds.push(kind);
+        this.entryPayloads.push(data.slice(0, data.length()));
+    }
+
+    /**
+     * Append a named section.
+     *
+     * The entry is written with kind 0. Its payload is a 4-byte name
+     * length, the UTF-8 name bytes, and then a copy of `data`. An empty
+     * name is allowed and reads back through `namedSection("")`.
+     *
+     * @param name section name; any string.
+     * @param data section bytes, copied at add time.
+     * @example
+     * import { ContainerWriter } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * w.addNamedSection("meta", ByteBuffer.fromString("v1"));
+     * println!(w.build().length());
+     */
+    fn addNamedSection(name: String, data: ByteBuffer): Void {
+        let nameBytes = ByteBuffer.fromString(name);
+        let dataStart = 4 + nameBytes.length();
+        let payload = ByteBuffer.allocate(dataStart + data.length());
+        payload.writeUInt32LE(0, nameBytes.length());
+        let i = 0;
+        while i < nameBytes.length() {
+            payload.writeUInt8(4 + i, nameBytes.readUInt8(i));
+            i = i + 1;
+        }
+        let j = 0;
+        while j < data.length() {
+            payload.writeUInt8(dataStart + j, data.readUInt8(j));
+            j = j + 1;
+        }
+        this.entryKinds.push(0);
+        this.entryPayloads.push(payload);
+    }
+
+    /**
+     * Assemble the container bytes.
+     *
+     * The result is the 12-byte header (magic, format version 1, section
+     * count) followed by every section in the order it was added. Each
+     * call builds a new buffer from the writer's current sections.
+     *
+     * @returns the complete container.
+     * @example
+     * import { ContainerWriter, ContainerReader } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * w.addSection(1, ByteBuffer.fromString("hi"));
+     * let opened = ContainerReader.open(w.build());
+     * println!(opened.isOk(), opened.unwrap().sectionCount());
+     */
+    fn build(): ByteBuffer {
+        let total = 12;
+        let i = 0;
+        while i < this.entryKinds.length() {
+            total = total + 8 + this.entryPayloads[i].length();
+            i = i + 1;
+        }
+        let out = ByteBuffer.allocate(total);
+        out.writeString(0, this.magicText);
+        out.writeUInt32LE(4, 1);
+        out.writeUInt32LE(8, this.entryKinds.length());
+        let off = 12;
+        let k = 0;
+        while k < this.entryKinds.length() {
+            let payload = this.entryPayloads[k];
+            out.writeUInt32LE(off, this.entryKinds[k]);
+            out.writeUInt32LE(off + 4, payload.length());
+            let j = 0;
+            while j < payload.length() {
+                out.writeUInt8(off + 8 + j, payload.readUInt8(j));
+                j = j + 1;
+            }
+            off = off + 8 + payload.length();
+            k = k + 1;
+        }
+        return out;
+    }
+}
+
+/**
+ * Reads a container built by `ContainerWriter` (or any writer that
+ * follows the same layout).
+ *
+ * `open` validates the whole buffer up front: the header fits, every
+ * section header and payload fits, every named section carries a name
+ * that fits inside its payload, and nothing trails after the last
+ * section. Any failure is an `Err` with a precise message; corrupt
+ * input never traps the program. The magic and the format version are
+ * not judged here. `magic()` and `formatVersion()` report them, and the
+ * caller decides which values to accept.
+ *
+ * Sections are kept in file order. When a kind or a name appears more
+ * than once, `section()` and `namedSection()` return the first match.
+ * Both return a copy, so writes to the result do not touch the
+ * container bytes.
+ *
+ * @example
+ * import { ContainerWriter, ContainerReader } from "@std/realm";
+ * import { ByteBuffer } from "@std/bytes";
+ *
+ * let w = ContainerWriter.create("DMOD");
+ * w.addSection(1, ByteBuffer.fromString("hi"));
+ * let r = ContainerReader.open(w.build()).unwrap();
+ * println!(r.magic(), r.formatVersion(), r.sectionCount());
+ */
+export class ContainerReader {
+    let dataBuf: ByteBuffer = ByteBuffer.allocate(0);
+    let magicText: String = "";
+    let fmtVersion: Int = 0;
+    let entryKinds: Array<Int> = [];
+    let entryOffsets: Array<Int> = [];
+    let entryLens: Array<Int> = [];
+    let entryNames: Array<String> = [];
+    let entryNameLens: Array<Int> = [];
+    let entryNamed: Array<Bool> = [];
+
+    /**
+     * Open and validate a container buffer.
+     *
+     * Every length field is bounds-checked before anything is read
+     * through it, so a truncated or corrupt buffer is an `Err`, not a
+     * trap. The `Err` message names the failing entry and offset.
+     *
+     * @param data container bytes.
+     * @returns `Ok` with the reader, or `Err` with the reason the buffer
+     * is not a well-formed container.
+     * @example
+     * import { ContainerWriter, ContainerReader } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * w.addSection(1, ByteBuffer.fromString("hi"));
+     * let opened = ContainerReader.open(w.build());
+     * println!(opened.isOk());
+     * println!(ContainerReader.open(ByteBuffer.allocate(3)).isErr());
+     */
+    static fn open(data: ByteBuffer): Result<ContainerReader, String> {
+        let len = data.length();
+        if len < 12 {
+            return Result.Err<ContainerReader, String>("container too short: header needs 12 bytes, got " + len.toString());
+        }
+        let reader = new ContainerReader();
+        reader.dataBuf = data;
+        reader.magicText = data.readString(0, 4);
+        reader.fmtVersion = data.readUInt32LE(4);
+        let count = data.readUInt32LE(8);
+        let off = 12;
+        let i = 0;
+        while i < count {
+            if off + 8 > len {
+                return Result.Err<ContainerReader, String>("truncated section header at entry " + i.toString() + " (offset " + off.toString() + ")");
+            }
+            let kind = data.readUInt32LE(off);
+            let plen = data.readUInt32LE(off + 4);
+            if plen > len - (off + 8) {
+                return Result.Err<ContainerReader, String>("truncated section payload at entry " + i.toString() + ": kind " + kind.toString() + " declares " + plen.toString() + " bytes but only " + (len - off - 8).toString() + " remain");
+            }
+            let poff = off + 8;
+            if kind == 0 {
+                if plen < 4 {
+                    return Result.Err<ContainerReader, String>("malformed named section at entry " + i.toString() + ": payload of " + plen.toString() + " bytes has no room for a name length");
+                }
+                let nameLen = data.readUInt32LE(poff);
+                if nameLen > plen - 4 {
+                    return Result.Err<ContainerReader, String>("malformed named section at entry " + i.toString() + ": name length " + nameLen.toString() + " exceeds payload of " + plen.toString() + " bytes");
+                }
+                reader.entryNames.push(data.readString(poff + 4, nameLen));
+                reader.entryNameLens.push(nameLen);
+                reader.entryNamed.push(true);
+            } else {
+                reader.entryNames.push("");
+                reader.entryNameLens.push(0);
+                reader.entryNamed.push(false);
+            }
+            reader.entryKinds.push(kind);
+            reader.entryOffsets.push(poff);
+            reader.entryLens.push(plen);
+            off = poff + plen;
+            i = i + 1;
+        }
+        if off != len {
+            return Result.Err<ContainerReader, String>("trailing bytes after last section: " + (len - off).toString() + " bytes from offset " + off.toString());
+        }
+        return Result.Ok<ContainerReader, String>(reader);
+    }
+
+    /**
+     * The 4 magic bytes from the header, decoded as a string.
+     *
+     * The reader does not judge the magic. Compare it against the
+     * project's own format name to tell one container kind from another.
+     *
+     * @returns the magic exactly as stored (replacement characters stand
+     * in for bytes that are not valid UTF-8).
+     * @example
+     * import { ContainerWriter, ContainerReader } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * let r = ContainerReader.open(w.build()).unwrap();
+     * println!(r.magic() == "DMOD");
+     */
+    fn magic(): String {
+        return this.magicText;
+    }
+
+    /**
+     * The format version stored in the header.
+     *
+     * The reader accepts any stored value and reports it here. Decide in
+     * the caller which versions the program accepts.
+     *
+     * @returns the stored version; `ContainerWriter` writes 1.
+     * @example
+     * import { ContainerWriter, ContainerReader } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * let r = ContainerReader.open(w.build()).unwrap();
+     * println!(r.formatVersion());
+     */
+    fn formatVersion(): Int {
+        return this.fmtVersion;
+    }
+
+    /**
+     * Whether any entry carries `kind`.
+     *
+     * Named sections carry kind 0, so `hasKind(0)` reports whether the
+     * container holds at least one named section.
+     *
+     * @param kind section kind to look for.
+     * @returns true when at least one entry has that kind.
+     * @example
+     * import { ContainerWriter, ContainerReader } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * w.addSection(3, ByteBuffer.fromString("x"));
+     * let r = ContainerReader.open(w.build()).unwrap();
+     * println!(r.hasKind(3), r.hasKind(4));
+     */
+    fn hasKind(kind: Int): Bool {
+        let i = 0;
+        while i < this.entryKinds.length() {
+            if this.entryKinds[i] == kind {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    /**
+     * The payload of the first section with `kind`, or `null` when the
+     * container has no such section.
+     *
+     * Kind 0 always returns `null`: named sections are read with
+     * `namedSection(name)`, which strips the name from the payload.
+     * The result is a copy.
+     *
+     * @param kind section kind to read, 1 or above.
+     * @returns a copy of the first matching payload, or `null`.
+     * @example
+     * import { ContainerWriter, ContainerReader } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * w.addSection(3, ByteBuffer.fromString("x"));
+     * let r = ContainerReader.open(w.build()).unwrap();
+     * println!(r.section(3)?.length(), r.section(4) == null);
+     */
+    fn section(kind: Int): ByteBuffer? {
+        if kind == 0 {
+            return null;
+        }
+        let i = 0;
+        while i < this.entryKinds.length() {
+            if this.entryKinds[i] == kind && !this.entryNamed[i] {
+                let start = this.entryOffsets[i];
+                return this.dataBuf.slice(start, start + this.entryLens[i]);
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    /**
+     * The data of the first named section called `name`, or `null` when
+     * the container has no such section.
+     *
+     * The result is a copy with the name length and name bytes taken
+     * out. Name comparison is exact, byte for byte after UTF-8 decoding.
+     *
+     * @param name section name to read.
+     * @returns a copy of the section data, or `null`.
+     * @example
+     * import { ContainerWriter, ContainerReader } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * w.addNamedSection("meta", ByteBuffer.fromString("v1"));
+     * let r = ContainerReader.open(w.build()).unwrap();
+     * println!(r.namedSection("meta")?.length(), r.namedSection("gone") == null);
+     */
+    fn namedSection(name: String): ByteBuffer? {
+        let i = 0;
+        while i < this.entryKinds.length() {
+            if this.entryNamed[i] && this.entryNames[i] == name {
+                let start = this.entryOffsets[i] + 4 + this.entryNameLens[i];
+                let end = this.entryOffsets[i] + this.entryLens[i];
+                return this.dataBuf.slice(start, end);
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    /**
+     * The kind of every entry, in file order.
+     *
+     * Named sections contribute kind 0. The returned array is a copy;
+     * changing it does not change the reader.
+     *
+     * @returns one kind per section, in the order sections were written.
+     * @example
+     * import { ContainerWriter, ContainerReader } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * w.addSection(3, ByteBuffer.fromString("x"));
+     * w.addNamedSection("meta", ByteBuffer.fromString("v1"));
+     * let r = ContainerReader.open(w.build()).unwrap();
+     * println!(r.kinds().join(","));
+     */
+    fn kinds(): Array<Int> {
+        let out: Array<Int> = [];
+        let i = 0;
+        while i < this.entryKinds.length() {
+            out.push(this.entryKinds[i]);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    /**
+     * How many sections the container holds, named sections included.
+     *
+     * @returns the section count from the header (after validation this
+     * is also the number of entries read).
+     * @example
+     * import { ContainerWriter, ContainerReader } from "@std/realm";
+     * import { ByteBuffer } from "@std/bytes";
+     *
+     * let w = ContainerWriter.create("DMOD");
+     * w.addSection(3, ByteBuffer.fromString("x"));
+     * w.addNamedSection("meta", ByteBuffer.fromString("v1"));
+     * let r = ContainerReader.open(w.build()).unwrap();
+     * println!(r.sectionCount());
+     */
+    fn sectionCount(): Int {
+        return this.entryKinds.length();
+    }
+}
+
+/**
+ * Parse a version string into its encoded integer form.
+ *
+ * Accepted forms are `"M"`, `"M.m"`, and `"M.m.p"`. A missing minor or
+ * patch counts as 0, so `"2"` and `"2.0.0"` encode the same. Each part
+ * is a decimal number from 0 to 999; leading zeros are allowed. The
+ * encoding is `major * 1000000 + minor * 1000 + patch`, which keeps
+ * versions in numeric order: a bigger encoded value is a newer version.
+ *
+ * Surrounding whitespace is ignored. Anything else is malformed and
+ * returns -1: an empty string, a non-numeric part, a part above 999, or
+ * more than three parts.
+ *
+ * @param text version text, such as `"1.4.0"`.
+ * @returns the encoded version.
+ * @returns -1 when the text is not a valid version.
+ * @example
+ * import { parseVersion } from "@std/realm";
+ *
+ * println!(parseVersion("1.4.0"), parseVersion("2") == parseVersion("2.0.0"));
+ */
+export fn parseVersion(text: String): Int {
+    return parseVersionEncoded(text);
+}
+
+fn parseVersionEncoded(text: String): Int {
+    let t = text.trim();
+    if t.length() == 0 {
+        return -1;
+    }
+    let parts = t.split(".");
+    if parts.length() > 3 {
+        return -1;
+    }
+    let major = 0;
+    let minor = 0;
+    let patch = 0;
+    let i = 0;
+    while i < parts.length() {
+        let p = parts[i];
+        if p.length() == 0 {
+            return -1;
+        }
+        let v = 0;
+        let j = 0;
+        while j < p.length() {
+            let c = p.charCodeAt(j);
+            if c < 48 || c > 57 {
+                return -1;
+            }
+            v = v * 10 + (c - 48);
+            if v > 999 {
+                return -1;
+            }
+            j = j + 1;
+        }
+        if i == 0 {
+            major = v;
+        } else if i == 1 {
+            minor = v;
+        } else {
+            patch = v;
+        }
+        i = i + 1;
+    }
+    return major * 1000000 + minor * 1000 + patch;
+}
+
+fn versionTextOf(encoded: Int): String {
+    let major = encoded / 1000000;
+    let minor = (encoded / 1000) % 1000;
+    let patch = encoded % 1000;
+    return major.toString() + "." + minor.toString() + "." + patch.toString();
+}
+
+/**
+ * Test a version against a range.
+ *
+ * Range forms:
+ *
+ * - `"M"`, for example `"2"`: same major as the range.
+ * - `"M.m"`, for example `"2.1"`: same major and minor.
+ * - `"M.m.p"`, for example `"2.1.0"`: exactly that version.
+ * - `"^M.m.p"`, for example `"^2.0.0"`: at least M.m.p and below
+ *   (M+1).0.0. The part after `^` is parsed like a version, so `"^2"`
+ *   means at least 2.0.0 and below 3.0.0.
+ *
+ * A malformed version or a malformed range gives `false` rather than
+ * throwing, so `resolve` can treat a bad range as "nothing satisfies".
+ *
+ * @param version version to test, such as `"2.1.0"`.
+ * @param range range to test against, such as `"^2.0.0"`.
+ * @returns true when the version satisfies the range.
+ * @example
+ * import { versionSatisfies } from "@std/realm";
+ *
+ * println!(versionSatisfies("2.1.0", "^2.0.0"), versionSatisfies("3.0.0", "^2.0.0"));
+ */
+export fn versionSatisfies(version: String, range: String): Bool {
+    let v = parseVersionEncoded(version);
+    if v < 0 {
+        return false;
+    }
+    return rangeSatisfiesEncoded(v, range);
+}
+
+fn rangeSatisfiesEncoded(v: Int, range: String): Bool {
+    let r = range.trim();
+    if r.length() == 0 {
+        return false;
+    }
+    let caret = r.slice(0, 1) == "^";
+    let body = caret? r.slice(1, r.length()): r;
+    let enc = parseVersionEncoded(body);
+    if enc < 0 {
+        return false;
+    }
+    if caret {
+        let major = enc / 1000000;
+        return v >= enc && v < (major + 1) * 1000000;
+    }
+    let parts = body.trim().split(".");
+    if parts.length() == 1 {
+        return v / 1000000 == enc / 1000000;
+    }
+    if parts.length() == 2 {
+        return v / 1000 == enc / 1000;
+    }
+    return v == enc;
+}
+
+/**
+ * A registry of seam providers, several versions of each seam at once.
+ *
+ * A host registers a provider under a name and a version string.
+ * Registering the same name and version again replaces the provider.
+ * Versions are compared by their encoded form, so `"2.1"` and `"2.1.0"`
+ * are the same registration. `versions(name)` hands the versions back
+ * in canonical `"M.m.p"` form, ascending.
+ *
+ * `resolve(name, range)` returns the provider with the highest version
+ * that satisfies the range, or `null` when no registered version does.
+ * Resolution compares encoded versions only, so the answer never
+ * depends on registration order or on map iteration order.
+ *
+ * @example
+ * import { SeamRegistry } from "@std/realm";
+ *
+ * let reg = new SeamRegistry();
+ * reg.register("codec", "1.4.0", "codec-1.4");
+ * reg.register("codec", "2.1.0", "codec-2.1");
+ * reg.register("codec", "2.0.0", "codec-2.0");
+ * println!(reg.resolve("codec", "^2.0.0") as String);
+ * println!(reg.versions("codec").join(","));
+ */
+export class SeamRegistry {
+    let names: Array<String> = [];
+    let encodedVersions: Array<Int> = [];
+    let providers: Array<Any> = [];
+
+    /**
+     * Register a provider for a seam at a version.
+     *
+     * Registering the same name and version again replaces the stored
+     * provider. Version equality uses the encoded form, so `"2.1"` and
+     * `"2.1.0"` replace each other.
+     *
+     * A malformed version (see `parseVersion` for the accepted forms)
+     * registers nothing: the call returns without storing the provider,
+     * so `has` and `versions` never report it. Hosts that want to reject
+     * a bad version loudly can call `parseVersion` on it first.
+     *
+     * @param name seam name.
+     * @param version provider version, such as `"2.1.0"`.
+     * @param provider the provider value to store and hand back from
+     * `resolve`.
+     * @example
+     * import { SeamRegistry } from "@std/realm";
+     *
+     * let reg = new SeamRegistry();
+     * reg.register("codec", "2.0.0", "codec-2.0");
+     * reg.register("codec", "2.0.0", "codec-2.0-fixed");
+     * println!(reg.resolve("codec", "2") as String);
+     */
+    fn register(name: String, version: String, provider: Any): Void {
+        let enc = parseVersionEncoded(version);
+        if enc < 0 {
+            return;
+        }
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name && this.encodedVersions[i] == enc {
+                this.providers[i] = provider;
+                return;
+            }
+            i = i + 1;
+        }
+        this.names.push(name);
+        this.encodedVersions.push(enc);
+        this.providers.push(provider);
+    }
+
+    /**
+     * Resolve a seam at the highest version satisfying a range.
+     *
+     * Every registered version of the seam is tested against the range
+     * (see `versionSatisfies` for the range forms). The highest
+     * satisfying encoded version wins, regardless of the order providers
+     * were registered in.
+     *
+     * @param name seam name.
+     * @param range range such as `"2"`, `"2.1"`, `"2.1.0"`, or `"^2.0.0"`.
+     * @returns the winning provider, or `null` when no version of the
+     * seam satisfies the range (including a malformed range).
+     * @example
+     * import { SeamRegistry } from "@std/realm";
+     *
+     * let reg = new SeamRegistry();
+     * reg.register("codec", "1.4.0", "codec-1.4");
+     * reg.register("codec", "2.1.0", "codec-2.1");
+     * println!(reg.resolve("codec", "^2.0.0") as String);
+     * println!(reg.resolve("codec", "9"));
+     */
+    fn resolve(name: String, range: String): Any {
+        let bestEnc = -1;
+        let best: Any = null;
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name && this.encodedVersions[i] > bestEnc {
+                if versionSatisfies(versionTextOf(this.encodedVersions[i]), range) {
+                    bestEnc = this.encodedVersions[i];
+                    best = this.providers[i];
+                }
+            }
+            i = i + 1;
+        }
+        return best;
+    }
+
+    /**
+     * The registered versions of a seam, ascending.
+     *
+     * Versions come back in canonical `"M.m.p"` form, sorted by encoded
+     * version. An unknown seam gives an empty array.
+     *
+     * @param name seam name.
+     * @returns canonical version strings, lowest first.
+     * @example
+     * import { SeamRegistry } from "@std/realm";
+     *
+     * let reg = new SeamRegistry();
+     * reg.register("codec", "2.1.0", "a");
+     * reg.register("codec", "1.4.0", "b");
+     * println!(reg.versions("codec").join(","));
+     */
+    fn versions(name: String): Array<String> {
+        let found: Array<Int> = [];
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name {
+                found.push(this.encodedVersions[i]);
+            }
+            i = i + 1;
+        }
+        let sorted = sortIntsAscending(found);
+        let out: Array<String> = [];
+        let j = 0;
+        while j < sorted.length() {
+            out.push(versionTextOf(sorted[j]));
+            j = j + 1;
+        }
+        return out;
+    }
+
+    /**
+     * Whether any version of a seam is registered.
+     *
+     * @param name seam name.
+     * @returns true when at least one provider is registered under it.
+     * @example
+     * import { SeamRegistry } from "@std/realm";
+     *
+     * let reg = new SeamRegistry();
+     * reg.register("codec", "2.0.0", "a");
+     * println!(reg.has("codec"), reg.has("other"));
+     */
+    fn has(name: String): Bool {
+        let i = 0;
+        while i < this.names.length() {
+            if this.names[i] == name {
+                return true;
+            }
+            i = i + 1;
+        }
+        return false;
+    }
+}
+
+fn sortIntsAscending(xs: Array<Int>): Array<Int> {
+    let i = 1;
+    while i < xs.length() {
+        let v = xs[i];
+        let j = i - 1;
+        while j >= 0 && xs[j] > v {
+            xs[j + 1] = xs[j];
+            j = j - 1;
+        }
+        xs[j + 1] = v;
+        i = i + 1;
+    }
+    return xs;
+}
+
+/**
+ * Check a buffer against an expected SHA-256 hex digest.
+ *
+ * The expected digest is trimmed and lowercased before comparison, so
+ * upper-case hex and surrounding whitespace are accepted. A digest of
+ * the wrong length, or one containing characters outside `0-9a-f` after
+ * lowercasing, gives `false`. This function never throws: a bad digest
+ * is a failed check, not an error.
+ *
+ * This checks the digest only. Whether a digest or signature is
+ * required at all, and what the loader does when one is missing, is
+ * policy for the loading program, not for this helper.
+ *
+ * @param data bytes to hash.
+ * @param expectedHex expected digest as 64 hex characters.
+ * @returns true when the SHA-256 of `data` equals `expectedHex`.
+ * @example
+ * import { verifySha256 } from "@std/realm";
+ * import { ByteBuffer } from "@std/bytes";
+ *
+ * let ok = verifySha256(ByteBuffer.fromString("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+ * println!(ok);
+ */
+export fn verifySha256(data: ByteBuffer, expectedHex: String): Bool {
+    let expected = expectedHex.trim().toLowerCase();
+    if expected.length() != 64 {
+        return false;
+    }
+    let i = 0;
+    while i < expected.length() {
+        let c = expected.charCodeAt(i);
+        let isDigit = c >= 48 && c <= 57;
+        let isHexLetter = c >= 97 && c <= 102;
+        if !isDigit && !isHexLetter {
+            return false;
+        }
+        i = i + 1;
+    }
+    return sha256Hex(data) == expected;
+}
+
+const SHA256_MASK: Int = 0xFFFFFFFF;
+
+fn sha256Rotr(x: Int, n: Int): Int {
+    let v = x & SHA256_MASK;
+    return ((v >> n) | (v << (32 - n))) & SHA256_MASK;
+}
+
+fn sha256Constants(): Array<Int> {
+    return[
+        0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5,
+        0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+        0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3,
+        0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+        0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC,
+        0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+        0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7,
+        0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+        0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13,
+        0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+        0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3,
+        0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+        0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5,
+        0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+        0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208,
+        0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2];
+}
+
+fn sha256Pad(data: ByteBuffer): ByteBuffer {
+    let n = data.length();
+    let blocks = (n + 9 + 63) / 64;
+    let total = blocks * 64;
+    let out = ByteBuffer.allocate(total);
+    let i = 0;
+    while i < n {
+        out.writeUInt8(i, data.readUInt8(i));
+        i = i + 1;
+    }
+    out.writeUInt8(n, 128);
+    let bits = n * 8;
+    out.writeUInt32BE(total - 8, bits / 4294967296);
+    out.writeUInt32BE(total - 4, bits & SHA256_MASK);
+    return out;
+}
+
+fn sha256Hex(data: ByteBuffer): String {
+    let hex: Array<String> = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+    let h0 = 0x6A09E667;
+    let h1 = 0xBB67AE85;
+    let h2 = 0x3C6EF372;
+    let h3 = 0xA54FF53A;
+    let h4 = 0x510E527F;
+    let h5 = 0x9B05688C;
+    let h6 = 0x1F83D9AB;
+    let h7 = 0x5BE0CD19;
+    let k = sha256Constants();
+    let msg = sha256Pad(data);
+    let blocks = msg.length() / 64;
+    let b = 0;
+    while b < blocks {
+        let w: Array<Int> = [];
+        let i = 0;
+        while i < 16 {
+            w.push(msg.readUInt32BE(b * 64 + i * 4));
+            i = i + 1;
+        }
+        while i < 64 {
+            let x = w[i - 15];
+            let y = w[i - 2];
+            let s0 = sha256Rotr(x, 7) ^ sha256Rotr(x, 18) ^ (x >> 3);
+            let s1 = sha256Rotr(y, 17) ^ sha256Rotr(y, 19) ^ (y >> 10);
+            w.push((w[i - 16] + s0 + w[i - 7] + s1) & SHA256_MASK);
+            i = i + 1;
+        }
+        let a = h0;
+        let bb = h1;
+        let c = h2;
+        let d = h3;
+        let e = h4;
+        let f = h5;
+        let g = h6;
+        let h = h7;
+        i = 0;
+        while i < 64 {
+            let s1 = sha256Rotr(e, 6) ^ sha256Rotr(e, 11) ^ sha256Rotr(e, 25);
+            let ch = (e & f) ^ ((e ^ SHA256_MASK) & g);
+            let t1 = (h + s1 + ch + k[i] + w[i]) & SHA256_MASK;
+            let s0 = sha256Rotr(a, 2) ^ sha256Rotr(a, 13) ^ sha256Rotr(a, 22);
+            let maj = (a & bb) ^ (a & c) ^ (bb & c);
+            let t2 = (s0 + maj) & SHA256_MASK;
+            h = g;
+            g = f;
+            f = e;
+            e = (d + t1) & SHA256_MASK;
+            d = c;
+            c = bb;
+            bb = a;
+            a = (t1 + t2) & SHA256_MASK;
+            i = i + 1;
+        }
+        h0 = (h0 + a) & SHA256_MASK;
+        h1 = (h1 + bb) & SHA256_MASK;
+        h2 = (h2 + c) & SHA256_MASK;
+        h3 = (h3 + d) & SHA256_MASK;
+        h4 = (h4 + e) & SHA256_MASK;
+        h5 = (h5 + f) & SHA256_MASK;
+        h6 = (h6 + g) & SHA256_MASK;
+        h7 = (h7 + h) & SHA256_MASK;
+        b = b + 1;
+    }
+    let words: Array<Int> = [h0, h1, h2, h3, h4, h5, h6, h7];
+    let out = "";
+    let wi = 0;
+    while wi < 8 {
+        let v = words[wi];
+        let shift = 28;
+        while shift >= 0 {
+            out = out + hex[(v >> shift) & 15];
+            shift = shift - 4;
+        }
+        wi = wi + 1;
+    }
+    return out;
+}

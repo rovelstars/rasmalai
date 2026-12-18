@@ -28,5 +28,6 @@ pub const MODULES: &[&str] = &[
     "ui",
     "app",
     "alloc",
+    "realm",
     "freestanding",
 ];
