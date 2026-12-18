@@ -705,6 +705,10 @@ impl<M: Module> FnLower<'_, M> {
                     Ok(())
                 }
                 LirType::Array(nested) => self.release_array_val(b, v, &nested),
+                LirType::Any => {
+                    self.any_release_val(b, v);
+                    Ok(())
+                }
                 LirType::Enum(ei) => {
                     let size = match self.lir.enums.get(ei) {
                         Some(d) => enum_instance_size(d) as i64,

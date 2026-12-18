@@ -30,10 +30,9 @@
 //! when threads race.
 //!
 //! The module also sorts plain arrays. `sortBy(xs, cmp)` returns a new
-//! sorted array and leaves `xs` alone, so assign the result back
-//! (`xs = sortBy(xs, cmp)`) when the variable itself should hold the
-//! sorted order. The sort is stable, so elements the comparison calls
-//! equal keep the order they had in the input.
+//! sorted array and leaves `xs` alone, while `sortInPlaceBy(xs, cmp)`
+//! sorts `xs` itself and returns it. The sort is stable, so elements
+//! the comparison calls equal keep the order they had in the input.
 //!
 //! ```rnx
 //! import { Map, Set } from "@std/collections";
@@ -598,4 +597,33 @@ pub fn sortBy<T>(xs: Array<T>, cmp: fn(T, T): Int): Array<T> {
     let aux = copyOf<T>(xs);
     mergeSortRangeBy<T>(out, 0, out.length(), cmp, aux);
     return out;
+}
+
+/**
+ * Sort `xs` itself with a stable merge sort and return it. The array
+ * the caller passed in holds the sorted order when this returns, so
+ * no assign-back is needed:
+ *
+ *     sortInPlaceBy(xs, cmp);
+ *
+ * The comparison and stability rules are the same as `sortBy`:
+ * `cmp(a, b)` below zero means `a` comes first, above zero means `b`
+ * comes first, and zero means the two are equal for sorting purposes,
+ * and equal elements keep their relative order.
+ * @param xs array to sort; sorted in place.
+ * @param cmp comparison called with pairs of elements, negative when
+ * the first sorts earlier, zero when they tie, positive when the
+ * second sorts earlier.
+ * @returns the same array, now in sorted order.
+ * @example
+ * import { sortInPlaceBy } from "@std/collections";
+ *
+ * let xs = [3, 1, 2];
+ * sortInPlaceBy(xs, (a: Int, b: Int): Int => a - b);
+ * println!(xs.join(","));
+ */
+pub fn sortInPlaceBy<T>(xs: Array<T>, cmp: fn(T, T): Int): Array<T> {
+    let aux = copyOf<T>(xs);
+    mergeSortRangeBy<T>(xs, 0, xs.length(), cmp, aux);
+    return xs;
 }

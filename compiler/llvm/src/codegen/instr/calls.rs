@@ -3030,6 +3030,22 @@ pub(super) fn lower_calls(
                     }
                     return Ok(());
                 }
+                if &**n == "__rnx_array_sync_from_any" {
+                    if args.len() != 4 {
+                        return Err(Diagnostic::new(
+                            Code::E108,
+                            "llvm subset: array sync takes 4 args",
+                        ));
+                    }
+                    let mut argv = Vec::with_capacity(4);
+                    for a in args {
+                        argv.push(load(cx, *a)?.into());
+                    }
+                    cx.builder
+                        .build_call(cx.array_sync_from_any, &argv, "")
+                        .map_err(err)?;
+                    return Ok(());
+                }
                 if &**n == "__rnx_sync_atomic_set"
                     || &**n == "__rnx_ptr_atomic_store_i64"
                     || &**n == "__rnx_ptr_atomic_store_i8"

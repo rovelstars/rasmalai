@@ -48,6 +48,7 @@ rnx_array_push
 rnx_array_set
 rnx_array_set_unchecked
 rnx_array_slice
+rnx_array_sync_from_any
 rnx_assert
 rnx_async_reject
 rnx_barrier_wait

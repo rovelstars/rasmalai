@@ -315,3 +315,78 @@ fn erased_payload_loops_release_every_iteration() {
         );
     }
 }
+
+const GENERIC_ARRAY_MUTATION_SRC: &str = r#"import { liveCount } from "@std/testing";
+
+fn pushPlain(xs: Array<Int>) { xs.push(99); }
+fn pushGeneric<T>(xs: Array<T>) { xs.push(99); }
+fn setFirstGeneric<T>(xs: Array<T>) { xs[0] = 42; }
+fn mutateStrings<T>(xs: Array<T>) {
+    xs[0] = "changed";
+    xs.push("extra");
+}
+fn truncateGeneric<T>(xs: Array<T>) {
+    xs.pop();
+    xs.pop();
+}
+fn pushFloatGeneric<T>(xs: Array<T>) { xs.push(1.5); }
+
+fn runLoops(n: Int): Int {
+    let bad = 0;
+    let i = 0;
+    while i < n {
+        let ss = ["a", "b"];
+        mutateStrings(ss);
+        if !(ss.length() == 3 && ss[0] == "changed" && ss[2] == "extra") { bad = bad + 1; }
+        let ns = [1, 2, 3];
+        pushGeneric(ns);
+        if !(ns.length() == 4 && ns[3] == 99) { bad = bad + 1; }
+        i = i + 1;
+    }
+    return bad;
+}
+
+fn Main(): Int {
+    let bad = 0;
+    let a = [1, 2, 3];
+    pushPlain(a);
+    if !(a.length() == 4 && a[3] == 99) { bad = bad + 1; }
+    let b = [1, 2, 3];
+    pushGeneric(b);
+    if !(b.length() == 4 && b[3] == 99) { bad = bad + 1; }
+    let b2 = [1, 2, 3];
+    pushGeneric<Int>(b2);
+    if !(b2.length() == 4 && b2[3] == 99) { bad = bad + 1; }
+    let c = [1, 2, 3];
+    setFirstGeneric(c);
+    if c[0] != 42 { bad = bad + 1; }
+    let fs = [0.5];
+    pushFloatGeneric(fs);
+    if !(fs.length() == 2 && fs[1] == 1.5) { bad = bad + 1; }
+    let d = [1, 2, 3, 4];
+    truncateGeneric(d);
+    if !(d.length() == 2 && d[0] == 1 && d[1] == 2) { bad = bad + 1; }
+    let before = liveCount();
+    bad = bad + runLoops(200);
+    let delta = liveCount() - before;
+    println!("bad:", bad, "live:", delta);
+    if bad == 0 && delta == 0 {
+        return 42;
+    }
+    return 1;
+}
+"#;
+
+#[test]
+fn generic_array_mutation_propagates_to_caller() {
+    let (path, _dir) = write_src("generic-array-mutation", GENERIC_ARRAY_MUTATION_SRC);
+    for backend in BACKENDS {
+        let out = run(&path, backend);
+        assert_status(&out, 42, backend);
+        assert_eq!(
+            stdout(&out),
+            "bad: 0 live: 0\n",
+            "{backend} generic array mutation"
+        );
+    }
+}

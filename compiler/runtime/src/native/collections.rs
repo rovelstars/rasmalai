@@ -5275,6 +5275,59 @@ pub unsafe extern "C" fn rnx_array_set_unchecked(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn rnx_array_sync_from_any(
+    dst: *mut u8,
+    src: *const u8,
+    tag: i64,
+    elem_size: usize,
+) {
+    if dst.is_null() || src.is_null() || elem_size == 0 {
+        return;
+    }
+    let is_str = tag == TAG_STR as i64;
+    unsafe {
+        let slen = arr_len(src);
+        let dlen = arr_len(dst);
+        let shared = slen.min(dlen);
+        for i in 0..shared {
+            let boxed = rnx_array_get_unchecked(src, i, 8);
+            let raw = if is_str {
+                rnx_any_unbox_heap(boxed)
+            } else {
+                rnx_any_unbox(boxed)
+            };
+            if is_str {
+                let old = rnx_array_get_unchecked(dst, i, elem_size);
+                rnx_array_set_unchecked(dst, i, raw, elem_size);
+                if old != 0 {
+                    rnx_release_str(old as *mut u8);
+                }
+            } else {
+                rnx_array_set_unchecked(dst, i, raw, elem_size);
+            }
+        }
+        if slen > dlen {
+            for i in dlen..slen {
+                let boxed = rnx_array_get_unchecked(src, i, 8);
+                let raw = if is_str {
+                    rnx_any_unbox_heap(boxed)
+                } else {
+                    rnx_any_unbox(boxed)
+                };
+                rnx_array_push(dst, raw, elem_size);
+            }
+        } else if dlen > slen {
+            for _ in slen..dlen {
+                let old = rnx_array_pop(dst, elem_size);
+                if is_str && old != 0 {
+                    rnx_release_str(old as *mut u8);
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn rnx_release_array(
     arr: *mut u8,
     elem_size: usize,
@@ -6883,6 +6936,57 @@ pub mod freestanding_floor {
                     slot,
                     elem_size.min(8),
                 );
+            }
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn rnx_array_sync_from_any(
+        dst: *mut u8,
+        src: *const u8,
+        tag: i64,
+        elem_size: usize,
+    ) {
+        if dst.is_null() || src.is_null() || elem_size == 0 {
+            return;
+        }
+        let is_str = tag == TAG_STR as i64;
+        unsafe {
+            let slen = arr_len(src);
+            let dlen = arr_len(dst);
+            let shared = slen.min(dlen);
+            for i in 0..shared {
+                let boxed = rnx_array_get_unchecked(src, i, 8);
+                let raw = rnx_any_unbox(boxed);
+                if is_str && raw != 0 {
+                    rnx_retain(raw as *mut u8);
+                }
+                if is_str {
+                    let old = rnx_array_get_unchecked(dst, i, elem_size);
+                    rnx_array_set_unchecked(dst, i, raw, elem_size);
+                    if old != 0 {
+                        rnx_release_str(old as *mut u8);
+                    }
+                } else {
+                    rnx_array_set_unchecked(dst, i, raw, elem_size);
+                }
+            }
+            if slen > dlen {
+                for i in dlen..slen {
+                    let boxed = rnx_array_get_unchecked(src, i, 8);
+                    let raw = rnx_any_unbox(boxed);
+                    if is_str && raw != 0 {
+                        rnx_retain(raw as *mut u8);
+                    }
+                    rnx_array_push(dst, raw, elem_size);
+                }
+            } else if dlen > slen {
+                for _ in slen..dlen {
+                    let old = rnx_array_pop(dst, elem_size);
+                    if is_str && old != 0 {
+                        rnx_release_str(old as *mut u8);
+                    }
+                }
             }
         }
     }

@@ -1,13 +1,13 @@
 ---
 title: "Sorting"
-description: "Sort an array with sortBy, keep the input or assign the result back."
+description: "Sort an array with sortBy or sortInPlaceBy, stable in both cases."
 section: Sorting
 order: 50
 ---
 
 # Sorting
 
-`sortBy(xs, cmp)` returns a new array with the elements of `xs` in sorted order. The input array keeps its order. To sort a variable in place, assign the result back: `xs = sortBy(xs, cmp)`.
+`sortBy(xs, cmp)` returns a new array with the elements of `xs` in sorted order and leaves the input alone. `sortInPlaceBy(xs, cmp)` sorts `xs` itself and returns it. Both use the same stable merge sort.
 
 The comparison decides the order. `cmp(a, b)` below zero means `a` sorts first. Above zero means `b` sorts first. Zero means the two tie. The sort is stable: elements that tie keep the relative order they had in the input. Sorting by one field never shuffles elements that are equal on that field.
 
@@ -41,7 +41,19 @@ xs = sortBy(xs, (a: Int, b: Int): Int => a - b);
 println!(xs.join(","));
 ```
 
-That prints `1,2,3`. `sortBy` always returns a new array, so the assign-back is what puts the sorted order into your variable. Write it that way whenever the variable itself should change and you no longer need the old order.
+That prints `1,2,3`. `sortBy` always returns a new array, so the assign-back is what puts the sorted order into your variable.
+
+Or sort the array itself with `sortInPlaceBy`, which needs no assign-back because the caller's array is sorted in place:
+
+```rnx
+import { sortInPlaceBy } from "@std/collections";
+
+let xs = [3, 1, 2];
+sortInPlaceBy(xs, (a: Int, b: Int): Int => a - b);
+println!(xs.join(","));
+```
+
+That prints `1,2,3` as well.
 
 ## Sort objects by a field
 

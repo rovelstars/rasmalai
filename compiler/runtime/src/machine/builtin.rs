@@ -225,6 +225,7 @@ enum BuiltinId {
     RnxAnyUnboxHeap,
     RnxAnyReleaseBox,
     RnxAnyRetain,
+    RnxArraySyncFromAny,
     RnxCryptoRandomU64,
     RnxFileOpen,
     RnxFileClose,
@@ -560,6 +561,7 @@ const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("__rnx_any_unbox_heap", BuiltinId::RnxAnyUnboxHeap),
     ("__rnx_any_release_box", BuiltinId::RnxAnyReleaseBox),
     ("__rnx_any_retain", BuiltinId::RnxAnyRetain),
+    ("__rnx_array_sync_from_any", BuiltinId::RnxArraySyncFromAny),
     ("__rnx_crypto_random_u64", BuiltinId::RnxCryptoRandomU64),
     ("__rnx_file_open", BuiltinId::RnxFileOpen),
     ("__rnx_file_close", BuiltinId::RnxFileClose),
@@ -1054,6 +1056,62 @@ impl<'a> Machine<'a> {
             }
             Some(BuiltinId::RnxAnyReleaseBox) => match args.as_slice() {
                 [_] => Ok(Value::Null),
+                _ => Err(self.native_value_error(span)),
+            }
+            Some(BuiltinId::RnxArraySyncFromAny) => match args.as_slice() {
+                [Value::Array { id: dst }, Value::Array { id: src }, Value::Int(_), Value::Int(_)] => {
+                    let dst = *dst;
+                    let src = *src;
+                    if dst == src {
+                        return Ok(Value::Null);
+                    }
+                    let elems = match self.arrays.with_live(src, |live| live.elems.clone()) {
+                        Some(e) => e,
+                        None => {
+                            return Err(ExecError::Fatal(
+                                "array sync from dead array".to_string(),
+                            ))
+                        }
+                    };
+                    for (i, v) in elems.iter().enumerate() {
+                        let sv = self.shared(v.clone());
+                        let old = self.arrays.with_live(dst, |live| {
+                            if i < live.elems.len() {
+                                Some(std::mem::replace(&mut live.elems[i], sv))
+                            } else {
+                                live.elems.push(sv);
+                                None
+                            }
+                        });
+                        match old {
+                            Some(Some(old)) => self.drop_value(old)?,
+                            Some(None) => {}
+                            None => {
+                                return Err(ExecError::Fatal(
+                                    "array sync into dead array".to_string(),
+                                ))
+                            }
+                        }
+                    }
+                    let extra: Vec<Value> = match self.arrays.with_live(dst, |live| {
+                        if live.elems.len() > elems.len() {
+                            live.elems.drain(elems.len()..).collect()
+                        } else {
+                            Vec::new()
+                        }
+                    }) {
+                        Some(e) => e,
+                        None => {
+                            return Err(ExecError::Fatal(
+                                "array sync into dead array".to_string(),
+                            ))
+                        }
+                    };
+                    for v in extra {
+                        self.drop_value(v)?;
+                    }
+                    Ok(Value::Null)
+                }
                 _ => Err(self.native_value_error(span)),
             }
             Some(BuiltinId::RnxAnyRetain) => match args.as_slice() {
@@ -3655,7 +3713,7 @@ mod tests {
 
     #[test]
     fn builtin_table_resolves_every_builtin_name() {
-        assert_eq!(BUILTIN_NAMES.len(), 332);
+        assert_eq!(BUILTIN_NAMES.len(), 333);
         for (name, id) in BUILTIN_NAMES {
             assert_eq!(builtin_id(name), Some(*id), "builtin {name}");
             assert_eq!(

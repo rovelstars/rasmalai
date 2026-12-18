@@ -559,6 +559,7 @@ const RUNTIME_TABLE: &[RuntimeDecl] = &[
     d("__rnx_ptr_atomic_load_i8", "sync", &["Int"], "Byte", &[]),
     d("__rnx_ptr_atomic_store_i64", "sync", &["Int", "Int"], "Void", &[]),
     d("__rnx_ptr_atomic_store_i8", "sync", &["Int", "Byte"], "Void", &[]),
+    d("__rnx_array_sync_from_any", "core", &["Int", "Int", "Int", "Int"], "Void", &[]),
     d("__rnx_sync_atomic_cas", "sync", &["Int", "Int", "Int"], "Bool", &[]),
     d("__rnx_sync_atomic_fetch_add", "sync", &["Int", "Int"], "Int", &[]),
     d("__rnx_sync_atomic_get", "sync", &["Int"], "Int", &[]),

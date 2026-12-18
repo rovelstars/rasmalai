@@ -59,7 +59,7 @@ That prints `write it once`, `-1` (nothing matched, so the fallback kicked in), 
 
 ## Sorting
 
-`sortBy` from `@std/collections` returns a new sorted array and leaves the input alone. Assign the result back to sort a variable in place. It takes a comparison: below zero puts the first element first, above zero puts the second first, and zero is a tie. The sort is stable, so tied elements keep their input order:
+`sortBy` from `@std/collections` returns a new sorted array and leaves the input alone. Assign the result back to sort a variable in place, or call `sortInPlaceBy` to sort the array itself. It takes a comparison: below zero puts the first element first, above zero puts the second first, and zero is a tie. The sort is stable, so tied elements keep their input order:
 
 ```rnx
 import { sortBy } from "@std/collections";

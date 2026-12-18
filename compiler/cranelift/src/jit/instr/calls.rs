@@ -1441,6 +1441,16 @@ impl<M: Module> FnLower<'_, M> {
                         b.ins().call(callee, &argv);
                         return Ok(());
                     }
+                    CallTarget::Builtin(n) if &**n == "__rnx_array_sync_from_any" => {
+                        let fid = *self
+                            .ids
+                            .get(&**n)
+                            .ok_or("unknown array sync builtin")?;
+                        let callee = self.module.declare_func_in_func(fid, &mut b.func);
+                        let argv: Vec<_> = args.iter().map(|a| self.val(b, *a)).collect();
+                        b.ins().call(callee, &argv);
+                        return Ok(());
+                    }
                     CallTarget::Builtin(n)
                         if &**n == "__rnx_ptr_atomic_cas_i64"
                             || &**n == "__rnx_ptr_atomic_cas_i8" =>

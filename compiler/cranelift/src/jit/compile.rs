@@ -441,6 +441,7 @@ impl Jit {
         builder.symbol("rnx_ptr_atomic_store_i64", runtime::native::rnx_ptr_atomic_store_i64 as *const u8);
         builder.symbol("rnx_ptr_atomic_fetch_add_i64", runtime::native::rnx_ptr_atomic_fetch_add_i64 as *const u8);
         builder.symbol("rnx_ptr_atomic_cas_i64", runtime::native::rnx_ptr_atomic_cas_i64 as *const u8);
+        builder.symbol("rnx_array_sync_from_any", runtime::native::rnx_array_sync_from_any as *const u8);
         builder.symbol("rnx_ptr_atomic_load_i8", runtime::native::rnx_ptr_atomic_load_i8 as *const u8);
         builder.symbol("rnx_ptr_atomic_store_i8", runtime::native::rnx_ptr_atomic_store_i8 as *const u8);
         builder.symbol("rnx_ptr_atomic_fetch_add_i8", runtime::native::rnx_ptr_atomic_fetch_add_i8 as *const u8);
@@ -1577,7 +1578,13 @@ impl Jit {
         let sync_atomic_cas = module
             .declare_function("rnx_sync_atomic_cas", Linkage::Import, &sync_cas_sig)
             .map_err(|e| Diagnostic::new(Code::E108, format!("declare rnx_sync_atomic_cas: {e}")))?;
+        let mut sync_void4_sig = Signature::new(host_call_conv());
+        sync_void4_sig.params.push(AbiParam::new(types::I64));
+        sync_void4_sig.params.push(AbiParam::new(types::I64));
+        sync_void4_sig.params.push(AbiParam::new(types::I64));
+        sync_void4_sig.params.push(AbiParam::new(types::I64));
         for (name, sig) in [
+            ("__rnx_array_sync_from_any", &sync_void4_sig),
             ("__rnx_ptr_atomic_load_i64", &sync_i64_sig),
             ("__rnx_ptr_atomic_load_i8", &sync_i64_sig),
             ("__rnx_ptr_atomic_store_i64", &sync_void_sig),

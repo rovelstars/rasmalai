@@ -230,3 +230,31 @@ fn collections_sort_larger_reverse_array() {
         "larger",
     );
 }
+
+#[test]
+fn collections_sort_in_place_mutates_caller_array() {
+    check_all_backends(
+        &format!("import {{ sortInPlaceBy }} from \"@std/collections\";\nfn cmpStr(a: String, b: String): Int {{\n\
+        if a < b {{ return -1; }}\n\
+        if a > b {{ return 1; }}\n\
+        return 0;\n\
+        }}\n\
+        fn Main(): Int {{\n\
+        let xs = [3, 1, 2];\n\
+        let out: Array<Int> = sortInPlaceBy(xs, (a: Int, b: Int): Int => a - b);\n\
+        assert(out.length() == 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, \"returned array sorted\");\n\
+        assert(xs[0] == 1 && xs[1] == 2 && xs[2] == 3, \"caller array sorted without assign-back\");\n\
+        let ss = [\"b\", \"a\"];\n\
+        sortInPlaceBy(ss, (a: String, b: String): Int => cmpStr(a, b));\n\
+        assert(ss[0] == \"a\" && ss[1] == \"b\", \"string array sorted in place\");\n\
+        let empty: Array<Int> = [];\n\
+        sortInPlaceBy(empty, (a: Int, b: Int): Int => a - b);\n\
+        assert(empty.length() == 0, \"empty stays empty\");\n\
+        println!(xs.join(\",\"), ss.join(\",\"));\n\
+        return 0;\n\
+        }}\n"),
+        0,
+        &["1,2,3 a,b".to_string()],
+        "inplace",
+    );
+}

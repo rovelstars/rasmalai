@@ -1343,6 +1343,10 @@ impl<'ctx> Jit<'ctx> {
                 runtime::native::rnx_ptr_atomic_cas_i8 as *const () as usize,
             ),
             (
+                "rnx_array_sync_from_any",
+                runtime::native::rnx_array_sync_from_any as *const () as usize,
+            ),
+            (
                 "rnx_sync_channel_send",
                 runtime::native::rnx_sync_channel_send as *const () as usize,
             ),
@@ -2025,6 +2029,7 @@ const RT_READWRITE_NOFREE: &[&str] = &[
     "rnx_ptr_atomic_store_i8",
     "rnx_ptr_atomic_fetch_add_i8",
     "rnx_ptr_atomic_cas_i8",
+    "rnx_array_sync_from_any",
     "rnx_defer_len",
     "rnx_defer_push",
     "rnx_defer_pop",

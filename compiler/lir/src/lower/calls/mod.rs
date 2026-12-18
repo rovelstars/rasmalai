@@ -1784,6 +1784,21 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         }
         Err("argument type does not match parameter type".to_string())
     }
+
+    pub(super) fn emit_array_syncs(&mut self, pairs: &[(Local, Local, LirType)], span: Span) {
+        for (orig, copy, elem) in pairs {
+            let tag = Self::any_box_tag(elem).unwrap_or(0);
+            let tag_local = self.const_int(tag, span);
+            let size_local = self.const_int(elem_size(elem) as i64, span);
+            self.emit(Instr::Call(Box::new(CallData {
+                span,
+                dsts: vec![],
+                err: None,
+                target: CallTarget::Builtin("__rnx_array_sync_from_any".into()),
+                args: vec![*orig, *copy, tag_local, size_local],
+            })));
+        }
+    }
     pub(super) fn call_fn_ex(
         &mut self,
         id: usize,
@@ -1914,10 +1929,12 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             ));
         }
         let slots: &'a [LirType] = &module.functions[id].params;
+        let mut sync_pairs: Vec<(Local, Local, LirType)> = Vec::new();
         let argv = grouped
             .into_iter()
             .enumerate()
             .map(|(i, a)| {
+                let a0 = a;
                 let slot_owned: LirType;
                 let slot: &LirType = match slots.get(i) {
                     Some(s) => s,
@@ -1926,7 +1943,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         &slot_owned
                     }
                 };
-                if ptys.and_then(|v| v.get(i)).is_some_and(|(_, t)| nub_ty(t)) {
+                let r = if ptys.and_then(|v| v.get(i)).is_some_and(|(_, t)| nub_ty(t)) {
                     self.nub_arg(a, slot, span)
                 } else if self.nub_has(a) && *slot == LirType::Any {
                     if self.nub_scope_has(a) {
@@ -1938,11 +1955,22 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 } else {
                     let a = self.nub_use(a, span);
                     self.coerce_to_slot(a, slot, span)
+                };
+                if r != a0 && !self.fresh_arrays.contains(&a0) {
+                    let from_ty = self.func.locals.get(a0 as usize).cloned();
+                    if let (Some(LirType::Array(elem)), LirType::Array(want)) = (from_ty.as_ref(), slot)
+                        && matches!(**want, LirType::Any)
+                        && Self::array_boxed_elem(elem)
+                    {
+                        sync_pairs.push((a0, r, (**elem).clone()));
+                    }
                 }
+                r
             })
             .collect::<Vec<_>>();
         if module.functions[id].ret == LirType::Void {
             self.emit_checked_call(id, &[], &argv, span)?;
+            self.emit_array_syncs(&sync_pairs, span);
             let dst = self.local(LirType::Null);
             self.emit(Instr::Const {
                 span,
@@ -1973,6 +2001,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             }
         }
         self.emit_checked_call(id, &dsts, &argv, span)?;
+        self.emit_array_syncs(&sync_pairs, span);
         if is_tuple_ret {
             let marker = self.local(module.functions[id].ret.clone());
             self.tuples.insert(marker, dsts);

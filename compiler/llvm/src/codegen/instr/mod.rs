@@ -252,6 +252,7 @@ pub(super) struct FnCx<'ctx> {
     pub(super) ptr_atomic_store_i8: FunctionValue<'ctx>,
     pub(super) ptr_atomic_fetch_add_i8: FunctionValue<'ctx>,
     pub(super) ptr_atomic_cas_i8: FunctionValue<'ctx>,
+    pub(super) array_sync_from_any: FunctionValue<'ctx>,
     pub(super) sync_channel_send: FunctionValue<'ctx>,
     pub(super) sync_channel_send_str: FunctionValue<'ctx>,
     pub(super) sync_channel_send_obj: FunctionValue<'ctx>,
