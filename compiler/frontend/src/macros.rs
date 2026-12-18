@@ -208,6 +208,9 @@ const KNOWN_ATTRS: &[&str] = &[
     "Deprecated",
     "MustUse",
     "InferFrom",
+    "RootASM",
+    "Align",
+    "Export",
 ];
 
 pub fn is_syntax_macro(name: &str) -> bool {
@@ -3481,6 +3484,13 @@ fn asm_catalog_ctx(info: &crate::asm_names::AsmCatalogInfo) -> InferCtx {
         methods.push(InferMethod {
             name: "read".to_string(),
             kinds: vec!["reg"],
+            reg_enum: Some(info.reg_enum.to_string()),
+        });
+    }
+    if !methods.iter().any(|m| m.name == "sym") {
+        methods.push(InferMethod {
+            name: "sym".to_string(),
+            kinds: vec!["imm"],
             reg_enum: Some(info.reg_enum.to_string()),
         });
     }

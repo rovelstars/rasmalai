@@ -271,6 +271,15 @@ impl<'a> Reach<'a> {
                 progress |= self.mark(*func);
             }
             Instr::ClosureNew { func, .. } => progress |= self.mark(*func),
+            Instr::InlineAsm(data) => {
+                for op in &data.operands {
+                    if let AsmOperand::Sym { name } = op
+                        && let Some(id) = self.module.fn_index.get(name).copied()
+                    {
+                        progress |= self.mark(id);
+                    }
+                }
+            }
             Instr::Defer { body, .. } => {
                 for nested in body.iter() {
                     progress |= self.mark_ins(nested);
@@ -562,6 +571,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: Vec::new(),
             blocks: vec![Block {
                 instrs,

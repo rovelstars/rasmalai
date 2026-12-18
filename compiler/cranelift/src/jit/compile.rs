@@ -595,6 +595,12 @@ impl Jit {
             } else {
                 user_linkage
             };
+            if f.naked {
+                return Err(Diagnostic::new(
+                    Code::E108,
+                    "`#[RootASM]` requires the LLVM backend",
+                ));
+            }
             if !f.target_features.is_empty() {
                 return Err(Diagnostic::new(
                     Code::E108,
@@ -2310,6 +2316,12 @@ impl Jit {
 }
 
 pub(super) fn check_supported(lir: &LirModule, f: &LirFunction) -> Result<(), Diagnostic> {
+    if f.naked {
+        return Err(Diagnostic::new(
+            Code::E108,
+            "`#[RootASM]` requires the LLVM backend",
+        ));
+    }
     if !f.target_features.is_empty() {
         return Err(Diagnostic::new(
             Code::E108,

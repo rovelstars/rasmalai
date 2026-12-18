@@ -431,6 +431,64 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         args: &impl ArgList<'ast>,
         span: Span,
     ) -> Result<(Local, Simple), Diagnostic> {
+            if n == "label" && self.func.naked {
+                if args.len() != 1 {
+                    return self.fail(self.err(
+                        Code::E108,
+                        "`label` takes 1 arg",
+                        span,
+                    ));
+                }
+                let arg = args.view(0);
+                let Some(name) = arg.ident_name() else {
+                    return self.fail(self.err(
+                        Code::E108,
+                        "`label(...)` needs a label name",
+                        arg.span(),
+                    ));
+                };
+                if !valid_asm_label_name(&name) {
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("invalid label `{name}` in `#[RootASM]` function"),
+                        arg.span(),
+                    ));
+                }
+                if self.asm_labels.contains(&*name) {
+                    return self.fail(self.err(
+                        Code::E108,
+                        format!("duplicate label `{name}` in `#[RootASM]` function"),
+                        arg.span(),
+                    ));
+                }
+                self.asm_labels.insert(name.to_string());
+                self.emit(Instr::AsmLabel {
+                    span,
+                    name: name.clone(),
+                });
+                let dst = self.local(LirType::Null);
+                self.emit(Instr::Const {
+                    span,
+                    dst,
+                    lit: Lit::Null,
+                });
+                return Ok((dst, Simple::Other));
+            }
+            if n == "label"
+                && self.lookup(n).is_none()
+                && !self.module.fn_index.contains_key(n)
+                && !self
+                    .module
+                    .fn_index
+                    .keys()
+                    .any(|k| k.ends_with(".label"))
+            {
+                return self.fail(self.err(
+                    Code::E108,
+                    "`#[RootASM]` labels are not supported yet",
+                    span,
+                ));
+            }
             if let Some((l, _, _)) = self.lookup(n) {
                 if args.any_named() {
                     return self.fail(self.err(

@@ -261,6 +261,7 @@ pub static ASM_INSTRUCTIONS: &[AsmInstr] = &[
     AsmInstr { arch: "aarch64", mnemonic: "yield", kinds: &[], template: "yield" },
     AsmInstr { arch: "aarch64", mnemonic: "wfi", kinds: &[], template: "wfi" },
     AsmInstr { arch: "aarch64", mnemonic: "wfe", kinds: &[], template: "wfe" },
+    AsmInstr { arch: "aarch64", mnemonic: "eret", kinds: &[], template: "eret" },
     AsmInstr { arch: "aarch64", mnemonic: "sev", kinds: &[], template: "sev" },
     AsmInstr { arch: "aarch64", mnemonic: "tlbi_vmalle1is", kinds: &[], template: "tlbi vmalle1is" },
     AsmInstr { arch: "aarch64", mnemonic: "tlbi_vaae1is", kinds: &["reg"], template: "tlbi vaae1is, {0}" },

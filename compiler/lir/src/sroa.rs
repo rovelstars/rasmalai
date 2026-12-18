@@ -719,6 +719,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::Obj("C".into()), LirType::I64, LirType::I64],
             blocks: vec![Block {
                 instrs: vec![

@@ -381,9 +381,11 @@ fn check_instr(
                     }
                     AsmOperand::Imm { src } => local_ok(nlocals, *src, "", fname, diags),
                     AsmOperand::Mem { addr } => local_ok(nlocals, *addr, "", fname, diags),
+                    AsmOperand::Sym { .. } | AsmOperand::Label { .. } => {}
                 }
             }
         }
+        Instr::AsmLabel { .. } => {}
     }
 }
 

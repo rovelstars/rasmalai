@@ -739,6 +739,10 @@ pub enum Instr {
         src: Local,
     },
     InlineAsm(Box<InlineAsmData>),
+    AsmLabel {
+        span: Span,
+        name: Arc<str>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -762,6 +766,12 @@ pub enum AsmOperand {
     },
     Mem {
         addr: Local,
+    },
+    Sym {
+        name: Arc<str>,
+    },
+    Label {
+        name: Arc<str>,
     },
 }
 
@@ -871,6 +881,10 @@ pub struct Function {
     pub is_pub: bool,
     pub is_closure: bool,
     pub target_features: Arc<[Arc<str>]>,
+    pub naked: bool,
+    pub section: Arc<str>,
+    pub align: usize,
+    pub asm_export: Option<Arc<str>>,
     pub locals: Vec<LirType>,
     pub blocks: Vec<Block>,
 }
@@ -1347,6 +1361,7 @@ impl Instr {
             | Instr::Panic { span, .. } => *span,
             Instr::Call(call) => call.span,
             Instr::InlineAsm(data) => data.span,
+            Instr::AsmLabel { span, .. } => *span,
         }
     }
 }

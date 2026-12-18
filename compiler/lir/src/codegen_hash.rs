@@ -979,8 +979,21 @@ impl H {
                             self.u8(3);
                             self.local(*addr);
                         }
+                        AsmOperand::Sym { name } => {
+                            self.u8(4);
+                            self.str(name);
+                        }
+                        AsmOperand::Label { name } => {
+                            self.u8(5);
+                            self.str(name);
+                        }
                     }
                 }
+            }
+            Instr::AsmLabel { span, name } => {
+                self.u8(67);
+                self.span(span);
+                self.str(name);
             }
         }
     }
@@ -1099,6 +1112,16 @@ impl H {
         self.usize_(f.target_features.len());
         for feature in &*f.target_features {
             self.str(feature);
+        }
+        self.bool(f.naked);
+        self.str(&f.section);
+        self.usize_(f.align);
+        match &f.asm_export {
+            Some(v) => {
+                self.u8(1);
+                self.str(v);
+            }
+            None => self.u8(0),
         }
         self.usize_(f.locals.len());
         for t in &f.locals {
@@ -1290,6 +1313,16 @@ pub fn module_salt(m: &Module) -> String {
         for feature in &*f.target_features {
             h.str(feature);
         }
+        h.bool(f.naked);
+        h.str(&f.section);
+        h.usize_(f.align);
+        match &f.asm_export {
+            Some(v) => {
+                h.u8(1);
+                h.str(v);
+            }
+            None => h.u8(0),
+        }
     }
     h.usize_(m.classes.len());
     for c in &m.classes {
@@ -1366,6 +1399,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: Vec::new(),
             blocks: vec![Block {
                 instrs: Vec::new(),

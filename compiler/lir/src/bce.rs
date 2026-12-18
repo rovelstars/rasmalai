@@ -3124,6 +3124,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::I64; 6],
             blocks: vec![
                 Block {
@@ -3481,6 +3485,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![
                 LirType::Array(std::sync::Arc::new(LirType::I64)),
                 LirType::I64,
@@ -3621,6 +3629,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![
                 arr,
                 LirType::I64,

@@ -239,6 +239,42 @@ fn cpuid7Ebx(): Int {
 
 Instruction calls execute only through the LLVM backend, which lowers them to inline assembly. The Cranelift backend and the interpreter diagnose them with `E108` instead, so code that uses this tier needs LLVM. RISC-V has no instruction-call catalog yet, because there is no RISC-V backend to lower one to.
 
+### Root-level assembly functions
+
+Plain tier-2 calls still run inside a normal compiled function, so the compiler emits its usual prologue and epilogue around them. `#[RootASM]` removes that frame. The whole function is assembly: the compiler adds no prologue and no epilogue, and the function body is lowered to the instructions as written. The attribute goes on an `unsafe fn`, and the body may hold tier-2 instruction calls only. Ordinary Rasmalai statements do not belong there, and there is no `return` statement to fall back on.
+
+Every `#[RootASM]` body must end in a terminator instruction: `ret`, `iretq`, `sysret`, `eret`, or `jmp`. Trailing label definitions after the terminator do not count against this rule; the last statement other than a label must be the terminator. Control reaches the terminator by falling through the earlier calls, and the terminator decides where execution goes next. A body that ends any other way is an `E108` error, because there is no epilogue to fall into. A value comes back the way it would from hand-written assembly, in the architecture's return register, so an `Int` result sits in `Rax` before the final `ret`.
+
+Labels name positions inside a `#[RootASM]` body. Write `label(name);` where control should land, and branch to that name with a bare identifier, as in `X86Asm.jmp(done);`, `X86Asm.jne(again);`, or `X86Asm.call(helper);`. Forward and backward references both work. Labels exist only in `#[RootASM]` bodies: the LLVM backend merges a naked body into a single asm statement, so the assembler sees the definitions and the branches together.
+
+`sym(name)` is a tier-2 operand form, available in ordinary functions as well as in `#[RootASM]` bodies. It passes the address of a named function to an asm instruction, for example `X86Asm.call(sym(handler));` inside an `unsafe` block, after which a following `read` can pick up the result. The name must be a function declared in the program; an unknown name is an `E108` error. On x86_64, `sym` works in the operand positions the instruction table accepts an immediate. On AArch64, use `sym` with branch forms.
+
+Three companion attributes can stack with `#[RootASM]` to place the function. `#[Section(".text...")]` puts it in the named section, `#[Align(n)]` sets its alignment, and `#[Export]` or `#[Export("name")]` gives it a link-visible symbol under the function's own name or the name in the string. A root-level function is never inlined, so the symbol and placement you asked for are the ones that reach the output. Combining `#[RootASM]` with `#[TargetFeature(...)]` on the same function is an `E108` error at check time.
+
+Root-level functions are LLVM-only. The LLVM backend lowers the function as a naked function whose body is the instruction calls. The Cranelift backend rejects such a function with `E108` naming `RootASM`, and the interpreter cannot run one either, so code that depends on a root-level function needs LLVM throughout.
+
+<!-- rnx-example: fragment freestanding x86_64 code; it needs a none target with the hardware capability, so the standalone checker does not run it -->
+```rnx
+import { X86Asm, Reg } from "@std/hardware/asm/x86_64";
+
+#[RootASM]
+#[Section(".text.entry")]
+#[Align(16)]
+#[Export("entryPoint")]
+unsafe fn entryPoint(): Int {
+    X86Asm.mov(Reg.Rax, 41);
+    X86Asm.ret();
+}
+
+fn Main(): Int {
+    unsafe {
+        return entryPoint();
+    }
+}
+```
+
+Reach for `#[RootASM]` only when the compiled frame itself is the problem, for example an entry point that must run before any stack is set up, or a trampoline whose registers must arrive untouched. For instruction sequences inside ordinary Rasmalai code, plain tier-2 calls inside an `unsafe` block keep the compiler's frame, its parameter handling, and its `return` statements, and they need no terminator of their own.
+
 ### Per-function CPU features
 
 A function can ask for CPU features beyond the baseline of the build target with `#[TargetFeature(...)]`. Each argument is a feature name as a string, such as `"avx2"` or `"fma"`, and several arguments enable several features for that one function. The names are validated for the target architecture before lowering. An unknown name fails with `E108` and the diagnostic names the feature. In the LLVM backend the attribute becomes a target-features setting on the function, so instructions that need those features (for example the `ymm` registers in the second tier above) compile inside that function while the rest of the program stays at the baseline level. That is the usual reason to use it: a baseline build rejects `ymm` operands, and the attributed function compiles.

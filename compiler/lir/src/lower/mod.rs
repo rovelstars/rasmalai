@@ -377,6 +377,15 @@ fn short_name(n: &str) -> &str {
     n.rsplit('.').next().unwrap_or(n)
 }
 
+fn valid_asm_label_name(n: &str) -> bool {
+    let mut chars = n.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn ns_key_of_ty(ty: &LirType) -> Option<String> {
     match ty {
         LirType::Obj(n) => frontend::modules::parse_ns_class(n).map(|(_, key)| key),
@@ -749,6 +758,55 @@ fn target_features(attrs: &[A::Attr]) -> Arc<[Arc<str>]> {
     Arc::from(out)
 }
 
+fn has_root_asm(attrs: &[A::Attr]) -> bool {
+    attrs.iter().any(|attr| &*attr.name == "RootASM")
+}
+
+fn fn_section(attrs: &[A::Attr]) -> Arc<str> {
+    for attr in attrs {
+        if &*attr.name != "Section" {
+            continue;
+        }
+        for arg in &attr.args {
+            if let Some(s) = frontend::macros::as_str_lit(&arg.node) {
+                return Arc::from(s.as_str());
+            }
+        }
+    }
+    Arc::from("")
+}
+
+fn fn_align(attrs: &[A::Attr]) -> usize {
+    for attr in attrs {
+        if &*attr.name != "Align" {
+            continue;
+        }
+        for arg in &attr.args {
+            match &arg.node {
+                A::Expr::Int(n) if *n > 0 => return *n as usize,
+                A::Expr::UInt(n) if *n > 0 => return *n as usize,
+                _ => {}
+            }
+        }
+    }
+    0
+}
+
+fn fn_export(attrs: &[A::Attr], name: &str) -> Option<Arc<str>> {
+    for attr in attrs {
+        if &*attr.name != "Export" {
+            continue;
+        }
+        for arg in &attr.args {
+            if let Some(s) = frontend::macros::as_str_lit(&arg.node) {
+                return Some(Arc::from(s.as_str()));
+            }
+        }
+        return Some(Arc::from(name));
+    }
+    None
+}
+
 fn closure_function(out: &Module, p: &PendingClosure) -> Function {
     let mut params: Vec<LirType> = p
         .params
@@ -784,6 +842,10 @@ fn closure_function(out: &Module, p: &PendingClosure) -> Function {
         is_pub: false,
         is_closure: false,
         target_features: Arc::from(Vec::<Arc<str>>::new()),
+        naked: false,
+        section: std::sync::Arc::from(""),
+        align: 0,
+        asm_export: None,
         locals: params,
         blocks: vec![],
     }
@@ -835,6 +897,10 @@ fn shell(
         is_pub: false,
         is_closure: false,
         target_features: target_features(attrs),
+        naked: has_root_asm(attrs),
+        section: fn_section(attrs),
+        align: fn_align(attrs),
+        asm_export: fn_export(attrs, name),
         locals,
         blocks: vec![],
     }
@@ -916,6 +982,8 @@ struct Builder<'a, 'ast> {
     closure_throws: BTreeMap<Local, bool>,
     collect_loop_floor: Option<usize>,
     synth_seq: usize,
+    asm_labels: BTreeSet<String>,
+    asm_label_refs: Vec<(String, Span)>,
     pending: Vec<PendingClosure<'ast>>,
     patches: Vec<(BlockId, usize, String)>,
     diags: Vec<Diagnostic>,
@@ -1756,6 +1824,10 @@ impl<'x> Lower<'x> {
                 is_pub: false,
                 is_closure: false,
                 target_features: Arc::from(Vec::<Arc<str>>::new()),
+                naked: false,
+                section: std::sync::Arc::from(""),
+                align: 0,
+                asm_export: None,
                 locals,
                 blocks: vec![crate::instr::Block {
                     instrs,
@@ -1865,6 +1937,10 @@ impl<'x> Lower<'x> {
                 is_pub: false,
                 is_closure: false,
                 target_features: Arc::from(Vec::<Arc<str>>::new()),
+                naked: false,
+                section: std::sync::Arc::from(""),
+                align: 0,
+                asm_export: None,
                 locals,
                 blocks,
             });
@@ -1936,6 +2012,10 @@ impl<'x> Lower<'x> {
                 is_pub: false,
                 is_closure: false,
                 target_features: Arc::from(Vec::<Arc<str>>::new()),
+                naked: false,
+                section: std::sync::Arc::from(""),
+                align: 0,
+                asm_export: None,
                 locals,
                 blocks: vec![body],
             });
@@ -2301,6 +2381,10 @@ fn empty_function() -> Function {
         is_pub: false,
         is_closure: false,
         target_features: Arc::from(Vec::<Arc<str>>::new()),
+        naked: false,
+        section: std::sync::Arc::from(""),
+        align: 0,
+        asm_export: None,
         locals: Vec::new(),
         blocks: Vec::new(),
     }
@@ -3167,6 +3251,64 @@ mod incremental_tests {
             lower_incremental_arc_owned(&new, Arc::new(prev.clone()), &changed)
                 .expect("unique arc incremental lower");
         assert_eq!(format!("{:?}", got_unique), format!("{:?}", expected));
+    }
+
+    fn asm_prelude() -> &'static str {
+        "enum Reg { Rax, Rcx, Rdx, Rbx, None }\nclass X86Asm {}\nfn Target(): Int { return 1 }\n"
+    }
+
+    #[test]
+    fn naked_label_jmp_and_sym_operands_lower() {
+        let module = parse(&format!(
+            "{pre}#[RootASM]\nunsafe fn Code(): Int {{\n\
+             X86Asm.mov(Reg.Rax, sym(Target));\n\
+             X86Asm.jmp(done);\n\
+             label(done);\n\
+             X86Asm.ret();\n\
+             }}\n\
+             fn Caller(): Int {{\n\
+             unsafe {{ X86Asm.mov(Reg.Rax, X86Asm.sym(Target)); return X86Asm.read(Reg.Rax); }}\n\
+             }}\n\
+             fn Main(): Int {{ return Caller(); }}\n",
+            pre = asm_prelude()
+        ));
+        let lowered = lower(&module).expect("label and sym operands lower");
+        let code = &lowered.functions[lowered.fn_index["Code"]];
+        assert!(code.naked);
+        assert!(code.blocks.iter().flat_map(|b| b.instrs.iter()).any(|ins| {
+            matches!(ins, Instr::AsmLabel { name, .. } if &**name == "done")
+        }));
+        let has_label_op = code.blocks.iter().flat_map(|b| b.instrs.iter()).any(|ins| {
+            matches!(ins, Instr::InlineAsm(data) if data.operands.iter().any(|op| matches!(op, AsmOperand::Label { name } if &**name == "done")))
+        });
+        assert!(has_label_op);
+        let caller = &lowered.functions[lowered.fn_index["Caller"]];
+        let has_sym_op = |f: &Function| {
+            f.blocks.iter().flat_map(|b| b.instrs.iter()).any(|ins| {
+                matches!(ins, Instr::InlineAsm(data) if data.operands.iter().any(|op| matches!(op, AsmOperand::Sym { name } if &**name == "Target")))
+            })
+        };
+        assert!(has_sym_op(code));
+        assert!(has_sym_op(caller));
+    }
+
+    #[test]
+    fn naked_label_and_sym_errors() {
+        let err = |body: &str| -> String {
+            let module = parse(&format!("{}#[RootASM]\nunsafe fn Code(): Int {{\n{body}\n}}\nfn Main(): Int {{ return 0 }}\n", asm_prelude()));
+            lower(&module).expect_err("must fail").message
+        };
+        assert!(err("X86Asm.jmp(missing);\nX86Asm.ret();").contains("unknown label `missing` in `#[RootASM]` function"));
+        assert!(err("label(done);\nlabel(done);\nX86Asm.ret();").contains("duplicate label `done` in `#[RootASM]` function"));
+        assert!(err("X86Asm.mov(Reg.Rax, sym(Nope));\nX86Asm.ret();").contains("unknown function `Nope` in `sym(...)`"));
+        assert!(err("X86Asm.mov(Reg.Rax, sym(1));\nX86Asm.ret();").contains("`sym(...)` needs a function name"));
+        let module = parse(&format!(
+            "{}fn F(): Int {{ unsafe {{ X86Asm.jmp(done); return 0 }} }}\nfn Main(): Int {{ return F(); }}\n",
+            asm_prelude()
+        ));
+        let e = lower(&module).expect_err("label operand outside naked fn must fail");
+        assert_eq!(e.code.as_str(), "E108");
+        assert!(e.message.contains("`#[RootASM]` labels are not supported yet"), "{}", e.message);
     }
 
     #[test]

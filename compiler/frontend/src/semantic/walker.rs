@@ -103,6 +103,39 @@ fn str_literal_value(e: &Expr) -> Option<String> {
     Some(text)
 }
 
+fn rootasm_callee(e: &Expr) -> Option<(String, String, bool)> {
+    let Expr::Call { callee, .. } = e else {
+        return None;
+    };
+    match &callee.node {
+        Expr::Member { base, field } => {
+            let path = dotted_ident_path(&base.node)?;
+            let root = path.rsplit('.').next().unwrap_or(path.as_str()).to_string();
+            Some((root, field.to_string(), true))
+        }
+        Expr::Ident(name) => {
+            let last = name.rsplit('.').next().unwrap_or(name).to_string();
+            Some((last.clone(), last, false))
+        }
+        _ => None,
+    }
+}
+
+fn rootasm_call_allowed(e: &Expr) -> bool {
+    let Some((root, _, member_form)) = rootasm_callee(e) else {
+        return false;
+    };
+    if member_form {
+        matches!(
+            root.as_str(),
+            "X86Asm" | "A64Asm" | "Ports" | "Msrs" | "Cpuid" | "Paging" | "SysRegs" | "Cache"
+                | "Interrupts"
+        )
+    } else {
+        matches!(root.as_str(), "mem" | "read" | "sym" | "label")
+    }
+}
+
 fn target_feature_allowlist(arch: sysroot::target::Arch) -> &'static [&'static str] {
     match arch {
         sysroot::target::Arch::X86_64 => &[
@@ -342,6 +375,9 @@ impl<'a> ScopeCheck<'a> {
     }
 
     fn err_undefined(&mut self, name: &str, span: Span) {
+        if self.in_rootasm {
+            return;
+        }
         let span = self.span(span);
         let hint = if name.starts_with("__rnx_") {
             "runtime internals are declared per module with `import { fn name(params): Ret } from runtime \"mod\"` inside registry-verified `@std/*` only; user code must call the owning `@std/*` wrapper"
@@ -916,6 +952,10 @@ impl<'a> ScopeCheck<'a> {
             self.check_hw_arity(catalog, method, args, 1, span);
             return;
         }
+        if method == "sym" {
+            self.check_hw_arity(catalog, method, args, 1, span);
+            return;
+        }
         let Some(info) = crate::asm_names::ASM_CATALOGS
             .iter()
             .find(|c| c.catalog == catalog)
@@ -1421,6 +1461,249 @@ impl<'a> ScopeCheck<'a> {
         }
     }
 
+    pub(super) fn check_rootasm_attrs_non_fn(&mut self, attrs: &[Attr]) {
+        self.in_rootasm = false;
+        let has_rootasm = attrs.iter().any(|a| &*a.name == "RootASM");
+        for attr in attrs {
+            if &*attr.name == "RootASM" {
+                self.diags.push(
+                    Diagnostic::new(Code::E108, "`#[RootASM]` is only allowed on functions")
+                        .with_span(self.span(attr.span)),
+                );
+            } else if matches!(&*attr.name, "Section" | "Align" | "Export") && !has_rootasm {
+                self.diags.push(
+                    Diagnostic::new(
+                        Code::E108,
+                        format!("`#[{}]` requires `#[RootASM]`", attr.name),
+                    )
+                    .with_span(self.span(attr.span)),
+                );
+            }
+        }
+    }
+
+    fn check_rootasm_section(&mut self, attr: &Attr) {
+        if attr.args.len() != 1 {
+            self.diags.push(
+                Diagnostic::new(Code::E108, "`#[Section]` takes exactly one argument")
+                    .with_span(self.span(attr.span)),
+            );
+            return;
+        }
+        let arg = &attr.args[0];
+        match str_literal_value(&arg.node) {
+            Some(name) => {
+                if !(name.starts_with(".text") || name.starts_with(".rodata") || name.starts_with(".data")) {
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E108,
+                            "section name must start with `.text`, `.rodata`, or `.data`",
+                        )
+                        .with_span(self.span(arg.span)),
+                    );
+                }
+            }
+            None => {
+                self.diags.push(
+                    Diagnostic::new(Code::E108, "`#[Section]` argument must be a string literal")
+                        .with_span(self.span(arg.span)),
+                );
+            }
+        }
+    }
+
+    fn check_rootasm_align(&mut self, attr: &Attr) {
+        if attr.args.len() != 1 {
+            self.diags.push(
+                Diagnostic::new(Code::E108, "`#[Align]` takes exactly one argument")
+                    .with_span(self.span(attr.span)),
+            );
+            return;
+        }
+        let arg = &attr.args[0];
+        match int_literal_value(&arg.node) {
+            Some(v) => {
+                if !(1..=4096).contains(&v) || v & (v - 1) != 0 {
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E108,
+                            "`#[Align]` must be a power of two between 1 and 4096",
+                        )
+                        .with_span(self.span(arg.span)),
+                    );
+                }
+            }
+            None => {
+                self.diags.push(
+                    Diagnostic::new(Code::E108, "`#[Align]` argument must be an integer literal")
+                        .with_span(self.span(arg.span)),
+                );
+            }
+        }
+    }
+
+    fn check_rootasm_export(&mut self, attr: &Attr) {
+        if attr.args.len() > 1 {
+            self.diags.push(
+                Diagnostic::new(Code::E108, "`#[Export]` takes zero or one argument")
+                    .with_span(self.span(attr.span)),
+            );
+            return;
+        }
+        if attr.args.is_empty() {
+            return;
+        }
+        let arg = &attr.args[0];
+        match str_literal_value(&arg.node) {
+            Some(name) => {
+                let valid = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !valid {
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E108,
+                            format!("`#[Export]` name `{name}` is not a valid identifier"),
+                        )
+                        .with_span(self.span(arg.span)),
+                    );
+                }
+            }
+            None => {
+                self.diags.push(
+                    Diagnostic::new(Code::E108, "`#[Export]` argument must be a string literal")
+                        .with_span(self.span(arg.span)),
+                );
+            }
+        }
+    }
+
+    fn rootasm_terminator_diag(&mut self, member: Option<String>, span: Span) {
+        if !matches!(
+            member.as_deref(),
+            Some("ret" | "iretq" | "sysret" | "eret" | "jmp")
+        ) {
+            self.diags.push(
+                Diagnostic::new(
+                    Code::E108,
+                    "`#[RootASM]` function must end with a terminator instruction such as `ret`, `iretq`, or `jmp`",
+                )
+                .with_span(self.span(span)),
+            );
+        }
+    }
+
+    pub(super) fn check_rootasm_attrs(&mut self, f: &FnDecl, span: Span) {
+        let rootasm: Vec<&Attr> = f.attrs.iter().filter(|a| &*a.name == "RootASM").collect();
+        self.in_rootasm = !rootasm.is_empty();
+        if rootasm.is_empty() {
+            for attr in &f.attrs {
+                if matches!(&*attr.name, "Section" | "Align" | "Export") {
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E108,
+                            format!("`#[{}]` requires `#[RootASM]`", attr.name),
+                        )
+                        .with_span(self.span(attr.span)),
+                    );
+                }
+            }
+            return;
+        }
+        for attr in &rootasm {
+            if !attr.args.is_empty() {
+                self.diags.push(
+                    Diagnostic::new(Code::E108, "`#[RootASM]` takes no arguments")
+                        .with_span(self.span(attr.span)),
+                );
+            }
+        }
+        if !f.is_unsafe {
+            self.diags.push(
+                Diagnostic::new(
+                    Code::E108,
+                    "`#[RootASM]` function must be declared `unsafe`",
+                )
+                .with_span(self.span(rootasm[0].span)),
+            );
+        }
+        if let Some(attr) = f.attrs.iter().find(|a| &*a.name == "TargetFeature") {
+            self.diags.push(
+                Diagnostic::new(
+                    Code::E108,
+                    "`#[RootASM]` cannot be combined with `#[TargetFeature]`",
+                )
+                .with_span(self.span(attr.span)),
+            );
+        }
+        for attr in &f.attrs {
+            match &*attr.name {
+                "Section" => self.check_rootasm_section(attr),
+                "Align" => self.check_rootasm_align(attr),
+                "Export" => self.check_rootasm_export(attr),
+                _ => {}
+            }
+        }
+        match &f.body {
+            FnBody::Block(block) => {
+                if block.stmts.is_empty() {
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E108,
+                            "`#[RootASM]` body may only contain asm instruction calls",
+                        )
+                        .with_span(self.span(span)),
+                    );
+                    return;
+                }
+                let mut all_allowed = true;
+                for stmt in &block.stmts {
+                    let allowed =
+                        matches!(&stmt.node, Stmt::Expr(e) if rootasm_call_allowed(&e.node));
+                    if !allowed {
+                        all_allowed = false;
+                        self.diags.push(
+                            Diagnostic::new(
+                                Code::E108,
+                                "`#[RootASM]` body may only contain asm instruction calls",
+                            )
+                            .with_span(self.span(stmt.span)),
+                        );
+                    }
+                }
+                let mut terminator_stmt = block.stmts.last();
+                for stmt in block.stmts.iter().rev() {
+                    let is_label = matches!(&stmt.node, Stmt::Expr(e)
+                        if rootasm_callee(&e.node).is_some_and(|(root, _, member_form)| !member_form && root == "label"));
+                    if !is_label {
+                        terminator_stmt = Some(stmt);
+                        break;
+                    }
+                }
+                if all_allowed && let Some(last) = terminator_stmt {
+                    let member = match &last.node {
+                        Stmt::Expr(e) => rootasm_callee(&e.node).map(|(_, m, _)| m),
+                        _ => None,
+                    };
+                    self.rootasm_terminator_diag(member, last.span);
+                }
+            }
+            FnBody::Expr(e) => {
+                if rootasm_call_allowed(&e.node) {
+                    let member = rootasm_callee(&e.node).map(|(_, m, _)| m);
+                    self.rootasm_terminator_diag(member, e.span);
+                } else {
+                    self.diags.push(
+                        Diagnostic::new(
+                            Code::E108,
+                            "`#[RootASM]` body may only contain asm instruction calls",
+                        )
+                        .with_span(self.span(e.span)),
+                    );
+                }
+            }
+        }
+    }
+
     fn check_regex_literal(&mut self, value: &Spanned<Expr>) {
         let Expr::Interp(parts) = &value.node else {
             return;
@@ -1665,6 +1948,10 @@ impl<'a> ScopeCheck<'a> {
                         }
                         if starts_uppercase(n) {
                             self.use_name(n);
+                        } else if matches!(&**n, "mem" | "read" | "sym")
+                            && !self.shadowed_local(n)
+                            && !self.globals.contains(&**n)
+                        {
                         } else if !self.use_name(n) {
                             self.err_undefined(n, callee.span);
                         }

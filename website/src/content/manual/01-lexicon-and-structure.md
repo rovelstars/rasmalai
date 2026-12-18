@@ -84,6 +84,8 @@ An identifier starts with an ASCII letter or `_`, followed by ASCII letters, dig
 
 Free functions and methods use `camelCase` (`calculateDamage`, `updatePosition`); types, attributes, and macros use `PascalCase` (`Vec3`, `#[Layout(C)]`, `StaticAssert!(...)`). Foreign symbols keep their C spelling exactly (`sqlite3_open`), including inside `from native` declarations. Generated bindings may wrap a foreign symbol in an idiomatic name (see [Hardware and FFI](/manual/13-hardware-and-ffi)), but the C symbol in the declaration never changes.
 
+Short abbreviations of two to four letters are conventionally written all-caps when they stand as names (`CPU`, `OS`, `ASM`), because the short spelling reads better that way. This is a readability guideline, not a rule the compiler enforces, and established spellings stand: `Reg` stays `Reg`, not `REG`, and `macOS` keeps its mixed case.
+
 ## Reserved keywords
 
 The following words are reserved and cannot serve as identifiers: `true`, `false`, `null`, `this`, `new`, `class`, `struct`, `record`, `trait`, `interface`, `extension`, `enum`, `fn`, `init`, `deinit`, `onReload`, `extends`, `with`, `let`, `const`, `static`, `if`, `else`, `for`, `while`, `in`, `return`, `break`, `continue`, `try`, `catch`, `finally`, `throw`, `throws`, `defer`, `guard`, `switch`, `case`, `default`, `do`, `fallthrough`, `is`, `import`, `from`, `as`, `public`, `pub`, `private`, `unsafe`, `comptime`, `native`, `runtime`, `async`, `await`, `pass`.

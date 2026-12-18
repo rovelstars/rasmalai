@@ -361,6 +361,7 @@ struct ScopeCheck<'a> {
     scopes: Vec<BTreeMap<Arc<str>, VarInfo>>,
     used_prelude: BTreeSet<Arc<str>>,
     allow_this: bool,
+    in_rootasm: bool,
     expected: Option<String>,
     enum_hint: Option<String>,
     stmt_span: Span,
@@ -969,6 +970,7 @@ fn run_scope_check_with<'m>(
         scopes: Vec::new(),
         used_prelude: BTreeSet::new(),
         allow_this: false,
+        in_rootasm: false,
         expected: None,
         enum_hint: None,
         stmt_span: Span { start: 0, end: 0 },
@@ -1005,9 +1007,11 @@ fn run_scope_check_with<'m>(
         match &decl.node {
             Decl::Fn(f) => {
                 checker.check_target_feature_attrs(&f.attrs);
+                checker.check_rootasm_attrs(f, decl.span);
                 check_returns_for_fn(&mut checker, &f.params, &f.ret, &f.body, false, f.is_async, decl.span);
             }
-            Decl::Class { name, members, .. } | Decl::Struct { name, members, .. } => {
+            Decl::Class { name, members, attrs, .. } | Decl::Struct { name, members, attrs, .. } => {
+                checker.check_rootasm_attrs_non_fn(attrs);
                 let outer_class = checker.current_class.take();
                 checker.current_class =
                     Some(crate::prelude::short_name(name).to_string());
@@ -1031,9 +1035,11 @@ fn run_scope_check_with<'m>(
                     match &m.node {
                         ClassMember::Method(f) => {
                             checker.check_target_feature_attrs(&f.attrs);
+                            checker.check_rootasm_attrs(f, m.span);
                             check_returns_for_fn(&mut checker, &f.params, &f.ret, &f.body, true, f.is_async, m.span);
                         }
                         ClassMember::Field(fd) => {
+                            checker.check_rootasm_attrs_non_fn(&fd.attrs);
                             if let Some(t) = &fd.ty {
                                 checker.deny_removed_ty(t, m.span);
                             }
@@ -1065,12 +1071,14 @@ fn run_scope_check_with<'m>(
                 }
                 checker.walk_expr(value);
             }
-            Decl::Record { fields, .. } => {
+            Decl::Record { fields, attrs, .. } => {
+                checker.check_rootasm_attrs_non_fn(attrs);
                 for f in fields {
                     checker.deny_removed_ty(&f.ty, decl.span);
                 }
             }
-            Decl::Enum { members, .. } => {
+            Decl::Enum { members, attrs, .. } => {
+                checker.check_rootasm_attrs_non_fn(attrs);
                 for m in members {
                     for p in &m.payload {
                         checker.deny_removed_ty(p, decl.span);
@@ -1081,8 +1089,15 @@ fn run_scope_check_with<'m>(
             | Decl::Interface { members, .. }
             | Decl::Extension { members, .. } => {
                 for m in members {
-                    if let ClassMember::Method(f) = &m.node {
-                        checker.check_target_feature_attrs(&f.attrs);
+                    match &m.node {
+                        ClassMember::Method(f) => {
+                            checker.check_target_feature_attrs(&f.attrs);
+                            checker.check_rootasm_attrs(f, m.span);
+                        }
+                        ClassMember::Field(fd) => {
+                            checker.check_rootasm_attrs_non_fn(&fd.attrs);
+                        }
+                        _ => {}
                     }
                 }
             }

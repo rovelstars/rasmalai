@@ -337,6 +337,7 @@ impl<'a> EscapeCtx<'a> {
                 AsmOperand::Reg { idx, src, .. } => member(*src) || member(*idx),
                 AsmOperand::Imm { src } => member(*src),
                 AsmOperand::Mem { addr } => member(*addr),
+                AsmOperand::Sym { .. } | AsmOperand::Label { .. } => false,
             }),
             Instr::ThreadSpawn { closure, .. } => closure.is_some_and(|c| member(c)),
             Instr::PoolSubmit { arg, closure, .. } => {
@@ -389,6 +390,7 @@ impl<'a> EscapeCtx<'a> {
             | Instr::RunDefers { .. }
             | Instr::Assert { .. }
             | Instr::StaticLoad { .. }
+            | Instr::AsmLabel { .. }
             | Instr::Panic { .. } => false,
         }
     }
@@ -463,6 +465,7 @@ impl<'a> EscapeCtx<'a> {
                         }
                         AsmOperand::Imm { src } => escape(*src),
                         AsmOperand::Mem { addr } => escape(*addr),
+                        AsmOperand::Sym { .. } | AsmOperand::Label { .. } => {}
                     }
                 }
             }
@@ -538,6 +541,7 @@ impl<'a> EscapeCtx<'a> {
             | Instr::RunDefers { .. }
             | Instr::Assert { .. }
             | Instr::StaticLoad { .. }
+            | Instr::AsmLabel { .. }
             | Instr::Panic { .. } => {}
         }
     }
@@ -958,6 +962,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::Obj("C".into()); 4],
             blocks: vec![Block {
                 instrs: vec![

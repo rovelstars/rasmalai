@@ -256,6 +256,7 @@ pub static ASM_CATALOGS: &[AsmCatalogInfo] = &[
             AsmMethodInfo { name: "yield", kinds: &[] },
             AsmMethodInfo { name: "wfi", kinds: &[] },
             AsmMethodInfo { name: "wfe", kinds: &[] },
+            AsmMethodInfo { name: "eret", kinds: &[] },
             AsmMethodInfo { name: "sev", kinds: &[] },
             AsmMethodInfo { name: "tlbi_vmalle1is", kinds: &[] },
             AsmMethodInfo { name: "tlbi_vaae1is", kinds: &["reg"] },

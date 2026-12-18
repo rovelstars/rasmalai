@@ -113,7 +113,7 @@ pub(super) fn build_module_subset<'ctx>(
             }
             _ => i64t.fn_type(&params, false),
         };
-        let fv = module.add_function(&f.name, fty, None);
+        let fv = module.add_function(f.asm_export.as_deref().unwrap_or(&f.name), fty, None);
         // Spec 04_NUMERICS: strict `Float` rounds in two steps, hence
         // `fp-contract=off`. The attribute only sets the default for bare
         // instructions: strict ops are emitted bare and never fuse, while
@@ -133,11 +133,31 @@ pub(super) fn build_module_subset<'ctx>(
             let feats = context.create_string_attribute("target-features", &value);
             fv.add_attribute(inkwell::attributes::AttributeLoc::Function, feats);
         }
-        if release {
+        if f.naked {
+            let naked = context.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("naked"),
+                0,
+            );
+            fv.add_attribute(inkwell::attributes::AttributeLoc::Function, naked);
+            let noinline = context.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("noinline"),
+                0,
+            );
+            fv.add_attribute(
+                inkwell::attributes::AttributeLoc::Function,
+                noinline,
+            );
+        }
+        if !f.section.is_empty() {
+            fv.set_section(Some(&f.section));
+        } else if release {
             fv.set_section(Some(&text_section(&f.name)));
         }
+        if f.align > 0 {
+            fv.as_global_value().set_alignment(f.align as u32);
+        }
         funcs.insert(Arc::clone(&f.name), fv);
-        if tiered && fn_facts_for(&mut fn_facts, fi, f).tier_candidate {
+        if tiered && !f.naked && fn_facts_for(&mut fn_facts, fi, f).tier_candidate {
             let noinline_stub = context.create_enum_attribute(
                 inkwell::attributes::Attribute::get_named_enum_kind_id("noinline"),
                 0,
@@ -2300,6 +2320,7 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
                 }
                 Instr::Defer { .. } | Instr::RunDefers { .. } => {}
                 Instr::InlineAsm(_) => {}
+                Instr::AsmLabel { .. } => {}
                 Instr::StaticLoad { slot, .. } | Instr::StaticStore { slot, .. } => {
                     if *slot >= lir.statics.len() {
                         return Err(bad("static slot out of range"));
@@ -2314,7 +2335,10 @@ pub(super) fn check_supported(lir: &Module, f: &Function) -> Result<(), Diagnost
             }
         }
         match &b.term {
-            Terminator::Ret(_) | Terminator::Br(_) | Terminator::BrIf { .. } => {}
+            Terminator::Ret(_)
+            | Terminator::Br(_)
+            | Terminator::BrIf { .. }
+            | Terminator::Unreachable { .. } => {}
             Terminator::Throw { src, catch, .. } => {
                 if catch.is_some() {
                     match f.locals.get(*src as usize) {
@@ -4269,6 +4293,8 @@ fn lower_fn<'a>(
         cur_instr: 0,
         writes: std::cell::RefCell::new(BTreeMap::new()),
         in_enum_dtor: f_raw.name.starts_with("__enum_dtor_"),
+        naked: f.naked,
+        naked_asm_done: false,
         defers: Vec::new(),
         defer_base: None,
         release_old_ok: BTreeMap::new(),
@@ -4430,7 +4456,14 @@ fn lower_term(
     ret_ty: &LirType,
 ) -> Result<(), Diagnostic> {
     match term {
+        Terminator::Unreachable { .. } => {
+            cx.builder.build_unreachable().map_err(err)?;
+        }
         Terminator::Ret(v) => {
+            if cx.naked {
+                cx.builder.build_unreachable().map_err(err)?;
+                return Ok(());
+            }
             let ret_locals = v.clone();
             // Releases must not drain tracking: later returns need the full set.
             let saved_owned = cx.owned.clone();

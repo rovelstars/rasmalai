@@ -365,6 +365,8 @@ pub(super) struct FnCx<'ctx> {
     pub(super) cur_instr: usize,
     pub(super) writes: std::cell::RefCell<BTreeMap<Local, Vec<(usize, usize)>>>,
     pub(super) in_enum_dtor: bool,
+    pub(super) naked: bool,
+    pub(super) naked_asm_done: bool,
     pub(super) defers: Vec<std::sync::Arc<[Instr]>>,
     pub(super) defer_base: Option<inkwell::values::PointerValue<'ctx>>,
     pub(super) release_old_ok: BTreeMap<(usize, usize, Local), bool>,
@@ -446,6 +448,7 @@ pub(super) fn lower_instr(
         Instr::ToStr { .. } => casts::lower_casts(cx, lir, ins, fname)?,
         Instr::Call(_) => calls::lower_calls(cx, lir, ins, fname)?,
         Instr::InlineAsm(_) => asm::lower_asm(cx, lir, ins, fname)?,
+        Instr::AsmLabel { .. } => asm::lower_asm_label(cx, lir, ins, fname)?,
         Instr::Defer { .. } => control::lower_control(cx, lir, ins, fname)?,
         Instr::RunDefers { .. } => control::lower_control(cx, lir, ins, fname)?,
         Instr::StaticLoad { .. } | Instr::StaticStore { .. } => {

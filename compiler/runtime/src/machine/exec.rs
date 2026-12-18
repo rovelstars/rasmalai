@@ -1253,6 +1253,11 @@ impl<'a> Machine<'a> {
                     data.mnemonic, data.arch
                 )));
             }
+            Instr::AsmLabel { name, .. } => {
+                return Err(ExecError::Fatal(format!(
+                    "E108: asm label `{name}` cannot run on the interpreter; use the LLVM backend"
+                )));
+            }
         }
         Ok(())
     }
@@ -1622,6 +1627,10 @@ mod rt003_exec_tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: Vec::new(),
             blocks: vec![Block { instrs, term }],
         }

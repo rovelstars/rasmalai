@@ -125,6 +125,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             closure_throws: BTreeMap::new(),
             collect_loop_floor: None,
             synth_seq: 0,
+            asm_labels: BTreeSet::new(),
+            asm_label_refs: Vec::new(),
             pending: Vec::new(),
             patches: Vec::new(),
             diags: Vec::new(),
@@ -157,37 +159,62 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 }
             }
         }
+        let naked_ret = |func: &Function, span: Option<Span>| -> Terminator {
+            if func.naked {
+                Terminator::Unreachable {
+                    span: span.unwrap_or(crate::instr::UNKNOWN_SPAN),
+                }
+            } else {
+                Terminator::Ret(vec![])
+            }
+        };
         if !self.terminated {
             let bb = self.current;
             let span = self.block_span(bb).or_else(|| self.last_real_span());
             if reachable.get(bb).copied().unwrap_or(true) {
-                if implicit_return_ok(&self.func.ret) {
-                    self.set_term(Terminator::Ret(vec![]));
+                if implicit_return_ok(&self.func.ret) || self.func.naked {
+                    let t = naked_ret(&self.func, span);
+                    self.set_term(t);
                 } else if span.is_some() {
                     let name = self.func.name.clone();
                     self.ice_note(
                         format!("function `{name}` can reach the end without returning a value"),
                         span,
                     );
-                    self.set_term(Terminator::Ret(vec![]));
+                    let t = naked_ret(&self.func, span);
+                    self.set_term(t);
                 } else {
-                    self.set_term(Terminator::Ret(vec![]));
+                    let t = naked_ret(&self.func, span);
+                    self.set_term(t);
                 }
             } else {
-                self.set_term(Terminator::Ret(vec![]));
+                let t = naked_ret(&self.func, span);
+                self.set_term(t);
             }
         }
         let mut idx = 0;
         while idx < self.terms.len() {
             if self.terms[idx].is_none() {
+                let span = self.block_span(idx).or_else(|| self.last_real_span());
                 if idx == 0 || reachable.get(idx).copied().unwrap_or(true) {
-                    let span = self.block_span(idx).or_else(|| self.last_real_span());
                     let name = self.func.name.clone();
                     self.ice_note(format!("unterminated block {idx} in `{name}`"), span);
                 }
-                self.terms[idx] = Some(Terminator::Ret(vec![]));
+                self.terms[idx] = Some(naked_ret(&self.func, span));
             }
             idx += 1;
+        }
+        if self.func.naked {
+            for idx in 0..self.terms.len() {
+                let convert = matches!(&self.terms[idx], Some(Terminator::Ret(_)));
+                if convert {
+                    let span = self
+                        .block_span(idx)
+                        .or_else(|| self.last_real_span())
+                        .unwrap_or(crate::instr::UNKNOWN_SPAN);
+                    self.terms[idx] = Some(Terminator::Unreachable { span });
+                }
+            }
         }
         let mut blocks = Vec::with_capacity(self.blocks.len());
         let mut missing = Vec::new();
@@ -212,6 +239,20 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         for idx in missing {
             let name = self.func.name.clone();
             self.ice_note(format!("block {idx} in `{name}` left unterminated"), None);
+        }
+        if self.func.naked {
+            let mut reported: BTreeSet<&str> = BTreeSet::new();
+            for (name, span) in &self.asm_label_refs {
+                if !self.asm_labels.contains(name) && reported.insert(name.as_str()) {
+                    let d = self.err(
+                        Code::E108,
+                        format!("unknown label `{name}` in `#[RootASM]` function"),
+                        *span,
+                    );
+                    self.diags.push(d);
+                    self.failed = true;
+                }
+            }
         }
         self.func.blocks = blocks;
         (self.func, self.patches, self.pending, self.diags)

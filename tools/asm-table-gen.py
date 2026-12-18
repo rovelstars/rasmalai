@@ -272,6 +272,7 @@ aarch64	nop		nop
 aarch64	yield		yield
 aarch64	wfi		wfi
 aarch64	wfe		wfe
+aarch64	eret		eret
 aarch64	sev		sev
 aarch64	tlbi_vmalle1is		tlbi vmalle1is
 aarch64	tlbi_vaae1is	reg	tlbi vaae1is, {0}

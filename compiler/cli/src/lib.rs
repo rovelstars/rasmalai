@@ -1204,7 +1204,7 @@ mod run_lir_cache {
     use std::sync::Arc;
 
     const MAGIC: &[u8; 8] = b"RNXLIR01";
-    const FORMAT_VERSION: u32 = 2;
+    const FORMAT_VERSION: u32 = 4;
     const MAX_ENTRIES: usize = 1 << 20;
     const MAX_BLOB: usize = 256 << 20;
     const MAX_TYPE_DEPTH: usize = 64;
@@ -2470,8 +2470,20 @@ mod run_lir_cache {
                             put_u8(out, 3);
                             put_u32(out, *addr);
                         }
+                        AsmOperand::Sym { name } => {
+                            put_u8(out, 4);
+                            put_str(out, name);
+                        }
+                        AsmOperand::Label { name } => {
+                            put_u8(out, 5);
+                            put_str(out, name);
+                        }
                     }
                 }
+            }
+            Instr::AsmLabel { span, name } => {
+                head!(67, *span);
+                put_str(out, name);
             }
         }
     }
@@ -2584,6 +2596,8 @@ mod run_lir_cache {
                         },
                         2 => AsmOperand::Imm { src: c.u32v()? },
                         3 => AsmOperand::Mem { addr: c.u32v()? },
+                        4 => AsmOperand::Sym { name: c.strv()?.into() },
+                        5 => AsmOperand::Label { name: c.strv()?.into() },
                         _ => return None,
                     });
                 }
@@ -2594,6 +2608,7 @@ mod run_lir_cache {
                     operands,
                 }))
             }
+            67 => Instr::AsmLabel { span, name: c.strv()?.into() },
             _ => return None,
         })
     }
@@ -2777,6 +2792,13 @@ mod run_lir_cache {
         put_bool(out, f.is_pub);
         put_bool(out, f.is_closure);
         put_strs(out, &f.target_features);
+        put_bool(out, f.naked);
+        put_str(out, &f.section);
+        put_usize(out, f.align);
+        put_bool(out, f.asm_export.is_some());
+        if let Some(name) = &f.asm_export {
+            put_str(out, name);
+        }
         put_tys(out, &f.locals);
         put_count(out, f.blocks.len());
         for b in &f.blocks {
@@ -2799,6 +2821,10 @@ mod run_lir_cache {
         let is_pub = c.boolv()?;
         let is_closure = c.boolv()?;
         let target_features: Arc<[_]> = c.strs()?.into_iter().map(Arc::from).collect();
+        let naked = c.boolv()?;
+        let section: Arc<str> = c.strv()?.into();
+        let align = c.usizev()?;
+        let asm_export: Option<Arc<str>> = if c.boolv()? { Some(c.strv()?.into()) } else { None };
         let locals = c.tys()?;
         let nb = c.count()?;
         let mut blocks = Vec::with_capacity(nb.min(64));
@@ -2822,6 +2848,10 @@ mod run_lir_cache {
             is_pub,
             is_closure,
             target_features,
+            naked,
+            section,
+            align,
+            asm_export,
             locals,
             blocks,
         })
@@ -3528,6 +3558,10 @@ mod run_lir_cache {
                 is_pub: true,
                 is_closure: true,
                 target_features: Arc::from(Vec::new()),
+                naked: false,
+                section: Arc::from(""),
+                align: 0,
+                asm_export: None,
                 locals: all_tys(),
                 blocks: vec![
                     Block { instrs, term: switch },

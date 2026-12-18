@@ -1008,6 +1008,12 @@ impl<M: Module> FnLower<'_, M> {
                     data.mnemonic, data.arch
                 ));
             }
+            Instr::AsmLabel { .. } => {
+                return Err(
+                    "E108: `#[RootASM]` labels are not supported on the Cranelift backend; use the LLVM backend"
+                        .to_string(),
+                );
+            }
             Instr::Defer { .. } => self.lower_defer(b, ins)?,
             Instr::RunDefers { .. } => self.lower_run_defers(b, ins)?,
             Instr::StaticLoad { .. } => self.lower_static_load(b, ins)?,

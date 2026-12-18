@@ -1025,9 +1025,11 @@ pub(crate) fn instr_reads(ins: &Instr, out: &mut Vec<Local>) {
                     }
                     AsmOperand::Imm { src } => out.push(*src),
                     AsmOperand::Mem { addr } => out.push(*addr),
+                    AsmOperand::Sym { .. } | AsmOperand::Label { .. } => {}
                 }
             }
         }
+        Instr::AsmLabel { .. } => {}
         Instr::StaticLoad { .. } => {}
         Instr::RunDefers { .. }
         | Instr::ThreadSpawn { .. }
@@ -1355,6 +1357,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::I64; 8],
             blocks: vec![
                 Block {
@@ -1493,6 +1499,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::I64; 8],
             blocks: vec![Block {
                 instrs: vec![
@@ -1605,6 +1615,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::I64; 20],
             blocks: vec![Block {
                 instrs,
@@ -1634,6 +1648,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::F64(FloatKind::Fast); 9],
             blocks: vec![Block {
                 instrs: vec![
@@ -1700,6 +1718,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::F64(FloatKind::Fast); 9],
             blocks: vec![Block {
                 instrs: vec![
@@ -1791,6 +1813,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::F64(FloatKind::Fast); 7],
             blocks: vec![
                 Block {
@@ -1886,6 +1912,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::Bool, LirType::I64, LirType::I64],
             blocks: vec![
                 Block {
@@ -1954,6 +1984,10 @@ mod tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::I64; 8],
             blocks,
         }
@@ -2175,7 +2209,7 @@ mod tests {
 }
 
 pub fn is_inline_candidate(func: &Function) -> bool {
-    if func.throws || !func.target_features.is_empty() {
+    if func.throws || func.naked || !func.target_features.is_empty() {
         return false;
     }
     let mut count = 0;
@@ -2810,9 +2844,15 @@ fn remap_instr(ins: &Instr, base: Local) -> Instr {
                     },
                     AsmOperand::Imm { src } => AsmOperand::Imm { src: r(*src) },
                     AsmOperand::Mem { addr } => AsmOperand::Mem { addr: r(*addr) },
+                    AsmOperand::Sym { name } => AsmOperand::Sym { name: name.clone() },
+                    AsmOperand::Label { name } => AsmOperand::Label { name: name.clone() },
                 })
                 .collect(),
         })),
+        Instr::AsmLabel { span, name } => Instr::AsmLabel {
+            span: *span,
+            name: name.clone(),
+        },
         Instr::StaticStore { span, slot, src } => Instr::StaticStore {
             span: *span,
             slot: *slot,
@@ -3703,6 +3743,10 @@ mod dce_tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: Vec::new(),
             blocks: vec![Block {
                 instrs,
@@ -3787,6 +3831,10 @@ mod dce_tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::Obj("K".into())],
             blocks: vec![Block {
                 instrs: vec![
@@ -4014,6 +4062,10 @@ mod single_exit_tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::I64, LirType::I64],
             blocks: Vec::new(),
         };
@@ -4132,6 +4184,10 @@ mod rpo_tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: Vec::new(),
             blocks: vec![
                 block(Terminator::Br(2)),
@@ -4163,6 +4219,10 @@ mod rpo_tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: Vec::new(),
             blocks: vec![
                 block(Terminator::Br(1)),

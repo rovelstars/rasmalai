@@ -2708,6 +2708,11 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 })));
                 Ok(self.asm_null(span))
             }
+            "label" => self.fail(self.err(
+                Code::E108,
+                "`#[RootASM]` labels are not supported yet",
+                span,
+            )),
             _ => {
                 let forms: Vec<&'static crate::asm_table::AsmInstr> =
                     crate::asm_table::lookup_all(arch, field);
@@ -2721,7 +2726,52 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 enum Cls {
                     RegLit(i64),
                     MemCall,
+                    SymCall(String),
+                    Label(String),
                     IntOther,
+                }
+                fn is_sym_call(node: Option<&A::Expr>, cat: &str) -> bool {
+                    let Some(A::Expr::Call { callee, .. }) = node else {
+                        return false;
+                    };
+                    match &callee.node {
+                        A::Expr::Member { base, field } if &**field == "sym" => {
+                            match &base.node {
+                                A::Expr::Ident(root) => {
+                                    short_name(root) == cat
+                                        || root.ends_with(&format!(".{cat}"))
+                                }
+                                _ => false,
+                            }
+                        }
+                        A::Expr::Ident(n) => short_name(n) == "sym",
+                        _ => false,
+                    }
+                }
+                fn sym_call_name(node: Option<&A::Expr>, cat: &str) -> Option<String> {
+                    let Some(A::Expr::Call { callee, args, .. }) = node else {
+                        return None;
+                    };
+                    let is_sym = match &callee.node {
+                        A::Expr::Member { base, field } if &**field == "sym" => {
+                            match &base.node {
+                                A::Expr::Ident(root) => {
+                                    short_name(root) == cat
+                                        || root.ends_with(&format!(".{cat}"))
+                                }
+                                _ => false,
+                            }
+                        }
+                        A::Expr::Ident(n) => short_name(n) == "sym",
+                        _ => false,
+                    };
+                    if !is_sym || args.len() != 1 {
+                        return None;
+                    }
+                    match &args[0].value.node {
+                        A::Expr::Ident(n) => Some(n.to_string()),
+                        _ => None,
+                    }
                 }
                 fn is_mem_call(node: Option<&A::Expr>, cat: &str) -> bool {
                     let Some(A::Expr::Call { callee, .. }) = node else {
@@ -2740,15 +2790,86 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         _ => false,
                     }
                 }
+                let is_branch = matches!(
+                    field,
+                    "jmp" | "je" | "jne" | "jl" | "jge" | "jle" | "jg" | "ja" | "jae"
+                        | "jbe" | "jb" | "call" | "b" | "bl" | "beq" | "bne" | "blt"
+                        | "bge" | "ble" | "bgt" | "bhi" | "bls" | "bhs" | "blo" | "cbz"
+                        | "cbnz" | "tbz" | "tbnz"
+                );
                 let mut classes: Vec<Cls> = Vec::with_capacity(args.len());
                 for i in 0..args.len() {
                     let a = args.view(i);
-                    if let Some(vi) = self.asm_literal_reg(&a, arch) {
+                    if let Some(name) = sym_call_name(a.node(), cat) {
+                        classes.push(Cls::SymCall(name));
+                    } else if is_sym_call(a.node(), cat) {
+                        return self.fail(self.err(
+                            Code::E108,
+                            "`sym(...)` needs a function name",
+                            a.span(),
+                        ));
+                    } else if let Some(vi) = self.asm_literal_reg(&a, arch) {
                         classes.push(Cls::RegLit(vi));
                     } else if is_mem_call(a.node(), cat) {
                         classes.push(Cls::MemCall);
+                    } else if is_branch {
+                        if let Some(name) = a.ident_name() {
+                            if self.func.naked {
+                                if !valid_asm_label_name(&name) {
+                                    return self.fail(self.err(
+                                        Code::E108,
+                                        format!(
+                                            "invalid label `{name}` in `#[RootASM]` function"
+                                        ),
+                                        a.span(),
+                                    ));
+                                }
+                                classes.push(Cls::Label(name.to_string()));
+                            } else if self.lookup(&name).is_none()
+                                && !self.mod_consts.contains_key(&*name)
+                            {
+                                return self.fail(self.err(
+                                    Code::E108,
+                                    "`#[RootASM]` labels are not supported yet",
+                                    a.span(),
+                                ));
+                            } else {
+                                classes.push(Cls::IntOther);
+                            }
+                        } else {
+                            classes.push(Cls::IntOther);
+                        }
                     } else {
                         classes.push(Cls::IntOther);
+                    }
+                }
+                for (i, cls) in classes.iter_mut().enumerate() {
+                    if let Cls::SymCall(name) = cls {
+                        let resolved = if self.module.fn_index.contains_key(name.as_str()) {
+                            Some(name.clone())
+                        } else {
+                            let suffix = format!(".{name}");
+                            let mut hits = self
+                                .module
+                                .fn_index
+                                .keys()
+                                .filter(|k| k.ends_with(&suffix))
+                                .map(|k| k.to_string());
+                            match (hits.next(), hits.next()) {
+                                (Some(one), None) => Some(one),
+                                _ => None,
+                            }
+                        };
+                        match resolved {
+                            Some(r) => *name = r,
+                            None => {
+                                return self.fail(self.err(
+                                    Code::E108,
+                                    format!("unknown function `{name}` in `sym(...)`"),
+                                    args.view(i).span(),
+                                ));
+                            }
+                        }
                     }
                 }
                 let mut best: Option<(usize, &'static crate::asm_table::AsmInstr)> = None;
@@ -2764,6 +2885,7 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                             (Cls::RegLit(vi), "reg") if !Self::asm_is_vreg(arch, *vi) => Some(0),
                             (Cls::RegLit(vi), "wreg") if !Self::asm_is_vreg(arch, *vi) => Some(1),
                             (Cls::MemCall, "mem") => Some(0),
+                            (Cls::SymCall(_), "imm") | (Cls::Label(_), "imm") => Some(0),
                             (Cls::IntOther, "imm") | (Cls::IntOther, "mem") => Some(0),
                             _ => None,
                         };
@@ -2803,6 +2925,19 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                             operands.push(AsmOperand::Mem { addr });
                         }
                         "imm" => {
+                            if let Cls::SymCall(name) = &classes[i] {
+                                operands.push(AsmOperand::Sym {
+                                    name: Arc::from(name.as_str()),
+                                });
+                                continue;
+                            }
+                            if let Cls::Label(name) = &classes[i] {
+                                self.asm_label_refs.push((name.clone(), a.span()));
+                                operands.push(AsmOperand::Label {
+                                    name: Arc::from(name.as_str()),
+                                });
+                                continue;
+                            }
                             let (v, _) = a.lower(self)?;
                             self.deny_tuple(v, "in an asm instruction", a.span())?;
                             let ty = self
@@ -2862,6 +2997,17 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                             ));
                         }
                     }
+                }
+                if (arch == "x86_64" && field == "call") || (arch == "aarch64" && field == "bl") {
+                    let src = self.asm_tracked_value(arch, 0, span);
+                    let out = self.local(LirType::I64);
+                    operands.push(AsmOperand::Reg {
+                        idx: self.const_int(0, span),
+                        reg: 0,
+                        src,
+                        out,
+                        kind: AsmRegKind::Reg,
+                    });
                 }
                 self.emit(Instr::InlineAsm(Box::new(InlineAsmData {
                     span,

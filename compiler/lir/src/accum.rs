@@ -2731,9 +2731,15 @@ fn remap_instr(ins: &Instr, map: &[Option<Local>]) -> Instr {
                     },
                     AsmOperand::Imm { src } => AsmOperand::Imm { src: r(*src) },
                     AsmOperand::Mem { addr } => AsmOperand::Mem { addr: r(*addr) },
+                    AsmOperand::Sym { name } => AsmOperand::Sym { name: name.clone() },
+                    AsmOperand::Label { name } => AsmOperand::Label { name: name.clone() },
                 })
                 .collect(),
         })),
+        Instr::AsmLabel { span, name } => Instr::AsmLabel {
+            span: *span,
+            name: name.clone(),
+        },
         Instr::StaticStore { span, slot, src } => Instr::StaticStore {
             span: *span,
             slot: *slot,

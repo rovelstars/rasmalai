@@ -219,12 +219,137 @@ fn load_as<'ctx>(cx: &mut FnCx<'ctx>, src: Local, t: Ty, ymm_ok: bool) -> Result
     }
 }
 
+fn template_for(data: &InlineAsmData) -> Result<String, Diagnostic> {
+    let arch = &*data.arch;
+    let mnemonic = &*data.mnemonic;
+    if arch == "x86_64" && mnemonic == "cpuid" {
+        return Ok("cpuid".to_string());
+    }
+    let implicit_tail = (mnemonic == "call" && arch == "x86_64")
+        || (mnemonic == "bl" && arch == "aarch64");
+    let form_ops: &[AsmOperand] = if implicit_tail
+        && matches!(data.operands.last(), Some(AsmOperand::Reg { reg: 0, .. }))
+    {
+        &data.operands[..data.operands.len() - 1]
+    } else {
+        &data.operands
+    };
+    let derived: Vec<&str> = form_ops
+        .iter()
+        .map(|op| match op {
+            AsmOperand::Reg { kind, .. } => match kind {
+                AsmRegKind::Reg => "reg",
+                AsmRegKind::WReg => "wreg",
+                AsmRegKind::VReg => "vreg",
+            },
+            AsmOperand::Imm { .. } => "imm",
+            AsmOperand::Mem { .. } => "mem",
+            AsmOperand::Sym { .. } => "sym",
+            AsmOperand::Label { .. } => "label",
+        })
+        .collect();
+    let lookup = |kinds: &[&str]| -> Option<&'static lir::asm_table::AsmInstr> {
+        let forms = lir::asm_table::lookup_all(arch, mnemonic);
+        forms
+            .iter()
+            .find(|e| e.kinds == kinds)
+            .copied()
+            .or_else(|| {
+                if kinds.is_empty() {
+                    forms.first().copied()
+                } else {
+                    None
+                }
+            })
+    };
+    let found = lookup(&derived).or_else(|| {
+        if derived.contains(&"sym") || derived.contains(&"label") {
+            let alt: Vec<&str> = derived
+                .iter()
+                .map(|k| if *k == "sym" || *k == "label" { "imm" } else { k })
+                .collect();
+            lookup(&alt)
+        } else {
+            None
+        }
+    });
+    match found {
+        Some(e) => Ok(e.template.to_string()),
+        None => {
+            let forms: Vec<&lir::asm_table::AsmInstr> =
+                lir::asm_table::lookup_all(arch, mnemonic);
+            let avail = if forms.is_empty() {
+                "none".to_string()
+            } else {
+                forms
+                    .iter()
+                    .map(|e| format!("[{}]", e.kinds.join(", ")))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            Err(Diagnostic::new(
+                Code::E108,
+                format!(
+                    "inline asm: no `{mnemonic}` form for {arch} matches operands [{}]; available forms: {avail}",
+                    derived.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+fn is_branch_mnemonic(mnemonic: &str) -> bool {
+    matches!(
+        mnemonic,
+        "jmp" | "je" | "jne" | "jl" | "jge" | "jle" | "jg" | "ja" | "jae" | "jbe" | "jb"
+            | "call" | "b" | "bl" | "beq" | "bne" | "blt" | "bge" | "ble" | "bgt" | "bhi"
+            | "bls" | "bhs" | "blo" | "cbz" | "cbnz" | "tbz" | "tbnz"
+    )
+}
+
+fn sym_value<'ctx>(cx: &FnCx<'ctx>, name: &str) -> Result<BasicMetadataValueEnum<'ctx>, Diagnostic> {
+    let fv = cx.func_get(name).ok_or_else(|| {
+        Diagnostic::new(
+            Code::E108,
+            format!("unknown function `{name}` in `sym(...)`"),
+        )
+    })?;
+    Ok(fv.as_global_value().as_pointer_value().into())
+}
+
+pub(super) fn lower_asm_label(
+    cx: &mut FnCx,
+    lir: &Module,
+    ins: &Instr,
+    fname: &str,
+) -> Result<(), Diagnostic> {
+    let _ = ins;
+    if cx.naked {
+        if !cx.naked_asm_done {
+            lower_naked_merged(cx, lir, fname)?;
+            cx.naked_asm_done = true;
+        }
+        return Ok(());
+    }
+    Err(Diagnostic::new(
+        Code::E108,
+        "`#[RootASM]` labels are not supported yet",
+    ))
+}
+
 pub(super) fn lower_asm(
     cx: &mut FnCx,
     lir: &Module,
     ins: &Instr,
     fname: &str,
 ) -> Result<(), Diagnostic> {
+    if cx.naked {
+        if !cx.naked_asm_done {
+            lower_naked_merged(cx, lir, fname)?;
+            cx.naked_asm_done = true;
+        }
+        return Ok(());
+    }
     let Instr::InlineAsm(data) = ins else {
         return Err(Diagnostic::new(Code::E108, "llvm subset: not inline asm"));
     };
@@ -232,55 +357,7 @@ pub(super) fn lower_asm(
     let mnemonic = &*data.mnemonic;
     let ymm_ok = has_ymm_feature(lir, fname);
     let is_cpuid = arch == "x86_64" && mnemonic == "cpuid";
-    let template_raw: String = if is_cpuid {
-        "cpuid".to_string()
-    } else {
-        let derived: Vec<&str> = data
-            .operands
-            .iter()
-            .map(|op| match op {
-                AsmOperand::Reg { kind, .. } => match kind {
-                    AsmRegKind::Reg => "reg",
-                    AsmRegKind::WReg => "wreg",
-                    AsmRegKind::VReg => "vreg",
-                },
-                AsmOperand::Imm { .. } => "imm",
-                AsmOperand::Mem { .. } => "mem",
-            })
-            .collect();
-        let forms: Vec<&lir::asm_table::AsmInstr> = lir::asm_table::lookup_all(arch, mnemonic);
-        match forms
-            .iter()
-            .find(|e| e.kinds == derived.as_slice())
-            .copied()
-            .or_else(|| {
-                if derived.is_empty() {
-                    forms.first().copied()
-                } else {
-                    None
-                }
-            }) {
-            Some(e) => e.template.to_string(),
-            None => {
-                let avail = if forms.is_empty() {
-                    "none".to_string()
-                } else {
-                    forms
-                        .iter()
-                        .map(|e| format!("[{}]", e.kinds.join(", ")))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                };
-                return Err(Diagnostic::new(
-                    Code::E108,
-                    format!(
-                        "inline asm: no `{mnemonic}` form for {arch} matches operands [{}]; available forms: {avail}",
-                        derived.join(", ")
-                    ),
-                ));
-            }
-        }
-    };
+    let template_raw = template_for(data)?;
 
     struct Out {
         dst: Local,
@@ -360,14 +437,44 @@ pub(super) fn lower_asm(
                 in_tys.push(cx.context.i64_type().into());
                 in_args.push(v.into());
             }
+            AsmOperand::Sym { name } => {
+                let v = sym_value(cx, name)?;
+                constraints.push("s".to_string());
+                llvm_num.push(n_out + n_in);
+                n_in += 1;
+                in_tys.push(
+                    cx.context
+                        .ptr_type(inkwell::AddressSpace::default())
+                        .into(),
+                );
+                in_args.push(v);
+            }
+            AsmOperand::Label { .. } => {
+                llvm_num.push(0);
+            }
         }
     }
 
     let mut template = template_raw;
     for i in (0..data.operands.len()).rev() {
         let num = llvm_num[i];
-        template = template.replace(&format!("${{{i}}}"), &format!("${num}"));
-        template = template.replace(&format!("{{{i}}}"), &format!("${num}"));
+        match &data.operands[i] {
+            AsmOperand::Label { name } => {
+                template = template.replace(&format!("${{{i}}}"), &format!(".L{name}"));
+                template = template.replace(&format!("{{{i}}}"), &format!(".L{name}"));
+            }
+            _ => {
+                let repl = if matches!(&data.operands[i], AsmOperand::Sym { .. })
+                    && is_branch_mnemonic(mnemonic)
+                {
+                    format!("${{{num}:c}}")
+                } else {
+                    format!("${num}")
+                };
+                template = template.replace(&format!("${{{i}}}"), &repl);
+                template = template.replace(&format!("{{{i}}}"), &repl);
+            }
+        }
     }
 
     let in_mds: Vec<BasicMetadataTypeEnum> = in_tys.iter().map(|t| (*t).into()).collect();
@@ -398,6 +505,9 @@ pub(super) fn lower_asm(
         .builder
         .build_indirect_call(fn_ty, asm, &in_args, "asm")
         .map_err(err)?;
+    if outs.is_empty() {
+        return Ok(());
+    }
     let result = site.try_as_basic_value().unwrap_basic();
     for (j, o) in outs.iter().enumerate() {
         let raw: BasicValueEnum = if outs.len() == 1 {
@@ -489,5 +599,184 @@ pub(super) fn lower_asm(
         };
         store(cx, o.dst, stored)?;
     }
+    Ok(())
+}
+
+fn lower_naked_merged(cx: &mut FnCx, lir: &Module, fname: &str) -> Result<(), Diagnostic> {
+    enum Item<'a> {
+        Asm(&'a InlineAsmData),
+        Label(&'a str),
+    }
+    let f = &lir.functions[lir.fn_index[fname]];
+    let mut items: Vec<Item> = Vec::new();
+    for block in &f.blocks {
+        for ins in &block.instrs {
+            match ins {
+                Instr::InlineAsm(data) => items.push(Item::Asm(data)),
+                Instr::AsmLabel { name, .. } => items.push(Item::Label(name)),
+                _ => {}
+            }
+        }
+    }
+    let ymm_ok = has_ymm_feature(lir, fname);
+    let n_out_total: usize = items
+        .iter()
+        .map(|it| match it {
+            Item::Asm(data) => data
+                .operands
+                .iter()
+                .filter(|op| matches!(op, AsmOperand::Reg { .. }))
+                .count(),
+            Item::Label(_) => 0,
+        })
+        .sum();
+    let mut out_constraints: Vec<String> = Vec::new();
+    let mut out_tys: Vec<Ty> = Vec::new();
+    let mut in_constraints: Vec<String> = Vec::new();
+    let mut in_tys: Vec<BasicTypeEnum> = Vec::new();
+    let mut in_args: Vec<BasicMetadataValueEnum> = Vec::new();
+    let mut def_out: BTreeMap<Local, usize> = BTreeMap::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut input_pos = 0usize;
+    let mut out_pos = 0usize;
+    for item in &items {
+        match item {
+            Item::Label(name) => lines.push(format!(".L{name}:")),
+            Item::Asm(data) => {
+                let arch = &*data.arch;
+                let mnemonic = &*data.mnemonic;
+                let is_cpuid = arch == "x86_64" && mnemonic == "cpuid";
+                let mut template = template_for(data)?;
+                let mut nums: Vec<Option<usize>> = Vec::with_capacity(data.operands.len());
+                for op in &data.operands {
+                    match op {
+                        AsmOperand::Reg { reg, kind, src, out, .. } => {
+                            let (name, ty) = if is_cpuid {
+                                reg_name(arch, AsmRegKind::WReg, *reg)?
+                            } else {
+                                reg_name(arch, *kind, *reg)?
+                            };
+                            out_constraints.push(format!("={{{name}}}"));
+                            out_tys.push(ty);
+                            nums.push(Some(out_pos));
+                            def_out.insert(*out, out_pos);
+                            in_constraints.push(out_pos.to_string());
+                            out_pos += 1;
+                            input_pos += 1;
+                            let v = load_as(cx, *src, ty, ymm_ok)?;
+                            in_tys.push(ty_of(cx, ty));
+                            in_args.push(v.into());
+                        }
+                        AsmOperand::Imm { src } => {
+                            let v = const_imm(lir, fname, *src).ok_or_else(|| {
+                                Diagnostic::new(
+                                    Code::E108,
+                                    format!(
+                                        "inline asm: immediate operand of `{mnemonic}` must be a compile-time constant"
+                                    ),
+                                )
+                            })?;
+                            in_constraints.push("i".to_string());
+                            nums.push(Some(n_out_total + input_pos));
+                            input_pos += 1;
+                            in_tys.push(cx.context.i64_type().into());
+                            in_args.push(
+                                cx.context
+                                    .i64_type()
+                                    .const_int(v as u64, v < 0)
+                                    .into(),
+                            );
+                        }
+                        AsmOperand::Sym { name } => {
+                            let v = sym_value(cx, name)?;
+                            in_constraints.push("s".to_string());
+                            nums.push(Some(n_out_total + input_pos));
+                            input_pos += 1;
+                            in_tys.push(
+                                cx.context
+                                    .ptr_type(inkwell::AddressSpace::default())
+                                    .into(),
+                            );
+                            in_args.push(v);
+                        }
+                        AsmOperand::Mem { addr } => {
+                            let d = def_out.get(addr).copied().ok_or_else(|| {
+                                Diagnostic::new(
+                                    Code::E108,
+                                    "`#[RootASM]` mem(...) address must be produced by an asm instruction in the same function",
+                                )
+                            })?;
+                            nums.push(Some(d));
+                        }
+                        AsmOperand::Label { .. } => {
+                            nums.push(None);
+                        }
+                    }
+                }
+                for i in (0..data.operands.len()).rev() {
+                    match &data.operands[i] {
+                        AsmOperand::Label { name } => {
+                            template = template.replace(&format!("${{{i}}}"), &format!(".L{name}"));
+                            template = template.replace(&format!("{{{i}}}"), &format!(".L{name}"));
+                        }
+                        AsmOperand::Mem { .. } => {
+                            let d = nums[i].unwrap();
+                            let expr = if arch == "aarch64" {
+                                format!("[${d}]")
+                            } else {
+                                format!("(${d})")
+                            };
+                            template = template.replace(&format!("({{{i}}})"), &expr);
+                            template = template.replace(&format!("[{{{i}}}]"), &expr);
+                            template = template.replace(&format!("${{{i}}}"), &expr);
+                            template = template.replace(&format!("{{{i}}}"), &expr);
+                        }
+                        _ => {
+                            let num = nums[i].unwrap();
+                            let repl = if matches!(&data.operands[i], AsmOperand::Sym { .. })
+                                && is_branch_mnemonic(mnemonic)
+                            {
+                                format!("${{{num}:c}}")
+                            } else {
+                                format!("${num}")
+                            };
+                            template = template.replace(&format!("${{{i}}}"), &repl);
+                            template = template.replace(&format!("{{{i}}}"), &repl);
+                        }
+                    }
+                }
+                lines.push(template);
+            }
+        }
+    }
+    let mut constraints = out_constraints;
+    constraints.extend(in_constraints);
+    let in_mds: Vec<BasicMetadataTypeEnum> = in_tys.iter().map(|t| (*t).into()).collect();
+    let in_tys_slice = &in_mds[..];
+    let fn_ty = match out_tys.len() {
+        0 => cx.context.void_type().fn_type(in_tys_slice, false),
+        1 => match out_tys[0] {
+            Ty::I64 => cx.context.i64_type().fn_type(in_tys_slice, false),
+            Ty::I32 => cx.context.i32_type().fn_type(in_tys_slice, false),
+            Ty::Vec128 => cx.context.i8_type().vec_type(16).fn_type(in_tys_slice, false),
+            Ty::Vec256 => cx.context.i8_type().vec_type(32).fn_type(in_tys_slice, false),
+        },
+        _ => {
+            let fields: Vec<BasicTypeEnum> = out_tys.iter().map(|o| ty_of(cx, *o)).collect();
+            cx.context.struct_type(&fields, false).fn_type(in_tys_slice, false)
+        }
+    };
+    let asm = cx.context.create_inline_asm(
+        fn_ty,
+        lines.join("\n"),
+        constraints.join(","),
+        true,
+        false,
+        None,
+        false,
+    );
+    cx.builder
+        .build_indirect_call(fn_ty, asm, &in_args, "asm")
+        .map_err(err)?;
     Ok(())
 }

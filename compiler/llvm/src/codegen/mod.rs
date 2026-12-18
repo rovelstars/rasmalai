@@ -2410,6 +2410,10 @@ mod arc_fast_path_tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::Obj("C".into()), LirType::I64, LirType::I64],
             blocks: vec![Block {
                 instrs: vec![
@@ -2475,6 +2479,10 @@ mod arc_fast_path_tests {
             is_pub: false,
             is_closure: false,
             target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
             locals: vec![LirType::Any, LirType::I64],
             blocks: vec![Block {
                 instrs: vec![
@@ -2504,6 +2512,104 @@ mod arc_fast_path_tests {
         assert!(!ir.contains("@rnx_retain("), "raw retain on inline Any:\n{ir}");
         assert_eq!(jit.call("Main", &[]).unwrap(), 5);
     }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn naked_rootasm_function_runs_without_epilogue() {
+        let span = lir::instr::UNKNOWN_SPAN;
+        let mut module = Module::default();
+        module.functions.push(Function {
+            name: "fortyOne".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
+            ret: LirType::I64,
+            throws: false,
+            is_unsafe: true,
+            method_self: false,
+            is_pub: false,
+            is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
+            naked: true,
+            section: std::sync::Arc::from(".text.entry"),
+            align: 16,
+            asm_export: Some(std::sync::Arc::from("_start")),
+            locals: vec![LirType::I64; 4],
+            blocks: vec![Block {
+                instrs: vec![
+                    Instr::Const {
+                        span,
+                        dst: 0,
+                        lit: Lit::Int(0),
+                    },
+                    Instr::Const {
+                        span,
+                        dst: 1,
+                        lit: Lit::Int(41),
+                    },
+                    Instr::InlineAsm(Box::new(InlineAsmData {
+                        span,
+                        arch: std::sync::Arc::from("x86_64"),
+                        mnemonic: std::sync::Arc::from("mov"),
+                        operands: vec![
+                            AsmOperand::Reg {
+                                idx: 0,
+                                reg: 0,
+                                src: 0,
+                                out: 2,
+                                kind: AsmRegKind::Reg,
+                            },
+                            AsmOperand::Imm { src: 1 },
+                        ],
+                    })),
+                    Instr::InlineAsm(Box::new(InlineAsmData {
+                        span,
+                        arch: std::sync::Arc::from("x86_64"),
+                        mnemonic: std::sync::Arc::from("ret"),
+                        operands: vec![],
+                    })),
+                ],
+                term: Terminator::Unreachable { span },
+            }],
+        });
+        module.functions.push(Function {
+            name: "Main".into(),
+            params: std::sync::Arc::from(Vec::new()),
+            sig_params: std::sync::Arc::from(Vec::new()),
+            ret: LirType::I64,
+            throws: false,
+            is_unsafe: false,
+            method_self: false,
+            is_pub: false,
+            is_closure: false,
+            target_features: std::sync::Arc::from(Vec::new()),
+            naked: false,
+            section: std::sync::Arc::from(""),
+            align: 0,
+            asm_export: None,
+            locals: vec![LirType::I64],
+            blocks: vec![Block {
+                instrs: vec![Instr::Call(Box::new(CallData {
+                    span,
+                    dsts: vec![0],
+                    err: None,
+                    target: CallTarget::Fn(0),
+                    args: vec![],
+                }))],
+                term: Terminator::Ret(vec![0]),
+            }],
+        });
+        module.fn_index.insert("fortyOne".into(), 0);
+        module.fn_index.insert("Main".into(), 1);
+        let context = Context::create();
+        let jit = Jit::compile(&context, &module, "nakedroot").unwrap_or_else(|e| panic!("{e}"));
+        let ir = jit.ir();
+        assert!(ir.contains("naked"), "naked attribute missing:\n{ir}");
+        assert!(ir.contains(".text.entry"), "section missing:\n{ir}");
+        assert!(ir.contains("align 16"), "alignment missing:\n{ir}");
+        assert!(ir.contains("@_start("), "export symbol missing:\n{ir}");
+        assert_eq!(jit.call("Main", &[]).unwrap(), 41);
+    }
+
 }
 
 pub fn emit_bitcode(
