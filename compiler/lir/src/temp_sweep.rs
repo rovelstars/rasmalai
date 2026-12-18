@@ -2413,9 +2413,11 @@ fn own_transfer(
                     let c0 = state.get(*src as usize).copied().unwrap_or(OwnCat::Unsafe);
                     let retained = c0 == OwnCat::Unsafe
                         || later.get(&pos).copied().unwrap_or(false);
-                    own_set(state, *dst, OwnCat::Unsafe);
+                    own_set(state, *dst, if retained { OwnCat::Owned } else { c0 });
                     if !retained {
-                        own_set(state, *src, OwnCat::Unsafe);
+                        let zeroed = !forced.get(*dst as usize).copied().unwrap_or(false)
+                            && !forced.get(*src as usize).copied().unwrap_or(false);
+                        own_set(state, *src, if zeroed { OwnCat::Null } else { OwnCat::Unsafe });
                     }
                 } else if own_ty(func, *dst, false) && matches!(st, LirType::Null) {
                     let c = state.get(*src as usize).copied().unwrap_or(OwnCat::Unsafe);

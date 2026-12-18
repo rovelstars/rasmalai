@@ -192,3 +192,126 @@ fn object_arguments_release_on_normal_and_throwing_paths() {
         assert_eq!(stdout(&out), "live: 0 a: 1 d: 1\n", "{backend} live count");
     }
 }
+// Regression for erased-payload ARC in Result/Promise helpers. Generic
+// payloads are stored as `Any`; unwrap/unwrapOr used to retain the payload a
+// second time, and a fresh fallback that only appeared on one branch of an
+// unwrap could be stack-promoted alongside a heap payload alias. Both showed
+// up as object leaks per iteration when the payload was created in a loop.
+const ERASED_ARC_SRC: &str = r#"import { Promise } from "@std/async";
+import { liveCount } from "@std/testing";
+
+class P {
+    let x: Int;
+    init(x: Int) { this.x = x; }
+}
+
+class BoxAny {
+    let v: Any;
+    init(v: Any) { this.v = v; }
+    fn get(): Any { return this.v; }
+}
+
+fn boxedCast(n: Int): Int {
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        let p = new P(i);
+        let b = new BoxAny(p);
+        let g: P = b.get() as P;
+        sum = sum + g.x;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn promiseWait(n: Int): Int {
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        let p = new P(i);
+        let got: P = Promise.resolve<P>(p).wait().unwrapOr(p);
+        sum = sum + got.x;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn promiseUnwrap(n: Int): Int {
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        let p = new P(i);
+        let r: Result<P, String> = Promise.resolve<P>(p).wait();
+        let got = r.unwrap();
+        sum = sum + got.x;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn promiseFreshFallback(n: Int): Int {
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        let p = new P(i);
+        let got: P = Promise.resolve<P>(p).wait().unwrapOr(new P(-1));
+        sum = sum + got.x;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn resultFreshFallback(n: Int): Int {
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        let p = new P(i);
+        let r: Result<P, String> = Result.Ok<P, String>(p);
+        let got: P = r.unwrapOr(new P(-1));
+        sum = sum + got.x;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn resolverWait(n: Int): Int {
+    let sum = 0;
+    let i = 0;
+    while i < n {
+        let p = new P(i);
+        let wr = Promise.withResolvers<P>();
+        wr.resolve(p);
+        let got: P = wr.promise.wait().unwrapOr(p);
+        sum = sum + got.x;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn Main(): Int {
+    let before = liveCount();
+    let n = 200;
+    let sum = boxedCast(n) + promiseWait(n) + promiseUnwrap(n)
+        + promiseFreshFallback(n) + resultFreshFallback(n) + resolverWait(n);
+    let delta = liveCount() - before;
+    println!("live:", delta, "sum:", sum);
+    if delta == 0 && sum == 119400 {
+        return 42;
+    }
+    return 1;
+}
+"#;
+
+#[test]
+fn erased_payload_loops_release_every_iteration() {
+    let (path, _dir) = write_src("erased-arc-parity", ERASED_ARC_SRC);
+    for backend in BACKENDS {
+        let out = run(&path, backend);
+        assert_status(&out, 42, backend);
+        assert_eq!(
+            stdout(&out),
+            "live: 0 sum: 119400\n",
+            "{backend} erased payload live count"
+        );
+    }
+}

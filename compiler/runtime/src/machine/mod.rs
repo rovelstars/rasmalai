@@ -127,7 +127,10 @@ fn interp_worker(rx: std::sync::mpsc::Receiver<InterpJob>) {
             machine.call_inner(&name, args)
         }))
         .unwrap_or_else(|_| Err(ExecError::Fatal("interpreter thread failed".to_string())));
-        builtin::end_sched_job(job_owner);
+        {
+            let machine = unsafe { &mut *(machine as *mut Machine<'static>) };
+            builtin::end_sched_job(machine, job_owner);
+        }
         let _ = reply.send(result);
     }
 }

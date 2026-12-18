@@ -1,5 +1,17 @@
 use super::*;
 
+fn heap_owning_ty(t: &LirType) -> bool {
+    matches!(
+        t,
+        LirType::Obj(_)
+            | LirType::Array(_)
+            | LirType::Enum(_)
+            | LirType::Closure
+            | LirType::Any
+            | LirType::Error
+    )
+}
+
 impl<'a> Machine<'a> {
     pub(super) fn exec(&mut self, fr: &mut Frame, ins: &Instr) -> Result<(), ExecError> {
         if let Some(f) = self.fuel {
@@ -22,64 +34,26 @@ impl<'a> Machine<'a> {
                 };
             }
             Instr::Copy { dst, src , ..} => {
-                let sd = self.local_ty(fr, *dst);
-                let ss = self.local_ty(fr, *src);
-                match (sd, ss) {
-                    (LirType::Obj(_), LirType::Obj(_)) => {
-                        self.copy_heap(fr, *dst, *src)?;
-                    }
-                    (LirType::Array(_), LirType::Array(_)) => {
-                        self.copy_heap(fr, *dst, *src)?;
-                    }
-                    (LirType::Obj(_), LirType::Null) | (LirType::Null, LirType::Obj(_)) => {
+                if dst != src {
+                    let dst_any = matches!(self.local_ty(fr, *dst), LirType::Any);
+                    let src_any = matches!(self.local_ty(fr, *src), LirType::Any);
+                    let dst_heap = heap_owning_ty(self.local_ty(fr, *dst));
+                    let src_heap = heap_owning_ty(self.local_ty(fr, *src));
+                    if dst_any || src_any {
+                        if fr.owned.contains(dst) {
+                            self.drop_local(fr, *dst)?;
+                        }
                         let v = fr.locals[*src as usize].clone();
-                        fr.locals[*dst as usize] = v;
-                        self.own(fr, *dst);
-                    }
-                    (LirType::Array(_), LirType::Null) | (LirType::Null, LirType::Array(_)) => {
-                        let v = fr.locals[*src as usize].clone();
-                        fr.locals[*dst as usize] = v;
-                        self.own(fr, *dst);
-                    }
-                    (LirType::Enum(_), LirType::Enum(_)) => {
-                        self.copy_heap(fr, *dst, *src)?;
-                    }
-                    (LirType::Closure, LirType::Closure) => {
-                        if *dst != *src {
-                            let v = fr.locals[*src as usize].clone();
-                            fr.locals[*dst as usize] = if (*dst as usize) < fr.nborrowed {
-                                v
-                            } else {
-                                self.shared(v)
-                            };
+                        fr.locals[*dst as usize] = self.shared(v);
+                        if dst_heap {
                             self.own(fr, *dst);
                         }
-                    }
-                    (LirType::Closure, LirType::Null) | (LirType::Null, LirType::Closure) => {
-                        let v = fr.locals[*src as usize].clone();
-                        fr.locals[*dst as usize] = self.shared(v);
-                        self.own(fr, *dst);
-                    }
-                    (LirType::Enum(_), LirType::Null) | (LirType::Null, LirType::Enum(_)) => {
-                        let v = fr.locals[*src as usize].clone();
-                        fr.locals[*dst as usize] = v;
-                        self.own(fr, *dst);
-                    }
-                    (LirType::Obj(_), LirType::Any) | (LirType::Any, LirType::Obj(_)) => {
-                        let v = fr.locals[*src as usize].clone();
-                        fr.locals[*dst as usize] = self.shared(v);
-                    }
-                    (LirType::Obj(_), _) | (_, LirType::Obj(_)) => {
-                        return Err(ExecError::Fatal("mixed object copy".to_string()));
-                    }
-                    (LirType::Array(_), LirType::Any) | (LirType::Any, LirType::Array(_)) => {
-                        let v = fr.locals[*src as usize].clone();
-                        fr.locals[*dst as usize] = self.shared(v);
-                    }
-                    (LirType::Array(_), _) | (_, LirType::Array(_)) => {
-                        return Err(ExecError::Fatal("mixed array copy".to_string()));
-                    }
-                    _ => {
+                    } else if dst_heap || src_heap {
+                        self.copy_heap(fr, *dst, *src)?;
+                    } else {
+                        if fr.owned.contains(dst) {
+                            self.drop_local(fr, *dst)?;
+                        }
                         let v = fr.locals[*src as usize].clone();
                         fr.locals[*dst as usize] = self.shared(v);
                     }
@@ -261,7 +235,13 @@ impl<'a> Machine<'a> {
                         return Err(ExecError::Fatal(format!("pop on {}", o.display())));
                     }
                 };
+                if fr.owned.contains(dst) && !heap_alias(&fr.locals[*dst as usize], &v) {
+                    self.drop_local(fr, *dst)?;
+                }
                 fr.locals[*dst as usize] = v;
+                if heap_owning_ty(self.local_ty(fr, *dst)) {
+                    self.own(fr, *dst);
+                }
             }
             Instr::ArrayLen { dst, arr , ..} => {
                 let n = match &fr.locals[*arr as usize] {
@@ -310,7 +290,7 @@ impl<'a> Machine<'a> {
                     self.drop_local(fr, *dst)?;
                 }
                 fr.locals[*dst as usize] = self.shared(v);
-                if matches!(self.local_ty(fr, *dst), LirType::Obj(_) | LirType::Array(_)) {
+                if heap_owning_ty(self.local_ty(fr, *dst)) {
                     self.own(fr, *dst);
                 }
             }
@@ -355,15 +335,15 @@ impl<'a> Machine<'a> {
                 let desc = self.module.classes.get(*class);
                 let n = desc.map(|c| c.fields.len()).unwrap_or(0);
                 let is_struct = desc.map(|c| c.is_struct).unwrap_or(false);
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 if is_struct {
                     fr.locals[*dst as usize] = Value::Struct {
                         class: *class,
                         fields: std::sync::Arc::from(vec![Value::Null; n]),
                     };
                 } else {
-                    if fr.owned.contains(dst) {
-                        self.drop_local(fr, *dst)?;
-                    }
                     let (slot, epoch) = self.arena.alloc(*class, vec![Value::Null; n]);
                     fr.locals[*dst as usize] = Value::Obj { slot, epoch };
                     self.own(fr, *dst);
@@ -373,6 +353,9 @@ impl<'a> Machine<'a> {
                 let desc = self.module.classes.get(*class);
                 let n = desc.map(|c| c.fields.len()).unwrap_or(0);
                 let is_struct = desc.map(|c| c.is_struct).unwrap_or(false);
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 if is_struct {
                     fr.locals[*dst as usize] = Value::Struct {
                         class: *class,
@@ -398,6 +381,9 @@ impl<'a> Machine<'a> {
                     .and_then(|e| e.variants.get(*variant))
                     .map(|v| v.name.to_string())
                     .unwrap_or_default();
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 fr.locals[*dst as usize] = Value::Enum(std::sync::Arc::new(crate::value::EnumVal {
                     enu: *enu,
                     variant: *variant,
@@ -420,6 +406,9 @@ impl<'a> Machine<'a> {
                         )));
                     }
                 };
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 fr.locals[*dst as usize] = self.shared(v);
                 self.own(fr, *dst);
             }
@@ -468,14 +457,20 @@ impl<'a> Machine<'a> {
                         )));
                     }
                 };
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 fr.locals[*dst as usize] = self.shared(v);
+                if heap_owning_ty(self.local_ty(fr, *dst)) {
+                    self.own(fr, *dst);
+                }
             }
             Instr::AddrOf { dst, .. } => {
                 let token = self.ptr_seq;
                 self.ptr_seq += 1;
                 fr.locals[*dst as usize] = Value::StackToken(token);
             }
-            Instr::PtrLoad { dst, ptr, .. } => {
+            Instr::PtrLoad { dst, ptr, volatile, .. } => {
                 let addr = match &fr.locals[*ptr as usize] {
                     Value::Pointer(a) | Value::Int(a) => *a as u64,
                     Value::StackToken(_) => {
@@ -490,18 +485,32 @@ impl<'a> Machine<'a> {
                         )));
                     }
                 };
+                let byte = || unsafe {
+                    if *volatile {
+                        (addr as *const u8).read_volatile()
+                    } else {
+                        (addr as *const u8).read_unaligned()
+                    }
+                };
+                let word = || unsafe {
+                    if *volatile {
+                        (addr as *const u64).read_volatile()
+                    } else {
+                        (addr as *const u64).read_unaligned()
+                    }
+                };
                 let v = match self.local_ty(fr, *dst) {
-                    LirType::Bool => Value::Bool(unsafe { (addr as *const u8).read_unaligned() } != 0),
-                    LirType::I8 => Value::Int(unsafe { (addr as *const u8).read_unaligned() } as i64),
+                    LirType::Bool => Value::Bool(byte() != 0),
+                    LirType::I8 => Value::Int(byte() as i64),
                     LirType::F64(_) => Value::Float(
-                        f64::from_bits(unsafe { (addr as *const u64).read_unaligned() }),
+                        f64::from_bits(word()),
                         lir::instr::FloatKind::Strict,
                     ),
-                    _ => Value::Int(unsafe { (addr as *const i64).read_unaligned() }),
+                    _ => Value::Int(word() as i64),
                 };
                 fr.locals[*dst as usize] = v;
             }
-            Instr::PtrStore { ptr, val, .. } => {
+            Instr::PtrStore { ptr, val, volatile, .. } => {
                 let addr = match &fr.locals[*ptr as usize] {
                     Value::Pointer(a) | Value::Int(a) => *a as u64,
                     Value::StackToken(_) => {
@@ -518,17 +527,37 @@ impl<'a> Machine<'a> {
                 };
                 match &fr.locals[*val as usize] {
                     Value::Bool(b) => unsafe {
-                        (addr as *mut u8).write_unaligned(*b as u8)
+                        if *volatile {
+                            (addr as *mut u8).write_volatile(*b as u8)
+                        } else {
+                            (addr as *mut u8).write_unaligned(*b as u8)
+                        }
                     },
                     Value::Float(f, _) => unsafe {
-                        (addr as *mut u64).write_unaligned(f.to_bits())
+                        if *volatile {
+                            (addr as *mut u64).write_volatile(f.to_bits())
+                        } else {
+                            (addr as *mut u64).write_unaligned(f.to_bits())
+                        }
                     },
                     Value::Int(i) => {
                         let i = *i;
                         if *self.local_ty(fr, *val) == LirType::I8 {
-                            unsafe { (addr as *mut u8).write_unaligned(i as u8) }
+                            unsafe {
+                                if *volatile {
+                                    (addr as *mut u8).write_volatile(i as u8)
+                                } else {
+                                    (addr as *mut u8).write_unaligned(i as u8)
+                                }
+                            }
                         } else {
-                            unsafe { (addr as *mut i64).write_unaligned(i) }
+                            unsafe {
+                                if *volatile {
+                                    (addr as *mut i64).write_volatile(i)
+                                } else {
+                                    (addr as *mut i64).write_unaligned(i)
+                                }
+                            }
                         }
                     }
                     o => {
@@ -548,6 +577,9 @@ impl<'a> Machine<'a> {
                             self.drop_local(fr, *dst)?;
                         }
                         fr.locals[*dst as usize] = self.shared(v);
+                        if heap_owning_ty(self.local_ty(fr, *dst)) {
+                            self.own(fr, *dst);
+                        }
                         return Ok(());
                     }
                     o => {
@@ -565,7 +597,7 @@ impl<'a> Machine<'a> {
                     self.drop_local(fr, *dst)?;
                 }
                 fr.locals[*dst as usize] = self.shared(v);
-                if matches!(self.local_ty(fr, *dst), LirType::Obj(_) | LirType::Array(_)) {
+                if heap_owning_ty(self.local_ty(fr, *dst)) {
                     self.own(fr, *dst);
                 }
             }
@@ -641,7 +673,7 @@ impl<'a> Machine<'a> {
                     self.drop_local(fr, *dst)?;
                 }
                 fr.locals[*dst as usize] = self.shared(v);
-                if matches!(self.local_ty(fr, *dst), LirType::Obj(_) | LirType::Array(_)) {
+                if heap_owning_ty(self.local_ty(fr, *dst)) {
                     self.own(fr, *dst);
                 }
             }
@@ -722,6 +754,9 @@ impl<'a> Machine<'a> {
                     }
                     caps.push(v);
                 }
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 fr.locals[*dst as usize] = Value::Closure(std::sync::Arc::new(ClosureVal {
                     func: *func,
                     captures: caps,
@@ -773,19 +808,23 @@ impl<'a> Machine<'a> {
                 fr.locals[*dst as usize] = Value::Int(token);
             }
             Instr::Cast { dst, src , ..} => {
-                let alias =
-                    heap_alias(&fr.locals[*dst as usize], &fr.locals[*src as usize]);
-                if fr.owned.contains(dst) && !alias {
-                    self.drop_local(fr, *dst)?;
-                }
-                let v = fr.locals[*src as usize].clone();
-                fr.locals[*dst as usize] = v;
-                if (*dst as usize) >= fr.nborrowed {
-                    fr.owned.remove(src);
-                    fr.ever_owned.remove(src);
-                    match self.local_ty(fr, *dst) {
-                        LirType::Obj(_) | LirType::Array(_) | LirType::Enum(_) => self.own(fr, *dst),
-                        _ => {}
+                if dst != src {
+                    let dst_any = matches!(self.local_ty(fr, *dst), LirType::Any);
+                    let dst_heap = heap_owning_ty(self.local_ty(fr, *dst));
+                    let src_heap = heap_owning_ty(self.local_ty(fr, *src));
+                    if dst_any {
+                        if fr.owned.contains(dst) {
+                            self.drop_local(fr, *dst)?;
+                        }
+                        fr.locals[*dst as usize] = fr.locals[*src as usize].clone();
+                    } else if dst_heap || src_heap {
+                        self.copy_heap(fr, *dst, *src)?;
+                    } else {
+                        if fr.owned.contains(dst) {
+                            self.drop_local(fr, *dst)?;
+                        }
+                        let v = fr.locals[*src as usize].clone();
+                        fr.locals[*dst as usize] = self.shared(v);
                     }
                 }
             }
@@ -1092,8 +1131,11 @@ impl<'a> Machine<'a> {
                     },
                     _ => Value::Null,
                 };
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 fr.locals[*dst as usize] = v;
-                if matches!(self.local_ty(fr, *dst), LirType::Obj(_) | LirType::Array(_)) {
+                if heap_owning_ty(self.local_ty(fr, *dst)) {
                     self.own(fr, *dst);
                 }
             }
@@ -1104,6 +1146,9 @@ impl<'a> Machine<'a> {
             }
             Instr::StaticLoad { dst, slot, ..} => {
                 let v = self.statics.get(*slot).cloned().unwrap_or(Value::Null);
+                if fr.owned.contains(dst) {
+                    self.drop_local(fr, *dst)?;
+                }
                 fr.locals[*dst as usize] = v;
                 self.own(fr, *dst);
             }
@@ -1213,8 +1258,14 @@ impl<'a> Machine<'a> {
         match r {
             Ok(vs) => {
                 for (d, v) in dsts.iter().zip(vs) {
+                    if fr.owned.contains(d) {
+                        self.drop_local(fr, *d)?;
+                    }
                     fr.locals[*d as usize] = v;
-                    if matches!(self.local_ty(fr, *d), LirType::Obj(_) | LirType::Array(_) | LirType::Enum(_) | LirType::Closure) {
+                    let own_result = heap_owning_ty(self.local_ty(fr, *d))
+                        && !(matches!(self.local_ty(fr, *d), LirType::Any)
+                            && matches!(target, CallTarget::Builtin(_)));
+                    if own_result {
                         self.own(fr, *d);
                     }
                 }
@@ -1227,6 +1278,9 @@ impl<'a> Machine<'a> {
                 Some(e) => {
                     fr.locals[e as usize] = ev;
                     for d in dsts {
+                        if fr.owned.contains(d) {
+                            self.drop_local(fr, *d)?;
+                        }
                         fr.locals[*d as usize] = Value::Null;
                     }
                     Ok(())

@@ -785,6 +785,20 @@ pub fn analyze_stack_allocations_with_blocked(
     if promoted.is_empty() {
         return None;
     }
+    let promoted: LocalSet = promoted
+        .iter()
+        .filter(|root| {
+            let rr = find_root(&mut alias, *root);
+            universe.iter().all(|member| {
+                member == *root
+                    || find_root(&mut alias, member) != rr
+                    || vec_get(&def_counts, member).copied().unwrap_or(0) == 0
+            })
+        })
+        .collect();
+    if promoted.is_empty() {
+        return None;
+    }
     let mut promoted_roots: LocalSet = LocalSet::with_capacity(func.locals.len());
     for l in promoted.iter() {
         promoted_roots.insert(find_root(&mut alias, l));
@@ -795,8 +809,12 @@ pub fn analyze_stack_allocations_with_blocked(
             group.insert(l);
         }
     }
+    let safe_promotable: LocalSet = promotable
+        .iter()
+        .filter(|l| promoted.contains(*l))
+        .collect();
     Some(EscapePlan {
-        promotable,
+        promotable: safe_promotable,
         blocked_classes: blocked_classes.clone(),
         group,
     })
@@ -1105,6 +1123,49 @@ fn make(): C { let c = new C(7); let d = c; return d; }\n";
                     Instr::Retain { .. } | Instr::Release { .. } | Instr::ReleaseAs { .. }
                 ))
         );
+    }
+
+    #[test]
+    fn alias_with_other_definition_blocks_stack_promotion() {
+        let mut func = obj_func();
+        func.locals = vec![
+            LirType::Obj("C".into()),
+            LirType::Obj("C".into()),
+            LirType::I64,
+        ];
+        func.blocks[0].instrs = vec![
+            Instr::ObjNew {
+                span: UNKNOWN_SPAN,
+                dst: 0,
+                class: 0,
+                instance_size: 24,
+            },
+            Instr::Copy {
+                span: UNKNOWN_SPAN,
+                dst: 1,
+                src: 0,
+            },
+            Instr::GetFieldByName {
+                span: UNKNOWN_SPAN,
+                dst: 1,
+                obj: 0,
+                field: "v".into(),
+            },
+            Instr::GetField {
+                span: UNKNOWN_SPAN,
+                dst: 2,
+                obj: 1,
+                field: 0,
+            },
+        ];
+        func.blocks[0].term = Terminator::Ret(vec![2]);
+        let mut module = test_module(func);
+        assert!(analyze_stack_allocations(&module, &module.functions[0]).is_none());
+        assert!(!optimize_stack_allocations(&mut module, 0));
+        assert!(matches!(
+            module.functions[0].blocks[0].instrs[0],
+            Instr::ObjNew { .. }
+        ));
     }
 
     #[test]

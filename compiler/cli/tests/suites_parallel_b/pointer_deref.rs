@@ -229,3 +229,33 @@ fn address_of_local_rejected_on_jit() {
         Ok(_) => panic!("expected jit rejection of address-of-local"),
     }
 }
+
+#[test]
+fn volatile_scalar_widths() {
+    let src = format!(
+        "{PRELUDE}\nfn Main(): Int {{\n\
+        let buf = ByteBuffer.allocate(64);\n\
+        unsafe {{\n\
+        let ip: Pointer<Int> = Pointer.fromAddress<Int>(buf.address());\n\
+        ip.write(11);\n\
+        ip.writeVolatile(42);\n\
+        assert(ip.readVolatile() == 42, \"i64 volatile\");\n\
+        let bp: Pointer<Byte> = Pointer.fromAddress<Byte>(buf.address() + 8);\n\
+        bp.write(7);\n\
+        bp.writeVolatile(250);\n\
+        assert(bp.readVolatile() == 250, \"byte volatile\");\n\
+        let boolp: Pointer<Bool> = Pointer.fromAddress<Bool>(buf.address() + 16);\n\
+        boolp.write(false);\n\
+        boolp.writeVolatile(true);\n\
+        assert(boolp.readVolatile() == true, \"bool volatile\");\n\
+        let fp: Pointer<Float> = Pointer.fromAddress<Float>(buf.address() + 24);\n\
+        fp.write(0.5);\n\
+        fp.writeVolatile(1.5);\n\
+        assert(fp.readVolatile() == 1.5, \"float volatile\");\n\
+        }}\n\
+        println!(\"vol-widths\");\n\
+        return 0;\n\
+        }}\n"
+    );
+    check_all_backends(&src, 0, &["vol-widths".to_string()], "volwidths");
+}

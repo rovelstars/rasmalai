@@ -34,8 +34,8 @@ pub(crate) fn begin_sched_job() -> u64 {
     owner
 }
 
-pub(crate) fn end_sched_job(owner: u64) {
-    cleanup_sched_owner(owner);
+pub(crate) fn end_sched_job(machine: &mut Machine<'_>, owner: u64) {
+    cleanup_sched_owner(machine, owner);
     SCHED_OWNER.with(|current| {
         if current.get() == owner {
             current.set(0);
@@ -50,7 +50,7 @@ fn sched_forget_value_token(token: u64) {
         .remove(&token);
 }
 
-fn sched_forget_value_tokens_for_task(task: i64) {
+fn sched_forget_value_tokens_for_task(machine: &mut Machine<'_>, task: i64) {
     let tokens: Vec<u64> = {
         let mut tokens_by_value = SCHED_VALUE_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
         let tokens: Vec<u64> = tokens_by_value
@@ -62,16 +62,22 @@ fn sched_forget_value_tokens_for_task(task: i64) {
         }
         tokens
     };
-    if !tokens.is_empty() {
-        if let Ok(mut values) = SCHED_VALUES.lock() {
-            for token in tokens {
-                values.remove(&token);
-            }
-        }
+    if tokens.is_empty() {
+        return;
+    }
+    let removed: Vec<Value> = match SCHED_VALUES.lock() {
+        Ok(mut values) => tokens
+            .iter()
+            .filter_map(|token| values.remove(token))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    for value in removed {
+        let _ = machine.drop_value(value);
     }
 }
 
-fn cleanup_sched_owner(owner: u64) {
+fn cleanup_sched_owner(machine: &mut Machine<'_>, owner: u64) {
     if owner == 0 {
         return;
     }
@@ -89,11 +95,17 @@ fn cleanup_sched_owner(owner: u64) {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&task);
             }
-            if !call.raw_int {
+            let stored = if !call.raw_int {
                 sched_forget_value_token(call.value);
-                if let Ok(mut values) = SCHED_VALUES.lock() {
-                    values.remove(&call.value);
-                }
+                SCHED_VALUES
+                    .lock()
+                    .ok()
+                    .and_then(|mut values| values.remove(&call.value))
+            } else {
+                None
+            };
+            if let Some(value) = stored {
+                let _ = machine.drop_value(value);
             }
             unsafe {
                 crate::native::rnx_closure_release(call.box_ptr as *mut u8);
@@ -126,7 +138,7 @@ fn cleanup_sched_owner(owner: u64) {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&task);
-            sched_forget_value_tokens_for_task(task);
+            sched_forget_value_tokens_for_task(machine, task);
             unsafe {
                 crate::native::__rnx_sched_cancel(task);
             }
@@ -146,12 +158,19 @@ fn cleanup_sched_owner(owner: u64) {
         }
         tokens
     };
-    if !tokens.is_empty() {
-        if let Ok(mut values) = SCHED_VALUES.lock() {
-            for token in tokens {
-                values.remove(&token);
-            }
+    let removed: Vec<Value> = if tokens.is_empty() {
+        Vec::new()
+    } else {
+        match SCHED_VALUES.lock() {
+            Ok(mut values) => tokens
+                .iter()
+                .filter_map(|token| values.remove(token))
+                .collect(),
+            Err(_) => Vec::new(),
         }
+    };
+    for value in removed {
+        let _ = machine.drop_value(value);
     }
 }
 
@@ -159,11 +178,17 @@ static SCHED_VALUES: std::sync::LazyLock<std::sync::Mutex<BTreeMap<u64, Value>>>
     std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
 static SCHED_VALUE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-fn sched_store_value(v: &Value) -> u64 {
+fn sched_store_value(machine: &mut Machine<'_>, v: &Value) -> u64 {
     let n = SCHED_VALUE_TOKEN.fetch_add(1, Ordering::Relaxed);
     let token = 0x4000_0000_0000_0000u64 | (n << 3);
-    if let Ok(mut m) = SCHED_VALUES.lock() {
-        m.insert(token, v.clone());
+    machine.retain_value(v);
+    match SCHED_VALUES.lock() {
+        Ok(mut m) => {
+            m.insert(token, v.clone());
+        }
+        Err(_) => {
+            let _ = machine.drop_value(v.clone());
+        }
     }
     token
 }
@@ -3165,7 +3190,7 @@ impl<'a> Machine<'a> {
             },
             Some(BuiltinId::RnxSchedSignal) => match args.as_slice() {
                 [Value::Int(task), value, Value::Int(err)] => {
-                    let raw = sched_store_value(value);
+                    let raw = sched_store_value(self, value);
                     let result = unsafe {
                         crate::native::__rnx_sched_signal(*task, raw, *err)
                     };
@@ -3174,8 +3199,14 @@ impl<'a> Machine<'a> {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(raw, (*task, sched_owner()));
-                    } else if let Ok(mut values) = SCHED_VALUES.lock() {
-                        values.remove(&raw);
+                    } else {
+                        let stored = SCHED_VALUES
+                            .lock()
+                            .ok()
+                            .and_then(|mut values| values.remove(&raw));
+                        if let Some(stored) = stored {
+                            let _ = self.drop_value(stored);
+                        }
                     }
                     Ok(Value::Int(result))
                 }
@@ -3183,7 +3214,7 @@ impl<'a> Machine<'a> {
             },
             Some(BuiltinId::RnxSchedSignalError) => match args.as_slice() {
                 [Value::Int(task), value, Value::Int(err), Value::Int(error)] => {
-                    let raw = sched_store_value(value);
+                    let raw = sched_store_value(self, value);
                     let result = unsafe {
                         crate::native::__rnx_sched_signal_error(*task, raw, *err, *error)
                     };
@@ -3192,8 +3223,14 @@ impl<'a> Machine<'a> {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(raw, (*task, sched_owner()));
-                    } else if let Ok(mut values) = SCHED_VALUES.lock() {
-                        values.remove(&raw);
+                    } else {
+                        let stored = SCHED_VALUES
+                            .lock()
+                            .ok()
+                            .and_then(|mut values| values.remove(&raw));
+                        if let Some(stored) = stored {
+                            let _ = self.drop_value(stored);
+                        }
                     }
                     Ok(Value::Int(result))
                 }
@@ -3201,7 +3238,7 @@ impl<'a> Machine<'a> {
             },
             Some(BuiltinId::RnxSchedAfter) => match args.as_slice() {
                 [Value::Int(task), Value::Int(ms), value, Value::Int(err)] => {
-                    let raw = sched_store_value(value);
+                    let raw = sched_store_value(self, value);
                     let result = unsafe {
                         crate::native::__rnx_sched_after(*task, *ms, raw, *err)
                     };
@@ -3210,8 +3247,14 @@ impl<'a> Machine<'a> {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(raw, (*task, sched_owner()));
-                    } else if let Ok(mut values) = SCHED_VALUES.lock() {
-                        values.remove(&raw);
+                    } else {
+                        let stored = SCHED_VALUES
+                            .lock()
+                            .ok()
+                            .and_then(|mut values| values.remove(&raw));
+                        if let Some(stored) = stored {
+                            let _ = self.drop_value(stored);
+                        }
                     }
                     Ok(Value::Int(result))
                 }
@@ -3225,7 +3268,7 @@ impl<'a> Machine<'a> {
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&box_ptr);
                     }
-                    sched_forget_value_tokens_for_task(*id);
+                    sched_forget_value_tokens_for_task(self, *id);
                     let result = unsafe { crate::native::__rnx_sched_cancel(*id) };
                     Ok(Value::Int(result))
                 }
@@ -3255,13 +3298,18 @@ impl<'a> Machine<'a> {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&call.box_ptr);
+                        let mut retained_value = None;
                         let value = if call.raw_int {
                             Value::Int(call.value as i64)
                         } else {
                             sched_forget_value_token(call.value);
-                            SCHED_VALUES.lock().ok()
-                                .and_then(|mut m| m.remove(&call.value))
-                                .unwrap_or_else(|| sched_value_from_raw(call.value))
+                            match SCHED_VALUES.lock().ok().and_then(|mut m| m.remove(&call.value)) {
+                                Some(stored) => {
+                                    retained_value = Some(stored.clone());
+                                    stored
+                                }
+                                None => sched_value_from_raw(call.value),
+                            }
                         };
                         if let Some((task, Value::Closure(c), _)) = entry {
                             SCHED_BY_ID
@@ -3274,6 +3322,9 @@ impl<'a> Machine<'a> {
                             }
                             argv.extend(c.captures.iter().cloned());
                             let _ = self.run_fn_public(c.func, argv);
+                        }
+                        if let Some(stored) = retained_value {
+                            let _ = self.drop_value(stored);
                         }
                         unsafe {
                             crate::native::rnx_closure_release(call.box_ptr as *mut u8);

@@ -752,24 +752,34 @@ impl<M: Module> FnLower<'_, M> {
     }
 
     pub(super) fn lower_ptr_load(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
-        let Instr::PtrLoad { dst, ptr, .. } = ins else {
+        let Instr::PtrLoad { dst, ptr, volatile, .. } = ins else {
             return Err("unreachable".to_string());
         };
                 let p = self.val(b, *ptr);
                 let flags = MemFlagsData::new();
                 let v = match self.ftypes.get(*dst as usize) {
                     Some(LirType::Bool) | Some(LirType::I8) => {
-                        let byte = b.ins().load(types::I8, flags, p, 0);
+                        let byte = if *volatile {
+                            b.ins().atomic_load(types::I8, flags, p)
+                        } else {
+                            b.ins().load(types::I8, flags, p, 0)
+                        };
                         b.ins().uextend(types::I64, byte)
                     }
-                    _ => b.ins().load(types::I64, flags, p, 0),
+                    _ => {
+                        if *volatile {
+                            b.ins().atomic_load(types::I64, flags, p)
+                        } else {
+                            b.ins().load(types::I64, flags, p, 0)
+                        }
+                    }
                 };
                 self.set(b, *dst, v)?;
         Ok(())
     }
 
     pub(super) fn lower_ptr_store(&mut self, b: &mut FunctionBuilder<'_>, ins: &Instr) -> Result<(), String> {
-        let Instr::PtrStore { ptr, val, .. } = ins else {
+        let Instr::PtrStore { ptr, val, volatile, .. } = ins else {
             return Err("unreachable".to_string());
         };
                 let p = self.val(b, *ptr);
@@ -778,10 +788,18 @@ impl<M: Module> FnLower<'_, M> {
                 match self.ftypes.get(*val as usize) {
                     Some(LirType::Bool) | Some(LirType::I8) => {
                         let byte = b.ins().ireduce(types::I8, v);
-                        b.ins().store(flags, byte, p, 0);
+                        if *volatile {
+                            b.ins().atomic_store(flags, byte, p);
+                        } else {
+                            b.ins().store(flags, byte, p, 0);
+                        }
                     }
                     _ => {
-                        b.ins().store(flags, v, p, 0);
+                        if *volatile {
+                            b.ins().atomic_store(flags, v, p);
+                        } else {
+                            b.ins().store(flags, v, p, 0);
+                        }
                     }
                 };
         Ok(())

@@ -94,7 +94,7 @@ rnx bindgen --header /usr/include/sqlite3.h --native-lib sqlite3 \
 
 ## Raw pointers
 
-A `Pointer<T>` is a raw 64-bit address (`Int`/`Float`/`Byte`/`Bool` pointees; `Byte` accesses are exactly one byte wide). Mint one from real memory with `Pointer.fromAddress<T>(addr)`, for example `buf.address()` on a `ByteBuffer`, which must outlive the pointer. Inside `unsafe`, `ptr.read()` loads `T`, `ptr.write(v)` stores it, `readVolatile`/`writeVolatile` mark the access volatile (LLVM honors it; Cranelift and the interpreter emit a plain access), and `*ptr` / `*ptr = v` sugar works the same. Pointer arithmetic is raw byte addition.
+A `Pointer<T>` is a raw 64-bit address (`Int`/`Float`/`Byte`/`Bool` pointees; `Byte` accesses are exactly one byte wide). Mint one from real memory with `Pointer.fromAddress<T>(addr)`, for example `buf.address()` on a `ByteBuffer`, which must outlive the pointer. Inside `unsafe`, `ptr.read()` loads `T`, `ptr.write(v)` stores it, `readVolatile`/`writeVolatile` mark the access volatile on every backend, and `*ptr` / `*ptr = v` sugar works the same. Pointer arithmetic is raw byte addition.
 
 Taking `&local` yields an opaque token, not a readable address: dereferencing it fails cleanly at runtime, and native backends reject `&local` at compile time. For real memory, use `fromAddress`.
 
@@ -106,7 +106,7 @@ Taking `&local` yields an opaque token, not a readable address: dereferencing it
 | take an address | `&x` | `E202` error |
 | pointer arithmetic | `ptr + n` (raw byte addition) | `E202` error |
 | load / store | `ptr.read()` / `ptr.write(v)` | `E202` error |
-| volatile access | `readVolatile` / `writeVolatile` | `E202` error; LLVM honors volatile, Cranelift and interpreter emit plain access |
+| volatile access | `readVolatile` / `writeVolatile` | `E202` error; every backend issues a volatile access |
 | deref sugar | `*ptr` / `*ptr = v` | `E202` error |
 | mint from memory | `Pointer.fromAddress<T>(addr)` | `E202` error |
 

@@ -1703,7 +1703,6 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         index: 0,
                     });
                 }
-                self.emit_retain(dst, span);
                 let chain = self.shifted_result_chain(obj);
                 self.note_extracted(dst, inner_ty.clone(), chain);
                 Ok((dst, simple_of(&inner_ty)))
@@ -1771,7 +1770,6 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                         index: 0,
                     });
                 }
-                self.emit_retain(got, span);
                 self.set_term(Terminator::Br(merge));
                 self.set_current(none_bb);
                 let fb = self.coerce_to_slot(argv[0], &inner_ty, span);
