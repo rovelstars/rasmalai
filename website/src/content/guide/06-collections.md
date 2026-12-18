@@ -57,6 +57,23 @@ println!(nums.reversed());
 
 That prints `write it once`, `-1` (nothing matched, so the fallback kicked in), and `[4, 3, 2, 1]`.
 
+## Sorting
+
+`sortBy` from `@std/collections` returns a new sorted array and leaves the input alone. Assign the result back to sort a variable in place. It takes a comparison: below zero puts the first element first, above zero puts the second first, and zero is a tie. The sort is stable, so tied elements keep their input order:
+
+```rnx
+import { sortBy } from "@std/collections";
+
+let nums = [3, 1, 2];
+let asc = sortBy(nums, (a: Int, b: Int): Int => a - b);
+println!(asc.join(","));
+println!(nums.join(","));
+nums = sortBy(nums, (a: Int, b: Int): Int => b - a);
+println!(nums.join(","));
+```
+
+That prints `1,2,3`, then `3,1,2` (the input is untouched by `sortBy`), then `3,2,1` (descending, assigned back into `nums`). Swapping the subtraction operands reverses the order.
+
 ## Strings are collections too
 
 `String` carries the same fluent style: `contains`, `startsWith`, `endsWith`, `split`, `replace`, `repeat`, and `indexOf` with an optional start position:

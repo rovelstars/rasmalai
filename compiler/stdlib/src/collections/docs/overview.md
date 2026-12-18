@@ -29,6 +29,18 @@ The program prints `12`, then `1` and `iron`. Adding `iron` twice leaves one mem
 
 `Map` and `Set` also appear in the prelude as catalog stubs. Import them from this package to get the table methods.
 
+The module also sorts plain arrays. `sortBy(xs, cmp)` returns a new sorted array and leaves `xs` alone; assign the result back (`xs = sortBy(xs, cmp)`) when the variable itself should hold the sorted order. The sort is a stable merge sort: elements the comparison calls equal keep their input order.
+
+```rnx
+import { sortBy } from "@std/collections";
+
+let xs = [3, 1, 2];
+let sorted = sortBy(xs, (a: Int, b: Int): Int => a - b);
+println!(sorted.join(","), xs.join(","));
+```
+
+That prints `1,2,3 3,1,2`. The sorted copy is new; the input keeps its order.
+
 ## Guides
 
-[Maps](guides/maps) covers `set`, `get`, `has`, `delete`, `keys`, `values`, and iteration. [Sets](guides/sets) covers `add`, membership, deletion, and the member list. [Keys and ordering](guides/keys-and-order) covers which types can be keys, identity comparison, insertion order, ownership, and thread safety.
+[Maps](guides/maps) covers `set`, `get`, `has`, `delete`, `keys`, `values`, and iteration. [Sets](guides/sets) covers `add`, membership, deletion, and the member list. [Keys and ordering](guides/keys-and-order) covers which types can be keys, identity comparison, insertion order, ownership, and thread safety. [Sorting](guides/sorting) covers `sortBy`, the comparison rules, and stable ordering for equal keys.

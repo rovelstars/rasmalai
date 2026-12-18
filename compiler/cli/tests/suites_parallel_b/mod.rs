@@ -1,3 +1,4 @@
+mod collections_sort;
 mod grammar_test;
 mod hot_reload_jit;
 mod import_staleness;

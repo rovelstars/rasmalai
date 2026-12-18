@@ -29,6 +29,12 @@
 //! separate operations, though: hold a `Mutex` from `@std/sync` around it
 //! when threads race.
 //!
+//! The module also sorts plain arrays. `sortBy(xs, cmp)` returns a new
+//! sorted array and leaves `xs` alone, so assign the result back
+//! (`xs = sortBy(xs, cmp)`) when the variable itself should hold the
+//! sorted order. The sort is stable, so elements the comparison calls
+//! equal keep the order they had in the input.
+//!
 //! ```rnx
 //! import { Map, Set } from "@std/collections";
 //!
@@ -515,4 +521,81 @@ pub class SetIter<T> with Iterator<T> {
             }
         }
     }
+}
+
+private fn copyOf<T>(xs: Array<T>): Array<T> {
+    let out: Array<T> = [];
+    let i = 0;
+    while i < xs.length() {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+private fn mergeSortRangeBy<T>(xs: Array<T>, lo: Int, hi: Int, cmp: fn(T, T): Int, aux: Array<T>) {
+    if hi - lo <= 1 {
+        return;
+    }
+    let mid = lo + (hi - lo) / 2;
+    mergeSortRangeBy(xs, lo, mid, cmp, aux);
+    mergeSortRangeBy(xs, mid, hi, cmp, aux);
+    let i = lo;
+    let j = mid;
+    let k = lo;
+    while k < hi {
+        if j >= hi {
+            aux[k] = xs[i];
+            i = i + 1;
+        } else if i >= mid {
+            aux[k] = xs[j];
+            j = j + 1;
+        } else if cmp(xs[i], xs[j]) <= 0 {
+            aux[k] = xs[i];
+            i = i + 1;
+        } else {
+            aux[k] = xs[j];
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    let t = lo;
+    while t < hi {
+        xs[t] = aux[t];
+        t = t + 1;
+    }
+}
+
+/**
+ * Sort a copy of `xs` with a stable merge sort and return the copy.
+ * The input array is left exactly as it was, in the same order and
+ * with the same elements, so `xs` and the result can both be kept.
+ * Assign the result back when the variable itself should change:
+ *
+ *     xs = sortBy(xs, cmp);
+ *
+ * The comparison decides the order. `cmp(a, b)` below zero means `a`
+ * comes first, above zero means `b` comes first, and zero means the
+ * two are equal for sorting purposes. Equal elements keep the
+ * relative order they had in `xs`, which is what stable means here:
+ * sorting by one field never shuffles elements that tie on that
+ * field. An empty or single-element array comes back as an equal
+ * copy.
+ * @param xs array to sort; not modified.
+ * @param cmp comparison called with pairs of elements, negative when
+ * the first sorts earlier, zero when they tie, positive when the
+ * second sorts earlier.
+ * @returns a new array with the same elements in sorted order.
+ * @example
+ * import { sortBy } from "@std/collections";
+ *
+ * let xs = [3, 1, 2];
+ * let sorted = sortBy(xs, (a: Int, b: Int): Int => a - b);
+ * println!(sorted.join(","), xs.join(","));
+ */
+pub fn sortBy<T>(xs: Array<T>, cmp: fn(T, T): Int): Array<T> {
+    let out = copyOf<T>(xs);
+    let aux = copyOf<T>(xs);
+    mergeSortRangeBy<T>(out, 0, out.length(), cmp, aux);
+    return out;
 }

@@ -75,7 +75,7 @@ import { fn __rnx_clock_mono(): Int } from runtime "time";
 | Module | What it holds |
 |---|---|
 | `@std/foundation` | Foundation types and Array/String extensions, with no io or log dependency |
-| `@std/collections` | Generic `Map<K, V>` and `Set<T>` |
+| `@std/collections` | Generic `Map<K, V>`, `Set<T>`, and stable array sort (`sortBy`) |
 | `@std/config` | Parser and writer for the sandboxed `.config` document format |
 | `@std/async` | `Promise`, `PromiseWithResolvers`, `PromiseResult` |
 | `@std/sync` | `AtomicInt`, `Mutex`, `Channel`, `Barrier` |
