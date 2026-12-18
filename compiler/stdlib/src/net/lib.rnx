@@ -39,8 +39,9 @@
 //! the same bytes and two writers interleave theirs.
 //!
 //! Failures reject with a `String` message such as `connect failed: ...` or
-//! `recv failed: ...`. The exception is `TcpListener.bind`, which throws
-//! because it never waits. There is no exception type to match on, so code
+//! `recv failed: ...`. The exception is `TcpListener.bind`, which is declared
+//! `throws` because it never waits: catch it in `try`/`catch` or declare
+//! `throws` on the caller. There is no exception type to match on, so code
 //! that must tell failures apart has to look at the message.
 //!
 //! None of this exists on WebAssembly. That target has no reactor, so
@@ -572,7 +573,7 @@ class TcpListener {
     *  println!(listener.port() > 0);
     *  listener.close();
     */
-    static bind(host: String, port: Int): TcpListener {
+    static bind(host: String, port: Int): TcpListener throws {
         let h = __rnx_net_listener_bind(host, port);
         if h < 0 {
             throw "TcpListener.bind failed: " + __rnx_net_error_text(-1);
@@ -601,7 +602,7 @@ class TcpListener {
     * println!(listener.port() > 0);
     * listener.close();
     */
-    static bindReusePort(host: String, port: Int): TcpListener {
+    static bindReusePort(host: String, port: Int): TcpListener throws {
         let h = __rnx_net_listener_bind_reuseport(host, port);
         if h < 0 {
             throw "TcpListener.bind failed: " + __rnx_net_error_text(-1);
@@ -807,10 +808,12 @@ class TlsStream {
     *  @example
     *  import { TcpStream, TlsStream } from "@std/net";
     *
-    *  let stream = await TcpStream.connect("example.com", 443);
-    *  let tls = await TlsStream.connect(stream, "example.com");
-    *  println!(await tls.write([104, 105]));
-    *  println!(await tls.read(64));
+    *  async fn readHead(host: String): Promise<Array<Int>> {
+    *      let stream = await TcpStream.connect(host, 443);
+    *      let tls = await TlsStream.connect(stream, host);
+    *      return await tls.read(64);
+    *  }
+    *  println!("readHead returns decrypted bytes, or an empty array at end of stream");
     */
     fn read(max_bytes: Int): Promise<Array<Int>> {
         let h = this.handle;
@@ -855,10 +858,12 @@ class TlsStream {
     *  @example
     *  import { TcpStream, TlsStream } from "@std/net";
     *
-    *  let stream = await TcpStream.connect("example.com", 443);
-    *  let tls = await TlsStream.connect(stream, "example.com");
-    *  println!(await tls.write([104, 105]));
-    *  tls.close();
+    *  async fn writeHi(host: String): Promise<Int> {
+    *      let stream = await TcpStream.connect(host, 443);
+    *      let tls = await TlsStream.connect(stream, host);
+    *      return await tls.write([104, 105]);
+    *  }
+    *  println!("writeHi resolves to the number of plaintext bytes accepted");
     */
     fn write(bytes: Array<Int>): Promise<Int> {
         let h = this.handle;

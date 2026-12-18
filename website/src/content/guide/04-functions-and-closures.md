@@ -93,7 +93,7 @@ That prints `42` and `hi`. You do not write the type arguments at the call site;
 
 ## Throwing functions
 
-A function that can fail marks `throws`, bare, with no error set. Callers must be inside `try` or declare `throws` themselves, and the checker enforces it. The full protocol is covered in [Error Handling](/guide/07-error-handling):
+A function whose catchable faults propagate marks `throws`, bare, with no error set. Callers must be inside `try` or declare `throws` themselves; the checker enforces it, with `Main` as the entry boundary that may let one escape. An `async fn` reports throws by rejecting its Promise. The full protocol is covered in [Error Handling](/guide/07-error-handling):
 
 ```rnx
 fn load(ok: Bool): Int throws {

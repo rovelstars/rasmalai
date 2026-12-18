@@ -52,10 +52,10 @@ aborting. They are the readers to use for a streaming body, built with
 `Response.stream(source)`: a stream is drained once, the drained bytes are
 cached into `body` and `raw` so the synchronous readers work afterwards,
 and a second promise read rejects with "Response body already used". The
-synchronous readers throw on a streaming body, since reading one cannot
-wait. The synchronous names stay for materialized bodies, which existing
-code and `@std/webserver` rely on; use the `*Async` names where a promise
-is needed. `bodyStream()` hands out the stream itself and marks the body
+synchronous readers stop fatally on a streaming body, since reading one
+cannot wait and the call is misuse. The synchronous names stay for
+materialized bodies, which existing code and `@std/webserver` rely on; use
+the `*Async` names where a promise is needed. `bodyStream()` hands out the stream itself and marks the body
 used. `clone()` tees a streaming body so two readers each get every chunk.
 
 Hand built responses have constructors for the common shapes:

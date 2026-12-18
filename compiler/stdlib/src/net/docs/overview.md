@@ -35,7 +35,8 @@ read finishes. There is no timeout and no way to cancel a parked call. Close
 the stream from another thread to unblock it.
 
 Failures reject with a `String` message such as `connect failed: ...`.
-`TcpListener.bind()` is the exception: it never waits, so it throws instead.
+`TcpListener.bind()` is the exception: it never waits, so it is declared
+`throws` instead. Catch it in `try`/`catch` or declare `throws` on the caller.
 There is no exception type to match on.
 
 The package does not exist on WebAssembly. There is no reactor there, so DNS

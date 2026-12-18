@@ -817,11 +817,10 @@ class Barrier {
     * @param count parties required to trip the gate, greater than 0. Every
     * handle for this id should pass the same number.
     * @returns handle to the barrier.
-    * @throws when count is 0 or negative, with a message naming the bad
-    * value. The throw runs in a function that is not declared `throws`, so
-    * an enclosing `try` does not intercept it: the program stops with
-    * `Uncaught exception` and exit status 1. Validate the count before
-    * calling when it comes from outside the program.
+    * A zero or negative count is a programmer error and stops the program
+    * with a fatal assertion naming the bad value; it is not catchable.
+    * Validate the count before calling when it comes from outside the
+    * program.
     * @example
     * import { Barrier } from "@std/sync";
     *
@@ -830,9 +829,7 @@ class Barrier {
     * println!("gate resets:", solo.wait());
     */
     static byId(id: Int, count: Int): Barrier {
-        if count <= 0 {
-            throw "Barrier parties must be greater than 0, got " + count.toString();
-        }
+        assert(count > 0, "Barrier parties must be greater than 0, got " + count.toString());
         return new Barrier(id, count);
     }
 

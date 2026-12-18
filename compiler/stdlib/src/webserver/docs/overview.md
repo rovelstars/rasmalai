@@ -51,7 +51,7 @@ The request body reaches a handler whole by default: the parser accumulates body
 
 ## The listener
 
-`Server.listen(host, port, options)` binds a socket and throws on bind failure, like `TcpListener.bind` in `@std/net`. `serve(handler)` runs the accept loop as a scheduler task. Each accepted connection gets one handler task whose bulk reads and writes are bound to reactor completions, so an idle connection holds no thread. `shutdown()` closes the listener; the `serve()` promise settles after in-flight requests finish or pass the grace period in the options, when their request signals abort and their sockets close.
+`Server.listen(host, port, options)` is declared `throws`: it binds a socket and raises on bind failure, like `TcpListener.bind` in `@std/net`. `serve(handler)` runs the accept loop as a scheduler task. Each accepted connection gets one handler task whose bulk reads and writes are bound to reactor completions, so an idle connection holds no thread. `shutdown()` closes the listener; the `serve()` promise settles after in-flight requests finish or pass the grace period in the options, when their request signals abort and their sockets close.
 
 ```rnx
 import { Server } from "@std/webserver";

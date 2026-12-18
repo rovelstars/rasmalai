@@ -227,6 +227,17 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         Diagnostic::new(code, msg).with_span(span)
     }
 
+    pub(super) fn is_entry_fn(&self) -> bool {
+        self.func.name.rsplit('.').next() == Some("Main")
+    }
+
+    pub(super) fn allows_uncaught_throw(&self) -> bool {
+        let short = self.func.name.rsplit('.').next().unwrap_or(&self.func.name);
+        self.throws_fn
+            || self.is_entry_fn()
+            || short.starts_with("__rnx_async_")
+    }
+
     pub(super) fn ice_note(&mut self, msg: impl Into<String>, span: Option<Span>) {
         let mut d = Diagnostic::new(
             Code::E108,

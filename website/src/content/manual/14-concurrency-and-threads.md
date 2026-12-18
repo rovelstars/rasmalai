@@ -94,7 +94,7 @@ All sharing primitives construct `byId` so separate threads open the same cell. 
 | `Mutex` | `Mutex.byId(id)` | `lock()`, `unlock()`, `tryLock()` |
 | `RwLock` | `RwLock.byId(id)` | shared read or exclusive write locks |
 | `Condvar` | `Condvar.byId(id)` | `wait` (with its mutex held), `notifyOne()`, `notifyAll()` |
-| `Barrier` | `Barrier.byId(id, count)` (`count` above zero; zero or negative fails immediately) | `wait()` parks every party until the last arrives, returns true for exactly one leader, resets for the next round |
+| `Barrier` | `Barrier.byId(id, count)` (`count` above zero; zero or negative stops with a fatal assertion) | `wait()` parks every party until the last arrives, returns true for exactly one leader, resets for the next round |
 
 ```rnx
 import { AtomicInt } from "@std/sync";

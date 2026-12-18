@@ -84,8 +84,9 @@ does not drift.
 
 ## Errors
 
-`Config.parse` stops the program with the parse message when the document
-is invalid. `Config.tryParse` returns a `Result<ConfigObject, String>`
-instead, with the line and column in the error. Both reject every construct
-outside the subset: function calls, closures, imports, `let`, loops, float
-literals, string interpolation, and indexing.
+`Config.parse` is declared `throws` and raises the parse message when the
+document is invalid; unhandled at the entry it stops the program. Catch it at
+a boundary, or use `Config.tryParse`, which returns a
+`Result<ConfigObject, String>` with the line and column in the error. Both
+reject every construct outside the subset: function calls, closures, imports,
+`let`, loops, float literals, string interpolation, and indexing.

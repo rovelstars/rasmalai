@@ -2938,10 +2938,15 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 ));
             }
         };
-        if self.func.ret != LirType::Enum(ei) {
+        let returns_result = self.func.ret == LirType::Enum(ei) && &*ename == "std.prelude.Result";
+        let has_catch = self.catch_stack.iter().any(|c| c.catch_bb.is_some());
+        let throws_ok = self.allows_uncaught_throw() || has_catch;
+        if !returns_result && !throws_ok {
             return self.fail(self.err(
                 Code::E108,
-                format!("`?` on `{ename}` needs an enclosing function returning `{ename}`"),
+                format!(
+                    "`?` on `{ename}` needs an enclosing function returning `{ename}` or declared `throws`"
+                ),
                 span,
             ));
         }
@@ -3020,19 +3025,43 @@ impl<'a, 'ast> Builder<'a, 'ast> {
         }
         self.set_term(Terminator::Br(merge));
         self.set_current(none_bb);
-        if &*ename == "std.prelude.Result" {
-            let err_ty = self.module.enums[ei].variants[err_vi]
-                .payload
-                .first()
+        let declared_err_ty = self.module.enums[ei].variants[err_vi]
+            .payload
+            .first()
+            .cloned()
+            .unwrap_or(LirType::Any);
+        let err_ty = if returns_result {
+            declared_err_ty.clone()
+        } else {
+            self.precise_err
+                .get(&v)
                 .cloned()
-                .unwrap_or(LirType::Any);
-            let e = self.local(err_ty);
+                .filter(|t| !matches!(t, LirType::Any))
+                .unwrap_or_else(|| declared_err_ty.clone())
+        };
+        let e = self.local(err_ty.clone());
+        let boxable = matches!(
+            err_ty,
+            LirType::I64 | LirType::Bool | LirType::F64(_) | LirType::Str
+        );
+        if !returns_result && boxable && err_ty != declared_err_ty {
+            let tmp = self.local(declared_err_ty);
+            self.emit(Instr::EnumPayload {
+                span,
+                dst: tmp,
+                scrut: v,
+                index: 0,
+            });
+            self.emit_any_unbox(e, tmp, span);
+        } else {
             self.emit(Instr::EnumPayload {
                 span,
                 dst: e,
                 scrut: v,
                 index: 0,
             });
+        }
+        if returns_result {
             let ev = self.local(LirType::Enum(ei));
             self.emit(Instr::EnumNew {
                 span,
@@ -3044,16 +3073,18 @@ impl<'a, 'ast> Builder<'a, 'ast> {
             self.emit_run_defers(0);
             self.set_term(Terminator::Ret(vec![ev]));
         } else {
-            let nv = self.local(LirType::Enum(ei));
-            self.emit(Instr::EnumNew {
+            let catch = self
+                .catch_stack
+                .iter()
+                .rev()
+                .find_map(|c| c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth)));
+            let depth = self.catch_stack.last().map(|c| c.defer_depth).unwrap_or(0);
+            self.emit_run_defers(depth);
+            self.set_term(Terminator::Throw {
                 span,
-                dst: nv,
-                enu: ei,
-                variant: err_vi,
-                payload: Vec::new(),
+                src: e,
+                catch,
             });
-            self.emit_run_defers(0);
-            self.set_term(Terminator::Ret(vec![nv]));
         }
         self.set_current(merge);
         let chain = self.shifted_result_chain(v);

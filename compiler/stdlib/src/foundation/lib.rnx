@@ -157,7 +157,9 @@ pub class GenRef {}
  * Methods: `isOk(): Bool`, `isErr(): Bool`, `unwrap()`, `unwrapOr(fallback)`,
  * `map(closure)`. `unwrap` hands back the `Ok` payload, `unwrapOr` hands
  * back the fallback for an `Err`, and `map` runs the closure on the `Ok`
- * payload while passing an `Err` through untouched.
+ * payload while passing an `Err` through untouched. Postfix `?` returns an
+ * `Err` early from a function returning `Result`, or throws its payload from
+ * a `throws` function, `try` block, or `Main`.
  * @throws `unwrap` on an `Err` throws `unwrap of Err: <reason>`.
  * @example
  * fn parse(text: String): Result<Int, String> {

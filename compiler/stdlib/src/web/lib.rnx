@@ -2405,8 +2405,8 @@ class URLSearchParams with Iterable<Array<String>> {
 *
 * The synchronous `text()`, `bytes()`, and `json()` readers keep their
 * original meaning for materialized bodies, so existing code does not
-* change. They throw when the body is a stream, because a stream cannot
-* be read without waiting. Use the promise shaped `textAsync()`,
+* change. They stop fatally when the body is a stream, because a stream
+* cannot be read without waiting. Use the promise shaped `textAsync()`,
 * `bytesAsync()`, and `jsonAsync()` for those, or drain `bodyStream()`
 * yourself. A streaming body is single use through the promise readers:
 * a second read rejects with "Response body already used". Call
@@ -2544,9 +2544,7 @@ class Response {
     * println!(r.bytes().length());
     */
     fn bytes(): ByteBuffer {
-        if this.streamBody != null {
-            throw "Response.bytes: body is a stream, await bytesAsync() instead";
-        }
+        assert(this.streamBody == null, "Response.bytes: body is a stream, await bytesAsync() instead");
         let raw = this.raw
         if raw != null {
             return raw
@@ -2564,9 +2562,7 @@ class Response {
     * println!(new Response(200, "OK", new Headers(), "hello").text());
     */
     fn text(): String {
-        if this.streamBody != null {
-            throw "Response.text: body is a stream, await textAsync() instead";
-        }
+        assert(this.streamBody == null, "Response.text: body is a stream, await textAsync() instead");
         return this.body;
     }
 
@@ -2585,9 +2581,7 @@ class Response {
     * println!(JSON.stringify(r.json()));
     */
     fn json(): Any {
-        if this.streamBody != null {
-            throw "Response.json: body is a stream, await jsonAsync() instead";
-        }
+        assert(this.streamBody == null, "Response.json: body is a stream, await jsonAsync() instead");
         return JSON.parse(this.body);
     }
 
@@ -2796,7 +2790,7 @@ class Response {
 
     /**
     * Build a response whose body is a byte stream. The synchronous
-    * readers throw for this response; read it with `textAsync()`,
+    * readers stop fatally for this response; read it with `textAsync()`,
     * `bytesAsync()`, `jsonAsync()`, or `bodyStream()`.
     * @param source body stream to drain.
     * @param headers response headers, a new table when null.
@@ -3143,7 +3137,7 @@ class AbortSignal {
     * c.abort("halt");
     * println!(c.signal.aborted());
     */
-    throwIfAborted() {
+    throwIfAborted() throws {
         if this.isAborted {
             if this.abortReason == "" {
                 throw "aborted";
@@ -4160,7 +4154,7 @@ class DOMException {
     }
 }
 
-private fn throwDom(name: String, message: String) {
+private fn throwDom(name: String, message: String) throws {
     throw name + ": " + message;
 }
 
@@ -4583,7 +4577,7 @@ class EventTarget {
     * let e = new Event("save", false, true);
     * println!(t.dispatchEvent(e), e.defaultPrevented());
     */
-    fn dispatchEvent(event: Event): Bool {
+    fn dispatchEvent(event: Event): Bool throws {
         if event.dispatchFlag {
             throwDom("InvalidStateError", "event is already being dispatched");
         }
@@ -4908,7 +4902,7 @@ class Node extends EventTarget {
     * p.setTextContent("");
     * println!(p.childNodes().length());
     */
-    fn setTextContent(value: String): Void {
+    fn setTextContent(value: String): Void throws {
         if this.nodeType == 3 {
             this.textValue = value;
             return;
@@ -4928,7 +4922,7 @@ class Node extends EventTarget {
         }
     }
 
-    fn checkInsert(child: Node): Void {
+    fn checkInsert(child: Node): Void throws {
         if this.nodeType == 3 {
             throwDom("HierarchyRequestError", "text nodes cannot have children");
         }
@@ -4994,7 +4988,7 @@ class Node extends EventTarget {
     * doc.appendChild(frag);
     * println!(doc.textContent(), frag.childNodes().length());
     */
-    fn appendChild(child: Node): Node {
+    fn appendChild(child: Node): Node throws {
         this.checkInsert(child);
         if child.nodeType == 11 {
             let moving = child.childNodes();
@@ -5029,7 +5023,7 @@ class Node extends EventTarget {
     * doc.insertBefore(doc.createTextNode("b"), c);
     * println!(doc.textContent());
     */
-    fn insertBefore(child: Node, ref: Node?): Node {
+    fn insertBefore(child: Node, ref: Node?): Node throws {
         this.checkInsert(child);
         if ref == null {
             return this.appendChild(child);
@@ -5071,7 +5065,7 @@ class Node extends EventTarget {
     * doc.removeChild(t);
     * println!(doc.childNodes().length(), t.parentNode() == null);
     */
-    fn removeChild(child: Node): Node {
+    fn removeChild(child: Node): Node throws {
         if nodeIndexOf(this.childList, child) < 0 {
             throwDom("NotFoundError", "node is not a child");
         }
@@ -5094,7 +5088,7 @@ class Node extends EventTarget {
     * doc.replaceChild(doc.createTextNode("b"), a);
     * println!(doc.textContent());
     */
-    fn replaceChild(replacement: Node, old: Node): Node {
+    fn replaceChild(replacement: Node, old: Node): Node throws {
         if replacement == old {
             return old;
         }
@@ -6071,7 +6065,7 @@ class Document extends Node {
     * let doc = new Document();
     * println!(doc.createElement("DIV").tagName());
     */
-    fn createElement(tag: String): Element {
+    fn createElement(tag: String): Element throws {
         if !validTagName(tag) {
             throwDom("InvalidCharacterError", "invalid tag name: " + tag);
         }
@@ -8598,7 +8592,7 @@ fn sliceBody(buf: Array<Int>, hend: Int, mode: Int, want: Int): Array<Int> {
     return sliceBytes(buf, hend, buf.length());
 }
 
-private fn fetchPort(u: URL): Int {
+private fn fetchPort(u: URL): Int throws {
     if u.scheme != "http" && u.scheme != "https" {
         throw "fetch: unsupported scheme";
     }
@@ -8804,7 +8798,7 @@ private fn fetchDispatch(useTls: Bool, host: String, port: Int, reqBytes: Array<
 * }
 * println!("sendPrepared resolves to the HTTP status code");
 */
-fn fetchInner(url: String, method: String, extra: Headers, body: String): Promise<Response> {
+fn fetchInner(url: String, method: String, extra: Headers, body: String): Promise<Response> throws {
     let u = new URL(url);
     let port = fetchPort(u);
     let host = u.hostname();

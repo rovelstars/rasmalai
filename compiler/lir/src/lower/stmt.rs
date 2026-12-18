@@ -2216,6 +2216,16 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                     .iter()
                     .rev()
                     .find_map(|c| c.catch_bb.map(|bb| (bb, c.err_local, c.defer_depth)));
+                if catch.is_none() && !self.allows_uncaught_throw() {
+                    return self.fail(
+                        self.err(
+                            Code::E108,
+                            "`throw` outside `try` needs a `throws` function signature",
+                            span,
+                        )
+                        .with_hint("add `throws` to the function signature or handle the error in `try`/`catch`"),
+                    );
+                }
                 let depth = self.catch_stack.last().map(|c| c.defer_depth).unwrap_or(0);
                 self.emit_run_defers(depth);
                 self.set_term(Terminator::Throw {
@@ -2234,6 +2244,16 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                             .iter()
                             .rev()
                             .find_map(|o| o.catch_bb.map(|bb| (bb, o.err_local, o.defer_depth)));
+                        if catch.is_none() && !self.allows_uncaught_throw() {
+                            return self.fail(
+                                self.err(
+                                    Code::E108,
+                                    "rethrow outside `try` needs a `throws` function signature",
+                                    span,
+                                )
+                                .with_hint("add `throws` to the function signature or handle the error in an outer `try`/`catch`"),
+                            );
+                        }
                         let _ = c;
                         self.emit_run_defers(depth);
                         self.set_term(Terminator::Throw {

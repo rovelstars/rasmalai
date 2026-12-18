@@ -244,6 +244,113 @@ fn string_concat_over_caught_error() {
 }
 
 #[test]
+fn result_question_in_throws_throws_payload() {
+    check_all_backends(
+        "fn parsePort(text: String): Result<Int, String> {\n\
+        if text == \"8080\" {\n\
+        return Result.Ok(8080);\n\
+        }\n\
+        return Result.Err(\"bad port: \" + text);\n\
+        }\n\
+        fn serve(text: String): Int throws {\n\
+        let port = parsePort(text)?;\n\
+        return port;\n\
+        }\n\
+        fn Main(): Int {\n\
+        try {\n\
+        println!(serve(\"8080\"));\n\
+        println!(serve(\"nope\"));\n\
+        } catch (err) {\n\
+        println!(\"caught: \" + err);\n\
+        }\n\
+        return 0;\n\
+        }\n",
+        0,
+        &["8080".to_string(), "caught: bad port: nope".to_string()],
+        "result-q-string",
+    );
+}
+
+#[test]
+fn result_question_in_throws_preserves_object_payload() {
+    check_all_backends(
+        "class ParseError {\n\
+        let message: String;\n\
+        init(message: String) { this.message = message; }\n\
+        }\n\
+        fn parse(ok: Bool): Result<Int, ParseError> {\n\
+        if ok {\n\
+        return Result.Ok(7);\n\
+        }\n\
+        return Result.Err(new ParseError(\"bad\"));\n\
+        }\n\
+        fn load(ok: Bool): Int throws {\n\
+        let n = parse(ok)?;\n\
+        return n;\n\
+        }\n\
+        fn Main(): Int {\n\
+        println!(load(true));\n\
+        try {\n\
+        println!(load(false));\n\
+        } catch (err) {\n\
+        if err is ParseError {\n\
+        println!(err.message);\n\
+        } else {\n\
+        println!(\"other\");\n\
+        }\n\
+        }\n\
+        return 0;\n\
+        }\n",
+        0,
+        &["7".to_string(), "bad".to_string()],
+        "result-q-object",
+    );
+}
+
+#[test]
+fn result_question_inside_try_throws_to_catch() {
+    check_all_backends(
+        "fn Main(): Int {\n\
+        try {\n\
+        let r: Result<Int, String> = Result.Err(\"no value\");\n\
+        let v = r?;\n\
+        println!(v);\n\
+        } catch (err) {\n\
+        println!(\"caught: \" + err);\n\
+        }\n\
+        return 0;\n\
+        }\n",
+        0,
+        &["caught: no value".to_string()],
+        "result-q-try",
+    );
+}
+
+#[test]
+fn void_throwing_function_routes_error() {
+    check_all_backends(
+        "fn maybe(ok: Bool) throws {\n\
+        if !ok {\n\
+        throw \"no\";\n\
+        }\n\
+        }\n\
+        fn Main(): Int {\n\
+        try {\n\
+        maybe(true);\n\
+        maybe(false);\n\
+        println!(\"unreachable\");\n\
+        } catch (err) {\n\
+        println!(\"caught: \" + err);\n\
+        }\n\
+        return 0;\n\
+        }\n",
+        0,
+        &["caught: no".to_string()],
+        "void-throws",
+    );
+}
+
+#[test]
 fn uncaught_string_error_fails_everywhere() {
     let src = "fn boom(): Int throws {\n\
         throw \"kaboom\";\n\

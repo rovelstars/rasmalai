@@ -294,10 +294,13 @@ fn err_payload_variant_switch_matches_on_all_backends() {
 #[test]
 fn err_try_in_int_fn() {
     check_fails_with(
-        "fn Main(): Int {\n\
+        "fn helper(): Int {\n\
         let o: Result = Result.Ok(1);\n\
         let y = o?;\n\
         return 0;\n\
+        }\n\
+        fn Main(): Int {\n\
+        return helper();\n\
         }\n",
         &["E108", "enclosing function returning"],
         "tryret",

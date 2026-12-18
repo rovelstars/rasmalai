@@ -175,7 +175,7 @@ export const STD_MODULES: StdModuleMeta[] = [
 		tagline: 'Parse and write the sandboxed .config document format.',
 		primaryExport: 'Config',
 		whenToUse:
-			'Reach for @std/config when a program reads or writes Project.config-style data: parse with Config.parse or Config.parseWith, navigate the ConfigObject and ConfigList trees, then render canonical text with Config.stringify. The package takes and returns strings, so @std/fs stays a separate choice.',
+			'Reach for @std/config when a program reads or writes Project.config-style data: parse with Config.parse or Config.parseWith (declared throws) or Config.tryParse for a Result, navigate the ConfigObject and ConfigList trees, then render canonical text with Config.stringify. The package takes and returns strings, so @std/fs stays a separate choice.',
 		capabilities: ['Config.parse/tryParse', 'target.os/arch/env evaluation', 'Canonical stringify', 'No filesystem dependency'],
 		quickstart: QUICKSTART_CONFIG
 	},

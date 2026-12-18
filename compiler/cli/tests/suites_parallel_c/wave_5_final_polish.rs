@@ -167,3 +167,32 @@ fn typed_catch_names_bare_identifier_rule() {
         + &String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(text.contains("bare identifier"), "got:\n{text}");
 }
+
+const THROW_OUTSIDE_SRC: &str = "fn bad(): Int {\n    throw \"x\";\n}\nfn Main(): Int {\n    return bad();\n}\n";
+
+#[test]
+fn throw_without_throws_or_try_is_rejected() {
+    let dir = fresh_dir("throwoutside");
+    let file = dir.join("t.rnx");
+    write_file(&file, THROW_OUTSIDE_SRC);
+    let out = Command::new(rnx()).arg("check").arg(&file).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(text.contains("E108"), "got:\n{text}");
+    assert!(text.contains("throws"), "got:\n{text}");
+}
+
+const CALL_THROWING_OUTSIDE_SRC: &str = "fn risky(): Int throws {\n    throw \"x\";\n}\nfn helper(): Int {\n    return risky();\n}\nfn Main(): Int {\n    return helper();\n}\n";
+
+#[test]
+fn throwing_call_without_throws_or_try_is_rejected() {
+    let dir = fresh_dir("calloutside");
+    let file = dir.join("t.rnx");
+    write_file(&file, CALL_THROWING_OUTSIDE_SRC);
+    let out = Command::new(rnx()).arg("check").arg(&file).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(text.contains("E108"), "got:\n{text}");
+    assert!(text.contains("risky"), "got:\n{text}");
+    assert!(text.contains("throws"), "got:\n{text}");
+}

@@ -100,11 +100,10 @@ first party to arrive sets the threshold. A thread that exits early leaves
 the others parked forever, and one thread calling `wait` on a barrier of two
 or more never returns.
 
-`Barrier.byId` throws when the count is 0 or negative. That throw runs in a
-function that is not declared `throws`, so an enclosing `try` does not
-intercept it: the program stops with `Uncaught exception` and exit status 1.
-Validate a count that comes from outside the program before you build the
-barrier.
+`Barrier.byId` treats a count of 0 or negative as a programmer error: it
+stops the program with a fatal assertion naming the bad value. That is not a
+catchable error. Validate a count that comes from outside the program before
+you build the barrier.
 
 ## Related API
 

@@ -123,7 +123,7 @@ fn try_catch_finally_order() {
 #[test]
 fn rethrow_propagates() {
     let src = r#"fn Inner(): Int throws { throw 7 }
-fn Outer(): Int { try { return Inner() } catch (err) { throw } }"#;
+fn Outer(): Int throws { try { return Inner() } catch (err) { throw } }"#;
     let (r, _) = run(src, "Outer", vec![]);
     match r {
         Err(ExecError::Throw(Value::Int(7))) => {}

@@ -2124,9 +2124,7 @@ class ChunkedEncoder {
 * println!(wire.readString(0, wire.length()));
 */
 fn serializeResponse(res: Response, keepAlive: Bool, headOnly: Bool = false, chunked: Bool = false, http10: Bool = false): ByteBuffer {
-    if res.streamBody != null {
-        throw "serializeResponse: response body is a stream; use writeResponse() or serializeResponseStream()";
-    }
+    assert(res.streamBody == null, "serializeResponse: response body is a stream; use writeResponse() or serializeResponseStream()");
     let status = res.status;
     let isInfo = status >= 100 && status < 200;
     let noBody = headOnly || isInfo || status == 204 || status == 304;
@@ -2228,9 +2226,7 @@ private fn copyStringArray(src: Array<String>): Array<String> {
 }
 
 private fn serializeResponseCached(res: Response, keepAlive: Bool, headOnly: Bool, chunked: Bool, http10: Bool): ByteBuffer {
-    if res.streamBody != null {
-        throw "serializeResponse: response body is a stream; use writeResponse() or serializeResponseStream()";
-    }
+    assert(res.streamBody == null, "serializeResponse: response body is a stream; use writeResponse() or serializeResponseStream()");
     if res.raw != null {
         return serializeResponse(res, keepAlive, headOnly, chunked, http10);
     }
@@ -2266,9 +2262,7 @@ private fn serializeResponseCached(res: Response, keepAlive: Bool, headOnly: Boo
 }
 
 private fn serializeResponseConnectionCached(res: Response, keepAlive: Bool, headOnly: Bool, chunked: Bool, http10: Bool, parser: HttpRequestParser): ByteBuffer {
-    if res.streamBody != null {
-        throw "serializeResponse: response body is a stream; use writeResponse() or serializeResponseStream()";
-    }
+    assert(res.streamBody == null, "serializeResponse: response body is a stream; use writeResponse() or serializeResponseStream()");
     if res.raw != null {
         return serializeResponse(res, keepAlive, headOnly, chunked, http10);
     }
@@ -3274,8 +3268,8 @@ private async fn serveLoopWork(server: Server, handler: fn(Request): Promise<Res
 }
 
 /**
-* A listening HTTP/1.1 server over the reactor. `listen()` binds the
-* socket and throws on bind failure, like `TcpListener.bind`.
+* A listening HTTP/1.1 server over the reactor. `listen()` is declared
+* `throws` and raises on bind failure, like `TcpListener.bind`.
 * `serve()` runs the accept loop as a scheduler task: each accepted
 * connection gets one handler task whose reads and writes are the
 * task-bound `@std/net` bulk operations, so an idle connection
@@ -3383,7 +3377,7 @@ class Server {
     * println!(server.port() > 0);
     * server.shutdown();
     */
-    static fn listen(host: String, port: Int, options: ServerOptions? = null): Server {
+    static fn listen(host: String, port: Int, options: ServerOptions? = null): Server throws {
         let opts = options ?? new ServerOptions();
         if opts.workers > 1 {
             let server = new Server(TcpListener.bindReusePort(host, port), opts);

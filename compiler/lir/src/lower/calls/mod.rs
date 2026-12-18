@@ -1934,14 +1934,8 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 }
             })
             .collect::<Vec<_>>();
-        if module.functions[id].ret == LirType::Void && !throws {
-            self.emit(Instr::Call(Box::new(CallData {
-                span,
-                dsts: vec![],
-                err: None,
-                target: CallTarget::Fn(id),
-                args: argv,
-            })));
+        if module.functions[id].ret == LirType::Void {
+            self.emit_checked_call(id, &[], &argv, span)?;
             let dst = self.local(LirType::Null);
             self.emit(Instr::Const {
                 span,
@@ -2119,6 +2113,20 @@ impl<'a, 'ast> Builder<'a, 'ast> {
                 });
                 self.set_current(next);
             } else {
+                if !self.allows_uncaught_throw() {
+                    let name = self.module.functions[id].name.clone();
+                    let short = name.rsplit('.').next().unwrap_or(&*name);
+                    return self.fail(
+                        self.err(
+                            Code::E108,
+                            format!(
+                                "call to throwing function `{short}` outside `try` needs a `throws` function signature"
+                            ),
+                            span,
+                        )
+                        .with_hint("wrap the call in `try`/`catch` or add `throws` to the enclosing function"),
+                    );
+                }
                 self.emit(Instr::Call(Box::new(CallData {
                     span,
                     dsts: dsts.to_vec(),

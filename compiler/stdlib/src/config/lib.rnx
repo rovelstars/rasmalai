@@ -16,9 +16,10 @@
 //! arrays are `ConfigList`, and scalars stay `String`, `Int`, and `Bool`.
 //! `Config.stringify` renders a canonical document with four-space
 //! indentation, bare keys where the grammar allows them, and resolved
-//! values, so a parse-then-write round trip is stable. `Config.parse`
-//! stops the program on an invalid document; `Config.tryParse` returns a
-//! `Result` when the caller wants to recover.
+//! values, so a parse-then-write round trip is stable. `Config.parse` and
+//! `Config.parseWith` are declared `throws` for an invalid document;
+//! unhandled at the entry they stop the program, while `Config.tryParse`
+//! returns a `Result` when the caller wants to handle failure as a value.
 //!
 //! The module never touches the filesystem. Read the text with
 //! `@std/fs`, pass it to `Config.parse`, and write the result back the
@@ -174,8 +175,9 @@ export class ConfigList {
 *
 * `parse` evaluates `target` against the host OS, architecture, and ABI
 * environment. `parseWith` takes those three strings explicitly, which is
-* what reproducible tooling should do. `tryParse` and `tryParseWith`
-* return an error string instead of aborting the program.
+* what reproducible tooling should do. `parse` and `parseWith` are declared
+* `throws`: catch the error at a boundary, or use `tryParse` and
+* `tryParseWith` to get a `Result` instead.
 *
 * Parsing is pure: the module reads no files and executes no document
 * code. A document that uses a forbidden construct fails before any value
@@ -190,30 +192,23 @@ export class ConfigList {
 */
 export class Config {
     /**
-    * Parse a document against the host target. An invalid document stops
-    * the program with the parse error; use `tryParse` to recover instead.
+    * Parse a document against the host target.
+    * @throws the line-and-column parse message when the document is invalid;
+    * catch it at a boundary or use `tryParse` to receive a `Result`.
     */
-    static parse(text: String): ConfigObject {
-        try {
-            let parser = new ConfigParser(text, OS.platform(), OS.arch(), Config.hostEnv());
-            return parser.parseDocument();
-        } catch (e) {
-            throw e;
-        }
+    static parse(text: String): ConfigObject throws {
+        let parser = new ConfigParser(text, OS.platform(), OS.arch(), Config.hostEnv());
+        return parser.parseDocument();
     }
 
     /**
-    * Parse a document against explicit `target` values. An invalid
-    * document stops the program with the parse error; use `tryParseWith`
-    * to recover instead.
+    * Parse a document against explicit `target` values.
+    * @throws the line-and-column parse message when the document is invalid;
+    * catch it at a boundary or use `tryParseWith` to receive a `Result`.
     */
-    static parseWith(text: String, os: String, arch: String, env: String): ConfigObject {
-        try {
-            let parser = new ConfigParser(text, os, arch, env);
-            return parser.parseDocument();
-        } catch (e) {
-            throw e;
-        }
+    static parseWith(text: String, os: String, arch: String, env: String): ConfigObject throws {
+        let parser = new ConfigParser(text, os, arch, env);
+        return parser.parseDocument();
     }
 
     /**

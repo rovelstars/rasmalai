@@ -159,7 +159,7 @@ println!(m.bump(22));
 
 ## throws and try..catch
 
-A function that can fail marks `throws`, bare, with no error set. Callers are inside `try` or declare `throws` themselves; the checker enforces the contract. `throw` carries any value. A bare `throw;` rethrows the current error and is legal only directly inside `catch`.
+A function whose catchable faults propagate marks `throws`, bare, with no error set. `throw` must sit inside a `try` with a `catch` or inside a function declared `throws`; calling a `throws` function follows the same rule. The checker enforces the contract, except at the entry boundary: `Main` may let a throw escape, which prints `Uncaught exception: <value>` and exits with status 1. An `async fn` reports a throw by rejecting its returned `Promise`, so it does not need a `throws` signature. A bare `throw;` rethrows the current error and is legal only directly inside `catch`.
 
 ```rnx
 fn load(ok: Bool): Int throws {
@@ -234,7 +234,7 @@ Functions that cannot usefully decide an error declare `throws` and propagate; h
 
 ## Nullable and Result channels: ? ?? ?.
 
-`Result` values unwrap with postfix `?`. `Ok` yields the payload; `Err` returns early carrying the error, so the enclosing function must return a `Result`. `?` binds tighter than binary operators and never steals ternary colons. Applying `?` to a non-`Result` value, or inside a function returning something else, is a compile error.
+`Result` values unwrap with postfix `?`. `Ok` yields the payload. On `Err`, a function returning that same `Result` returns the error early; when the enclosing function does not return that `Result`, a `throws` function, a `try` block, or `Main` throws the error payload instead. That makes `?` the bridge from `Result`-returning helpers into a throwing boundary. `?` binds tighter than binary operators and never steals ternary colons. Applying `?` to a non-`Result` value, or using it outside a `Result`-returning, `throws`, or `try` context, is a compile error.
 
 ```rnx
 fn popIt(): Result<Int, String> {
@@ -319,16 +319,18 @@ fn Main(): Int {
 | `f(a, b)` | positional arguments, left to right | arity or type mismatch: `E108` with the parameter named |
 | `f(x, name: v)` | named arguments after positionals | unknown or duplicate name: `E108` |
 | `f<T>(v)` | explicit type argument | inference conflict names the parameter: `E108` |
-| `throws` caller outside `try` | propagation requires `try` or own `throws` | checker rejects: `E108` |
+| `throws` caller outside `try` | propagation requires `try`, own `throws`, an async body, or `Main` | checker rejects: `E108` |
 | bare `throw;` outside `catch` | rethrow current error | legal only directly inside `catch`: `E108` otherwise |
-| postfix `?` on non-`Result` | early-return through `Result` only | `E108` |
-| `?` inside non-`Result` function | enclosing function must return `Result` | `E108` |
+| `throw` outside `try` in a non-`throws` function | make the fault catchable | checker rejects: `E108` unless the statement is caught or the function is `Main` |
+| postfix `?` on non-`Result` | early-return or throw through `Result` only | `E108` |
+| `?` outside `Result`, `throws`, or `try` | no propagation channel | `E108` |
 
 ## Summary
 
 - `fn name(params): Ret` with block bodies and `return`; `(params) => body` lambdas capturing by value.
 - Trailing defaults with positional-or-named calls; generics solved per call.
 - Methods use `this`; `init` constructs; `static` needs no receiver.
-- `throws` marks fallibility; `try`/`catch`/`finally` handle; `throw` carries values.
-- `?` early-returns through `Result`; `??` falls back; `?.` reaches through.
+- `throws` marks catchable fallibility; `try`/`catch`/`finally` handle; `throw` carries values and `Main` may let one escape.
+- `Result` carries expected failures; `?` returns `Err` in a `Result` function or throws it in a `throws` function or `try` block.
+- `??` falls back on `null`; `?.` reaches through null.
 - `test fn` marks tests; mismatched returns are `E304`.
