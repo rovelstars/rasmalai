@@ -203,6 +203,12 @@ function packageRnxSources(name) {
 	return out;
 }
 
+function hasRustDependencies(manifest) {
+	return Object.values(manifest?.dependencies ?? {}).some(
+		(value) => value && typeof value === 'object' && typeof value.rust === 'string'
+	);
+}
+
 function renderShims(manifest, rootLayout) {
 	const shims = manifest?.shims;
 	if (typeof shims !== 'string' || shims === '') return '';
@@ -342,6 +348,7 @@ while (pending.length > 0) {
 		const outDir = join(dir, 'dist');
 		mkdirSync(outDir, { recursive: true });
 		try {
+			if (hasRustDependencies(manifest)) rnx(['lock'], dir);
 			const publishArgs = ['publish', '--registry', SITE];
 			if (ARTIFACT_DIGEST && (manifest?.artifacts || manifest?.rustBridgeArtifacts)) {
 				publishArgs.push('--artifact', ARTIFACT_DIGEST);
